@@ -6,9 +6,11 @@ import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import { Directory } from "@rat-king/ratking-client/directory";
 import {
+  Clock,
   Effect,
   Exit,
   FileSystem,
+  Latch,
   Layer,
   Schedule,
   Schema,
@@ -30,6 +32,7 @@ import {
   socketLayer,
 } from "../../ratking-cli/test/fixture.ts";
 import { makeCitizen } from "../src/citizen.ts";
+import { observeSleeps } from "./observed-clock.ts";
 import { stdio } from "./stdio.ts";
 
 const Steps = Schema.Array(
@@ -291,36 +294,66 @@ it.effect(
       const pending: (typeof fresh)[] = [];
       const fake = fakeMailbox(pending);
 
-      let announced = false;
+      let subscriptions = 0;
 
       const socket = mailboxSocket(() => {
-        if (announced) {
-          return false;
-        }
+        subscriptions += 1;
 
-        announced = true;
-
-        return true;
+        return subscriptions === 1;
       });
 
       let online = true;
       let failedLists = 0;
+      const listStarted = yield* Latch.make();
+      const letListFinish = yield* Latch.make();
+      const retryDelay = 1000;
+      const idleDelay = 30_000;
+      const renewalDelay = 150_000;
+      const retryAfterFailedList = yield* Latch.make();
+      const idlePollAfterReconnect = yield* Latch.make();
+      const renewalTimer = yield* Latch.make();
+      const renewed = yield* Latch.make();
+      const testClock = yield* TestClock.testClockWith(Effect.succeed);
+
+      const clock = yield* observeSleeps((millis) => {
+        if (millis === retryDelay && failedLists > 0) {
+          return retryAfterFailedList;
+        }
+
+        if (millis === idleDelay && subscriptions > 1) {
+          return idlePollAfterReconnect;
+        }
+
+        if (millis === renewalDelay) {
+          return renewalTimer;
+        }
+
+        return null;
+      });
 
       const http = HttpClient.make((request) =>
-        Effect.suspend(() => {
+        Effect.gen(function* serve() {
+          const nsid = new URL(request.url).pathname;
+
           if (online) {
-            return fake.http.execute(request);
+            const response = yield* fake.http.execute(request);
+
+            if (nsid.endsWith(".renewLease") && response.status === 200) {
+              yield* renewed.open;
+            }
+
+            return response;
           }
 
-          if (new URL(request.url).pathname.endsWith(".list")) {
+          if (nsid.endsWith(".list")) {
+            yield* listStarted.open;
+            yield* letListFinish.await;
             failedLists += 1;
           }
 
-          return Effect.succeed(
-            HttpClientResponse.fromWeb(
-              request,
-              Response.json({ error: "MailboxUnavailable" }, { status: 503 })
-            )
+          return HttpClientResponse.fromWeb(
+            request,
+            Response.json({ error: "MailboxUnavailable" }, { status: 503 })
           );
         })
       );
@@ -330,13 +363,20 @@ it.effect(
           directory.record("peer", who.peerDocument)
         );
         const citizen = yield* makeCitizen("tester");
-        yield* TestClock.withLive(waitReady(citizen));
+
+        const ready = testClock.withLive(
+          citizen.ready.pipe(Effect.retry(Schedule.spaced("5 millis")))
+        );
+
+        yield* ready;
         const before = fake.lease();
         expect(before).toBeDefined();
 
         online = false;
         yield* Effect.sync(socket.notify);
-        yield* TestClock.adjust("155 seconds");
+        yield* listStarted.await;
+        yield* letListFinish.open;
+        yield* retryAfterFailedList.await;
         expect(failedLists).toBeGreaterThan(0);
         expect(yield* citizen.ready.pipe(Effect.flip)).toMatchObject({
           code: "NotAttempted",
@@ -344,20 +384,18 @@ it.effect(
 
         online = true;
         pending.push(fresh);
-        yield* Effect.forEach(
-          Array.from({ length: 12 }),
-          () =>
-            TestClock.adjust("5 seconds").pipe(
-              Effect.andThen(TestClock.withLive(Effect.sleep("15 millis")))
-            ),
-          { discard: true }
-        );
-        yield* citizen.ready;
+        yield* testClock.adjust(retryDelay);
+        yield* idlePollAfterReconnect.await;
+        yield* testClock.adjust(idleDelay);
+        yield* ready;
         expect(yield* citizen.batch).toMatchObject({
           messages: [
             { id: fresh.event.receipt.message.messageId, verified: true },
           ],
         });
+        yield* renewalTimer.await;
+        yield* testClock.adjust(renewalDelay - retryDelay - idleDelay);
+        yield* renewed.await;
         expect(fake.lease()).toMatchObject({
           generation: before?.generation,
           leaseId: before?.leaseId,
@@ -371,7 +409,8 @@ it.effect(
           harness(state, http, [], { secrets: seeded(who) }).pipe(
             Layer.provideMerge(socket.layer)
           )
-        )
+        ),
+        Effect.provideService(Clock.Clock, clock)
       );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );

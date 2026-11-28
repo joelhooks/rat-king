@@ -2,9 +2,7 @@ import { Effect, FileSystem, Path, Schema, Stream } from "effect";
 
 export const RESTART_GATE_POLL = "5 seconds";
 
-const decodeGate = Schema.decodeUnknownSync(
-  Schema.fromJsonString(Schema.String)
-);
+const decodeGate = Schema.decodeEffect(Schema.fromJsonString(Schema.String));
 
 const OWNER_ONLY = 0o600;
 
@@ -21,11 +19,15 @@ export const restartGateOpen = (path: string, session: string) =>
 
     const info = yield* fs.stat(path);
 
-    return (
-      info.type === "File" &&
-      info.mode % MODE_SPAN === OWNER_ONLY &&
-      decodeGate(yield* fs.readFileString(path)) === session
-    );
+    if (info.type !== "File" || info.mode % MODE_SPAN !== OWNER_ONLY) {
+      return false;
+    }
+
+    const contents = yield* fs
+      .readFileString(path)
+      .pipe(Effect.flatMap(decodeGate));
+
+    return contents === session;
   }).pipe(Effect.orElseSucceed(() => false));
 
 export const awaitRestartGate = (

@@ -12,18 +12,22 @@ import {
   ConfigProvider,
   DateTime,
   Effect,
+  Fiber,
   FileSystem,
   Layer,
   Option,
   Predicate,
+  Queue,
   Schedule,
   Schema,
+  Stream,
 } from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import * as fc from "fast-check";
 import { expect } from "vitest";
 
 import { document, identity } from "../../mailbox-client/test/identity.ts";
+import { awaitRestartGate } from "../../ratking-client/src/restart-gate.ts";
 import { collectFacts, ratkingExtension } from "../src/extension.ts";
 import type { PiHost, SessionStart } from "../src/extension.ts";
 import type { ToolParamsValue } from "../src/tool.ts";
@@ -350,6 +354,28 @@ const Gate = Schema.Struct({
 
 const GATE_BLOCKED_NSIDS = /acquireLease|ack/u;
 
+const GateUpdate = Schema.TaggedStruct("Update", { path: Schema.String });
+
+const gateWatch = Effect.gen(function* controlledWatch() {
+  const fs = yield* FileSystem.FileSystem;
+  const inspections = yield* Queue.unbounded<boolean>();
+  const updates = yield* Queue.unbounded<FileSystem.WatchEvent>();
+
+  return {
+    checkedAndParked: Queue.take(inspections),
+    filesystem: {
+      ...fs,
+      watch: () =>
+        Stream.fromEffect(
+          Queue.offer(inspections, true).pipe(
+            Effect.andThen(Queue.take(updates))
+          )
+        ),
+    },
+    publish: (path: string) => Queue.offer(updates, GateUpdate.make({ path })),
+  };
+});
+
 it.live.prop(
   "a restart gate holds the lease claim and every ack until the file is a 0600 regular file holding this session id",
   [Arbitrary.schema(Gate)],
@@ -358,6 +384,7 @@ it.live.prop(
       const fs = yield* FileSystem.FileSystem;
       const state = yield* fs.makeTempDirectoryScoped();
       const gatePath = `${state}/restart-gate.json`;
+      const gateEvents = yield* gateWatch;
       const calls: string[] = [];
       const server: Server = { acquires: 0, taken: false };
       const served = lease(server);
@@ -402,44 +429,90 @@ it.live.prop(
           () => Effect.void
         );
 
-        const settled = gate.early && opens;
-
-        yield* Effect.sleep("300 millis");
-
-        if (settled) {
-          yield* eventually(
-            ratking.status.pipe(
-              Effect.filterOrFail((status) =>
-                ReaderState.$is("Live")(status.reader)
-              )
-            )
+        if (!(gate.early && opens)) {
+          yield* gateEvents.checkedAndParked;
+          expect(calls.filter((nsid) => GATE_BLOCKED_NSIDS.test(nsid))).toEqual(
+            []
+          );
+          expect(server.acquires).toBe(0);
+          expect(ReaderState.$is("Live")((yield* ratking.status).reader)).toBe(
+            false
           );
 
-          return;
+          yield* write(true, 0o600);
+          yield* gateEvents.publish(gatePath);
         }
 
-        expect(calls.filter((nsid) => GATE_BLOCKED_NSIDS.test(nsid))).toEqual(
-          []
-        );
-        expect(server.acquires).toBe(0);
-        expect(ReaderState.$is("Live")((yield* ratking.status).reader)).toBe(
-          false
-        );
-
-        yield* write(true, 0o600);
-        yield* eventually(
-          ratking.status.pipe(
-            Effect.filterOrFail((status) =>
-              ReaderState.$is("Live")(status.reader)
-            )
-          )
+        yield* ratking.status.pipe(
+          Effect.filterOrFail((status) =>
+            ReaderState.$is("Live")(status.reader)
+          ),
+          Effect.retry(Schedule.spaced("5 millis"))
         );
         expect(server.acquires).toBeGreaterThan(0);
       }).pipe(
-        Effect.provide(Layer.provideMerge(harness(state, http), quietSocket))
+        Effect.provide(
+          Layer.provideMerge(
+            harness(state, http, [], {}, gateEvents.filesystem),
+            quietSocket
+          )
+        )
       );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 8 }, timeout: 60_000 }
+);
+
+const GateSession = "gated";
+
+const GateContents = JSON.stringify(GateSession);
+
+it.effect.prop(
+  "a restart gate stays closed through a torn write and opens for the completed session id",
+  [
+    Arbitrary.schema(
+      Schema.Int.check(
+        Schema.isBetween({ maximum: GateContents.length - 1, minimum: 1 })
+      )
+    ),
+  ],
+  ([split]) =>
+    Effect.gen(function* tornGate() {
+      const fs = yield* FileSystem.FileSystem;
+      const state = yield* fs.makeTempDirectoryScoped();
+      const gatePath = `${state}/restart-gate.json`;
+      const gateEvents = yield* gateWatch;
+
+      const reader = yield* awaitRestartGate(gatePath, GateSession).pipe(
+        Effect.provideService(FileSystem.FileSystem, gateEvents.filesystem),
+        Effect.forkScoped
+      );
+
+      const parked = Effect.raceFirst(
+        gateEvents.checkedAndParked,
+        Fiber.join(reader).pipe(
+          Effect.andThen(
+            Effect.die(new Error("Incomplete restart gate opened"))
+          )
+        )
+      );
+
+      yield* parked;
+      yield* Effect.forEach(
+        ["", GateContents.slice(0, split)],
+        (partial) =>
+          fs
+            .writeFileString(gatePath, partial, { mode: 0o600 })
+            .pipe(
+              Effect.andThen(gateEvents.publish(gatePath)),
+              Effect.andThen(parked)
+            ),
+        { discard: true }
+      );
+
+      yield* fs.writeFileString(gatePath, GateContents, { mode: 0o600 });
+      yield* gateEvents.publish(gatePath);
+      yield* Fiber.join(reader);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
 it.effect.prop(
