@@ -38,7 +38,7 @@ import { HttpClient, HttpClientResponse } from "effect/http";
 import type { HttpClientRequest } from "effect/http";
 import { asyncModelRun } from "fast-check";
 import type { AsyncCommand } from "fast-check";
-import { expect } from "vitest";
+import { assert, expect } from "vitest";
 
 import { WebSocketPort } from "../../mailbox-client/src/watch.ts";
 import { document, identity } from "../../mailbox-client/test/identity.ts";
@@ -65,7 +65,7 @@ const Original = Schema.Struct({
 });
 
 interface Model {
-  copies: number;
+  copyIds: string[];
   open: boolean;
 }
 
@@ -199,15 +199,40 @@ it.live.prop(
       let acquired = false;
       let restarted = false;
       let acknowledgments = 0;
-      let copyMode: (typeof Step.Type)["copy"] = "accept";
+      const copyModes = new Map<string, (typeof Step.Type)["copy"]>();
 
       const sends: Defs.EncryptedEnvelopeValue[] = [];
       const forwards: (typeof RelayRecord.Type)[] = [];
 
       const copies: {
+        readonly envelope: Defs.EncryptedEnvelopeValue;
         readonly record: typeof RelayOutbound.Type;
-        readonly encrypted: boolean;
       }[] = [];
+
+      const firstRunModel: Model = { copyIds: [], open: true };
+
+      const expectCopies = (ids: readonly string[]) => {
+        const distinctEnvelopes = new Map<
+          string,
+          Defs.EncryptedEnvelopeValue
+        >();
+
+        const originals: string[] = [];
+
+        for (const { envelope, record } of copies) {
+          const id = envelope.aad.messageId;
+          const prior = distinctEnvelopes.get(id);
+
+          if (prior === undefined) {
+            distinctEnvelopes.set(id, envelope);
+            originals.push(record.id);
+          } else {
+            expect(envelope).toEqual(prior);
+          }
+        }
+
+        expect(originals.toSorted()).toEqual(ids.toSorted());
+      };
 
       const leaseUntil = DateTime.formatIso(
         DateTime.makeUnsafe((yield* Clock.currentTimeMillis) + 300_000)
@@ -347,12 +372,11 @@ it.live.prop(
                   return accept;
                 }
 
-                copies.push({
-                  encrypted: envelope.suite.aeadId !== 0,
-                  record: copy.value,
-                });
+                copies.push({ envelope, record: copy.value });
 
-                return yield* Match.value(copyMode).pipe(
+                return yield* Match.value(
+                  copyModes.get(copy.value.body) ?? "accept"
+                ).pipe(
                   Match.when("accept", () => Effect.succeed(accept)),
                   Match.when("reject", () =>
                     Effect.succeed(
@@ -447,10 +471,10 @@ it.live.prop(
           check: () => true,
           run: (model) => {
             const operation = Effect.gen(function* runCommand() {
-              copyMode = step.copy;
               const before = sends.length;
               const body = `body-${index}`;
               const summary = `summary-${index}`;
+              copyModes.set(body, step.copy);
 
               const replied = step.replyAll
                 ? unique(["person", ...original.cc])
@@ -531,27 +555,36 @@ it.live.prop(
                 !expected.includes("ea" satisfies NameValue);
 
               if (copied) {
-                model.copies += 1;
-                yield* until(() => copies.length >= model.copies);
+                const id = message[0]?.aad.messageId;
 
-                const latest = copies.at(-1);
-                expect(latest?.encrypted).toBe(step.encrypt);
-                expect(latest?.record).toEqual({
+                assert(id !== undefined, "Expected a primary desk send");
+
+                const findCopy = () =>
+                  copies.find(({ record }) => record.id === id);
+
+                model.copyIds.push(id);
+                yield* until(() => findCopy() !== undefined);
+
+                const copy = findCopy();
+
+                assert(copy !== undefined, `No outbound copy for ${id}`);
+
+                expect(copy.envelope.suite.aeadId !== 0).toBe(step.encrypt);
+                expect(copy.record).toEqual({
                   $type: "sh.mschf.ratking.relay#outbound",
                   body,
                   cc: expected.slice(1),
                   encrypted: step.encrypt,
-                  id: message[0]?.aad.messageId,
+                  id,
                   kind: step.action === "send" ? "message" : step.action,
                   replyTo: step.action === "reply" ? X : null,
                   summary,
-                  thread:
-                    step.action === "reply" ? X : message[0]?.aad.messageId,
+                  thread: step.action === "reply" ? X : id,
                   to: expected[0],
                 });
               }
 
-              expect(copies).toHaveLength(model.copies);
+              expectCopies(model.copyIds);
 
               if (expected.includes("person" satisfies NameValue)) {
                 model.open = false;
@@ -570,7 +603,7 @@ it.live.prop(
 
         yield* Effect.promise(() =>
           asyncModelRun(
-            () => ({ model: { copies: 0, open: true }, real: {} }),
+            () => ({ model: firstRunModel, real: {} }),
             [
               command(
                 {
@@ -604,6 +637,7 @@ it.live.prop(
         expect(injected).toEqual([]);
       }).pipe(Effect.scoped, Effect.provide(layer));
 
+      expectCopies(firstRunModel.copyIds);
       acquired = false;
       restarted = true;
 
