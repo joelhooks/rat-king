@@ -6,6 +6,7 @@ import * as Plan from "@rat-king/lexicon/agentgraph.plan";
 import {
   compactRecord,
   invalidRecordText,
+  recordSummary,
   renderRecordBody,
   validateRecord,
 } from "@rat-king/ratking-client/agentgraph";
@@ -120,6 +121,55 @@ const example = {
   version: "0.1",
   writeScope: ["src/widgets.ts"],
 };
+
+it.effect.prop(
+  "a check-in notification stays within the summary cap without trimming its stored goal",
+  [
+    Schema.Int.check(Schema.isBetween({ maximum: 280, minimum: 270 })),
+    Schema.Boolean,
+  ],
+  ([length, ask]) =>
+    Effect.gen(function* boundedSummary() {
+      const goal = `${"x".repeat(length - 1)}!`;
+
+      const record = yield* validateRecord("sh.mschf.agentgraph.checkin", {
+        ...example,
+        goal,
+        mode: ask ? "ask" : "fyi",
+      });
+
+      const summary = recordSummary(record);
+      expect(summary).toHaveLength(280);
+      expect(summary).toMatch(
+        ask ? /^check-in ask: acme /u : /^check-in: acme /u
+      );
+      expect(summary).not.toContain("!");
+      expect(record.goal).toBe(goal);
+    })
+);
+
+it.effect.prop(
+  "a body tagged with a different record type is rejected, not relabeled",
+  [
+    Schema.Literals([
+      "sh.mschf.agentgraph.plan",
+      "sh.mschf.agentgraph.outcome",
+      "sh.mschf.agentgraph.wake",
+    ]),
+  ],
+  ([type]) =>
+    Effect.gen(function* conflictingType() {
+      const result = yield* validateRecord("sh.mschf.agentgraph.checkin", {
+        ...example,
+        $type: type,
+      }).pipe(Effect.result);
+
+      expect(result).toHaveProperty(
+        "failure.reason",
+        "$type: must match requested type sh.mschf.agentgraph.checkin"
+      );
+    })
+);
 
 it.effect.prop(
   "required pilot boundaries refuse malformed content and render known data only",
