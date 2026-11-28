@@ -1,0 +1,394 @@
+import { NodeServices } from "@effect/platform-node";
+import { it } from "@effect/vitest";
+import * as ListNames from "@rat-king/lexicon/identity.listNames";
+import { Identity } from "@rat-king/mailbox-client";
+import {
+  ConfigProvider,
+  Effect,
+  Layer,
+  Option,
+  Redacted,
+  Schema,
+  Sink,
+  Stream,
+} from "effect";
+import { HttpClient, HttpClientResponse } from "effect/http";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { expect } from "vitest";
+
+import { document, identity } from "../../mailbox-client/test/identity.ts";
+import { Settings } from "../src/config.ts";
+import { Directory } from "../src/directory.ts";
+import { Issuer, issuerLayer } from "../src/issuer.ts";
+import { runCommand } from "../src/process.ts";
+import {
+  locateIdentitySecret,
+  SecretStore,
+  secretStoreLayer,
+} from "../src/secrets.ts";
+import { id, integer } from "./client-rule-inputs.ts";
+
+const out = (text: string) => new TextEncoder().encode(text);
+
+const handle = (chunks: readonly Uint8Array[], code = 0) => {
+  const stdout = Stream.fromIterable(chunks);
+
+  return ChildProcessSpawner.makeHandle({
+    all: stdout,
+    exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(code)),
+    getInputFd: () => Sink.drain,
+    getOutputFd: () => Stream.empty,
+    isRunning: Effect.succeed(false),
+    kill: () => Effect.void,
+    pid: ChildProcessSpawner.ProcessId(1),
+    stderr: Stream.empty,
+    stdin: Sink.drain,
+    stdout,
+    unref: Effect.succeed(Effect.void),
+  });
+};
+
+const spawner = (chunks: readonly Uint8Array[], code = 0) =>
+  ChildProcessSpawner.make(() => Effect.succeed(handle(chunks, code)));
+
+it.effect.prop(
+  "process stdout decodes a Unicode scalar split across multiple child chunks",
+  [id, Schema.Literals(["🐀", "é", "€"])],
+  ([n, rune]) =>
+    Effect.gen(function* splitScalar() {
+      const text = `fixture-${n}:${rune}`;
+      const bytes = [...out(text)].map((byte) => Uint8Array.of(byte));
+
+      const result = yield* runCommand(["fixture"]).pipe(
+        Effect.provideService(
+          ChildProcessSpawner.ChildProcessSpawner,
+          spawner(bytes)
+        )
+      );
+
+      expect(result.stdout).toBe(text);
+    })
+);
+
+it.effect.prop(
+  "process preserves argv boundaries, including empty and whitespace arguments",
+  [id, Schema.String],
+  ([n, value]) =>
+    Effect.gen(function* literalArgv() {
+      const argv = [`fixture-${n}`, "", `arg with spaces-${n}`, value] as const;
+
+      const fake = ChildProcessSpawner.make((command) =>
+        Effect.sync(() => {
+          if (!ChildProcess.isStandardCommand(command)) {
+            throw new Error("Expected a single command");
+          }
+
+          expect([command.command, ...command.args]).toEqual(argv);
+
+          return handle([]);
+        })
+      );
+
+      yield* runCommand(argv).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, fake)
+      );
+    })
+);
+
+it.effect.prop(
+  "process returns an ordinary nonzero exit and exact stdout for caller policy",
+  [integer(1, 125), Schema.String],
+  ([code, text]) =>
+    Effect.gen(function* processExit() {
+      const bytes = out(text);
+
+      const result = yield* runCommand(["fixture"]).pipe(
+        Effect.provideService(
+          ChildProcessSpawner.ChildProcessSpawner,
+          spawner([bytes], code)
+        )
+      );
+
+      expect(result).toEqual({ code, stdout: new TextDecoder().decode(bytes) });
+    })
+);
+
+const settings = Settings.of({
+  askTimeoutMs: 1000,
+  didTemplate: "did:web:{agent}.fixture.invalid",
+  directory: "unused",
+  documents: [],
+  encrypt: false,
+  endpoint: "https://mailbox.fixture.invalid",
+  issuer: Option.none(),
+  refuse: [],
+  relays: [],
+  reserved: {},
+  secretsCommand: "fixture-secrets",
+  serviceDid: "did:web:mailbox.fixture.invalid",
+  state: "unused",
+});
+
+const storeWith = (text: string, code = 0) =>
+  secretStoreLayer.pipe(
+    Layer.provide(Layer.succeed(Settings, settings)),
+    Layer.provide(
+      Layer.succeed(
+        ChildProcessSpawner.ChildProcessSpawner,
+        spawner([out(text)], code)
+      )
+    ),
+    Layer.provide(
+      ConfigProvider.layer(
+        ConfigProvider.fromUnknown({ RAT_KING_SECRET_SOURCE: "agent-secrets" })
+      )
+    )
+  );
+
+const listing = (names: readonly string[]) =>
+  JSON.stringify({
+    ok: true,
+    result: { secrets: names.map((name) => ({ name })) },
+  });
+
+it.effect.prop(
+  "secret listing matches complete names only, not their prefixes or suffixes",
+  [id],
+  ([n]) =>
+    Effect.gen(function* exactSecrets() {
+      const name = `fixture-${n}`;
+
+      const found = yield* SecretStore.use((store) => store.exists(name)).pipe(
+        Effect.provide(storeWith(listing([`${name}-old`, `old-${name}`])))
+      );
+
+      expect(found).toBe(false);
+    })
+);
+
+it.effect.prop(
+  "secret listing finds an exact row without relying on row order",
+  [id, Schema.Array(id)],
+  ([n, siblings]) =>
+    Effect.gen(function* presentSecret() {
+      const name = `fixture-${n}`;
+
+      const input = listing([
+        ...siblings.map((sibling) => `other-${sibling}`),
+        name,
+      ]);
+
+      expect(
+        yield* SecretStore.use((store) => store.exists(name)).pipe(
+          Effect.provide(storeWith(input))
+        )
+      ).toBe(true);
+    })
+);
+
+it.effect.prop(
+  "a failed secret command cannot report an identity even if its stdout looks valid",
+  [id, integer(1, 125)],
+  ([n, code]) =>
+    Effect.gen(function* failedListing() {
+      const name = `fixture-${n}`;
+
+      const error = yield* SecretStore.use((store) => store.exists(name)).pipe(
+        Effect.provide(storeWith(listing([name]), code)),
+        Effect.flip
+      );
+
+      expect(error.reason).toBe("Cannot list the secret store");
+    })
+);
+
+it.effect.prop(
+  "a secret listing containing a non-string row refuses instead of returning absent",
+  [id, Schema.Boolean],
+  ([n, flag]) =>
+    Effect.gen(function* corruptListing() {
+      const raw = JSON.stringify({
+        ok: true,
+        result: { secrets: [{ name: flag ? n : null }] },
+      });
+
+      const error = yield* SecretStore.use((store) =>
+        store.exists(`fixture-${n}`)
+      ).pipe(Effect.provide(storeWith(raw)), Effect.flip);
+
+      expect(error.reason).toBe("Cannot read the secret store list");
+    })
+);
+
+it.effect.prop(
+  "a negative secret-list acknowledgement cannot be accepted as a success",
+  [id],
+  ([n]) =>
+    Effect.gen(function* negativeListing() {
+      const name = `fixture-${n}`;
+
+      const raw = JSON.stringify({
+        ok: false,
+        result: { secrets: [{ name }] },
+      });
+
+      const error = yield* SecretStore.use((store) => store.exists(name)).pipe(
+        Effect.provide(storeWith(raw)),
+        Effect.flip
+      );
+
+      expect(error.reason).toBe("Cannot read the secret store list");
+    })
+);
+
+it.effect.prop(
+  "locating an identity prefers fleet custody and does not probe a script fallback",
+  [id],
+  ([n]) =>
+    Effect.gen(function* fleetCustody() {
+      const secret = `rat_king_fleet_agent_fixture.row-${n}_identity`;
+
+      const result = yield* locateIdentitySecret(`fixture/row-${n}`).pipe(
+        Effect.provide(
+          Layer.mock(SecretStore, {
+            exists: (name) =>
+              Effect.sync(() => {
+                expect(name).toBe(secret);
+
+                return true;
+              }),
+          })
+        )
+      );
+
+      expect(result).toEqual({ held: true, secret });
+    })
+);
+
+const service = {
+  endpoint: "https://issuer.fixture.invalid",
+  host: "fixture-issuer",
+};
+
+const issuerWith = (respond: (url: URL) => Response) =>
+  Effect.gen(function* mockSignedIssuer() {
+    const host = yield* identity("did:web:issuer.fixture.invalid");
+    const encoded = yield* Schema.encodeEffect(Identity)(host);
+
+    const http = HttpClient.make((request) =>
+      Effect.sync(() =>
+        HttpClientResponse.fromWeb(request, respond(new URL(request.url)))
+      )
+    );
+
+    return issuerLayer.pipe(
+      Layer.provide(NodeServices.layer),
+      Layer.provide(Layer.mock(Directory, {})),
+      Layer.provide(
+        Layer.mock(SecretStore, {
+          lease: () => Effect.succeed(Redacted.make(JSON.stringify(encoded))),
+        })
+      ),
+      Layer.provide(Layer.succeed(HttpClient.HttpClient, http)),
+      Layer.provide(
+        Layer.succeed(
+          Settings,
+          Settings.of({ ...settings, issuer: Option.some(service) })
+        )
+      )
+    );
+  });
+
+it.effect.prop(
+  "issuer resumes directory pagination with the opaque cursor and stops when it disappears",
+  [id, integer(2, 5)],
+  ([n, count]) =>
+    Effect.gen(function* issuerCursor() {
+      const seen: (string | null)[] = [];
+
+      const layers = yield* issuerWith((url) => {
+        seen.push(url.searchParams.get("cursor"));
+        expect(url.pathname).toBe(ListNames.Method.path);
+
+        return Response.json({
+          names: [],
+          ...(seen.length < count
+            ? { cursor: `page ${seen.length} / ${n}` }
+            : undefined),
+        });
+      });
+
+      expect(
+        yield* Issuer.use((issuer) => issuer.names).pipe(Effect.provide(layers))
+      ).toEqual([]);
+      expect(seen).toEqual([
+        null,
+        ...Array.from(
+          { length: count - 1 },
+          (_, index) => `page ${index + 1} / ${n}`
+        ),
+      ]);
+    }),
+  { arbitrary: { runs: 12 } }
+);
+
+it.effect.prop(
+  "issuer stops at the directory page cap even when every response has another cursor",
+  [id],
+  ([n]) =>
+    Effect.gen(function* issuerPageCap() {
+      const seen: string[] = [];
+
+      const layers = yield* issuerWith((url) => {
+        seen.push(url.href);
+
+        return Response.json({ cursor: `page-${n}-${seen.length}`, names: [] });
+      });
+
+      yield* Issuer.use((issuer) => issuer.names).pipe(Effect.provide(layers));
+      expect(seen).toHaveLength(20);
+    }),
+  { arbitrary: { runs: 6 } }
+);
+
+it.effect.prop(
+  "issuer refuses a successful registration response naming a different DID",
+  [id],
+  ([n]) =>
+    Effect.gen(function* misboundRegistration() {
+      const own = yield* identity(`did:web:fixture-${n}.invalid`);
+      const publicDocument = yield* document(own);
+      const other = `did:web:other-${n}.invalid`;
+      const layers = yield* issuerWith(() => Response.json({ did: other }));
+
+      const error = yield* Issuer.use((issuer) =>
+        issuer.ensure(`fixture-${n}`, publicDocument)
+      ).pipe(Effect.provide(layers), Effect.flip);
+
+      expect(error.reason).toContain(`to ${other}, not ${own.did}`);
+    }),
+  { arbitrary: { runs: 12 } }
+);
+
+it.effect.prop(
+  "issuer avoids duplicating an error code repeated verbatim as its message",
+  [id, integer(400, 499)],
+  ([n, status]) =>
+    Effect.gen(function* repeatedIssuerError() {
+      const code = `FixtureFailure${n}`;
+
+      const layers = yield* issuerWith(() =>
+        Response.json({ error: code, message: code }, { status })
+      );
+
+      const error = yield* Issuer.use((issuer) => issuer.directory({})).pipe(
+        Effect.provide(layers),
+        Effect.flip
+      );
+
+      expect(error.reason).toBe(
+        `Issuer refused ${ListNames.Method.nsid} (HTTP ${status}; ${code})`
+      );
+    }),
+  { arbitrary: { runs: 12 } }
+);
