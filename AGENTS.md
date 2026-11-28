@@ -12,6 +12,8 @@ Test with properties and models, not examples. Use `it.prop` from `@effect/vites
 
 Run `pnpm check` and `pnpm test`. Commit and push hooks run the private-data fence and gitleaks. Never bypass hooks. Missing or malformed instance configuration blocks local publication. CI has generic rules only.
 
+**Vitest inner loop (5.1+).** While iterating, run only what your edit can affect: `pnpm test --changed` (uncommitted changes), `pnpm test --changed origin/main` (everything on your branch), or `pnpm test --since-last-run` (tests whose dependencies changed since they last ran, plus last run's failures; the record lives in `node_modules/.vite/vitest/`). Run the full suite before committing or shipping. CI and the gate always run everything; never add these flags to CI, hooks or the gate.
+
 Keep inventory, credentials, local Brain, harness state and Alchemy state outside the public candidate. Example configuration uses invented values. Preserve existing work and stage explicit paths only.
 
 First publication needs Joel's gate 1 approval. Until then, leave the candidate uncommitted, with no remote. Later irreversible actions and changes to approval boundaries need their own approval.

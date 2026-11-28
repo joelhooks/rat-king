@@ -32,6 +32,6 @@
     "@alchemy.run/test": "2.0.0-beta.87",
     "@effect/vitest": "4.1.4",
     "fast-check": "4.10.2",
-    "vitest": "5.0.5"
+    "vitest": "5.1.2"
   }
 }
