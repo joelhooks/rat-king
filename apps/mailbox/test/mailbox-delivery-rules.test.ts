@@ -266,6 +266,36 @@ it.effect.prop(
     }).pipe(Effect.scoped)
 );
 
+it.effect.prop(
+  "redelivery can use the last safe event sequence but refuses the next without appending",
+  [epoch, serial],
+  ([now, n]) =>
+    Effect.gen(function* sequenceCeiling() {
+      const storage = yield* store;
+      const service = yield* MailboxStore.pipe(Effect.provide(storage.layer));
+      const limit = Number.MAX_SAFE_INTEGER;
+      const message = fixture("delivered", now + n, limit - 1);
+
+      yield* service.transaction((tx) => {
+        put(tx, message);
+        redeliver(tx, now + n);
+      });
+      expect(yield* service.transaction((tx) => tx.watermark())).toBe(limit);
+
+      const result = yield* service
+        .transaction((tx) => {
+          redeliver(tx, now + n);
+        })
+        .pipe(Effect.result);
+
+      expect(result).toMatchObject({
+        failure: { error: "MailboxUnavailable", message: "Sequence exhausted" },
+      });
+      expect(yield* service.transaction((tx) => tx.watermark())).toBe(limit);
+    }).pipe(Effect.scoped),
+  { arbitrary: { runs: 12 } }
+);
+
 it.prop(
   "envelope wire decoding retains a declared expiry and never invents one when omitted",
   [epoch, integer(1, 200), Schema.Boolean],
