@@ -1,6 +1,7 @@
 import { it } from "@effect/vitest";
-import { Effect, Path, Schema, Sink, Stream } from "effect";
+import { Deferred, Effect, Fiber, Path, Schema, Sink, Stream } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
 import {
@@ -144,6 +145,56 @@ it.effect.prop(
         kind: "systemd",
       });
     })
+);
+
+it.effect.prop(
+  "a timed-out systemd probe stays unknown and cannot mask the other probe's known failure",
+  [SystemdAlarmSettings, Schema.Boolean],
+  ([alarm, activeStalls]) =>
+    Effect.gen(function* partialSupervisor() {
+      const entered = yield* Deferred.make<null>();
+      const normal = spawner(() => ({ code: 3, text: "inactive\n" }));
+
+      const child = ChildProcessSpawner.make((command) => {
+        if (!ChildProcess.isStandardCommand(command)) {
+          return Effect.die("Expected one systemd command");
+        }
+
+        return command.args.includes("is-active") === activeStalls
+          ? Deferred.succeed(entered, null).pipe(Effect.andThen(Effect.never))
+          : normal.spawn(command);
+      });
+
+      const pending = yield* alarmServiceDoctor({
+        ...alarm,
+        enabled: true,
+      }).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, child),
+        Effect.forkChild
+      );
+
+      yield* Deferred.await(entered);
+      yield* TestClock.adjust("5 seconds");
+      const result = yield* Fiber.join(pending);
+      expect(result).toEqual({
+        reasons: activeStalls
+          ? [
+              "Alarm systemd service active check unavailable",
+              "Alarm systemd service is not enabled",
+            ]
+          : [
+              "Alarm systemd service is not active",
+              "Alarm systemd service enabled check unavailable",
+            ],
+        service: {
+          active: activeStalls ? null : false,
+          enabled: activeStalls ? false : null,
+          kind: "systemd",
+        },
+        status: "fail",
+      });
+    }),
+  { arbitrary: { runs: 8 } }
 );
 
 it.effect.prop(

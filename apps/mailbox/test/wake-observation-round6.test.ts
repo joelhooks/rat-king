@@ -28,7 +28,8 @@ const fixture = Effect.fn("Test.wakeObservation")(function* wakeFixture(
   alarm: AlarmSettingsValue,
   ship: typeof ShipSettings.Type,
   n: number,
-  body: typeof NameHealth.Output.Encoded = health
+  body: typeof NameHealth.Output.Encoded = health,
+  fallback?: (name: string) => Response
 ) {
   const signer = yield* identity("did:web:operator.example.invalid");
   const target = yield* identity("did:web:target.example.invalid");
@@ -87,6 +88,11 @@ const fixture = Effect.fn("Test.wakeObservation")(function* wakeFixture(
           Effect.sync(() => {
             const url = new URL(request.url);
             seen.push(url.pathname);
+
+            if (url.pathname.endsWith("mailbox.listTraffic") && fallback) {
+              return HttpClientResponse.fromWeb(request, fallback(name));
+            }
+
             expect(url.searchParams.get("name")).toBe(name);
 
             return HttpClientResponse.fromWeb(request, Response.json(body));
@@ -295,6 +301,149 @@ it.effect.prop(
           ])
         )
       ).toMatchObject([{ lastTurnAt, name }]);
+      expect(seen).toHaveLength(1);
+    }),
+  options
+);
+
+const legacyNow = 1_800_000_000_000;
+
+const legacyHealth = {
+  ...health,
+  lease: {
+    expiresAt: iso(legacyNow + 60_000),
+    generation: 1,
+    holder: "fixture",
+  },
+  oldestWake: {
+    id: "2222222222222",
+    recordedAt: iso(legacyNow - 18_000_000),
+    sender: "did:web:operator.example.invalid",
+    woke: true,
+  },
+};
+
+const liveReader = (name: string) => ({
+  alive: true,
+  name,
+  owner: null,
+  session: "fixture",
+});
+
+it.effect.prop(
+  "legacy alarm collection projects a start timestamp rather than a newer terminal turn",
+  cases,
+  ([base, alarm, ship, n]) =>
+    Effect.gen(function* legacyStart() {
+      const started = legacyNow - n - 1;
+      yield* TestClock.setTime(legacyNow);
+
+      const { config, name, observe, seen } = yield* fixture(
+        base,
+        alarm,
+        ship,
+        n,
+        legacyHealth,
+        (agent) => {
+          const event = (seq: number, at: number, state: string) => ({
+            body: JSON.stringify({
+              $type: "sh.mschf.agentgraph.turn",
+              agent,
+              at: iso(at),
+              session: "fixture",
+              state,
+              turnId: `fixture:${seq}`,
+              version: "0.1",
+            }),
+            ciphertextSize: 0,
+            messageId: "2222222222222",
+            recipientDid: "did:web:operator.example.invalid",
+            recipientSeq: seq,
+            senderDid: "did:web:target.example.invalid",
+            seq,
+            state: "accepted",
+            time: iso(at),
+          });
+
+          return Response.json({
+            cursor: "2",
+            events: [
+              event(1, started, "working"),
+              event(2, started + 1, "done"),
+            ],
+          });
+        }
+      );
+
+      expect(
+        yield* observe(collectWakeHealth(config, [liveReader(name)]))
+      ).toMatchObject([{ lastTurnAt: started, name }]);
+      expect(seen).toEqual([
+        expect.stringMatching(/mailbox\.nameHealth$/u),
+        expect.stringMatching(/mailbox\.listTraffic$/u),
+      ]);
+    }),
+  options
+);
+
+it.effect.prop(
+  "a failed legacy traffic read does not erase health already observed for the name",
+  cases,
+  ([base, alarm, ship, n]) =>
+    Effect.gen(function* unavailableTraffic() {
+      yield* TestClock.setTime(legacyNow);
+
+      const { config, name, observe, seen } = yield* fixture(
+        base,
+        alarm,
+        ship,
+        n,
+        { ...legacyHealth, quietUnacked: n },
+        () => new Response(null, { status: 503 })
+      );
+
+      const rows = yield* observe(
+        collectWakeHealth(config, [liveReader(name)])
+      );
+
+      expect(rows).toMatchObject([
+        { health: { quietUnacked: n }, name, retired: false },
+      ]);
+      expect(rows?.[0]).not.toHaveProperty("lastTurnAt");
+      expect(seen.at(-1)).toMatch(/mailbox\.listTraffic$/u);
+    }),
+  options
+);
+
+it.effect.prop(
+  "an explicit sender does not fetch legacy fleet traffic even for an eligible live reader",
+  cases,
+  ([base, alarm, ship, n]) =>
+    Effect.gen(function* explicitSender() {
+      yield* TestClock.setTime(legacyNow);
+
+      const { config, name, observe, seen } = yield* fixture(
+        base,
+        alarm,
+        ship,
+        n,
+        legacyHealth,
+        () => new Response(null, { status: 500 })
+      );
+
+      const restricted = {
+        ...config,
+        alarm: {
+          ...config.alarm,
+          notify: { ...config.alarm.notify, sender: "operator" },
+        },
+      };
+
+      const rows = yield* observe(
+        collectWakeHealth(restricted, [liveReader(name)])
+      );
+
+      expect(rows).toMatchObject([{ health: { retired: false }, name }]);
       expect(seen).toHaveLength(1);
     }),
   options

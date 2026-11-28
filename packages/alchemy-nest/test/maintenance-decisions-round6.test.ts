@@ -5,6 +5,7 @@ import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
 import {
+  deliverMaintenance,
   ingestMaintenance,
   maintenanceStatusRows,
 } from "../../../stacks/nest/maintenance-inbox.ts";
@@ -41,21 +42,24 @@ const fixture = Effect.gen(function* maintenanceFixture() {
   const drop = (
     index: number,
     fields: Readonly<Record<string, string | number>> = {},
-    issued = now
+    issued = now,
+    format: (json: string) => string = (json) => json
   ) => {
     const key = id(issued, index);
 
     return fs.writeFileString(
       `${path}/${key}.json`,
-      JSON.stringify({
-        action: "start",
-        id: key,
-        instance: "fixture",
-        owner: "operator",
-        reason: "planned work",
-        until: stamp(now + hour),
-        ...fields,
-      }),
+      format(
+        JSON.stringify({
+          action: "start",
+          id: key,
+          instance: "fixture",
+          owner: "operator",
+          reason: "planned work",
+          until: stamp(now + hour),
+          ...fields,
+        })
+      ),
       { mode: 0o640 }
     );
   };
@@ -68,6 +72,62 @@ const fixture = Effect.gen(function* maintenanceFixture() {
     rows: maintenanceStatusRows(directory, now),
   };
 });
+
+const padBytes = (size: number) => (json: string) =>
+  `${json}${" ".repeat(size - new TextEncoder().encode(json).length)}`;
+
+it.effect.prop(
+  "the ingress limit admits exactly 4096 bytes, not 4096 UTF-16 code units",
+  [delta],
+  ([n]) =>
+    Effect.gen(function* exactWireLimit() {
+      const { drop, ingest, rows } = yield* fixture;
+
+      yield* drop(n, { reason: "🧪" }, now, padBytes(4096));
+      yield* drop(n + 1, { reason: "🧪" }, now, padBytes(4097));
+      yield* ingest;
+      expect((yield* rows).requests).toEqual([
+        expect.objectContaining({ decision: "applied", id: id(now, n) }),
+        expect.objectContaining({ decision: "refused", id: id(now, n + 1) }),
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  options
+);
+
+it.effect.prop(
+  "temporary preparation failure spends at most four slots and puts attempted notices behind untouched ones",
+  [delta],
+  ([n]) =>
+    Effect.gen(function* fairDelivery() {
+      const { config, drop, ingest } = yield* fixture;
+      const indexes = Array.from({ length: 8 }, (_unused, i) => n + i);
+
+      for (const index of indexes.toReversed()) {
+        yield* drop(index);
+      }
+
+      yield* ingest;
+      const attempted: string[] = [];
+
+      const deliver = deliverMaintenance(config.directory, {
+        prepare: (text) =>
+          Effect.sync(() => {
+            attempted.push(text);
+          }).pipe(Effect.andThen(Effect.fail("temporary fixture outage"))),
+        send: () => Effect.die("No receipt was prepared"),
+        unavailable: Effect.void,
+      });
+
+      yield* deliver;
+      expect(attempted).toHaveLength(4);
+      yield* TestClock.adjust(n);
+      yield* deliver;
+      expect(attempted.map((text) => text.slice(-54, -1))).toEqual(
+        indexes.map((index) => id(now, index))
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  options
+);
 
 it.effect.prop(
   "operator drops accept a deadline exactly four hours out, but cannot borrow extra time",

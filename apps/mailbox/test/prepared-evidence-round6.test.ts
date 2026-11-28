@@ -1,12 +1,14 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { Effect, FileSystem, Schema, Sink, Stream } from "effect";
+import { DateTime, Effect, FileSystem, Schema, Sink, Stream } from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
 import type { GithubBudget } from "../../../stacks/nest/ship-github-budget.ts";
 import { preparedEvidence } from "../../../stacks/nest/ship-prepared-evidence.ts";
+import { FleetError } from "../../../stacks/nest/stage-config.ts";
 
 const number = Schema.Int.check(
   Schema.isBetween({ maximum: 10_000, minimum: 1 })
@@ -69,6 +71,8 @@ const job = (hash: string) => ({
 });
 
 const reason = "Prepared ship evidence unavailable or malformed";
+
+const stamp = (time: number) => DateTime.formatIso(DateTime.makeUnsafe(time));
 
 const lists = (rows: string, pins: string) =>
   Effect.gen(function* readEligibility() {
@@ -190,6 +194,99 @@ it.effect.prop(
           HttpClient.make(() => Effect.die("No request allowed"))
         ).pipe(Effect.flip)
       ).toMatchObject({ reason: "GitHubRateLimited" });
+    })
+);
+
+it.effect.prop(
+  "persisting a charge precedes the HTTP request; a failed save cannot spend it remotely",
+  [number, Schema.Boolean],
+  ([n, failSave]) =>
+    Effect.gen(function* persistCharge() {
+      const trace: string[] = [];
+
+      const port = evidence(`/fixture/${n}`, {
+        charge: () => {
+          trace.push("charge");
+
+          return true;
+        },
+        save: Effect.sync(() => {
+          trace.push("save");
+        }).pipe(
+          Effect.andThen(
+            failSave
+              ? Effect.fail(new FleetError({ reason: "fixture save failed" }))
+              : Effect.void
+          )
+        ),
+      });
+
+      const result = yield* withHttp(
+        port.head,
+        http(() => {
+          trace.push("request");
+
+          return Response.json(ref(sha(n)));
+        })
+      ).pipe(Effect.isSuccess);
+
+      expect(result).toBe(!failSave);
+      expect(trace).toEqual(
+        failSave ? ["charge", "save"] : ["charge", "save", "request"]
+      );
+    })
+);
+
+it.effect.prop(
+  "the GitHub evidence cap counts UTF-8 bytes including trailing JSON whitespace",
+  [number],
+  ([n]) =>
+    Effect.gen(function* responseBound() {
+      const hash = sha(n);
+      const raw = JSON.stringify({ ...ref(hash), decoration: "🧪" });
+      const size = new TextEncoder().encode(raw).length;
+      const body = raw + " ".repeat(262_144 - size);
+
+      const read = (text: string) =>
+        withHttp(
+          evidence(`/fixture/${n}`).head,
+          http(() => new Response(text))
+        );
+
+      expect(yield* read(body)).toBe(hash);
+      expect(yield* read(`${body} `).pipe(Effect.flip)).toMatchObject({
+        reason: "Read-only evidence exceeded its byte limit",
+      });
+    }),
+  { arbitrary: { runs: 12 } }
+);
+
+it.effect.prop(
+  "a recently updated pending run remains overdue when it actually started thirty minutes ago",
+  [number, Schema.Boolean],
+  ([n, overdue]) =>
+    Effect.gen(function* pendingAge() {
+      const now = 1_800_000_000_000;
+      yield* TestClock.setTime(now);
+      const hash = sha(n);
+      const response = workflow(hash, n);
+
+      const rows = response.workflow_runs.map((run) => ({
+        ...run,
+        conclusion: null,
+        run_started_at: stamp(now - 1_800_000 + (overdue ? 0 : n)),
+        status: "in_progress",
+        updated_at: stamp(now - n),
+      }));
+
+      const result = yield* withHttp(
+        evidence(`/fixture/${n}`).fence(hash),
+        http(() => Response.json({ workflow_runs: rows }))
+      ).pipe(Effect.flip);
+
+      expect(result.reason).toBe(
+        overdue ? "ExactFencePendingOverdue" : "ExactFencePending"
+      );
     })
 );
 
