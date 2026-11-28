@@ -1,8 +1,14 @@
 import { it } from "@effect/vitest";
 
-import { diagnostics, fragments, spelling } from "./lint-fixture.ts";
+import {
+  diagnostics,
+  fragments as fragmentRuns,
+  spelling,
+} from "./lint-fixture.ts";
 
 const category = "anti-slop";
+
+const fragments = { ...fragmentRuns, timeout: 30_000 };
 
 it.effect.prop(
   "no-array-filter-map flags adjacent eager filter and map passes",

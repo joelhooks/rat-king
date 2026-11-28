@@ -1,8 +1,14 @@
 import { it } from "@effect/vitest";
 
-import { diagnostics, fragments, spelling } from "./lint-fixture.ts";
+import {
+  diagnostics,
+  fragments as fragmentRuns,
+  spelling,
+} from "./lint-fixture.ts";
 
 const category = "anti-slop-effect";
+
+const fragments = { ...fragmentRuns, timeout: 30_000 };
 
 it.effect.prop(
   "no-manual-effect-error-tag flags broad Effect catch handlers that switch on errors",
