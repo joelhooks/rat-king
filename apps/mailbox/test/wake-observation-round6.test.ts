@@ -1,0 +1,347 @@
+import { NodeServices } from "@effect/platform-node";
+import { it } from "@effect/vitest";
+import type * as NameHealth from "@rat-king/lexicon/mailbox.nameHealth";
+import { DateTime, Effect, FileSystem, Schema } from "effect";
+import { HttpClient, HttpClientResponse } from "effect/http";
+import { TestClock } from "effect/testing";
+import { expect } from "vitest";
+
+import {
+  document,
+  identity,
+} from "../../../packages/mailbox-client/test/identity.ts";
+import { LaunchdAlarmSettings } from "../../../stacks/nest/alarm-config.ts";
+import type { AlarmSettingsValue } from "../../../stacks/nest/alarm-config.ts";
+import {
+  collectDeskWakeHealth,
+  collectWakeHealth,
+} from "../../../stacks/nest/alarm-wake-collector.ts";
+import { ShipSettings } from "../../../stacks/nest/ship-config.ts";
+import { StageConfig } from "../../../stacks/nest/stage-config.ts";
+import type { StageConfigValue } from "../../../stacks/nest/stage-config.ts";
+import { SecretStore } from "../cli/secrets.ts";
+
+const health = { complete: true, quietUnacked: 0, retired: false };
+
+const fixture = Effect.fn("Test.wakeObservation")(function* wakeFixture(
+  base: StageConfigValue,
+  alarm: AlarmSettingsValue,
+  ship: typeof ShipSettings.Type,
+  n: number,
+  body: typeof NameHealth.Output.Encoded = health
+) {
+  const signer = yield* identity("did:web:operator.example.invalid");
+  const target = yield* identity("did:web:target.example.invalid");
+  const name = `target-${n}`;
+
+  const settings = {
+    didTemplate: "did:web:example.invalid:{agent}",
+    endpoint: "https://mailbox.example.invalid",
+    serviceDid: "did:web:service.example.invalid",
+  };
+
+  const entries = {
+    operator: { did: signer.did, document: yield* document(signer) },
+    [name]: { did: target.did, document: yield* document(target) },
+  };
+
+  const config = {
+    ...base,
+    alarm: {
+      ...alarm,
+      notify: {
+        config: "/fixture/config.json",
+        directory: "/fixture/directory.json",
+        secret: "fixture",
+      },
+      wakeOnMail: [],
+      wakeTargets: [],
+    },
+    runtime: {
+      ...base.runtime,
+      HOME: "/fixture",
+      RAT_KING_ENDPOINT: settings.endpoint,
+      RAT_KING_SERVICE_DID: settings.serviceDid,
+    },
+    ship,
+  };
+
+  delete config.alarm.wakeUnackedMinutes;
+  const seen: string[] = [];
+
+  const observe = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    effect.pipe(
+      Effect.provide(
+        FileSystem.layerNoop({
+          readFileString: (file) =>
+            Effect.succeed(
+              JSON.stringify(
+                file === "/fixture/directory.json" ? entries : settings
+              )
+            ),
+        })
+      ),
+      Effect.provideService(
+        HttpClient.HttpClient,
+        HttpClient.make((request) =>
+          Effect.sync(() => {
+            const url = new URL(request.url);
+            seen.push(url.pathname);
+            expect(url.searchParams.get("name")).toBe(name);
+
+            return HttpClientResponse.fromWeb(request, Response.json(body));
+          })
+        )
+      ),
+      Effect.provideService(
+        SecretStore,
+        SecretStore.of({
+          add: () => Effect.void,
+          exists: () => Effect.succeed(true),
+          lease: () => Effect.succeed(JSON.stringify(signer)),
+        })
+      ),
+      Effect.provide(NodeServices.layer)
+    );
+
+  return { config, name, observe, seen };
+});
+
+const delta = Schema.Int.check(Schema.isBetween({ maximum: 1000, minimum: 1 }));
+
+const cases: [
+  typeof StageConfig,
+  typeof LaunchdAlarmSettings,
+  typeof ShipSettings,
+  typeof delta,
+] = [StageConfig, LaunchdAlarmSettings, ShipSettings, delta];
+
+const iso = (time: number) => DateTime.formatIso(DateTime.makeUnsafe(time));
+
+const options = { arbitrary: { runs: 18 } };
+
+it.effect.prop(
+  "an observed empty registry is different from an unavailable registry",
+  [StageConfig],
+  ([base]) =>
+    Effect.gen(function* emptyObservation() {
+      const { alarm: _alarm, ...config } = base;
+
+      const noSecrets = Effect.provideService(
+        SecretStore,
+        SecretStore.of({
+          add: () => Effect.die("No writes"),
+          exists: () => Effect.die("No probes"),
+          lease: () => Effect.die("No leases"),
+        })
+      );
+
+      const noWork = Effect.provideService(
+        HttpClient.HttpClient,
+        HttpClient.make(() =>
+          Effect.die("Empty registry must not make requests")
+        )
+      );
+
+      expect(
+        yield* collectWakeHealth(config).pipe(
+          noSecrets,
+          noWork,
+          Effect.provide(NodeServices.layer)
+        )
+      ).toBeNull();
+      expect(
+        yield* collectWakeHealth(config, []).pipe(
+          noSecrets,
+          noWork,
+          Effect.provide(NodeServices.layer)
+        )
+      ).toEqual([]);
+    })
+);
+
+it.effect.prop(
+  "previous reader targets are observed even if this pass has no reader scan",
+  cases,
+  ([base, alarm, ship, n]) =>
+    Effect.gen(function* rememberedReader() {
+      const { config, name, observe, seen } = yield* fixture(
+        base,
+        alarm,
+        ship,
+        n
+      );
+
+      const previous = [{ name, owner: `owner-${n}` }];
+      expect(
+        yield* observe(collectWakeHealth(config, undefined, previous))
+      ).toMatchObject([{ name, owner: `owner-${n}`, retired: false }]);
+      expect(seen).toHaveLength(1);
+    }),
+  options
+);
+
+it.effect.prop(
+  "a configured reader's per-name policy survives collecting live health",
+  cases,
+  ([base, alarm, ship, n]) =>
+    Effect.gen(function* targetPolicy() {
+      const { config, name, observe } = yield* fixture(base, alarm, ship, n);
+      const policy = { name, owner: `owner-${n}`, unackedMinutes: n + 1 };
+      expect(
+        yield* observe(
+          collectWakeHealth({
+            ...config,
+            alarm: {
+              ...config.alarm,
+              wakeTargets: [policy],
+              wakeUnackedMinutes: n,
+            },
+          })
+        )
+      ).toMatchObject([
+        { ...policy, configured: true, defaultUnackedMinutes: n },
+      ]);
+    }),
+  options
+);
+
+it.effect.prop(
+  "an absent fleet wake threshold is not exported as a measured value",
+  cases,
+  ([base, alarm, ship, n]) =>
+    Effect.gen(function* missingThreshold() {
+      const { config, name, observe } = yield* fixture(base, alarm, ship, n);
+
+      const results = yield* observe(
+        collectWakeHealth(config, [{ name, owner: null }])
+      );
+
+      expect(results).toHaveLength(1);
+      expect(results?.[0]).not.toHaveProperty("defaultUnackedMinutes");
+    }),
+  options
+);
+
+it.effect.prop(
+  "malformed mailbox evidence stays unknown rather than claiming no pending mail or known retirement",
+  cases,
+  ([base, alarm, ship, n]) =>
+    Effect.gen(function* malformedHealth() {
+      const { config, name, observe } = yield* fixture(base, alarm, ship, n, {
+        ...health,
+        quietUnacked: -n,
+      });
+
+      expect(
+        yield* observe(collectWakeHealth(config, [{ name, owner: null }]))
+      ).toMatchObject([{ health: null, name, retired: null }]);
+    }),
+  options
+);
+
+it.effect.prop(
+  "known retirement is retained even in the absence of turn telemetry",
+  cases,
+  ([base, alarm, ship, n]) =>
+    Effect.gen(function* confirmedRetirement() {
+      const { config, name, observe } = yield* fixture(base, alarm, ship, n, {
+        ...health,
+        retired: true,
+      });
+
+      expect(
+        yield* observe(collectWakeHealth(config, [{ name, owner: null }]))
+      ).toMatchObject([{ name, retired: true }]);
+    }),
+  options
+);
+
+it.effect.prop(
+  "a projected last turn is usable without a legacy turn-health request",
+  cases,
+  ([base, alarm, ship, n]) =>
+    Effect.gen(function* projectedTurn() {
+      const now = 1_800_000_000_000;
+      const lastTurnAt = now - n;
+      yield* TestClock.setTime(now);
+
+      const { config, name, observe, seen } = yield* fixture(
+        base,
+        alarm,
+        ship,
+        n,
+        {
+          ...health,
+          lastTurnStartedAt: iso(lastTurnAt),
+          lease: {
+            expiresAt: iso(now + 60_000),
+            generation: 1,
+            holder: "fixture",
+          },
+          oldestWake: {
+            id: "2222222222222",
+            recordedAt: iso(now - 18_000_000),
+            sender: "did:web:operator.example.invalid",
+            woke: true,
+          },
+        }
+      );
+
+      expect(
+        yield* observe(
+          collectWakeHealth(config, [
+            { alive: true, name, owner: null, session: "fixture" },
+          ])
+        )
+      ).toMatchObject([{ lastTurnAt, name }]);
+      expect(seen).toHaveLength(1);
+    }),
+  options
+);
+
+it.effect.prop(
+  "desk collection emits one row and one request per unique opt-in name",
+  cases,
+  ([base, alarm, ship, n]) =>
+    Effect.gen(function* uniqueDeskNames() {
+      const { config, name, observe, seen } = yield* fixture(
+        base,
+        alarm,
+        ship,
+        n
+      );
+
+      const desks = [{ name }, { name }];
+      expect(
+        yield* observe(
+          collectDeskWakeHealth({
+            ...config,
+            alarm: { ...config.alarm, wakeOnMail: desks },
+          })
+        )
+      ).toMatchObject([{ name }]);
+      expect(seen).toHaveLength(1);
+    }),
+  options
+);
+
+it.effect.prop(
+  "an explicitly opted-in but unresolved desk remains an unknown row without an HTTP request",
+  cases,
+  ([base, alarm, ship, n]) =>
+    Effect.gen(function* unresolvedDesk() {
+      const { config, observe, seen } = yield* fixture(base, alarm, ship, n);
+      const name = `missing-${n}`;
+      expect(
+        yield* observe(
+          collectDeskWakeHealth({
+            ...config,
+            alarm: { ...config.alarm, wakeOnMail: [{ name }] },
+          })
+        )
+      ).toEqual([{ health: null, name }]);
+      expect(seen).toEqual([]);
+    }),
+  options
+);
