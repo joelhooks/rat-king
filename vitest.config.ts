@@ -5,6 +5,17 @@ export default defineConfig({
     maxWorkers: 2,
     projects: [
       {
+        extends: false,
+        test: {
+          include: ["tools/oxlint/test/**/*.test.ts"],
+          name: "oxlint-rules",
+        },
+      },
+      {
+        extends: "stacks/pds/vitest.config.ts",
+        test: { name: "pds-unit" },
+      },
+      {
         extends: "tools/grokbox/vitest.config.ts",
         test: { name: "grokbox" },
       },
