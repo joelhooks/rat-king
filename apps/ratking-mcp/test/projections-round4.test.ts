@@ -120,6 +120,34 @@ it.prop(
 );
 
 it.prop(
+  "typed inbox records preserve their nested JSON instead of falling back to text fields",
+  [Schema.Json, count],
+  ([detail, n]) => {
+    const item = textEntry(n);
+    const record = { $type: "sh.example.fixture", detail };
+
+    const projected = entry({
+      ...item,
+      received: {
+        did: item.received.did,
+        from: item.received.from,
+        id: item.received.id,
+        record,
+        replyTo: item.received.replyTo,
+        verified: item.received.verified,
+      },
+    });
+
+    expect(projected).toMatchObject({
+      kind: "record",
+      recordJson: JSON.stringify(record),
+      seq: n,
+    });
+    expect(projected).not.toHaveProperty("body");
+  }
+);
+
+it.prop(
   "a typed fault prefers the external code over the internal tag",
   [count],
   ([n]) => {
