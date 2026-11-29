@@ -10,6 +10,12 @@ export const EXCHANGE_MS = 30_000;
 
 export const DETAIL_MAX_BYTES = 300;
 
+export const OUTAGE_MS = 60_000;
+
+export const RECONNECT_MS = 30_000;
+
+export const HEAP_GROWTH_LIMIT_BYTES = 50 * 1024 * 1024;
+
 export const ProofClass = Schema.Literals([
   "build",
   "proof",
@@ -24,6 +30,7 @@ export const ProofStep = Schema.Literals([
   "mint",
   "lease",
   "exchange",
+  "outage",
   "release",
   "retire",
   "cleanup",
@@ -48,6 +55,7 @@ export class ProofSteps extends Context.Service<
     readonly mint: Effect.Effect<void, StepFailed>;
     readonly lease: Effect.Effect<void, StepFailed>;
     readonly exchange: Effect.Effect<void, StepFailed>;
+    readonly outage: Effect.Effect<void, StepFailed>;
     readonly release: Effect.Effect<void, StepFailed>;
     readonly retire: Effect.Effect<void, StepFailed>;
   }
@@ -89,7 +97,7 @@ export const proofMachine = createMachine({
       on: { FAIL: { target: "failed" }, OK: { target: "failed" } },
     },
     exchange: {
-      on: { FAIL: { target: "cleanup" }, OK: { target: "release" } },
+      on: { FAIL: { target: "cleanup" }, OK: { target: "outage" } },
     },
     failed: { type: "final" },
     health: { on: { FAIL: { target: "failed" }, OK: { target: "mint" } } },
@@ -104,6 +112,9 @@ export const proofMachine = createMachine({
       on: { FAIL: { target: "cleanup" }, OK: { target: "exchange" } },
     },
     mint: { on: { FAIL: { target: "cleanup" }, OK: { target: "lease" } } },
+    outage: {
+      on: { FAIL: { target: "cleanup" }, OK: { target: "release" } },
+    },
     passed: { type: "final" },
     release: {
       on: { FAIL: { target: "cleanup" }, OK: { target: "retire" } },
@@ -140,9 +151,34 @@ const recheckable: ReadonlySet<ProofStepValue> = new Set([
   "mint",
   "lease",
   "exchange",
+  "outage",
   "release",
   "retire",
 ]);
+
+export const budgetFor = (mode: ProofModeValue) =>
+  mode === "full"
+    ? PROOF_BUDGET_MS + OUTAGE_MS + RECONNECT_MS
+    : PROOF_BUDGET_MS;
+
+export interface HeapSamples {
+  readonly after: number;
+  readonly mid: number;
+  readonly start: number;
+}
+
+const mebibytes = (bytes: number) => Math.round(bytes / 1_048_576);
+
+export const outageFailure = (
+  samples: HeapSamples,
+  limit: number = HEAP_GROWTH_LIMIT_BYTES
+): string | undefined => {
+  const growth = samples.after - samples.start;
+
+  return growth > limit
+    ? `retained heap grew ${mebibytes(growth)} MiB across a ${OUTAGE_MS / 1000} s mailbox outage (start ${mebibytes(samples.start)}, mid ${mebibytes(samples.mid)}, after ${mebibytes(samples.after)} MiB; limit ${mebibytes(limit)})`
+    : undefined;
+};
 
 const actionsOf = (
   steps: typeof ProofSteps.Service
@@ -153,13 +189,14 @@ const actionsOf = (
   import: steps.importGraphs,
   lease: steps.lease,
   mint: steps.mint,
+  outage: steps.outage,
   release: steps.release,
   retire: steps.retire,
 });
 
 export const runProof = Effect.fn("ClientProof.run")(function* runProof(
   mode: ProofModeValue,
-  budget: number = PROOF_BUDGET_MS
+  budget: number = budgetFor(mode)
 ) {
   const steps = yield* ProofSteps;
   const actions = actionsOf(steps);

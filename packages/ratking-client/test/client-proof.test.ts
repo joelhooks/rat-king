@@ -7,7 +7,9 @@ import {
   CLEANUP_GRACE_MS,
   clipDetail,
   DETAIL_MAX_BYTES,
-  PROOF_BUDGET_MS,
+  budgetFor,
+  HEAP_GROWTH_LIMIT_BYTES,
+  outageFailure,
   ProofMode,
   ProofSteps,
   runProof,
@@ -26,6 +28,7 @@ const Plan = Schema.Struct({
     "mint",
     "lease",
     "exchange",
+    "outage",
     "release",
     "retire",
   ]),
@@ -49,6 +52,7 @@ type Called =
   | "mint"
   | "lease"
   | "exchange"
+  | "outage"
   | "release"
   | "retire";
 
@@ -84,6 +88,7 @@ const fakeSteps = (plan: PlanValue, calls: Called[]) => {
       importGraphs: step("import", () => outcomeOf(plan, "import")),
       lease: step("lease", () => outcomeOf(plan, "lease")),
       mint: step("mint", () => outcomeOf(plan, "mint")),
+      outage: step("outage", () => outcomeOf(plan, "outage")),
       release: step("release", () => outcomeOf(plan, "release")),
       retire: step("retire", () => outcomeOf(plan, "retire")),
     })
@@ -94,6 +99,7 @@ const order: readonly Exclude<Called, "health">[] = [
   "mint",
   "lease",
   "exchange",
+  "outage",
   "release",
   "retire",
 ];
@@ -102,6 +108,7 @@ const cleaned = new Set<ProofStepValue>([
   "mint",
   "lease",
   "exchange",
+  "outage",
   "release",
 ]);
 
@@ -195,7 +202,7 @@ describe("client-proof step machine", () => {
   );
 
   it.effect(
-    "a step that hangs fails at the 90 s budget and cleanup still runs, bounded by its own grace",
+    "a step that hangs fails at the full budget and cleanup still runs, bounded by its own grace",
     () =>
       Effect.gen(function* budget() {
         const calls: string[] = [];
@@ -208,6 +215,7 @@ describe("client-proof step machine", () => {
             importGraphs: Effect.void,
             lease: Effect.void,
             mint: Effect.void,
+            outage: Effect.void,
             release: Effect.void,
             retire: Effect.sync(() => {
               calls.push("retire");
@@ -220,7 +228,7 @@ describe("client-proof step machine", () => {
           Effect.forkChild
         );
 
-        yield* TestClock.adjust(PROOF_BUDGET_MS);
+        yield* TestClock.adjust(budgetFor("full"));
         yield* TestClock.adjust(CLEANUP_GRACE_MS);
 
         const verdict = yield* Fiber.join(fiber);
@@ -228,15 +236,29 @@ describe("client-proof step machine", () => {
         expect(verdict.verdict).toBe("fail");
         expect(verdict.failure).toMatchObject({
           class: "proof",
-          detail: "90 s proof budget exceeded",
+          detail: "180 s proof budget exceeded",
           step: "exchange",
         });
         expect(calls).toEqual(["retire"]);
         expect(verdict.cleanup).toEqual({
-          detail: "90 s proof budget exceeded",
+          detail: "180 s proof budget exceeded",
           ok: false,
         });
       })
+  );
+
+  it.prop(
+    "the outage check fails exactly when heap retained after reconnect grows past the limit",
+    [
+      Schema.Int.check(Schema.isBetween({ maximum: 4e9, minimum: 0 })),
+      Schema.Int.check(Schema.isBetween({ maximum: 4e9, minimum: 0 })),
+      Schema.Int.check(Schema.isBetween({ maximum: 2e8, minimum: -2e8 })),
+    ],
+    ([start, mid, growth]) => {
+      const failed = outageFailure({ after: start + growth, mid, start });
+
+      expect(failed === undefined).toBe(growth <= HEAP_GROWTH_LIMIT_BYTES);
+    }
   );
 
   it.prop(

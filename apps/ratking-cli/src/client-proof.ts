@@ -1,4 +1,8 @@
+import { createConnection, createServer } from "node:net";
+import type { Socket } from "node:net";
 import { hostname } from "node:os";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 
 /* oxlint-disable typescript/promise-function-async -- The import smoke must load module graphs by runtime path; a dynamic import is a Promise. */
 import { NodeServices } from "@effect/platform-node";
@@ -6,7 +10,10 @@ import * as Defs from "@rat-king/lexicon/defs";
 import { ownIdentity, prepare } from "@rat-king/mailbox-client";
 import {
   EXCHANGE_MS,
+  OUTAGE_MS,
+  outageFailure,
   ProofSteps,
+  RECONNECT_MS,
   runProof,
   StepFailed,
 } from "@rat-king/ratking-client/client-proof";
@@ -34,11 +41,13 @@ import {
   secretStoreLayer,
 } from "@rat-king/ratking-client/secrets";
 import {
+  Clock,
   ConfigProvider,
   Context,
   Deferred,
   Effect,
   Exit,
+  Fiber,
   FileSystem,
   Layer,
   Logger,
@@ -104,8 +113,21 @@ export interface ProofContext {
   readonly tree: string;
 }
 
+export type OutageReport =
+  | { readonly skipped: string }
+  | {
+      readonly afterMiB: number;
+      readonly growthMiB: number;
+      readonly midMiB: number;
+      readonly ms: number;
+      readonly reconnectMs: number;
+      readonly retries: number;
+      readonly startMiB: number;
+    };
+
 export interface Observed {
   mailbox?: string;
+  outage?: OutageReport;
 }
 
 const failure = (kind: ProofClassValue, detail: string) =>
@@ -138,11 +160,19 @@ const isolatedSettings = Layer.effect(
       prefix: "rat-king-client-proof-",
     });
 
-    return Settings.of({
-      ...loaded,
-      directory: path.join(state, "directory.json"),
-      state,
-    });
+    const directory = path.join(state, "directory.json");
+
+    const hostDirectory = yield* fs
+      .readFileString(loaded.directory)
+      .pipe(Effect.option);
+
+    if (Option.isSome(hostDirectory)) {
+      yield* fs.writeFileString(directory, hostDirectory.value, {
+        mode: 0o600,
+      });
+    }
+
+    return Settings.of({ ...loaded, directory, state });
   })
 );
 
@@ -205,6 +235,109 @@ const until = <A>(
     )
   );
 
+export interface OutageProxy {
+  readonly refuse: Effect.Effect<void>;
+  readonly restore: Effect.Effect<void, StepFailed>;
+  readonly url: string;
+}
+
+export const outageProxy = (target: URL) =>
+  Effect.acquireRelease(
+    Effect.callback<
+      {
+        readonly port: number;
+        readonly server: ReturnType<typeof createServer>;
+        readonly sockets: Set<Socket>;
+      },
+      StepFailed
+    >((resume) => {
+      const sockets = new Set<Socket>();
+
+      const server = createServer((client) => {
+        const upstream = createConnection({
+          host: target.hostname,
+          port: Number(target.port) || 80,
+        });
+
+        const drop = () => {
+          client.destroy();
+          upstream.destroy();
+          sockets.delete(client);
+          sockets.delete(upstream);
+        };
+
+        sockets.add(client);
+        sockets.add(upstream);
+        client.on("error", drop).on("close", drop).pipe(upstream);
+        upstream.on("error", drop).on("close", drop).pipe(client);
+      });
+
+      server.once("error", (error) => {
+        resume(Effect.fail(failure("proof", `outage proxy: ${error.message}`)));
+      });
+
+      server.listen(0, "127.0.0.1", () => {
+        const address = server.address();
+
+        resume(
+          Predicate.hasProperty(address, "port") &&
+            Predicate.isNumber(address.port)
+            ? Effect.succeed({ port: address.port, server, sockets })
+            : Effect.fail(failure("proof", "outage proxy has no port"))
+        );
+      });
+    }),
+    ({ server, sockets }) =>
+      Effect.sync(() => {
+        for (const socket of sockets) {
+          socket.destroy();
+        }
+
+        server.close();
+      })
+  ).pipe(
+    Effect.map(({ port, server, sockets }): OutageProxy => ({
+      refuse: Effect.callback((resume) => {
+        server.close(() => {
+          resume(Effect.void);
+        });
+
+        for (const socket of sockets) {
+          socket.destroy();
+        }
+      }),
+      restore: Effect.callback((resume) => {
+        server.once("error", (error) => {
+          resume(
+            Effect.fail(
+              failure("proof", `outage proxy restore: ${error.message}`)
+            )
+          );
+        });
+
+        server.listen(port, "127.0.0.1", () => {
+          resume(Effect.void);
+        });
+      }),
+      url: `http://127.0.0.1:${port}`,
+    }))
+  );
+
+type Collector = () => void;
+
+const isCollector = (value: unknown): value is Collector =>
+  Predicate.isFunction(value);
+
+const garbageCollector = Effect.sync(() => {
+  setFlagsFromString("--expose-gc");
+
+  const collector: unknown = globalThis.gc ?? runInNewContext("gc");
+
+  return isCollector(collector) ? collector : undefined;
+});
+
+const mebibytes = (bytes: number) => Math.round(bytes / 1_048_576);
+
 interface Received {
   readonly encrypted: boolean;
   readonly id: string;
@@ -221,6 +354,7 @@ export const liveProofSteps = (context: ProofContext, observed: Observed) =>
       const minted: string[] = [];
       const received = yield* Deferred.make<Received>();
       let reader: Scope.Closeable | undefined;
+      let proxy: OutageProxy | undefined;
 
       const services = yield* Effect.cached(
         Layer.buildWithScope(proofBase, lifetime).pipe(
@@ -237,7 +371,35 @@ export const liveProofSteps = (context: ProofContext, observed: Observed) =>
         Effect.mapError(proofFailure("client"))
       );
 
-      const receiver = yield* Effect.cached(client);
+      const receiver = yield* Effect.cached(
+        Effect.gen(function* behindProxy() {
+          const base = yield* services;
+          const settings = Context.get(base, Settings);
+          const target = new URL(settings.endpoint);
+
+          if (target.protocol === "http:") {
+            proxy = yield* outageProxy(target).pipe(Scope.provide(lifetime));
+          }
+
+          return yield* Layer.buildWithScope(
+            Layer.fresh(ratKingLayer),
+            lifetime
+          ).pipe(
+            Effect.provide(
+              Context.add(
+                base,
+                Settings,
+                Settings.of({
+                  ...settings,
+                  endpoint: proxy?.url ?? settings.endpoint,
+                })
+              )
+            ),
+            Effect.mapError(proofFailure("client"))
+          );
+        })
+      );
+
       const sender = yield* Effect.cached(client);
 
       const deliver: Deliver = (inbound, _settled, ack) =>
@@ -431,6 +593,124 @@ export const liveProofSteps = (context: ProofContext, observed: Observed) =>
         );
       });
 
+      const outage = Effect.gen(function* outage() {
+        const offline = proxy;
+
+        if (offline === undefined) {
+          observed.outage = { skipped: "mailbox endpoint is not plain http" };
+
+          return yield* Effect.void;
+        }
+
+        const own = yield* receiver;
+        const ratking = Context.get(own, RatKing);
+        const inbox = Context.get(own, Inbox);
+        const collect = yield* garbageCollector;
+
+        if (collect === undefined) {
+          return yield* failure(
+            "proof",
+            "gc is unavailable, so retained heap cannot be measured"
+          );
+        }
+
+        const heap = Effect.sync(() => {
+          collect();
+          collect();
+
+          return process.memoryUsage().heapUsed;
+        });
+
+        let left = false;
+        let retries = 0;
+
+        const watcher = yield* ratking.status.pipe(
+          Effect.tap(({ reader: state }) =>
+            Effect.sync(() => {
+              if (!Predicate.isTagged(state, "Live")) {
+                left = true;
+              }
+
+              if (Predicate.isTagged(state, "Retrying")) {
+                retries = Math.max(retries, state.attempt);
+              }
+            })
+          ),
+          Effect.andThen(Effect.sleep("250 millis")),
+          Effect.forever,
+          Effect.forkChild
+        );
+
+        const start = yield* heap;
+        const began = yield* Clock.currentTimeMillis;
+
+        yield* offline.refuse;
+        yield* Effect.sleep(OUTAGE_MS / 2);
+
+        const mid = yield* heap;
+
+        yield* Effect.sleep(OUTAGE_MS / 2);
+        yield* offline.restore;
+
+        const restored = yield* Clock.currentTimeMillis;
+
+        yield* until(
+          Effect.all([ratking.status, inbox.holder]).pipe(
+            Effect.mapError(proofFailure("reconnect peek")),
+            Effect.map(([status, holder]) =>
+              Option.liftPredicate(
+                Predicate.isTagged(status.reader, "Live") &&
+                  Option.exists(
+                    holder,
+                    (current) => current.live && current.session === session
+                  ),
+                Boolean
+              )
+            )
+          )
+        ).pipe(
+          Effect.timeoutOrElse({
+            duration: RECONNECT_MS,
+            orElse: () =>
+              Effect.fail(
+                failure(
+                  "proof",
+                  `reader did not reconnect within ${RECONNECT_MS / 1000} s of the mailbox returning`
+                )
+              ),
+          })
+        );
+
+        const reconnected = yield* Clock.currentTimeMillis;
+
+        yield* Fiber.interrupt(watcher);
+
+        const after = yield* heap;
+
+        observed.outage = {
+          afterMiB: mebibytes(after),
+          growthMiB: mebibytes(after - start),
+          midMiB: mebibytes(mid),
+          ms: reconnected - began,
+          reconnectMs: reconnected - restored,
+          retries,
+          startMiB: mebibytes(start),
+        };
+
+        if (!left) {
+          return yield* failure(
+            "proof",
+            `reader never left Live during a ${OUTAGE_MS / 1000} s mailbox outage`
+          );
+        }
+
+        const leaked = outageFailure({ after, mid, start });
+
+        return leaked === undefined
+          ? yield* Effect.void
+          : yield* failure("proof", leaked);
+      });
+
       const release = Effect.gen(function* release() {
         const inbox = Context.get(yield* receiver, Inbox);
 
@@ -510,6 +790,7 @@ export const liveProofSteps = (context: ProofContext, observed: Observed) =>
         importGraphs,
         lease,
         mint,
+        outage,
         release,
         retire,
       });
@@ -560,6 +841,10 @@ export const proveClient = Effect.fn("ClientProof.prove")(function* proveClient(
 
   if (observed.mailbox !== undefined) {
     Object.assign(receipt, { mailbox: observed.mailbox });
+  }
+
+  if (observed.outage !== undefined) {
+    Object.assign(receipt, { outage: observed.outage });
   }
 
   if (mode === "full") {
