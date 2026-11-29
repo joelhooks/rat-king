@@ -43,6 +43,8 @@ const ResolvedBody = Schema.fromJsonString(
 const world = Effect.fn("Test.cutoverWorld")(function* cutoverWorld(options: {
   readonly views?: string;
   readonly issuerBound?: boolean;
+  readonly failBootstrap?: boolean;
+  readonly marker?: boolean;
 }) {
   const db = yield* testStoreFor(host);
   const store = issuerStore(db.sql);
@@ -63,10 +65,16 @@ const world = Effect.fn("Test.cutoverWorld")(function* cutoverWorld(options: {
       Effect.provide(store)
     );
 
+  if (options.marker === true) {
+    yield* inStore((tx) => tx.directoryBootstrap("projected"));
+  }
+
   const issuer = {
     getByName: () => ({
       directoryBootstrap: (flags?: string) =>
-        run(inStore((tx) => tx.directoryBootstrap(directoryMode(flags)))),
+        options.failBootstrap === true
+          ? Promise.reject(new Error("issuer down"))
+          : run(inStore((tx) => tx.directoryBootstrap(directoryMode(flags)))),
       directoryDocument: (did: string) => {
         calls.issuer.push(did);
 
@@ -187,17 +195,61 @@ const keyed = (name: string) =>
   identity(nameDid(didTemplate, name)).pipe(Effect.flatMap(publicDocumentOf));
 
 it.effect.prop(
-  "after cutover an unregistered bearer-token signer is refused 401 NotRegistered after one issuer lookup and no mailbox wake",
-  [Arbitrary.schema(AgentName)],
-  ([name]) =>
+  "after cutover, by flag or durable marker, an unregistered bearer-token signer is refused 401 NotRegistered after one issuer lookup and no mailbox wake",
+  [Arbitrary.schema(AgentName), Schema.Literals(["flag", "marker"])],
+  ([name, cutover]) =>
     Effect.gen(function* unregisteredSigner() {
-      const { calls, signer } = yield* world({ views: "names" });
+      const { calls, signer } = yield* world(
+        cutover === "flag" ? { views: "names" } : { marker: true }
+      );
+
       const did = nameDid(didTemplate, name);
       const refusal = yield* signer(did).pipe(Effect.flip);
 
       expect(refusal.error).toBe("NotRegistered");
       expect(refusal.status).toBe(401);
       expect(calls.issuer).toEqual([did]);
+      expect(calls.mailbox).toEqual([]);
+    }).pipe(Effect.scoped)
+);
+
+it.effect.prop(
+  "with the flag unset a failed Issuer cutover check falls back to one mailbox lookup and the signer authenticates",
+  [Arbitrary.schema(AgentName)],
+  ([name]) =>
+    Effect.gen(function* failOpen() {
+      const { calls, mailboxDocuments, signer } = yield* world({
+        failBootstrap: true,
+      });
+
+      const document = yield* keyed(name);
+
+      mailboxDocuments.set(document.id, JSON.stringify(document));
+      yield* signer(document.id);
+
+      expect(calls.issuer).toEqual([]);
+      expect(calls.mailbox).toEqual([document.id]);
+    }).pipe(Effect.scoped)
+);
+
+it.effect.prop(
+  "with the flag set a failed Issuer cutover check refuses 503 and wakes no mailbox",
+  [Arbitrary.schema(AgentName)],
+  ([name]) =>
+    Effect.gen(function* failClosed() {
+      const { calls, mailboxDocuments, signer } = yield* world({
+        failBootstrap: true,
+        views: "names",
+      });
+
+      const document = yield* keyed(name);
+
+      mailboxDocuments.set(document.id, JSON.stringify(document));
+
+      const refusal = yield* signer(document.id).pipe(Effect.flip);
+
+      expect(refusal.error).toBe("MailboxUnavailable");
+      expect(refusal.status).toBe(503);
       expect(calls.mailbox).toEqual([]);
     }).pipe(Effect.scoped)
 );

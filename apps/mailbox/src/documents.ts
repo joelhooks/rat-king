@@ -85,10 +85,30 @@ export const lookupPeerDocument = Effect.fn("Directory.lookup")(
   }
 );
 
+interface DirectoryLookup {
+  readonly directoryBootstrap: (configured?: string) => Promise<boolean>;
+  readonly directoryDocument: (did: string) => Promise<string | undefined>;
+}
+
+const registeredIn = (
+  directory: DirectoryLookup,
+  did: string,
+  status: number
+) =>
+  Effect.tryPromise({
+    catch: () => failure("MailboxUnavailable", 503),
+    try: () => directory.directoryDocument(did),
+  }).pipe(
+    Effect.flatMap((known) =>
+      Option.isSome(Option.fromNullishOr(known))
+        ? Effect.void
+        : Effect.fail(failure("NotRegistered", status))
+    )
+  );
+
 const requireRegistration = (
   env: Pick<DocumentBindings, "ISSUER" | "NAME_STATE_VIEWS">,
-  peer: string,
-  status = 404
+  peer: string
 ) =>
   Effect.fromNullishOr(env.ISSUER?.getByName(issuerInstance)).pipe(
     Effect.mapError(() => failure("MailboxUnavailable", 503)),
@@ -98,31 +118,44 @@ const requireRegistration = (
         try: () => directory.directoryBootstrap(env.NAME_STATE_VIEWS),
       }).pipe(
         Effect.flatMap((bootstrap) =>
-          bootstrap
-            ? Effect.void
-            : Effect.tryPromise({
-                catch: () => failure("MailboxUnavailable", 503),
-                try: () => directory.directoryDocument(peer),
-              }).pipe(
-                Effect.flatMap((known) =>
-                  Option.isSome(Option.fromNullishOr(known))
-                    ? Effect.void
-                    : Effect.fail(failure("NotRegistered", status))
-                )
-              )
+          bootstrap ? Effect.void : registeredIn(directory, peer, 404)
         )
       )
     )
   );
 
-export const requireSigner = (
-  env: Pick<DocumentBindings, "ISSUER" | "NAME_STATE_VIEWS">,
-  signer: string
-) =>
-  env.ISSUER === undefined &&
-  directoryMode(env.NAME_STATE_VIEWS) === "bootstrap"
-    ? Effect.void
-    : requireRegistration(env, signer, 401);
+export const requireSigner = Effect.fn("DidResolver.requireSigner")(
+  function* requireSigner(
+    env: Pick<DocumentBindings, "ISSUER" | "NAME_STATE_VIEWS">,
+    signer: string
+  ) {
+    const flagged = directoryMode(env.NAME_STATE_VIEWS) !== "bootstrap";
+    const directory = env.ISSUER?.getByName(issuerInstance);
+
+    if (directory === undefined) {
+      return yield* flagged
+        ? Effect.fail(failure("MailboxUnavailable", 503))
+        : Effect.void;
+    }
+
+    const bootstrap = yield* Effect.tryPromise({
+      catch: () => failure("MailboxUnavailable", 503),
+      try: () => directory.directoryBootstrap(env.NAME_STATE_VIEWS),
+    }).pipe(
+      Effect.catchIf(
+        () => !flagged,
+        () =>
+          Effect.logWarning(
+            "Signer lookup fell back to the Mailbox: the Issuer cutover check failed before cutover"
+          ).pipe(Effect.annotateLogs({ signer }), Effect.as(true))
+      )
+    );
+
+    return yield* bootstrap
+      ? Effect.void
+      : registeredIn(directory, signer, 401);
+  }
+);
 
 export const peerDocument = (
   env: Pick<
@@ -165,10 +198,7 @@ interface DocumentBindings extends Pick<
     };
   };
   readonly ISSUER?: {
-    readonly getByName: (name: string) => {
-      readonly directoryBootstrap: (configured?: string) => Promise<boolean>;
-      readonly directoryDocument: (did: string) => Promise<string | undefined>;
-    };
+    readonly getByName: (name: string) => DirectoryLookup;
   };
 }
 

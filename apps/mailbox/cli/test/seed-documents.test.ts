@@ -273,7 +273,7 @@ it.effect.prop(
 );
 
 it.effect.prop(
-  "a dry run writes nothing and reports the same counts the real run then acts on",
+  "a dry run writes nothing and reports the same counts and conflict names the real run then acts on",
   [Rows],
   ([rows]) =>
     Effect.gen(function* dryRun() {
@@ -284,9 +284,9 @@ it.effect.prop(
 
       const real = yield* run(false);
 
-      expect(dry).not.toHaveProperty("conflictNames");
       expect(dry).toMatchObject({
         alreadyPresent: real.alreadyPresent,
+        conflictNames: real.conflictNames,
         conflicts: real.conflicts,
         dryRun: true,
         missing: real.seeded,

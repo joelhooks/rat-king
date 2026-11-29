@@ -73,9 +73,9 @@ node /tmp/mailbox.mjs seed-documents --snapshot ./snapshot-dir
 
 Run this before directory cutover. `--snapshot` is a bundle written by `ratking snapshot --out`. The command reads `names.json` and `retired.json` and refuses either file if it contains a private JWK field (`d`) anywhere. It keeps live names only: those not marked `retired` and not listed in `retired.json`. It asks the Issuer which of their DIDs already have directory documents through the operator-only `admin.getDirectoryDocuments`, 100 DIDs per call, and wakes no Mailbox. Missing documents go through `admin.seedNameState` as document-only rows, at most 100 per batch, and no standing is written. When the Issuer holds a different document for a DID, the command lists its names under `conflictNames` and never overwrites it.
 
-The command prints one JSON receipt with `runId`, `snapshot`, `totals` (`names`, `retired`, `dids`), `missing`, `alreadyPresent`, `conflicts` and `seeded`. `--dry-run` reports counts only and writes nothing. A rerun over the same snapshot seeds 0. If a batch fails, the error says how many documents were seeded before it, and rerunning is safe.
+The command prints one JSON receipt with `runId`, `snapshot`, `totals` (`names`, `retired`, `dids`), `missing`, `alreadyPresent`, `conflicts` and `seeded`. `--dry-run` writes nothing; it prints the same counts and `conflictNames`, so conflicts can be decided before any write. A rerun over the same snapshot seeds 0. If a batch fails, the error says how many documents were seeded before it, and rerunning is safe.
 
-After cutover, a bearer token whose `iss` has no Issuer document is refused with 401 `NotRegistered` before any Mailbox is woken, and `getPeerDocument` refuses an unregistered DID with 404 `NotRegistered`. Before cutover, both paths still fall back to the caller's Mailbox.
+After cutover, a bearer token whose `iss` has no Issuer document is refused with 401 `NotRegistered` before any Mailbox is woken, and `getPeerDocument` refuses an unregistered DID with 404 `NotRegistered`. After cutover an Issuer failure on the signer path is 503 with no wake. Before cutover, both paths still fall back to the caller's Mailbox; on the signer path that includes a failed or unbound Issuer, which logs a warning instead of refusing.
 
 ## Roles
 

@@ -188,8 +188,11 @@ export const seedDocuments = Effect.fn("SeedDocuments.run")(
       retired: plan.retired,
     };
 
+    const conflictNames = conflicts.flatMap(({ names }) => names).toSorted();
+
     if (input.dryRun) {
       return {
+        conflictNames,
         dryRun: true,
         runId: input.runId,
         snapshot: plan.snapshot,
@@ -219,7 +222,7 @@ export const seedDocuments = Effect.fn("SeedDocuments.run")(
       snapshot: plan.snapshot,
       totals,
       ...counts,
-      conflictNames: conflicts.flatMap(({ names }) => names).toSorted(),
+      conflictNames,
       seeded: missing.length,
     };
   }
