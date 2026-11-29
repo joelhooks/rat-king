@@ -1,5 +1,5 @@
 import { it } from "@effect/vitest";
-import { Effect, Fiber, Layer, Schema } from "effect";
+import { Deferred, Effect, Fiber, Layer, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import { describe, expect } from "vitest";
 
@@ -12,15 +12,20 @@ import {
   outageFailure,
   ProofMode,
   ProofSteps,
+  RECHECK_MS,
   runProof,
   StepFailed,
 } from "../src/client-proof.ts";
-import type { ProofClassValue, ProofStepValue } from "../src/client-proof.ts";
+import type {
+  ProofClassValue,
+  ProofStepValue,
+  ProofTrace,
+} from "../src/client-proof.ts";
 
-type OutcomeValue = "ok" | ProofClassValue;
+type OutcomeValue = "ok" | "defect" | ProofClassValue;
 
 const Plan = Schema.Struct({
-  cleanup: Schema.Literals(["ok", "proof"]),
+  cleanup: Schema.Literals(["ok", "proof", "defect"]),
   failAt: Schema.Literals([
     "none",
     "import",
@@ -32,7 +37,7 @@ const Plan = Schema.Struct({
     "release",
     "retire",
   ]),
-  kind: Schema.Literals(["proof", "build", "mailbox-unavailable"]),
+  kind: Schema.Literals(["proof", "build", "mailbox-unavailable", "defect"]),
   recheck: Schema.Literals(["up", "down"]),
 });
 
@@ -64,6 +69,10 @@ const fakeSteps = (plan: PlanValue, calls: Called[]) => {
       calls.push(name);
 
       const result = outcome();
+
+      if (result === "defect") {
+        return Effect.die(new Error(`${name} threw`));
+      }
 
       return result === "ok"
         ? Effect.void
@@ -139,9 +148,9 @@ const expected = (plan: PlanValue, mode: typeof ProofMode.Type): Expected => {
       continue;
     }
 
-    let kind: ProofClassValue = outcome;
+    let kind: ProofClassValue = outcome === "defect" ? "proof" : outcome;
 
-    if (outcome === "proof" && step !== "import" && step !== "health") {
+    if (kind === "proof" && step !== "import" && step !== "health") {
       calls.push("health");
 
       if (plan.recheck === "down") {
@@ -169,7 +178,7 @@ const expected = (plan: PlanValue, mode: typeof ProofMode.Type): Expected => {
 
 describe("client-proof step machine", () => {
   it.effect.prop(
-    "runs steps in order, stops at the first failure, retires minted names once, and classes the failure",
+    "runs steps in order, stops at the first failure or defect, retires minted names once, and classes the failure",
     [Plan, ProofMode],
     ([plan, mode]) =>
       Effect.gen(function* proof() {
@@ -202,7 +211,7 @@ describe("client-proof step machine", () => {
   );
 
   it.effect(
-    "a step that hangs fails at the full budget and cleanup still runs, bounded by its own grace",
+    "a step that hangs fails at the full budget, skips the health recheck it has no time for, and cleanup still runs, bounded by its own grace",
     () =>
       Effect.gen(function* budget() {
         const calls: string[] = [];
@@ -211,7 +220,9 @@ describe("client-proof step machine", () => {
           ProofSteps,
           ProofSteps.of({
             exchange: Effect.never,
-            health: Effect.void,
+            health: Effect.sync(() => {
+              calls.push("health");
+            }),
             importGraphs: Effect.void,
             lease: Effect.void,
             mint: Effect.void,
@@ -239,11 +250,176 @@ describe("client-proof step machine", () => {
           detail: "180 s proof budget exceeded",
           step: "exchange",
         });
-        expect(calls).toEqual(["retire"]);
+        expect(calls).toEqual(["health", "retire"]);
         expect(verdict.cleanup).toEqual({
-          detail: "180 s proof budget exceeded",
+          detail: `${CLEANUP_GRACE_MS / 1000} s cleanup grace exceeded`,
           ok: false,
         });
+      })
+  );
+
+  it.effect.prop(
+    "an interrupt during any step from mint on retires the names once more; before mint it retires nothing",
+    [
+      Schema.Literals([
+        "import",
+        "health",
+        "mint",
+        "lease",
+        "exchange",
+        "outage",
+        "release",
+        "retire",
+      ]),
+    ],
+    ([hangAt]) =>
+      Effect.gen(function* interrupted() {
+        const calls: Called[] = [];
+        const started = yield* Deferred.make<boolean>();
+        let retires = 0;
+
+        const step = (name: Called) =>
+          Effect.suspend(() => {
+            calls.push(name);
+
+            if (name === "retire") {
+              retires += 1;
+            }
+
+            return name === hangAt && (name !== "retire" || retires === 1)
+              ? Deferred.succeed(started, true).pipe(
+                  Effect.andThen(Effect.never)
+                )
+              : Effect.void;
+          });
+
+        const steps = Layer.succeed(
+          ProofSteps,
+          ProofSteps.of({
+            exchange: step("exchange"),
+            health: step("health"),
+            importGraphs: step("import"),
+            lease: step("lease"),
+            mint: step("mint"),
+            outage: step("outage"),
+            release: step("release"),
+            retire: step("retire"),
+          })
+        );
+
+        const trace: ProofTrace = {};
+
+        const fiber = yield* runProof("full", undefined, trace).pipe(
+          Effect.provide(steps),
+          Effect.forkChild
+        );
+
+        yield* Deferred.await(started);
+        yield* Fiber.interrupt(fiber);
+
+        const owes = !["import", "health"].includes(hangAt);
+        const hangs = calls.filter((name) => name !== "retire");
+
+        expect(hangs.at(-1)).toBe(hangAt === "retire" ? "release" : hangAt);
+        let owed = 0;
+
+        if (owes) {
+          owed = hangAt === "retire" ? 2 : 1;
+        }
+
+        expect(retires).toBe(owed);
+        expect(trace.step).toBe(hangAt);
+        expect(trace.cleanup).toEqual(owes ? { ok: true } : undefined);
+      })
+  );
+
+  it.effect("cleanup after an interrupt is bounded by its grace", () =>
+    Effect.gen(function* boundedInterrupt() {
+      const started = yield* Deferred.make<boolean>();
+
+      const steps = Layer.succeed(
+        ProofSteps,
+        ProofSteps.of({
+          exchange: Effect.void,
+          health: Effect.void,
+          importGraphs: Effect.void,
+          lease: Deferred.succeed(started, true).pipe(
+            Effect.andThen(Effect.never)
+          ),
+          mint: Effect.void,
+          outage: Effect.void,
+          release: Effect.void,
+          retire: Effect.never,
+        })
+      );
+
+      const trace: ProofTrace = {};
+
+      const fiber = yield* runProof("full", undefined, trace).pipe(
+        Effect.provide(steps),
+        Effect.forkChild
+      );
+
+      yield* Deferred.await(started);
+
+      const stopping = yield* Fiber.interrupt(fiber).pipe(Effect.forkChild);
+
+      yield* TestClock.adjust(CLEANUP_GRACE_MS);
+      yield* Fiber.join(stopping);
+
+      expect(trace.cleanup).toEqual({
+        detail: `${CLEANUP_GRACE_MS / 1000} s cleanup grace exceeded after an interrupt`,
+        ok: false,
+      });
+    })
+  );
+
+  it.effect(
+    "a late proof failure still rechecks the mailbox while the budget has room for it",
+    () =>
+      Effect.gen(function* recheck() {
+        let reads = 0;
+
+        const steps = Layer.succeed(
+          ProofSteps,
+          ProofSteps.of({
+            exchange: Effect.sleep(budgetFor("full") - RECHECK_MS).pipe(
+              Effect.andThen(
+                Effect.fail(new StepFailed({ class: "proof", detail: "late" }))
+              )
+            ),
+            health: Effect.suspend(() => {
+              reads += 1;
+
+              return reads === 1
+                ? Effect.void
+                : Effect.fail(
+                    new StepFailed({
+                      class: "mailbox-unavailable",
+                      detail: "down",
+                    })
+                  );
+            }),
+            importGraphs: Effect.void,
+            lease: Effect.void,
+            mint: Effect.void,
+            outage: Effect.void,
+            release: Effect.void,
+            retire: Effect.void,
+          })
+        );
+
+        const fiber = yield* runProof("full").pipe(
+          Effect.provide(steps),
+          Effect.forkChild
+        );
+
+        yield* TestClock.adjust(budgetFor("full"));
+
+        const verdict = yield* Fiber.join(fiber);
+
+        expect(reads).toBe(2);
+        expect(verdict.failure?.class).toBe("mailbox-unavailable");
       })
   );
 

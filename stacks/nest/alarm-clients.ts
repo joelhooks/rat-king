@@ -92,7 +92,15 @@ export const trackClientHolds = (
     return prior;
   }
 
-  const next: Record<string, ClientHoldsValue[string]> = {};
+  const reported = new Map(fact.hosts.map((host) => [host.host, host]));
+
+  const next: Record<string, ClientHoldsValue[string]> = Object.fromEntries(
+    Object.entries(prior ?? {}).filter(([name]) => {
+      const host = reported.get(name);
+
+      return host === undefined || !cleanStatuses.has(host.status);
+    })
+  );
 
   for (const host of fact.hosts) {
     const before = prior?.[host.host];
@@ -100,13 +108,9 @@ export const trackClientHolds = (
     if (badStatuses.has(host.status)) {
       if (before === undefined) {
         next[host.host] = { count: 1, target: host.target };
-      } else if (before.target === host.target) {
-        next[host.host] = before;
-      } else {
+      } else if (before.target !== host.target) {
         next[host.host] = { count: before.count + 1, target: host.target };
       }
-    } else if (!cleanStatuses.has(host.status) && before !== undefined) {
-      next[host.host] = before;
     }
   }
 

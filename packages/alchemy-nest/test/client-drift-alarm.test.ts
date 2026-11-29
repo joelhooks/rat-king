@@ -201,7 +201,6 @@ const step = (op: typeof Operation.Type): Command<Model, Real> => ({
 
     if (op.status === "gone") {
       model.fleet.delete(op.host);
-      model.streaks.delete(op.host);
     } else {
       model.fleet.set(op.host, {
         host: op.host,
@@ -230,7 +229,7 @@ const step = (op: typeof Operation.Type): Command<Model, Real> => ({
     const reading = clientDriftReading(fact, real.holds, now);
 
     const repeated = [...model.streaks].filter(
-      ([, targets]) => targets.length >= 2
+      ([host, targets]) => targets.length >= 2 && model.fleet.has(host)
     );
 
     if (repeated.length === 0) {
@@ -251,7 +250,7 @@ const step = (op: typeof Operation.Type): Command<Model, Real> => ({
 });
 
 it.prop(
-  "held, refused or rolled back on two different targets in a row warns until a clean roll",
+  "held, refused or rolled back on two different targets in a row warns until a clean ok or ahead, and a host missing from the snapshot keeps its streak",
   [Arbitrary.schema(Schema.Array(Operation).check(Schema.isMaxLength(40)))],
   ([operations]) => {
     fc.modelRun(

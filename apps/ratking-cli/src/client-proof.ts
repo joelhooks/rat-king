@@ -1,14 +1,15 @@
 import { createConnection, createServer } from "node:net";
 import type { Socket } from "node:net";
 import { hostname } from "node:os";
+import { pathToFileURL } from "node:url";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 
-/* oxlint-disable typescript/promise-function-async -- The import smoke must load module graphs by runtime path; a dynamic import is a Promise. */
 import { NodeServices } from "@effect/platform-node";
 import * as Defs from "@rat-king/lexicon/defs";
 import { ownIdentity, prepare } from "@rat-king/mailbox-client";
 import {
+  clipDetail,
   EXCHANGE_MS,
   OUTAGE_MS,
   outageFailure,
@@ -20,6 +21,7 @@ import {
 import type {
   ProofClassValue,
   ProofModeValue,
+  ProofTrace,
   ProofVerdictValue,
 } from "@rat-king/ratking-client/client-proof";
 import {
@@ -41,6 +43,7 @@ import {
   secretStoreLayer,
 } from "@rat-king/ratking-client/secrets";
 import {
+  Cause,
   Clock,
   ConfigProvider,
   Context,
@@ -107,6 +110,7 @@ export const scrubbedEnvironment = (
   );
 
 export interface ProofContext {
+  readonly dirty: boolean;
   readonly host: string;
   readonly nonce: string;
   readonly root: string;
@@ -114,7 +118,7 @@ export interface ProofContext {
 }
 
 export type OutageReport =
-  | { readonly skipped: string }
+  | { readonly reason: string; readonly skipped: true }
   | {
       readonly afterMiB: number;
       readonly growthMiB: number;
@@ -149,28 +153,31 @@ const unavailable = (detail: string) => () =>
 
 const platform = Layer.merge(NodeServices.layer, FetchHttpClient.layer);
 
+export const proofState = Effect.fn("ClientProof.state")(function* proofState(
+  hostDirectory: string
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+
+  const state = yield* fs.makeTempDirectoryScoped({
+    prefix: "rat-king-client-proof-",
+  });
+
+  const directory = path.join(state, "directory.json");
+  const copied = yield* fs.readFileString(hostDirectory).pipe(Effect.option);
+
+  if (Option.isSome(copied)) {
+    yield* fs.writeFileString(directory, copied.value, { mode: 0o600 });
+  }
+
+  return { directory, state };
+});
+
 const isolatedSettings = Layer.effect(
   Settings,
   Effect.gen(function* isolatedSettings() {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
     const loaded = yield* loadSettings();
-
-    const state = yield* fs.makeTempDirectoryScoped({
-      prefix: "rat-king-client-proof-",
-    });
-
-    const directory = path.join(state, "directory.json");
-
-    const hostDirectory = yield* fs
-      .readFileString(loaded.directory)
-      .pipe(Effect.option);
-
-    if (Option.isSome(hostDirectory)) {
-      yield* fs.writeFileString(directory, hostDirectory.value, {
-        mode: 0o600,
-      });
-    }
+    const { directory, state } = yield* proofState(loaded.directory);
 
     return Settings.of({ ...loaded, directory, state });
   })
@@ -237,7 +244,7 @@ const until = <A>(
 
 export interface OutageProxy {
   readonly refuse: Effect.Effect<void>;
-  readonly restore: Effect.Effect<void, StepFailed>;
+  readonly restore: Effect.Effect<void>;
   readonly url: string;
 }
 
@@ -245,6 +252,7 @@ export const outageProxy = (target: URL) =>
   Effect.acquireRelease(
     Effect.callback<
       {
+        readonly link: { offline: boolean };
         readonly port: number;
         readonly server: ReturnType<typeof createServer>;
         readonly sockets: Set<Socket>;
@@ -252,8 +260,15 @@ export const outageProxy = (target: URL) =>
       StepFailed
     >((resume) => {
       const sockets = new Set<Socket>();
+      const link = { offline: false };
 
       const server = createServer((client) => {
+        if (link.offline) {
+          client.destroy();
+
+          return;
+        }
+
         const upstream = createConnection({
           host: target.hostname,
           port: Number(target.port) || 80,
@@ -272,17 +287,21 @@ export const outageProxy = (target: URL) =>
         upstream.on("error", drop).on("close", drop).pipe(client);
       });
 
-      server.once("error", (error) => {
+      const refused = (error: Error) => {
         resume(Effect.fail(failure("proof", `outage proxy: ${error.message}`)));
-      });
+      };
+
+      server.once("error", refused);
 
       server.listen(0, "127.0.0.1", () => {
+        server.off("error", refused);
+
         const address = server.address();
 
         resume(
           Predicate.hasProperty(address, "port") &&
             Predicate.isNumber(address.port)
-            ? Effect.succeed({ port: address.port, server, sockets })
+            ? Effect.succeed({ link, port: address.port, server, sockets })
             : Effect.fail(failure("proof", "outage proxy has no port"))
         );
       });
@@ -296,28 +315,16 @@ export const outageProxy = (target: URL) =>
         server.close();
       })
   ).pipe(
-    Effect.map(({ port, server, sockets }): OutageProxy => ({
-      refuse: Effect.callback((resume) => {
-        server.close(() => {
-          resume(Effect.void);
-        });
+    Effect.map(({ link, port, sockets }): OutageProxy => ({
+      refuse: Effect.sync(() => {
+        link.offline = true;
 
         for (const socket of sockets) {
           socket.destroy();
         }
       }),
-      restore: Effect.callback((resume) => {
-        server.once("error", (error) => {
-          resume(
-            Effect.fail(
-              failure("proof", `outage proxy restore: ${error.message}`)
-            )
-          );
-        });
-
-        server.listen(port, "127.0.0.1", () => {
-          resume(Effect.void);
-        });
+      restore: Effect.sync(() => {
+        link.offline = false;
       }),
       url: `http://127.0.0.1:${port}`,
     }))
@@ -331,9 +338,15 @@ const isCollector = (value: unknown): value is Collector =>
 const garbageCollector = Effect.sync(() => {
   setFlagsFromString("--expose-gc");
 
-  const collector: unknown = globalThis.gc ?? runInNewContext("gc");
+  const inContext = Result.try(() => {
+    const found: unknown = runInNewContext("gc");
 
-  return isCollector(collector) ? collector : undefined;
+    return isCollector(found) ? found : undefined;
+  });
+
+  return isCollector(globalThis.gc)
+    ? globalThis.gc
+    : Result.getOrUndefined(inContext);
 });
 
 const mebibytes = (bytes: number) => Math.round(bytes / 1_048_576);
@@ -597,7 +610,10 @@ export const liveProofSteps = (context: ProofContext, observed: Observed) =>
         const offline = proxy;
 
         if (offline === undefined) {
-          observed.outage = { skipped: "mailbox endpoint is not plain http" };
+          observed.outage = {
+            reason: "mailbox endpoint is not plain http",
+            skipped: true,
+          };
 
           return yield* Effect.void;
         }
@@ -757,23 +773,25 @@ export const liveProofSteps = (context: ProofContext, observed: Observed) =>
         return yield* Effect.void;
       });
 
-      const importGraphs = Effect.tryPromise({
-        catch: (error) =>
-          failure(
-            "build",
-            Predicate.isError(error) ? error.message : "module import failed"
-          ),
-        try: () =>
-          Promise.all(
-            [
-              "packages/pi-ratking/src/extension.ts",
-              "apps/ratking-cli/src/main.ts",
-            ].map(
-              (file): Promise<object> =>
-                import(new URL(file, `file://${context.root}/`).href)
-            )
-          ),
-      }).pipe(
+      const importGraphs = Effect.forEach(
+        [
+          "packages/pi-ratking/src/extension.ts",
+          "apps/ratking-cli/src/main.ts",
+        ],
+        (file) =>
+          Effect.tryPromise({
+            catch: (error) =>
+              failure(
+                "build",
+                Predicate.isError(error)
+                  ? error.message
+                  : `module import failed: ${file}`
+              ),
+            // oxlint-disable-next-line typescript/promise-function-async -- The smoke loads module graphs by runtime path, and a dynamic import is a Promise.
+            try: (): Promise<object> =>
+              import(pathToFileURL(`${context.root}/${file}`).href),
+          })
+      ).pipe(
         Effect.flatMap(([extension]) =>
           Predicate.hasProperty(extension, "default") &&
           Predicate.isFunction(extension.default)
@@ -798,18 +816,102 @@ export const liveProofSteps = (context: ProofContext, observed: Observed) =>
   );
 
 export const treeOf = (root: string) =>
-  runCommand(["git", "-C", root, "rev-parse", "HEAD"]).pipe(
-    Effect.map((result) => (result.code === 0 ? result.stdout.trim() : "")),
-    Effect.orElseSucceed(() => ""),
+  Effect.all([
+    runCommand(["git", "-C", root, "rev-parse", "HEAD"]),
+    runCommand([
+      "git",
+      "-C",
+      root,
+      "status",
+      "--porcelain",
+      "--untracked-files=no",
+    ]),
+  ]).pipe(
+    Effect.map(([head, status]) => ({
+      dirty: status.code !== 0 || status.stdout.trim() !== "",
+      tree: head.code === 0 ? head.stdout.trim() : "",
+    })),
+    Effect.orElseSucceed(() => ({ dirty: true, tree: "" })),
     Effect.provide(NodeServices.layer)
   );
 
 export type ProofReceipt = ProofVerdictValue & {
+  readonly dirty: boolean;
   readonly host: string;
+  readonly leakProof: boolean;
   readonly mailbox?: string;
   readonly names?: readonly string[];
+  readonly outage?: OutageReport;
   readonly schema: typeof PROOF_SCHEMA;
   readonly tree: string;
+};
+
+export interface ProofRun {
+  context?: ProofContext;
+  signal?: string;
+  readonly trace: ProofTrace;
+}
+
+const mintedNames = (context: ProofContext) => {
+  const names = proofNames(context.host, context.tree, context.nonce);
+
+  return [names.sender, names.receiver];
+};
+
+const reachedMint = (step: string | undefined) =>
+  step !== undefined && step !== "import" && step !== "health";
+
+const crashDetail = (cause: Cause.Cause<unknown>) => {
+  const error = Cause.squash(cause);
+
+  return Predicate.isError(error)
+    ? `${error.name}: ${error.message}`
+    : "proof crashed";
+};
+
+export const receiptOfExit = (
+  exit: Exit.Exit<ProofReceipt, unknown>,
+  run: ProofRun,
+  mode: ProofModeValue,
+  ms: number
+): ProofReceipt => {
+  if (Exit.isSuccess(exit)) {
+    return exit.value;
+  }
+
+  const step = run.trace.step ?? "import";
+  const interrupted = Cause.hasInterrupts(exit.cause);
+
+  const detail = interrupted
+    ? `interrupted${run.signal === undefined ? "" : ` by ${run.signal}`} during ${step}`
+    : `crashed during ${step}: ${crashDetail(exit.cause)}`;
+
+  const receipt: ProofReceipt = {
+    dirty: run.context?.dirty ?? true,
+    failure: {
+      class: interrupted || reachedMint(step) ? "proof" : "build",
+      detail: clipDetail(detail),
+      step,
+    },
+    host: hostLabel(run.context?.host ?? hostname()),
+    leakProof: false,
+    mode,
+    ms,
+    schema: PROOF_SCHEMA,
+    steps: [],
+    tree: run.context?.tree ?? "",
+    verdict: "fail",
+  };
+
+  if (run.trace.cleanup !== undefined) {
+    Object.assign(receipt, { cleanup: run.trace.cleanup });
+  }
+
+  if (run.context !== undefined && reachedMint(run.trace.step)) {
+    Object.assign(receipt, { names: mintedNames(run.context) });
+  }
+
+  return receipt;
 };
 
 export const exitCodeOf = (
@@ -824,17 +926,25 @@ export const exitCodeOf = (
 
 export const proveClient = Effect.fn("ClientProof.prove")(function* proveClient(
   mode: ProofModeValue,
-  context: ProofContext
+  context: ProofContext,
+  trace: ProofTrace = {}
 ) {
   const observed: Observed = {};
 
-  const verdict = yield* runProof(mode).pipe(
+  const verdict = yield* runProof(mode, undefined, trace).pipe(
     Effect.provide(liveProofSteps(context, observed))
   );
 
+  const measured =
+    observed.outage !== undefined && !("skipped" in observed.outage);
+
   const receipt: ProofReceipt = {
     ...verdict,
+    dirty: context.dirty,
     host: hostLabel(context.host),
+    leakProof:
+      measured &&
+      verdict.steps.some((record) => record.step === "outage" && record.ok),
     schema: PROOF_SCHEMA,
     tree: context.tree,
   };
@@ -847,10 +957,8 @@ export const proveClient = Effect.fn("ClientProof.prove")(function* proveClient(
     Object.assign(receipt, { outage: observed.outage });
   }
 
-  if (mode === "full") {
-    const names = proofNames(context.host, context.tree, context.nonce);
-
-    Object.assign(receipt, { names: [names.sender, names.receiver] });
+  if (verdict.steps.some((record) => record.step === "mint")) {
+    Object.assign(receipt, { names: mintedNames(context) });
   }
 
   return receipt;
@@ -858,19 +966,26 @@ export const proveClient = Effect.fn("ClientProof.prove")(function* proveClient(
 
 export const proveTree = Effect.fn("ClientProof.proveTree")(function* proveTree(
   mode: ProofModeValue,
-  root: string
+  root: string,
+  run: ProofRun
 ) {
   const random = yield* SecureRandom.SecureRandom;
   const bytes = yield* random.randomBytes(16);
+  const { dirty, tree } = yield* treeOf(root);
 
-  return yield* proveClient(mode, {
+  const context: ProofContext = {
+    dirty,
     host: hostname(),
     nonce: Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join(
       ""
     ),
     root,
-    tree: yield* treeOf(root),
-  });
+    tree,
+  };
+
+  run.context = context;
+
+  return yield* proveClient(mode, context, run.trace);
 }, Effect.provide(SecureRandom.layerWebCrypto));
 
 export const proofRuntime = <A, E>(effect: Effect.Effect<A, E>) =>

@@ -1,6 +1,10 @@
 /* oxlint-disable eslint/max-classes-per-file -- The proof's port and its typed failure share one contract. */
-import { Clock, Context, Effect, Result, Schema } from "effect";
+import { Clock, Context, Effect, Predicate, Result, Schema } from "effect";
 import { createMachine, initialTransition, transition } from "xstate";
+
+import { clipDetail } from "./clip-detail.ts";
+
+export { clipDetail, DETAIL_MAX_BYTES } from "./clip-detail.ts";
 
 export const PROOF_BUDGET_MS = 90_000;
 
@@ -8,11 +12,11 @@ export const CLEANUP_GRACE_MS = 15_000;
 
 export const EXCHANGE_MS = 30_000;
 
-export const DETAIL_MAX_BYTES = 300;
-
 export const OUTAGE_MS = 60_000;
 
 export const RECONNECT_MS = 30_000;
+
+export const RECHECK_MS = 10_000;
 
 export const HEAP_GROWTH_LIMIT_BYTES = 50 * 1024 * 1024;
 
@@ -89,6 +93,11 @@ export const ProofVerdict = Schema.Struct({
 
 export type ProofVerdictValue = typeof ProofVerdict.Type;
 
+export interface ProofTrace {
+  cleanup?: NonNullable<ProofVerdictValue["cleanup"]>;
+  step?: ProofStepValue;
+}
+
 export const proofMachine = createMachine({
   id: "client-proof",
   initial: "import",
@@ -125,28 +134,6 @@ export const proofMachine = createMachine({
 
 const isStep = Schema.is(ProofStep);
 
-const encoder = new TextEncoder();
-
-export const clipDetail = (text: string): string => {
-  const line = text.replaceAll(/\s+/gu, " ").trim();
-
-  if (encoder.encode(line).length <= DETAIL_MAX_BYTES) {
-    return line;
-  }
-
-  let clipped = "";
-
-  for (const character of line) {
-    if (encoder.encode(`${clipped}${character}…`).length > DETAIL_MAX_BYTES) {
-      break;
-    }
-
-    clipped += character;
-  }
-
-  return `${clipped}…`;
-};
-
 const recheckable: ReadonlySet<ProofStepValue> = new Set([
   "mint",
   "lease",
@@ -180,6 +167,41 @@ export const outageFailure = (
     : undefined;
 };
 
+const guarded = (effect: Effect.Effect<void, StepFailed>) =>
+  effect.pipe(
+    Effect.catchDefect((defect) =>
+      Effect.fail(
+        new StepFailed({
+          class: "proof",
+          detail: Predicate.isError(defect)
+            ? `defect: ${defect.name}: ${defect.message}`
+            : "defect: step crashed without an error",
+        })
+      )
+    )
+  );
+
+const timedOut = (step: ProofStepValue, allowed: number, budget: number) =>
+  step === "cleanup" && allowed === CLEANUP_GRACE_MS
+    ? `${CLEANUP_GRACE_MS / 1000} s cleanup grace exceeded`
+    : `${Math.round(budget / 1000)} s proof budget exceeded`;
+
+const settled = (
+  outcome: Result.Result<void, StepFailed>
+): NonNullable<ProofVerdictValue["cleanup"]> =>
+  Result.isSuccess(outcome)
+    ? { ok: true }
+    : { detail: clipDetail(outcome.failure.detail), ok: false };
+
+const owing: ReadonlySet<ProofStepValue> = new Set([
+  "mint",
+  "lease",
+  "exchange",
+  "outage",
+  "release",
+  "retire",
+]);
+
 const actionsOf = (
   steps: typeof ProofSteps.Service
 ): Readonly<Record<ProofStepValue, Effect.Effect<void, StepFailed>>> => ({
@@ -196,102 +218,140 @@ const actionsOf = (
 
 export const runProof = Effect.fn("ClientProof.run")(function* runProof(
   mode: ProofModeValue,
-  budget: number = budgetFor(mode)
+  budget: number = budgetFor(mode),
+  trace: ProofTrace = {}
 ) {
   const steps = yield* ProofSteps;
   const actions = actionsOf(steps);
   const started = yield* Clock.currentTimeMillis;
   const deadline = started + budget;
-  const records: (typeof StepRecord.Type)[] = [];
-  let failure: typeof ProofFailure.Type | undefined;
-  let cleanup: ProofVerdictValue["cleanup"];
-  let [state] = initialTransition(proofMachine);
+  let owed = false;
 
-  while (state.status !== "done") {
-    const step = state.value;
-
-    if (!isStep(step)) {
-      break;
-    }
-
-    const before = yield* Clock.currentTimeMillis;
-
-    const allowed =
-      step === "cleanup"
-        ? Math.max(deadline - before, CLEANUP_GRACE_MS)
-        : Math.max(deadline - before, 0);
-
-    const outcome = yield* actions[step].pipe(
-      Effect.timeoutOrElse({
-        duration: allowed,
-        orElse: () =>
-          Effect.fail(
-            new StepFailed({
-              class: "proof",
-              detail: `${Math.round(budget / 1000)} s proof budget exceeded`,
+  const settleOwed = Effect.suspend(() =>
+    owed
+      ? guarded(steps.retire).pipe(
+          Effect.timeoutOrElse({
+            duration: CLEANUP_GRACE_MS,
+            orElse: () =>
+              Effect.fail(
+                new StepFailed({
+                  class: "proof",
+                  detail: `${CLEANUP_GRACE_MS / 1000} s cleanup grace exceeded after an interrupt`,
+                })
+              ),
+          }),
+          Effect.result,
+          Effect.flatMap((outcome) =>
+            Effect.sync(() => {
+              trace.cleanup = settled(outcome);
             })
-          ),
-      }),
-      Effect.result
-    );
+          )
+        )
+      : Effect.void
+  );
 
-    const after = yield* Clock.currentTimeMillis;
+  return yield* Effect.gen(function* proofLoop() {
+    const records: (typeof StepRecord.Type)[] = [];
+    let failure: typeof ProofFailure.Type | undefined;
+    let cleanup: ProofVerdictValue["cleanup"];
+    let [state] = initialTransition(proofMachine);
 
-    records.push({ ms: after - before, ok: Result.isSuccess(outcome), step });
+    while (state.status !== "done") {
+      const step = state.value;
 
-    if (step === "cleanup") {
-      cleanup = Result.isSuccess(outcome)
-        ? { ok: true }
-        : { detail: clipDetail(outcome.failure.detail), ok: false };
-    } else if (Result.isFailure(outcome)) {
-      let failed = outcome.failure;
-
-      if (failed.class === "proof" && recheckable.has(step)) {
-        const mailbox = yield* steps.health.pipe(
-          Effect.timeout("10 seconds"),
-          Effect.result
-        );
-
-        if (Result.isFailure(mailbox)) {
-          failed = new StepFailed({
-            class: "mailbox-unavailable",
-            detail: `mailbox went away mid-proof: ${failed.detail}`,
-          });
-        }
+      if (!isStep(step)) {
+        break;
       }
 
-      failure = {
-        class: failed.class,
-        detail: clipDetail(failed.detail),
-        step,
-      };
+      trace.step = step;
+      owed ||= owing.has(step);
+
+      const before = yield* Clock.currentTimeMillis;
+
+      const allowed =
+        step === "cleanup"
+          ? Math.max(deadline - before, CLEANUP_GRACE_MS)
+          : Math.max(deadline - before, 0);
+
+      const outcome = yield* guarded(actions[step]).pipe(
+        Effect.timeoutOrElse({
+          duration: allowed,
+          orElse: () =>
+            Effect.fail(
+              new StepFailed({
+                class: "proof",
+                detail: timedOut(step, allowed, budget),
+              })
+            ),
+        }),
+        Effect.result
+      );
+
+      const after = yield* Clock.currentTimeMillis;
+
+      records.push({ ms: after - before, ok: Result.isSuccess(outcome), step });
+
+      if (step === "cleanup" || step === "retire") {
+        owed = false;
+      }
+
+      if (step === "cleanup") {
+        cleanup = settled(outcome);
+        trace.cleanup = cleanup;
+      } else if (Result.isFailure(outcome)) {
+        let failed = outcome.failure;
+
+        if (
+          failed.class === "proof" &&
+          recheckable.has(step) &&
+          deadline - after >= RECHECK_MS
+        ) {
+          const mailbox = yield* guarded(steps.health).pipe(
+            Effect.timeout(RECHECK_MS),
+            Effect.result
+          );
+
+          if (Result.isFailure(mailbox)) {
+            failed = new StepFailed({
+              class: "mailbox-unavailable",
+              detail: `mailbox went away mid-proof: ${failed.detail}`,
+            });
+          }
+        }
+
+        failure = {
+          class: failed.class,
+          detail: clipDetail(failed.detail),
+          step,
+        };
+      }
+
+      let event: "OK" | "SMOKED" | "FAIL" = "FAIL";
+
+      if (Result.isSuccess(outcome)) {
+        event = step === "import" && mode === "smoke" ? "SMOKED" : "OK";
+      }
+
+      [state] = transition(proofMachine, state, { type: event });
     }
 
-    let event: "OK" | "SMOKED" | "FAIL" = "FAIL";
+    const finished = yield* Clock.currentTimeMillis;
 
-    if (Result.isSuccess(outcome)) {
-      event = step === "import" && mode === "smoke" ? "SMOKED" : "OK";
+    const verdict: ProofVerdictValue = {
+      mode,
+      ms: finished - started,
+      steps: records,
+      verdict: state.value === "passed" ? "ok" : "fail",
+    };
+
+    if (failure !== undefined) {
+      Object.assign(verdict, { failure });
     }
 
-    [state] = transition(proofMachine, state, { type: event });
-  }
+    if (cleanup !== undefined) {
+      Object.assign(verdict, { cleanup });
+    }
 
-  const finished = yield* Clock.currentTimeMillis;
-
-  const verdict: ProofVerdictValue = {
-    mode,
-    ms: finished - started,
-    steps: records,
-    verdict: state.value === "passed" ? "ok" : "fail",
-  };
-
-  if (failure !== undefined) {
-    Object.assign(verdict, { failure });
-  }
-
-  if (cleanup !== undefined) {
-    Object.assign(verdict, { cleanup });
-  }
-
-  return verdict;
+    return verdict;
+  }).pipe(Effect.onInterrupt(() => settleOwed));
 });
