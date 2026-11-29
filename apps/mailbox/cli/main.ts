@@ -20,9 +20,11 @@ import {
   FileSystem,
   Layer,
   Option,
+  Path,
   Schema,
 } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import { FetchHttpClient } from "effect/http";
 
 import { credentialProvider } from "../../../packages/ratking-client/src/systemd-credentials.ts";
@@ -43,6 +45,14 @@ import {
   unretireName,
 } from "./retire.ts";
 import { secretStoreLayer } from "./secrets.ts";
+import {
+  documentBackfills,
+  issuerBackfillPage,
+  issuerDirectory,
+  issuerSeedFromMailbox,
+  seedDocuments,
+  seedFromMailboxDids,
+} from "./seed-documents.ts";
 import { sendBody } from "./send-body.ts";
 import { traffic } from "./traffic.ts";
 import { isUsageError, refuseUsage } from "./usage.ts";
@@ -112,6 +122,9 @@ type CliOutput =
   | Effect.Success<ReturnType<typeof deleteRole>>
   | Effect.Success<ReturnType<typeof listRoles>>
   | Effect.Success<ReturnType<typeof markInboxRead>>
+  | Effect.Success<ReturnType<typeof seedDocuments>>
+  | Effect.Success<ReturnType<typeof documentBackfills>>
+  | Effect.Success<ReturnType<typeof seedFromMailboxDids>>
   | OpenedMessage
   | { released: true };
 
@@ -440,6 +453,88 @@ export const recordRetiredCommand = Command.make(
   )
 );
 
+export const seedDocumentsCommand = Command.make(
+  "seed-documents",
+  { dryRun: Flag.Boolean("dry-run"), snapshot: Flag.String("snapshot") },
+  Effect.fn("MailboxCli.seedDocuments")(function* seedDocumentsCommand(args) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+
+    const read = (file: string) =>
+      fs
+        .readFileString(path.join(args.snapshot, file))
+        .pipe(
+          Effect.mapError(
+            () => new CliError({ reason: `Cannot read ${file} in --snapshot` })
+          )
+        );
+
+    const runId = yield* SecureRandom.SecureRandom.use((random) =>
+      random.uuidV4()
+    ).pipe(Effect.provide(SecureRandom.layerWebCrypto));
+
+    yield* print(
+      yield* seedDocuments({
+        directory: issuerDirectory(yield* authority),
+        dryRun: args.dryRun,
+        namesText: yield* read("names.json"),
+        retiredText: yield* read("retired.json"),
+        runId,
+      }).pipe(Effect.provide([FetchHttpClient.layer, secretStoreLayer({})]))
+    );
+  })
+).pipe(
+  Command.withDescription(
+    "Operator: seed the Issuer directory with live snapshot documents it lacks, asking only the Issuer. Prints one JSON receipt; conflicts are listed, never overwritten."
+  )
+);
+
+export const documentBackfillsCommand = Command.make(
+  "document-backfills",
+  {},
+  Effect.fn("MailboxCli.documentBackfills")(
+    function* documentBackfillsCommand() {
+      yield* print(
+        yield* documentBackfills(issuerBackfillPage(yield* authority)).pipe(
+          Effect.provide([FetchHttpClient.layer, secretStoreLayer({})])
+        )
+      );
+    }
+  )
+).pipe(
+  Command.withDescription(
+    "Operator: print how many signer documents the Issuer learned by read-through backfill before cutover, and which."
+  )
+);
+
+export const seedFromMailboxCommand = Command.make(
+  "seed-from-mailbox",
+  {
+    did: Flag.String("did").pipe(Flag.atLeast(1)),
+    dryRun: Flag.Boolean("dry-run"),
+  },
+  Effect.fn("MailboxCli.seedFromMailbox")(
+    function* seedFromMailboxCommand(args) {
+      const runId = yield* SecureRandom.SecureRandom.use((random) =>
+        random.uuidV4()
+      ).pipe(Effect.provide(SecureRandom.layerWebCrypto));
+
+      yield* print(
+        yield* seedFromMailboxDids({
+          call: issuerSeedFromMailbox(yield* authority),
+          dids: args.did,
+          dryRun: args.dryRun,
+          runId,
+        }).pipe(Effect.provide([FetchHttpClient.layer, secretStoreLayer({})]))
+      );
+    }
+  )
+).pipe(
+  Command.withDescription(
+    "Operator: recover signers the backfill missed. Reads each --did's Mailbox document (one wake per DID) and caches it in the Issuer without overwriting a different one. Prints one JSON receipt."
+  )
+);
+
 export const unretireCommand = Command.make(
   "unretire",
   { name: Flag.String("name") },
@@ -706,6 +801,9 @@ export const command = Command.make("mailbox").pipe(
     markReadCommand,
     unretireCommand,
     recordRetiredCommand,
+    seedDocumentsCommand,
+    documentBackfillsCommand,
+    seedFromMailboxCommand,
     retiredCommand,
     successorCommand,
     roleCommand,

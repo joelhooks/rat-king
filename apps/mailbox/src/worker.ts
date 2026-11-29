@@ -1,6 +1,9 @@
 import { EnvelopeFailure } from "@rat-king/envelope/failure";
 import { openPlaintext } from "@rat-king/envelope/signed";
+import * as DirectoryDocuments from "@rat-king/lexicon/admin.getDirectoryDocuments";
+import * as DocumentBackfills from "@rat-king/lexicon/admin.listDocumentBackfills";
 import * as PutDocument from "@rat-king/lexicon/admin.putDidDocument";
+import * as SeedFromMailbox from "@rat-king/lexicon/admin.seedFromMailbox";
 import * as AttentionStatus from "@rat-king/lexicon/attention.status";
 import * as Defs from "@rat-king/lexicon/defs";
 import * as DeskInbox from "@rat-king/lexicon/desk.inbox";
@@ -52,6 +55,7 @@ import {
 } from "./delegation.ts";
 import { deskMethods } from "./desk.ts";
 import { deviceMethods, deviceRequest, runDevice } from "./device-http.ts";
+import { seedFromMailbox } from "./directory-backfill.ts";
 import {
   documentsJson,
   documentsLayer,
@@ -1412,7 +1416,9 @@ const methods = new Set<string>(
     ...deviceMethods,
     ...inboxMethods,
   ].map<string>((method) => method.nsid)
-).add(seedNameStateNsid);
+)
+  .add(seedNameStateNsid)
+  .add(SeedFromMailbox.Method.nsid);
 
 const issuerQuery = (
   nsid: string,
@@ -1434,6 +1440,12 @@ const issuerQuery = (
     case ListRoles.Method.nsid: {
       return ListRoles.decodeParams(entries).pipe(
         Effect.flatMap(Schema.encodeEffect(ListRoles.Params))
+      );
+    }
+
+    case DocumentBackfills.Method.nsid: {
+      return DocumentBackfills.decodeParams(entries).pipe(
+        Effect.flatMap(Schema.encodeEffect(DocumentBackfills.Params))
       );
     }
 
@@ -1488,7 +1500,8 @@ const issuerRequest = Effect.fn("Issuer.request")(function* issuerRequest(
     nsid === ListNames.Method.nsid ||
     nsid === ListRetired.Method.nsid ||
     nsid === ListRoles.Method.nsid ||
-    nsid === ResolveRecipient.Method.nsid
+    nsid === ResolveRecipient.Method.nsid ||
+    nsid === DocumentBackfills.Method.nsid
   ) {
     if (request.method !== "GET") {
       return yield* Effect.fail(failure("InvalidRequest"));
@@ -1745,7 +1758,15 @@ const serviceRequest = (
 const requestDocuments = (env: Bindings, nsid: string) =>
   isDirectoryMethod(nsid)
     ? directoryDocuments(env)
-    : Effect.succeed(documentsLayer(env, nsid === seedNameStateNsid));
+    : Effect.succeed(
+        documentsLayer(
+          env,
+          nsid === seedNameStateNsid ||
+            nsid === DirectoryDocuments.Method.nsid ||
+            nsid === DocumentBackfills.Method.nsid ||
+            nsid === SeedFromMailbox.Method.nsid
+        )
+      );
 
 const seedStanding = Effect.fn("Issuer.seedStanding")(function* seedStanding(
   request: Request,
@@ -1785,6 +1806,60 @@ const seedStanding = Effect.fn("Issuer.seedStanding")(function* seedStanding(
   );
 });
 
+const seedFromMailboxRequest = Effect.fn("Issuer.seedFromMailbox")(
+  function* seedFromMailboxRequest(
+    request: Request,
+    env: Bindings,
+    issuer: string
+  ) {
+    if (
+      request.method !== "POST" ||
+      !didAllowlist(env.OPERATOR_DIDS).includes(issuer)
+    ) {
+      return yield* failure("Forbidden", 403);
+    }
+
+    const issuers = env.ISSUER;
+
+    if (issuers === undefined) {
+      return yield* failure("MailboxUnavailable", 503);
+    }
+
+    const input = yield* Effect.tryPromise({
+      catch: () => failure("InvalidRequest"),
+      try: () => request.json(),
+    }).pipe(
+      Effect.flatMap(Schema.decodeUnknownEffect(SeedFromMailbox.Input)),
+      Effect.mapError(() => failure("InvalidRequest"))
+    );
+
+    const results = yield* seedFromMailbox(
+      { dids: input.dids, dryRun: input.dryRun === true },
+      {
+        backfill: (json, write, did) =>
+          Effect.tryPromise({
+            catch: () => failure("MailboxUnavailable", 503),
+            try: () =>
+              issuers
+                .getByName(issuerInstance)
+                .backfillDirectoryDocument(json, write, did),
+          }),
+        registered: (did) =>
+          Effect.tryPromise({
+            catch: () => failure("MailboxUnavailable", 503),
+            try: () => env.MAILBOX.getByName(did).registeredDocument(),
+          }),
+      }
+    );
+
+    return Response.json(
+      yield* Schema.encodeEffect(SeedFromMailbox.Output)(
+        yield* Schema.decodeUnknownEffect(SeedFromMailbox.Output)({ results })
+      ).pipe(Effect.mapError(() => failure("MailboxUnavailable", 503)))
+    );
+  }
+);
+
 const cacheDirectoryDocument = Effect.fn("Issuer.cacheDirectoryDocument")(
   function* cacheDirectoryDocument(
     nsid: string,
@@ -1818,6 +1893,21 @@ const cacheDirectoryDocument = Effect.fn("Issuer.cacheDirectoryDocument")(
 
 const knownXrpc = (path: string, nsid: string) =>
   path.startsWith("/xrpc/") && methods.has(nsid);
+
+const seedProcedure = (
+  nsid: string,
+  request: Request,
+  env: Bindings,
+  issuer: string
+) => {
+  if (nsid === seedNameStateNsid) {
+    return seedStanding(request, env, issuer);
+  }
+
+  return nsid === SeedFromMailbox.Method.nsid
+    ? seedFromMailboxRequest(request, env, issuer)
+    : undefined;
+};
 
 const handleRequest = (
   request: Request,
@@ -1867,8 +1957,10 @@ const handleRequest = (
       nsid,
     }).pipe(Effect.provide(Layer.merge(documents, replayLayer(env))));
 
-    if (nsid === seedNameStateNsid) {
-      return yield* seedStanding(request, env, issuer);
+    const seed = seedProcedure(nsid, request, env, issuer);
+
+    if (seed !== undefined) {
+      return yield* seed;
     }
 
     if (nsid === Peer.Method.nsid) {

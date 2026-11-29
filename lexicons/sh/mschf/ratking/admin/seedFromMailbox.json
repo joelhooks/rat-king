@@ -1,0 +1,57 @@
+{
+  "lexicon": 1,
+  "id": "sh.mschf.ratking.admin.seedFromMailbox",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Operators only. Recovery for signers the read-through backfill missed. For each of up to 100 DIDs, read that Mailbox's registered public document (one deliberate Mailbox wake per DID) and cache it in the Issuer directory through the conflict-safe backfill path. A different Issuer document is never overwritten, and a DID in the Issuer's retired index is skipped. With dryRun the outcomes are reported and nothing is written.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["dids"],
+          "properties": {
+            "dids": {
+              "type": "array",
+              "minLength": 1,
+              "maxLength": 100,
+              "items": { "type": "string", "format": "did" }
+            },
+            "dryRun": { "type": "boolean" }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["results"],
+          "properties": {
+            "results": {
+              "type": "array",
+              "maxLength": 100,
+              "items": { "type": "ref", "ref": "#result" }
+            }
+          }
+        }
+      },
+      "errors": [
+        { "name": "InvalidRequest" },
+        { "name": "AuthRequired" },
+        { "name": "Forbidden" },
+        { "name": "MailboxUnavailable" }
+      ]
+    },
+    "result": {
+      "type": "object",
+      "required": ["did", "outcome"],
+      "properties": {
+        "did": { "type": "string", "format": "did" },
+        "outcome": {
+          "type": "string",
+          "enum": ["seeded", "present", "conflict", "retired", "noMailboxDocument", "invalid"]
+        }
+      }
+    }
+  }
+}

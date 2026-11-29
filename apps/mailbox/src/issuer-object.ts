@@ -3,10 +3,10 @@ import type { Request as XrpcRequest } from "@rat-king/lexicon/transport";
 import { DurableObject } from "cloudflare:workers";
 import { Effect, Option, Schema } from "effect";
 
-import { Document } from "./auth.ts";
 import type { Bindings } from "./bindings.ts";
+import { backfillDocumentJson } from "./directory-backfill.ts";
 import { configuredDocuments, didAllowlist } from "./documents.ts";
-import { nameDid } from "./issuer-policy.ts";
+import { nameDid, PreservedDocument } from "./issuer-policy.ts";
 import { routeIssuer } from "./issuer-runtime.ts";
 import { IssuerStore, issuerStore } from "./issuer-store.ts";
 import { issuerConfig } from "./issuer.ts";
@@ -15,7 +15,7 @@ import {
   isDirectoryMethod,
   projectionViews,
 } from "./list-names.ts";
-import { SeedBatch } from "./name-state-seed.ts";
+import { applySeedBatch } from "./name-state-seed.ts";
 import { NameState } from "./name-state.ts";
 import { drainTickets } from "./name-tickets.ts";
 
@@ -44,9 +44,9 @@ export class Issuer extends DurableObject<Bindings> {
   }
 
   cacheDirectoryDocument(json: string) {
-    const document = Schema.decodeSync(Schema.fromJsonString(Document), {
-      onExcessProperty: "error",
-    })(json);
+    const document = Schema.decodeSync(
+      Schema.fromJsonString(PreservedDocument)
+    )(json);
 
     return Effect.runPromise(
       IssuerStore.use((store) =>
@@ -57,44 +57,19 @@ export class Issuer extends DurableObject<Bindings> {
     );
   }
 
+  backfillDirectoryDocument(json: string, write: boolean, did: string) {
+    return Effect.runPromise(
+      backfillDocumentJson(json, write, did).pipe(Effect.provide(this.store))
+    );
+  }
+
   seedNameState(json: string, caller: string) {
     if (!didAllowlist(this.env.OPERATOR_DIDS).includes(caller)) {
       return Promise.resolve({ status: 403 });
     }
 
-    const batch = Schema.decodeUnknownOption(Schema.fromJsonString(SeedBatch), {
-      onExcessProperty: "error",
-    })(json);
-
-    if (
-      Option.isNone(batch) ||
-      batch.value.rows.some(
-        ({ document, state }) =>
-          document !== undefined && document.id !== state.did
-      )
-    ) {
-      return Promise.resolve({ status: 400 });
-    }
-
     return Effect.runPromise(
-      IssuerStore.use((store) =>
-        store.transaction((tx) => {
-          for (const { document, state } of batch.value.rows) {
-            if (document !== undefined) {
-              tx.cacheAuthDocument(document);
-            }
-
-            tx.observe(state);
-          }
-
-          return { status: 200 };
-        })
-      ).pipe(
-        Effect.provide(this.store),
-        Effect.catchTag("XrpcFailure", (error) =>
-          Effect.succeed({ status: error.status })
-        )
-      )
+      applySeedBatch(json).pipe(Effect.provide(this.store))
     );
   }
 

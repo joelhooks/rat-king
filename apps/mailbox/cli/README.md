@@ -64,6 +64,38 @@ Use this only with a separately verified list of retired mailbox names. The file
 
 This operator-only procedure writes the issuer's retired directory index. It never reads a mailbox, checks a lease or changes mailbox retirement. New rows use the call time and operator identity, with no successor. Unknown names are not written. It can hide a live name if the input is wrong, so it is not a replacement for `retire`. `unretire` still clears both mailbox retirement and the index. The `retired` command and recipient resolution still inspect mailbox retirement; they are not cell-free bulk verification tools.
 
+## Directory document seed
+
+```sh
+node /tmp/mailbox.mjs seed-documents --snapshot ./snapshot-dir --dry-run
+node /tmp/mailbox.mjs seed-documents --snapshot ./snapshot-dir
+```
+
+Run this before directory cutover. `--snapshot` is a bundle written by `ratking snapshot --out`. The command reads `names.json` and `retired.json` and refuses either file if it contains a private JWK field (`d`) anywhere. It keeps live names only: those not marked `retired` and not listed in `retired.json`. It asks the Issuer which of their DIDs already have directory documents through the operator-only `admin.getDirectoryDocuments`, 100 DIDs per call, and wakes no Mailbox. Missing documents go through `admin.seedNameState` as document-only rows, at most 100 per batch, and no standing is written. When the Issuer holds a different document for a DID, the command lists its names under `conflictNames` and never overwrites it.
+
+The command prints one JSON receipt with `runId`, `snapshot`, `totals` (`names`, `retired`, `dids`), `missing`, `alreadyPresent`, `conflicts` and `seeded`. `--dry-run` writes nothing; it prints the same counts and `conflictNames`, so conflicts can be decided before any write. A rerun over the same snapshot seeds 0. If a batch fails, the error says how many documents were seeded before it, and rerunning is safe.
+
+After cutover, a bearer token whose `iss` has no Issuer document is refused with 401 `NotRegistered` before any Mailbox is woken, and `getPeerDocument` refuses an unregistered DID with 404 `NotRegistered`. With the views flag set, an Issuer failure on the signer path is 503 with no wake. The flag is never removed after cutover. Before cutover, both paths still fall back to the caller's Mailbox; on the signer path that includes a failed or unbound Issuer, which logs a warning instead of refusing.
+
+### Read-through backfill
+
+The snapshot holds only names the Issuer already binds, and every bound name carries a document, so a seed from it normally finds nothing missing. It serves as a cross-check. The signers at risk are DIDs that authenticate but are in neither `names` nor `issuer_documents`. Before cutover, each Mailbox signer lookup that finds a document writes it through to the Issuer. The write succeeds at most once per DID per isolate. A failed or timed-out write is retried after 30 seconds, so lookups within that window make no Issuer call. Lookups share no in-flight call across requests; two concurrent cold lookups may each make one write, and the Issuer answers the second with `present`. The write never overwrites a different document; that case logs `Directory backfill refused`. It never fails authentication either; a failed write logs `Directory backfill failed`. A DID the backfill refuses to write is skipped, counted under its reason and logged as `Directory backfill skipped` with `did` and `reason`. The reasons are `retired` (the name is in the Issuer retired index), `id-mismatch` (the Mailbox document names another DID), `private-key` (it carries `privateKeyJwk` or `privateKeyMultibase`) and `undecodable`. Each new document gets a row in `document_backfills`. Documents keep their extra fields such as `service` and `alsoKnownAs`. Conflicts compare keys only.
+
+Read the count and DIDs with `node /tmp/mailbox.mjs document-backfills`. It pages the operator-only `admin.listDocumentBackfills` and prints `{total, skipped, skippedByReason, backfills: [{did, backfilledAt}]}`, where `skippedByReason` maps each reason to its count. A skipped DID gets 401 after cutover until its Mailbox document is fixed; find it with the `Directory backfill skipped` log. After cutover there is no backfill.
+
+The cutover check is cached per isolate. A cut-over answer lasts for the isolate's life, because the marker is durable. A not-yet answer is rechecked after 30 seconds. Each request makes its own Issuer call while the cache is cold; only plain timestamps are shared between requests. After cutover, a signer the Issuer knows is cached for 60 seconds, so its repeated auths in that window make no Issuer call. A miss is never cached. Every per-isolate memo (the cutover answers, backfill retry times, known signers and logged unregistered signers) holds at most 10,000 entries and drops the oldest first. Every Issuer call on the signer path (the cutover check, the document lookup and the backfill) times out after 2 seconds. Before cutover a timeout falls back to the Mailbox with a warning. After cutover it is 503 with no wake.
+
+### After cutover, a known signer gets 401
+
+A signer the backfill never saw has no Issuer document, so after cutover its bearer tokens get 401 `NotRegistered`. The Worker logs `Directory unregistered signer` with the `did` annotation, once per DID per isolate (a DID evicted from the 10,000-entry memo can log again).
+
+1. Grep the Worker logs for `Directory unregistered signer` and collect the DIDs that should still authenticate.
+2. Run `node /tmp/mailbox.mjs seed-from-mailbox --did <did> [--did <did> ...] --dry-run`. The dry run writes nothing.
+3. Run the same command without `--dry-run`. It calls the operator-only `admin.seedFromMailbox`, at most 100 DIDs per call. For each DID it wakes that Mailbox once, reads its registered document and caches it through the same conflict-safe path as the backfill. The receipt lists `seeded`, `alreadyPresent`, `conflicts`, `retired`, `invalid` (the Mailbox document is unreadable or names another DID) and `noMailboxDocument`.
+4. Rerun it. Every DID seeded in step 3 should now be in `alreadyPresent`, and the signer authenticates on its next request.
+
+A conflict is never overwritten; decide it by hand. Setting the views flag to `degraded` does not fix a 401. Degraded is still cutover for the signer path.
+
 ## Roles
 
 ```sh

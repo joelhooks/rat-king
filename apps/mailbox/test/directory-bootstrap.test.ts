@@ -41,6 +41,7 @@ it.effect.prop(
         DID_DOCUMENTS: "[]",
         ISSUER: {
           getByName: () => ({
+            backfillDirectoryDocument: () => Promise.resolve("present"),
             directoryBootstrap: (flags?: string) =>
               run(
                 IssuerStore.use((index) =>

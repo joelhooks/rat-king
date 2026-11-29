@@ -18,7 +18,7 @@ import {
   stateColumns,
   writeTicket,
 } from "./issuer-name-state.ts";
-import { fingerprint } from "./issuer-policy.ts";
+import { keyFingerprint } from "./issuer-policy.ts";
 import type { Binding, PublicDocument } from "./issuer-policy.ts";
 import { NameState } from "./name-state.ts";
 import type {
@@ -61,6 +61,25 @@ export interface IssuerTransaction {
   readonly enroll: (host: string, document?: PublicDocument) => void;
   readonly authDocument: (did: string) => PublicDocument | undefined;
   readonly cacheAuthDocument: (document: PublicDocument) => void;
+  readonly backfillAuthDocument: (
+    document: PublicDocument,
+    at: number,
+    write: boolean
+  ) => BackfillOutcomeValue;
+  readonly recordBackfillSkip: (
+    did: string,
+    reason: BackfillSkipReasonValue,
+    at: number
+  ) => void;
+  readonly documentBackfillSkips: () => readonly {
+    readonly reason: BackfillSkipReasonValue;
+    readonly count: number;
+  }[];
+  readonly documentBackfills: (
+    after: string,
+    limit: number
+  ) => readonly DocumentBackfill[];
+  readonly documentBackfillCount: () => number;
   readonly observation: (did: string) => NameStateValue | undefined;
   readonly observe: (state: NameStateValue) => number;
   readonly projectedRetirements: (
@@ -126,6 +145,35 @@ const NameRow = Schema.Struct({
 
 const ParentRow = Schema.Struct({ parent: Schema.fromJsonString(Parent) });
 
+export const BackfillSkipReason = Schema.Literals([
+  "retired",
+  "id-mismatch",
+  "private-key",
+  "undecodable",
+]);
+
+export type BackfillSkipReasonValue = typeof BackfillSkipReason.Type;
+
+export const BackfillOutcome = Schema.Literals([
+  "backfilled",
+  "present",
+  "conflict",
+  ...BackfillSkipReason.literals,
+]);
+
+const SkipRow = Schema.Struct({
+  count: Schema.Int,
+  reason: BackfillSkipReason,
+});
+
+export type BackfillOutcomeValue = typeof BackfillOutcome.Type;
+
+const BackfillRow = Schema.Struct({ at: Schema.Int, did: Schema.String });
+
+export type DocumentBackfill = typeof BackfillRow.Type;
+
+const CountRow = Schema.Struct({ total: Schema.Int });
+
 const RoleRow = Schema.Struct({
   name: Schema.String,
   role: Schema.String,
@@ -172,6 +220,12 @@ export const issuerStore = (sql: Sql) => {
     "CREATE TABLE IF NOT EXISTS issuer_documents (did TEXT PRIMARY KEY, document TEXT NOT NULL)"
   );
   sql.exec(
+    "CREATE TABLE IF NOT EXISTS document_backfills (did TEXT PRIMARY KEY, backfilled_at INTEGER NOT NULL)"
+  );
+  sql.exec(
+    "CREATE TABLE IF NOT EXISTS document_backfill_skips (did TEXT PRIMARY KEY, reason TEXT NOT NULL, skipped_at INTEGER NOT NULL)"
+  );
+  sql.exec(
     "CREATE TABLE IF NOT EXISTS names (name TEXT PRIMARY KEY, did TEXT NOT NULL UNIQUE, host TEXT NOT NULL, fingerprint TEXT NOT NULL, document TEXT NOT NULL)"
   );
   sql.exec(
@@ -211,6 +265,44 @@ export const issuerStore = (sql: Sql) => {
             Schema.Struct({ document: NameRow.fields.document })
           )(row).document;
     },
+    backfillAuthDocument: (document, at, write) => {
+      const prior = transaction.authDocument(document.id);
+
+      if (prior !== undefined) {
+        return keyFingerprint(prior) === keyFingerprint(document)
+          ? "present"
+          : "conflict";
+      }
+
+      if (
+        [...sql.exec("SELECT 1 FROM retired WHERE did=? LIMIT 1", document.id)]
+          .length > 0
+      ) {
+        if (write) {
+          transaction.recordBackfillSkip(document.id, "retired", at);
+        }
+
+        return "retired";
+      }
+
+      if (!write) {
+        return "backfilled";
+      }
+
+      sql.exec(
+        "INSERT INTO issuer_documents (did,document) VALUES (?,?)",
+        document.id,
+        JSON.stringify(document)
+      );
+      sql.exec(
+        "INSERT OR IGNORE INTO document_backfills (did,backfilled_at) VALUES (?,?)",
+        document.id,
+        at
+      );
+      sql.exec("DELETE FROM document_backfill_skips WHERE did=?", document.id);
+
+      return "backfilled";
+    },
     beginCompensation: (ticket, compensation) =>
       beginCompensation(sql, ticket, compensation),
     bind: (name, binding, document, parent) => {
@@ -246,7 +338,10 @@ export const issuerStore = (sql: Sql) => {
     cacheAuthDocument: (document) => {
       const prior = transaction.authDocument(document.id);
 
-      if (prior !== undefined && fingerprint(prior) !== fingerprint(document)) {
+      if (
+        prior !== undefined &&
+        keyFingerprint(prior) !== keyFingerprint(document)
+      ) {
         throw failure("DocumentConflict", 409);
       }
 
@@ -260,6 +355,26 @@ export const issuerStore = (sql: Sql) => {
       [...sql.exec("DELETE FROM roles WHERE name=? RETURNING name", name)]
         .length > 0,
     directoryBootstrap: (mode) => directoryBootstrap(sql, mode),
+    documentBackfillCount: () =>
+      Schema.decodeUnknownSync(CountRow)(
+        [...sql.exec("SELECT COUNT(*) AS total FROM document_backfills")].at(0)
+      ).total,
+    documentBackfillSkips: () =>
+      Array.from(
+        sql.exec(
+          "SELECT reason,COUNT(*) AS count FROM document_backfill_skips GROUP BY reason ORDER BY reason ASC"
+        ),
+        (row) => Schema.decodeUnknownSync(SkipRow)(row)
+      ),
+    documentBackfills: (after, limit) =>
+      Array.from(
+        sql.exec(
+          "SELECT did,backfilled_at AS at FROM document_backfills WHERE did > ? ORDER BY did ASC LIMIT ?",
+          after,
+          limit
+        ),
+        (row) => Schema.decodeUnknownSync(BackfillRow)(row)
+      ),
     dueTickets: (now) => claimDueTickets(sql, now),
     enroll: (host, document) => {
       sql.exec("INSERT OR IGNORE INTO hosts (did) VALUES (?)", host);
@@ -340,6 +455,14 @@ export const issuerStore = (sql: Sql) => {
               },
             ]
       ),
+    recordBackfillSkip: (did, reason, at) => {
+      sql.exec(
+        "INSERT INTO document_backfill_skips (did,reason,skipped_at) VALUES (?,?,?) ON CONFLICT(did) DO UPDATE SET reason=excluded.reason, skipped_at=excluded.skipped_at",
+        did,
+        reason,
+        at
+      );
+    },
     retire: (retired) => {
       sql.exec(
         "INSERT INTO retired (name,did,retired_at,successor,by,updated_at) VALUES (?,?,?,?,?,NULLIF(?,'')) ON CONFLICT(name) DO UPDATE SET did=excluded.did, retired_at=excluded.retired_at, successor=excluded.successor, by=excluded.by, updated_at=excluded.updated_at",

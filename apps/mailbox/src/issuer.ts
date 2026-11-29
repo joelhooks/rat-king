@@ -1,4 +1,6 @@
 /* oxlint-disable eslint/max-classes-per-file, promise/prefer-await-to-callbacks -- Effect service ports share their owning issuer module; Effect boundary transformations are not Promise callbacks. */
+import * as DirectoryDocuments from "@rat-king/lexicon/admin.getDirectoryDocuments";
+import * as DocumentBackfills from "@rat-king/lexicon/admin.listDocumentBackfills";
 import * as Defs from "@rat-king/lexicon/defs";
 import * as DeleteRole from "@rat-king/lexicon/identity.deleteRole";
 import * as Enroll from "@rat-king/lexicon/identity.enrollHost";
@@ -43,6 +45,7 @@ import {
 } from "./list-names.ts";
 import type { ProjectionViews } from "./list-names.ts";
 import type { SuccessorCheckValue } from "./name-state.ts";
+import { isoTime } from "./retirement.ts";
 import { MAX_HOPS, resolveRoute } from "./roles.ts";
 import type { RouteView } from "./roles.ts";
 import type { RetirementValue } from "./store.ts";
@@ -60,6 +63,8 @@ export const issuerMethods = [
   ListRoles.Method,
   ResolveRecipient.Method,
   SetSuccessor.Method,
+  DirectoryDocuments.Method,
+  DocumentBackfills.Method,
 ];
 
 export class NamedCell extends Context.Service<
@@ -145,6 +150,12 @@ export class IssuerHandlers extends Context.Service<
     readonly setSuccessor: (
       input: SetSuccessor.InputValue
     ) => Effect.Effect<SetSuccessor.OutputValue, XrpcFailure>;
+    readonly getDirectoryDocuments: (
+      input: DirectoryDocuments.InputValue
+    ) => Effect.Effect<DirectoryDocuments.OutputValue, XrpcFailure>;
+    readonly listDocumentBackfills: (
+      params: DocumentBackfills.ParamsValue
+    ) => Effect.Effect<DocumentBackfills.OutputValue, XrpcFailure>;
   }
 >()("mailbox/IssuerHandlers") {}
 
@@ -469,6 +480,61 @@ export const issuerHandlers = (
           return yield* output(Enroll.Output, { did: document.id });
         }),
         ...listing,
+        getDirectoryDocuments: Effect.fn("Issuer.getDirectoryDocuments")(
+          function* getDirectoryDocuments(input) {
+            yield* requireOperator();
+
+            const documents = yield* store.transaction((tx) =>
+              [...new Set(input.dids)].flatMap((did) => {
+                const found = tx.authDocument(did);
+
+                return found === undefined ? [] : [found];
+              })
+            );
+
+            return yield* output(DirectoryDocuments.Output, { documents });
+          }
+        ),
+        listDocumentBackfills: Effect.fn("Issuer.listDocumentBackfills")(
+          function* listDocumentBackfills(params) {
+            yield* requireOperator();
+
+            const limit =
+              params.limit ?? DocumentBackfills.Method.defaults.limit;
+
+            const { rows, skips, total } = yield* store.transaction((tx) => ({
+              rows: tx.documentBackfills(params.cursor ?? "", limit + 1),
+              skips: tx.documentBackfillSkips(),
+              total: tx.documentBackfillCount(),
+            }));
+
+            const backfills = rows
+              .slice(0, limit)
+              .map(({ at, did }) => ({ backfilledAt: isoTime(at), did }));
+
+            const last = backfills.at(-1);
+
+            const skippedByReason = skips.map(({ count, reason }) => ({
+              count,
+              reason,
+            }));
+
+            const skipped = skips.reduce((sum, { count }) => sum + count, 0);
+
+            return yield* output(
+              DocumentBackfills.Output,
+              rows.length > limit && last !== undefined
+                ? {
+                    backfills,
+                    cursor: last.did,
+                    skipped,
+                    skippedByReason,
+                    total,
+                  }
+                : { backfills, skipped, skippedByReason, total }
+            );
+          }
+        ),
         listNames: bootstrap
           ? Effect.fn("Issuer.bootstrapListNames")(
               function* bootstrapListNames(params) {
@@ -991,6 +1057,24 @@ export const issuerRoute = Effect.fn("Issuer.route")(function* issuerRoute(
         Schema.decodeUnknownEffect(SetSuccessor.Input)(request.input).pipe(
           Effect.flatMap(handlers.setSuccessor)
         )
+      );
+    }
+
+    case DocumentBackfills.Method.nsid: {
+      return yield* respond(
+        DocumentBackfills.Output,
+        Schema.decodeUnknownEffect(DocumentBackfills.Params)(
+          request.params ?? {}
+        ).pipe(Effect.flatMap(handlers.listDocumentBackfills))
+      );
+    }
+
+    case DirectoryDocuments.Method.nsid: {
+      return yield* respond(
+        DirectoryDocuments.Output,
+        Schema.decodeUnknownEffect(DirectoryDocuments.Input)(
+          request.input
+        ).pipe(Effect.flatMap(handlers.getDirectoryDocuments))
       );
     }
 

@@ -1,0 +1,45 @@
+{
+  "lexicon": 1,
+  "id": "sh.mschf.ratking.admin.getDirectoryDocuments",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Operators only. Report which of up to 100 DIDs already have a public document in the Issuer directory, and return those documents. Reads the Issuer copy only; no Mailbox cell is read or woken. A DID without a directory document is absent from the output.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["dids"],
+          "properties": {
+            "dids": {
+              "type": "array",
+              "minLength": 1,
+              "maxLength": 100,
+              "items": { "type": "string", "format": "did" }
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["documents"],
+          "properties": {
+            "documents": {
+              "type": "array",
+              "maxLength": 100,
+              "items": { "type": "ref", "ref": "sh.mschf.ratking.defs#didDocument" }
+            }
+          }
+        }
+      },
+      "errors": [
+        { "name": "InvalidRequest" },
+        { "name": "AuthRequired" },
+        { "name": "Forbidden" },
+        { "name": "MailboxUnavailable" }
+      ]
+    }
+  }
+}
