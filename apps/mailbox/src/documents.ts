@@ -1,7 +1,7 @@
 import { canonical } from "@rat-king/envelope/canonical";
 /* oxlint-disable typescript/promise-function-async -- Lazy DO RPC adapters. */
 import type { XrpcFailure } from "@rat-king/lexicon/xrpc-failure";
-import { Effect, Schema } from "effect";
+import { Effect, Option, Schema } from "effect";
 
 import { base64url, Document, Documents, documentResolver } from "./auth.ts";
 import type { Bindings } from "./bindings.ts";
@@ -84,19 +84,65 @@ export const lookupPeerDocument = Effect.fn("Directory.lookup")(
   }
 );
 
-export const peerDocument = (env: Bindings, issuer: string, did: string) =>
-  lookupPeerDocument(
+const requireRegistration = (
+  env: Pick<DirectoryAuthBindings, "ISSUER" | "NAME_STATE_VIEWS">,
+  peer: string
+) =>
+  Effect.fromNullishOr(env.ISSUER?.getByName(issuerInstance)).pipe(
+    Effect.mapError(() => failure("MailboxUnavailable", 503)),
+    Effect.flatMap((directory) =>
+      Effect.tryPromise({
+        catch: () => failure("MailboxUnavailable", 503),
+        try: () => directory.directoryBootstrap(env.NAME_STATE_VIEWS),
+      }).pipe(
+        Effect.flatMap((bootstrap) =>
+          bootstrap
+            ? Effect.void
+            : Effect.tryPromise({
+                catch: () => failure("MailboxUnavailable", 503),
+                try: () => directory.directoryDocument(peer),
+              }).pipe(
+                Effect.flatMap((known) =>
+                  Option.isSome(Option.fromNullishOr(known))
+                    ? Effect.void
+                    : Effect.fail(failure("NotRegistered", 404))
+                )
+              )
+        )
+      )
+    )
+  );
+
+export const peerDocument = (
+  env: Pick<
+    DirectoryAuthBindings,
+    "DID_DOCUMENTS" | "ISSUER" | "MAILBOX" | "NAME_STATE_VIEWS"
+  >,
+  issuer: string,
+  did: string
+) => {
+  const configured = configuredDocuments(env);
+  const isConfigured = configured.some((candidate) => candidate.id === did);
+
+  return lookupPeerDocument(
     {
-      configured: configuredDocuments(env),
+      configured,
       registered: (peer) =>
-        Effect.tryPromise({
-          catch: () => failure("MailboxUnavailable", 503),
-          try: () => env.MAILBOX.getByName(peer).registeredDocument(),
-        }),
+        isConfigured
+          ? Effect.succeed(Option.getOrUndefined(Option.none<string>()))
+          : requireRegistration(env, peer).pipe(
+              Effect.andThen(
+                Effect.tryPromise({
+                  catch: () => failure("MailboxUnavailable", 503),
+                  try: () => env.MAILBOX.getByName(peer).registeredDocument(),
+                })
+              )
+            ),
     },
     issuer,
     did
   );
+};
 
 interface DocumentBindings extends Pick<Bindings, "DID_DOCUMENTS"> {
   readonly MAILBOX: {
