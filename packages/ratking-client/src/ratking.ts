@@ -43,7 +43,6 @@ import {
   Match,
   Option,
   Path,
-  Predicate,
   Ref,
   Result,
   Schedule,
@@ -141,7 +140,7 @@ import {
   boundIntake,
   intakeTimeout,
   readerProgress,
-  retryUntilSuccess,
+  superviseRetries,
   watchReader,
 } from "./reader-liveness.ts";
 import type { IntakeBudget } from "./reader-liveness.ts";
@@ -1293,15 +1292,8 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     name: Option.Option<string>,
     effect: Effect.Effect<A, E, R>
   ): Effect.Effect<A, never, R> =>
-    retryUntilSuccess(effect, 0, (failure, identityFailures) =>
+    superviseRetries(effect, attempts, (failure, { attempt, notice, reason }) =>
       Effect.gen(function* failedAttempt() {
-        const attempt = yield* Ref.updateAndGet(attempts, (count) => count + 1);
-        const reason = reasonOf(failure);
-
-        const consecutive = Predicate.isTagged(failure, "IdentityError")
-          ? identityFailures + 1
-          : 0;
-
         yield* Ref.update(health, (current) => ({
           ...current,
           lastError: Option.some(errorTag(failure)),
@@ -1310,17 +1302,13 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
         const next = ReaderState.Retrying({ attempt, name, reason });
 
-        if (consecutive >= 3) {
-          Object.assign(next, {
-            notice: `Rat King cannot get its identity: ${reason}. Retrying automatically; fix the cause, then use /ratking connect or restart.`,
-          });
+        if (Option.isSome(notice)) {
+          Object.assign(next, { notice: notice.value });
         }
 
         yield* setState(next);
 
         yield* readerRetryDelay(attempt).pipe(Effect.flatMap(Effect.sleep));
-
-        return consecutive;
       })
     );
 
