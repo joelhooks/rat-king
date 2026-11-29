@@ -22,6 +22,7 @@
         { "name": "AuthRequired" },
         { "name": "Forbidden" },
         { "name": "DocumentNotFound" },
+        { "name": "NotRegistered" },
         { "name": "MailboxUnavailable" }
       ]
     }

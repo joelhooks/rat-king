@@ -57,6 +57,7 @@ export const KnownErrors = [
   "AuthRequired",
   "Forbidden",
   "DocumentNotFound",
+  "NotRegistered",
   "MailboxUnavailable",
 ] as const;
 
