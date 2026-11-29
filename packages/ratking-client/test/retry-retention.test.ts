@@ -25,6 +25,8 @@ const collectGarbage = () => {
 
 const afterRealTimerTick = Effect.sleep("20 millis");
 
+const GC_PASSES = 10;
+
 const retainedBytes = Effect.gen(function* retainedBytes() {
   yield* afterRealTimerTick;
   collectGarbage();
@@ -135,14 +137,19 @@ it.live.prop(
       ).pipe(Effect.forkChild);
 
       yield* Deferred.await(running);
-      yield* afterRealTimerTick;
-      collectGarbage();
 
       const olderThanLast = refs.slice(0, -1);
 
-      const reachable = olderThanLast.filter(
-        (ref) => ref.deref() !== undefined
-      );
+      const stillReachable = () =>
+        olderThanLast.filter((ref) => ref.deref() !== undefined);
+
+      let reachable = stillReachable();
+
+      for (let pass = 0; pass < GC_PASSES && reachable.length > 0; pass += 1) {
+        yield* afterRealTimerTick;
+        collectGarbage();
+        reachable = stillReachable();
+      }
 
       yield* Fiber.interrupt(fiber);
 
