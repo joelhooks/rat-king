@@ -64,6 +64,19 @@ Use this only with a separately verified list of retired mailbox names. The file
 
 This operator-only procedure writes the issuer's retired directory index. It never reads a mailbox, checks a lease or changes mailbox retirement. New rows use the call time and operator identity, with no successor. Unknown names are not written. It can hide a live name if the input is wrong, so it is not a replacement for `retire`. `unretire` still clears both mailbox retirement and the index. The `retired` command and recipient resolution still inspect mailbox retirement; they are not cell-free bulk verification tools.
 
+## Directory document seed
+
+```sh
+node /tmp/mailbox.mjs seed-documents --snapshot ./snapshot-dir --dry-run
+node /tmp/mailbox.mjs seed-documents --snapshot ./snapshot-dir
+```
+
+Run this before directory cutover. `--snapshot` is a bundle written by `ratking snapshot --out`. The command reads `names.json` and `retired.json` and refuses either file if it contains a private JWK field (`d`) anywhere. It keeps live names only: those not marked `retired` and not listed in `retired.json`. It asks the Issuer which of their DIDs already have directory documents through the operator-only `admin.getDirectoryDocuments`, 100 DIDs per call, and wakes no Mailbox. Missing documents go through `admin.seedNameState` as document-only rows, at most 100 per batch, and no standing is written. When the Issuer holds a different document for a DID, the command lists its names under `conflictNames` and never overwrites it.
+
+The command prints one JSON receipt with `runId`, `snapshot`, `totals` (`names`, `retired`, `dids`), `missing`, `alreadyPresent`, `conflicts` and `seeded`. `--dry-run` reports counts only and writes nothing. A rerun over the same snapshot seeds 0. If a batch fails, the error says how many documents were seeded before it, and rerunning is safe.
+
+After cutover, a bearer token whose `iss` has no Issuer document is refused with 401 `NotRegistered` before any Mailbox is woken, and `getPeerDocument` refuses an unregistered DID with 404 `NotRegistered`. Before cutover, both paths still fall back to the caller's Mailbox.
+
 ## Roles
 
 ```sh

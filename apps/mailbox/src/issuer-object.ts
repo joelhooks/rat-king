@@ -15,7 +15,7 @@ import {
   isDirectoryMethod,
   projectionViews,
 } from "./list-names.ts";
-import { SeedBatch } from "./name-state-seed.ts";
+import { applySeedBatch } from "./name-state-seed.ts";
 import { NameState } from "./name-state.ts";
 import { drainTickets } from "./name-tickets.ts";
 
@@ -62,39 +62,8 @@ export class Issuer extends DurableObject<Bindings> {
       return Promise.resolve({ status: 403 });
     }
 
-    const batch = Schema.decodeUnknownOption(Schema.fromJsonString(SeedBatch), {
-      onExcessProperty: "error",
-    })(json);
-
-    if (
-      Option.isNone(batch) ||
-      batch.value.rows.some(
-        ({ document, state }) =>
-          document !== undefined && document.id !== state.did
-      )
-    ) {
-      return Promise.resolve({ status: 400 });
-    }
-
     return Effect.runPromise(
-      IssuerStore.use((store) =>
-        store.transaction((tx) => {
-          for (const { document, state } of batch.value.rows) {
-            if (document !== undefined) {
-              tx.cacheAuthDocument(document);
-            }
-
-            tx.observe(state);
-          }
-
-          return { status: 200 };
-        })
-      ).pipe(
-        Effect.provide(this.store),
-        Effect.catchTag("XrpcFailure", (error) =>
-          Effect.succeed({ status: error.status })
-        )
-      )
+      applySeedBatch(json).pipe(Effect.provide(this.store))
     );
   }
 

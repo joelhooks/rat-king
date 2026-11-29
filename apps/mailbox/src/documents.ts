@@ -8,6 +8,7 @@ import type { Bindings } from "./bindings.ts";
 import { bundledDocuments } from "./bundled-documents.ts";
 import { failure } from "./failure.ts";
 import { issuerInstance } from "./issuer-policy.ts";
+import { directoryMode } from "./list-names.ts";
 
 export const didAllowlist = (value: string | undefined) =>
   Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(Schema.String)))(
@@ -85,8 +86,9 @@ export const lookupPeerDocument = Effect.fn("Directory.lookup")(
 );
 
 const requireRegistration = (
-  env: Pick<DirectoryAuthBindings, "ISSUER" | "NAME_STATE_VIEWS">,
-  peer: string
+  env: Pick<DocumentBindings, "ISSUER" | "NAME_STATE_VIEWS">,
+  peer: string,
+  status = 404
 ) =>
   Effect.fromNullishOr(env.ISSUER?.getByName(issuerInstance)).pipe(
     Effect.mapError(() => failure("MailboxUnavailable", 503)),
@@ -105,7 +107,7 @@ const requireRegistration = (
                 Effect.flatMap((known) =>
                   Option.isSome(Option.fromNullishOr(known))
                     ? Effect.void
-                    : Effect.fail(failure("NotRegistered", 404))
+                    : Effect.fail(failure("NotRegistered", status))
                 )
               )
         )
@@ -113,9 +115,18 @@ const requireRegistration = (
     )
   );
 
+export const requireSigner = (
+  env: Pick<DocumentBindings, "ISSUER" | "NAME_STATE_VIEWS">,
+  signer: string
+) =>
+  env.ISSUER === undefined &&
+  directoryMode(env.NAME_STATE_VIEWS) === "bootstrap"
+    ? Effect.void
+    : requireRegistration(env, signer, 401);
+
 export const peerDocument = (
   env: Pick<
-    DirectoryAuthBindings,
+    DocumentBindings,
     "DID_DOCUMENTS" | "ISSUER" | "MAILBOX" | "NAME_STATE_VIEWS"
   >,
   issuer: string,
@@ -144,21 +155,15 @@ export const peerDocument = (
   );
 };
 
-interface DocumentBindings extends Pick<Bindings, "DID_DOCUMENTS"> {
+interface DocumentBindings extends Pick<
+  Bindings,
+  "DID_DOCUMENTS" | "NAME_STATE_VIEWS"
+> {
   readonly MAILBOX: {
     readonly getByName: (did: string) => {
       readonly registeredDocument: () => Promise<string | undefined>;
     };
   };
-  readonly ISSUER?: {
-    readonly getByName: (name: string) => {
-      readonly directoryDocument: (did: string) => Promise<string | undefined>;
-    };
-  };
-}
-
-interface DirectoryAuthBindings
-  extends DocumentBindings, Pick<Bindings, "NAME_STATE_VIEWS"> {
   readonly ISSUER?: {
     readonly getByName: (name: string) => {
       readonly directoryBootstrap: (configured?: string) => Promise<boolean>;
@@ -185,6 +190,10 @@ export const documentsLayer = (
         return configured;
       }
 
+      if (!directoryOnly) {
+        yield* requireSigner(env, did);
+      }
+
       const registered = yield* Effect.tryPromise({
         catch: () => failure("MailboxUnavailable", 503),
         try: () =>
@@ -205,7 +214,7 @@ export const documentsLayer = (
 };
 
 export const directoryDocuments = Effect.fn("Worker.directoryDocuments")(
-  function* directoryDocuments(env: DirectoryAuthBindings) {
+  function* directoryDocuments(env: DocumentBindings) {
     const issuer = env.ISSUER;
 
     if (issuer === undefined) {

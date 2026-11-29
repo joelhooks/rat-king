@@ -1,7 +1,7 @@
 {
   "effect": "4.1.4",
   "generatorVersion": "0.1.0",
-  "sourceDigest": "54ed83233f1964fedf2ca5238cc27cda724d22b4549328987dadebe0a2700e3f",
+  "sourceDigest": "6deea51a8b62c0f8e9d40fff2b89113fcd154dc20c61b37ce23ceabad1ba1d68",
   "sources": [
     "lexicons/sh/mschf/agentgraph/checkin.json",
     "lexicons/sh/mschf/agentgraph/friction.json",
@@ -9,6 +9,7 @@
     "lexicons/sh/mschf/agentgraph/plan.json",
     "lexicons/sh/mschf/agentgraph/turn.json",
     "lexicons/sh/mschf/agentgraph/wake.json",
+    "lexicons/sh/mschf/ratking/admin/getDirectoryDocuments.json",
     "lexicons/sh/mschf/ratking/admin/putDidDocument.json",
     "lexicons/sh/mschf/ratking/agent/profile.json",
     "lexicons/sh/mschf/ratking/attention/getPreferences.json",

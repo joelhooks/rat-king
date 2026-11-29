@@ -1,4 +1,5 @@
 /* oxlint-disable eslint/max-classes-per-file, promise/prefer-await-to-callbacks -- Effect service ports share their owning issuer module; Effect boundary transformations are not Promise callbacks. */
+import * as DirectoryDocuments from "@rat-king/lexicon/admin.getDirectoryDocuments";
 import * as Defs from "@rat-king/lexicon/defs";
 import * as DeleteRole from "@rat-king/lexicon/identity.deleteRole";
 import * as Enroll from "@rat-king/lexicon/identity.enrollHost";
@@ -60,6 +61,7 @@ export const issuerMethods = [
   ListRoles.Method,
   ResolveRecipient.Method,
   SetSuccessor.Method,
+  DirectoryDocuments.Method,
 ];
 
 export class NamedCell extends Context.Service<
@@ -145,6 +147,9 @@ export class IssuerHandlers extends Context.Service<
     readonly setSuccessor: (
       input: SetSuccessor.InputValue
     ) => Effect.Effect<SetSuccessor.OutputValue, XrpcFailure>;
+    readonly getDirectoryDocuments: (
+      input: DirectoryDocuments.InputValue
+    ) => Effect.Effect<DirectoryDocuments.OutputValue, XrpcFailure>;
   }
 >()("mailbox/IssuerHandlers") {}
 
@@ -469,6 +474,21 @@ export const issuerHandlers = (
           return yield* output(Enroll.Output, { did: document.id });
         }),
         ...listing,
+        getDirectoryDocuments: Effect.fn("Issuer.getDirectoryDocuments")(
+          function* getDirectoryDocuments(input) {
+            yield* requireOperator();
+
+            const documents = yield* store.transaction((tx) =>
+              [...new Set(input.dids)].flatMap((did) => {
+                const found = tx.authDocument(did);
+
+                return found === undefined ? [] : [found];
+              })
+            );
+
+            return yield* output(DirectoryDocuments.Output, { documents });
+          }
+        ),
         listNames: bootstrap
           ? Effect.fn("Issuer.bootstrapListNames")(
               function* bootstrapListNames(params) {
@@ -991,6 +1011,15 @@ export const issuerRoute = Effect.fn("Issuer.route")(function* issuerRoute(
         Schema.decodeUnknownEffect(SetSuccessor.Input)(request.input).pipe(
           Effect.flatMap(handlers.setSuccessor)
         )
+      );
+    }
+
+    case DirectoryDocuments.Method.nsid: {
+      return yield* respond(
+        DirectoryDocuments.Output,
+        Schema.decodeUnknownEffect(DirectoryDocuments.Input)(
+          request.input
+        ).pipe(Effect.flatMap(handlers.getDirectoryDocuments))
       );
     }
 

@@ -65,6 +65,7 @@ const mailboxCommands = [
   ["register", true],
   ["enroll-host", true],
   ["record-retired", true],
+  ["seed-documents", true],
   ["mark-read", true],
   ["retire", true],
   ["unretire", true],

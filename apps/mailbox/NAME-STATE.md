@@ -8,6 +8,8 @@ Use a verified offline Mailbox export and the Issuer auth snapshot or configured
 
 Put the verified public documents in `DID_DOCUMENTS` (preserve the existing entries) or cold-backfill the Issuer auth copy with the verified seed. Include only public keys. Verify each signer with a bounded signed request against the no-wake path before widening traffic. Do not import standing from a pre-expand export; use the fresh post-expand capture below.
 
+Cutover also gates every Mailbox signer lookup, not just directory endpoints. After it, a non-configured bearer-token signer without an Issuer document gets 401 `NotRegistered` and no Mailbox is woken. Seed the live snapshot's documents first with `mailbox seed-documents` (see `cli/README.md`), and check that its rerun seeds 0.
+
 ## Expand → seed → replay → cut over
 
 1. Deploy the Worker with `RAT_KING_NAME_STATE_VIEWS` omitted. Do not restart celld. This release expands storage, enables revision pushes and adds the scheduled singleton ticket drain (one invocation per minute). The Nest manifest changes; use the authorized legacy Worker ship path if the prepared ship reports `ManifestChange`. Confirm the bundle version and cron installation. Omission on a fresh Issuer is temporary scanguard bootstrap: directory auth still falls back to the caller’s Mailbox, live/idle queries use the existing read budget, and retired inventory and snapshot keep their existing index readers. No signer backfill is needed to land expand.

@@ -1,0 +1,335 @@
+import { it } from "@effect/vitest";
+import * as DirectoryDocuments from "@rat-king/lexicon/admin.getDirectoryDocuments";
+import { Effect, Layer, Option, Schema } from "effect";
+import { expect } from "vitest";
+
+import { Caller } from "../../src/caller.ts";
+import { fingerprint } from "../../src/issuer-policy.ts";
+import type { PublicDocument } from "../../src/issuer-policy.ts";
+import { IssuerStore, issuerStore } from "../../src/issuer-store.ts";
+import {
+  DocumentRegistry,
+  issuerHandlers,
+  issuerRoute,
+  NamedCell,
+} from "../../src/issuer.ts";
+import { applySeedBatch } from "../../src/name-state-seed.ts";
+import { testStoreFor } from "../../test/helpers.ts";
+import { CliError } from "../identity.ts";
+import { SEED_BATCH, seedDocuments } from "../seed-documents.ts";
+
+const operator = "did:web:operator.example.invalid";
+
+const Row = Schema.Struct({
+  issuer: Schema.Literals(["absent", "same", "conflict"]),
+  life: Schema.Literals(["live", "statusRetired", "listedRetired"]),
+});
+
+type RowValue = typeof Row.Type;
+
+const Rows = Schema.Array(Row).check(Schema.isMaxLength(260));
+
+const didOf = (index: number) => `did:web:n${index}.example.invalid`;
+
+const nameOf = (index: number) => `example/n${index}`;
+
+const documentOf = (index: number, key: string): PublicDocument => ({
+  authentication: [`${didOf(index)}#atproto`],
+  id: didOf(index),
+  keyAgreement: [],
+  verificationMethod: [
+    {
+      controller: didOf(index),
+      id: `${didOf(index)}#atproto`,
+      publicKeyJwk: { crv: "P-256", kty: "EC", x: key, y: "y" },
+    },
+  ],
+});
+
+const snapshotFiles = (rows: readonly RowValue[]) => {
+  const names = rows.map((row, index) => {
+    const entry = {
+      did: didOf(index),
+      document: documentOf(index, `s${index}`),
+      name: nameOf(index),
+    };
+
+    return row.life === "statusRetired"
+      ? { ...entry, status: "retired" }
+      : entry;
+  });
+
+  const retired = rows.flatMap((row, index) =>
+    row.life === "listedRetired"
+      ? [{ by: operator, did: didOf(index), name: nameOf(index) }]
+      : []
+  );
+
+  return {
+    namesText: JSON.stringify({
+      complete: true,
+      names,
+      snapshot: "snap",
+      total: names.length,
+    }),
+    retiredText: JSON.stringify({
+      complete: true,
+      retired,
+      snapshot: "snap",
+      total: retired.length,
+    }),
+  };
+};
+
+const world = Effect.fn("Test.seedWorld")(function* seedWorld(
+  rows: readonly RowValue[]
+) {
+  const db = yield* testStoreFor(operator);
+  const store = issuerStore(db.sql);
+
+  const calls = {
+    queried: new Array<readonly string[]>(),
+    seeded: new Array<readonly string[]>(),
+  };
+
+  const issuerDocument = (did: string) =>
+    IssuerStore.use((index) =>
+      index.transaction((tx) => tx.authDocument(did))
+    ).pipe(Effect.provide(store));
+
+  for (const [index, row] of rows.entries()) {
+    if (row.issuer !== "absent") {
+      yield* IssuerStore.use((index_) =>
+        index_.transaction((tx) => {
+          tx.cacheAuthDocument(
+            documentOf(index, row.issuer === "same" ? `s${index}` : `c${index}`)
+          );
+        })
+      ).pipe(Effect.provide(store));
+    }
+  }
+
+  const directory = {
+    documents: (dids: readonly string[]) =>
+      Effect.sync(() => calls.queried.push(dids)).pipe(
+        Effect.andThen(
+          issuerRoute({
+            input: { dids },
+            method: "POST",
+            nsid: DirectoryDocuments.Method.nsid,
+            params: undefined,
+          })
+        ),
+        Effect.map(
+          (response) =>
+            Schema.decodeUnknownSync(
+              Schema.fromJsonString(DirectoryDocuments.Output)
+            )(response.body).documents
+        ),
+        Effect.provide(
+          issuerHandlers({
+            config: Option.none(),
+            operators: [operator],
+            staticDids: new Set(),
+          }).pipe(
+            Layer.provide(store),
+            Layer.provide(Layer.mock(DocumentRegistry, {})),
+            Layer.provide(Layer.mock(NamedCell, {})),
+            Layer.provide(Layer.succeed(Caller, { did: operator }))
+          )
+        ),
+        Effect.orDie
+      ),
+    seed: (documents: readonly PublicDocument[]) =>
+      Effect.sync(() =>
+        calls.seeded.push(documents.map((document) => document.id))
+      ).pipe(
+        Effect.andThen(
+          applySeedBatch(
+            JSON.stringify({
+              rows: documents.map((document) => ({ document })),
+            })
+          )
+        ),
+        Effect.provide(store),
+        Effect.flatMap(({ status }) =>
+          status === 200
+            ? Effect.void
+            : Effect.fail(new CliError({ reason: `HTTP ${status}` }))
+        )
+      ),
+  };
+
+  const run = (dryRun: boolean) =>
+    seedDocuments({
+      ...snapshotFiles(rows),
+      directory,
+      dryRun,
+      runId: "run-1",
+    });
+
+  return { calls, issuerDocument, run };
+});
+
+const live = (row: RowValue) => row.life === "live";
+
+const indexes = (rows: readonly RowValue[], keep: (row: RowValue) => boolean) =>
+  rows.flatMap((row, index) => (keep(row) ? [index] : []));
+
+it.effect.prop(
+  "a real run seeds exactly the live documents the Issuer lacks, lists conflicts by name without overwriting them, and a rerun seeds 0",
+  [Rows],
+  ([rows]) =>
+    Effect.gen(function* receipt() {
+      const { issuerDocument, run } = yield* world(rows);
+
+      const missing = indexes(
+        rows,
+        (row) => live(row) && row.issuer === "absent"
+      );
+
+      const same = indexes(rows, (row) => live(row) && row.issuer === "same");
+
+      const conflicts = indexes(
+        rows,
+        (row) => live(row) && row.issuer === "conflict"
+      );
+
+      const first = yield* run(false);
+
+      expect(first).toMatchObject({
+        alreadyPresent: same.length,
+        conflictNames: conflicts.map(nameOf).toSorted(),
+        conflicts: conflicts.length,
+        dryRun: false,
+        runId: "run-1",
+        seeded: missing.length,
+        totals: {
+          dids: indexes(rows, live).length,
+          names: rows.length,
+          retired: rows.length - indexes(rows, live).length,
+        },
+      });
+
+      for (const index of [...missing, ...same]) {
+        const found = yield* issuerDocument(didOf(index));
+
+        expect(found && fingerprint(found)).toBe(
+          fingerprint(documentOf(index, `s${index}`))
+        );
+      }
+
+      for (const index of conflicts) {
+        const found = yield* issuerDocument(didOf(index));
+
+        expect(found && fingerprint(found)).toBe(
+          fingerprint(documentOf(index, `c${index}`))
+        );
+      }
+
+      expect(yield* run(false)).toMatchObject({
+        alreadyPresent: missing.length + same.length,
+        conflictNames: conflicts.map(nameOf).toSorted(),
+        seeded: 0,
+      });
+    }).pipe(Effect.scoped)
+);
+
+it.effect.prop("retired names are never queried or seeded", [Rows], ([rows]) =>
+  Effect.gen(function* retired() {
+    const { calls, issuerDocument, run } = yield* world(rows);
+
+    yield* run(false);
+
+    const dead = indexes(rows, (row) => row.life !== "live").map(didOf);
+    const touched = new Set([...calls.queried, ...calls.seeded].flat());
+
+    expect(dead.filter((did) => touched.has(did))).toEqual([]);
+
+    for (const index of indexes(
+      rows,
+      (row) => row.life !== "live" && row.issuer === "absent"
+    )) {
+      expect(yield* issuerDocument(didOf(index))).toBeUndefined();
+    }
+  }).pipe(Effect.scoped)
+);
+
+it.effect.prop(
+  "every Issuer query and seed call carries at most 100 DIDs",
+  [Rows],
+  ([rows]) =>
+    Effect.gen(function* batches() {
+      const { calls, run } = yield* world(rows);
+
+      yield* run(false);
+
+      expect(
+        [...calls.queried, ...calls.seeded].every(
+          (batch) => batch.length >= 1 && batch.length <= SEED_BATCH
+        )
+      ).toBe(true);
+    }).pipe(Effect.scoped)
+);
+
+it.effect.prop(
+  "a dry run writes nothing and reports the same counts the real run then acts on",
+  [Rows],
+  ([rows]) =>
+    Effect.gen(function* dryRun() {
+      const { calls, run } = yield* world(rows);
+      const dry = yield* run(true);
+
+      expect(calls.seeded).toEqual([]);
+
+      const real = yield* run(false);
+
+      expect(dry).not.toHaveProperty("conflictNames");
+      expect(dry).toMatchObject({
+        alreadyPresent: real.alreadyPresent,
+        conflicts: real.conflicts,
+        dryRun: true,
+        missing: real.seeded,
+        seeded: 0,
+      });
+    }).pipe(Effect.scoped)
+);
+
+it.effect.prop(
+  "input carrying a private JWK field anywhere is refused before any Issuer call",
+  [Rows.check(Schema.isMinLength(1)), Schema.Literals(["names", "retired"])],
+  ([rows, where]) =>
+    Effect.gen(function* privateKey() {
+      const files = snapshotFiles(rows);
+      let calls = 0;
+
+      const directory = {
+        documents: () => Effect.sync(() => (calls += 1)).pipe(Effect.as([])),
+        seed: () => Effect.sync(() => (calls += 1)),
+      };
+
+      const tainted =
+        where === "names"
+          ? {
+              ...files,
+              namesText: files.namesText.replace('"y":"y"', '"y":"y","d":"z"'),
+            }
+          : {
+              ...files,
+              retiredText: files.retiredText.replace(
+                '"complete":true',
+                '"complete":true,"d":"z"'
+              ),
+            };
+
+      const refusal = yield* seedDocuments({
+        ...tainted,
+        directory,
+        dryRun: false,
+        runId: "run-1",
+      }).pipe(Effect.flip);
+
+      expect(refusal.reason).toContain("private JWK field (d)");
+      expect(calls).toBe(0);
+    }).pipe(Effect.scoped)
+);

@@ -1,5 +1,6 @@
 import { EnvelopeFailure } from "@rat-king/envelope/failure";
 import { openPlaintext } from "@rat-king/envelope/signed";
+import * as DirectoryDocuments from "@rat-king/lexicon/admin.getDirectoryDocuments";
 import * as PutDocument from "@rat-king/lexicon/admin.putDidDocument";
 import * as AttentionStatus from "@rat-king/lexicon/attention.status";
 import * as Defs from "@rat-king/lexicon/defs";
@@ -1745,7 +1746,12 @@ const serviceRequest = (
 const requestDocuments = (env: Bindings, nsid: string) =>
   isDirectoryMethod(nsid)
     ? directoryDocuments(env)
-    : Effect.succeed(documentsLayer(env, nsid === seedNameStateNsid));
+    : Effect.succeed(
+        documentsLayer(
+          env,
+          nsid === seedNameStateNsid || nsid === DirectoryDocuments.Method.nsid
+        )
+      );
 
 const seedStanding = Effect.fn("Issuer.seedStanding")(function* seedStanding(
   request: Request,

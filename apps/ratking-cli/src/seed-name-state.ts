@@ -9,6 +9,7 @@ import { secretStoreLayer } from "../../mailbox/cli/secrets.ts";
 import {
   SeedRow,
   seedNameStateNsid,
+  seedRowDid,
 } from "../../mailbox/src/name-state-seed.ts";
 import { operatorConfig } from "./operator-config.ts";
 import { SnapshotError } from "./snapshot.ts";
@@ -44,13 +45,7 @@ export const seedNameState = Effect.fn("NameState.seed")(
       Effect.mapError(() => failure("Invalid standing seed artifact"))
     );
 
-    if (
-      new Set(rows.map(({ state }) => state.did)).size !== rows.length ||
-      rows.some(
-        ({ document, state }) =>
-          document !== undefined && document.id !== state.did
-      )
-    ) {
+    if (new Set(rows.map(seedRowDid)).size !== rows.length) {
       return yield* failure(
         "The seed does not have one consistent record per DID"
       );
