@@ -32,6 +32,18 @@ ratking resolve --names <file> --out <new-file>
 
 Client commands take `--as <name>` (default `RATKING_NAME`) and `--json`. `health` defaults its signer to `operator`, not the inspected name.
 
+## Client proof
+
+```
+node apps/ratking-cli/bin/client-proof.ts [--smoke]
+```
+
+The proof tests the tree its own file lives in, with the node that runs Pis, and prints one JSON receipt (`schema: rat-king.client-proof.v1`) on stdout. `--smoke` only imports the pi-ratking extension and this CLI's module graphs and mints nothing. The full proof then reads the mailbox version, mints two throwaway `client-proof/canary-<host>-<sha>-<suffix>-a|b` names through the host issuer, takes B's lease with the reader Pis use, sends B an encrypted nonce from A, waits up to 30 seconds for B to consume it and for the mailbox to record the ack, releases B's lease, and retires both names. A failure after minting still retires them. The budget is 90 seconds, with 15 more for that cleanup.
+
+State lives in a temporary directory removed on exit. New keys stay in memory; the only secret read is the configured host issuer identity, by lease. `RATKING_*` (except `RATKING_CONFIG`) and `MUSTER_*` are ignored, so a desk's name, owner or signer never leaks in. Nothing is written under `~/.local/state/rat-king/pi`, and the retired names are hidden from `ratking list`.
+
+A failure carries `class` (`build`, `proof` or `mailbox-unavailable`), `step` and at most 300 bytes of detail. A mailbox version read that fails is `mailbox-unavailable`; so is a later proof failure when a second version read also fails. Exit `0` means ok, `75` means mailbox unavailable (retry later), and `1` means any other failure. Pass `--smoke` or nothing; any other argument exits `2`.
+
 ## Exit codes
 
 - `0`: success, including `--help` and `--version`.

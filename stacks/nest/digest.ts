@@ -1,6 +1,7 @@
 import { Clock, Console, DateTime, Effect, FileSystem, Schema } from "effect";
 
 import { refuse } from "../../packages/alchemy-nest/src/files.ts";
+import { clientsLine, readClientVersions } from "./alarm-clients.ts";
 import { alarmSourceMetadata } from "./alarm-config.ts";
 import { readAlarmJournal } from "./alarm-journal.ts";
 import type { SourceState } from "./alarm-sources.ts";
@@ -178,6 +179,12 @@ export const digest = Effect.fn("Nest.digest")(function* digest<E, R = never>(
   );
 
   const mail = yield* waitingMail;
+
+  const clients = clientsLine(
+    yield* readClientVersions(config.alarm?.clientVersions),
+    now
+  );
+
   const journal = yield* readAlarmJournal(config.runtime.RAT_KING_STATE_DIR);
   const doctorCount = journal.sources.doctorUnavailableCount ?? 0;
 
@@ -196,6 +203,7 @@ export const digest = Effect.fn("Nest.digest")(function* digest<E, R = never>(
       ...(doctorOff ? [] : doctorSummary),
       ...digestMaintenanceReasons(journal.sources, now),
       ...mail,
+      ...(clients === undefined ? [] : [clients]),
     ],
     waitingMail: mail,
   };

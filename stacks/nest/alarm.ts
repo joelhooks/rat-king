@@ -106,6 +106,7 @@ const summaries: Partial<Record<AlarmKeyValue, string>> = {
   "cache.rewrites": "Claude sessions are rebuilding their prompt cache",
   "celld.down": "Mailbox health is unavailable",
   "celld.restarted": "Unexplained process restart",
+  "client.drift": "Rat King clients are behind the shipped commit",
   "digest.fail": "Fleet digest failed",
   "doctor.unavailable":
     "Configuration doctor unavailable; identity not checked",

@@ -14,6 +14,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { shellQuote } from "../../packages/alchemy-nest/src/ssh.ts";
 import { HeartbeatJson } from "../../packages/ratking-client/src/reader-health.ts";
 import { collectSessionsBackup } from "./alarm-backups.ts";
+import { readClientVersions } from "./alarm-clients.ts";
 import { alarmSourceMetadata } from "./alarm-config.ts";
 import { collectInstanceHealth } from "./alarm-instances.ts";
 import { readMaintenance } from "./alarm-maintenance.ts";
@@ -381,6 +382,7 @@ export const collectAlarmFacts = Effect.fn("Alarm.collect")(
               Effect.option
             ),
         }),
+        clientVersions: readClientVersions(config.alarm.clientVersions),
         deploy: probe("deploy", deploy),
         digest: fs
           .exists(`${config.runtime.RAT_KING_STATE_DIR}/health.jsonl`)
@@ -468,6 +470,7 @@ export const collectAlarmFacts = Effect.fn("Alarm.collect")(
       ...(ship.restart.churnLimit === undefined
         ? undefined
         : { churnLimit: ship.restart.churnLimit }),
+      clientVersions: observations.clientVersions,
       deploy: Option.getOrNull(observations.deploy),
       deployKnown: Option.isSome(observations.deploy),
       digest: Option.getOrNull(observations.digest)?.status ?? null,

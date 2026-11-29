@@ -1,0 +1,260 @@
+/* oxlint-disable eslint/max-classes-per-file -- The proof's port and its typed failure share one contract. */
+import { Clock, Context, Effect, Result, Schema } from "effect";
+import { createMachine, initialTransition, transition } from "xstate";
+
+export const PROOF_BUDGET_MS = 90_000;
+
+export const CLEANUP_GRACE_MS = 15_000;
+
+export const EXCHANGE_MS = 30_000;
+
+export const DETAIL_MAX_BYTES = 300;
+
+export const ProofClass = Schema.Literals([
+  "build",
+  "proof",
+  "mailbox-unavailable",
+]);
+
+export type ProofClassValue = typeof ProofClass.Type;
+
+export const ProofStep = Schema.Literals([
+  "import",
+  "health",
+  "mint",
+  "lease",
+  "exchange",
+  "release",
+  "retire",
+  "cleanup",
+]);
+
+export type ProofStepValue = typeof ProofStep.Type;
+
+export const ProofMode = Schema.Literals(["full", "smoke"]);
+
+export type ProofModeValue = typeof ProofMode.Type;
+
+export class StepFailed extends Schema.TaggedError<StepFailed>()("StepFailed", {
+  class: ProofClass,
+  detail: Schema.String,
+}) {}
+
+export class ProofSteps extends Context.Service<
+  ProofSteps,
+  {
+    readonly importGraphs: Effect.Effect<void, StepFailed>;
+    readonly health: Effect.Effect<void, StepFailed>;
+    readonly mint: Effect.Effect<void, StepFailed>;
+    readonly lease: Effect.Effect<void, StepFailed>;
+    readonly exchange: Effect.Effect<void, StepFailed>;
+    readonly release: Effect.Effect<void, StepFailed>;
+    readonly retire: Effect.Effect<void, StepFailed>;
+  }
+>()("ratking-client/ProofSteps") {}
+
+export const StepRecord = Schema.Struct({
+  ms: Schema.Int,
+  ok: Schema.Boolean,
+  step: ProofStep,
+});
+
+export const ProofFailure = Schema.Struct({
+  class: ProofClass,
+  detail: Schema.String,
+  step: ProofStep,
+});
+
+export const ProofVerdict = Schema.Struct({
+  cleanup: Schema.optionalKey(
+    Schema.Struct({
+      detail: Schema.optionalKey(Schema.String),
+      ok: Schema.Boolean,
+    })
+  ),
+  failure: Schema.optionalKey(ProofFailure),
+  mode: ProofMode,
+  ms: Schema.Int,
+  steps: Schema.Array(StepRecord),
+  verdict: Schema.Literals(["ok", "fail"]),
+});
+
+export type ProofVerdictValue = typeof ProofVerdict.Type;
+
+export const proofMachine = createMachine({
+  id: "client-proof",
+  initial: "import",
+  states: {
+    cleanup: {
+      on: { FAIL: { target: "failed" }, OK: { target: "failed" } },
+    },
+    exchange: {
+      on: { FAIL: { target: "cleanup" }, OK: { target: "release" } },
+    },
+    failed: { type: "final" },
+    health: { on: { FAIL: { target: "failed" }, OK: { target: "mint" } } },
+    import: {
+      on: {
+        FAIL: { target: "failed" },
+        OK: { target: "health" },
+        SMOKED: { target: "passed" },
+      },
+    },
+    lease: {
+      on: { FAIL: { target: "cleanup" }, OK: { target: "exchange" } },
+    },
+    mint: { on: { FAIL: { target: "cleanup" }, OK: { target: "lease" } } },
+    passed: { type: "final" },
+    release: {
+      on: { FAIL: { target: "cleanup" }, OK: { target: "retire" } },
+    },
+    retire: { on: { FAIL: { target: "failed" }, OK: { target: "passed" } } },
+  },
+});
+
+const isStep = Schema.is(ProofStep);
+
+const encoder = new TextEncoder();
+
+export const clipDetail = (text: string): string => {
+  const line = text.replaceAll(/\s+/gu, " ").trim();
+
+  if (encoder.encode(line).length <= DETAIL_MAX_BYTES) {
+    return line;
+  }
+
+  let clipped = "";
+
+  for (const character of line) {
+    if (encoder.encode(`${clipped}${character}…`).length > DETAIL_MAX_BYTES) {
+      break;
+    }
+
+    clipped += character;
+  }
+
+  return `${clipped}…`;
+};
+
+const recheckable: ReadonlySet<ProofStepValue> = new Set([
+  "mint",
+  "lease",
+  "exchange",
+  "release",
+  "retire",
+]);
+
+const actionsOf = (
+  steps: typeof ProofSteps.Service
+): Readonly<Record<ProofStepValue, Effect.Effect<void, StepFailed>>> => ({
+  cleanup: steps.retire,
+  exchange: steps.exchange,
+  health: steps.health,
+  import: steps.importGraphs,
+  lease: steps.lease,
+  mint: steps.mint,
+  release: steps.release,
+  retire: steps.retire,
+});
+
+export const runProof = Effect.fn("ClientProof.run")(function* runProof(
+  mode: ProofModeValue,
+  budget: number = PROOF_BUDGET_MS
+) {
+  const steps = yield* ProofSteps;
+  const actions = actionsOf(steps);
+  const started = yield* Clock.currentTimeMillis;
+  const deadline = started + budget;
+  const records: (typeof StepRecord.Type)[] = [];
+  let failure: typeof ProofFailure.Type | undefined;
+  let cleanup: ProofVerdictValue["cleanup"];
+  let [state] = initialTransition(proofMachine);
+
+  while (state.status !== "done") {
+    const step = state.value;
+
+    if (!isStep(step)) {
+      break;
+    }
+
+    const before = yield* Clock.currentTimeMillis;
+
+    const allowed =
+      step === "cleanup"
+        ? Math.max(deadline - before, CLEANUP_GRACE_MS)
+        : Math.max(deadline - before, 0);
+
+    const outcome = yield* actions[step].pipe(
+      Effect.timeoutOrElse({
+        duration: allowed,
+        orElse: () =>
+          Effect.fail(
+            new StepFailed({
+              class: "proof",
+              detail: `${Math.round(budget / 1000)} s proof budget exceeded`,
+            })
+          ),
+      }),
+      Effect.result
+    );
+
+    const after = yield* Clock.currentTimeMillis;
+
+    records.push({ ms: after - before, ok: Result.isSuccess(outcome), step });
+
+    if (step === "cleanup") {
+      cleanup = Result.isSuccess(outcome)
+        ? { ok: true }
+        : { detail: clipDetail(outcome.failure.detail), ok: false };
+    } else if (Result.isFailure(outcome)) {
+      let failed = outcome.failure;
+
+      if (failed.class === "proof" && recheckable.has(step)) {
+        const mailbox = yield* steps.health.pipe(
+          Effect.timeout("10 seconds"),
+          Effect.result
+        );
+
+        if (Result.isFailure(mailbox)) {
+          failed = new StepFailed({
+            class: "mailbox-unavailable",
+            detail: `mailbox went away mid-proof: ${failed.detail}`,
+          });
+        }
+      }
+
+      failure = {
+        class: failed.class,
+        detail: clipDetail(failed.detail),
+        step,
+      };
+    }
+
+    let event: "OK" | "SMOKED" | "FAIL" = "FAIL";
+
+    if (Result.isSuccess(outcome)) {
+      event = step === "import" && mode === "smoke" ? "SMOKED" : "OK";
+    }
+
+    [state] = transition(proofMachine, state, { type: event });
+  }
+
+  const finished = yield* Clock.currentTimeMillis;
+
+  const verdict: ProofVerdictValue = {
+    mode,
+    ms: finished - started,
+    steps: records,
+    verdict: state.value === "passed" ? "ok" : "fail",
+  };
+
+  if (failure !== undefined) {
+    Object.assign(verdict, { failure });
+  }
+
+  if (cleanup !== undefined) {
+    Object.assign(verdict, { cleanup });
+  }
+
+  return verdict;
+});

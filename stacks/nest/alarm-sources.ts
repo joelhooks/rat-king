@@ -7,6 +7,12 @@ import {
 import type { ReaderHeartbeatValue } from "../../packages/ratking-client/src/reader-health.ts";
 import { SessionsBackupFact, sessionsBackupReading } from "./alarm-backups.ts";
 import {
+  ClientHolds,
+  ClientVersionsFact,
+  clientDriftReading,
+  trackClientHolds,
+} from "./alarm-clients.ts";
+import {
   AlarmKey,
   AlarmReading,
   AlarmSourcesOff,
@@ -146,6 +152,9 @@ export const AlarmFacts = Schema.Struct({
   backup: Schema.optionalKey(Schema.NullOr(BackupWindow)),
   cacheBreaches: Schema.NullOr(Schema.Array(CacheBreach)),
   churnLimit: Schema.optionalKey(Schema.Int),
+  clientVersions: Schema.optionalKey(
+    Schema.Union([Schema.Literal("off"), ClientVersionsFact])
+  ),
   deploy: Schema.NullOr(DeployMarker),
   deployKnown: Schema.Boolean,
   digest: Schema.NullOr(Schema.Literals(["ok", "warn", "fail"])),
@@ -180,6 +189,7 @@ export const AlarmFacts = Schema.Struct({
 });
 
 export const SourceState = Schema.Struct({
+  clientHolds: Schema.optionalKey(ClientHolds),
   doctorFailureSince: Schema.optionalKey(Schema.Finite),
   doctorMisses: Schema.optionalKey(Count),
   doctorUnavailableCount: Schema.optionalKey(Count),
@@ -819,9 +829,12 @@ export const observeAlarms = (
   facts: typeof AlarmFacts.Type,
   now: number
 ) => {
+  const clientHolds = trackClientHolds(prior.clientHolds, facts.clientVersions);
+
   const sources = {
     ...trackSources(prior, facts, now),
     ...trackStopMemory(prior, facts, now),
+    ...(clientHolds === undefined ? undefined : { clientHolds }),
     wakeTargets: rememberMailTargets(prior.wakeTargets ?? [], facts.wakes),
   };
 
@@ -832,6 +845,7 @@ export const observeAlarms = (
     "cache.rewrites": cacheReading(facts, now),
     "celld.down": downReading(facts, sources, now),
     "celld.restarted": restartReading(facts, sources, now),
+    "client.drift": clientDriftReading(facts.clientVersions, clientHolds, now),
     "digest.fail": digestReading(facts, sources, now),
     "doctor.unavailable":
       disabled?.doctor === "off" ? off : doctorUnavailableReading(sources, now),
