@@ -1,0 +1,47 @@
+{
+  "lexicon": 1,
+  "id": "sh.mschf.ratking.admin.listDocumentBackfills",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "Operators only. Count and list the public documents the Issuer directory learned by read-through backfill from Mailbox signer lookups before cutover, ordered by DID. The cursor is exclusive. Reads the Issuer only; no Mailbox cell is read or woken.",
+      "parameters": {
+        "type": "params",
+        "properties": {
+          "cursor": { "type": "string", "maxLength": 512 },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 100 }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["total", "backfills"],
+          "properties": {
+            "total": { "type": "integer", "minimum": 0 },
+            "backfills": {
+              "type": "array",
+              "maxLength": 100,
+              "items": { "type": "ref", "ref": "#backfill" }
+            },
+            "cursor": { "type": "string", "maxLength": 512 }
+          }
+        }
+      },
+      "errors": [
+        { "name": "InvalidRequest" },
+        { "name": "AuthRequired" },
+        { "name": "Forbidden" },
+        { "name": "MailboxUnavailable" }
+      ]
+    },
+    "backfill": {
+      "type": "object",
+      "required": ["did", "backfilledAt"],
+      "properties": {
+        "did": { "type": "string", "format": "did" },
+        "backfilledAt": { "type": "string", "format": "datetime" }
+      }
+    }
+  }
+}

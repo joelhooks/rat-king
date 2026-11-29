@@ -1,7 +1,7 @@
 /* oxlint-disable promise/prefer-await-to-callbacks, typescript/promise-function-async -- Durable Object RPC methods return the Effect runtime promise directly. */
 import type { Request as XrpcRequest } from "@rat-king/lexicon/transport";
 import { DurableObject } from "cloudflare:workers";
-import { Effect, Option, Schema } from "effect";
+import { Clock, Effect, Option, Schema } from "effect";
 
 import { Document } from "./auth.ts";
 import type { Bindings } from "./bindings.ts";
@@ -54,6 +54,23 @@ export class Issuer extends DurableObject<Bindings> {
           tx.cacheAuthDocument(document);
         })
       ).pipe(Effect.provide(this.store))
+    );
+  }
+
+  backfillDirectoryDocument(json: string) {
+    const document = Schema.decodeSync(Schema.fromJsonString(Document), {
+      onExcessProperty: "error",
+    })(json);
+
+    return Effect.runPromise(
+      Clock.currentTimeMillis.pipe(
+        Effect.flatMap((at) =>
+          IssuerStore.use((store) =>
+            store.transaction((tx) => tx.backfillAuthDocument(document, at))
+          )
+        ),
+        Effect.provide(this.store)
+      )
     );
   }
 

@@ -1,17 +1,24 @@
 /* oxlint-disable typescript/promise-function-async -- Fake DO RPC adapters return the Effect runtime promise directly. */
 import { it } from "@effect/vitest";
 import * as DirectoryDocuments from "@rat-king/lexicon/admin.getDirectoryDocuments";
+import * as DocumentBackfills from "@rat-king/lexicon/admin.listDocumentBackfills";
 import * as ResolveRecipient from "@rat-king/lexicon/identity.resolveRecipient";
 import { DidResolver } from "@rat-king/mailbox-client";
 import { Arbitrary, Effect, Layer, Option, Schema } from "effect";
+import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
 import {
   document as publicDocumentOf,
   identity,
 } from "../../../packages/mailbox-client/test/identity.ts";
+import { Document } from "../src/auth.ts";
 import { Caller } from "../src/caller.ts";
-import { documentsLayer, peerDocument } from "../src/documents.ts";
+import {
+  BOOTSTRAP_TTL_MILLIS,
+  documentsLayer,
+  peerDocument,
+} from "../src/documents.ts";
 import { AgentName, fingerprint, nameDid } from "../src/issuer-policy.ts";
 import type { PublicDocument } from "../src/issuer-policy.ts";
 import { IssuerStore, issuerStore } from "../src/issuer-store.ts";
@@ -44,6 +51,7 @@ const world = Effect.fn("Test.cutoverWorld")(function* cutoverWorld(options: {
   readonly views?: string;
   readonly issuerBound?: boolean;
   readonly failBootstrap?: boolean;
+  readonly failBackfill?: boolean;
   readonly marker?: boolean;
 }) {
   const db = yield* testStoreFor(host);
@@ -53,6 +61,8 @@ const world = Effect.fn("Test.cutoverWorld")(function* cutoverWorld(options: {
   const run = Effect.runPromiseWith(context);
 
   const calls = {
+    backfill: new Array<string>(),
+    bootstrap: 0,
     cell: new Array<string>(),
     issuer: new Array<string>(),
     mailbox: new Array<string>(),
@@ -71,10 +81,24 @@ const world = Effect.fn("Test.cutoverWorld")(function* cutoverWorld(options: {
 
   const issuer = {
     getByName: () => ({
-      directoryBootstrap: (flags?: string) =>
-        options.failBootstrap === true
+      backfillDirectoryDocument: (json: string) => {
+        const document = Schema.decodeUnknownSync(
+          Schema.fromJsonString(Document)
+        )(json);
+
+        calls.backfill.push(document.id);
+
+        return options.failBackfill === true
+          ? Promise.reject(new Error("issuer write failed"))
+          : run(inStore((tx) => tx.backfillAuthDocument(document, 1)));
+      },
+      directoryBootstrap: (flags?: string) => {
+        calls.bootstrap += 1;
+
+        return options.failBootstrap === true
           ? Promise.reject(new Error("issuer down"))
-          : run(inStore((tx) => tx.directoryBootstrap(directoryMode(flags)))),
+          : run(inStore((tx) => tx.directoryBootstrap(directoryMode(flags))));
+      },
       directoryDocument: (did: string) => {
         calls.issuer.push(did);
 
@@ -179,10 +203,17 @@ const world = Effect.fn("Test.cutoverWorld")(function* cutoverWorld(options: {
       )
     );
 
+  const issuerDocument = (did: string) => inStore((tx) => tx.authDocument(did));
+
+  const backfills = () =>
+    inStore((tx) => tx.documentBackfills("", 100).map(({ did }) => did));
+
   return {
+    backfills,
     calls,
     env,
     inStore,
+    issuerDocument,
     mailboxDocuments,
     resolveName,
     route,
@@ -195,12 +226,15 @@ const keyed = (name: string) =>
   identity(nameDid(didTemplate, name)).pipe(Effect.flatMap(publicDocumentOf));
 
 it.effect.prop(
-  "after cutover, by flag or durable marker, an unregistered bearer-token signer is refused 401 NotRegistered after one issuer lookup and no mailbox wake",
-  [Arbitrary.schema(AgentName), Schema.Literals(["flag", "marker"])],
+  "after cutover, by names, degraded or projected flag or by durable marker, an unregistered signer is refused 401 NotRegistered after one issuer lookup with no backfill and no mailbox wake",
+  [
+    Arbitrary.schema(AgentName),
+    Schema.Literals(["names", "degraded", "projected", "marker"]),
+  ],
   ([name, cutover]) =>
     Effect.gen(function* unregisteredSigner() {
       const { calls, signer } = yield* world(
-        cutover === "flag" ? { views: "names" } : { marker: true }
+        cutover === "marker" ? { marker: true } : { views: cutover }
       );
 
       const did = nameDid(didTemplate, name);
@@ -209,6 +243,7 @@ it.effect.prop(
       expect(refusal.error).toBe("NotRegistered");
       expect(refusal.status).toBe(401);
       expect(calls.issuer).toEqual([did]);
+      expect(calls.backfill).toEqual([]);
       expect(calls.mailbox).toEqual([]);
     }).pipe(Effect.scoped)
 );
@@ -266,23 +301,162 @@ it.effect.prop(
       yield* signer(document.id);
 
       expect(calls.issuer).toEqual([document.id]);
+      expect(calls.backfill).toEqual([]);
       expect(calls.mailbox).toEqual([document.id]);
     }).pipe(Effect.scoped)
 );
 
 it.effect.prop(
-  "before cutover an unregistered signer still goes to its mailbox and the issuer is never asked for its document",
+  "before cutover a Mailbox-only signer authenticates through its mailbox, is written through to the Issuer once, and is counted as a backfill",
   [Arbitrary.schema(AgentName)],
   ([name]) =>
-    Effect.gen(function* bootstrapSigner() {
-      const { calls, mailboxDocuments, signer } = yield* world({});
+    Effect.gen(function* readThrough() {
+      const { backfills, calls, issuerDocument, mailboxDocuments, signer } =
+        yield* world({});
+
+      const document = yield* keyed(name);
+
+      mailboxDocuments.set(document.id, JSON.stringify(document));
+      yield* signer(document.id);
+      yield* signer(document.id);
+
+      expect(calls.issuer).toEqual([]);
+      expect(calls.mailbox).toEqual([document.id, document.id]);
+      expect(calls.backfill).toEqual([document.id]);
+      expect(yield* issuerDocument(document.id)).toEqual(document);
+      expect(yield* backfills()).toEqual([document.id]);
+    }).pipe(Effect.scoped)
+);
+
+it.effect.prop(
+  "listDocumentBackfills pages every backfilled DID with the total to an operator and refuses anyone else with 403",
+  [
+    Arbitrary.schema(
+      Schema.Array(AgentName).check(
+        Schema.isMinLength(1),
+        Schema.isMaxLength(8)
+      )
+    ),
+    Schema.Boolean,
+  ],
+  ([names, asOperator]) =>
+    Effect.gen(function* backfillRead() {
+      const { mailboxDocuments, route, signer } = yield* world({});
+      const unique = [...new Set(names)];
+
+      for (const name of unique) {
+        const document = yield* keyed(name);
+
+        mailboxDocuments.set(document.id, JSON.stringify(document));
+        yield* signer(document.id);
+      }
+
+      const page = (cursor?: string) =>
+        route(
+          {
+            input: undefined,
+            method: "GET",
+            nsid: DocumentBackfills.Method.nsid,
+            params: cursor === undefined ? { limit: 3 } : { cursor, limit: 3 },
+          },
+          asOperator ? operator : requester
+        );
+
+      if (!asOperator) {
+        expect((yield* page()).status).toBe(403);
+
+        return;
+      }
+
+      const seen = new Array<string>();
+      let cursor: string | undefined;
+
+      do {
+        const body = yield* Schema.decodeUnknownEffect(
+          Schema.fromJsonString(DocumentBackfills.Output)
+        )((yield* page(cursor)).body);
+
+        expect(body.total).toBe(unique.length);
+        seen.push(...body.backfills.map(({ did }) => did));
+        ({ cursor } = body);
+      } while (cursor !== undefined);
+
+      expect(seen).toEqual(
+        unique.map((name) => nameDid(didTemplate, name)).toSorted()
+      );
+    }).pipe(Effect.scoped)
+);
+
+it.effect.prop(
+  "before cutover a backfill never overwrites a different Issuer document and the signer still authenticates",
+  [Arbitrary.schema(AgentName)],
+  ([name]) =>
+    Effect.gen(function* conflict() {
+      const { backfills, inStore, issuerDocument, mailboxDocuments, signer } =
+        yield* world({});
+
+      const document = yield* keyed(name);
+      const other = yield* keyed(name);
+
+      yield* inStore((tx) => {
+        tx.cacheAuthDocument(other);
+      });
+      mailboxDocuments.set(document.id, JSON.stringify(document));
+      yield* signer(document.id);
+
+      expect(yield* issuerDocument(document.id)).toEqual(other);
+      expect(yield* backfills()).toEqual([]);
+    }).pipe(Effect.scoped)
+);
+
+it.effect.prop(
+  "before cutover a failed backfill write does not fail authentication",
+  [Arbitrary.schema(AgentName)],
+  ([name]) =>
+    Effect.gen(function* failedWrite() {
+      const { calls, issuerDocument, mailboxDocuments, signer } = yield* world({
+        failBackfill: true,
+      });
+
       const document = yield* keyed(name);
 
       mailboxDocuments.set(document.id, JSON.stringify(document));
       yield* signer(document.id);
 
-      expect(calls.issuer).toEqual([]);
-      expect(calls.mailbox).toEqual([document.id]);
+      expect(calls.backfill).toEqual([document.id]);
+      expect(yield* issuerDocument(document.id)).toBeUndefined();
+    }).pipe(Effect.scoped)
+);
+
+it.effect.prop(
+  "the cutover check is one RPC per 30 s while open, and one RPC for the isolate's life once cut over",
+  [
+    Arbitrary.schema(
+      Schema.Array(AgentName).check(
+        Schema.isMinLength(1),
+        Schema.isMaxLength(12)
+      )
+    ),
+    Schema.Boolean,
+  ],
+  ([names, cutover]) =>
+    Effect.gen(function* memo() {
+      const { calls, signer } = yield* world(cutover ? { views: "names" } : {});
+
+      const lookups = Effect.forEach(
+        names,
+        (name) => signer(nameDid(didTemplate, name)).pipe(Effect.ignore),
+        { discard: true }
+      );
+
+      yield* lookups;
+      expect(calls.bootstrap).toBe(1);
+      yield* TestClock.adjust(BOOTSTRAP_TTL_MILLIS - 1);
+      yield* lookups;
+      expect(calls.bootstrap).toBe(1);
+      yield* TestClock.adjust(1);
+      yield* lookups;
+      expect(calls.bootstrap).toBe(cutover ? 1 : 2);
     }).pipe(Effect.scoped)
 );
 
@@ -334,7 +508,8 @@ it.effect.prop(
       expect(yield* peerDocument(env, requester, document.id)).toEqual(
         document
       );
-      expect([...calls.cell, ...calls.mailbox]).toEqual([document.id]);
+      expect(calls.cell).toEqual([]);
+      expect(calls.mailbox).toEqual([document.id]);
     }).pipe(Effect.scoped)
 );
 

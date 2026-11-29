@@ -1,4 +1,5 @@
 import * as DirectoryDocuments from "@rat-king/lexicon/admin.getDirectoryDocuments";
+import * as DocumentBackfills from "@rat-king/lexicon/admin.listDocumentBackfills";
 import { Array as Arr, Effect, Schema } from "effect";
 
 import { Document } from "../src/auth.ts";
@@ -33,11 +34,17 @@ const SnapshotRetired = Schema.Struct({
 
 const refuse = (reason: string) => new CliError({ reason });
 
+const privateKeyFields: ReadonlySet<string> = new Set([
+  "d",
+  "privateKeyJwk",
+  "privateKeyMultibase",
+]);
+
 const carriesPrivateKey = (text: string) => {
   let found = false;
 
   JSON.parse(text, (key: string, value: Schema.Json) => {
-    found ||= key === "d";
+    found ||= privateKeyFields.has(key);
 
     return value;
   });
@@ -58,7 +65,7 @@ const parsePublic = <S extends Schema.Top>(
 
     if (tainted) {
       return yield* refuse(
-        `${file} carries a private JWK field (d); refusing to read it`
+        `${file} carries a private key field (d, privateKeyJwk or privateKeyMultibase); refusing to read it`
       );
     }
 
@@ -264,3 +271,51 @@ export const issuerDirectory = (authority: Authority) => ({
       SeedAccepted
     ).pipe(Effect.asVoid),
 });
+
+export const documentBackfills = Effect.fn("SeedDocuments.backfills")(
+  function* documentBackfills<R>(
+    page: (
+      cursor: string | undefined
+    ) => Effect.Effect<typeof DocumentBackfills.Output.Encoded, CliError, R>
+  ) {
+    const backfills = new Array<{ did: string; backfilledAt: string }>();
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    let total = 0;
+
+    do {
+      const body = yield* page(cursor);
+
+      ({ cursor, total } = body);
+      backfills.push(
+        ...body.backfills.map(({ backfilledAt, did }) => ({
+          backfilledAt,
+          did,
+        }))
+      );
+
+      if (cursor !== undefined && seen.has(cursor)) {
+        return yield* refuse("listDocumentBackfills repeated a cursor");
+      }
+
+      if (cursor !== undefined) {
+        seen.add(cursor);
+      }
+    } while (cursor !== undefined);
+
+    return { backfills, total };
+  }
+);
+
+export const issuerBackfillPage =
+  (authority: Authority) => (cursor: string | undefined) =>
+    operatorCall(
+      authority,
+      {
+        input: undefined,
+        method: "GET",
+        nsid: DocumentBackfills.Method.nsid,
+        params: cursor === undefined ? {} : { cursor },
+      },
+      DocumentBackfills.Output
+    );

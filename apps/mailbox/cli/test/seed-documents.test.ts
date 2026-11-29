@@ -1,8 +1,12 @@
+import { NodeCrypto, NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import * as DirectoryDocuments from "@rat-king/lexicon/admin.getDirectoryDocuments";
-import { Effect, Layer, Option, Schema } from "effect";
+import * as DocumentBackfills from "@rat-king/lexicon/admin.listDocumentBackfills";
+import * as Names from "@rat-king/lexicon/identity.listNames";
+import { Effect, FileSystem, Layer, Option, Path, Schema } from "effect";
 import { expect } from "vitest";
 
+import { writeSnapshot } from "../../../ratking-cli/src/snapshot.ts";
 import { Caller } from "../../src/caller.ts";
 import { fingerprint } from "../../src/issuer-policy.ts";
 import type { PublicDocument } from "../../src/issuer-policy.ts";
@@ -16,7 +20,11 @@ import {
 import { applySeedBatch } from "../../src/name-state-seed.ts";
 import { testStoreFor } from "../../test/helpers.ts";
 import { CliError } from "../identity.ts";
-import { SEED_BATCH, seedDocuments } from "../seed-documents.ts";
+import {
+  documentBackfills,
+  SEED_BATCH,
+  seedDocuments,
+} from "../seed-documents.ts";
 
 const operator = "did:web:operator.example.invalid";
 
@@ -168,7 +176,7 @@ const world = Effect.fn("Test.seedWorld")(function* seedWorld(
       runId: "run-1",
     });
 
-  return { calls, issuerDocument, run };
+  return { calls, directory, issuerDocument, run };
 });
 
 const live = (row: RowValue) => row.life === "live";
@@ -296,9 +304,13 @@ it.effect.prop(
 );
 
 it.effect.prop(
-  "input carrying a private JWK field anywhere is refused before any Issuer call",
-  [Rows.check(Schema.isMinLength(1)), Schema.Literals(["names", "retired"])],
-  ([rows, where]) =>
+  "input carrying a private key field anywhere is refused before any Issuer call",
+  [
+    Rows.check(Schema.isMinLength(1)),
+    Schema.Literals(["names", "retired"]),
+    Schema.Literals(["d", "privateKeyJwk", "privateKeyMultibase"]),
+  ],
+  ([rows, where, field]) =>
     Effect.gen(function* privateKey() {
       const files = snapshotFiles(rows);
       let calls = 0;
@@ -312,13 +324,16 @@ it.effect.prop(
         where === "names"
           ? {
               ...files,
-              namesText: files.namesText.replace('"y":"y"', '"y":"y","d":"z"'),
+              namesText: files.namesText.replace(
+                '"y":"y"',
+                `"y":"y","${field}":"z"`
+              ),
             }
           : {
               ...files,
               retiredText: files.retiredText.replace(
                 '"complete":true',
-                '"complete":true,"d":"z"'
+                `"complete":true,"${field}":{"x":"z"}`
               ),
             };
 
@@ -329,7 +344,149 @@ it.effect.prop(
         runId: "run-1",
       }).pipe(Effect.flip);
 
-      expect(refusal.reason).toContain("private JWK field (d)");
+      expect(refusal.reason).toContain("private key field");
       expect(calls).toBe(0);
+    }).pipe(Effect.scoped)
+);
+
+const SnapshotRow = Schema.Struct({
+  issuer: Schema.Literals(["absent", "same"]),
+  status: Schema.Literals(["live", "idle", "unknown", "retired"]),
+});
+
+it.effect.prop(
+  "a bundle written by the real snapshot writer, with service and alsoKnownAs on its documents, seeds what is missing and finds no false conflicts",
+  [Schema.Array(SnapshotRow).check(Schema.isMaxLength(40))],
+  ([rows]) =>
+    Effect.gen(function* writerBundle() {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const out = path.join(yield* fs.makeTempDirectoryScoped(), "snapshot");
+
+      const entries = rows.map((row, index) =>
+        Schema.decodeUnknownSync(Schema.toEncoded(Names.Entry))({
+          did: didOf(index),
+          document: {
+            ...documentOf(index, `s${index}`),
+            alsoKnownAs: [`at://${nameOf(index)}`],
+            service: [
+              {
+                id: "#mailbox",
+                serviceEndpoint: "https://mailbox.example.invalid",
+                type: "RatKingMailbox",
+              },
+            ],
+          },
+          name: nameOf(index),
+          status: row.status,
+        })
+      );
+
+      const retired = rows.flatMap((row, index) =>
+        row.status === "retired"
+          ? [
+              {
+                by: operator,
+                did: didOf(index),
+                name: nameOf(index),
+                retiredAt: "2026-01-01T00:00:00Z",
+              },
+            ]
+          : []
+      );
+
+      yield* writeSnapshot(
+        [
+          {
+            label: "placement-test",
+            names: () => Effect.succeed({ names: entries }),
+            retired: () => Effect.succeed({ retired }),
+          },
+        ],
+        out
+      );
+
+      const { directory } = yield* world(
+        rows.map((row) => ({
+          issuer: row.issuer,
+          life: row.status === "retired" ? "listedRetired" : "live",
+        }))
+      );
+
+      const bundle = {
+        directory,
+        namesText: yield* fs.readFileString(path.join(out, "names.json")),
+        retiredText: yield* fs.readFileString(path.join(out, "retired.json")),
+        runId: "real-shape",
+      };
+
+      const current = rows.filter((row) => row.status !== "retired");
+
+      expect(yield* seedDocuments({ ...bundle, dryRun: false })).toMatchObject({
+        alreadyPresent: current.filter((row) => row.issuer === "same").length,
+        conflictNames: [],
+        seeded: current.filter((row) => row.issuer === "absent").length,
+      });
+      expect(yield* seedDocuments({ ...bundle, dryRun: false })).toMatchObject({
+        alreadyPresent: current.length,
+        conflictNames: [],
+        seeded: 0,
+      });
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))
+    )
+);
+
+it.effect.prop(
+  "document-backfills pages the operator read to the end and reports every backfilled DID with the total",
+  [Schema.Int.check(Schema.isBetween({ maximum: 230, minimum: 0 }))],
+  ([count]) =>
+    Effect.gen(function* backfillPages() {
+      const db = yield* testStoreFor(operator);
+      const store = issuerStore(db.sql);
+
+      yield* IssuerStore.use((index) =>
+        index.transaction((tx) => {
+          for (let item = 0; item < count; item += 1) {
+            tx.backfillAuthDocument(documentOf(item, `b${item}`), item);
+          }
+        })
+      ).pipe(Effect.provide(store));
+
+      const page = (cursor: string | undefined) =>
+        issuerRoute({
+          input: undefined,
+          method: "GET",
+          nsid: DocumentBackfills.Method.nsid,
+          params: cursor === undefined ? {} : { cursor },
+        }).pipe(
+          Effect.flatMap((response) =>
+            Schema.decodeUnknownEffect(
+              Schema.fromJsonString(DocumentBackfills.Output)
+            )(response.body)
+          ),
+          Effect.flatMap(Schema.encodeEffect(DocumentBackfills.Output)),
+          Effect.provide(
+            issuerHandlers({
+              config: Option.none(),
+              operators: [operator],
+              staticDids: new Set(),
+            }).pipe(
+              Layer.provide(store),
+              Layer.provide(Layer.mock(DocumentRegistry, {})),
+              Layer.provide(Layer.mock(NamedCell, {})),
+              Layer.provide(Layer.succeed(Caller, { did: operator }))
+            )
+          ),
+          Effect.orDie
+        );
+
+      const report = yield* documentBackfills(page);
+
+      expect(report.total).toBe(count);
+      expect(report.backfills.map(({ did }) => did)).toEqual(
+        Array.from({ length: count }, (_, item) => didOf(item)).toSorted()
+      );
     }).pipe(Effect.scoped)
 );

@@ -77,6 +77,14 @@ The command prints one JSON receipt with `runId`, `snapshot`, `totals` (`names`,
 
 After cutover, a bearer token whose `iss` has no Issuer document is refused with 401 `NotRegistered` before any Mailbox is woken, and `getPeerDocument` refuses an unregistered DID with 404 `NotRegistered`. After cutover an Issuer failure on the signer path is 503 with no wake. Before cutover, both paths still fall back to the caller's Mailbox; on the signer path that includes a failed or unbound Issuer, which logs a warning instead of refusing.
 
+### Read-through backfill
+
+The snapshot holds only names the Issuer already binds, and every bound name carries a document, so a seed from it normally finds nothing missing. It serves as a cross-check. The signers at risk are DIDs that authenticate but are in neither `names` nor `issuer_documents`. Before cutover, each Mailbox signer lookup that finds a document writes it through to the Issuer, at most once per DID per isolate. The write never overwrites a different document; that case logs `Directory backfill refused`. It never fails authentication either; a failed write logs `Directory backfill failed`. Each new document gets a row in `document_backfills`.
+
+Read the count and DIDs with `node /tmp/mailbox.mjs document-backfills`. It pages the operator-only `admin.listDocumentBackfills` and prints `{total, backfills: [{did, backfilledAt}]}`. After cutover there is no backfill.
+
+The cutover check is cached per isolate. A cut-over answer lasts for the isolate's life, because the marker is durable. A not-yet answer is rechecked after 30 seconds.
+
 ## Roles
 
 ```sh

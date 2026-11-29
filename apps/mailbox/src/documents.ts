@@ -1,7 +1,7 @@
 import { canonical } from "@rat-king/envelope/canonical";
 /* oxlint-disable typescript/promise-function-async -- Lazy DO RPC adapters. */
 import type { XrpcFailure } from "@rat-king/lexicon/xrpc-failure";
-import { Effect, Option, Schema } from "effect";
+import { Clock, Effect, Option, Schema } from "effect";
 
 import { base64url, Document, Documents, documentResolver } from "./auth.ts";
 import type { Bindings } from "./bindings.ts";
@@ -90,6 +90,10 @@ interface DirectoryLookup {
   readonly directoryDocument: (did: string) => Promise<string | undefined>;
 }
 
+interface SignerDirectory extends DirectoryLookup {
+  readonly backfillDirectoryDocument: (json: string) => Promise<string>;
+}
+
 const registeredIn = (
   directory: DirectoryLookup,
   did: string,
@@ -106,8 +110,128 @@ const registeredIn = (
     )
   );
 
-const requireRegistration = (
+export const BOOTSTRAP_TTL_MILLIS = 30_000;
+
+interface CutoverView {
+  readonly cutover: boolean;
+  readonly freshUntil: number;
+}
+
+type IssuerNamespace = NonNullable<DocumentBindings["ISSUER"]>;
+
+const cutoverViews = new WeakMap<IssuerNamespace, Map<string, CutoverView>>();
+
+const backfilledSigners = new WeakMap<IssuerNamespace, Set<string>>();
+
+const cachedBootstrap = Effect.fn("DidResolver.cachedBootstrap")(
+  function* cachedBootstrap(
+    namespace: IssuerNamespace,
+    directory: DirectoryLookup,
+    configured: string | undefined
+  ) {
+    const now = yield* Clock.currentTimeMillis;
+    const views = cutoverViews.get(namespace) ?? new Map<string, CutoverView>();
+    const key = JSON.stringify(configured ?? null);
+    const cached = views.get(key);
+
+    cutoverViews.set(namespace, views);
+
+    if (cached !== undefined && (cached.cutover || now < cached.freshUntil)) {
+      return !cached.cutover;
+    }
+
+    const bootstrap = yield* Effect.tryPromise({
+      catch: () => failure("MailboxUnavailable", 503),
+      try: () => directory.directoryBootstrap(configured),
+    });
+
+    views.set(key, {
+      cutover: !bootstrap,
+      freshUntil: now + BOOTSTRAP_TTL_MILLIS,
+    });
+
+    return bootstrap;
+  }
+);
+
+type SignerGate = "backfill" | "legacy" | "registered";
+
+const signerGate = Effect.fn("DidResolver.signerGate")(function* signerGate(
   env: Pick<DocumentBindings, "ISSUER" | "NAME_STATE_VIEWS">,
+  signer: string
+) {
+  const flagged = directoryMode(env.NAME_STATE_VIEWS) !== "bootstrap";
+  const namespace = env.ISSUER;
+
+  if (namespace === undefined) {
+    return yield* flagged
+      ? Effect.fail(failure("MailboxUnavailable", 503))
+      : Effect.succeed<SignerGate>("legacy");
+  }
+
+  const directory = namespace.getByName(issuerInstance);
+
+  const bootstrap = yield* cachedBootstrap(
+    namespace,
+    directory,
+    env.NAME_STATE_VIEWS
+  ).pipe(
+    Effect.map((open): SignerGate => (open ? "backfill" : "registered")),
+    Effect.catchIf(
+      () => !flagged,
+      () =>
+        Effect.logWarning(
+          "Signer lookup fell back to the Mailbox: the Issuer cutover check failed before cutover"
+        ).pipe(Effect.annotateLogs({ signer }), Effect.as<SignerGate>("legacy"))
+    )
+  );
+
+  return yield* bootstrap === "registered"
+    ? registeredIn(directory, signer, 401).pipe(Effect.as(bootstrap))
+    : Effect.succeed(bootstrap);
+});
+
+const backfillSigner = (
+  env: Pick<DocumentBindings, "ISSUER">,
+  document: typeof Document.Type
+) => {
+  const namespace = env.ISSUER;
+
+  if (namespace === undefined) {
+    return Effect.void;
+  }
+
+  const seen = backfilledSigners.get(namespace) ?? new Set<string>();
+
+  backfilledSigners.set(namespace, seen);
+
+  if (seen.has(document.id)) {
+    return Effect.void;
+  }
+
+  return Effect.tryPromise(() =>
+    namespace
+      .getByName(issuerInstance)
+      .backfillDirectoryDocument(JSON.stringify(document))
+  ).pipe(
+    Effect.tap(() => Effect.sync(() => seen.add(document.id))),
+    Effect.flatMap((outcome) =>
+      outcome === "conflict"
+        ? Effect.logWarning(
+            "Directory backfill refused: the Issuer holds a different document for this signer"
+          )
+        : Effect.void
+    ),
+    Effect.tapError(() =>
+      Effect.logWarning("Directory backfill failed; authentication continues")
+    ),
+    Effect.ignore,
+    Effect.annotateLogs({ did: document.id })
+  );
+};
+
+const requireRegistration = (
+  env: Pick<PeerBindings, "ISSUER" | "NAME_STATE_VIEWS">,
   peer: string
 ) =>
   Effect.fromNullishOr(env.ISSUER?.getByName(issuerInstance)).pipe(
@@ -124,44 +248,8 @@ const requireRegistration = (
     )
   );
 
-export const requireSigner = Effect.fn("DidResolver.requireSigner")(
-  function* requireSigner(
-    env: Pick<DocumentBindings, "ISSUER" | "NAME_STATE_VIEWS">,
-    signer: string
-  ) {
-    const flagged = directoryMode(env.NAME_STATE_VIEWS) !== "bootstrap";
-    const directory = env.ISSUER?.getByName(issuerInstance);
-
-    if (directory === undefined) {
-      return yield* flagged
-        ? Effect.fail(failure("MailboxUnavailable", 503))
-        : Effect.void;
-    }
-
-    const bootstrap = yield* Effect.tryPromise({
-      catch: () => failure("MailboxUnavailable", 503),
-      try: () => directory.directoryBootstrap(env.NAME_STATE_VIEWS),
-    }).pipe(
-      Effect.catchIf(
-        () => !flagged,
-        () =>
-          Effect.logWarning(
-            "Signer lookup fell back to the Mailbox: the Issuer cutover check failed before cutover"
-          ).pipe(Effect.annotateLogs({ signer }), Effect.as(true))
-      )
-    );
-
-    return yield* bootstrap
-      ? Effect.void
-      : registeredIn(directory, signer, 401);
-  }
-);
-
 export const peerDocument = (
-  env: Pick<
-    DocumentBindings,
-    "DID_DOCUMENTS" | "ISSUER" | "MAILBOX" | "NAME_STATE_VIEWS"
-  >,
+  env: PeerBindings,
   issuer: string,
   did: string
 ) => {
@@ -188,7 +276,7 @@ export const peerDocument = (
   );
 };
 
-interface DocumentBindings extends Pick<
+interface PeerBindings extends Pick<
   Bindings,
   "DID_DOCUMENTS" | "NAME_STATE_VIEWS"
 > {
@@ -199,6 +287,12 @@ interface DocumentBindings extends Pick<
   };
   readonly ISSUER?: {
     readonly getByName: (name: string) => DirectoryLookup;
+  };
+}
+
+interface DocumentBindings extends Omit<PeerBindings, "ISSUER"> {
+  readonly ISSUER?: {
+    readonly getByName: (name: string) => SignerDirectory;
   };
 }
 
@@ -220,9 +314,7 @@ export const documentsLayer = (
         return configured;
       }
 
-      if (!directoryOnly) {
-        yield* requireSigner(env, did);
-      }
+      const gate = directoryOnly ? undefined : yield* signerGate(env, did);
 
       const registered = yield* Effect.tryPromise({
         catch: () => failure("MailboxUnavailable", 503),
@@ -234,11 +326,19 @@ export const documentsLayer = (
             : env.MAILBOX.getByName(did).registeredDocument(),
       });
 
-      return registered === undefined
-        ? undefined
-        : yield* Schema.decodeEffect(Schema.fromJsonString(Document))(
-            registered
-          ).pipe(Effect.mapError(() => failure("AuthRequired", 401)));
+      if (registered === undefined) {
+        return registered;
+      }
+
+      const document = yield* Schema.decodeEffect(
+        Schema.fromJsonString(Document)
+      )(registered).pipe(Effect.mapError(() => failure("AuthRequired", 401)));
+
+      if (gate === "backfill") {
+        yield* backfillSigner(env, document);
+      }
+
+      return document;
     })
   );
 };

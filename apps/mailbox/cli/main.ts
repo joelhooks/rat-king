@@ -45,7 +45,12 @@ import {
   unretireName,
 } from "./retire.ts";
 import { secretStoreLayer } from "./secrets.ts";
-import { issuerDirectory, seedDocuments } from "./seed-documents.ts";
+import {
+  documentBackfills,
+  issuerBackfillPage,
+  issuerDirectory,
+  seedDocuments,
+} from "./seed-documents.ts";
 import { sendBody } from "./send-body.ts";
 import { traffic } from "./traffic.ts";
 import { isUsageError, refuseUsage } from "./usage.ts";
@@ -116,6 +121,7 @@ type CliOutput =
   | Effect.Success<ReturnType<typeof listRoles>>
   | Effect.Success<ReturnType<typeof markInboxRead>>
   | Effect.Success<ReturnType<typeof seedDocuments>>
+  | Effect.Success<ReturnType<typeof documentBackfills>>
   | OpenedMessage
   | { released: true };
 
@@ -480,6 +486,24 @@ export const seedDocumentsCommand = Command.make(
   )
 );
 
+export const documentBackfillsCommand = Command.make(
+  "document-backfills",
+  {},
+  Effect.fn("MailboxCli.documentBackfills")(
+    function* documentBackfillsCommand() {
+      yield* print(
+        yield* documentBackfills(issuerBackfillPage(yield* authority)).pipe(
+          Effect.provide([FetchHttpClient.layer, secretStoreLayer({})])
+        )
+      );
+    }
+  )
+).pipe(
+  Command.withDescription(
+    "Operator: print how many signer documents the Issuer learned by read-through backfill before cutover, and which."
+  )
+);
+
 export const unretireCommand = Command.make(
   "unretire",
   { name: Flag.String("name") },
@@ -747,6 +771,7 @@ export const command = Command.make("mailbox").pipe(
     unretireCommand,
     recordRetiredCommand,
     seedDocumentsCommand,
+    documentBackfillsCommand,
     retiredCommand,
     successorCommand,
     roleCommand,

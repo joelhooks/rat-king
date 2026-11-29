@@ -1,6 +1,7 @@
 import { EnvelopeFailure } from "@rat-king/envelope/failure";
 import { openPlaintext } from "@rat-king/envelope/signed";
 import * as DirectoryDocuments from "@rat-king/lexicon/admin.getDirectoryDocuments";
+import * as DocumentBackfills from "@rat-king/lexicon/admin.listDocumentBackfills";
 import * as PutDocument from "@rat-king/lexicon/admin.putDidDocument";
 import * as AttentionStatus from "@rat-king/lexicon/attention.status";
 import * as Defs from "@rat-king/lexicon/defs";
@@ -1438,6 +1439,12 @@ const issuerQuery = (
       );
     }
 
+    case DocumentBackfills.Method.nsid: {
+      return DocumentBackfills.decodeParams(entries).pipe(
+        Effect.flatMap(Schema.encodeEffect(DocumentBackfills.Params))
+      );
+    }
+
     default: {
       return ResolveRecipient.decodeParams(entries).pipe(
         Effect.flatMap(Schema.encodeEffect(ResolveRecipient.Params))
@@ -1489,7 +1496,8 @@ const issuerRequest = Effect.fn("Issuer.request")(function* issuerRequest(
     nsid === ListNames.Method.nsid ||
     nsid === ListRetired.Method.nsid ||
     nsid === ListRoles.Method.nsid ||
-    nsid === ResolveRecipient.Method.nsid
+    nsid === ResolveRecipient.Method.nsid ||
+    nsid === DocumentBackfills.Method.nsid
   ) {
     if (request.method !== "GET") {
       return yield* Effect.fail(failure("InvalidRequest"));
@@ -1749,7 +1757,9 @@ const requestDocuments = (env: Bindings, nsid: string) =>
     : Effect.succeed(
         documentsLayer(
           env,
-          nsid === seedNameStateNsid || nsid === DirectoryDocuments.Method.nsid
+          nsid === seedNameStateNsid ||
+            nsid === DirectoryDocuments.Method.nsid ||
+            nsid === DocumentBackfills.Method.nsid
         )
       );
 
