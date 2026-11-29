@@ -444,9 +444,14 @@ it.effect.prop(
 );
 
 it.effect.prop(
-  "document-backfills pages the operator read to the end and reports every backfilled DID with the total",
-  [Schema.Int.check(Schema.isBetween({ maximum: 230, minimum: 0 }))],
-  ([count]) =>
+  "document-backfills pages the operator read to the end and reports every backfilled DID with the total, and every skipped DID counted under its reason",
+  [
+    Schema.Int.check(Schema.isBetween({ maximum: 230, minimum: 0 })),
+    Schema.Array(
+      Schema.Literals(["retired", "id-mismatch", "private-key", "undecodable"])
+    ).check(Schema.isMaxLength(20)),
+  ],
+  ([count, skips]) =>
     Effect.gen(function* backfillPages() {
       const db = yield* testStoreFor(operator);
       const store = issuerStore(db.sql);
@@ -456,8 +461,42 @@ it.effect.prop(
           for (let item = 0; item < count; item += 1) {
             tx.backfillAuthDocument(documentOf(item, `b${item}`), item, true);
           }
+
+          for (const [offset, reason] of skips.entries()) {
+            if (reason === "retired") {
+              tx.retire({
+                by: operator,
+                did: didOf(count + offset),
+                name: nameOf(count + offset),
+                retiredAt: 1,
+              });
+            }
+          }
         })
       ).pipe(Effect.provide(store));
+
+      yield* Effect.forEach(
+        skips.entries(),
+        ([offset, reason]) => {
+          const item = count + offset;
+          const document = documentOf(item, `s${item}`);
+
+          const json = {
+            "id-mismatch": JSON.stringify(documentOf(item + 1000, "s")),
+            "private-key": JSON.stringify({
+              ...document,
+              privateKeyMultibase: "zprivate",
+            }),
+            retired: JSON.stringify(document),
+            undecodable: "not json",
+          }[reason];
+
+          return backfillDocumentJson(json, true, didOf(item)).pipe(
+            Effect.provide(store)
+          );
+        },
+        { discard: true }
+      );
 
       const page = (cursor: string | undefined) =>
         issuerRoute({
@@ -490,6 +529,17 @@ it.effect.prop(
       const report = yield* documentBackfills(page);
 
       expect(report.total).toBe(count);
+      expect(report.skipped).toBe(skips.length);
+      expect(report.skippedByReason).toEqual(
+        Object.fromEntries(
+          [...new Set(skips)]
+            .toSorted()
+            .map((reason) => [
+              reason,
+              skips.filter((skip) => skip === reason).length,
+            ])
+        )
+      );
       expect(report.backfills.map(({ did }) => did)).toEqual(
         Array.from({ length: count }, (_, item) => didOf(item)).toSorted()
       );

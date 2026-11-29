@@ -5,6 +5,11 @@ export declare const Backfill: Schema.StructWithRest<Schema.Struct<{
     readonly did: Schema.brand<Schema.String, "Lexicon:did">;
 }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>;
 export type BackfillValue = typeof Backfill.Type;
+export declare const Skip: Schema.StructWithRest<Schema.Struct<{
+    readonly count: Schema.Int;
+    readonly reason: Schema.compose<Schema.Literals<readonly ["retired", "id-mismatch", "private-key", "undecodable"]>, Schema.String>;
+}>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>;
+export type SkipValue = typeof Skip.Type;
 export declare const Params: Schema.StructWithRest<Schema.Struct<{
     readonly cursor: Schema.optionalKey<Schema.String>;
     readonly limit: Schema.optionalKey<Schema.Int>;
@@ -19,6 +24,10 @@ export declare const Output: Schema.StructWithRest<Schema.Struct<{
     }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>>;
     readonly cursor: Schema.optionalKey<Schema.String>;
     readonly skipped: Schema.Int;
+    readonly skippedByReason: Schema.$Array<Schema.StructWithRest<Schema.Struct<{
+        readonly count: Schema.Int;
+        readonly reason: Schema.compose<Schema.Literals<readonly ["retired", "id-mismatch", "private-key", "undecodable"]>, Schema.String>;
+    }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>>;
     readonly total: Schema.Int;
 }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>;
 export type OutputValue = typeof Output.Type;
@@ -66,6 +75,10 @@ export declare const Method: {
         }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>>;
         readonly cursor: Schema.optionalKey<Schema.String>;
         readonly skipped: Schema.Int;
+        readonly skippedByReason: Schema.$Array<Schema.StructWithRest<Schema.Struct<{
+            readonly count: Schema.Int;
+            readonly reason: Schema.compose<Schema.Literals<readonly ["retired", "id-mismatch", "private-key", "undecodable"]>, Schema.String>;
+        }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>>;
         readonly total: Schema.Int;
     }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>;
     readonly outputEncoding: "application/json";

@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "query",
-      "description": "Operators only. Count and list the public documents the Issuer directory learned by read-through backfill from Mailbox signer lookups before cutover, ordered by DID. skipped counts DIDs refused because their name is in the Issuer retired index. The cursor is exclusive. Reads the Issuer only; no Mailbox cell is read or woken.",
+      "description": "Operators only. Count and list the public documents the Issuer directory learned by read-through backfill from Mailbox signer lookups before cutover, ordered by DID. skipped counts DIDs the backfill refused to write, and skippedByReason groups them: retired (the name is in the Issuer retired index), id-mismatch (the Mailbox document names another DID), private-key (it carries a private key field) or undecodable. The cursor is exclusive. Reads the Issuer only; no Mailbox cell is read or woken.",
       "parameters": {
         "type": "params",
         "properties": {
@@ -16,10 +16,15 @@
         "encoding": "application/json",
         "schema": {
           "type": "object",
-          "required": ["total", "skipped", "backfills"],
+          "required": ["total", "skipped", "skippedByReason", "backfills"],
           "properties": {
             "total": { "type": "integer", "minimum": 0 },
             "skipped": { "type": "integer", "minimum": 0 },
+            "skippedByReason": {
+              "type": "array",
+              "maxLength": 4,
+              "items": { "type": "ref", "ref": "#skip" }
+            },
             "backfills": {
               "type": "array",
               "maxLength": 100,
@@ -35,6 +40,17 @@
         { "name": "Forbidden" },
         { "name": "MailboxUnavailable" }
       ]
+    },
+    "skip": {
+      "type": "object",
+      "required": ["reason", "count"],
+      "properties": {
+        "reason": {
+          "type": "string",
+          "enum": ["retired", "id-mismatch", "private-key", "undecodable"]
+        },
+        "count": { "type": "integer", "minimum": 1 }
+      }
     },
     "backfill": {
       "type": "object",

@@ -18,6 +18,31 @@ export const Backfill = Schema.StructWithRest(
 
 export type BackfillValue = typeof Backfill.Type;
 
+export const Skip = Schema.StructWithRest(
+  Schema.Struct({
+    count: Schema.Int.check(
+      Schema.isGreaterThanOrEqualTo(1),
+      Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
+    ),
+    reason: Runtime.lexString({
+      enum: ["retired", "id-mismatch", "private-key", "undecodable"],
+      type: "string",
+    }).pipe(
+      Schema.decodeTo(
+        Schema.Literals([
+          "retired",
+          "id-mismatch",
+          "private-key",
+          "undecodable",
+        ])
+      )
+    ),
+  }),
+  [Schema.Record(Schema.String, Runtime.Data)]
+);
+
+export type SkipValue = typeof Skip.Type;
+
 export const Params = Schema.StructWithRest(
   Schema.Struct({
     cursor: Schema.optionalKey(
@@ -51,6 +76,10 @@ export const Output = Schema.StructWithRest(
     skipped: Schema.Int.check(
       Schema.isGreaterThanOrEqualTo(0),
       Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
+    ),
+    skippedByReason: Schema.Array(Skip).check(
+      Schema.isMinLength(0),
+      Schema.isMaxLength(4)
     ),
     total: Schema.Int.check(
       Schema.isGreaterThanOrEqualTo(0),

@@ -2,35 +2,68 @@ import type * as SeedFromMailbox from "@rat-king/lexicon/admin.seedFromMailbox";
 import type { XrpcFailure } from "@rat-king/lexicon/xrpc-failure";
 import { Clock, Effect, Option, Schema } from "effect";
 
-import { PreservedDocument } from "./issuer-policy.ts";
+import { carriesPrivateKey, PreservedDocument } from "./issuer-policy.ts";
+import type { PreservedDocumentValue } from "./issuer-policy.ts";
 import { IssuerStore } from "./issuer-store.ts";
-import type { BackfillOutcomeValue } from "./issuer-store.ts";
+import type {
+  BackfillOutcomeValue,
+  BackfillSkipReasonValue,
+} from "./issuer-store.ts";
 
-export type DirectoryBackfillOutcome = BackfillOutcomeValue | "invalid";
+export type DirectoryBackfillOutcome = BackfillOutcomeValue;
+
+const privateKeyIn = (json: string) =>
+  Option.liftThrowable(carriesPrivateKey)(json);
+
+const judge = (
+  json: string,
+  did: string
+): PreservedDocumentValue | BackfillSkipReasonValue => {
+  const tainted = privateKeyIn(json);
+
+  if (Option.isNone(tainted)) {
+    return "undecodable";
+  }
+
+  if (tainted.value) {
+    return "private-key";
+  }
+
+  const document = Schema.decodeUnknownOption(
+    Schema.fromJsonString(PreservedDocument)
+  )(json);
+
+  if (Option.isNone(document)) {
+    return "undecodable";
+  }
+
+  return document.value.id === did ? document.value : "id-mismatch";
+};
 
 export const backfillDocumentJson = (
   json: string,
   write: boolean,
   did: string
-) => {
-  const document = Schema.decodeUnknownOption(
-    Schema.fromJsonString(PreservedDocument)
-  )(json).pipe(Option.filter((preserved) => preserved.id === did));
+) =>
+  Clock.currentTimeMillis.pipe(
+    Effect.flatMap((at) =>
+      IssuerStore.use((store) =>
+        store.transaction((tx): DirectoryBackfillOutcome => {
+          const verdict = judge(json, did);
 
-  return Option.match(document, {
-    onNone: () => Effect.succeed<DirectoryBackfillOutcome>("invalid"),
-    onSome: (preserved) =>
-      Clock.currentTimeMillis.pipe(
-        Effect.flatMap((at) =>
-          IssuerStore.use((store) =>
-            store.transaction((tx): DirectoryBackfillOutcome =>
-              tx.backfillAuthDocument(preserved, at, write)
-            )
-          )
-        )
-      ),
-  });
-};
+          if (Schema.is(PreservedDocument)(verdict)) {
+            return tx.backfillAuthDocument(verdict, at, write);
+          }
+
+          if (write) {
+            tx.recordBackfillSkip(did, verdict, at);
+          }
+
+          return verdict;
+        })
+      )
+    )
+  );
 
 export interface MailboxSeedPorts {
   readonly registered: (
@@ -45,8 +78,17 @@ export interface MailboxSeedPorts {
 
 type SeedOutcome = SeedFromMailbox.ResultValue["outcome"];
 
-const seedOutcome = (outcome: DirectoryBackfillOutcome): SeedOutcome =>
-  outcome === "backfilled" ? "seeded" : outcome;
+const seedOutcome = (outcome: DirectoryBackfillOutcome): SeedOutcome => {
+  if (outcome === "backfilled") {
+    return "seeded";
+  }
+
+  return outcome === "id-mismatch" ||
+    outcome === "private-key" ||
+    outcome === "undecodable"
+    ? "invalid"
+    : outcome;
+};
 
 export const seedFromMailbox = Effect.fn("Directory.seedFromMailbox")(
   function* seedFromMailbox(

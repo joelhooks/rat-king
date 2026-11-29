@@ -66,7 +66,15 @@ export interface IssuerTransaction {
     at: number,
     write: boolean
   ) => BackfillOutcomeValue;
-  readonly documentBackfillSkipCount: () => number;
+  readonly recordBackfillSkip: (
+    did: string,
+    reason: BackfillSkipReasonValue,
+    at: number
+  ) => void;
+  readonly documentBackfillSkips: () => readonly {
+    readonly reason: BackfillSkipReasonValue;
+    readonly count: number;
+  }[];
   readonly documentBackfills: (
     after: string,
     limit: number
@@ -137,12 +145,26 @@ const NameRow = Schema.Struct({
 
 const ParentRow = Schema.Struct({ parent: Schema.fromJsonString(Parent) });
 
+export const BackfillSkipReason = Schema.Literals([
+  "retired",
+  "id-mismatch",
+  "private-key",
+  "undecodable",
+]);
+
+export type BackfillSkipReasonValue = typeof BackfillSkipReason.Type;
+
 export const BackfillOutcome = Schema.Literals([
   "backfilled",
   "present",
   "conflict",
-  "retired",
+  ...BackfillSkipReason.literals,
 ]);
+
+const SkipRow = Schema.Struct({
+  count: Schema.Int,
+  reason: BackfillSkipReason,
+});
 
 export type BackfillOutcomeValue = typeof BackfillOutcome.Type;
 
@@ -201,7 +223,7 @@ export const issuerStore = (sql: Sql) => {
     "CREATE TABLE IF NOT EXISTS document_backfills (did TEXT PRIMARY KEY, backfilled_at INTEGER NOT NULL)"
   );
   sql.exec(
-    "CREATE TABLE IF NOT EXISTS document_backfill_skips (did TEXT PRIMARY KEY, skipped_at INTEGER NOT NULL)"
+    "CREATE TABLE IF NOT EXISTS document_backfill_skips (did TEXT PRIMARY KEY, reason TEXT NOT NULL, skipped_at INTEGER NOT NULL)"
   );
   sql.exec(
     "CREATE TABLE IF NOT EXISTS names (name TEXT PRIMARY KEY, did TEXT NOT NULL UNIQUE, host TEXT NOT NULL, fingerprint TEXT NOT NULL, document TEXT NOT NULL)"
@@ -257,11 +279,7 @@ export const issuerStore = (sql: Sql) => {
           .length > 0
       ) {
         if (write) {
-          sql.exec(
-            "INSERT OR IGNORE INTO document_backfill_skips (did,skipped_at) VALUES (?,?)",
-            document.id,
-            at
-          );
+          transaction.recordBackfillSkip(document.id, "retired", at);
         }
 
         return "retired";
@@ -281,6 +299,7 @@ export const issuerStore = (sql: Sql) => {
         document.id,
         at
       );
+      sql.exec("DELETE FROM document_backfill_skips WHERE did=?", document.id);
 
       return "backfilled";
     },
@@ -340,12 +359,13 @@ export const issuerStore = (sql: Sql) => {
       Schema.decodeUnknownSync(CountRow)(
         [...sql.exec("SELECT COUNT(*) AS total FROM document_backfills")].at(0)
       ).total,
-    documentBackfillSkipCount: () =>
-      Schema.decodeUnknownSync(CountRow)(
-        [
-          ...sql.exec("SELECT COUNT(*) AS total FROM document_backfill_skips"),
-        ].at(0)
-      ).total,
+    documentBackfillSkips: () =>
+      Array.from(
+        sql.exec(
+          "SELECT reason,COUNT(*) AS count FROM document_backfill_skips GROUP BY reason ORDER BY reason ASC"
+        ),
+        (row) => Schema.decodeUnknownSync(SkipRow)(row)
+      ),
     documentBackfills: (after, limit) =>
       Array.from(
         sql.exec(
@@ -435,6 +455,14 @@ export const issuerStore = (sql: Sql) => {
               },
             ]
       ),
+    recordBackfillSkip: (did, reason, at) => {
+      sql.exec(
+        "INSERT INTO document_backfill_skips (did,reason,skipped_at) VALUES (?,?,?) ON CONFLICT(did) DO UPDATE SET reason=excluded.reason, skipped_at=excluded.skipped_at",
+        did,
+        reason,
+        at
+      );
+    },
     retire: (retired) => {
       sql.exec(
         "INSERT INTO retired (name,did,retired_at,successor,by,updated_at) VALUES (?,?,?,?,?,NULLIF(?,'')) ON CONFLICT(name) DO UPDATE SET did=excluded.did, retired_at=excluded.retired_at, successor=excluded.successor, by=excluded.by, updated_at=excluded.updated_at",

@@ -270,11 +270,16 @@ export const documentBackfills = Effect.fn("SeedDocuments.backfills")(
     const seen = new Set<string>();
     let cursor: string | undefined;
     let total = 0;
+    let skipped = 0;
+    let skippedByReason: Readonly<Record<string, number>> = {};
 
     do {
       const body = yield* page(cursor);
 
-      ({ cursor, total } = body);
+      ({ cursor, skipped, total } = body);
+      skippedByReason = Object.fromEntries(
+        body.skippedByReason.map(({ count, reason }) => [reason, count])
+      );
       backfills.push(
         ...body.backfills.map(({ backfilledAt, did }) => ({
           backfilledAt,
@@ -291,7 +296,7 @@ export const documentBackfills = Effect.fn("SeedDocuments.backfills")(
       }
     } while (cursor !== undefined);
 
-    return { backfills, total };
+    return { backfills, skipped, skippedByReason, total };
   }
 );
 

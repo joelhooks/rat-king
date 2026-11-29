@@ -1,7 +1,7 @@
 import { canonical } from "@rat-king/envelope/canonical";
 /* oxlint-disable typescript/promise-function-async -- Lazy DO RPC adapters. */
 import type { XrpcFailure } from "@rat-king/lexicon/xrpc-failure";
-import { Clock, Deferred, Duration, Effect, Option, Schema } from "effect";
+import { Clock, Duration, Effect, Option, Schema } from "effect";
 
 import { base64url, Document, Documents, documentResolver } from "./auth.ts";
 import type { Bindings } from "./bindings.ts";
@@ -118,20 +118,38 @@ export const BOOTSTRAP_TTL_MILLIS = 30_000;
 
 export const ISSUER_CALL_TIMEOUT_MILLIS = 2000;
 
-interface CutoverView {
-  readonly cutover: boolean;
-  readonly freshUntil: number;
-}
+export const SIGNER_CACHE_TTL_MILLIS = 60_000;
+
+export const SIGNER_MEMO_CAP = 10_000;
+
+export const boundedMemo = (cap: number) => {
+  const entries = new Map<string, number>();
+
+  return {
+    entries: (): readonly (readonly [string, number])[] => [...entries],
+    get: (key: string) => entries.get(key),
+    set: (key: string, value: number) => {
+      entries.delete(key);
+      entries.set(key, value);
+
+      for (const oldest of entries.keys()) {
+        if (entries.size <= cap) {
+          break;
+        }
+
+        entries.delete(oldest);
+      }
+    },
+  };
+};
+
+export type BoundedMemo = ReturnType<typeof boundedMemo>;
 
 interface SignerMemo {
-  readonly views: Map<string, CutoverView>;
-  readonly bootstrapFlights: Map<
-    string,
-    Deferred.Deferred<boolean, XrpcFailure>
-  >;
-  readonly backfillRetryAt: Map<string, number>;
-  readonly backfillFlights: Map<string, Deferred.Deferred<void>>;
-  readonly unregistered: Set<string>;
+  readonly backfillRetryAt: BoundedMemo;
+  readonly registered: BoundedMemo;
+  readonly unregistered: BoundedMemo;
+  readonly views: BoundedMemo;
 }
 
 type IssuerNamespace = NonNullable<DocumentBindings["ISSUER"]>;
@@ -146,16 +164,26 @@ const memoOf = (namespace: IssuerNamespace) => {
   }
 
   const memo: SignerMemo = {
-    backfillFlights: new Map(),
-    backfillRetryAt: new Map(),
-    bootstrapFlights: new Map(),
-    unregistered: new Set(),
-    views: new Map(),
+    backfillRetryAt: boundedMemo(SIGNER_MEMO_CAP),
+    registered: boundedMemo(SIGNER_MEMO_CAP),
+    unregistered: boundedMemo(SIGNER_MEMO_CAP),
+    views: boundedMemo(SIGNER_MEMO_CAP),
   };
 
   signerMemos.set(namespace, memo);
 
   return memo;
+};
+
+export const signerMemoEntries = (namespace: IssuerNamespace) => {
+  const memo = memoOf(namespace);
+
+  return {
+    backfillRetryAt: memo.backfillRetryAt.entries(),
+    registered: memo.registered.entries(),
+    unregistered: memo.unregistered.entries(),
+    views: memo.views.entries(),
+  };
 };
 
 const issuerCall = <A>(call: () => Promise<A>) =>
@@ -169,30 +197,6 @@ const issuerCall = <A>(call: () => Promise<A>) =>
     })
   );
 
-const shared = <A, E>(
-  flights: Map<string, Deferred.Deferred<A, E>>,
-  key: string,
-  run: Effect.Effect<A, E>
-) => {
-  const running = flights.get(key);
-
-  if (running !== undefined) {
-    return Deferred.await(running);
-  }
-
-  const flight = Deferred.makeUnsafe<A, E>();
-
-  flights.set(key, flight);
-
-  return run.pipe(
-    Effect.onExit((exit) =>
-      Effect.sync(() => flights.delete(key)).pipe(
-        Effect.andThen(Deferred.done(flight, exit))
-      )
-    )
-  );
-};
-
 const cachedBootstrap = Effect.fn("DidResolver.cachedBootstrap")(
   function* cachedBootstrap(
     memo: SignerMemo,
@@ -201,53 +205,59 @@ const cachedBootstrap = Effect.fn("DidResolver.cachedBootstrap")(
   ) {
     const now = yield* Clock.currentTimeMillis;
     const key = JSON.stringify(configured ?? null);
-    const cached = memo.views.get(key);
+    const freshUntil = memo.views.get(key);
 
-    if (cached !== undefined && (cached.cutover || now < cached.freshUntil)) {
-      return !cached.cutover;
+    if (freshUntil !== undefined && now < freshUntil) {
+      return freshUntil !== Number.POSITIVE_INFINITY;
     }
 
-    return yield* shared(
-      memo.bootstrapFlights,
-      key,
-      issuerCall(() => directory.directoryBootstrap(configured)).pipe(
-        Effect.tap((bootstrap) =>
-          Clock.currentTimeMillis.pipe(
-            Effect.map((at) =>
-              memo.views.set(key, {
-                cutover: !bootstrap,
-                freshUntil: at + BOOTSTRAP_TTL_MILLIS,
-              })
-            )
-          )
-        )
-      )
+    const bootstrap = yield* issuerCall(() =>
+      directory.directoryBootstrap(configured)
     );
+
+    const at = yield* Clock.currentTimeMillis;
+
+    memo.views.set(
+      key,
+      bootstrap ? at + BOOTSTRAP_TTL_MILLIS : Number.POSITIVE_INFINITY
+    );
+
+    return bootstrap;
   }
 );
 
-const registeredSigner = (
-  memo: SignerMemo,
-  directory: DirectoryLookup,
-  signer: string
-) =>
-  issuerCall(() => directory.directoryDocument(signer)).pipe(
-    Effect.flatMap((known) =>
-      Option.isSome(Option.fromNullishOr(known))
-        ? Effect.void
-        : Effect.suspend(() => {
-            if (memo.unregistered.has(signer)) {
-              return Effect.void;
-            }
+const registeredSigner = Effect.fn("DidResolver.registeredSigner")(
+  function* registeredSigner(
+    memo: SignerMemo,
+    directory: DirectoryLookup,
+    signer: string
+  ) {
+    const now = yield* Clock.currentTimeMillis;
 
-            memo.unregistered.add(signer);
+    if (now < (memo.registered.get(signer) ?? 0)) {
+      return true;
+    }
 
-            return Effect.logWarning("Directory unregistered signer").pipe(
-              Effect.annotateLogs({ did: signer })
-            );
-          }).pipe(Effect.andThen(Effect.fail(failure("NotRegistered", 401))))
-    )
-  );
+    const known = yield* issuerCall(() => directory.directoryDocument(signer));
+
+    if (Option.isSome(Option.fromNullishOr(known))) {
+      const at = yield* Clock.currentTimeMillis;
+
+      memo.registered.set(signer, at + SIGNER_CACHE_TTL_MILLIS);
+
+      return true;
+    }
+
+    if (memo.unregistered.get(signer) === undefined) {
+      memo.unregistered.set(signer, now);
+      yield* Effect.logWarning("Directory unregistered signer").pipe(
+        Effect.annotateLogs({ did: signer })
+      );
+    }
+
+    return yield* failure("NotRegistered", 401);
+  }
+);
 
 type SignerGate = "backfill" | "legacy" | "registered";
 
@@ -287,6 +297,20 @@ const signerGate = Effect.fn("DidResolver.signerGate")(function* signerGate(
     : Effect.succeed(gate);
 });
 
+const backfillWarning = (outcome: string) => {
+  if (outcome === "conflict") {
+    return Effect.logWarning(
+      "Directory backfill refused: the Issuer holds a different document for this signer"
+    );
+  }
+
+  return outcome === "backfilled" || outcome === "present"
+    ? Effect.void
+    : Effect.logWarning("Directory backfill skipped").pipe(
+        Effect.annotateLogs({ reason: outcome })
+      );
+};
+
 const backfillSigner = Effect.fn("DidResolver.backfillSigner")(
   function* backfillSigner(
     env: Pick<DocumentBindings, "ISSUER">,
@@ -307,37 +331,29 @@ const backfillSigner = Effect.fn("DidResolver.backfillSigner")(
     }
 
     const retryAt = (at: number) =>
-      Effect.sync(() => memo.backfillRetryAt.set(did, at));
+      Effect.sync(() => {
+        memo.backfillRetryAt.set(did, at);
+      });
 
-    yield* shared(
-      memo.backfillFlights,
-      did,
-      issuerCall(() =>
-        namespace
-          .getByName(issuerInstance)
-          .backfillDirectoryDocument(json, true, did)
-      ).pipe(
-        Effect.tap(() => retryAt(Number.POSITIVE_INFINITY)),
-        Effect.flatMap((outcome) =>
-          outcome === "conflict"
-            ? Effect.logWarning(
-                "Directory backfill refused: the Issuer holds a different document for this signer"
-              )
-            : Effect.void
-        ),
-        Effect.tapError(() =>
-          Clock.currentTimeMillis.pipe(
-            Effect.flatMap((at) => retryAt(at + BOOTSTRAP_TTL_MILLIS)),
-            Effect.andThen(
-              Effect.logWarning(
-                "Directory backfill failed; authentication continues"
-              )
+    yield* issuerCall(() =>
+      namespace
+        .getByName(issuerInstance)
+        .backfillDirectoryDocument(json, true, did)
+    ).pipe(
+      Effect.tap(() => retryAt(Number.POSITIVE_INFINITY)),
+      Effect.flatMap(backfillWarning),
+      Effect.tapError(() =>
+        Clock.currentTimeMillis.pipe(
+          Effect.flatMap((at) => retryAt(at + BOOTSTRAP_TTL_MILLIS)),
+          Effect.andThen(
+            Effect.logWarning(
+              "Directory backfill failed; authentication continues"
             )
           )
-        ),
-        Effect.ignore,
-        Effect.annotateLogs({ did })
-      )
+        )
+      ),
+      Effect.ignore,
+      Effect.annotateLogs({ did })
     );
   }
 );

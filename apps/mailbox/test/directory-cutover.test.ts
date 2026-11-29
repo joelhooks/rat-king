@@ -29,7 +29,11 @@ import {
 } from "../src/directory-backfill.ts";
 import {
   BOOTSTRAP_TTL_MILLIS,
+  boundedMemo,
   ISSUER_CALL_TIMEOUT_MILLIS,
+  SIGNER_CACHE_TTL_MILLIS,
+  SIGNER_MEMO_CAP,
+  signerMemoEntries,
   documentsLayer,
   peerDocument,
 } from "../src/documents.ts";
@@ -274,6 +278,7 @@ const world = Effect.fn("Test.cutoverWorld")(function* cutoverWorld(options: {
     calls,
     env,
     inStore,
+    issuer,
     issuerDocument,
     mailboxDocuments,
     recover,
@@ -774,14 +779,14 @@ it.effect.prop(
 );
 
 it.effect.prop(
-  "concurrent first lookups share one cutover check and one backfill per DID",
+  "concurrent cold lookups make at most one cutover check and one backfill each, the next lookup makes none, and the shared memo holds only numbers",
   [
     Arbitrary.schema(AgentName),
     Schema.Int.check(Schema.isBetween({ maximum: 12, minimum: 2 })),
   ],
   ([name, concurrent]) =>
-    Effect.gen(function* inFlight() {
-      const { calls, mailboxDocuments, signer } = yield* world({});
+    Effect.gen(function* coldLookups() {
+      const { calls, issuer, mailboxDocuments, signer } = yield* world({});
       const document = yield* keyed(name);
 
       mailboxDocuments.set(document.id, JSON.stringify(document));
@@ -792,9 +797,25 @@ it.effect.prop(
         { concurrency: "unbounded", discard: true }
       );
 
-      expect(calls.bootstrap).toBe(1);
-      expect(calls.backfill).toEqual([document.id]);
-      expect(calls.mailbox).toHaveLength(concurrent);
+      expect(calls.bootstrap).toBeLessThanOrEqual(concurrent);
+      expect(calls.backfill.length).toBeLessThanOrEqual(concurrent);
+
+      const before = {
+        backfill: calls.backfill.length,
+        bootstrap: calls.bootstrap,
+      };
+
+      yield* signer(document.id);
+
+      expect({
+        backfill: calls.backfill.length,
+        bootstrap: calls.bootstrap,
+      }).toEqual(before);
+      expect(
+        Object.values(signerMemoEntries(issuer)).every((entries) =>
+          entries.every(([, value]) => Schema.is(Schema.Number)(value))
+        )
+      ).toBe(true);
     }).pipe(Effect.scoped)
 );
 
@@ -816,7 +837,9 @@ it.effect.prop(
 
       expect(yield* issuerDocument(document.id)).toBeUndefined();
       expect(yield* backfills()).toEqual([]);
-      expect(yield* inStore((tx) => tx.documentBackfillSkipCount())).toBe(1);
+      expect(yield* inStore((tx) => tx.documentBackfillSkips())).toEqual([
+        { count: 1, reason: "retired" },
+      ]);
     }).pipe(Effect.scoped)
 );
 
@@ -953,4 +976,120 @@ it.effect.prop(
         )
       ).toEqual([canonicalJson(document)]);
     }).pipe(Effect.scoped)
+);
+
+const tainted = (document: PublicDocument) => ({
+  ...document,
+  privateKeyMultibase: "zprivate",
+});
+
+it.effect.prop(
+  "before cutover a Mailbox document naming another DID or carrying a private key is not written, is counted as skipped with its reason, and the signer still authenticates",
+  [
+    Arbitrary.schema(AgentName),
+    Schema.Literals(["id-mismatch", "private-key"]),
+  ],
+  ([name, reason]) =>
+    Effect.gen(function* invalidSkip() {
+      const { backfills, inStore, issuerDocument, mailboxDocuments, signer } =
+        yield* world({});
+
+      const document = yield* keyed(name);
+      const other = yield* keyed(`${name}x`);
+
+      mailboxDocuments.set(
+        document.id,
+        JSON.stringify(
+          reason === "id-mismatch"
+            ? { ...other, authentication: document.authentication }
+            : tainted(document)
+        )
+      );
+
+      yield* signer(document.id).pipe(Effect.ignore);
+
+      expect(yield* issuerDocument(document.id)).toBeUndefined();
+      expect(yield* issuerDocument(other.id)).toBeUndefined();
+      expect(yield* backfills()).toEqual([]);
+      expect(yield* inStore((tx) => tx.documentBackfillSkips())).toEqual([
+        { count: 1, reason },
+      ]);
+    }).pipe(Effect.scoped)
+);
+
+it.effect.prop(
+  "after cutover a registered signer's repeated auths inside the positive TTL make one Issuer call, and the next after the TTL makes one more",
+  [
+    Arbitrary.schema(AgentName),
+    Schema.Int.check(Schema.isBetween({ maximum: 8, minimum: 1 })),
+  ],
+  ([name, repeats]) =>
+    Effect.gen(function* positiveCache() {
+      const { calls, seedUnlisted, signer } = yield* world({ views: "names" });
+      const document = yield* keyed(name);
+
+      yield* seedUnlisted(document);
+
+      for (let auth = 0; auth <= repeats; auth += 1) {
+        yield* signer(document.id);
+      }
+
+      expect(calls.issuer).toEqual([document.id]);
+      yield* TestClock.adjust(SIGNER_CACHE_TTL_MILLIS);
+      yield* signer(document.id);
+      expect(calls.issuer).toEqual([document.id, document.id]);
+    }).pipe(Effect.scoped)
+);
+
+it.prop(
+  "a bounded memo never holds more than its cap and keeps the most recently set keys",
+  [
+    Schema.Int.check(Schema.isBetween({ maximum: 16, minimum: 1 })),
+    Schema.Array(
+      Schema.Int.check(Schema.isBetween({ maximum: 40, minimum: 0 }))
+    ).check(Schema.isMaxLength(200)),
+  ],
+  ([cap, keys]) => {
+    const memo = boundedMemo(cap);
+    let recent: readonly string[] = [];
+
+    for (const [at, key] of keys.entries()) {
+      memo.set(`k${key}`, at);
+      recent = [...recent.filter((kept) => kept !== `k${key}`), `k${key}`];
+
+      expect(memo.entries().length).toBeLessThanOrEqual(cap);
+      expect(memo.entries().map(([kept]) => kept)).toEqual(recent.slice(-cap));
+    }
+  }
+);
+
+it.effect.prop(
+  "after cutover a flood of random unregistered iss values never grows the signer memo past its cap",
+  [Schema.Int.check(Schema.isBetween({ maximum: 64, minimum: 1 }))],
+  ([extra]) =>
+    Effect.gen(function* flood() {
+      const { env, issuer } = yield* world({ views: "names" });
+
+      yield* Effect.forEach(
+        Array.from(
+          { length: SIGNER_MEMO_CAP + extra },
+          (_unused, item) => `did:web:flood${item}.example.invalid`
+        ),
+        (did) =>
+          DidResolver.use((resolver) =>
+            resolver.resolve(did, `${did}#atproto`, "authentication")
+          ).pipe(Effect.ignore),
+        { discard: true }
+      ).pipe(
+        Effect.provide(Layer.merge(documentsLayer(env), Logger.layer([])))
+      );
+
+      const memo = signerMemoEntries(issuer);
+
+      expect(memo.unregistered.length).toBe(SIGNER_MEMO_CAP);
+      expect(memo.unregistered.at(-1)?.[0]).toBe(
+        `did:web:flood${SIGNER_MEMO_CAP + extra - 1}.example.invalid`
+      );
+    }).pipe(Effect.scoped),
+  { arbitrary: { maxShrinks: 0, runs: 2 }, timeout: 120_000 }
 );
