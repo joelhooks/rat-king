@@ -1,7 +1,7 @@
 {
   "effect": "4.1.4",
   "generatorVersion": "0.1.0",
-  "sourceDigest": "60faba2461e3f2adb0899ba468661bae2b188bc1c4de498e127641213b74fd16",
+  "sourceDigest": "f2f63b17a00d20832549a45c647ff1c4016278eb199656940338adfcec21f758",
   "sources": [
     "lexicons/sh/mschf/agentgraph/checkin.json",
     "lexicons/sh/mschf/agentgraph/friction.json",
@@ -12,6 +12,7 @@
     "lexicons/sh/mschf/ratking/admin/getDirectoryDocuments.json",
     "lexicons/sh/mschf/ratking/admin/listDocumentBackfills.json",
     "lexicons/sh/mschf/ratking/admin/putDidDocument.json",
+    "lexicons/sh/mschf/ratking/admin/seedFromMailbox.json",
     "lexicons/sh/mschf/ratking/agent/profile.json",
     "lexicons/sh/mschf/ratking/attention/getPreferences.json",
     "lexicons/sh/mschf/ratking/attention/getStatus.json",

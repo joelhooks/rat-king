@@ -1,12 +1,12 @@
 /* oxlint-disable promise/prefer-await-to-callbacks, typescript/promise-function-async -- Durable Object RPC methods return the Effect runtime promise directly. */
 import type { Request as XrpcRequest } from "@rat-king/lexicon/transport";
 import { DurableObject } from "cloudflare:workers";
-import { Clock, Effect, Option, Schema } from "effect";
+import { Effect, Option, Schema } from "effect";
 
-import { Document } from "./auth.ts";
 import type { Bindings } from "./bindings.ts";
+import { backfillDocumentJson } from "./directory-backfill.ts";
 import { configuredDocuments, didAllowlist } from "./documents.ts";
-import { nameDid } from "./issuer-policy.ts";
+import { nameDid, PreservedDocument } from "./issuer-policy.ts";
 import { routeIssuer } from "./issuer-runtime.ts";
 import { IssuerStore, issuerStore } from "./issuer-store.ts";
 import { issuerConfig } from "./issuer.ts";
@@ -44,9 +44,9 @@ export class Issuer extends DurableObject<Bindings> {
   }
 
   cacheDirectoryDocument(json: string) {
-    const document = Schema.decodeSync(Schema.fromJsonString(Document), {
-      onExcessProperty: "error",
-    })(json);
+    const document = Schema.decodeSync(
+      Schema.fromJsonString(PreservedDocument)
+    )(json);
 
     return Effect.runPromise(
       IssuerStore.use((store) =>
@@ -57,20 +57,9 @@ export class Issuer extends DurableObject<Bindings> {
     );
   }
 
-  backfillDirectoryDocument(json: string) {
-    const document = Schema.decodeSync(Schema.fromJsonString(Document), {
-      onExcessProperty: "error",
-    })(json);
-
+  backfillDirectoryDocument(json: string, write: boolean, did: string) {
     return Effect.runPromise(
-      Clock.currentTimeMillis.pipe(
-        Effect.flatMap((at) =>
-          IssuerStore.use((store) =>
-            store.transaction((tx) => tx.backfillAuthDocument(document, at))
-          )
-        ),
-        Effect.provide(this.store)
-      )
+      backfillDocumentJson(json, write, did).pipe(Effect.provide(this.store))
     );
   }
 

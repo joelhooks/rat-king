@@ -1,13 +1,13 @@
 import { Effect, Option, Schema } from "effect";
 
-import { Document } from "./auth.ts";
+import { PreservedDocument } from "./issuer-policy.ts";
 import { IssuerStore } from "./issuer-store.ts";
 import { NameState } from "./name-state.ts";
 
 export const seedNameStateNsid = "sh.mschf.ratking.admin.seedNameState";
 
 export const SeedRow = Schema.Struct({
-  document: Schema.optionalKey(Document),
+  document: Schema.optionalKey(PreservedDocument),
   state: Schema.optionalKey(NameState),
 }).check(
   Schema.makeFilter(

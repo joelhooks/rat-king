@@ -48,6 +48,10 @@ export const Output = Schema.StructWithRest(
     cursor: Schema.optionalKey(
       Runtime.lexString({ maxLength: 512, type: "string" })
     ),
+    skipped: Schema.Int.check(
+      Schema.isGreaterThanOrEqualTo(0),
+      Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
+    ),
     total: Schema.Int.check(
       Schema.isGreaterThanOrEqualTo(0),
       Schema.isLessThanOrEqualTo(9_007_199_254_740_991)

@@ -18,6 +18,7 @@ export declare const Output: Schema.StructWithRest<Schema.Struct<{
         readonly did: Schema.brand<Schema.String, "Lexicon:did">;
     }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>>;
     readonly cursor: Schema.optionalKey<Schema.String>;
+    readonly skipped: Schema.Int;
     readonly total: Schema.Int;
 }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>;
 export type OutputValue = typeof Output.Type;
@@ -64,6 +65,7 @@ export declare const Method: {
             readonly did: Schema.brand<Schema.String, "Lexicon:did">;
         }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>>;
         readonly cursor: Schema.optionalKey<Schema.String>;
+        readonly skipped: Schema.Int;
         readonly total: Schema.Int;
     }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>;
     readonly outputEncoding: "application/json";

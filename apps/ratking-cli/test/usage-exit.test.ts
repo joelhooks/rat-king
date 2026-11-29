@@ -67,6 +67,7 @@ const mailboxCommands = [
   ["record-retired", true],
   ["seed-documents", true],
   ["document-backfills", false],
+  ["seed-from-mailbox", true],
   ["mark-read", true],
   ["retire", true],
   ["unretire", true],

@@ -1,9 +1,15 @@
 import * as DirectoryDocuments from "@rat-king/lexicon/admin.getDirectoryDocuments";
 import * as DocumentBackfills from "@rat-king/lexicon/admin.listDocumentBackfills";
+import * as SeedFromMailbox from "@rat-king/lexicon/admin.seedFromMailbox";
 import { Array as Arr, Effect, Schema } from "effect";
 
 import { Document } from "../src/auth.ts";
-import { fingerprint } from "../src/issuer-policy.ts";
+import {
+  carriesPrivateKey,
+  keyFingerprint,
+  PreservedDocument,
+} from "../src/issuer-policy.ts";
+import type { PreservedDocumentValue } from "../src/issuer-policy.ts";
 import { seedNameStateNsid } from "../src/name-state-seed.ts";
 import { CliError } from "./identity.ts";
 import { operatorCall } from "./retire.ts";
@@ -18,7 +24,7 @@ const SnapshotNames = Schema.Struct({
   names: Schema.Array(
     Schema.Struct({
       did: Schema.String,
-      document: Document,
+      document: PreservedDocument,
       name: Schema.String,
       status: Schema.optionalKey(Schema.String),
     })
@@ -33,24 +39,6 @@ const SnapshotRetired = Schema.Struct({
 });
 
 const refuse = (reason: string) => new CliError({ reason });
-
-const privateKeyFields: ReadonlySet<string> = new Set([
-  "d",
-  "privateKeyJwk",
-  "privateKeyMultibase",
-]);
-
-const carriesPrivateKey = (text: string) => {
-  let found = false;
-
-  JSON.parse(text, (key: string, value: Schema.Json) => {
-    found ||= privateKeyFields.has(key);
-
-    return value;
-  });
-
-  return found;
-};
 
 const parsePublic = <S extends Schema.Top>(
   file: string,
@@ -78,7 +66,7 @@ const parsePublic = <S extends Schema.Top>(
 
 export interface SeedCandidate {
   readonly did: string;
-  readonly document: PublicDocument;
+  readonly document: PreservedDocumentValue;
   readonly names: readonly string[];
 }
 
@@ -116,7 +104,7 @@ export const liveCandidates = Effect.fn("SeedDocuments.liveCandidates")(
 
       if (
         prior !== undefined &&
-        fingerprint(prior.document) !== fingerprint(entry.document)
+        keyFingerprint(prior.document) !== keyFingerprint(entry.document)
       ) {
         return yield* refuse(
           `Snapshot names ${prior.names.join(", ")} and ${entry.name} share a DID with different documents`
@@ -144,7 +132,7 @@ export interface DirectoryPort<R> {
     dids: readonly string[]
   ) => Effect.Effect<readonly PublicDocument[], CliError, R>;
   readonly seed: (
-    documents: readonly PublicDocument[]
+    documents: readonly PreservedDocumentValue[]
   ) => Effect.Effect<void, CliError, R>;
 }
 
@@ -174,7 +162,7 @@ export const seedDocuments = Effect.fn("SeedDocuments.run")(
 
       return (
         known !== undefined &&
-        fingerprint(known) !== fingerprint(candidate.document)
+        keyFingerprint(known) !== keyFingerprint(candidate.document)
       );
     });
 
@@ -259,7 +247,7 @@ export const issuerDirectory = (authority: Authority) => ({
         )
       )
     ),
-  seed: (documents: readonly PublicDocument[]) =>
+  seed: (documents: readonly PreservedDocumentValue[]) =>
     operatorCall(
       authority,
       {
@@ -318,4 +306,54 @@ export const issuerBackfillPage =
         params: cursor === undefined ? {} : { cursor },
       },
       DocumentBackfills.Output
+    );
+
+export const seedFromMailboxDids = Effect.fn("SeedDocuments.fromMailbox")(
+  function* seedFromMailboxDids<R>(input: {
+    readonly dids: readonly string[];
+    readonly dryRun: boolean;
+    readonly runId: string;
+    readonly call: (
+      dids: readonly string[],
+      dryRun: boolean
+    ) => Effect.Effect<typeof SeedFromMailbox.Output.Encoded, CliError, R>;
+  }) {
+    const dids = [...new Set(input.dids)];
+
+    const results = yield* Effect.forEach(
+      Arr.chunksOf(dids, SEED_BATCH),
+      (batch) =>
+        input.call(batch, input.dryRun).pipe(Effect.map((page) => page.results))
+    ).pipe(Effect.map((pages) => pages.flat()));
+
+    const named = (outcome: string) =>
+      results.flatMap((result) =>
+        result.outcome === outcome ? [result.did] : []
+      );
+
+    return {
+      alreadyPresent: named("present"),
+      conflicts: named("conflict"),
+      dryRun: input.dryRun,
+      invalid: named("invalid"),
+      noMailboxDocument: named("noMailboxDocument"),
+      requested: dids.length,
+      retired: named("retired"),
+      runId: input.runId,
+      seeded: named("seeded"),
+    };
+  }
+);
+
+export const issuerSeedFromMailbox =
+  (authority: Authority) => (dids: readonly string[], dryRun: boolean) =>
+    operatorCall(
+      authority,
+      {
+        input: { dids, dryRun },
+        method: "POST",
+        nsid: SeedFromMailbox.Method.nsid,
+        params: undefined,
+      },
+      SeedFromMailbox.Output
     );

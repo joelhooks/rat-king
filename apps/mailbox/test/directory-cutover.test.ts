@@ -4,18 +4,32 @@ import * as DirectoryDocuments from "@rat-king/lexicon/admin.getDirectoryDocumen
 import * as DocumentBackfills from "@rat-king/lexicon/admin.listDocumentBackfills";
 import * as ResolveRecipient from "@rat-king/lexicon/identity.resolveRecipient";
 import { DidResolver } from "@rat-king/mailbox-client";
-import { Arbitrary, Effect, Layer, Option, Schema } from "effect";
+import {
+  Arbitrary,
+  Effect,
+  Fiber,
+  Layer,
+  Logger,
+  Option,
+  Schema,
+} from "effect";
+import { CurrentLogAnnotations } from "effect/References";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
+import { canonicalJson } from "../../../packages/mailbox-client/src/owner-queue.ts";
 import {
   document as publicDocumentOf,
   identity,
 } from "../../../packages/mailbox-client/test/identity.ts";
-import { Document } from "../src/auth.ts";
 import { Caller } from "../src/caller.ts";
 import {
+  backfillDocumentJson,
+  seedFromMailbox,
+} from "../src/directory-backfill.ts";
+import {
   BOOTSTRAP_TTL_MILLIS,
+  ISSUER_CALL_TIMEOUT_MILLIS,
   documentsLayer,
   peerDocument,
 } from "../src/documents.ts";
@@ -30,6 +44,7 @@ import {
   NamedCell,
 } from "../src/issuer.ts";
 import { directoryMode } from "../src/list-names.ts";
+import { applySeedBatch } from "../src/name-state-seed.ts";
 import { testStoreFor } from "./helpers.ts";
 
 const didTemplate = "did:web:{agent}.pi.example.invalid";
@@ -47,11 +62,14 @@ const ResolvedBody = Schema.fromJsonString(
   })
 );
 
+const never = <A>() => Promise.race<A>([]);
+
 const world = Effect.fn("Test.cutoverWorld")(function* cutoverWorld(options: {
   readonly views?: string;
   readonly issuerBound?: boolean;
   readonly failBootstrap?: boolean;
   readonly failBackfill?: boolean;
+  readonly hang?: "bootstrap" | "document" | "backfill";
   readonly marker?: boolean;
 }) {
   const db = yield* testStoreFor(host);
@@ -81,19 +99,29 @@ const world = Effect.fn("Test.cutoverWorld")(function* cutoverWorld(options: {
 
   const issuer = {
     getByName: () => ({
-      backfillDirectoryDocument: (json: string) => {
-        const document = Schema.decodeUnknownSync(
-          Schema.fromJsonString(Document)
-        )(json);
+      backfillDirectoryDocument: (
+        json: string,
+        write: boolean,
+        did: string
+      ) => {
+        calls.backfill.push(did);
 
-        calls.backfill.push(document.id);
+        if (options.hang === "backfill") {
+          return never<string>();
+        }
 
         return options.failBackfill === true
           ? Promise.reject(new Error("issuer write failed"))
-          : run(inStore((tx) => tx.backfillAuthDocument(document, 1)));
+          : run(
+              backfillDocumentJson(json, write, did).pipe(Effect.provide(store))
+            );
       },
       directoryBootstrap: (flags?: string) => {
         calls.bootstrap += 1;
+
+        if (options.hang === "bootstrap") {
+          return never<boolean>();
+        }
 
         return options.failBootstrap === true
           ? Promise.reject(new Error("issuer down"))
@@ -101,6 +129,10 @@ const world = Effect.fn("Test.cutoverWorld")(function* cutoverWorld(options: {
       },
       directoryDocument: (did: string) => {
         calls.issuer.push(did);
+
+        if (options.hang === "document") {
+          return never<string | undefined>();
+        }
 
         return run(
           inStore((tx) => {
@@ -205,6 +237,35 @@ const world = Effect.fn("Test.cutoverWorld")(function* cutoverWorld(options: {
 
   const issuerDocument = (did: string) => inStore((tx) => tx.authDocument(did));
 
+  const storedDocument = (did: string) =>
+    Effect.sync(() =>
+      [
+        ...db.sql.exec(
+          "SELECT document FROM issuer_documents WHERE did=?",
+          did
+        ),
+      ].map((row) =>
+        Schema.decodeUnknownSync(Schema.Struct({ document: Schema.String }))(
+          row
+        )
+      )
+    );
+
+  const recover = (dids: readonly string[], dryRun: boolean) =>
+    seedFromMailbox(
+      { dids, dryRun },
+      {
+        backfill: (json, write, did) =>
+          backfillDocumentJson(json, write, did).pipe(Effect.provide(store)),
+        registered: (did) =>
+          Effect.sync(() => {
+            calls.mailbox.push(did);
+
+            return mailboxDocuments.get(did);
+          }),
+      }
+    );
+
   const backfills = () =>
     inStore((tx) => tx.documentBackfills("", 100).map(({ did }) => did));
 
@@ -215,10 +276,13 @@ const world = Effect.fn("Test.cutoverWorld")(function* cutoverWorld(options: {
     inStore,
     issuerDocument,
     mailboxDocuments,
+    recover,
     resolveName,
     route,
     seedUnlisted,
     signer,
+    store,
+    storedDocument,
   };
 });
 
@@ -600,5 +664,293 @@ it.effect.prop(
       expect(body.documents.map((found) => fingerprint(found))).toEqual(
         expected
       );
+    }).pipe(Effect.scoped)
+);
+
+const withExtras = (document: PublicDocument) => ({
+  ...document,
+  alsoKnownAs: [`at://${document.id.slice("did:web:".length)}`],
+  service: [
+    {
+      id: "#mailbox",
+      serviceEndpoint: "https://mailbox.example.invalid",
+      type: "RatKingMailbox",
+    },
+  ],
+});
+
+it.effect.prop(
+  "before cutover a never-answering Issuer cutover check times out and the signer authenticates through its mailbox within the bound",
+  [Arbitrary.schema(AgentName)],
+  ([name]) =>
+    Effect.gen(function* hungBefore() {
+      const { calls, mailboxDocuments, signer } = yield* world({
+        hang: "bootstrap",
+      });
+
+      const document = yield* keyed(name);
+
+      mailboxDocuments.set(document.id, JSON.stringify(document));
+
+      const fiber = yield* signer(document.id).pipe(Effect.forkScoped);
+
+      yield* TestClock.adjust(ISSUER_CALL_TIMEOUT_MILLIS);
+
+      const exit = yield* Fiber.await(fiber).pipe(Effect.timeoutOption(0));
+
+      expect(exit.pipe(Option.map((done) => done._tag))).toEqual(
+        Option.some("Success")
+      );
+      expect(calls.mailbox).toEqual([document.id]);
+    }).pipe(Effect.scoped)
+);
+
+it.effect.prop(
+  "after cutover a never-answering Issuer refuses 503 within the bound and wakes no mailbox",
+  [Arbitrary.schema(AgentName), Schema.Literals(["bootstrap", "document"])],
+  ([name, hang]) =>
+    Effect.gen(function* hungAfter() {
+      const { calls, mailboxDocuments, signer } = yield* world({
+        hang,
+        views: "names",
+      });
+
+      const document = yield* keyed(name);
+
+      mailboxDocuments.set(document.id, JSON.stringify(document));
+
+      const fiber = yield* signer(document.id).pipe(
+        Effect.flip,
+        Effect.forkScoped
+      );
+
+      yield* TestClock.adjust(ISSUER_CALL_TIMEOUT_MILLIS);
+
+      const refusal = yield* Fiber.join(fiber).pipe(Effect.timeoutOption(0));
+
+      expect(
+        refusal.pipe(Option.map(({ error, status }) => ({ error, status })))
+      ).toEqual(Option.some({ error: "MailboxUnavailable", status: 503 }));
+      expect(calls.mailbox).toEqual([]);
+    }).pipe(Effect.scoped)
+);
+
+it.effect.prop(
+  "a failing or hanging backfill is retried once per 30 s, never fails authentication, and a hang adds at most the call bound",
+  [
+    Arbitrary.schema(AgentName),
+    Schema.Int.check(Schema.isBetween({ maximum: 8, minimum: 1 })),
+    Schema.Literals(["fail", "hang"]),
+  ],
+  ([name, lookups, fault]) =>
+    Effect.gen(function* failedMemo() {
+      const { calls, mailboxDocuments, signer } = yield* world(
+        fault === "fail" ? { failBackfill: true } : { hang: "backfill" }
+      );
+
+      const document = yield* keyed(name);
+
+      mailboxDocuments.set(document.id, JSON.stringify(document));
+
+      const authenticate = Effect.gen(function* once() {
+        const fiber = yield* signer(document.id).pipe(Effect.forkScoped);
+
+        yield* TestClock.adjust(ISSUER_CALL_TIMEOUT_MILLIS);
+
+        return yield* Fiber.await(fiber).pipe(Effect.timeoutOption(0));
+      });
+
+      for (let lookup = 0; lookup < lookups; lookup += 1) {
+        expect(
+          (yield* authenticate).pipe(Option.map((done) => done._tag))
+        ).toEqual(Option.some("Success"));
+      }
+
+      expect(calls.backfill).toEqual([document.id]);
+      yield* TestClock.adjust(BOOTSTRAP_TTL_MILLIS);
+      yield* authenticate;
+      expect(calls.backfill).toEqual([document.id, document.id]);
+    }).pipe(Effect.scoped)
+);
+
+it.effect.prop(
+  "concurrent first lookups share one cutover check and one backfill per DID",
+  [
+    Arbitrary.schema(AgentName),
+    Schema.Int.check(Schema.isBetween({ maximum: 12, minimum: 2 })),
+  ],
+  ([name, concurrent]) =>
+    Effect.gen(function* inFlight() {
+      const { calls, mailboxDocuments, signer } = yield* world({});
+      const document = yield* keyed(name);
+
+      mailboxDocuments.set(document.id, JSON.stringify(document));
+
+      yield* Effect.forEach(
+        Array.from({ length: concurrent }, () => document.id),
+        signer,
+        { concurrency: "unbounded", discard: true }
+      );
+
+      expect(calls.bootstrap).toBe(1);
+      expect(calls.backfill).toEqual([document.id]);
+      expect(calls.mailbox).toHaveLength(concurrent);
+    }).pipe(Effect.scoped)
+);
+
+it.effect.prop(
+  "before cutover a backfill skips a DID whose name is in the Issuer retired index, counts it, and still authenticates",
+  [Arbitrary.schema(AgentName)],
+  ([name]) =>
+    Effect.gen(function* retiredSkip() {
+      const { backfills, inStore, issuerDocument, mailboxDocuments, signer } =
+        yield* world({});
+
+      const document = yield* keyed(name);
+
+      yield* inStore((tx) => {
+        tx.retire({ by: operator, did: document.id, name, retiredAt: 1 });
+      });
+      mailboxDocuments.set(document.id, JSON.stringify(document));
+      yield* signer(document.id);
+
+      expect(yield* issuerDocument(document.id)).toBeUndefined();
+      expect(yield* backfills()).toEqual([]);
+      expect(yield* inStore((tx) => tx.documentBackfillSkipCount())).toBe(1);
+    }).pipe(Effect.scoped)
+);
+
+it.effect.prop(
+  "after cutover each unregistered signer is logged once per isolate under 'Directory unregistered signer' with its DID only",
+  [
+    Arbitrary.schema(
+      Schema.Array(AgentName).check(
+        Schema.isMinLength(1),
+        Schema.isMaxLength(6)
+      )
+    ),
+  ],
+  ([names]) =>
+    Effect.gen(function* unregisteredLog() {
+      const { signer } = yield* world({ views: "names" });
+      const logged: { message: string; fields: unknown }[] = [];
+
+      const capture = Logger.make(({ fiber, message }) => {
+        const text = [message].flat().join(" ");
+
+        if (text === "Directory unregistered signer") {
+          logged.push({
+            fields: fiber.getRef(CurrentLogAnnotations),
+            message: text,
+          });
+        }
+      });
+
+      for (const name of [...names, ...names]) {
+        yield* signer(nameDid(didTemplate, name)).pipe(
+          Effect.ignore,
+          Effect.provide(Logger.layer([capture]))
+        );
+      }
+
+      expect(logged.map(({ fields }) => fields)).toEqual(
+        [...new Set(names)].map((name) => ({ did: nameDid(didTemplate, name) }))
+      );
+    }).pipe(Effect.scoped)
+);
+
+it.effect.prop(
+  "seed-from-mailbox recovers a Mailbox-only signer refused after cutover, never overwrites a conflict, and a dry run writes nothing",
+  [Arbitrary.schema(AgentName), Schema.Literals(["absent", "conflict", "dry"])],
+  ([name, start]) =>
+    Effect.gen(function* recovery() {
+      const { inStore, issuerDocument, mailboxDocuments, recover, signer } =
+        yield* world({ views: "names" });
+
+      const document = yield* keyed(name);
+      const other = yield* keyed(name);
+
+      mailboxDocuments.set(document.id, JSON.stringify(document));
+
+      if (start === "conflict") {
+        yield* inStore((tx) => {
+          tx.cacheAuthDocument(other);
+        });
+      }
+
+      if (start !== "conflict") {
+        expect((yield* signer(document.id).pipe(Effect.flip)).error).toBe(
+          "NotRegistered"
+        );
+      }
+
+      expect(yield* recover([document.id], start === "dry")).toEqual([
+        {
+          did: document.id,
+          outcome: start === "conflict" ? "conflict" : "seeded",
+        },
+      ]);
+
+      if (start === "absent") {
+        expect(yield* signer(document.id)).toBeDefined();
+      } else {
+        expect(yield* issuerDocument(document.id)).toEqual(
+          start === "conflict" ? other : undefined
+        );
+      }
+    }).pipe(Effect.scoped)
+);
+
+it.effect.prop(
+  "seed-from-mailbox reports a DID whose Mailbox has no document without writing",
+  [Arbitrary.schema(AgentName)],
+  ([name]) =>
+    Effect.gen(function* missing() {
+      const { issuerDocument, recover } = yield* world({ views: "names" });
+      const did = nameDid(didTemplate, name);
+
+      expect(yield* recover([did], false)).toEqual([
+        { did, outcome: "noMailboxDocument" },
+      ]);
+      expect(yield* issuerDocument(did)).toBeUndefined();
+    }).pipe(Effect.scoped)
+);
+
+it.effect.prop(
+  "a document with service and alsoKnownAs is stored canonical-equal through backfill, seedNameState and seed-from-mailbox",
+  [
+    Arbitrary.schema(AgentName),
+    Schema.Literals(["backfill", "seed", "recover"]),
+  ],
+  ([name, path]) =>
+    Effect.gen(function* preserved() {
+      const { mailboxDocuments, recover, signer, store, storedDocument } =
+        yield* world(path === "recover" ? { views: "names" } : {});
+
+      const document = withExtras(yield* keyed(name));
+
+      mailboxDocuments.set(document.id, JSON.stringify(document));
+
+      if (path === "backfill") {
+        yield* signer(document.id);
+      } else if (path === "recover") {
+        yield* recover([document.id], false);
+      } else {
+        expect(
+          (yield* applySeedBatch(JSON.stringify({ rows: [{ document }] })).pipe(
+            Effect.provide(store)
+          )).status
+        ).toBe(200);
+      }
+
+      expect(
+        (yield* storedDocument(document.id)).map((row) =>
+          canonicalJson(
+            Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Json))(
+              row.document
+            )
+          )
+        )
+      ).toEqual([canonicalJson(document)]);
     }).pipe(Effect.scoped)
 );

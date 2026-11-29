@@ -8,6 +8,10 @@ import { expect } from "vitest";
 
 import { writeSnapshot } from "../../../ratking-cli/src/snapshot.ts";
 import { Caller } from "../../src/caller.ts";
+import {
+  backfillDocumentJson,
+  seedFromMailbox,
+} from "../../src/directory-backfill.ts";
 import { fingerprint } from "../../src/issuer-policy.ts";
 import type { PublicDocument } from "../../src/issuer-policy.ts";
 import { IssuerStore, issuerStore } from "../../src/issuer-store.ts";
@@ -24,6 +28,7 @@ import {
   documentBackfills,
   SEED_BATCH,
   seedDocuments,
+  seedFromMailboxDids,
 } from "../seed-documents.ts";
 
 const operator = "did:web:operator.example.invalid";
@@ -449,7 +454,7 @@ it.effect.prop(
       yield* IssuerStore.use((index) =>
         index.transaction((tx) => {
           for (let item = 0; item < count; item += 1) {
-            tx.backfillAuthDocument(documentOf(item, `b${item}`), item);
+            tx.backfillAuthDocument(documentOf(item, `b${item}`), item, true);
           }
         })
       ).pipe(Effect.provide(store));
@@ -489,4 +494,119 @@ it.effect.prop(
         Array.from({ length: count }, (_, item) => didOf(item)).toSorted()
       );
     }).pipe(Effect.scoped)
+);
+
+const MailboxRow = Schema.Literals([
+  "missing",
+  "absent",
+  "same",
+  "conflict",
+  "retired",
+  "foreign",
+]);
+
+const receiptField = {
+  absent: "seeded",
+  conflict: "conflicts",
+  foreign: "invalid",
+  missing: "noMailboxDocument",
+  retired: "retired",
+  same: "alreadyPresent",
+} as const;
+
+it.effect.prop(
+  "seed-from-mailbox sends at most 100 DIDs per call, files every requested DID under its outcome once, and a rerun finds the seeded ones present",
+  [Schema.Array(MailboxRow).check(Schema.isMaxLength(260)), Schema.Boolean],
+  ([rows, dryRun]) =>
+    Effect.gen(function* fromMailbox() {
+      const db = yield* testStoreFor(operator);
+      const store = issuerStore(db.sql);
+      const batches = new Array<number>();
+
+      yield* IssuerStore.use((index) =>
+        index.transaction((tx) => {
+          for (const [item, row] of rows.entries()) {
+            if (row === "same") {
+              tx.cacheAuthDocument(documentOf(item, `m${item}`));
+            }
+
+            if (row === "conflict") {
+              tx.cacheAuthDocument(documentOf(item, `i${item}`));
+            }
+
+            if (row === "retired") {
+              tx.retire({
+                by: operator,
+                did: didOf(item),
+                name: nameOf(item),
+                retiredAt: 1,
+              });
+            }
+          }
+        })
+      ).pipe(Effect.provide(store));
+
+      const mailbox = (did: string) => {
+        const item = rows.findIndex((_row, index) => didOf(index) === did);
+        const row = rows.at(item);
+
+        return item === -1 || row === undefined || row === "missing"
+          ? undefined
+          : JSON.stringify(
+              documentOf(
+                row === "foreign" ? item + rows.length : item,
+                `m${item}`
+              )
+            );
+      };
+
+      const run = (dry: boolean) =>
+        seedFromMailboxDids({
+          call: (dids, batchDry) => {
+            batches.push(dids.length);
+
+            return seedFromMailbox(
+              { dids, dryRun: batchDry },
+              {
+                backfill: (json, persist, did) =>
+                  backfillDocumentJson(json, persist, did).pipe(
+                    Effect.provide(store)
+                  ),
+                registered: (did) => Effect.succeed(mailbox(did)),
+              }
+            ).pipe(
+              Effect.map((results) => ({ results })),
+              Effect.mapError(() => new CliError({ reason: "seed failed" }))
+            );
+          },
+          dids: [...rows.keys(), ...rows.keys()].map(didOf),
+          dryRun: dry,
+          runId: "run",
+        });
+
+      const filed = (field: string) =>
+        [...rows.entries()].flatMap(([item, row]) =>
+          receiptField[row] === field ? [didOf(item)] : []
+        );
+
+      const receipt = yield* run(dryRun);
+
+      expect(batches.every((size) => size <= SEED_BATCH)).toBe(true);
+      expect(receipt.requested).toBe(rows.length);
+
+      for (const field of Object.values(receiptField)) {
+        expect(receipt[field]).toEqual(filed(field));
+      }
+
+      const rerun = yield* run(false);
+
+      expect(rerun.seeded).toEqual(dryRun ? filed("seeded") : []);
+      expect(rerun.alreadyPresent).toEqual(
+        dryRun
+          ? filed("alreadyPresent")
+          : [...rows.entries()].flatMap(([item, row]) =>
+              row === "same" || row === "absent" ? [didOf(item)] : []
+            )
+      );
+    })
 );

@@ -18,7 +18,7 @@ import {
   stateColumns,
   writeTicket,
 } from "./issuer-name-state.ts";
-import { fingerprint } from "./issuer-policy.ts";
+import { keyFingerprint } from "./issuer-policy.ts";
 import type { Binding, PublicDocument } from "./issuer-policy.ts";
 import { NameState } from "./name-state.ts";
 import type {
@@ -63,8 +63,10 @@ export interface IssuerTransaction {
   readonly cacheAuthDocument: (document: PublicDocument) => void;
   readonly backfillAuthDocument: (
     document: PublicDocument,
-    at: number
-  ) => BackfillOutcome;
+    at: number,
+    write: boolean
+  ) => BackfillOutcomeValue;
+  readonly documentBackfillSkipCount: () => number;
   readonly documentBackfills: (
     after: string,
     limit: number
@@ -135,7 +137,14 @@ const NameRow = Schema.Struct({
 
 const ParentRow = Schema.Struct({ parent: Schema.fromJsonString(Parent) });
 
-export type BackfillOutcome = "backfilled" | "present" | "conflict";
+export const BackfillOutcome = Schema.Literals([
+  "backfilled",
+  "present",
+  "conflict",
+  "retired",
+]);
+
+export type BackfillOutcomeValue = typeof BackfillOutcome.Type;
 
 const BackfillRow = Schema.Struct({ at: Schema.Int, did: Schema.String });
 
@@ -192,6 +201,9 @@ export const issuerStore = (sql: Sql) => {
     "CREATE TABLE IF NOT EXISTS document_backfills (did TEXT PRIMARY KEY, backfilled_at INTEGER NOT NULL)"
   );
   sql.exec(
+    "CREATE TABLE IF NOT EXISTS document_backfill_skips (did TEXT PRIMARY KEY, skipped_at INTEGER NOT NULL)"
+  );
+  sql.exec(
     "CREATE TABLE IF NOT EXISTS names (name TEXT PRIMARY KEY, did TEXT NOT NULL UNIQUE, host TEXT NOT NULL, fingerprint TEXT NOT NULL, document TEXT NOT NULL)"
   );
   sql.exec(
@@ -231,13 +243,32 @@ export const issuerStore = (sql: Sql) => {
             Schema.Struct({ document: NameRow.fields.document })
           )(row).document;
     },
-    backfillAuthDocument: (document, at) => {
+    backfillAuthDocument: (document, at, write) => {
       const prior = transaction.authDocument(document.id);
 
       if (prior !== undefined) {
-        return fingerprint(prior) === fingerprint(document)
+        return keyFingerprint(prior) === keyFingerprint(document)
           ? "present"
           : "conflict";
+      }
+
+      if (
+        [...sql.exec("SELECT 1 FROM retired WHERE did=? LIMIT 1", document.id)]
+          .length > 0
+      ) {
+        if (write) {
+          sql.exec(
+            "INSERT OR IGNORE INTO document_backfill_skips (did,skipped_at) VALUES (?,?)",
+            document.id,
+            at
+          );
+        }
+
+        return "retired";
+      }
+
+      if (!write) {
+        return "backfilled";
       }
 
       sql.exec(
@@ -288,7 +319,10 @@ export const issuerStore = (sql: Sql) => {
     cacheAuthDocument: (document) => {
       const prior = transaction.authDocument(document.id);
 
-      if (prior !== undefined && fingerprint(prior) !== fingerprint(document)) {
+      if (
+        prior !== undefined &&
+        keyFingerprint(prior) !== keyFingerprint(document)
+      ) {
         throw failure("DocumentConflict", 409);
       }
 
@@ -305,6 +339,12 @@ export const issuerStore = (sql: Sql) => {
     documentBackfillCount: () =>
       Schema.decodeUnknownSync(CountRow)(
         [...sql.exec("SELECT COUNT(*) AS total FROM document_backfills")].at(0)
+      ).total,
+    documentBackfillSkipCount: () =>
+      Schema.decodeUnknownSync(CountRow)(
+        [
+          ...sql.exec("SELECT COUNT(*) AS total FROM document_backfill_skips"),
+        ].at(0)
       ).total,
     documentBackfills: (after, limit) =>
       Array.from(

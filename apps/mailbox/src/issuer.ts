@@ -502,8 +502,9 @@ export const issuerHandlers = (
             const limit =
               params.limit ?? DocumentBackfills.Method.defaults.limit;
 
-            const { rows, total } = yield* store.transaction((tx) => ({
+            const { rows, skipped, total } = yield* store.transaction((tx) => ({
               rows: tx.documentBackfills(params.cursor ?? "", limit + 1),
+              skipped: tx.documentBackfillSkipCount(),
               total: tx.documentBackfillCount(),
             }));
 
@@ -516,8 +517,8 @@ export const issuerHandlers = (
             return yield* output(
               DocumentBackfills.Output,
               rows.length > limit && last !== undefined
-                ? { backfills, cursor: last.did, total }
-                : { backfills, total }
+                ? { backfills, cursor: last.did, skipped, total }
+                : { backfills, skipped, total }
             );
           }
         ),

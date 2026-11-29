@@ -79,11 +79,22 @@ After cutover, a bearer token whose `iss` has no Issuer document is refused with
 
 ### Read-through backfill
 
-The snapshot holds only names the Issuer already binds, and every bound name carries a document, so a seed from it normally finds nothing missing. It serves as a cross-check. The signers at risk are DIDs that authenticate but are in neither `names` nor `issuer_documents`. Before cutover, each Mailbox signer lookup that finds a document writes it through to the Issuer, at most once per DID per isolate. The write never overwrites a different document; that case logs `Directory backfill refused`. It never fails authentication either; a failed write logs `Directory backfill failed`. Each new document gets a row in `document_backfills`.
+The snapshot holds only names the Issuer already binds, and every bound name carries a document, so a seed from it normally finds nothing missing. It serves as a cross-check. The signers at risk are DIDs that authenticate but are in neither `names` nor `issuer_documents`. Before cutover, each Mailbox signer lookup that finds a document writes it through to the Issuer. The write succeeds at most once per DID per isolate. A failed or timed-out write is retried after 30 seconds, so lookups within that window make no Issuer call. Concurrent first lookups for one DID share a single write. The write never overwrites a different document; that case logs `Directory backfill refused`. It never fails authentication either; a failed write logs `Directory backfill failed`. A DID whose name is in the Issuer retired index is skipped and counted as `skipped`. Each new document gets a row in `document_backfills`. Documents keep their extra fields such as `service` and `alsoKnownAs`. Conflicts compare keys only.
 
-Read the count and DIDs with `node /tmp/mailbox.mjs document-backfills`. It pages the operator-only `admin.listDocumentBackfills` and prints `{total, backfills: [{did, backfilledAt}]}`. After cutover there is no backfill.
+Read the count and DIDs with `node /tmp/mailbox.mjs document-backfills`. It pages the operator-only `admin.listDocumentBackfills` and prints `{total, skipped, backfills: [{did, backfilledAt}]}`. After cutover there is no backfill.
 
-The cutover check is cached per isolate. A cut-over answer lasts for the isolate's life, because the marker is durable. A not-yet answer is rechecked after 30 seconds.
+The cutover check is cached per isolate. A cut-over answer lasts for the isolate's life, because the marker is durable. A not-yet answer is rechecked after 30 seconds. Concurrent checks share one Issuer call. Every Issuer call on the signer path (the cutover check, the document lookup and the backfill) times out after 2 seconds. Before cutover a timeout falls back to the Mailbox with a warning. After cutover it is 503 with no wake.
+
+### After cutover, a known signer gets 401
+
+A signer the backfill never saw has no Issuer document, so after cutover its bearer tokens get 401 `NotRegistered`. The Worker logs `Directory unregistered signer` with the `did` annotation, once per DID per isolate.
+
+1. Grep the Worker logs for `Directory unregistered signer` and collect the DIDs that should still authenticate.
+2. Run `node /tmp/mailbox.mjs seed-from-mailbox --did <did> [--did <did> ...] --dry-run`. The dry run writes nothing.
+3. Run the same command without `--dry-run`. It calls the operator-only `admin.seedFromMailbox`, at most 100 DIDs per call. For each DID it wakes that Mailbox once, reads its registered document and caches it through the same conflict-safe path as the backfill. The receipt lists `seeded`, `alreadyPresent`, `conflicts`, `retired`, `invalid` (the Mailbox document is unreadable or names another DID) and `noMailboxDocument`.
+4. Rerun it. Every DID seeded in step 3 should now be in `alreadyPresent`, and the signer authenticates on its next request.
+
+A conflict is never overwritten; decide it by hand. Setting the views flag to `degraded` does not fix a 401. Degraded is still cutover for the signer path.
 
 ## Roles
 

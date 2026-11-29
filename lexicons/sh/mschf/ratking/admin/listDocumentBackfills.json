@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "query",
-      "description": "Operators only. Count and list the public documents the Issuer directory learned by read-through backfill from Mailbox signer lookups before cutover, ordered by DID. The cursor is exclusive. Reads the Issuer only; no Mailbox cell is read or woken.",
+      "description": "Operators only. Count and list the public documents the Issuer directory learned by read-through backfill from Mailbox signer lookups before cutover, ordered by DID. skipped counts DIDs refused because their name is in the Issuer retired index. The cursor is exclusive. Reads the Issuer only; no Mailbox cell is read or woken.",
       "parameters": {
         "type": "params",
         "properties": {
@@ -16,9 +16,10 @@
         "encoding": "application/json",
         "schema": {
           "type": "object",
-          "required": ["total", "backfills"],
+          "required": ["total", "skipped", "backfills"],
           "properties": {
             "total": { "type": "integer", "minimum": 0 },
+            "skipped": { "type": "integer", "minimum": 0 },
             "backfills": {
               "type": "array",
               "maxLength": 100,

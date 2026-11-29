@@ -49,7 +49,9 @@ import {
   documentBackfills,
   issuerBackfillPage,
   issuerDirectory,
+  issuerSeedFromMailbox,
   seedDocuments,
+  seedFromMailboxDids,
 } from "./seed-documents.ts";
 import { sendBody } from "./send-body.ts";
 import { traffic } from "./traffic.ts";
@@ -122,6 +124,7 @@ type CliOutput =
   | Effect.Success<ReturnType<typeof markInboxRead>>
   | Effect.Success<ReturnType<typeof seedDocuments>>
   | Effect.Success<ReturnType<typeof documentBackfills>>
+  | Effect.Success<ReturnType<typeof seedFromMailboxDids>>
   | OpenedMessage
   | { released: true };
 
@@ -504,6 +507,34 @@ export const documentBackfillsCommand = Command.make(
   )
 );
 
+export const seedFromMailboxCommand = Command.make(
+  "seed-from-mailbox",
+  {
+    did: Flag.String("did").pipe(Flag.atLeast(1)),
+    dryRun: Flag.Boolean("dry-run"),
+  },
+  Effect.fn("MailboxCli.seedFromMailbox")(
+    function* seedFromMailboxCommand(args) {
+      const runId = yield* SecureRandom.SecureRandom.use((random) =>
+        random.uuidV4()
+      ).pipe(Effect.provide(SecureRandom.layerWebCrypto));
+
+      yield* print(
+        yield* seedFromMailboxDids({
+          call: issuerSeedFromMailbox(yield* authority),
+          dids: args.did,
+          dryRun: args.dryRun,
+          runId,
+        }).pipe(Effect.provide([FetchHttpClient.layer, secretStoreLayer({})]))
+      );
+    }
+  )
+).pipe(
+  Command.withDescription(
+    "Operator: recover signers the backfill missed. Reads each --did's Mailbox document (one wake per DID) and caches it in the Issuer without overwriting a different one. Prints one JSON receipt."
+  )
+);
+
 export const unretireCommand = Command.make(
   "unretire",
   { name: Flag.String("name") },
@@ -772,6 +803,7 @@ export const command = Command.make("mailbox").pipe(
     recordRetiredCommand,
     seedDocumentsCommand,
     documentBackfillsCommand,
+    seedFromMailboxCommand,
     retiredCommand,
     successorCommand,
     roleCommand,

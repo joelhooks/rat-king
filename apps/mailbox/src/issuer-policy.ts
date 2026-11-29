@@ -66,6 +66,40 @@ export const nameDid = (template: string, name: string) =>
 export const fingerprint = (document: PublicDocument) =>
   base64url(canonical(document));
 
+export const keyFingerprint = (document: PublicDocument) =>
+  fingerprint(Schema.decodeSync(Document)(document));
+
+const privateKeyFields: ReadonlySet<string> = new Set([
+  "d",
+  "privateKeyJwk",
+  "privateKeyMultibase",
+]);
+
+export const carriesPrivateKey = (json: string) => {
+  let found = false;
+
+  JSON.parse(json, (key: string, value: Schema.Json) => {
+    found ||= privateKeyFields.has(key);
+
+    return value;
+  });
+
+  return found;
+};
+
+export const PreservedDocument = Schema.StructWithRest(Document, [
+  Schema.Record(Schema.String, Schema.Json),
+]).check(
+  Schema.makeFilter(
+    (document) => !carriesPrivateKey(JSON.stringify(document)),
+    {
+      expected: "a public document without private key fields",
+    }
+  )
+);
+
+export type PreservedDocumentValue = typeof PreservedDocument.Type;
+
 export const publicOnly = (document: Schema.Json) =>
   Schema.decodeUnknownOption(Document)(document, {
     onExcessProperty: "error",
