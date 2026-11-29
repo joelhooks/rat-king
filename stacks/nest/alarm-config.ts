@@ -27,6 +27,7 @@ const FixedAlarmKey = Schema.Literals([
   "instance.down",
   "backup.sessions-index",
   "recall.flowing-canary",
+  "client.drift",
 ]);
 
 export const AlarmKey = Schema.Union([
@@ -158,6 +159,7 @@ export const alarmSourceMetadata = (settings?: AlarmSettingsValue) => {
 const AlarmCommon = Schema.Struct({
   broadcast: AgentName,
   cacheHealth: Schema.optionalKey(Schema.NonEmptyString),
+  clientVersions: Schema.optionalKey(SystemdPath),
   enabled: Schema.Boolean,
   instances: Schema.optionalKey(
     Schema.Array(
@@ -320,4 +322,5 @@ export const alarmKeys: readonly AlarmKeyValue[] = [
   "instance.down",
   "backup.sessions-index",
   "recall.flowing-canary",
+  "client.drift",
 ];
