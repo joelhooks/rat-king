@@ -1,5 +1,5 @@
 import { MailboxClientError } from "@rat-king/mailbox-client";
-import { Clock, Effect, Exit, Fiber, Queue, Ref } from "effect";
+import { Clock, Effect, Exit, Fiber, Queue, Ref, Result } from "effect";
 
 import { LEASE_TTL_MS } from "./lease-recovery.ts";
 
@@ -60,6 +60,25 @@ const intakeBudget = Effect.gen(function* intakeBudget() {
 });
 
 export type IntakeBudget = Effect.Success<typeof intakeBudget>;
+
+export const retryUntilSuccess = <A, E, R, S, R2>(
+  effect: Effect.Effect<A, E, R>,
+  initial: S,
+  failed: (failure: E, state: S) => Effect.Effect<S, never, R2>
+): Effect.Effect<A, never, R | R2> =>
+  Effect.gen(function* loop() {
+    let state = initial;
+
+    for (;;) {
+      const result = yield* Effect.result(effect);
+
+      if (Result.isSuccess(result)) {
+        return result.success;
+      }
+
+      state = yield* failed(result.failure, state);
+    }
+  });
 
 export const boundIntake = <A, E, R>(
   run: (budget: IntakeBudget) => Effect.Effect<A, E, R>

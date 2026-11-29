@@ -141,6 +141,7 @@ import {
   boundIntake,
   intakeTimeout,
   readerProgress,
+  retryUntilSuccess,
   watchReader,
 } from "./reader-liveness.ts";
 import type { IntakeBudget } from "./reader-liveness.ts";
@@ -1290,43 +1291,38 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
   const supervise = <A, E extends { readonly _tag: string }, R>(
     name: Option.Option<string>,
-    effect: Effect.Effect<A, E, R>,
-    identityFailures = 0
+    effect: Effect.Effect<A, E, R>
   ): Effect.Effect<A, never, R> =>
-    Effect.gen(function* loop() {
-      const result = yield* Effect.result(effect);
+    retryUntilSuccess(effect, 0, (failure, identityFailures) =>
+      Effect.gen(function* failedAttempt() {
+        const attempt = yield* Ref.updateAndGet(attempts, (count) => count + 1);
+        const reason = reasonOf(failure);
 
-      if (Result.isSuccess(result)) {
-        return result.success;
-      }
+        const consecutive = Predicate.isTagged(failure, "IdentityError")
+          ? identityFailures + 1
+          : 0;
 
-      const attempt = yield* Ref.updateAndGet(attempts, (count) => count + 1);
-      const reason = reasonOf(result.failure);
+        yield* Ref.update(health, (current) => ({
+          ...current,
+          lastError: Option.some(errorTag(failure)),
+          lastReason: Option.some(reason),
+        }));
 
-      const consecutive = Predicate.isTagged(result.failure, "IdentityError")
-        ? identityFailures + 1
-        : 0;
+        const next = ReaderState.Retrying({ attempt, name, reason });
 
-      yield* Ref.update(health, (current) => ({
-        ...current,
-        lastError: Option.some(errorTag(result.failure)),
-        lastReason: Option.some(reason),
-      }));
+        if (consecutive >= 3) {
+          Object.assign(next, {
+            notice: `Rat King cannot get its identity: ${reason}. Retrying automatically; fix the cause, then use /ratking connect or restart.`,
+          });
+        }
 
-      const next = ReaderState.Retrying({ attempt, name, reason });
+        yield* setState(next);
 
-      if (consecutive >= 3) {
-        Object.assign(next, {
-          notice: `Rat King cannot get its identity: ${reason}. Retrying automatically; fix the cause, then use /ratking connect or restart.`,
-        });
-      }
+        yield* readerRetryDelay(attempt).pipe(Effect.flatMap(Effect.sleep));
 
-      yield* setState(next);
-
-      yield* readerRetryDelay(attempt).pipe(Effect.flatMap(Effect.sleep));
-
-      return yield* supervise(name, effect, consecutive);
-    });
+        return consecutive;
+      })
+    );
 
   const senderOf = Effect.fn("RatKing.replySender")(function* senderOf(
     record: Received
