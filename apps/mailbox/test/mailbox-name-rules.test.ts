@@ -137,6 +137,17 @@ it.prop(
 );
 
 it.prop(
+  "joel and operator are refused even when the deploy's reserved list omits them",
+  [serial],
+  ([n]) => {
+    for (const name of ["joel", "operator"]) {
+      expect(decide(request(n, name))).toEqual(Result.fail("NameReserved"));
+      expect(Result.isSuccess(decide(request(n, `${name}x`)))).toBe(true);
+    }
+  }
+);
+
+it.prop(
   "a public document bound to another name cannot authorize a registration",
   [serial],
   ([n]) => {

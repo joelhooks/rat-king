@@ -71,6 +71,11 @@ export const publicOnly = (document: Schema.Json) =>
     onExcessProperty: "error",
   });
 
+export const NAMES_RECEIVERS_TREAT_AS_OPERATOR: ReadonlySet<string> = new Set([
+  "joel",
+  "operator",
+]);
+
 export const decideRegistration = (
   config: IssuerConfigValue,
   request: RegistrationRequest,
@@ -85,7 +90,10 @@ export const decideRegistration = (
     return Result.fail("InvalidName");
   }
 
-  if (config.reserved.includes(request.name)) {
+  if (
+    NAMES_RECEIVERS_TREAT_AS_OPERATOR.has(request.name) ||
+    config.reserved.includes(request.name)
+  ) {
     return Result.fail("NameReserved");
   }
 
