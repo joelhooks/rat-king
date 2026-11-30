@@ -453,6 +453,8 @@ const makeGrants = Effect.fn("RatkingMcp.makeGrants")(function* makeGrants(
 
   const redeemConsentCode = Effect.fn("RatkingMcp.redeemConsentCode")(
     function* redeemConsentCode(code: string, clientId: string) {
+      yield* checkConsentCode(code, clientId);
+
       const claimed = yield* state.claim(state.files.consent(code));
 
       if (Option.isNone(claimed)) {
@@ -952,15 +954,17 @@ const makeGrants = Effect.fn("RatkingMcp.makeGrants")(function* makeGrants(
     checkConsentCode,
     createGrant,
     discardCode,
-    exchangeCode,
+    exchangeCode: (input: Parameters<typeof exchangeCode>[0]) =>
+      rotation.withPermits(1)(exchangeCode(input)),
     getClient,
     identity: options.identity,
     issueCode,
     pendingCode,
-    prune,
+    prune: rotation.withPermits(1)(prune),
     redeemConsentCode,
     refresh,
-    registerClient,
+    registerClient: (client: ClientRecord) =>
+      rotation.withPermits(1)(registerClient(client)),
     resource: options.resource,
     revokeToken,
     state,

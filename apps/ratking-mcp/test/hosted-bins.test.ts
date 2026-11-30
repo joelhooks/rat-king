@@ -257,25 +257,32 @@ it.live(
           ],
           1,
         ],
-        [
-          [
-            "consent",
-            "--config",
-            configPath,
-            "--as",
-            "tester",
-            "--client",
-            "example-client",
-            "--out",
-            `${directory}/consent.code`,
-          ],
-          0,
-        ],
       ];
 
       for (const [args, expected] of cases) {
         expect((yield* run("ratking-mcp-admin.ts", args)).code).toBe(expected);
       }
+
+      const codeFile = `${directory}/consent.code`;
+
+      const issuedCode = yield* run("ratking-mcp-admin.ts", [
+        "consent",
+        "--config",
+        configPath,
+        "--as",
+        "tester",
+        "--client",
+        "example-client",
+        "--out",
+        codeFile,
+      ]);
+
+      const code = (yield* fs.readFileString(codeFile)).trim();
+
+      expect(issuedCode.code).toBe(0);
+      expect(issuedCode.stdout).toContain(codeFile);
+      expect(issuedCode.stdout).not.toContain(code);
+      expect((yield* fs.stat(codeFile)).mode % 0o1000).toBe(0o600);
 
       const tokenFile = `${directory}/probe.token`;
 

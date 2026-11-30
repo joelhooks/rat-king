@@ -52,7 +52,12 @@ import {
 
 const RESOURCE = "https://mcp.example.invalid/mcp";
 
-const grantsFor = (stateDirectory: string, identity: string, seconds = 60) =>
+const grantsFor = (
+  stateDirectory: string,
+  identity: string,
+  seconds = 60,
+  refreshSeconds = 3600
+) =>
   Grants.use(Effect.succeed).pipe(
     Effect.provide(
       grantsLayer({
@@ -61,7 +66,7 @@ const grantsFor = (stateDirectory: string, identity: string, seconds = 60) =>
         maxClients: 200,
         preregistered: [],
         redirectUriAllowlist: [REDIRECT],
-        refreshTokenSeconds: 3600,
+        refreshTokenSeconds: refreshSeconds,
         resource: RESOURCE,
         signingKey: Redacted.make(SIGNING_KEY),
         stateDirectory,
@@ -91,7 +96,10 @@ const Segment = Schema.String.check(
   Schema.isPattern(/^[a-z0-9]+$/u)
 );
 
-const Registered = Schema.Struct({ client_id: Schema.String });
+const Registered = Schema.Struct({
+  client_id: Schema.String,
+  token_endpoint_auth_method: Schema.Literal("none"),
+});
 
 const Issued = Schema.Struct({ [ACCESS_FIELD]: Schema.String });
 
@@ -141,14 +149,14 @@ const authorizationCode = Effect.fn("Test.authorizationCode")(
   }
 );
 
-const register = (origin: URL, redirect: string) =>
+const register = (origin: URL, redirect: string, method?: "none") =>
   http(new URL("/register", origin), {
     body: JSON.stringify({
       client_name: "property-client",
       grant_types: [...PUBLIC_CLIENT_GRANTS],
       redirect_uris: [redirect],
       response_types: ["code"],
-      token_endpoint_auth_method: "none",
+      token_endpoint_auth_method: method,
     }),
     headers: { "content-type": "application/json" },
     method: "POST",
@@ -244,6 +252,10 @@ it.live.prop(
 
       expect(allowed.status).toBe(201);
 
+      expect(
+        (yield* bodyOf(Registered, allowed)).token_endpoint_auth_method
+      ).toBe("none");
+
       expect(refused.status).toBe(400);
 
       expect((yield* bodyOf(OAuthFailure, refused)).error).toBe(
@@ -270,7 +282,7 @@ it.live.prop(
 );
 
 it.live.prop(
-  "the token endpoint refuses any code verifier but the one whose S256 challenge began the flow",
+  "only the matching S256 verifier can exchange a code, and two concurrent exchanges yield one success",
   [Verifier, Verifier],
   ([verifier, guess]) =>
     Effect.gen(function* pkce() {
@@ -315,11 +327,233 @@ it.live.prop(
 
       expect((yield* bodyOf(OAuthFailure, wrong)).error).toBe("invalid_grant");
 
-      const right = yield* exchange(verifier);
+      const responses = yield* Effect.all(
+        [exchange(verifier), exchange(verifier)],
+        { concurrency: "unbounded" }
+      );
 
-      expect(right.status).toBe(200);
+      expect(
+        responses.map((response) => response.status).toSorted((a, b) => a - b)
+      ).toEqual([200, 400]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 3 }, timeout: 60_000 }
+);
+
+it.live(
+  "a consent code bound to one client cannot approve another client and remains usable by its owner",
+  () =>
+    Effect.gen(function* binding() {
+      const server = yield* hosted([]);
+
+      const add = () =>
+        register(server.origin, REDIRECT, "none").pipe(
+          Effect.flatMap((response) => bodyOf(Registered, response))
+        );
+
+      const own = yield* add();
+
+      const other = yield* add();
+
+      const consent = yield* server.grants.state.mintConsentCode(
+        "tester",
+        600,
+        own.client_id
+      );
+
+      const verifier = "v".repeat(43);
+
+      const refused = yield* authorizationCode(
+        server.origin,
+        other.client_id,
+        verifier,
+        consent
+      );
+
+      expect(refused.code).toBe("");
+
+      const approved = yield* authorizationCode(
+        server.origin,
+        own.client_id,
+        verifier,
+        consent
+      );
+
+      expect(approved.code).not.toBe("");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.live(
+  "token limits use the Serve source when forwarded, fall back to client id, and give the probe its own budget",
+  () =>
+    Effect.gen(function* budgets() {
+      const server = yield* hosted([], { tokenRequestsPer15Minutes: 1 });
+
+      const exchange = (clientId: string, source?: string) =>
+        http(new URL("/token", server.origin), {
+          body: new URLSearchParams({
+            client_id: clientId,
+            grant_type: REFRESH_FIELD,
+            [REFRESH_FIELD]: "not-issued",
+          }),
+          headers: source === undefined ? {} : { "x-forwarded-for": source },
+          method: "POST",
+        });
+
+      const attempts = [
+        yield* exchange("a", "198.51.100.1"),
+        yield* exchange("b", "198.51.100.1"),
+        yield* exchange("a", "198.51.100.2"),
+        yield* exchange("a"),
+        yield* exchange("a"),
+        yield* exchange("b"),
+        yield* exchange("ratking-probe", "198.51.100.1"),
+        yield* exchange("ratking-probe", "198.51.100.2"),
+      ];
+
+      expect(attempts.map((attempt) => attempt.status === 429)).toEqual([
+        false,
+        true,
+        false,
+        false,
+        true,
+        false,
+        false,
+        true,
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "a refresh every 20 days keeps a grant alive for a year, but 31 idle days expires it",
+  () =>
+    Effect.gen(function* sliding() {
+      const directory = yield* FileSystem.FileSystem.use((fs) =>
+        fs.makeTempDirectoryScoped()
+      );
+
+      const grants = yield* grantsFor(directory, "tester", 60, 30 * 86_400);
+
+      const input = {
+        clientId: "client",
+        identity: "tester",
+        resource: RESOURCE,
+        scope: FULL_SCOPE,
+      } satisfies Parameters<typeof grants.createGrant>[0];
+
+      const active = yield* grants.createGrant(input);
+
+      const idle = yield* grants.createGrant(input);
+
+      const refresh = (refreshToken: string) =>
+        grants.refresh({
+          clientId: input.clientId,
+          refreshToken,
+          resource: RESOURCE,
+        });
+
+      let latest = active.tokens;
+
+      for (let cycle = 0; cycle < 19; cycle += 1) {
+        yield* TestClock.adjust("20 days");
+
+        latest = yield* refresh(latest[REFRESH_FIELD]);
+      }
+
+      yield* grants.verify(latest[ACCESS_FIELD]);
+
+      expect(
+        refusal(yield* Effect.exit(refresh(idle.tokens[REFRESH_FIELD])))
+      ).toEqual(["invalid_grant"]);
+
+      yield* TestClock.adjust("31 days");
+
+      expect(
+        refusal(yield* Effect.exit(refresh(latest[REFRESH_FIELD])))
+      ).toEqual(["invalid_grant"]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "housekeeping deletes expired state but keeps active grants and their clients",
+  () =>
+    Effect.gen(function* housekeeping() {
+      const directory = yield* FileSystem.FileSystem.use((fs) =>
+        fs.makeTempDirectoryScoped()
+      );
+
+      const grants = yield* grantsFor(directory, "tester");
+
+      const add = (clientId: string) =>
+        grants.registerClient({
+          client_id: clientId,
+          redirect_uris: [REDIRECT],
+        });
+
+      yield* add("active");
+
+      yield* add("unused");
+
+      const create = (seconds: number) =>
+        grants.createGrant({
+          clientId: "active",
+          identity: "tester",
+          refreshTokenSeconds: seconds,
+          resource: RESOURCE,
+          scope: FULL_SCOPE,
+        });
+
+      const active = yield* create(7 * 86_400);
+
+      const expired = yield* create(60);
+
+      const revoked = yield* create(60);
+
+      yield* grants.state.revokeGrant(revoked.record.grantId);
+
+      const consent = yield* grants.state.mintConsentCode(
+        "tester",
+        60,
+        "active"
+      );
+
+      yield* TestClock.adjust("25 hours");
+
+      expect(yield* grants.prune).toEqual({
+        clients: 1,
+        codes: 0,
+        consent: 1,
+        grants: 1,
+        tombstones: 1,
+      });
+
+      expect(Option.isSome(yield* grants.getClient("active"))).toBe(true);
+      expect(Option.isNone(yield* grants.getClient("unused"))).toBe(true);
+      expect(
+        Option.isSome(yield* grants.state.grant(active.record.grantId))
+      ).toBe(true);
+      expect(
+        Option.isNone(yield* grants.state.grant(expired.record.grantId))
+      ).toBe(true);
+      expect(
+        refusal(yield* Effect.exit(grants.checkConsentCode(consent, "active")))
+      ).toEqual(["access_denied"]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.live("concurrent registrations cannot exceed the dynamic-client cap", () =>
+  Effect.gen(function* capacity() {
+    const server = yield* hosted([], { maxClients: 2 });
+
+    const requests = Array.from({ length: 4 }, () =>
+      register(server.origin, REDIRECT, "none")
+    );
+
+    const responses = yield* Effect.all(requests, { concurrency: "unbounded" });
+
+    expect(
+      responses.map((response) => response.status).toSorted((a, b) => a - b)
+    ).toEqual([201, 201, 400, 400]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
 it.effect.prop(
@@ -695,6 +929,12 @@ it.live(
       );
 
       expect(sent).toContain("may only call whoami");
+
+      const pending = yield* refusedCall(() =>
+        client.callTool({ arguments: {}, name: "pending" })
+      );
+
+      expect(pending).toContain("may only call whoami");
 
       const resourceLines = server.lines.filter((line) =>
         line.includes('"event":"resource"')
