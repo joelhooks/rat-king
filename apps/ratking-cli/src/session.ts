@@ -20,7 +20,7 @@ import { Usage } from "./faults.ts";
 import type { Fault } from "./faults.ts";
 import { emit, refuse } from "./output.ts";
 import type { Report } from "./output.ts";
-import { pendingLine, t3Thread, threadSigner } from "./t3.ts";
+import { pendingLine, requireMinted, t3Thread, threadSigner } from "./t3.ts";
 
 export const clientLayer = ratKingLayer.pipe(
   Layer.provideMerge(issuerLayer),
@@ -123,7 +123,13 @@ const attachedAs = (
     common,
     Effect.gen(function* attachedName() {
       const inbox = yield* Inbox;
-      const me = yield* inbox.attach(yield* resolveName(common.as, sends));
+      const name = yield* resolveName(common.as, sends);
+
+      if (!sends && Option.isSome(yield* t3Thread)) {
+        yield* requireMinted(yield* inbox.locate(name));
+      }
+
+      const me = yield* inbox.attach(name);
 
       return yield* body(me).pipe(
         Effect.ensuring(pendingLine(me.name, common.json))

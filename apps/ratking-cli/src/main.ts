@@ -1,5 +1,5 @@
 import { NodeServices, NodeCrypto } from "@effect/platform-node";
-import { Effect, Layer, Logger } from "effect";
+import { Effect, Layer, Logger, Option } from "effect";
 import { Command } from "effect/cli";
 
 import { isUsageError, refuseUsage } from "../../mailbox/cli/usage.ts";
@@ -15,11 +15,13 @@ import {
   sendCommand,
 } from "./messaging.ts";
 import { operatorCommands } from "./operator.ts";
+import { refuse } from "./output.ts";
 import { resolveCommand } from "./resolve-command.ts";
 import { retiredImportCommand } from "./retired-import.ts";
 import { roleCommand } from "./roles.ts";
 import { seedNameStateCommand } from "./seed-name-state.ts";
 import { snapshotCommand } from "./snapshot-command.ts";
+import { operatorInThread, operatorRefusal, t3Thread } from "./t3.ts";
 
 export const command = Command.make("ratking").pipe(
   Command.withDescription(
@@ -47,12 +49,26 @@ export const command = Command.make("ratking").pipe(
   ])
 );
 
-export const runRatking = (args: readonly string[]) =>
+const runCommand = (args: readonly string[]) =>
   Command.runWith(command, { renderErrors: false, version: "0.1.0" })(
     args
   ).pipe(
     Effect.catchIf(isUsageError, refuseUsage(command, args)),
     Effect.provide(NodeCrypto.layer)
+  );
+
+export const runRatking = (args: readonly string[]) =>
+  t3Thread.pipe(
+    Effect.flatMap((thread) =>
+      Option.isSome(thread) && operatorInThread(args)
+        ? refuse(
+            args.includes("--json"),
+            args[0] ?? "ratking",
+            { as: "<name>" },
+            operatorRefusal(thread.value)
+          )
+        : runCommand(args)
+    )
   );
 
 export const cliLogger = Logger.layer([

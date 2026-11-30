@@ -23,6 +23,7 @@ import { retireName, unretireName } from "../../mailbox/cli/retire.ts";
 import { secretStoreLayer } from "../../mailbox/cli/secrets.ts";
 import { refuse } from "./output.ts";
 import { localDirectoryLayer } from "./retired-import.ts";
+import { threadGuard } from "./t3.ts";
 
 const authority = Effect.gen(function* authority() {
   return {
@@ -106,7 +107,8 @@ const retireCommand = Command.make(
     if (Option.isSome(args.as)) {
       const name = args.as.value;
 
-      return retireAsName(name, args.successor).pipe(
+      return threadGuard(name).pipe(
+        Effect.andThen(retireAsName(name, args.successor)),
         Effect.provide(selfRetireLayer),
         Effect.matchEffect({
           onFailure: (fault) => refuse(false, "retire", { as: name }, fault),

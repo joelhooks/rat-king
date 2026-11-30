@@ -8,7 +8,7 @@ import { Command } from "effect/cli";
 import type { Report } from "./output.ts";
 import { holderLine } from "./render.ts";
 import { conclude, commonFlags, resolveName } from "./session.ts";
-import { pendingLine } from "./t3.ts";
+import { pendingLine, t3Thread } from "./t3.ts";
 
 export const whoamiCommand = Command.make("whoami", commonFlags, (args) =>
   conclude(
@@ -112,7 +112,9 @@ export const doctorCommand = Command.make("doctor", commonFlags, (args) =>
         Effect.orElseSucceed(() => false)
       );
 
-      const name = yield* resolveName(args.as, false).pipe(Effect.option);
+      const name = Option.isSome(yield* t3Thread)
+        ? Option.some(yield* resolveName(args.as, false))
+        : yield* resolveName(args.as, false).pipe(Effect.option);
 
       const checks: readonly Check[] = [
         {

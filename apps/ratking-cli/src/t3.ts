@@ -1,6 +1,7 @@
 import { Settings } from "@rat-king/ratking-client/config";
 import { canonicalName } from "@rat-king/ratking-client/name";
 import { Inbox, NotDelivered } from "@rat-king/ratking-client/ratking";
+import type { Located } from "@rat-king/ratking-client/ratking";
 import {
   deriveRecord,
   enrolAndMint,
@@ -37,44 +38,53 @@ const unnamed = (thread: string, reason: string) =>
     reason,
   });
 
+const guardedName = Effect.fn("RatkingCli.guardedName")(function* guardedName(
+  thread: string,
+  as: Option.Option<string>
+) {
+  const settings = yield* Settings;
+  const cwd = yield* Cwd;
+
+  const derived = yield* deriveRecord(thread, cwd).pipe(
+    Effect.mapError((error) => unnamed(thread, error.reason))
+  );
+
+  const own = derived.record.name;
+
+  const asked = [
+    ["--as", as],
+    ["RATKING_NAME", yield* ratkingName],
+  ] as const;
+
+  for (const [source, other] of asked) {
+    if (
+      Option.isSome(other) &&
+      canonicalName(settings.reserved, other.value) !== own
+    ) {
+      return yield* new Usage({
+        accepted: `no --as and no RATKING_NAME, or exactly ${own}`,
+        fix: `drop ${source}; ratking signs as ${own} in this thread`,
+        reason: signsAs(derived.thread, own),
+      });
+    }
+  }
+
+  return own;
+});
+
 export const threadSigner = Effect.fn("RatkingCli.threadSigner")(
   function* threadSigner(
     thread: string,
     as: Option.Option<string>,
     sends: boolean
   ) {
-    const settings = yield* Settings;
-    const cwd = yield* Cwd;
-
-    const derived = yield* deriveRecord(thread, cwd).pipe(
-      Effect.mapError((error) => unnamed(thread, error.reason))
-    );
-
-    const own = derived.record.name;
-
-    const asked = [
-      ["--as", as],
-      ["RATKING_NAME", yield* ratkingName],
-    ] as const;
-
-    for (const [source, other] of asked) {
-      if (
-        Option.isSome(other) &&
-        canonicalName(settings.reserved, other.value) !== own
-      ) {
-        return yield* new Usage({
-          accepted: `no --as and no RATKING_NAME, or exactly ${own}`,
-          fix: `drop ${source}; ratking signs as ${own} in this thread`,
-          reason: signsAs(derived.thread, own),
-        });
-      }
-    }
+    const own = yield* guardedName(thread, as);
 
     if (!sends) {
       return own;
     }
 
-    const minted = yield* enrolAndMint(thread, cwd).pipe(
+    const minted = yield* enrolAndMint(thread, yield* Cwd).pipe(
       Effect.mapError(
         (error) =>
           new NotDelivered({ code: "NoIdentity", reason: error.reason })
@@ -85,17 +95,64 @@ export const threadSigner = Effect.fn("RatkingCli.threadSigner")(
   }
 );
 
+export const threadGuard = (name: string) =>
+  t3Thread.pipe(
+    Effect.flatMap(
+      Option.match({
+        onNone: () => Effect.void,
+        onSome: (thread) =>
+          guardedName(thread, Option.some(name)).pipe(Effect.asVoid),
+      })
+    )
+  );
+
+export const requireMinted = (located: Located) =>
+  located.held
+    ? Effect.void
+    : Effect.fail(
+        new Usage({
+          accepted: "a T3 thread name that a send has minted on this machine",
+          fix: `ratking send --to <desk> --summary "..." --body "..." mints ${located.name}`,
+          reason: `T3 thread name ${located.name} has no key yet; send once first to mint it`,
+        })
+      );
+
+const OPERATOR = new Set(["identity", "provision", "unretire", "traffic"]);
+
+export const operatorInThread = (args: readonly string[]) =>
+  OPERATOR.has(args[0] ?? "") ||
+  (args[0] === "retire" &&
+    !args.some((arg) => arg === "--as" || arg.startsWith("--as=")));
+
+export const operatorRefusal = (thread: string) =>
+  new Usage({
+    accepted: "operator commands run by the desk, outside T3 threads",
+    fix: "ask the project's desk to run it",
+    reason: `T3 thread ${thread} cannot use operator authority; desk keys stay with the desk`,
+  });
+
+const pendingText = (name: string, count: string) =>
+  `🐀 T3 ${name} · ${count} unread held for this thread · read with: ${HOLD_COMMAND}`;
+
 export const pendingLine = (name: string, json: boolean) =>
   Effect.gen(function* printPending() {
     if (json || Option.isNone(yield* t3Thread)) {
       return;
     }
 
-    const peeked = yield* (yield* Inbox).peek();
-
-    const count = `${peeked.messages.length}${peeked.hasMore === true ? "+" : ""}`;
+    const peeked = yield* (yield* Inbox)
+      .peek()
+      .pipe(Effect.timeout("1 second"), Effect.option);
 
     yield* Console.error(
-      `🐀 T3 ${name} · ${count} unread held for this thread · read with: ${HOLD_COMMAND}`
+      Option.match(peeked, {
+        onNone: () =>
+          `🐀 T3 ${name} · pending: unavailable · read with: ${HOLD_COMMAND}`,
+        onSome: (found) =>
+          pendingText(
+            name,
+            `${found.messages.length}${found.hasMore === true ? "+" : ""}`
+          ),
+      })
     );
-  }).pipe(Effect.timeout("1 second"), Effect.ignore);
+  }).pipe(Effect.ignore);

@@ -179,7 +179,7 @@ import {
   standingOf,
   undeliverableReason,
 } from "./t3-enrollment.ts";
-import type { Standing } from "./t3-enrollment.ts";
+import type { MintOptions, Standing } from "./t3-enrollment.ts";
 import { durableThreads } from "./thread-journal.ts";
 import {
   openThreadRouting,
@@ -840,9 +840,10 @@ const inheritedThreadEncryption = (
 
 const threadIdentity = (
   thread: { readonly thread: string; readonly cwd: string },
-  claimed: string
+  claimed: string,
+  options: MintOptions
 ) =>
-  enrolAndMint(thread.thread, thread.cwd).pipe(
+  enrolAndMint(thread.thread, thread.cwd, options).pipe(
     Effect.mapError((failure) => new IdentityError({ reason: failure.reason })),
     Effect.filterOrFail(
       (minted) => minted.record.name === claimed,
@@ -855,8 +856,12 @@ const threadIdentity = (
   );
 
 const absent = (failure: { readonly _tag: string }) =>
-  Schema.is(MailboxClientError)(failure) &&
-  (failure.status === 404 || failure.status === 401);
+  Schema.is(MailboxClientError)(failure) && failure.status === 404;
+
+const lookupCause = (failure: { readonly _tag: string }) =>
+  Schema.is(MailboxClientError)(failure) && failure.status !== undefined
+    ? `${reasonOf(failure)} (HTTP ${failure.status})`
+    : reasonOf(failure);
 
 export const makeRatKing = Effect.gen(function* makeRatKing() {
   const settings = yield* Settings;
@@ -2299,7 +2304,16 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     row: string
   ) {
     const standing = isThreadName(row)
-      ? Option.some(yield* standingOf(row).pipe(services))
+      ? Option.some(
+          yield* standingOf(row).pipe(
+            services,
+            Effect.mapError((failure) =>
+              refused("T3LookupUnavailable")(
+                `${reasonOf(failure)}; nothing was sent`
+              )
+            )
+          )
+        )
       : Option.none<Standing>();
 
     const gone = standing.pipe(
@@ -2310,22 +2324,18 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       return yield* t3Refusal(row, gone.value);
     }
 
-    const unknown = standing.pipe(
-      Option.filter((found) => Predicate.isTagged(found, "Unknown"))
-    );
-
     return yield* directory.resolve(row).pipe(
       Effect.catchTag("UnknownName", (error) =>
         lookup(identity, row).pipe(
           Effect.mapError((failure) =>
-            Option.match(unknown, {
+            Option.match(standing, {
               onNone: () =>
                 refused("UnknownName")(`${error.name}: ${error.reason}`),
               onSome: (found) =>
                 absent(failure)
                   ? t3Refusal(row, found)
                   : refused("T3LookupUnavailable")(
-                      `Could not check whether ${row} exists: ${reasonOf(failure)}; nothing was sent, retry the same command`
+                      `Could not check whether ${row} exists: ${lookupCause(failure)}; nothing was sent, retry the same command`
                     ),
             })
           )
@@ -3518,7 +3528,11 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
                 facts.parent,
                 facts.successor === true && facts.succeeds !== undefined
               )
-            : yield* threadIdentity(facts.t3Thread, claimed.name);
+            : yield* threadIdentity(facts.t3Thread, claimed.name, {
+                parent: facts.parent,
+                requireExisting:
+                  facts.successor === true && facts.succeeds !== undefined,
+              });
 
         return {
           did: identity.did,

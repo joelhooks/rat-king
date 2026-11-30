@@ -5,19 +5,26 @@ import {
   ConfigProvider,
   Effect,
   FileSystem,
+  Layer,
   Option,
+  Redacted,
   Result,
   Schema,
 } from "effect";
+import { HttpClient, HttpClientResponse } from "effect/http";
 import { expect } from "vitest";
 
-import { AgentName } from "../src/name.ts";
+import { harness } from "../../pi-ratking/test/harness.ts";
+import { AgentName, secretName } from "../src/name.ts";
+import { SecretStore } from "../src/secrets.ts";
 import {
   deriveRecord,
+  enrolAndMint,
   enrolledName,
   enrolThread,
   isThreadName,
   projectSlug,
+  standingOf,
 } from "../src/t3-enrollment.ts";
 
 const Hex = Schema.String.check(Schema.isPattern(/^[0-9a-fA-F]{8}$/u));
@@ -309,4 +316,277 @@ it.effect.prop(
       );
     }),
   { arbitrary: { runs: 100 } }
+);
+
+const agentRow = (index: number) => ({
+  brief: null,
+  clone: null,
+  createdAt: "2026-10-01T00:00:00.000Z",
+  cwd: `/work/${index}`,
+  delivery: "proven",
+  lane: `lane-${index % 17}`,
+  machine: "local",
+  name: `worker-${index}`,
+  owner: `owner-${index}`,
+  pane: null,
+  restarts: index % 3,
+  role: "worker",
+  sessionId: `session-${index}`,
+  side: null,
+  state: index % 2 === 0 ? "running" : "closed",
+  updatedAt: `2026-11-${String((index % 28) + 1).padStart(2, "0")}T00:00:00.000Z`,
+});
+
+const DeskCase = Schema.Literals(["preferred", "latest"]);
+
+it.effect.prop(
+  "a real-shaped 457-row Muster file with extra fields and one malformed row still yields its slug and desk; side desks are skipped and <project>-desk wins",
+  [
+    Arbitrary.schema(Slug),
+    Arbitrary.schema(DeskCase),
+    Arbitrary.schema(
+      Schema.Int.check(Schema.isBetween({ maximum: 456, minimum: 0 }))
+    ),
+  ],
+  ([slug, deskCase, broken]) =>
+    Effect.gen(function* muster() {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const root = `${yield* fs.makeTempDirectoryScoped()}/checkout`;
+
+      yield* fs.makeDirectory(`${root}/.git`, { recursive: true });
+      yield* fs.makeDirectory(`${root}/.brain/data/muster`, {
+        recursive: true,
+      });
+
+      const agents: unknown[] = Array.from({ length: 457 }, (_, index) =>
+        agentRow(index)
+      );
+
+      agents[broken] = { name: 7, role: ["desk"] };
+
+      agents.push(
+        {
+          ...agentRow(900),
+          name: "side-desk",
+          role: "desk",
+          side: "review",
+          state: "running",
+          updatedAt: "2026-11-30T00:00:00.000Z",
+        },
+        {
+          ...agentRow(901),
+          name: "recent-desk",
+          role: "desk",
+          state: "running",
+          updatedAt: "2026-11-29T00:00:00.000Z",
+        }
+      );
+
+      if (deskCase === "preferred") {
+        agents.push({
+          ...agentRow(902),
+          name: `${slug}-desk`,
+          role: "desk",
+          state: "closed",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        });
+      }
+
+      yield* fs.writeFileString(
+        `${root}/.brain/data/muster/project.json`,
+        JSON.stringify({ agents, label: "Shaped", slug, version: 1 })
+      );
+
+      const record = yield* enrolThread(
+        "0123abcd-0000-4000-8000-000000000000",
+        root
+      ).pipe(withHome(home));
+
+      expect(record.project).toBe(slug);
+      expect(record.desk).toBe(
+        deskCase === "preferred"
+          ? `${slug}/${slug}-desk`
+          : `${slug}/recent-desk`
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 8 } }
+);
+
+it.effect.prop(
+  "a submodule's gitdir pointer without commondir names the submodule's own work tree",
+  [Arbitrary.schema(Slug), Arbitrary.schema(Slug)],
+  ([outer, inner]) =>
+    Effect.gen(function* submodule() {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const root = `${yield* fs.makeTempDirectoryScoped()}/${outer}`;
+
+      yield* fs.makeDirectory(`${root}/.git/modules/module-${inner}`, {
+        recursive: true,
+      });
+      yield* fs.makeDirectory(`${root}/vendor/${inner}/src`, {
+        recursive: true,
+      });
+      yield* fs.writeFileString(
+        `${root}/vendor/${inner}/.git`,
+        `gitdir: ../../.git/modules/module-${inner}\n`
+      );
+
+      const derived = yield* deriveRecord(
+        "abcdef01-0000-4000-8000-000000000000",
+        `${root}/vendor/${inner}/src`
+      ).pipe(withHome(home));
+
+      expect(derived.record.project).toBe(inner);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 8 } }
+);
+
+const Damage = Schema.Literals(["mode", "json"]);
+
+it.effect.prop(
+  "an unreadable seat record whose thread could hold the name is a loud failure, never Unknown; one for another hex is ignored",
+  [
+    Arbitrary.schema(Hex),
+    Arbitrary.schema(Tail),
+    Arbitrary.schema(Slug),
+    Arbitrary.schema(Damage),
+    Arbitrary.schema(Schema.Boolean),
+    Arbitrary.schema(Schema.Boolean),
+  ],
+  ([hex, tail, slug, damage, retired, matching]) =>
+    Effect.gen(function* unreadable() {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const lower = hex.toLowerCase();
+      const other = lower === "00000000" ? "11111111" : "00000000";
+      const folder = retired ? `${seats(home)}/retired` : seats(home);
+      const thread = `mcp:${matching ? lower : other}${tail}`;
+
+      yield* fs.makeDirectory(folder, { mode: 0o700, recursive: true });
+      yield* fs.chmod(seats(home), 0o700);
+      yield* fs.chmod(folder, 0o700);
+      yield* fs.writeFileString(
+        `${folder}/${thread}.json`,
+        damage === "json"
+          ? "{not json"
+          : JSON.stringify({
+              enrolledAt: "2026-11-01T00:00:00.000Z",
+              lane: "t3",
+              name: `${slug}/t3-${lower}`,
+              project: slug,
+              row: `t3-${lower}`,
+            })
+      );
+      yield* fs.chmod(
+        `${folder}/${thread}.json`,
+        damage === "mode" ? 0o644 : 0o600
+      );
+
+      const result = yield* standingOf(`${slug}/t3-${lower}`).pipe(
+        withHome(home),
+        Effect.result
+      );
+
+      if (matching) {
+        expect(
+          Result.isFailure(result) && JSON.stringify(result.failure)
+        ).toContain(`${folder}/${thread}.json`);
+
+        return;
+      }
+
+      expect(Result.isSuccess(result) && result.success._tag).toBe("Unknown");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 20 } }
+);
+
+it.effect.prop(
+  "a stale temp file left beside a seat record never blocks enrolment",
+  [Arbitrary.schema(Hex), Arbitrary.schema(Tail), Arbitrary.schema(Slug)],
+  ([hex, tail, base]) =>
+    Effect.gen(function* staleTemp() {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const where = yield* project("git", base, base);
+      const thread = `${hex}${tail}`;
+      const file = `${seats(home)}/${thread}.json`;
+
+      yield* fs.makeDirectory(seats(home), { mode: 0o700, recursive: true });
+      yield* fs.chmod(seats(home), 0o700);
+      yield* fs.writeFileString(`${file}.${process.pid}.tmp`, "stale");
+
+      const record = yield* enrolThread(thread, where.cwd).pipe(withHome(home));
+
+      expect(record.name).toBe(`${base}/t3-${hex.toLowerCase()}`);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 6 } }
+);
+
+const unreachable = HttpClient.make((request) =>
+  Effect.succeed(
+    HttpClientResponse.fromWeb(
+      request,
+      Response.json({ error: "MailboxUnavailable" }, { status: 503 })
+    )
+  )
+);
+
+it.live.prop(
+  "the CLI and a Pi reader minting one thread's name at once, from separate state folders, converge on a single key",
+  [Arbitrary.schema(Hex), Arbitrary.schema(Tail), Arbitrary.schema(Slug)],
+  ([hex, tail, base]) =>
+    Effect.gen(function* converge() {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const where = yield* project("git", base, base);
+      const thread = `mcp:${hex}${tail}`;
+      const secrets = new Map<string, string>();
+      const adds: string[] = [];
+
+      const store = SecretStore.of({
+        add: (key, value) =>
+          Effect.sync(() => {
+            adds.push(key);
+          }).pipe(
+            Effect.andThen(Effect.sleep("300 millis")),
+            Effect.andThen(
+              Effect.sync(() => {
+                secrets.set(key, Redacted.value(value));
+              })
+            )
+          ),
+        exists: (key) => Effect.sync(() => secrets.has(key)),
+        lease: (key) =>
+          Effect.sync(() => Redacted.make(secrets.get(key) ?? "")),
+      });
+
+      const mint = Effect.gen(function* mintOnce() {
+        const state = yield* fs.makeTempDirectoryScoped();
+
+        return yield* enrolAndMint(thread, where.cwd).pipe(
+          Effect.provide(
+            Layer.merge(
+              harness(state, unreachable, [], { secretStore: store }),
+              ConfigProvider.layer(
+                ConfigProvider.fromEnv({ env: { HOME: home } })
+              )
+            )
+          )
+        );
+      });
+
+      const minted = yield* Effect.all([mint, mint, mint], {
+        concurrency: "unbounded",
+      });
+
+      const name = `${base}/t3-${hex.toLowerCase()}`;
+
+      expect(adds).toEqual([secretName(name)]);
+      expect(
+        new Set(minted.map((each) => JSON.stringify(each.identity))).size
+      ).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 6 }, timeout: 60_000 }
 );

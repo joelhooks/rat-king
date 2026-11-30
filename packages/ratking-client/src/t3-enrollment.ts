@@ -7,10 +7,13 @@ import {
   Option,
   Path,
   Predicate,
+  Random,
+  Result,
   Schema,
 } from "effect";
 
 import { reasonOf } from "./errors.ts";
+import type { ForkParent } from "./fork.ts";
 import { ensureIdentity } from "./identity.ts";
 import { withLock } from "./lock.ts";
 import { AgentName } from "./name.ts";
@@ -40,13 +43,16 @@ const EnrollmentJson = Schema.fromJsonString(Enrollment);
 const MusterRow = Schema.Struct({
   name: Schema.String,
   role: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  side: Schema.optionalKey(Schema.Unknown),
   state: Schema.optionalKey(Schema.NullOr(Schema.String)),
   updatedAt: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
 
+type MusterRowValue = typeof MusterRow.Type;
+
 const MusterProject = Schema.fromJsonString(
   Schema.Struct({
-    agents: Schema.optionalKey(Schema.Array(MusterRow)),
+    agents: Schema.optionalKey(Schema.Array(Schema.Unknown)),
     slug: Schema.String,
   })
 );
@@ -66,8 +72,10 @@ export const threadRow = (thread: string) => {
     : Option.some(`t3-${hex[0].toLowerCase()}`);
 };
 
+const rowOf = (name: string) => name.slice(name.lastIndexOf("/") + 1);
+
 export const isThreadName = (name: string) =>
-  /^t3-[0-9a-f]{8}$/u.test(name.slice(name.lastIndexOf("/") + 1));
+  /^t3-[0-9a-f]{8}$/u.test(rowOf(name));
 
 export const projectSlug = (text: string) =>
   text
@@ -75,11 +83,20 @@ export const projectSlug = (text: string) =>
     .replaceAll(/[^a-z0-9]+/gu, "-")
     .replaceAll(/^-+|-+$/gu, "");
 
-const deskOf = (slug: string, agents: readonly (typeof MusterRow.Type)[]) => {
+const onSide = (row: MusterRowValue) =>
+  row.side !== undefined && row.side !== null && row.side !== "";
+
+export const deskOf = (slug: string, agents: readonly unknown[]) => {
+  const preferred = `${slug}-desk`;
+
   const desks = agents
-    .filter((row) => row.role === "desk")
+    .flatMap((row) =>
+      Option.toArray(Schema.decodeUnknownOption(MusterRow)(row))
+    )
+    .filter((row) => row.role === "desk" && !onSide(row))
     .toSorted(
       (left, right) =>
+        Number(right.name === preferred) - Number(left.name === preferred) ||
         Number(left.state === "closed") - Number(right.state === "closed") ||
         (right.updatedAt ?? "").localeCompare(left.updatedAt ?? "")
     );
@@ -127,10 +144,15 @@ const commonRoot = Effect.fn("T3.commonRoot")(function* commonRoot(
   }
 
   const gitdir = path.resolve(path.dirname(marker), pointer.trim());
+  const commondir = path.join(gitdir, "commondir");
 
-  const common = yield* fs.readFileString(path.join(gitdir, "commondir")).pipe(
-    Effect.map((text) => path.resolve(gitdir, text.trim())),
-    Effect.orElseSucceed(() => gitdir)
+  if (!(yield* present(commondir))) {
+    return path.dirname(marker);
+  }
+
+  const common = path.resolve(
+    gitdir,
+    (yield* fs.readFileString(commondir)).trim()
   );
 
   return path.dirname(common);
@@ -196,30 +218,37 @@ export const projectOf = Effect.fn("T3.projectOf")(function* projectOf(
   return { desk, slug };
 });
 
-const readRecord = Effect.fn("T3.readRecord")(
-  function* readRecord(file: string) {
+const inspectRecord = Effect.fn("T3.inspectRecord")(
+  function* inspectRecord(file: string) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const folder = yield* fs.lstat(path.dirname(file));
     const record = yield* fs.lstat(file);
 
-    if (
-      folder.type !== "Directory" ||
-      record.type !== "File" ||
-      !privateMode(folder.mode) ||
-      !privateMode(record.mode)
-    ) {
-      return Option.none<EnrollmentValue>();
+    if (folder.type !== "Directory" || !privateMode(folder.mode)) {
+      return yield* fail(`${path.dirname(file)} is not a private directory`);
     }
 
-    return Option.some(
-      yield* fs
-        .readFileString(file)
-        .pipe(Effect.flatMap(Schema.decodeEffect(EnrollmentJson)))
-    );
+    if (record.type !== "File" || !privateMode(record.mode)) {
+      return yield* fail(`${file} is not a private regular file`);
+    }
+
+    return yield* fs
+      .readFileString(file)
+      .pipe(Effect.flatMap(Schema.decodeEffect(EnrollmentJson)));
   },
-  Effect.orElseSucceed(() => Option.none<EnrollmentValue>())
+  Effect.mapError((failure) =>
+    Schema.is(T3EnrollmentError)(failure)
+      ? failure
+      : fail(`${reasonOf(failure)}: ${failure.message}`)
+  )
 );
+
+const readRecord = (file: string) =>
+  inspectRecord(file).pipe(
+    Effect.option,
+    Effect.orElseSucceed(() => Option.none<EnrollmentValue>())
+  );
 
 export const enrolledRecord = Effect.fn("T3.enrolledRecord")(
   function* enrolledRecord(raw: string) {
@@ -240,29 +269,48 @@ export const enrolledRecord = Effect.fn("T3.enrolledRecord")(
 export const enrolledName = (thread: string) =>
   enrolledRecord(thread).pipe(Effect.map(Option.map((record) => record.name)));
 
-const recordsIn = Effect.fn("T3.recordsIn")(function* recordsIn(
-  folder: string
-) {
+interface Seat {
+  readonly file: string;
+  readonly thread: string;
+  readonly record: Option.Option<EnrollmentValue>;
+  readonly problem: string;
+}
+
+const seatsIn = Effect.fn("T3.seatsIn")(function* seatsIn(folder: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
 
-  const files = yield* fs
-    .readDirectory(folder)
-    .pipe(Effect.orElseSucceed((): readonly string[] => []));
-
-  const found: { thread: string; record: EnrollmentValue }[] = [];
-
-  for (const file of files.filter(
-    (entry) => entry.endsWith(".json") && !entry.startsWith(".")
-  )) {
-    const record = yield* readRecord(path.join(folder, file));
-
-    if (Option.isSome(record)) {
-      found.push({ record: record.value, thread: file.slice(0, -5) });
-    }
+  if (!(yield* present(folder))) {
+    return [];
   }
 
-  return found;
+  const files = yield* fs
+    .readDirectory(folder)
+    .pipe(
+      Effect.mapError((failure) =>
+        fail(`${folder} could not be listed: ${failure.message}`)
+      )
+    );
+
+  const seats: Seat[] = [];
+
+  for (const entry of files.filter(
+    (name) => name.endsWith(".json") && !name.startsWith(".")
+  )) {
+    const file = path.join(folder, entry);
+    const inspected = yield* inspectRecord(file).pipe(Effect.result);
+
+    seats.push({
+      file,
+      problem: Result.isFailure(inspected) ? inspected.failure.reason : "",
+      record: Result.isSuccess(inspected)
+        ? Option.some(inspected.success)
+        : Option.none(),
+      thread: entry.slice(0, -5),
+    });
+  }
+
+  return seats;
 });
 
 export type Standing = Data.TaggedEnum<{
@@ -273,28 +321,48 @@ export type Standing = Data.TaggedEnum<{
 
 export const Standings = Data.taggedEnum<Standing>();
 
-export const standingOf = Effect.fn("T3.standingOf")(
-  function* standingOf(name: string) {
-    const path = yield* Path.Path;
-    const folder = yield* seatsFolder;
-    const active = yield* recordsIn(folder);
-    const live = active.find((entry) => entry.record.name === name);
+const holds = (name: string) => (seat: Seat) =>
+  Option.exists(seat.record, (record) => record.name === name);
 
-    if (live !== undefined) {
-      return Standings.Active({ record: live.record, thread: live.thread });
-    }
+const mightHold = (name: string) => (seat: Seat) =>
+  Option.isNone(seat.record) &&
+  Option.contains(threadRow(seat.thread), rowOf(name));
 
-    const retired = yield* recordsIn(path.join(folder, "retired"));
-    const gone = retired.find((entry) => entry.record.name === name);
+export const standingOf = Effect.fn("T3.standingOf")(function* standingOf(
+  name: string
+) {
+  const path = yield* Path.Path;
+  const folder = yield* seatsFolder;
+  const active = yield* seatsIn(folder);
+  const retired = yield* seatsIn(path.join(folder, "retired"));
+  const unreadable = [...active, ...retired].find(mightHold(name));
 
-    if (gone !== undefined) {
-      return Standings.Gone({ record: gone.record, thread: gone.thread });
-    }
+  if (unreadable !== undefined) {
+    return yield* fail(
+      `T3 standing for ${name} is unreadable: ${unreadable.file}: ${unreadable.problem}`
+    );
+  }
 
-    return Standings.Unknown({ name });
-  },
-  Effect.orElseSucceed(() => Standings.Unknown({ name: "" }))
-);
+  const live = active.find(holds(name));
+
+  if (live !== undefined) {
+    return Standings.Active({
+      record: Option.getOrThrow(live.record),
+      thread: live.thread,
+    });
+  }
+
+  const gone = retired.find(holds(name));
+
+  if (gone !== undefined) {
+    return Standings.Gone({
+      record: Option.getOrThrow(gone.record),
+      thread: gone.thread,
+    });
+  }
+
+  return Standings.Unknown({ name });
+});
 
 export const deskOnRecord = (standing: Standing) =>
   Standings.$match(standing, {
@@ -311,7 +379,8 @@ const deskClause = (standing: Standing) =>
 
 export const undeliverableReason = (name: string, standing: Standing) =>
   Standings.$match(standing, {
-    Active: () => `${name} has a live T3 enrollment`,
+    Active: (found) =>
+      `T3Undeliverable: ${name} is enrolled for T3 thread ${found.thread} but was never minted, so nothing reads its mail; ${deskClause(standing)}`,
     Gone: (gone) =>
       `T3Undeliverable: ${name} belongs to T3 thread ${gone.thread}, which is gone (its enrollment is retired); ${deskClause(standing)}`,
     Unknown: () =>
@@ -432,7 +501,9 @@ const claim = Effect.fn("T3.claim")(function* claim(
     );
   }
 
-  const temp = `${file}.${process.pid}.tmp`;
+  const suffix = yield* Random.nextIntBetween(0, Number.MAX_SAFE_INTEGER);
+
+  const temp = `${file}.${suffix.toString(36)}.tmp`;
 
   yield* fs.writeFileString(
     temp,
@@ -445,41 +516,63 @@ const claim = Effect.fn("T3.claim")(function* claim(
   return record;
 });
 
-export const enrolThread = Effect.fn("T3.enrolThread")(
-  function* enrolThread(raw: string, cwd: string) {
+const enrolLocked = <A, E, R>(
+  raw: string,
+  cwd: string,
+  then: (record: EnrollmentValue) => Effect.Effect<A, E, R>
+) =>
+  Effect.gen(function* lockedEnrolment() {
     const derived = yield* deriveRecord(raw, cwd);
-
-    if (derived.enrolled) {
-      return derived.record;
-    }
-
     const path = yield* Path.Path;
     const folder = yield* privateFolder(yield* seatsFolder);
 
     return yield* withLock(
       path.join(folder, ".locks"),
       "enrol",
-      claim(derived.thread, derived.record)
+      Effect.gen(function* underLock() {
+        const record = derived.enrolled
+          ? derived.record
+          : yield* claim(derived.thread, derived.record);
+
+        return yield* then(record);
+      })
     );
-  },
-  Effect.mapError((failure) =>
-    Schema.is(T3EnrollmentError)(failure)
-      ? failure
-      : fail(`T3 enrollment failed: ${reasonOf(failure)}`)
-  )
-);
+  });
+
+const enrolmentFailure = (failure: { readonly _tag: string }) =>
+  Schema.is(T3EnrollmentError)(failure)
+    ? failure
+    : fail(`T3 enrollment failed: ${reasonOf(failure)}`);
+
+export const enrolThread = Effect.fn("T3.enrolThread")(function* enrolThread(
+  raw: string,
+  cwd: string
+) {
+  const derived = yield* deriveRecord(raw, cwd);
+
+  if (derived.enrolled) {
+    return derived.record;
+  }
+
+  return yield* enrolLocked(raw, cwd, Effect.succeed);
+}, Effect.mapError(enrolmentFailure));
+
+export interface MintOptions {
+  readonly parent?: typeof ForkParent.Type | undefined;
+  readonly requireExisting?: boolean | undefined;
+}
 
 export const enrolAndMint = Effect.fn("T3.enrolAndMint")(function* enrolAndMint(
   thread: string,
-  cwd: string
+  cwd: string,
+  options?: MintOptions
 ) {
-  const record = yield* enrolThread(thread, cwd);
-
-  const identity = yield* ensureIdentity(record.name).pipe(
-    Effect.mapError((failure) =>
-      fail(`Could not mint ${record.name}: ${failure.reason}`)
+  return yield* enrolLocked(thread, cwd, (record) =>
+    ensureIdentity(record.name, options?.parent, options?.requireExisting).pipe(
+      Effect.mapError((failure) =>
+        fail(`Could not mint ${record.name}: ${failure.reason}`)
+      ),
+      Effect.map((identity) => ({ identity, record }))
     )
   );
-
-  return { identity, record };
-});
+}, Effect.mapError(enrolmentFailure));
