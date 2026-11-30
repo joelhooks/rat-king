@@ -1,7 +1,7 @@
 /* oxlint-disable typescript/promise-function-async -- Effect adapters require lazy Promise thunks, not callback-style control flow. */
 import { it } from "@effect/vitest";
 import * as Defs from "@rat-king/lexicon/defs";
-import { Effect, Exit, Schema } from "effect";
+import { Effect, Exit, Result, Schema } from "effect";
 import { expect } from "vitest";
 
 import {
@@ -19,7 +19,9 @@ import {
   sign,
   signingBytes,
   suite,
+  verifySigned,
 } from "../src/envelope.ts";
+import { EnvelopeFailure } from "../src/failure.ts";
 import {
   payload,
   recipientDid,
@@ -246,6 +248,35 @@ it.effect(
 
         expect(result._tag).toBe("Failure");
       }
+    })
+);
+
+it.effect.prop(
+  "distinguishes an absent application signature from a malformed one",
+  { bytes: Schema.Uint8Array, present: Schema.Boolean },
+  ({ bytes, present }) =>
+    Effect.gen(function* signatureClassification() {
+      const { envelope } = yield* sealed();
+
+      const content = { canonicalSigningBytes: bytes };
+
+      if (present) {
+        Object.assign(content, { appSignature: "malformed" });
+      }
+
+      const result = yield* verifySigned(envelope, canonical(content), () =>
+        Effect.die("Must not resolve a signing key")
+      ).pipe(Effect.result);
+
+      expect(
+        Result.isFailure(result) &&
+          Schema.is(EnvelopeFailure)(result.failure) &&
+          result.failure.reason
+      ).toBe(
+        present
+          ? "Invalid application signature"
+          : "Missing application signature"
+      );
     })
 );
 

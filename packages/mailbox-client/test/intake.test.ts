@@ -20,6 +20,7 @@ import { consume } from "../src/consume.ts";
 import { MailboxClientError } from "../src/error.ts";
 import { RatKingMailbox } from "../src/mailbox.ts";
 import type { Batch, OpenedMessage } from "../src/mailbox.ts";
+import { tid } from "../src/tid.ts";
 
 it.effect.prop(
   "ack follows durable intake, never failed intake, and finite consumption releases",
@@ -137,6 +138,8 @@ const Outcome = Schema.Literals([
   "opens",
   "invalidSignature",
   "recovers",
+  "unsigned",
+  "unknownSender",
   "unopenable",
   "settled",
   "ackSettled",
@@ -152,6 +155,12 @@ const expectedSteps = (outcome: typeof Outcome.Type, seq: number) =>
       "deliver",
       `quarantine ${seq}`,
       "ack",
+    ]),
+    Match.when("unsigned", () => ["deliver", `hold ${seq}`]),
+    Match.when("unknownSender", () => [
+      `recover? ${seq}`,
+      "deliver",
+      `hold ${seq}`,
     ]),
     Match.when("settled", () => ["deliver", `skip ${seq} settled`]),
     Match.when("recovers", () => [
@@ -205,7 +214,11 @@ it.effect.prop(
           Schema.decodeUnknownEffect(Schema.toType(Defs.MessageEvent))({
             $type: "sh.mschf.ratking.defs#messageEvent",
             envelope: sample.envelope,
-            receipt: { ...receipt, seq },
+            receipt: {
+              ...receipt,
+              message: { ...receipt.message, messageId: tid(now + seq, 0) },
+              seq,
+            },
             seq,
           })
         )
@@ -273,7 +286,18 @@ it.effect.prop(
                   );
                 }
 
-                return ["recovers", "unopenable"].includes(outcomeAt(current))
+                if (outcomeAt(current) === "unsigned") {
+                  return Effect.fail(
+                    new MailboxClientError({
+                      error: "UnsignedMessage",
+                      reason: "Missing application signature",
+                    })
+                  );
+                }
+
+                return ["recovers", "unknownSender", "unopenable"].includes(
+                  outcomeAt(current)
+                )
                   ? Effect.fail(
                       new MailboxClientError({
                         reason: "Unauthorized sender signing key",
@@ -293,22 +317,34 @@ it.effect.prop(
           Effect.sync(() => {
             expect(message.body).toBe(`${meta.seq}`);
             steps.push(`handle ${meta.seq}`);
-          }),
+          }).pipe(Effect.andThen(meta.ack)),
         {
+          ackOnReturn: false,
           harness: lease.harness,
-          onInvalidSignature: (event) =>
+          onInvalidSignature: (event, meta) =>
             Effect.sync(() => {
               steps.push(`quarantine ${event.seq}`);
-            }),
+            }).pipe(Effect.andThen(meta.ack)),
           onSkip: ({ messageId, reason, senderDid, seq }) =>
             Effect.sync(() => {
               expect(messageId).not.toBe("");
               expect(senderDid).toMatch(/^did:/u);
               steps.push(`skip ${seq} ${reason}`);
             }),
-          unopenable: (event) =>
+          onUnverified: (event) =>
             Effect.sync(() => {
+              steps.push(`hold ${event.seq}`);
+            }),
+          unopenable: (event) =>
+            Effect.gen(function* recoverOpen() {
               steps.push(`recover? ${event.seq}`);
+
+              if (outcomeAt(event.seq) === "unknownSender") {
+                return yield* new MailboxClientError({
+                  error: "UnknownSender",
+                  reason: "Sender is not in the mailbox directory",
+                });
+              }
 
               return outcomeAt(event.seq) === "recovers"
                 ? Option.some(opened(event.seq))

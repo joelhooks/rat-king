@@ -20,9 +20,26 @@ export type ResolveSigningKey = (
 const decodeSigned = Effect.fn("Envelope.decodeSigned")(function* decodeSigned(
   signedBytes: Uint8Array
 ) {
+  const value = yield* canonicalDecode(signedBytes).pipe(
+    Effect.mapError(
+      () => new EnvelopeFailure({ reason: "Missing application signature" })
+    )
+  );
+
   const signed = yield* Schema.decodeUnknownEffect(
     Schema.toType(Defs.SignedMessage)
-  )(yield* canonicalDecode(signedBytes));
+  )(value).pipe(
+    Effect.mapError(
+      () =>
+        new EnvelopeFailure({
+          reason:
+            Schema.is(Schema.Record(Schema.String, Schema.Unknown))(value) &&
+            Object.hasOwn(value, "appSignature")
+              ? "Invalid application signature"
+              : "Missing application signature",
+        })
+    )
+  );
 
   const bytes = signed.canonicalSigningBytes;
 

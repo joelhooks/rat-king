@@ -765,9 +765,20 @@ var CompatibleP256Kem = class extends DhkemP256HkdfSha256 {
 // packages/envelope/src/signed.ts
 import { Effect as Effect4, Schema as Schema6 } from "effect";
 var decodeSigned = Effect4.fn("Envelope.decodeSigned")(function* decodeSigned2(signedBytes) {
+  const value = yield* canonicalDecode(signedBytes).pipe(
+    Effect4.mapError(
+      () => new EnvelopeFailure({ reason: "Missing application signature" })
+    )
+  );
   const signed = yield* Schema6.decodeUnknownEffect(
     Schema6.toType(SignedMessage)
-  )(yield* canonicalDecode(signedBytes));
+  )(value).pipe(
+    Effect4.mapError(
+      () => new EnvelopeFailure({
+        reason: Schema6.is(Schema6.Record(Schema6.String, Schema6.Unknown))(value) && Object.hasOwn(value, "appSignature") ? "Invalid application signature" : "Missing application signature"
+      })
+    )
+  );
   const bytes2 = signed.canonicalSigningBytes;
   if (!equalBytes(bytes2.subarray(0, signatureDomain.length), signatureDomain)) {
     return yield* Effect4.fail(
@@ -4328,10 +4339,13 @@ var openPass = Effect29.fn("RatKingMailbox.openPass")(function* openPass2(envelo
       reason: "Invalid pass desk payload"
     });
   }
-  const deskKey = yield* resolver.resolve(
-    via.deskDid,
-    `${via.deskDid}#atproto`,
-    "authentication"
+  const deskKey = yield* resolver.resolve(via.deskDid, `${via.deskDid}#atproto`, "authentication").pipe(
+    Effect29.mapError(
+      () => new MailboxClientError({
+        error: "UnknownSigningKey",
+        reason: "Unauthorized sender signing key"
+      })
+    )
   );
   const key = yield* Schema47.decodeUnknownEffect(PublicKey2)(
     yield* cryptoOperation(
@@ -4571,12 +4585,26 @@ var layer = (config, resolverLayer = staticResolver(config.documents)) => Layer5
           }
           return result;
         },
-        Effect29.mapError(
-          (failure3) => Schema47.is(EnvelopeFailure)(failure3) && failure3.reason === "Invalid application signature" ? new MailboxClientError({
-            error: "InvalidSignature",
-            reason: failure3.reason
-          }) : clientError(failure3)
-        )
+        Effect29.mapError((failure3) => {
+          if (Schema47.is(EnvelopeFailure)(failure3)) {
+            const errors = {
+              "Invalid application signature": "InvalidSignature",
+              "Missing application signature": "UnsignedMessage",
+              "Unauthorized sender signing key": "UnknownSigningKey",
+              "Unauthorized signing key": "InvalidSignature"
+            };
+            const error = Object.entries(errors).find(
+              ([reason]) => reason === failure3.reason
+            )?.[1];
+            if (error !== void 0) {
+              return new MailboxClientError({
+                error,
+                reason: failure3.reason
+              });
+            }
+          }
+          return clientError(failure3);
+        })
       ),
       poll,
       putDidDocument: Effect29.fn("RatKingMailbox.putDidDocument")(
@@ -5225,18 +5253,38 @@ var consume = (mailbox, did, handler, options) => Effect31.scoped(
               senderDid: event.receipt.message.senderDid,
               seq: event.seq
             });
-            let invalidSignature = false;
-            const opened = yield* mailbox.open(event.envelope, event.receipt).pipe(
+            const rejectionHandler = (error) => Match3.value(error.error).pipe(
+              Match3.when(
+                "InvalidSignature",
+                () => options.onInvalidSignature
+              ),
+              Match3.whenOr(
+                "UnknownSender",
+                "UnsignedMessage",
+                () => options.onUnverified
+              ),
+              Match3.orElse(() => null)
+            ) ?? null;
+            const candidate = yield* mailbox.open(event.envelope, event.receipt).pipe(
               Effect31.map(Option5.some),
+              Effect31.catch(
+                (error) => unopenable !== void 0 && rejectionHandler(error) === null ? unopenable(event, error) : Effect31.fail(error)
+              ),
+              Effect31.map(
+                Option5.map((message) => ({
+                  kind: "opened",
+                  message
+                }))
+              ),
               Effect31.catch((error) => {
-                if (error.error === "InvalidSignature" && options.onInvalidSignature !== void 0) {
-                  invalidSignature = true;
-                  return Effect31.succeed(Option5.none());
-                }
-                return unopenable === void 0 ? Effect31.fail(error) : unopenable(event, error);
+                const reject = rejectionHandler(error);
+                return reject === null ? Effect31.fail(error) : Effect31.succeedSome({
+                  kind: "rejected",
+                  reject
+                });
               })
             );
-            if (Option5.isNone(opened) && !invalidSignature) {
+            if (Option5.isNone(candidate)) {
               yield* skip("unopenable");
               return;
             }
@@ -5294,7 +5342,7 @@ var consume = (mailbox, did, handler, options) => Effect31.scoped(
               redelivered: event.receipt.state === "delivered",
               seq: event.seq
             };
-            const handled = Option5.isSome(opened) ? handler(opened.value, meta) : options.onInvalidSignature?.(event, meta) ?? Effect31.void;
+            const handled = candidate.value.kind === "opened" ? handler(candidate.value.message, meta) : candidate.value.reject(event, meta);
             handed.add(key);
             yield* handled.pipe(
               Effect31.onError(() => Effect31.sync(() => handed.delete(key)))
