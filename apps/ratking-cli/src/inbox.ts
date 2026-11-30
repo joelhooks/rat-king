@@ -1,3 +1,4 @@
+import * as Deadline from "@rat-king/mailbox-client/deadline";
 import {
   AskFailed,
   Inbox,
@@ -13,7 +14,7 @@ import { withField } from "./output.ts";
 import type { Report } from "./output.ts";
 import { inboxLine, oneLine, readLines, short } from "./render.ts";
 import { sentBy } from "./sent.ts";
-import { commonFlags, named, toggle } from "./session.ts";
+import { commonFlags, named, peeking, toggle } from "./session.ts";
 
 const HISTORY_PAGE_CAP = 32;
 
@@ -113,64 +114,71 @@ export const inboxCommand = Command.make(
     hold: toggle("hold"),
   },
   (args) =>
-    named("inbox", args, (me) =>
-      Effect.gen(function* listInbox() {
-        const inbox = yield* Inbox;
+    named(
+      "inbox",
+      args,
+      (me) =>
+        Effect.gen(function* listInbox() {
+          const inbox = yield* Inbox;
 
-        if (args.hold) {
-          const held: Peeked[] = [];
+          if (args.hold) {
+            const held: Peeked[] = [];
 
-          yield* inbox.hold(
-            (entry, ack) =>
-              Effect.gen(function* shown() {
-                held.push(entry);
+            yield* inbox.hold(
+              (entry, ack) =>
+                Effect.gen(function* shown() {
+                  held.push(entry);
 
-                if (!args.json) {
-                  yield* Console.log(inboxLine(entry));
-                }
+                  if (!args.json) {
+                    yield* Console.log(inboxLine(entry));
+                  }
 
-                yield* ack;
-              }),
+                  yield* ack;
+                }),
+              withField(
+                { session: `cli-${process.pid}` },
+                "afterSeq",
+                Option.getOrUndefined(args.after)
+              )
+            );
+
+            return {
+              document: { held: held.map(entryDocument), name: me.name },
+              lines: [
+                `🐀 held ${me.name} · ${held.length} delivered and acked`,
+              ],
+            } satisfies Report;
+          }
+
+          const peeked = yield* inbox.peek(
             withField(
-              { session: `cli-${process.pid}` },
+              { all: args.all },
               "afterSeq",
               Option.getOrUndefined(args.after)
             )
           );
 
           return {
-            document: { held: held.map(entryDocument), name: me.name },
-            lines: [`🐀 held ${me.name} · ${held.length} delivered and acked`],
+            document: {
+              hasMore: peeked.hasMore === true,
+              messages: peeked.messages.map(entryDocument),
+              name: me.name,
+              throughSeq: peeked.throughSeq,
+              unreadable: peeked.unreadable,
+            },
+            lines: [
+              `🐀 inbox ${me.name} · ${peeked.messages.length} ${args.all ? "messages" : "unread"}${peeked.unreadable.length === 0 ? "" : ` · ${peeked.unreadable.length} unreadable`}`,
+              ...peeked.messages.map(inboxLine),
+              ...(peeked.hasMore === true
+                ? [
+                    `More events remain; continue with --after ${peeked.throughSeq}`,
+                  ]
+                : []),
+            ],
           } satisfies Report;
-        }
-
-        const peeked = yield* inbox.peek(
-          withField(
-            { all: args.all },
-            "afterSeq",
-            Option.getOrUndefined(args.after)
-          )
-        );
-
-        return {
-          document: {
-            hasMore: peeked.hasMore === true,
-            messages: peeked.messages.map(entryDocument),
-            name: me.name,
-            throughSeq: peeked.throughSeq,
-            unreadable: peeked.unreadable,
-          },
-          lines: [
-            `🐀 inbox ${me.name} · ${peeked.messages.length} ${args.all ? "messages" : "unread"}${peeked.unreadable.length === 0 ? "" : ` · ${peeked.unreadable.length} unreadable`}`,
-            ...peeked.messages.map(inboxLine),
-            ...(peeked.hasMore === true
-              ? [
-                  `More events remain; continue with --after ${peeked.throughSeq}`,
-                ]
-              : []),
-          ],
-        } satisfies Report;
-      })
+        }),
+      Deadline.OPERATION_MS,
+      args.hold ? "hold" : "peek"
     )
 ).pipe(
   Command.withDescription(
@@ -313,7 +321,7 @@ export const readCommand = Command.make(
   "read",
   { ...commonFlags, id: Argument.String("id") },
   (args) =>
-    named("read", args, () =>
+    peeking("read", args, () =>
       Effect.gen(function* read() {
         const inbox = yield* Inbox;
         const local = yield* inbox.readReceived(args.id).pipe(Effect.result);
@@ -349,7 +357,7 @@ export const threadCommand = Command.make(
   "thread",
   { ...commonFlags, id: Argument.String("id") },
   (args) =>
-    named("thread", args, (me) =>
+    peeking("thread", args, (me) =>
       Effect.gen(function* thread() {
         const { entry, history } = yield* locate(args.id);
         const root = threadOf(entry.received);

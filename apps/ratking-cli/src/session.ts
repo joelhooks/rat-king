@@ -3,6 +3,7 @@ import * as Deadline from "@rat-king/mailbox-client/deadline";
 import { settingsLayer } from "@rat-king/ratking-client/config";
 import type { NotConfigured } from "@rat-king/ratking-client/config";
 import { directoryLayer } from "@rat-king/ratking-client/directory";
+import { ensureIdentity } from "@rat-king/ratking-client/identity";
 import { issuerLayer } from "@rat-king/ratking-client/issuer";
 import {
   Inbox,
@@ -11,13 +12,14 @@ import {
 } from "@rat-king/ratking-client/ratking";
 import type { Attached } from "@rat-king/ratking-client/ratking";
 import { secretStoreLayer } from "@rat-king/ratking-client/secrets";
-import { Config, Context, Effect, Layer, Option } from "effect";
+import { Context, Effect, Layer, Option } from "effect";
 import type { Duration } from "effect";
 import { Flag } from "effect/cli";
 import { FetchHttpClient } from "effect/http";
 
 import { Usage } from "./faults.ts";
 import type { Fault } from "./faults.ts";
+import { harnessSelection, inheritedName } from "./harness.ts";
 import { emit, refuse } from "./output.ts";
 import type { Report } from "./output.ts";
 import { pendingLine, t3Thread, threadSigner } from "./t3.ts";
@@ -49,26 +51,54 @@ export interface Common {
   readonly json: boolean;
 }
 
-export const resolveName = Effect.fn("RatkingCli.resolveName")(
-  function* resolveName(as: Option.Option<string>, sends: boolean) {
+type NameUse = "send" | "attach" | "peek" | "hold" | "whoami" | "inspect";
+
+export const resolveSigner = Effect.fn("RatkingCli.resolveSigner")(
+  function* resolveSigner(as: Option.Option<string>, use: NameUse) {
     const thread = yield* t3Thread;
 
     if (Option.isSome(thread)) {
-      return yield* threadSigner(thread.value, as, sends);
+      const name = yield* threadSigner(thread.value, as, use !== "inspect");
+
+      return { derived: false, name };
+    }
+
+    const env = yield* inheritedName;
+
+    const selected = yield* harnessSelection(env, as);
+
+    if (selected !== null) {
+      const { derived, name } = selected;
+
+      if (derived && use === "hold") {
+        return yield* new Usage({
+          accepted: "a reader name that is not send-only",
+          fix: "drop --hold to peek without taking a reader lease",
+          reason: `${name} is a send-only harness name`,
+        });
+      }
+
+      if (derived && use === "send") {
+        yield* ensureIdentity(name).pipe(
+          Effect.mapError(
+            (failure) =>
+              new NotDelivered({
+                code: "NoIdentity",
+                reason: `Could not mint ${name}: ${failure.reason}`,
+              })
+          )
+        );
+      }
+
+      return selected;
     }
 
     if (Option.isSome(as)) {
-      return as.value;
+      return { derived: false, name: as.value };
     }
 
-    const env = yield* Config.option(Config.String("RATKING_NAME")).pipe(
-      Effect.map(Option.map((name) => name.trim())),
-      Effect.map(Option.filter((name) => name !== "")),
-      Effect.orElseSucceed(() => Option.none<string>())
-    );
-
-    if (Option.isSome(env)) {
-      return env.value;
+    if (env !== undefined) {
+      return { derived: false, name: env };
     }
 
     return yield* new Usage({
@@ -121,7 +151,8 @@ const attachedAs = <A>(
     prepared: A
   ) => Effect.Effect<Report, Fault, ClientServices>,
   duration: Duration.Input,
-  before: Effect.Effect<A, Fault, ClientServices>
+  before: Effect.Effect<A, Fault, ClientServices>,
+  use: NameUse
 ) =>
   conclude(
     command,
@@ -131,7 +162,16 @@ const attachedAs = <A>(
 
       const inbox = yield* Inbox;
 
-      const name = yield* resolveName(common.as, true);
+      const { derived, name } = yield* resolveSigner(common.as, use);
+
+      if (derived && use === "peek" && !(yield* inbox.locate(name)).held) {
+        return {
+          document: { identity: "not-yet-minted", name },
+          lines: [
+            `🐀 ${name} has no key on this machine yet. The first send mints the name.`,
+          ],
+        } satisfies Report;
+      }
 
       const me = yield* inbox.attach(name);
 
@@ -146,8 +186,15 @@ export const named = (
   command: string,
   common: Common,
   body: (me: Attached) => Effect.Effect<Report, Fault, ClientServices>,
-  duration: Duration.Input = Deadline.OPERATION_MS
-) => attachedAs(command, common, body, duration, Effect.void);
+  duration: Duration.Input = Deadline.OPERATION_MS,
+  use: "attach" | "peek" | "hold" = "attach"
+) => attachedAs(command, common, body, duration, Effect.void, use);
+
+export const peeking = (
+  command: string,
+  common: Common,
+  body: (me: Attached) => Effect.Effect<Report, Fault, ClientServices>
+) => named(command, common, body, Deadline.OPERATION_MS, "peek");
 
 export const sending = <A>(
   command: string,
@@ -158,4 +205,4 @@ export const sending = <A>(
     prepared: A
   ) => Effect.Effect<Report, Fault, ClientServices>,
   duration: Duration.Input = Deadline.OPERATION_MS
-) => attachedAs(command, common, body, duration, before);
+) => attachedAs(command, common, body, duration, before, "send");

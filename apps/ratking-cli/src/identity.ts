@@ -5,9 +5,10 @@ import { SecretStore } from "@rat-king/ratking-client/secrets";
 import { Effect, Option, Result } from "effect";
 import { Command } from "effect/cli";
 
+import { inheritedName } from "./harness.ts";
 import type { Report } from "./output.ts";
 import { holderLine } from "./render.ts";
-import { conclude, commonFlags, resolveName } from "./session.ts";
+import { conclude, commonFlags, resolveSigner } from "./session.ts";
 import { pendingLine, t3Thread } from "./t3.ts";
 
 export const whoamiCommand = Command.make("whoami", commonFlags, (args) =>
@@ -16,7 +17,10 @@ export const whoamiCommand = Command.make("whoami", commonFlags, (args) =>
     args,
     Effect.gen(function* whoami() {
       const inbox = yield* Inbox;
-      const located = yield* inbox.locate(yield* resolveName(args.as, true));
+
+      const { name } = yield* resolveSigner(args.as, "whoami");
+
+      const located = yield* inbox.locate(name);
 
       const me = located.held
         ? Option.some(yield* inbox.attach(located.name))
@@ -102,6 +106,15 @@ export const doctorCommand = Command.make("doctor", commonFlags, (args) =>
     "doctor",
     args,
     Effect.gen(function* doctor() {
+      const hasSigner =
+        Option.isSome(args.as) ||
+        Option.isSome(yield* t3Thread) ||
+        (yield* inheritedName) !== undefined;
+
+      const name = hasSigner
+        ? (yield* resolveSigner(args.as, "inspect")).name
+        : undefined;
+
       const settings = yield* Settings;
       const directory = yield* Directory;
       const store = yield* SecretStore;
@@ -111,10 +124,6 @@ export const doctorCommand = Command.make("doctor", commonFlags, (args) =>
         Effect.map(() => true),
         Effect.orElseSucceed(() => false)
       );
-
-      const name = Option.isSome(yield* t3Thread)
-        ? Option.some(yield* resolveName(args.as, false))
-        : yield* resolveName(args.as, false).pipe(Effect.option);
 
       const checks: readonly Check[] = [
         {
@@ -134,7 +143,7 @@ export const doctorCommand = Command.make("doctor", commonFlags, (args) =>
             : `${settings.secretsCommand} did not answer`,
           ok: listed,
         },
-        ...(Option.isSome(name) ? yield* nameChecks(name.value) : []),
+        ...(name === undefined ? [] : yield* nameChecks(name)),
       ];
 
       return {

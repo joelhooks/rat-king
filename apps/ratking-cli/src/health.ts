@@ -25,7 +25,9 @@ import { Argument, Command } from "effect/cli";
 import { Header } from "../../../packages/pi-ratking/src/ui/header.ts";
 import { Party } from "../../../packages/pi-ratking/src/ui/party.ts";
 import { Text, oneLine } from "../../../packages/pi-ratking/src/ui/text.ts";
+import { guardHarnessAs } from "./harness.ts";
 import { conclude, commonFlags } from "./session.ts";
+import { operatorRefusal, t3Thread } from "./t3.ts";
 
 const plain = {
   bold: (text: string) => text,
@@ -67,6 +69,17 @@ export const healthScreen = (
     `verdict: ${healthVerdict(facts, now)}`,
   ].map((text) => Text({ text: oneLine(text), width }));
 };
+
+const healthSignerGuard = (as: Option.Option<string>) =>
+  Effect.gen(function* guardHealth() {
+    const thread = yield* t3Thread;
+
+    if (Option.isSome(thread)) {
+      return yield* operatorRefusal(thread.value);
+    }
+
+    return yield* guardHarnessAs(as);
+  });
 
 export const healthCommand = Command.make(
   "health",
@@ -252,7 +265,8 @@ export const healthCommand = Command.make(
             },
             lines: healthScreen(args.name, facts, 0),
           };
-        })
+        }),
+        (observe) => healthSignerGuard(args.as).pipe(Effect.andThen(observe))
       )
     )
 ).pipe(

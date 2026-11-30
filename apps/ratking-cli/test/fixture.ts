@@ -81,7 +81,9 @@ export const mail = Effect.fn("Fixture.mail")(
       from: "peer",
     });
 
-    const envelope = yield* client.seal(TESTER, text, { encrypt: false });
+    const envelope = yield* client.seal(who.tester.did, text, {
+      encrypt: false,
+    });
 
     const event = yield* Schema.decodeUnknownEffect(
       Schema.toType(Defs.MessageEvent)
