@@ -1,0 +1,24 @@
+{
+  "exposure": "tailnet",
+  "publicUrl": "https://mcp.example.invalid:8443",
+  "listen": { "host": "127.0.0.1", "port": 18790 },
+  "stateDirectory": "/var/lib/ratking-mcp/example-agent/grants",
+  "signingKeySecret": "ratking_mcp_signing_key",
+  "redirectUriAllowlist": [
+    "https://www.cursor.com/agents/mcp/oauth/callback",
+    "https://claude.ai/api/mcp/auth_callback",
+    "https://chatgpt.com/connector_platform_oauth_redirect"
+  ],
+  "preregisteredClients": [
+    {
+      "client_id": "example-agent",
+      "client_name": "Example agent",
+      "redirect_uris": ["https://www.cursor.com/agents/mcp/oauth/callback"]
+    }
+  ],
+  "accessTokenSeconds": 600,
+  "refreshTokenSeconds": 2592000,
+  "rateLimitPerMinute": 60,
+  "maxBodyBytes": 65536,
+  "inboxPollSeconds": 5
+}

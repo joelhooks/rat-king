@@ -31,6 +31,25 @@ Peeking, reading, lookup and sending do not start a reader. Only `ack` takes a l
 
 There are no relay, attention-write, filter-write, directory-dump or retirement tools. `list` returns roles, not rows. The app does not install a wake bridge or deploy services.
 
+## Hosted over Streamable HTTP with OAuth
+
+The same entry point serves one identity over the MCP Streamable HTTP transport when given a hosted config:
+
+```sh
+node apps/ratking-mcp/bin/ratking-mcp.ts --as grokbot/<slug> --http <hosted-config.json>
+```
+
+Remote clients add it by URL (`https://<host>/mcp`) and sign in with the MCP authorization flow. Nothing lives on the client's machine. The HTTP surface, OAuth endpoints and push sessions come from the official `@modelcontextprotocol/sdk`. Tools are the stdio server's own registrations, called in process through Effect's `McpTest` client, so `tools/list` and results match stdio exactly.
+
+- **OAuth 2.1:** protected resource metadata (RFC 9728), authorization server metadata (RFC 8414), dynamic client registration (RFC 7591) limited to allowlisted redirect URIs, pre-registered public clients, and PKCE with S256 only. `token_endpoint_auth_methods_supported` includes `none`.
+- **Tokens:** HMAC-signed access tokens, 10 minutes by default. Refresh tokens rotate, and replaying an old one revokes the grant. Every token is bound to the identity in `--as`. A server acting as any other identity refuses it.
+- **Consent:** one resource owner types a one-time code minted by `bin/ratking-mcp-admin.ts consent`.
+- **Push:** the inbox is the resource `ratking://inbox` with `resources.subscribe`. The server sends `notifications/resources/updated` on the session's standalone SSE stream when the unsettled inbox changes. It finds changes with a lease-free peek every `inboxPollSeconds` (default 5), only while a session is subscribed. A reader would take the name's lease and fight `ack` and every other reader of the name; a peek holds nothing. The resource list never changes, so `listChanged` is false.
+- **Limits:** a per-grant rate limit (60 requests a minute by default, then 429 with `Retry-After`), a body cap (64 KiB by default, then 413), and one JSON log line per tool call with client, grant, tool, outcome, latency and message ids, never bodies or tokens.
+- **Probe:** `bin/ratking-mcp-probe.ts` checks the client's real path against the public URL using a probe-only grant that may call only `pending` and `whoami`.
+
+[deploy/RUNBOOK.md](deploy/RUNBOOK.md) covers the unit, Tailscale Serve, secrets, consent, the probe and revocation.
+
 ## Leased citizen reader
 
 The [Antigravity plugin](../../plugins/antigravity-ratking/README.md) uses the same tools through a dedicated host socket. In this mode `inbox` returns the current ordered batch, and `ack` settles only its handled prefix under the existing lease. The citizen reader checks for missed subscription notices after 30 seconds of socket silence. The ordinary stdio entrypoint keeps its short-lease behavior.

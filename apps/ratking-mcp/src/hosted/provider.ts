@@ -1,0 +1,343 @@
+/* oxlint-disable typescript/promise-function-async -- The official MCP SDK's OAuth provider interface is the Promise boundary. */
+// @effect-diagnostics asyncFunction:off globalDate:off -- The official MCP SDK's OAuth provider interface is the Promise boundary; consent requests expire on wall time there.
+import type { OAuthRegisteredClientsStore } from "@modelcontextprotocol/sdk/server/auth/clients.js";
+import {
+  AccessDeniedError,
+  InvalidClientError,
+  InvalidClientMetadataError,
+  InvalidGrantError,
+  InvalidRequestError,
+  InvalidTargetError,
+  InvalidTokenError,
+  ServerError,
+} from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import type { OAuthError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import type {
+  AuthorizationParams,
+  OAuthServerProvider,
+} from "@modelcontextprotocol/sdk/server/auth/provider.js";
+import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
+import type {
+  OAuthClientInformationFull,
+  OAuthTokenRevocationRequest,
+} from "@modelcontextprotocol/sdk/shared/auth.js";
+import { Cause, Effect, Exit, Option, Schema } from "effect";
+import type { Response } from "express";
+
+import { ClientRecord, GrantRefused, randomToken } from "./grants.ts";
+import type { Grants } from "./grants.ts";
+import type { CallLog } from "./log.ts";
+
+const oauthErrors: Record<
+  GrantRefused["code"],
+  (reason: string) => OAuthError
+> = {
+  access_denied: (reason) => new AccessDeniedError(reason),
+  invalid_client: (reason) => new InvalidClientError(reason),
+  invalid_client_metadata: (reason) => new InvalidClientMetadataError(reason),
+  invalid_grant: (reason) => new InvalidGrantError(reason),
+  invalid_request: (reason) => new InvalidRequestError(reason),
+  invalid_target: (reason) => new InvalidTargetError(reason),
+  server_error: (reason) => new ServerError(reason),
+  unverified: (reason) => new InvalidTokenError(reason),
+};
+
+const errorFor = (refused: GrantRefused) =>
+  oauthErrors[refused.code](refused.reason);
+
+export const run = async <A>(effect: Effect.Effect<A, GrantRefused>) => {
+  const exit = await Effect.runPromiseExit(effect);
+
+  if (Exit.isSuccess(exit)) {
+    return exit.value;
+  }
+
+  const failure = Cause.squash(exit.cause);
+
+  throw Schema.is(GrantRefused)(failure)
+    ? errorFor(failure)
+    : new ServerError("Grant state failed");
+};
+
+const escape = (text: string) =>
+  text
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+
+interface Pending {
+  readonly clientId: string;
+  readonly clientName: string;
+  readonly codeChallenge: string;
+  readonly expiresAt: number;
+  readonly redirectUri: string;
+  readonly resource: string;
+  readonly state: string | undefined;
+}
+
+const CONSENT_SECONDS = 600;
+
+export const consentPage = (input: {
+  readonly clientName: string;
+  readonly error?: string;
+  readonly identity: string;
+  readonly redirectHost: string;
+  readonly request: string;
+}) => `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Rat King: approve connector</title></head>
+<body style="font-family:system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:0 1rem">
+<h1>Approve a Rat King connector</h1>
+<p><strong>${escape(input.clientName)}</strong> (returning to <code>${escape(input.redirectHost)}</code>) wants to read and send Rat King mail as <strong>${escape(input.identity)}</strong>.</p>
+<p>Enter the one-time code the desk sent you over Rat King. A wrong code does nothing; five wrong codes void every outstanding code.</p>
+${input.error === undefined ? "" : `<p role="alert" style="color:#b00020">${escape(input.error)}</p>`}
+<form method="post" action="/consent">
+<input type="hidden" name="request" value="${escape(input.request)}">
+<label>One-time code <input name="code" autocomplete="one-time-code" required autofocus></label>
+<button type="submit">Approve</button>
+</form>
+</body>
+</html>`;
+
+const asClient = (client: ClientRecord): OAuthClientInformationFull => {
+  const full: OAuthClientInformationFull = {
+    client_id: client.client_id,
+    redirect_uris: [...client.redirect_uris],
+  };
+
+  if (client.client_id_issued_at !== undefined) {
+    full.client_id_issued_at = client.client_id_issued_at;
+  }
+
+  if (client.client_name !== undefined) {
+    full.client_name = client.client_name;
+  }
+
+  if (client.grant_types !== undefined) {
+    full.grant_types = [...client.grant_types];
+  }
+
+  if (client.response_types !== undefined) {
+    full.response_types = [...client.response_types];
+  }
+
+  if (client.scope !== undefined) {
+    full.scope = client.scope;
+  }
+
+  if (client.token_endpoint_auth_method !== undefined) {
+    full.token_endpoint_auth_method = client.token_endpoint_auth_method;
+  }
+
+  return full;
+};
+
+export const oauthProvider = (grants: Grants["Service"], log: CallLog) => {
+  const pending = new Map<string, Pending>();
+
+  const clientsStore: OAuthRegisteredClientsStore = {
+    getClient: async (clientId) => {
+      const found = await run(grants.getClient(clientId));
+
+      return Option.isSome(found) ? asClient(found.value) : undefined;
+    },
+    registerClient: async (client) => {
+      const decoded = Schema.decodeUnknownOption(ClientRecord)(client);
+
+      if (Option.isNone(decoded)) {
+        throw new InvalidClientMetadataError("Client metadata is incomplete");
+      }
+
+      log.event({
+        client: decoded.value.client_id,
+        clientName: decoded.value.client_name ?? null,
+        event: "register",
+        redirectUris: decoded.value.redirect_uris,
+        tokenEndpointAuthMethod:
+          decoded.value.token_endpoint_auth_method ?? null,
+      });
+
+      return asClient(await run(grants.registerClient(decoded.value)));
+    },
+  };
+
+  const authorize = (
+    client: OAuthClientInformationFull,
+    params: AuthorizationParams,
+    res: Response
+  ) => {
+    log.event({
+      client: client.client_id,
+      event: "authorize",
+      redirectUri: params.redirectUri,
+      resource: params.resource?.href ?? null,
+      scopes: params.scopes ?? [],
+    });
+
+    if (!grants.allowedRedirect(params.redirectUri)) {
+      throw new InvalidRequestError(
+        "Redirect URI is not on this server's allowlist"
+      );
+    }
+
+    if (
+      params.resource !== undefined &&
+      params.resource.href !== grants.resource
+    ) {
+      throw new InvalidTargetError("Tokens here are only for this server");
+    }
+
+    if ((params.scopes ?? []).some((scope) => scope !== "ratking")) {
+      throw new InvalidRequestError("Only the ratking scope is offered");
+    }
+
+    const request = randomToken();
+
+    pending.set(request, {
+      clientId: client.client_id,
+      clientName: client.client_name ?? client.client_id,
+      codeChallenge: params.codeChallenge,
+      expiresAt: Date.now() + CONSENT_SECONDS * 1000,
+      redirectUri: params.redirectUri,
+      resource: grants.resource,
+      state: params.state,
+    });
+
+    res
+      .status(200)
+      .set({
+        "Cache-Control": "no-store",
+        "Content-Security-Policy":
+          "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+        "X-Frame-Options": "DENY",
+      })
+      .type("html")
+      .send(
+        consentPage({
+          clientName: client.client_name ?? client.client_id,
+          identity: grants.identity,
+          redirectHost: new URL(params.redirectUri).host,
+          request,
+        })
+      );
+
+    return Promise.resolve();
+  };
+
+  const consent = async (input: {
+    readonly code: string;
+    readonly request: string;
+  }) => {
+    const found = pending.get(input.request);
+
+    if (found === undefined || found.expiresAt < Date.now()) {
+      pending.delete(input.request);
+
+      return { kind: "expired" as const };
+    }
+
+    const redeemed = await Effect.runPromiseExit(
+      grants.redeemConsentCode(input.code)
+    );
+
+    if (Exit.isFailure(redeemed)) {
+      const failure = Cause.squash(redeemed.cause);
+
+      log.event({
+        client: found.clientId,
+        event: "consent",
+        outcome: "refused",
+      });
+
+      return {
+        clientName: found.clientName,
+        kind: "retry" as const,
+        reason: Schema.is(GrantRefused)(failure)
+          ? failure.reason
+          : "Consent failed; try again.",
+        redirectHost: new URL(found.redirectUri).host,
+      };
+    }
+
+    pending.delete(input.request);
+
+    const code = await run(
+      grants.issueCode({
+        challenge: found.codeChallenge,
+        clientId: found.clientId,
+        identity: redeemed.value,
+        redirectUri: found.redirectUri,
+        resource: found.resource,
+      })
+    );
+
+    log.event({
+      client: found.clientId,
+      event: "consent",
+      outcome: "approved",
+    });
+
+    const target = new URL(found.redirectUri);
+
+    target.searchParams.set("code", code);
+
+    if (found.state !== undefined) {
+      target.searchParams.set("state", found.state);
+    }
+
+    return { kind: "approved" as const, location: target.href };
+  };
+
+  const provider: OAuthServerProvider = {
+    authorize,
+    challengeForAuthorizationCode: async (client, code) => {
+      const found = await run(grants.pendingCode(client.client_id, code));
+
+      return found.challenge;
+    },
+    clientsStore,
+    exchangeAuthorizationCode: (
+      client,
+      code,
+      _verifier,
+      redirectUri,
+      resource
+    ) =>
+      run(
+        grants.exchangeCode({
+          clientId: client.client_id,
+          code,
+          redirectUri,
+          resource: resource?.href,
+        })
+      ),
+    exchangeRefreshToken: (client, refreshToken, _scopes, resource) =>
+      run(
+        grants.refresh({
+          clientId: client.client_id,
+          refreshToken,
+          resource: resource?.href,
+        })
+      ),
+    revokeToken: (
+      client: OAuthClientInformationFull,
+      request: OAuthTokenRevocationRequest
+    ) => run(grants.revokeToken(client.client_id, request.token)),
+    verifyAccessToken: async (token): Promise<AuthInfo> => {
+      const verified = await run(grants.verify(token));
+
+      return {
+        clientId: verified.clientId,
+        expiresAt: verified.expiresAt,
+        extra: { grantId: verified.grantId, identity: verified.identity },
+        resource: new URL(verified.resource),
+        scopes: [verified.scope],
+        token,
+      };
+    },
+  };
+
+  return { consent, provider };
+};
