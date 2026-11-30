@@ -51,7 +51,7 @@ import {
   Semaphore,
 } from "effect";
 import type { Scope } from "effect";
-import { HttpClient } from "effect/http";
+import { HttpClient, HttpClientError } from "effect/http";
 
 import type { RetryEvent } from "../../mailbox-client/src/retry-metrics.ts";
 import { AskJournal, askAge, openAsks } from "./asks.ts";
@@ -177,6 +177,7 @@ import {
   enrolAndMint,
   isThreadName,
   standingOf,
+  stillMinting,
   undeliverableReason,
 } from "./t3-enrollment.ts";
 import type { MintOptions, Standing } from "./t3-enrollment.ts";
@@ -212,6 +213,8 @@ export const NotDeliveredCode = Schema.Literals([
   "SecretOverrideUnsealed",
   "T3Undeliverable",
   "T3LookupUnavailable",
+  "T3LookupRefused",
+  "T3SeatUnreadable",
 ]);
 
 export class NotDelivered extends Schema.TaggedError<NotDelivered>()(
@@ -857,6 +860,12 @@ const threadIdentity = (
 
 const absent = (failure: { readonly _tag: string }) =>
   Schema.is(MailboxClientError)(failure) && failure.status === 404;
+
+const transient = (failure: { readonly _tag: string }) =>
+  HttpClientError.isHttpClientError(failure) ||
+  Predicate.isTagged(failure, "TimeoutError") ||
+  (Schema.is(MailboxClientError)(failure) &&
+    (failure.status === undefined || failure.status >= 500));
 
 const lookupCause = (failure: { readonly _tag: string }) =>
   Schema.is(MailboxClientError)(failure) && failure.status !== undefined
@@ -2299,6 +2308,31 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     });
   };
 
+  const lookupFault = (
+    row: string,
+    found: Standing,
+    failure: { readonly _tag: string },
+    now: number
+  ) => {
+    if (absent(failure) && stillMinting(found, now)) {
+      return refused("T3LookupUnavailable")(
+        `${row} was enrolled under 2 minutes ago and is still minting; nothing was sent`
+      );
+    }
+
+    if (absent(failure)) {
+      return t3Refusal(row, found);
+    }
+
+    return transient(failure)
+      ? refused("T3LookupUnavailable")(
+          `Could not check whether ${row} exists: ${lookupCause(failure)}; nothing was sent`
+        )
+      : refused("T3LookupRefused")(
+          `The mailbox refused the lookup of ${row}: ${lookupCause(failure)}; this sender's key or registration was not accepted, and nothing was sent`
+        );
+  };
+
   const resolveRow = Effect.fn("RatKing.resolveRow")(function* resolveRow(
     identity: Parameters<typeof ownIdentity>[0],
     row: string
@@ -2308,7 +2342,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           yield* standingOf(row).pipe(
             services,
             Effect.mapError((failure) =>
-              refused("T3LookupUnavailable")(
+              refused("T3SeatUnreadable")(
                 `${reasonOf(failure)}; nothing was sent`
               )
             )
@@ -2324,6 +2358,8 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       return yield* t3Refusal(row, gone.value);
     }
 
+    const now = yield* Clock.currentTimeMillis;
+
     return yield* directory.resolve(row).pipe(
       Effect.catchTag("UnknownName", (error) =>
         lookup(identity, row).pipe(
@@ -2331,12 +2367,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
             Option.match(standing, {
               onNone: () =>
                 refused("UnknownName")(`${error.name}: ${error.reason}`),
-              onSome: (found) =>
-                absent(failure)
-                  ? t3Refusal(row, found)
-                  : refused("T3LookupUnavailable")(
-                      `Could not check whether ${row} exists: ${lookupCause(failure)}; nothing was sent, retry the same command`
-                    ),
+              onSome: (found) => lookupFault(row, found, failure, now),
             })
           )
         )

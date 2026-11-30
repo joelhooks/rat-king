@@ -6,10 +6,13 @@ import { SecretError, SecretStore } from "@rat-king/ratking-client/secrets";
 import type { EnrollmentValue } from "@rat-king/ratking-client/t3-enrollment";
 import {
   Arbitrary,
+  Clock,
   ConfigProvider,
   Console,
+  DateTime,
   Effect,
   FileSystem,
+  Option,
   Redacted,
   Schema,
 } from "effect";
@@ -249,62 +252,128 @@ it.effect.prop(
   { arbitrary: { runs: 24 }, timeout: 60_000 }
 );
 
-const Operator = Schema.Literals(["retire-as", "retire-name", "unretire"]);
+const Operator = Schema.Literals([
+  "retire-as-desk",
+  "own-to-desk",
+  "own-to-desk-equals",
+  "own-to-other-project",
+  "own-to-self",
+  "own-to-sibling",
+  "retire-name",
+  "unretire",
+  "retired",
+  "global-provision",
+  "global-snapshot",
+  "seed-name-state",
+  "retired-import",
+  "resolve",
+]);
+
+const operatorArgs = (
+  operator: typeof Operator.Type,
+  own: string,
+  desk: string,
+  slug: string
+) =>
+  ({
+    "global-provision": ["--log-level", "info", "provision", "--name", desk],
+    "global-snapshot": ["--log-level=debug", "snapshot", "--out", "/x"],
+    "own-to-desk": ["retire", "--as", own, "--successor", desk],
+    "own-to-desk-equals": ["retire", `--as=${own}`, `--successor=${desk}`],
+    "own-to-other-project": [
+      "retire",
+      "--as",
+      own,
+      "--successor",
+      `other-${slug}/t3-00000000`,
+    ],
+    "own-to-self": ["retire", "--as", own, "--successor", own],
+    "own-to-sibling": [
+      "retire",
+      "--as",
+      own,
+      "--successor",
+      `${slug}/t3-ffffffff`,
+    ],
+    resolve: ["resolve", "--names", "/x", "--out", "/y"],
+    "retire-as-desk": ["retire", "--as", desk],
+    "retire-name": ["retire", "--name", desk],
+    retired: ["retired"],
+    "retired-import": ["retired-import", "--file", "/x"],
+    "seed-name-state": ["seed-name-state", "--file", "/x", "--sha256", "0"],
+    unretire: ["unretire", "--name", desk],
+  })[operator];
+
+const operatorExpectation = (
+  operator: typeof Operator.Type,
+  thread: string,
+  own: string
+) => {
+  if (operator === "retire-as-desk") {
+    return signsAs(thread, own);
+  }
+
+  return operator.startsWith("own-to")
+    ? `T3 thread name ${own} cannot hand its mail to`
+    : `T3 thread ${thread} cannot use operator authority`;
+};
 
 it.effect.prop(
-  "in a T3 thread retire --as a desk is refused by the guard and operator commands are refused outright",
-  [
-    Arbitrary.schema(Hex),
-    Arbitrary.schema(Tail),
-    Arbitrary.schema(Slug),
-    Arbitrary.schema(Operator),
-  ],
-  ([hex, tail, slug, operator]) =>
-    Effect.gen(function* operatorFence() {
-      const fs = yield* FileSystem.FileSystem;
-      const home = yield* fs.makeTempDirectoryScoped();
-      const root = yield* checkout(slug);
-      const thread = `mcp:${hex}${tail}`;
-      const desk = `${slug}/desk`;
-      const config = `${home}/pi.json`;
+  "in a T3 thread retire --as a desk is refused, retiring onto anything but a sibling thread in the same project is refused in both flag forms, and operator commands are refused even behind global flags",
+  [Arbitrary.schema(Hex), Arbitrary.schema(Tail), Arbitrary.schema(Slug)],
+  ([hex, tail, slug]) =>
+    Effect.all(
+      Operator.literals.map((operator) =>
+        Effect.gen(function* operatorFence() {
+          const fs = yield* FileSystem.FileSystem;
+          const home = yield* fs.makeTempDirectoryScoped();
+          const root = yield* checkout(slug);
+          const thread = `mcp:${hex}${tail}`;
+          const desk = `${slug}/desk`;
+          const config = `${home}/pi.json`;
 
-      yield* fs.writeFileString(
-        config,
-        JSON.stringify({
-          didTemplate: "did:web:{agent}.agents.example.invalid",
-          endpoint: "https://mailbox.example.invalid",
-          serviceDid: "did:web:mailbox.example.invalid",
-        })
-      );
+          yield* fs.writeFileString(
+            config,
+            JSON.stringify({
+              didTemplate: "did:web:{agent}.agents.example.invalid",
+              endpoint: "https://mailbox.example.invalid",
+              serviceDid: "did:web:mailbox.example.invalid",
+            })
+          );
 
-      const wiring = harness(
-        yield* fs.makeTempDirectoryScoped(),
-        fakeMailbox([]).http,
-        []
-      );
+          const wiring = harness(
+            yield* fs.makeTempDirectoryScoped(),
+            fakeMailbox([]).http,
+            []
+          );
 
-      const args = {
-        "retire-as": ["retire", "--as", desk],
-        "retire-name": ["retire", "--name", desk],
-        unretire: ["unretire", "--name", desk],
-      }[operator];
+          const own = `${slug}/t3-${hex}`;
 
-      const out = yield* invoke(
-        wiring,
-        { HOME: home, RATKING_CONFIG: config, T3CODE_THREAD_ID: thread },
-        root,
-        args
-      );
+          const out = yield* invoke(
+            wiring,
+            { HOME: home, RATKING_CONFIG: config, T3CODE_THREAD_ID: thread },
+            root,
+            operatorArgs(operator, own, desk, slug)
+          );
 
-      expect(yield* exitCode).toBe(2);
-      expect(out.stderr.join("\n")).toContain(
-        operator === "retire-as"
-          ? signsAs(thread, `${slug}/t3-${hex}`)
-          : `T3 thread ${thread} cannot use operator authority`
-      );
-      expect(yield* fs.exists(seats(home))).toBe(false);
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  { arbitrary: { runs: 9 }, timeout: 60_000 }
+          const code = yield* exitCode;
+          const stderr = out.stderr.join("\n");
+
+          expect(yield* fs.exists(seats(home))).toBe(false);
+
+          if (operator === "own-to-sibling") {
+            expect(stderr).not.toContain("cannot hand its mail");
+            expect(stderr).not.toContain("cannot use operator authority");
+
+            return;
+          }
+
+          expect(code).toBe(2);
+          expect(stderr).toContain(operatorExpectation(operator, thread, own));
+        }).pipe(Effect.scoped)
+      )
+    ).pipe(Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 4 }, timeout: 120_000 }
 );
 
 const failingStore = SecretStore.of({
@@ -507,6 +576,7 @@ const Standing = Schema.Literals([
   "forbidden",
   "unavailable",
   "active-unminted",
+  "active-minting",
   "active-outage",
   "unreadable-retired",
   "active",
@@ -514,6 +584,7 @@ const Standing = Schema.Literals([
 
 const peerStatus = {
   active: [503, "MailboxUnavailable"],
+  "active-minting": [404, "DocumentNotFound"],
   "active-outage": [503, "MailboxUnavailable"],
   "active-unminted": [404, "DocumentNotFound"],
   forbidden: [403, "Forbidden"],
@@ -525,13 +596,34 @@ const peerStatus = {
   "unreadable-retired": [404, "DocumentNotFound"],
 } as const;
 
-const UNAVAILABLE = new Set([
-  "unauthorized",
-  "forbidden",
-  "unavailable",
-  "active-outage",
-  "unreadable-retired",
-]);
+type Expected = Option.Option<readonly [string, string, string]>;
+
+const lookupFault = (seen: Refusal): Expected => {
+  const http = `HTTP ${seen.status}`;
+  const retry = "a retry is safe";
+  const unavailable = "T3LookupUnavailable";
+  const refused = "T3LookupRefused";
+
+  const table: Record<typeof Standing.Type, Expected> = {
+    active: Option.none(),
+    "active-minting": Option.some([unavailable, "still minting", retry]),
+    "active-outage": Option.some([unavailable, http, retry]),
+    "active-unminted": Option.none(),
+    forbidden: Option.some([refused, http, "ratking doctor"]),
+    gone: Option.none(),
+    "gone-no-desk": Option.none(),
+    never: Option.none(),
+    unauthorized: Option.some([refused, http, "ratking doctor"]),
+    unavailable: Option.some([unavailable, http, retry]),
+    "unreadable-retired": Option.some([
+      "T3SeatUnreadable",
+      `${seen.file} is not a private regular file (mode 0644)`,
+      `chmod 600 ${seen.file}`,
+    ]),
+  };
+
+  return table[seen.standing];
+};
 
 const peerAnswers = (
   inner: HttpClient.HttpClient,
@@ -593,10 +685,18 @@ const expectRefusal = (seen: Refusal) => {
 
   expect(seen.sends).toBe(0);
 
-  if (UNAVAILABLE.has(seen.standing)) {
-    expect(seen.document.error?.tag).toBe("T3LookupUnavailable");
-    expect(seen.document.error?.why).toContain(
-      seen.standing === "unreadable-retired" ? seen.file : `HTTP ${seen.status}`
+  const fault = lookupFault(seen);
+
+  if (Option.isSome(fault)) {
+    const [tag, why, fix] = fault.value;
+
+    expect(seen.document.error?.tag).toBe(tag);
+    expect(seen.document.error?.why).toContain(why);
+    expect(`${seen.document.error?.why} ${seen.document.error?.fix}`).toContain(
+      fix
+    );
+    expect(seen.document.error?.fix.includes("retry is safe")).toBe(
+      tag === "T3LookupUnavailable"
     );
 
     return;
@@ -623,8 +723,14 @@ it.effect.prop(
       const desk = `${slug}/live-desk`;
       const mailbox = fakeMailbox([]);
 
+      const now = yield* Clock.currentTimeMillis;
+
       const bare: EnrollmentValue = {
-        enrolledAt: "2026-11-30T00:00:00.000Z",
+        enrolledAt: DateTime.formatIso(
+          DateTime.makeUnsafe(
+            standing === "active-minting" ? now - 30_000 : now - 600_000
+          )
+        ),
         lane: "t3",
         name: target,
         project: slug,

@@ -21,7 +21,12 @@ import { retiredImportCommand } from "./retired-import.ts";
 import { roleCommand } from "./roles.ts";
 import { seedNameStateCommand } from "./seed-name-state.ts";
 import { snapshotCommand } from "./snapshot-command.ts";
-import { operatorInThread, operatorRefusal, t3Thread } from "./t3.ts";
+import {
+  operatorInThread,
+  operatorRefusal,
+  subcommandOf,
+  t3Thread,
+} from "./t3.ts";
 
 export const command = Command.make("ratking").pipe(
   Command.withDescription(
@@ -63,7 +68,7 @@ export const runRatking = (args: readonly string[]) =>
       Option.isSome(thread) && operatorInThread(args)
         ? refuse(
             args.includes("--json"),
-            args[0] ?? "ratking",
+            subcommandOf(args) || "ratking",
             { as: "<name>" },
             operatorRefusal(thread.value)
           )

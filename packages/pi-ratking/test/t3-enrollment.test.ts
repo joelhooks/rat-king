@@ -117,6 +117,10 @@ it.live.prop(
       const home = yield* fs.makeTempDirectoryScoped();
       const row = `t3-${id.slice(0, 8).toLowerCase()}`;
       const record = `${home}/.local/state/rats-nest/t3-seats/mcp:${id}.json`;
+      const repo = `${yield* fs.makeTempDirectoryScoped()}/pi-thread-repo`;
+
+      yield* fs.makeDirectory(`${repo}/.git`, { recursive: true });
+      yield* fs.makeDirectory(`${repo}/src`, { recursive: true });
 
       const config = ConfigProvider.layer(
         ConfigProvider.fromEnv({
@@ -130,13 +134,15 @@ it.live.prop(
         false,
         [],
         undefined,
-        "rpc"
+        "rpc",
+        `${repo}/src`
       ).pipe(Effect.provide(config));
 
       const name = Option.getOrThrow(facts.env);
 
       expect(facts.nameless).toBe(false);
-      expect(name.endsWith(`/${row}`)).toBe(true);
+      expect(name).toBe(`pi-thread-repo/${row}`);
+      expect(facts.t3Thread?.cwd).toBe(`${repo}/src`);
       expect(facts.t3Thread?.thread).toBe(`mcp:${id}`);
       expect(yield* fs.exists(record)).toBe(false);
 

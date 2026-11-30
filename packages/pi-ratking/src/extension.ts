@@ -558,8 +558,8 @@ const legacyName = (
     };
   });
 
-const t3Name = (thread: string) =>
-  threadName(thread, process.cwd()).pipe(
+const t3Name = (thread: string, cwd: string) =>
+  threadName(thread, cwd).pipe(
     Effect.map((name) => ({
       choice: { name, source: "env" } satisfies NameChoice,
       disabled: false,
@@ -575,7 +575,8 @@ export const collectFacts = (
   interactive = true,
   entries: readonly NameEntryValue[] = [],
   parentSession?: string,
-  mode?: string
+  mode?: string,
+  cwd: string = process.cwd()
 ) =>
   Effect.gen(function* sessionFacts() {
     const path = yield* Path.Path;
@@ -588,7 +589,7 @@ export const collectFacts = (
     const naming = yield* Option.match(thread, {
       onNone: () =>
         legacyName(session, sessionName, interactive, entries, parentSession),
-      onSome: t3Name,
+      onSome: (id) => t3Name(id, cwd),
     });
 
     const choice: NameChoice = naming.choice;
@@ -639,7 +640,7 @@ export const collectFacts = (
       successor: naming.successor,
       t3: Option.isSome(thread),
       t3Thread: thread.pipe(
-        Option.map((id) => ({ cwd: process.cwd(), thread: id })),
+        Option.map((id) => ({ cwd, thread: id })),
         Option.getOrUndefined
       ),
       via: () =>

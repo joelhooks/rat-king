@@ -107,7 +107,7 @@ const retireCommand = Command.make(
     if (Option.isSome(args.as)) {
       const name = args.as.value;
 
-      return threadGuard(name).pipe(
+      return threadGuard(name, args.successor).pipe(
         Effect.andThen(retireAsName(name, args.successor)),
         Effect.provide(selfRetireLayer),
         Effect.matchEffect({

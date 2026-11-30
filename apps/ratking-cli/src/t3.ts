@@ -5,6 +5,7 @@ import type { Located } from "@rat-king/ratking-client/ratking";
 import {
   deriveRecord,
   enrolAndMint,
+  isThreadName,
 } from "@rat-king/ratking-client/t3-enrollment";
 import { Config, Console, Context, Effect, Option } from "effect";
 
@@ -95,13 +96,46 @@ export const threadSigner = Effect.fn("RatkingCli.threadSigner")(
   }
 );
 
-export const threadGuard = (name: string) =>
+const projectOf = (name: string) => name.slice(0, name.indexOf("/"));
+
+const successorRefusal = (own: string, successor: string) =>
+  new Usage({
+    accepted: `no --successor, or another T3 thread name in ${projectOf(own)}`,
+    fix: `ratking retire --as ${own}`,
+    reason: `T3 thread name ${own} cannot hand its mail to ${successor}; only another thread in the same project may succeed it`,
+  });
+
+export const threadGuard = (
+  name: string,
+  successor: Option.Option<string> = Option.none()
+) =>
   t3Thread.pipe(
     Effect.flatMap(
       Option.match({
-        onNone: () => Effect.void,
+        onNone: () => Effect.succeed(name),
         onSome: (thread) =>
-          guardedName(thread, Option.some(name)).pipe(Effect.asVoid),
+          Effect.gen(function* guardRetire() {
+            const own = yield* guardedName(thread, Option.some(name));
+
+            if (Option.isNone(successor)) {
+              return own;
+            }
+
+            const next = canonicalName(
+              (yield* Settings).reserved,
+              successor.value
+            );
+
+            if (
+              next === own ||
+              !isThreadName(next) ||
+              projectOf(next) !== projectOf(own)
+            ) {
+              return yield* Effect.fail(successorRefusal(own, next));
+            }
+
+            return own;
+          }),
       })
     )
   );
@@ -117,12 +151,47 @@ export const requireMinted = (located: Located) =>
         })
       );
 
-const OPERATOR = new Set(["identity", "provision", "unretire", "traffic"]);
+const OPERATOR = new Set([
+  "identity",
+  "provision",
+  "unretire",
+  "retired",
+  "traffic",
+  "seed-name-state",
+  "retired-import",
+  "snapshot",
+  "resolve",
+]);
 
-export const operatorInThread = (args: readonly string[]) =>
-  OPERATOR.has(args[0] ?? "") ||
-  (args[0] === "retire" &&
-    !args.some((arg) => arg === "--as" || arg.startsWith("--as=")));
+const VALUED_GLOBALS = new Set(["--log-level", "--completions"]);
+
+export const subcommandOf = (args: readonly string[]) => {
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index] ?? "";
+
+    if (arg === "--") {
+      return args[index + 1] ?? "";
+    }
+
+    if (VALUED_GLOBALS.has(arg)) {
+      index += 1;
+    } else if (!arg.startsWith("-")) {
+      return arg;
+    }
+  }
+
+  return "";
+};
+
+export const operatorInThread = (args: readonly string[]) => {
+  const subcommand = subcommandOf(args);
+
+  return (
+    OPERATOR.has(subcommand) ||
+    (subcommand === "retire" &&
+      !args.some((arg) => arg === "--as" || arg.startsWith("--as=")))
+  );
+};
 
 export const operatorRefusal = (thread: string) =>
   new Usage({

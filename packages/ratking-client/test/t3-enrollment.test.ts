@@ -590,3 +590,93 @@ it.live.prop(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 6 }, timeout: 60_000 }
 );
+
+it.live.prop(
+  "an enrolled thread whose key is held mints without waiting on its enrol lock",
+  [Arbitrary.schema(Hex), Arbitrary.schema(Tail), Arbitrary.schema(Slug)],
+  ([hex, tail, base]) =>
+    Effect.gen(function* heldKey() {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const where = yield* project("git", base, base);
+      const thread = `mcp:${hex}${tail}`;
+      const row = `t3-${hex.toLowerCase()}`;
+      const secrets = new Map<string, string>();
+      const state = yield* fs.makeTempDirectoryScoped();
+
+      const mint = enrolAndMint(thread, where.cwd).pipe(
+        Effect.provide(
+          Layer.merge(
+            harness(state, unreachable, [], { secrets }),
+            ConfigProvider.layer(
+              ConfigProvider.fromEnv({ env: { HOME: home } })
+            )
+          )
+        )
+      );
+
+      yield* mint;
+      yield* fs.makeDirectory(`${seats(home)}/.locks/enrol-${row}.lock`, {
+        mode: 0o700,
+        recursive: true,
+      });
+
+      const minted = yield* mint.pipe(Effect.timeout("3 seconds"));
+
+      expect(minted.record.name).toBe(`${base}/${row}`);
+      expect([...secrets.keys()]).toEqual([secretName(minted.record.name)]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 4 }, timeout: 60_000 }
+);
+
+it.live.prop(
+  "two threads minting at once against a slow key store do not wait on each other's enrol lock",
+  [Arbitrary.schema(Tail), Arbitrary.schema(Slug)],
+  ([tail, base]) =>
+    Effect.gen(function* parallelThreads() {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const where = yield* project("git", base, base);
+      const secrets = new Map<string, string>();
+
+      const store = SecretStore.of({
+        add: (key, value) =>
+          Effect.sleep("1500 millis").pipe(
+            Effect.andThen(
+              Effect.sync(() => {
+                secrets.set(key, Redacted.value(value));
+              })
+            )
+          ),
+        exists: (key) => Effect.sync(() => secrets.has(key)),
+        lease: (key) =>
+          Effect.sync(() => Redacted.make(secrets.get(key) ?? "")),
+      });
+
+      const mint = (hex: string) =>
+        Effect.gen(function* mintThread() {
+          const state = yield* fs.makeTempDirectoryScoped();
+
+          return yield* enrolAndMint(`mcp:${hex}${tail}`, where.cwd).pipe(
+            Effect.provide(
+              Layer.merge(
+                harness(state, unreachable, [], { secretStore: store }),
+                ConfigProvider.layer(
+                  ConfigProvider.fromEnv({ env: { HOME: home } })
+                )
+              )
+            )
+          );
+        });
+
+      const minted = yield* Effect.all([mint("aaaaaaaa"), mint("bbbbbbbb")], {
+        concurrency: "unbounded",
+      }).pipe(Effect.timeout("2500 millis"));
+
+      expect(minted.map((each) => each.record.row)).toEqual([
+        "t3-aaaaaaaa",
+        "t3-bbbbbbbb",
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 3 }, timeout: 60_000 }
+);

@@ -17,6 +17,7 @@ import type { ForkParent } from "./fork.ts";
 import { ensureIdentity } from "./identity.ts";
 import { withLock } from "./lock.ts";
 import { AgentName } from "./name.ts";
+import { locateIdentitySecret } from "./secrets.ts";
 
 export class T3EnrollmentError extends Schema.TaggedError<T3EnrollmentError>()(
   "T3EnrollmentError",
@@ -61,8 +62,9 @@ export const T3_LANE = "t3";
 
 const fail = (reason: string) => new T3EnrollmentError({ reason });
 
-// oxlint-disable-next-line eslint/no-bitwise -- Check Unix group/other permission bits.
-const privateMode = (mode: number) => (mode & 0o077) === 0;
+const privateMode = (mode: number) => mode % 0o100 === 0;
+
+const modeText = (mode: number) => `0${(mode % 0o1000).toString(8)}`;
 
 export const threadRow = (thread: string) => {
   const hex = /^[0-9a-f]{8}/iu.exec(thread.trim().replace(/^mcp:/u, ""));
@@ -226,16 +228,25 @@ const inspectRecord = Effect.fn("T3.inspectRecord")(
     const record = yield* fs.lstat(file);
 
     if (folder.type !== "Directory" || !privateMode(folder.mode)) {
-      return yield* fail(`${path.dirname(file)} is not a private directory`);
+      return yield* fail(
+        `${path.dirname(file)} is not a private directory (mode ${modeText(folder.mode)}); fix: chmod 700 ${path.dirname(file)}`
+      );
     }
 
     if (record.type !== "File" || !privateMode(record.mode)) {
-      return yield* fail(`${file} is not a private regular file`);
+      return yield* fail(
+        `${file} is not a private regular file (mode ${modeText(record.mode)}); fix: chmod 600 ${file}`
+      );
     }
 
-    return yield* fs
-      .readFileString(file)
-      .pipe(Effect.flatMap(Schema.decodeEffect(EnrollmentJson)));
+    return yield* fs.readFileString(file).pipe(
+      Effect.flatMap(Schema.decodeEffect(EnrollmentJson)),
+      Effect.mapError((failure) =>
+        fail(
+          `${file} is not a valid seat record (mode ${modeText(record.mode)}): ${reasonOf(failure)}; fix: restore it with t3-seat or move it aside`
+        )
+      )
+    );
   },
   Effect.mapError((failure) =>
     Schema.is(T3EnrollmentError)(failure)
@@ -363,6 +374,12 @@ export const standingOf = Effect.fn("T3.standingOf")(function* standingOf(
 
   return Standings.Unknown({ name });
 });
+
+const MINTING_WINDOW_MILLIS = 120_000;
+
+export const stillMinting = (standing: Standing, now: number) =>
+  Predicate.isTagged(standing, "Active") &&
+  now - Date.parse(standing.record.enrolledAt) < MINTING_WINDOW_MILLIS;
 
 export const deskOnRecord = (standing: Standing) =>
   Standings.$match(standing, {
@@ -528,7 +545,7 @@ const enrolLocked = <A, E, R>(
 
     return yield* withLock(
       path.join(folder, ".locks"),
-      "enrol",
+      `enrol-${derived.record.row}`,
       Effect.gen(function* underLock() {
         const record = derived.enrolled
           ? derived.record
@@ -567,12 +584,20 @@ export const enrolAndMint = Effect.fn("T3.enrolAndMint")(function* enrolAndMint(
   cwd: string,
   options?: MintOptions
 ) {
-  return yield* enrolLocked(thread, cwd, (record) =>
+  const mint = (record: EnrollmentValue) =>
     ensureIdentity(record.name, options?.parent, options?.requireExisting).pipe(
       Effect.mapError((failure) =>
         fail(`Could not mint ${record.name}: ${failure.reason}`)
       ),
       Effect.map((identity) => ({ identity, record }))
-    )
-  );
+    );
+
+  const derived = yield* deriveRecord(thread, cwd);
+
+  const held =
+    derived.enrolled && (yield* locateIdentitySecret(derived.record.name)).held;
+
+  return held
+    ? yield* mint(derived.record)
+    : yield* enrolLocked(thread, cwd, mint);
 }, Effect.mapError(enrolmentFailure));

@@ -133,6 +133,20 @@ const notDelivered = (failure: NotDelivered, ground: Ground): PromptInput =>
       tag: "T3LookupUnavailable",
       why: failure.reason,
     })),
+    Match.when("T3LookupRefused", () => ({
+      accepted: "a sender key and registration the mailbox accepts",
+      debug: `ratking doctor ${asFlag(ground)}`,
+      fix: `ratking doctor ${asFlag(ground)}; a retry will fail the same way until the key or registration is fixed`,
+      tag: "T3LookupRefused",
+      why: failure.reason,
+    })),
+    Match.when("T3SeatUnreadable", () => ({
+      accepted: "private, readable T3 seat records",
+      debug: "ls -l ~/.local/state/rats-nest/t3-seats",
+      fix: "apply the fix named in the reason to that seat file, then rerun; nothing was sent",
+      tag: "T3SeatUnreadable",
+      why: failure.reason,
+    })),
     Match.when("ReaderCannotRender", () => ({
       accepted:
         "a plain message, or a recipient whose reader renders this record type",
