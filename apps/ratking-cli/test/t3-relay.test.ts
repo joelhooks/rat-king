@@ -2,6 +2,7 @@ import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import { Directory } from "@rat-king/ratking-client/directory";
 import { secretName } from "@rat-king/ratking-client/name";
+import { SecretError, SecretStore } from "@rat-king/ratking-client/secrets";
 import type { EnrollmentValue } from "@rat-king/ratking-client/t3-enrollment";
 import {
   Arbitrary,
@@ -9,8 +10,10 @@ import {
   Console,
   Effect,
   FileSystem,
+  Redacted,
   Schema,
 } from "effect";
+import { HttpClient, HttpClientResponse } from "effect/http";
 import { expect } from "vitest";
 
 import { harness } from "../../../packages/pi-ratking/test/harness.ts";
@@ -30,13 +33,26 @@ const Slug = Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9]{0,10}$/u));
 const Document = Schema.fromJsonString(
   Schema.Struct({
     error: Schema.optionalKey(
-      Schema.Struct({ tag: Schema.String, why: Schema.String })
+      Schema.Struct({
+        fix: Schema.String,
+        tag: Schema.String,
+        why: Schema.String,
+      })
     ),
     key: Schema.optionalKey(Schema.Struct({ held: Schema.Boolean })),
     name: Schema.optionalKey(Schema.String),
     ok: Schema.Boolean,
   })
 );
+
+const WRITES = [
+  ".acquireLease",
+  ".renewLease",
+  ".releaseLease",
+  ".deliver",
+  ".ack",
+  ".send",
+];
 
 const exitCode = Effect.sync(() => {
   const { exitCode: code } = process;
@@ -68,15 +84,13 @@ const writeSeat = Effect.fn("Test.writeSeat")(function* writeSeat(
   yield* fs.writeFileString(
     `${folder}/${thread}.json`,
     JSON.stringify(record),
-    {
-      mode: 0o600,
-    }
+    { mode: 0o600 }
   );
 });
 
 const invoke = (
   wiring: ReturnType<typeof harness>,
-  env: Record<string, string>,
+  env: Readonly<Record<string, string>>,
   cwd: string,
   args: readonly string[]
 ) => {
@@ -91,17 +105,35 @@ const invoke = (
   );
 };
 
-const GuardMode = Schema.Literals(["none", "as-own", "as-desk", "env-desk"]);
+const pendingText = (name: string, count: number) =>
+  `🐀 T3 ${name} · ${count} unread held for this thread · read with: ratking inbox --hold`;
+
+const Command = Schema.Literals(["whoami", "inbox", "send", "reply", "ask"]);
+
+const argsFor = (command: typeof Command.Type, id: string) =>
+  ({
+    ask: ["ask", "--to", "peer", "--body", "q"],
+    inbox: ["inbox"],
+    reply: ["reply", "--only-sender", "--body", "r", id],
+    send: ["send", "--to", "peer", "--body", "s"],
+    whoami: ["whoami"],
+  })[command];
+
+const sends = (command: typeof Command.Type) =>
+  command === "send" || command === "reply" || command === "ask";
+
+const Refused = Schema.Literals(["as-desk", "env-desk"]);
 
 it.effect.prop(
-  "in a T3 thread ratking signs as the thread's own minted name and refuses --as or RATKING_NAME for a desk without touching its key",
+  "every command in a T3 thread refuses --as or RATKING_NAME for a desk, writing and minting nothing",
   [
     Arbitrary.schema(Hex),
     Arbitrary.schema(Tail),
     Arbitrary.schema(Slug),
-    Arbitrary.schema(GuardMode),
+    Arbitrary.schema(Command),
+    Arbitrary.schema(Refused),
   ],
-  ([hex, tail, slug, mode]) =>
+  ([hex, tail, slug, command, mode]) =>
     Effect.gen(function* guard() {
       const fs = yield* FileSystem.FileSystem;
       const home = yield* fs.makeTempDirectoryScoped();
@@ -109,6 +141,60 @@ it.effect.prop(
       const thread = `mcp:${hex}${tail}`;
       const own = `${slug}/t3-${hex}`;
       const desk = `${slug}/desk`;
+      const secrets = new Map<string, string>();
+      const mailbox = fakeMailbox([]);
+
+      const wiring = harness(
+        yield* fs.makeTempDirectoryScoped(),
+        mailbox.http,
+        [],
+        { secrets }
+      );
+
+      const base = { HOME: home, T3CODE_THREAD_ID: thread };
+
+      const env = mode === "env-desk" ? { ...base, RATKING_NAME: desk } : base;
+
+      const flags = mode === "as-desk" ? ["--as", desk] : [];
+
+      const out = yield* invoke(wiring, env, root, [
+        ...argsFor(command, "3n3k23fa"),
+        "--json",
+        ...flags,
+      ]);
+
+      const document = yield* Schema.decodeEffect(Document)(
+        out.stdout.join("\n")
+      );
+
+      expect(yield* exitCode).toBe(2);
+      expect(document.error?.why).toBe(signsAs(thread, own));
+      expect(secrets.size).toBe(0);
+      expect(yield* fs.exists(seats(home))).toBe(false);
+      expect(mailbox.sends).toHaveLength(0);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 20 }, timeout: 60_000 }
+);
+
+const Allowed = Schema.Literals(["none", "as-own", "env-own", "env-off"]);
+
+it.effect.prop(
+  "with no override, its own name or RATKING_NAME=off, only send, reply and ask enrol and mint the thread's name; other commands write nothing",
+  [
+    Arbitrary.schema(Hex),
+    Arbitrary.schema(Tail),
+    Arbitrary.schema(Slug),
+    Arbitrary.schema(Command),
+    Arbitrary.schema(Allowed),
+  ],
+  ([hex, tail, slug, command, mode]) =>
+    Effect.gen(function* allowed() {
+      const fs = yield* FileSystem.FileSystem;
+      const who = yield* people;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const root = yield* checkout(slug);
+      const thread = `mcp:${hex}${tail}`;
+      const own = `${slug}/t3-${hex}`;
       const secrets = new Map<string, string>();
 
       const wiring = harness(
@@ -118,58 +204,107 @@ it.effect.prop(
         { secrets }
       );
 
-      const flags = {
-        "as-desk": ["--as", desk],
-        "as-own": ["--as", own],
-        "env-desk": [],
-        none: [],
-      }[mode];
+      yield* Directory.use((directory) =>
+        directory.record("peer", who.peerDocument)
+      ).pipe(Effect.provide(wiring));
 
       const base = { HOME: home, T3CODE_THREAD_ID: thread };
 
-      const env = mode === "env-desk" ? { ...base, RATKING_NAME: desk } : base;
+      const env = {
+        "as-own": base,
+        "env-off": { ...base, RATKING_NAME: "off" },
+        "env-own": { ...base, RATKING_NAME: own },
+        none: base,
+      }[mode];
+
+      const flags = mode === "as-own" ? ["--as", own] : [];
 
       const out = yield* invoke(wiring, env, root, [
-        "whoami",
-        "--json",
+        ...argsFor(command, "3n3k23fa"),
         ...flags,
       ]);
 
-      const document = yield* Schema.decodeEffect(Document)(
-        out.stdout.join("\n")
+      yield* exitCode;
+
+      expect(out.stderr.join("\n")).not.toContain("signs as");
+      expect([...secrets.keys()]).toEqual(
+        sends(command) ? [secretName(own)] : []
       );
-
-      const code = yield* exitCode;
-
-      if (mode === "none" || mode === "as-own") {
-        expect(document).toMatchObject({
-          key: { held: true },
-          name: own,
-          ok: true,
-        });
-        expect([...secrets.keys()]).toEqual([secretName(own)]);
-
-        return;
-      }
-
-      expect(code).toBe(2);
-      expect(document.error?.why).toBe(signsAs(thread, own));
-      expect(secrets.size).toBe(0);
+      expect(yield* fs.exists(`${seats(home)}/${thread}.json`)).toBe(
+        sends(command)
+      );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  { arbitrary: { runs: 16 }, timeout: 60_000 }
+  { arbitrary: { runs: 24 }, timeout: 60_000 }
 );
 
+const failingStore = SecretStore.of({
+  add: () => Effect.fail(new SecretError({ reason: "store is read-only" })),
+  exists: () => Effect.succeed(false),
+  lease: () => Effect.succeed(Redacted.make("")),
+});
+
 it.effect.prop(
-  "every ratking call in a T3 thread prints its unread count and the hold command on stderr",
+  "a mint failure fails only the send and names its cause",
+  [Arbitrary.schema(Hex), Arbitrary.schema(Tail), Arbitrary.schema(Slug)],
+  ([hex, tail, slug]) =>
+    Effect.gen(function* mintFailure() {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const root = yield* checkout(slug);
+      const own = `${slug}/t3-${hex}`;
+      const mailbox = fakeMailbox([]);
+
+      const wiring = harness(
+        yield* fs.makeTempDirectoryScoped(),
+        mailbox.http,
+        [],
+        { secretStore: failingStore }
+      );
+
+      const env = { HOME: home, T3CODE_THREAD_ID: `${hex}${tail}` };
+
+      const sent = yield* invoke(wiring, env, root, [
+        "send",
+        "--to",
+        "peer",
+        "--body",
+        "x",
+        "--json",
+      ]);
+
+      expect(yield* exitCode).toBe(2);
+
+      const document = yield* Schema.decodeEffect(Document)(
+        sent.stdout.join("\n")
+      );
+
+      expect(document.error?.tag).toBe("NoIdentity");
+      expect(document.error?.why).toContain(`Could not mint ${own}`);
+      expect(document.error?.why).toContain("store is read-only");
+      expect(mailbox.sends).toHaveLength(0);
+
+      const whoami = yield* invoke(wiring, env, root, ["whoami", "--json"]);
+
+      expect(yield* exitCode).toBeUndefined();
+      expect(
+        yield* Schema.decodeEffect(Document)(whoami.stdout.join("\n"))
+      ).toMatchObject({ key: { held: false }, name: own, ok: true });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 6 }, timeout: 60_000 }
+);
+
+const State = Schema.Literals(["accepted", "delivered", "acked", "expired"]);
+
+it.effect.prop(
+  "plain inbox in a T3 thread prints exactly its unsettled count on stderr, acks nothing, and prints no count under --json",
   [
     Arbitrary.schema(Hex),
     Arbitrary.schema(Tail),
     Arbitrary.schema(Slug),
-    Arbitrary.schema(
-      Schema.Int.check(Schema.isBetween({ maximum: 4, minimum: 0 }))
-    ),
+    Arbitrary.schema(Schema.Array(State).check(Schema.isMaxLength(5))),
+    Arbitrary.schema(Schema.Boolean),
   ],
-  ([hex, tail, slug, count]) =>
+  ([hex, tail, slug, states, json]) =>
     Effect.gen(function* pending() {
       const fs = yield* FileSystem.FileSystem;
       const who = yield* people;
@@ -179,14 +314,75 @@ it.effect.prop(
       const tester = seeded(who).values().next().value ?? "";
       const secrets = new Map([[secretName(own), tester]]);
 
-      const mails = yield* Effect.forEach(
-        Array.from({ length: count }, (_, index) => index + 1),
-        (seq) => mail(who, seq, "accepted", { body: `held ${seq}` })
+      const mails = yield* Effect.all(
+        states.map((state, index) =>
+          mail(who, index + 1, state, { body: `held ${index}` })
+        )
       );
+
+      const mailbox = fakeMailbox(mails);
 
       const wiring = harness(
         yield* fs.makeTempDirectoryScoped(),
-        fakeMailbox(mails).http,
+        mailbox.http,
+        [],
+        { secrets }
+      );
+
+      yield* Directory.use((directory) =>
+        directory.record("peer", who.peerDocument)
+      ).pipe(Effect.provide(wiring));
+
+      const out = yield* invoke(
+        wiring,
+        { HOME: home, T3CODE_THREAD_ID: ` ${hex}${tail}\n` },
+        root,
+        json ? ["inbox", "--json"] : ["inbox"]
+      );
+
+      yield* exitCode;
+
+      const unsettled = states.filter(
+        (state) => state === "accepted" || state === "delivered"
+      ).length;
+
+      expect(out.stderr).toEqual(json ? [] : [pendingText(own, unsettled)]);
+      expect(
+        mailbox.calls.filter((call) =>
+          WRITES.some((write) => call.nsid.endsWith(write))
+        )
+      ).toEqual([]);
+      expect(mails.map((entry) => entry.state)).toEqual([...states]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 12 }, timeout: 60_000 }
+);
+
+const Sending = Schema.Literals(["send", "reply", "ask"]);
+
+it.effect.prop(
+  "send, reply and ask in a T3 thread each print the pending line, and none under --json",
+  [
+    Arbitrary.schema(Hex),
+    Arbitrary.schema(Tail),
+    Arbitrary.schema(Slug),
+    Arbitrary.schema(Sending),
+    Arbitrary.schema(Schema.Boolean),
+  ],
+  ([hex, tail, slug, command, json]) =>
+    Effect.gen(function* sendingLine() {
+      const fs = yield* FileSystem.FileSystem;
+      const who = yield* people;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const root = yield* checkout(slug);
+      const own = `${slug}/t3-${hex}`;
+      const tester = seeded(who).values().next().value ?? "";
+      const secrets = new Map([[secretName(own), tester]]);
+      const held = yield* mail(who, 1, "accepted", { body: "ask me" });
+      const mailbox = fakeMailbox([held]);
+
+      const wiring = harness(
+        yield* fs.makeTempDirectoryScoped(),
+        mailbox.http,
         [],
         { secrets }
       );
@@ -199,22 +395,47 @@ it.effect.prop(
         wiring,
         { HOME: home, T3CODE_THREAD_ID: `${hex}${tail}` },
         root,
-        ["inbox"]
+        [
+          ...argsFor(command, held.event.receipt.message.messageId),
+          ...(json ? ["--json"] : []),
+        ]
       );
 
-      yield* exitCode;
-
-      expect(out.stderr).toEqual([
-        `🐀 T3 ${own} · ${count} unread held for this thread · read with: ratking inbox --hold`,
-      ]);
+      expect(yield* exitCode).toBeUndefined();
+      expect(mailbox.sends).toHaveLength(1);
+      expect(out.stderr.filter((line) => line.startsWith("🐀 T3"))).toEqual(
+        json ? [] : [pendingText(own, 1)]
+      );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  { arbitrary: { runs: 10 }, timeout: 60_000 }
+  { arbitrary: { runs: 12 }, timeout: 60_000 }
 );
 
-const Standing = Schema.Literals(["gone", "never", "active"]);
+const Standing = Schema.Literals([
+  "gone",
+  "gone-no-desk",
+  "never",
+  "unavailable",
+  "active",
+]);
+
+const peerAnswers = (
+  inner: HttpClient.HttpClient,
+  status: number,
+  error: string
+) =>
+  HttpClient.make((request) =>
+    request.url.includes("getPeerDocument")
+      ? Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            Response.json({ error }, { status })
+          )
+        )
+      : inner.execute(request)
+  );
 
 it.effect.prop(
-  "a send to a T3 thread name that is gone or never enrolled is refused as T3Undeliverable, naming the desk; a live one sends",
+  "a send to a gone or never-minted T3 thread is refused naming its desk, with --to advice only when a desk is on record; a failed lookup is a retryable unavailable error; a live one sends",
   [
     Arbitrary.schema(Hex),
     Arbitrary.schema(Tail),
@@ -231,8 +452,7 @@ it.effect.prop(
       const desk = `${slug}/live-desk`;
       const mailbox = fakeMailbox([]);
 
-      const record: EnrollmentValue = {
-        desk,
+      const bare: EnrollmentValue = {
         enrolledAt: "2026-11-30T00:00:00.000Z",
         lane: "t3",
         name: target,
@@ -240,7 +460,9 @@ it.effect.prop(
         row: `t3-${hex}`,
       };
 
-      if (standing === "gone") {
+      const record = standing === "gone-no-desk" ? bare : { ...bare, desk };
+
+      if (standing === "gone" || standing === "gone-no-desk") {
         yield* writeSeat(`${seats(home)}/retired`, thread, record);
       }
 
@@ -248,12 +470,14 @@ it.effect.prop(
         yield* writeSeat(seats(home), thread, record);
       }
 
-      const wiring = harness(
-        yield* fs.makeTempDirectoryScoped(),
-        mailbox.http,
-        [],
-        { secrets: seeded(who) }
-      );
+      const http =
+        standing === "never"
+          ? peerAnswers(mailbox.http, 404, "DocumentNotFound")
+          : peerAnswers(mailbox.http, 503, "MailboxUnavailable");
+
+      const wiring = harness(yield* fs.makeTempDirectoryScoped(), http, [], {
+        secrets: seeded(who),
+      });
 
       if (standing === "active") {
         yield* Directory.use((directory) =>
@@ -285,13 +509,28 @@ it.effect.prop(
         return;
       }
 
+      expect(mailbox.sends).toHaveLength(0);
+
+      if (standing === "unavailable") {
+        expect(document.error?.tag).toBe("T3LookupUnavailable");
+        expect(document.error?.why).toContain(target);
+
+        return;
+      }
+
       expect(document.error?.tag).toBe("T3Undeliverable");
       expect(document.error?.why.startsWith(target)).toBe(true);
       expect(out.stderr.join("\n")).toContain(`T3Undeliverable: ${target}`);
-      expect(document.error?.why).toContain(
-        standing === "gone" ? `its desk is ${desk}` : "never had"
-      );
-      expect(mailbox.sends).toHaveLength(0);
+
+      if (standing === "gone") {
+        expect(document.error?.why).toContain(`its desk is ${desk}`);
+        expect(document.error?.fix).toContain(`--to ${desk}`);
+
+        return;
+      }
+
+      expect(document.error?.why).toContain("no desk is on record");
+      expect(document.error?.fix).not.toContain("--to");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  { arbitrary: { runs: 12 }, timeout: 60_000 }
+  { arbitrary: { runs: 20 }, timeout: 60_000 }
 );

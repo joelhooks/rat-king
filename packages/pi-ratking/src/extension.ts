@@ -638,6 +638,10 @@ export const collectFacts = (
       succeeds: naming.succeeds,
       successor: naming.successor,
       t3: Option.isSome(thread),
+      t3Thread: thread.pipe(
+        Option.map((id) => ({ cwd: process.cwd(), thread: id })),
+        Option.getOrUndefined
+      ),
       via: () =>
         `${Option.fromNullishOr(sessionName?.()).pipe(
           Option.filter((name) => name.trim() !== ""),

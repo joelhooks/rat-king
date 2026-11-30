@@ -1,8 +1,10 @@
 import { Settings } from "@rat-king/ratking-client/config";
-import { ensureIdentity } from "@rat-king/ratking-client/identity";
 import { canonicalName } from "@rat-king/ratking-client/name";
-import { Inbox } from "@rat-king/ratking-client/ratking";
-import { enrolThread } from "@rat-king/ratking-client/t3-enrollment";
+import { Inbox, NotDelivered } from "@rat-king/ratking-client/ratking";
+import {
+  deriveRecord,
+  enrolAndMint,
+} from "@rat-king/ratking-client/t3-enrollment";
 import { Config, Console, Context, Effect, Option } from "effect";
 
 import { Usage } from "./faults.ts";
@@ -14,32 +16,41 @@ export const Cwd = Context.Reference<string>("ratking-cli/Cwd", {
 });
 
 export const t3Thread = Config.option(Config.String("T3CODE_THREAD_ID")).pipe(
-  Effect.map(Option.filter((thread) => thread.trim() !== "")),
+  Effect.map(Option.map((thread) => thread.trim())),
+  Effect.map(Option.filter((thread) => thread !== "")),
   Effect.orElseSucceed(() => Option.none<string>())
 );
 
 const ratkingName = Config.option(Config.String("RATKING_NAME")).pipe(
+  Effect.map(Option.filter((name) => name !== "off")),
   Effect.orElseSucceed(() => Option.none<string>())
 );
 
 export const signsAs = (thread: string, name: string) =>
   `T3 thread ${thread} signs as ${name}; desk keys stay with the desk`;
 
-export const threadSigner = Effect.fn("RatkingCli.threadSigner")(
-  function* threadSigner(thread: string, as: Option.Option<string>) {
-    const settings = yield* Settings;
+const unnamed = (thread: string, reason: string) =>
+  new Usage({
+    accepted:
+      "a T3 thread run from its project's git checkout, named <project>/t3-<8 hex>",
+    fix: `run ratking from the thread's project checkout, or ask the desk to enrol thread ${thread}`,
+    reason,
+  });
 
-    const record = yield* enrolThread(thread, yield* Cwd).pipe(
-      Effect.mapError(
-        (error) =>
-          new Usage({
-            accepted:
-              "a T3 thread whose project gives it a name of the form <project>/t3-<8 hex>",
-            fix: `run ratking from the thread's project checkout, or ask the desk to enrol thread ${thread}`,
-            reason: error.reason,
-          })
-      )
+export const threadSigner = Effect.fn("RatkingCli.threadSigner")(
+  function* threadSigner(
+    thread: string,
+    as: Option.Option<string>,
+    sends: boolean
+  ) {
+    const settings = yield* Settings;
+    const cwd = yield* Cwd;
+
+    const derived = yield* deriveRecord(thread, cwd).pipe(
+      Effect.mapError((error) => unnamed(thread, error.reason))
     );
+
+    const own = derived.record.name;
 
     const asked = [
       ["--as", as],
@@ -49,34 +60,34 @@ export const threadSigner = Effect.fn("RatkingCli.threadSigner")(
     for (const [source, other] of asked) {
       if (
         Option.isSome(other) &&
-        canonicalName(settings.reserved, other.value) !== record.name
+        canonicalName(settings.reserved, other.value) !== own
       ) {
         return yield* new Usage({
-          accepted: `no --as and no RATKING_NAME, or exactly ${record.name}`,
-          fix: `drop ${source}; ratking signs as ${record.name} in this thread`,
-          reason: signsAs(thread, record.name),
+          accepted: `no --as and no RATKING_NAME, or exactly ${own}`,
+          fix: `drop ${source}; ratking signs as ${own} in this thread`,
+          reason: signsAs(derived.thread, own),
         });
       }
     }
 
-    yield* ensureIdentity(record.name).pipe(
+    if (!sends) {
+      return own;
+    }
+
+    const minted = yield* enrolAndMint(thread, cwd).pipe(
       Effect.mapError(
         (error) =>
-          new Usage({
-            accepted: `a key for ${record.name} minted on this machine`,
-            fix: "ratking doctor",
-            reason: `Could not mint ${record.name}: ${error.reason}`,
-          })
+          new NotDelivered({ code: "NoIdentity", reason: error.reason })
       )
     );
 
-    return record.name;
+    return minted.record.name;
   }
 );
 
-export const pendingLine = (name: string) =>
+export const pendingLine = (name: string, json: boolean) =>
   Effect.gen(function* printPending() {
-    if (Option.isNone(yield* t3Thread)) {
+    if (json || Option.isNone(yield* t3Thread)) {
       return;
     }
 
@@ -87,4 +98,4 @@ export const pendingLine = (name: string) =>
     yield* Console.error(
       `🐀 T3 ${name} · ${count} unread held for this thread · read with: ${HOLD_COMMAND}`
     );
-  }).pipe(Effect.timeout("3 seconds"), Effect.ignore);
+  }).pipe(Effect.timeout("1 second"), Effect.ignore);

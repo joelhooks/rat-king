@@ -1,17 +1,23 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
+import { secretName } from "@rat-king/ratking-client/name";
+import { RatKing, ReaderState } from "@rat-king/ratking-client/ratking";
 import {
   Arbitrary,
   ConfigProvider,
   Effect,
   FileSystem,
+  Layer,
   Option,
+  Schedule,
   Schema,
 } from "effect";
+import { HttpClient, HttpClientResponse } from "effect/http";
 import { expect } from "vitest";
 
 import { collectFacts } from "../src/extension.ts";
 import type { NameEntryValue } from "../src/name.ts";
+import { harness } from "./harness.ts";
 
 const Row = Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9]{0,31}$/u));
 
@@ -89,14 +95,32 @@ it.effect.prop(
   { arbitrary: { runs: 25 } }
 );
 
-it.effect.prop(
-  "an unenrolled T3 Pi thread is enrolled on demand under its own t3- name instead of staying nameless",
+const quietMailbox = HttpClient.make((request) =>
+  Effect.sync(() =>
+    HttpClientResponse.fromWeb(
+      request,
+      request.url.includes("mailbox.list")
+        ? Response.json({ events: [], throughSeq: 0 })
+        : Response.json({ error: "MailboxUnavailable" }, { status: 503 })
+    )
+  )
+);
+
+it.live.prop(
+  "an unenrolled T3 Pi thread derives its own t3- name without writing, then its reader enrols and mints that name through the shared function and claims it",
   [Arbitrary.schema(Schema.String.check(Schema.isUUID(4)))],
   ([id]) =>
     Effect.gen(function* proof() {
       const fs = yield* FileSystem.FileSystem;
       const home = yield* fs.makeTempDirectoryScoped();
       const row = `t3-${id.slice(0, 8).toLowerCase()}`;
+      const record = `${home}/.local/state/rats-nest/t3-seats/mcp:${id}.json`;
+
+      const config = ConfigProvider.layer(
+        ConfigProvider.fromEnv({
+          env: { HOME: home, T3CODE_THREAD_ID: `mcp:${id}` },
+        })
+      );
 
       const facts = yield* collectFacts(
         "fresh",
@@ -105,25 +129,53 @@ it.effect.prop(
         [],
         undefined,
         "rpc"
-      ).pipe(
+      ).pipe(Effect.provide(config));
+
+      const name = Option.getOrThrow(facts.env);
+
+      expect(facts.nameless).toBe(false);
+      expect(name.endsWith(`/${row}`)).toBe(true);
+      expect(facts.t3Thread?.thread).toBe(`mcp:${id}`);
+      expect(yield* fs.exists(record)).toBe(false);
+
+      const secrets = new Map<string, string>();
+
+      yield* Effect.gen(function* reader() {
+        const ratking = yield* RatKing;
+
+        yield* ratking.run(facts, () => Effect.void);
+
+        const claimed = yield* ratking.status.pipe(
+          Effect.map((status) => status.reader),
+          Effect.filterOrFail(
+            (state) =>
+              (ReaderState.$is("Acquiring")(state) ||
+                ReaderState.$is("Live")(state) ||
+                ReaderState.$is("Retrying")(state)) &&
+              secrets.has(secretName(name))
+          ),
+          Effect.retry(
+            Schedule.spaced("20 millis").pipe(
+              Schedule.while(({ attempt }) => attempt < 250)
+            )
+          )
+        );
+
+        expect(JSON.stringify(claimed)).toContain(name);
+      }).pipe(
         Effect.provide(
-          ConfigProvider.layer(
-            ConfigProvider.fromEnv({
-              env: { HOME: home, T3CODE_THREAD_ID: `mcp:${id}` },
-            })
+          Layer.merge(
+            harness(yield* fs.makeTempDirectoryScoped(), quietMailbox, [], {
+              secrets,
+            }),
+            config
           )
         )
       );
 
-      expect(facts.nameless).toBe(false);
-      expect(Option.getOrThrow(facts.env).endsWith(`/${row}`)).toBe(true);
-      expect(
-        yield* fs.exists(
-          `${home}/.local/state/rats-nest/t3-seats/mcp:${id}.json`
-        )
-      ).toBe(true);
+      expect(yield* fs.exists(record)).toBe(true);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  { arbitrary: { runs: 10 } }
+  { arbitrary: { runs: 4 }, timeout: 60_000 }
 );
 
 it.effect.prop(

@@ -10,6 +10,9 @@ import {
   Schema,
 } from "effect";
 
+import { reasonOf } from "./errors.ts";
+import { ensureIdentity } from "./identity.ts";
+import { withLock } from "./lock.ts";
 import { AgentName } from "./name.ts";
 
 export class T3EnrollmentError extends Schema.TaggedError<T3EnrollmentError>()(
@@ -56,7 +59,7 @@ const fail = (reason: string) => new T3EnrollmentError({ reason });
 const privateMode = (mode: number) => (mode & 0o077) === 0;
 
 export const threadRow = (thread: string) => {
-  const hex = /^[0-9a-f]{8}/iu.exec(thread.replace(/^mcp:/u, ""));
+  const hex = /^[0-9a-f]{8}/iu.exec(thread.trim().replace(/^mcp:/u, ""));
 
   return hex === null
     ? Option.none<string>()
@@ -64,7 +67,7 @@ export const threadRow = (thread: string) => {
 };
 
 export const isThreadName = (name: string) =>
-  name.slice(name.lastIndexOf("/") + 1).startsWith("t3-");
+  /^t3-[0-9a-f]{8}$/u.test(name.slice(name.lastIndexOf("/") + 1));
 
 export const projectSlug = (text: string) =>
   text
@@ -94,25 +97,74 @@ export const seatsFolder = Effect.gen(function* seatsFolder() {
   return path.join(home, ".local/state/rats-nest/t3-seats");
 });
 
-const gitRoot = Effect.fn("T3.gitRoot")(function* gitRoot(cwd: string) {
+const present = (file: string) =>
+  Effect.gen(function* lstatPresent() {
+    const fs = yield* FileSystem.FileSystem;
+
+    return yield* fs.lstat(file).pipe(
+      Effect.as(true),
+      Effect.orElseSucceed(() => false)
+    );
+  });
+
+const commonRoot = Effect.fn("T3.commonRoot")(function* commonRoot(
+  marker: string
+) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const info = yield* fs.stat(marker);
+
+  if (info.type === "Directory") {
+    return path.dirname(marker);
+  }
+
+  const pointer = /^gitdir:\s*(?<target>.+)$/mu.exec(
+    yield* fs.readFileString(marker)
+  )?.groups?.target;
+
+  if (pointer === undefined) {
+    return yield* fail(`${marker} is not a git directory or gitdir pointer`);
+  }
+
+  const gitdir = path.resolve(path.dirname(marker), pointer.trim());
+
+  const common = yield* fs.readFileString(path.join(gitdir, "commondir")).pipe(
+    Effect.map((text) => path.resolve(gitdir, text.trim())),
+    Effect.orElseSucceed(() => gitdir)
+  );
+
+  return path.dirname(common);
+});
+
+export const repoRoot = Effect.fn("T3.repoRoot")(function* repoRoot(
+  cwd: string
+) {
+  const path = yield* Path.Path;
+  const home = path.resolve(yield* Config.String("HOME"));
 
   let current = path.resolve(cwd);
 
   for (;;) {
-    const found = yield* fs
-      .exists(path.join(current, ".git"))
-      .pipe(Effect.orElseSucceed(() => false));
+    const marker = path.join(current, ".git");
 
-    if (found) {
-      return Option.some(current);
+    if (yield* present(marker)) {
+      const root = yield* commonRoot(marker);
+
+      if (path.resolve(root) === home) {
+        return yield* fail(
+          `${cwd} resolves to a git repo rooted at $HOME; run ratking from the thread's project checkout`
+        );
+      }
+
+      return root;
     }
 
     const parent = path.dirname(current);
 
     if (parent === current) {
-      return Option.none<string>();
+      return yield* fail(
+        `${cwd} is not inside a git repo; run ratking from the thread's project checkout`
+      );
     }
 
     current = parent;
@@ -124,8 +176,7 @@ export const projectOf = Effect.fn("T3.projectOf")(function* projectOf(
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-
-  const root = Option.getOrElse(yield* gitRoot(cwd), () => path.resolve(cwd));
+  const root = yield* repoRoot(cwd);
 
   const muster = yield* fs
     .readFileString(path.join(root, ".brain/data/muster/project.json"))
@@ -170,18 +221,10 @@ const readRecord = Effect.fn("T3.readRecord")(
   Effect.orElseSucceed(() => Option.none<EnrollmentValue>())
 );
 
-const present = (file: string) =>
-  Effect.gen(function* lstatPresent() {
-    const fs = yield* FileSystem.FileSystem;
-
-    return yield* fs.lstat(file).pipe(
-      Effect.as(true),
-      Effect.orElseSucceed(() => false)
-    );
-  });
-
 export const enrolledRecord = Effect.fn("T3.enrolledRecord")(
-  function* enrolledRecord(thread: string) {
+  function* enrolledRecord(raw: string) {
+    const thread = raw.trim();
+
     if (!Schema.is(ThreadId)(thread)) {
       return Option.none<EnrollmentValue>();
     }
@@ -223,7 +266,7 @@ const recordsIn = Effect.fn("T3.recordsIn")(function* recordsIn(
 });
 
 export type Standing = Data.TaggedEnum<{
-  Active: { readonly record: EnrollmentValue };
+  Active: { readonly record: EnrollmentValue; readonly thread: string };
   Gone: { readonly record: EnrollmentValue; readonly thread: string };
   Unknown: { readonly name: string };
 }>;
@@ -238,7 +281,7 @@ export const standingOf = Effect.fn("T3.standingOf")(
     const live = active.find((entry) => entry.record.name === name);
 
     if (live !== undefined) {
-      return Standings.Active({ record: live.record });
+      return Standings.Active({ record: live.record, thread: live.thread });
     }
 
     const retired = yield* recordsIn(path.join(folder, "retired"));
@@ -253,13 +296,26 @@ export const standingOf = Effect.fn("T3.standingOf")(
   Effect.orElseSucceed(() => Standings.Unknown({ name: "" }))
 );
 
+export const deskOnRecord = (standing: Standing) =>
+  Standings.$match(standing, {
+    Active: (found) => Option.fromNullishOr(found.record.desk),
+    Gone: (found) => Option.fromNullishOr(found.record.desk),
+    Unknown: () => Option.none<string>(),
+  });
+
+const deskClause = (standing: Standing) =>
+  Option.match(deskOnRecord(standing), {
+    onNone: () => "no desk is on record",
+    onSome: (desk) => `its desk is ${desk}`,
+  });
+
 export const undeliverableReason = (name: string, standing: Standing) =>
   Standings.$match(standing, {
     Active: () => `${name} has a live T3 enrollment`,
     Gone: (gone) =>
-      `T3Undeliverable: ${name} belongs to T3 thread ${gone.thread}, which is gone (its enrollment is retired); its desk is ${gone.record.desk ?? "not on record"}`,
+      `T3Undeliverable: ${name} belongs to T3 thread ${gone.thread}, which is gone (its enrollment is retired); ${deskClause(standing)}`,
     Unknown: () =>
-      `T3Undeliverable: ${name} has never had a T3 enrollment or a reader; its desk is not on record, so ask the ${name.split("/")[0] ?? name} project desk`,
+      `T3Undeliverable: ${name} has never had a T3 enrollment or a reader; ${deskClause(standing)}`,
   });
 
 const privateFolder = Effect.fn("T3.privateFolder")(function* privateFolder(
@@ -283,9 +339,10 @@ const privateFolder = Effect.fn("T3.privateFolder")(function* privateFolder(
   return folder;
 });
 
-export const enrolThread = Effect.fn("T3.enrolThread")(
-  function* enrolThread(thread: string, cwd: string) {
-    const invalid = `${thread} is not a valid T3 thread id`;
+export const deriveRecord = Effect.fn("T3.deriveRecord")(
+  function* deriveRecord(raw: string, cwd: string) {
+    const thread = raw.trim();
+    const invalid = `${raw} is not a valid T3 thread id`;
 
     if (!Schema.is(ThreadId)(thread)) {
       return yield* fail(invalid);
@@ -294,7 +351,7 @@ export const enrolThread = Effect.fn("T3.enrolThread")(
     const existing = yield* enrolledRecord(thread);
 
     if (Option.isSome(existing)) {
-      return existing.value;
+      return { enrolled: true, record: existing.value, thread };
     }
 
     const row = threadRow(thread);
@@ -314,33 +371,6 @@ export const enrolThread = Effect.fn("T3.enrolThread")(
       return yield* fail(unnamed);
     }
 
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const folder = yield* seatsFolder;
-    const file = path.join(folder, `${thread}.json`);
-
-    yield* privateFolder(folder);
-
-    if (yield* present(path.join(folder, "retired", `${thread}.json`))) {
-      return yield* fail(
-        `T3 thread ${thread} is retired; a retired thread is never re-enrolled`
-      );
-    }
-
-    if (yield* present(file)) {
-      return yield* fail(
-        `${file} exists but is not a valid private enrollment; inspect it before retrying`
-      );
-    }
-
-    const standing = yield* standingOf(name);
-
-    if (!Predicate.isTagged(standing, "Unknown")) {
-      return yield* fail(
-        `${name} already belongs to another T3 thread; not sharing a name`
-      );
-    }
-
     const record: EnrollmentValue = {
       ...Option.match(project.desk, {
         onNone: () => ({}),
@@ -353,17 +383,7 @@ export const enrolThread = Effect.fn("T3.enrolThread")(
       row: row.value,
     };
 
-    const temp = `${file}.${process.pid}.tmp`;
-
-    yield* fs.writeFileString(
-      temp,
-      yield* Schema.encodeEffect(EnrollmentJson)(record),
-      { flag: "wx", mode: 0o600 }
-    );
-    yield* fs.chmod(temp, 0o600);
-    yield* fs.rename(temp, file);
-
-    return record;
+    return { enrolled: false, record, thread };
   },
   Effect.mapError((failure) =>
     Schema.is(T3EnrollmentError)(failure)
@@ -371,3 +391,95 @@ export const enrolThread = Effect.fn("T3.enrolThread")(
       : fail(`T3 enrollment failed: ${failure.message}`)
   )
 );
+
+const claim = Effect.fn("T3.claim")(function* claim(
+  thread: string,
+  record: EnrollmentValue
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const folder = yield* seatsFolder;
+  const file = path.join(folder, `${thread}.json`);
+  const again = yield* enrolledRecord(thread);
+
+  if (Option.isSome(again)) {
+    return again.value;
+  }
+
+  if (yield* present(path.join(folder, "retired", `${thread}.json`))) {
+    return yield* fail(
+      `T3 thread ${thread} is retired; a retired thread is never re-enrolled`
+    );
+  }
+
+  if (yield* present(file)) {
+    return yield* fail(
+      `${file} exists but is not a valid private enrollment; inspect it before retrying`
+    );
+  }
+
+  const standing = yield* standingOf(record.name);
+
+  if (Predicate.isTagged(standing, "Gone")) {
+    return yield* fail(
+      `${record.name} is taken: a retired thread held this name; not reusing it`
+    );
+  }
+
+  if (Predicate.isTagged(standing, "Active")) {
+    return yield* fail(
+      `${record.name} already belongs to another T3 thread; not sharing a name`
+    );
+  }
+
+  const temp = `${file}.${process.pid}.tmp`;
+
+  yield* fs.writeFileString(
+    temp,
+    yield* Schema.encodeEffect(EnrollmentJson)(record),
+    { flag: "wx", mode: 0o600 }
+  );
+  yield* fs.chmod(temp, 0o600);
+  yield* fs.rename(temp, file);
+
+  return record;
+});
+
+export const enrolThread = Effect.fn("T3.enrolThread")(
+  function* enrolThread(raw: string, cwd: string) {
+    const derived = yield* deriveRecord(raw, cwd);
+
+    if (derived.enrolled) {
+      return derived.record;
+    }
+
+    const path = yield* Path.Path;
+    const folder = yield* privateFolder(yield* seatsFolder);
+
+    return yield* withLock(
+      path.join(folder, ".locks"),
+      "enrol",
+      claim(derived.thread, derived.record)
+    );
+  },
+  Effect.mapError((failure) =>
+    Schema.is(T3EnrollmentError)(failure)
+      ? failure
+      : fail(`T3 enrollment failed: ${reasonOf(failure)}`)
+  )
+);
+
+export const enrolAndMint = Effect.fn("T3.enrolAndMint")(function* enrolAndMint(
+  thread: string,
+  cwd: string
+) {
+  const record = yield* enrolThread(thread, cwd);
+
+  const identity = yield* ensureIdentity(record.name).pipe(
+    Effect.mapError((failure) =>
+      fail(`Could not mint ${record.name}: ${failure.reason}`)
+    )
+  );
+
+  return { identity, record };
+});

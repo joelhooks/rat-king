@@ -21,7 +21,7 @@ import { withField } from "./output.ts";
 import type { Report } from "./output.ts";
 import { pendingLines, recipientsOf, sentLine, short } from "./render.ts";
 import { recordSent } from "./sent.ts";
-import { commonFlags, named, toggle } from "./session.ts";
+import { commonFlags, named, sending, toggle } from "./session.ts";
 
 const ASK_WINDOW = "10 minutes";
 
@@ -107,7 +107,7 @@ export const sendCommand = Command.make(
     type: Flag.String("type").pipe(Flag.optional),
   },
   (args) =>
-    named("send", args, (me) =>
+    sending("send", args, (me) =>
       Effect.gen(function* send() {
         const ratking = yield* RatKing;
 
@@ -223,7 +223,7 @@ export const askCommand = Command.make(
     wait: toggle("wait"),
   },
   (args) =>
-    named(
+    sending(
       "ask",
       args,
       (me) =>
@@ -314,7 +314,7 @@ export const replyCommand = Command.make(
     to: Flag.String("to").pipe(Flag.optional),
   },
   (args) =>
-    named("reply", args, (me) =>
+    sending("reply", args, (me) =>
       Effect.gen(function* reply() {
         const ratking = yield* RatKing;
 

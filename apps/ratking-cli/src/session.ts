@@ -50,11 +50,11 @@ export interface Common {
 }
 
 export const resolveName = Effect.fn("RatkingCli.resolveName")(
-  function* resolveName(as: Option.Option<string>) {
+  function* resolveName(as: Option.Option<string>, sends: boolean) {
     const thread = yield* t3Thread;
 
     if (Option.isSome(thread)) {
-      return yield* threadSigner(thread.value, as);
+      return yield* threadSigner(thread.value, as, sends);
     }
 
     if (Option.isSome(as)) {
@@ -111,20 +111,37 @@ export const conclude = (
     })
   );
 
-export const named = (
+const attachedAs = (
   command: string,
   common: Common,
   body: (me: Attached) => Effect.Effect<Report, Fault, ClientServices>,
-  duration: Duration.Input = Deadline.OPERATION_MS
+  duration: Duration.Input,
+  sends: boolean
 ) =>
   conclude(
     command,
     common,
     Effect.gen(function* attachedName() {
       const inbox = yield* Inbox;
-      const me = yield* inbox.attach(yield* resolveName(common.as));
+      const me = yield* inbox.attach(yield* resolveName(common.as, sends));
 
-      return yield* body(me).pipe(Effect.ensuring(pendingLine(me.name)));
+      return yield* body(me).pipe(
+        Effect.ensuring(pendingLine(me.name, common.json))
+      );
     }),
     duration
   );
+
+export const named = (
+  command: string,
+  common: Common,
+  body: (me: Attached) => Effect.Effect<Report, Fault, ClientServices>,
+  duration: Duration.Input = Deadline.OPERATION_MS
+) => attachedAs(command, common, body, duration, false);
+
+export const sending = (
+  command: string,
+  common: Common,
+  body: (me: Attached) => Effect.Effect<Report, Fault, ClientServices>,
+  duration: Duration.Input = Deadline.OPERATION_MS
+) => attachedAs(command, common, body, duration, true);

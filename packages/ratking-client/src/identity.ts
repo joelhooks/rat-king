@@ -58,6 +58,9 @@ export interface SessionFacts {
   readonly via?: () => string;
   readonly reads?: boolean;
   readonly successor?: boolean;
+  readonly t3Thread?:
+    | { readonly thread: string; readonly cwd: string }
+    | undefined;
   readonly succeeds?: string | undefined;
   readonly owner?: Option.Option<string>;
   readonly restartGate?: string | undefined;

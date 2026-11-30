@@ -117,12 +117,21 @@ const notDelivered = (failure: NotDelivered, ground: Ground): PromptInput =>
       why: failure.reason,
     })),
     Match.when("T3Undeliverable", () => ({
-      accepted:
-        "a T3 thread name with a live enrollment on this host, or the desk named in the reason",
+      accepted: "a T3 thread name with a live enrollment on this host",
       debug: `ratking resolve ${ground.to ?? "<name>"}`,
-      fix: `ratking send ${asFlag(ground)} --to <the desk named above> --summary "..." --body "..."`,
+      fix:
+        failure.desk === undefined
+          ? "none: nothing on record says who owns this thread"
+          : `ratking send ${asFlag(ground)} --to ${failure.desk} --summary "..." --body "..."`,
       tag: "T3Undeliverable",
       why: failure.reason.replace(/^T3Undeliverable: /u, ""),
+    })),
+    Match.when("T3LookupUnavailable", () => ({
+      accepted: "a recipient lookup that reaches the mailbox",
+      debug: `ratking doctor ${asFlag(ground)}`,
+      fix: "rerun the same command; nothing was sent, so a retry is safe",
+      tag: "T3LookupUnavailable",
+      why: failure.reason,
     })),
     Match.when("ReaderCannotRender", () => ({
       accepted:
