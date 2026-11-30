@@ -15,6 +15,7 @@ import {
   SecretSourceMode,
 } from "../../packages/ratking-client/src/systemd-credentials.ts";
 import { AlarmSettings } from "./alarm-config.ts";
+import { WeeklyRestoreDrill } from "./restore-drill-units.ts";
 import { ShipAttempt, ShipSettings } from "./ship-config.ts";
 
 const Text = Schema.NonEmptyString;
@@ -104,13 +105,16 @@ export const StageConfig = Schema.Struct({
         Schema.isPattern(/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/u)
       ),
       celld: Text,
+      isolationScope: Schema.optionalKey(Schema.Literals(["system", "user"])),
       knownDid: Text,
       knownName: Text,
       messageDid: Text,
       node: Text,
       receipts: Text,
       scratchParent: Text,
+      volumeMax: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThan(0))),
       weed: Text,
+      weekly: Schema.optionalKey(WeeklyRestoreDrill),
     })
   ),
   runtime: RuntimeConfig,
@@ -289,6 +293,14 @@ export const stageProvider = Effect.fn("Nest.stageProvider")(
       RAT_KING_OPERATOR_DIDS: JSON.stringify(
         config.runtime.RAT_KING_OPERATOR_DIDS
       ),
+      RAT_KING_RESTORE_DRILL_WEEKLY:
+        config.restoreDrill?.weekly === undefined
+          ? undefined
+          : JSON.stringify({
+              ...config.restoreDrill.weekly,
+              node: config.restoreDrill.node,
+              receipts: config.restoreDrill.receipts,
+            }),
       RAT_KING_SHIP_ATTEMPT:
         config.shipAttempt === undefined
           ? undefined

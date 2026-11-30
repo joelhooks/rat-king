@@ -41,6 +41,7 @@ import { HealthOutputJson, summarize } from "./health.ts";
 import { maintenanceCommand } from "./maintenance-command.ts";
 import { mintHost } from "./mint-host.ts";
 import { opsDigest, opsHealth, opsMailboxHealth } from "./ops-read.ts";
+import { scheduledRestoreDrill } from "./restore-drill.ts";
 import { restoreDrill } from "./restore.ts";
 import { sealCommand, sealedSendCommand } from "./seal.ts";
 import { sendCommand } from "./send.ts";
@@ -339,6 +340,10 @@ const program = Effect.gen(function* launcher() {
 });
 
 const scriptCommand = () => {
+  if (process.argv[2] === "restore-drill-weekly") {
+    return scheduledRestoreDrill(process.argv[3]);
+  }
+
   if (process.argv[2] === "ship-build") {
     return Effect.tryPromise({
       catch: () =>

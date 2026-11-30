@@ -35,6 +35,10 @@ import {
 import type { Cover } from "./alarm-maintenance.ts";
 import { readerRecovering } from "./alarm-reader-windows.ts";
 import { RecallCanaryFact, recallCanaryReading } from "./alarm-recall.ts";
+import {
+  RestoreDrillFact,
+  restoreDrillReading,
+} from "./alarm-restore-drill.ts";
 import { mailReadings, rememberMailTargets } from "./alarm-stranded.ts";
 import { WakeSighting, WakeTarget } from "./alarm-wakes.ts";
 import { Sha, ShipReceipt } from "./ship-config.ts";
@@ -179,6 +183,7 @@ export const AlarmFacts = Schema.Struct({
   ),
   receipts: Schema.Array(ShipReceipt),
   receiptsKnown: Schema.Boolean,
+  restoreDrill: Schema.optionalKey(RestoreDrillFact),
   sessionsBackup: Schema.optionalKey(
     Schema.Union([Schema.Literal("off"), Schema.NullOr(SessionsBackupFact)])
   ),
@@ -841,6 +846,7 @@ export const observeAlarms = (
   const disabled = facts.alarmSources;
 
   const readings: typeof Readings.Type = {
+    "backup.restore-drill": restoreDrillReading(facts.restoreDrill, now),
     "backup.sessions-index": sessionsBackupReading(facts.sessionsBackup, now),
     "cache.rewrites": cacheReading(facts, now),
     "celld.down": downReading(facts, sources, now),

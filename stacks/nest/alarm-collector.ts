@@ -1,9 +1,12 @@
+import { NodeCrypto, NodeServices } from "@effect/platform-node";
+import { AuthProvidersLive } from "alchemy/Auth/Registry";
 import {
   Clock,
   DateTime,
   Effect,
   Exit,
   FileSystem,
+  Layer,
   Option,
   Result,
   Schema,
@@ -20,6 +23,7 @@ import { collectInstanceHealth } from "./alarm-instances.ts";
 import { readMaintenance } from "./alarm-maintenance.ts";
 import type { ReaderWindowFacts } from "./alarm-reader-windows.ts";
 import { collectRecallCanary } from "./alarm-recall.ts";
+import { observeRestoreDrill } from "./alarm-restore-drill.ts";
 import type { DeployMarker, WindowReceipt } from "./alarm-sources.ts";
 import { AlarmFacts, CacheBreach, sightReaders } from "./alarm-sources.ts";
 import type { WakeSighting, WakeTarget } from "./alarm-wakes.ts";
@@ -27,6 +31,7 @@ import { collectComms, commsSources } from "./comms.ts";
 import { configDoctor } from "./config-doctor.ts";
 import { FleetDigest } from "./digest-config.ts";
 import type { HealthDigest } from "./health.ts";
+import { connection } from "./nest-connection.ts";
 import { ShipReceipt } from "./ship-config.ts";
 import { FleetError } from "./stage-config.ts";
 import type { StageConfigValue } from "./stage-config.ts";
@@ -322,6 +327,21 @@ const doctorEvidence = (
         onSome: (reading) => reading.reasons,
       });
 
+const collectLiveRestoreDrill = (path: string) =>
+  observeRestoreDrill(
+    path,
+    connection.pipe(
+      Layer.provide(
+        Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, AuthProvidersLive)
+      )
+    )
+  );
+
+const collectConfiguredRestoreDrill = (
+  path: string | undefined,
+  collect = collectLiveRestoreDrill
+) => (path === undefined ? Effect.succeed("off" as const) : collect(path));
+
 export const collectAlarmFacts = Effect.fn("Alarm.collect")(
   function* collectAlarmFacts<E, R, E2, R2, R3 = never, E4 = never, R4 = never>(
     config: StageConfigValue,
@@ -343,6 +363,7 @@ export const collectAlarmFacts = Effect.fn("Alarm.collect")(
       readonly comms: typeof collectComms;
       readonly doctor: typeof configDoctor;
       readonly liveness?: Effect.Effect<number, FleetError>;
+      readonly restoreDrill?: typeof collectLiveRestoreDrill;
     } = collectorPorts
   ) {
     if (config.alarm === undefined || config.ship === undefined) {
@@ -436,6 +457,10 @@ export const collectAlarmFacts = Effect.fn("Alarm.collect")(
         receipts: optionalMeasurement(sources.receipts, () =>
           readShipReceipts(fs, ship.receipts)
         ),
+        restoreDrill: collectConfiguredRestoreDrill(
+          config.alarm.restoreDrillReceipt,
+          ports.restoreDrill
+        ),
         sessionsBackup:
           config.alarm.sessionsBackup === undefined
             ? Effect.succeed("off" as const)
@@ -494,6 +519,7 @@ export const collectAlarmFacts = Effect.fn("Alarm.collect")(
       recallCanary: observations.recallCanary,
       receipts: Option.getOrElse(observations.receipts, () => []),
       receiptsKnown: Option.isSome(observations.receipts),
+      restoreDrill: observations.restoreDrill,
       sessionsBackup: observations.sessionsBackup,
       slots: healthy?.storage.slots ?? null,
       stopMemory: stopMemoryOf(healthy),

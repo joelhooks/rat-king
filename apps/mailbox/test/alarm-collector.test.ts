@@ -6,16 +6,82 @@ import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
 import { collectAlarmFacts } from "../../../stacks/nest/alarm-collector.ts";
-import { LaunchdAlarmSettings } from "../../../stacks/nest/alarm-config.ts";
+import {
+  alarmKeys,
+  LaunchdAlarmSettings,
+} from "../../../stacks/nest/alarm-config.ts";
 import { advanceAlarm } from "../../../stacks/nest/alarm-machine.ts";
+import { collectRestoreDrill } from "../../../stacks/nest/alarm-restore-drill.ts";
 import {
   emptySources,
   observeAlarms,
 } from "../../../stacks/nest/alarm-sources.ts";
+import { alarmRecipients } from "../../../stacks/nest/alarm.ts";
 import { Counts } from "../../../stacks/nest/comms.ts";
 import { Digest } from "../../../stacks/nest/health.ts";
 import { ShipSettings } from "../../../stacks/nest/ship-config.ts";
 import { FleetError, StageConfig } from "../../../stacks/nest/stage-config.ts";
+
+it.effect.prop(
+  "configured restore drill receipts reach alarm facts and warn the backup owner",
+  [StageConfig, ShipSettings, LaunchdAlarmSettings, Counts],
+  ([base, ship, alarm, counts]) =>
+    Effect.gen(function* drillAlarm() {
+      const receipt = "/srv/example/receipts.jsonl";
+
+      const config = {
+        ...base,
+        alarm: {
+          broadcast: alarm.broadcast,
+          enabled: true,
+          launchd: alarm.launchd,
+          musterDesk: alarm.musterDesk,
+          notify: alarm.notify,
+          owners: { "backup.restore-drill": "backup/desk" as const },
+          restoreDrillReceipt: receipt,
+        },
+        ship,
+      };
+
+      const facts = yield* collectAlarmFacts(
+        config,
+        Effect.fail("health unavailable"),
+        Effect.succeed(null),
+        undefined,
+        undefined,
+        {
+          comms: () => Effect.succeed(counts),
+          doctor: () => Effect.succeed({ reasons: [], status: "ok" as const }),
+          restoreDrill: (selected) =>
+            collectRestoreDrill(selected, (file) => {
+              expect(file).toBe(receipt);
+
+              return Effect.succeed(new Uint8Array());
+            }),
+        }
+      );
+
+      expect(
+        observeAlarms(emptySources, facts, 0).readings["backup.restore-drill"]
+      ).toEqual({
+        evidence: "no restore drill receipt",
+        severity: "warn",
+        status: "firing",
+      });
+
+      expect(alarmKeys).toContain("backup.restore-drill");
+
+      expect(
+        alarmRecipients(config.alarm, "backup.restore-drill", "warn")
+      ).toEqual(["backup/desk"]);
+    }).pipe(
+      Effect.provide(
+        FileSystem.layerNoop({ exists: () => Effect.succeed(false) })
+      ),
+      Effect.provide([NodeServices.layer, FetchHttpClient.layer])
+    ),
+  { arbitrary: { runs: 5 } }
+);
 
 it.effect.prop(
   "collector preserves churn limits and routes doctor timeouts only to the sustained availability alarm",

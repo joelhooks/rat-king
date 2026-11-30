@@ -1,9 +1,16 @@
-import { Console, Effect, Schema } from "effect";
+import { homedir } from "node:os";
+
+import { Console, Effect, Result, Runtime, Schema } from "effect";
 import { createMachine, transition } from "xstate";
 
 import { refuse } from "../../packages/alchemy-nest/src/files.ts";
 import { localExec } from "../../packages/alchemy-nest/src/local-exec.ts";
 import { MailboxKeyProof } from "./restore-drill-mailbox-projection.ts";
+import {
+  RestoreDrillFailure,
+  WeeklyLauncherFailure,
+} from "./restore-drill-receipts.ts";
+import { loadStageConfig } from "./stage-config.ts";
 import type { StageConfigValue } from "./stage-config.ts";
 
 const Text = Schema.NonEmptyString;
@@ -74,8 +81,37 @@ export const PassingDrillReceipt = Schema.Struct({
   }),
 });
 
+const JournalSummary = Schema.fromJsonString(
+  Schema.Struct({
+    failureReason: Schema.optionalKey(RestoreDrillFailure),
+    runId: PassingDrillReceipt.fields.runId,
+    status: Schema.Literals(["pass", "fail"]),
+    teardown: Schema.Struct({
+      processesAbsent: Schema.optionalKey(Schema.Boolean),
+      rootAbsent: Schema.optionalKey(Schema.Boolean),
+      unitAbsent: Schema.optionalKey(Schema.Boolean),
+    }),
+  })
+);
+
+const logDrillSummary = (output: string) => {
+  const receipt = Schema.decodeResult(JournalSummary)(output);
+
+  return Result.isFailure(receipt)
+    ? Console.error(
+        "Weekly restore drill returned no readable receipt; inspecting systemd result"
+      )
+    : Console.log(
+        "Weekly restore drill receipt:",
+        JSON.stringify(receipt.success)
+      );
+};
+
 export const restoreDrill = Effect.fn("MailboxRestore.drill")(
-  function* restoreDrill(config: StageConfigValue) {
+  function* restoreDrill(
+    config: StageConfigValue,
+    mode: "manual" | "weekly" = "manual"
+  ) {
     if (
       config.runtime.RAT_KING_STAGE !== "fleet" ||
       config.restoreDrill === undefined
@@ -83,6 +119,12 @@ export const restoreDrill = Effect.fn("MailboxRestore.drill")(
       return yield* refuse(
         "Restore drill requires fleet stage and explicit restoreDrill configuration"
       );
+    }
+
+    const { weekly, ...settings } = config.restoreDrill;
+
+    if (mode === "weekly" && weekly === undefined) {
+      return yield* refuse("Weekly restore drill is not configured");
     }
 
     let state = restoreDrillLifecycle.resolveState({
@@ -95,25 +137,36 @@ export const restoreDrill = Effect.fn("MailboxRestore.drill")(
     };
 
     checkpoint("started");
+
     const shell = yield* localExec;
-    const settings = config.restoreDrill;
+
+    const workerSettings = {
+      ...settings,
+      backupRoot: config.runtime.RAT_KING_BACKUP_ROOT,
+      inventory: config.runtime.RATS_NEST_INSTANCE,
+    };
+
+    if (mode === "weekly") {
+      workerSettings.isolationScope = "user";
+    }
 
     const result = yield* shell.exec([
       "python3",
       new URL("restore-drill.py", import.meta.url).pathname,
-      JSON.stringify({
-        ...settings,
-        backupRoot: config.runtime.RAT_KING_BACKUP_ROOT,
-        inventory: config.runtime.RATS_NEST_INSTANCE,
-      }),
+      JSON.stringify(workerSettings),
       settings.receipts,
+      ...(mode === "weekly"
+        ? ["--backup-lock", `${homedir()}/.config/rat-king/mailbox-backup.lock`]
+        : []),
     ]);
 
     const output = yield* Schema.decodeUnknownEffect(Schema.String)(
       result.stdout
     );
 
-    yield* Console.log(output.trim());
+    yield* mode === "weekly"
+      ? logDrillSummary(output.trim())
+      : Console.log(output.trim());
 
     if (result.code !== 0) {
       checkpoint("failed");
@@ -140,5 +193,32 @@ export const restoreDrill = Effect.fn("MailboxRestore.drill")(
     }
 
     return yield* Effect.void;
+  }
+);
+
+const launchError = (code: keyof typeof WeeklyLauncherFailure) =>
+  Object.assign(new Error(`Weekly restore drill: ${code}`), {
+    [Runtime.errorExitCode]: WeeklyLauncherFailure[code],
+  });
+
+export const scheduledRestoreDrill = Effect.fn("MailboxRestore.scheduled")(
+  function* scheduledRestoreDrill(expectedReceipt: string | undefined) {
+    const config = yield* loadStageConfig.pipe(
+      Effect.mapError(() => launchError("config-invalid"))
+    );
+
+    if (config.runtime.RAT_KING_STAGE !== "fleet") {
+      return yield* Effect.fail(launchError("wrong-stage"));
+    }
+
+    if (config.restoreDrill?.weekly === undefined) {
+      return yield* Effect.fail(launchError("not-configured"));
+    }
+
+    if (config.restoreDrill.receipts !== expectedReceipt) {
+      return yield* Effect.fail(launchError("receipt-mismatch"));
+    }
+
+    return yield* restoreDrill(config, "weekly");
   }
 );

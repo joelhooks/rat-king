@@ -30,6 +30,11 @@ import { fleetStoreCredentials } from "./credentials.ts";
 import { deploymentPayloads } from "./deploy-payloads.ts";
 import { nestProviders } from "./nest-providers.ts";
 import type { PreparedFleetPayload } from "./prepared-payload.ts";
+import {
+  restoreDrillService,
+  restoreDrillTimer,
+  WeeklyRestoreDrillLaunch,
+} from "./restore-drill-units.ts";
 import type { RestoreRequest } from "./restore.ts";
 import { fleetMemoryLimits } from "./stop-memory.ts";
 
@@ -82,6 +87,35 @@ const stateRecovery = Effect.fn("Nest.stateRecovery")(function* stateRecovery(
 
   return enabled;
 });
+
+const scheduleRestoreDrill = Effect.fn("Nest.scheduleRestoreDrill")(
+  function* scheduleRestoreDrill(home: string, lock: Output.Output<string>) {
+    const weekly = yield* Config.option(
+      Config.schema(
+        Schema.fromJsonString(WeeklyRestoreDrillLaunch),
+        "RAT_KING_RESTORE_DRILL_WEEKLY"
+      )
+    );
+
+    if (Option.isNone(weekly)) {
+      return;
+    }
+
+    const drill = yield* SystemdUnit(
+      "mailbox-restore-drill-service",
+      lock.pipe(
+        Output.map((ready) =>
+          restoreDrillService({ ...weekly.value, home, ready })
+        )
+      )
+    );
+
+    yield* SystemdUnit(
+      "mailbox-restore-drill-timer",
+      drill.sha256.pipe(Output.map((ready) => restoreDrillTimer(home, ready)))
+    );
+  }
+);
 
 export const nestStack = (
   restore?: RestoreRequest,
@@ -360,6 +394,10 @@ export const nestStack = (
             Output.map((ready) => backupTimer(node.home, ready))
           )
         );
+
+        if (fleet) {
+          yield* scheduleRestoreDrill(node.home, backupLock.sha256);
+        }
       }
 
       return {
