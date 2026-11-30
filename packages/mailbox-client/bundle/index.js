@@ -6496,6 +6496,13 @@ var Params24 = Schema65.StructWithRest(
         Schema65.isLessThanOrEqualTo(9007199254740991)
       )
     ),
+    id: Schema65.optionalKey(
+      lexString({
+        description: "Exact admission ID lookup. Do not combine with a sequence cursor.",
+        format: "tid",
+        type: "string"
+      }).pipe(Schema65.brand("Lexicon:tid"))
+    ),
     limit: Schema65.optionalKey(
       Schema65.Int.check(
         Schema65.isGreaterThanOrEqualTo(1),
@@ -6568,6 +6575,13 @@ var Output21 = Schema65.StructWithRest(
       Schema65.isGreaterThanOrEqualTo(0),
       Schema65.isLessThanOrEqualTo(9007199254740991)
     ),
+    matchedId: Schema65.optionalKey(
+      lexString({
+        description: "Present when the exact ID lookup ran, even with no matches. The messages array contains at most two rows, enough to detect an ID shared by different senders.",
+        format: "tid",
+        type: "string"
+      }).pipe(Schema65.brand("Lexicon:tid"))
+    ),
     messages: Schema65.optionalKey(
       Schema65.Array(Message2).check(
         Schema65.isMinLength(0),
@@ -6593,6 +6607,7 @@ var ParamsFromQuery12 = Schema65.StructWithRest(
   Schema65.Struct({
     afterSeq: Schema65.optionalKey(Schema65.FiniteFromString),
     beforeSeq: Schema65.optionalKey(Schema65.FiniteFromString),
+    id: Schema65.optionalKey(Schema65.String),
     limit: Schema65.optionalKey(Schema65.FiniteFromString),
     recipientDid: Schema65.String
   }),

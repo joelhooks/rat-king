@@ -1,4 +1,8 @@
-import { AskFailed, Inbox } from "@rat-king/ratking-client/ratking";
+import {
+  AskFailed,
+  Inbox,
+  isMessageId,
+} from "@rat-king/ratking-client/ratking";
 import type { Peeked } from "@rat-king/ratking-client/ratking";
 import type { ReceivedMail } from "@rat-king/ratking-client/received-mail";
 import { Console, Effect, Option, Result, Schema } from "effect";
@@ -174,6 +178,102 @@ export const inboxCommand = Command.make(
   )
 );
 
+export const locateRead = Effect.fn("RatkingCli.locateRead")(
+  function* locateRead(id: string) {
+    const inbox = yield* Inbox;
+
+    const exact = isMessageId(id);
+
+    let pages = 0;
+
+    let beforeSeq: number | undefined;
+
+    const incomplete = (why: string) =>
+      new AskFailed({
+        code: "SearchIncomplete",
+        reason: `Could not confirm message ${id}: ${searched(pages)}${beforeSeq === undefined ? "" : ` beforeSeq ${beforeSeq}`}; ${why}${exact ? "" : ". Use the full message ID for fast lookup"}`,
+      });
+
+    return yield* Effect.gen(function* readMailbox() {
+      if (exact) {
+        const unread = yield* inbox.readPage({ id, scope: "unread" });
+
+        const [entry] = unread.messages;
+
+        if (entry !== undefined) {
+          return entry;
+        }
+      }
+
+      let unreadable = false;
+
+      let found: Peeked | undefined;
+
+      while (pages < HISTORY_PAGE_CAP) {
+        const page = yield* inbox.readPage({
+          id,
+          scope: "history",
+          ...(beforeSeq === undefined ? undefined : { beforeSeq }),
+        });
+
+        pages += 1;
+
+        if (page.matchedId !== undefined && page.matchedId !== id) {
+          return yield* incomplete("the mailbox confirmed a different ID");
+        }
+
+        const ids = [
+          ...page.messages.map(({ received }) => received.id),
+          ...page.unreadable.map((entry) => entry.id),
+        ];
+
+        if (found !== undefined) {
+          ids.push(found.received.id);
+        }
+
+        if (ids.length > 1 && (page.matchedId === id || !exact)) {
+          return yield* ambiguous(id, ids);
+        }
+
+        const [entry] = page.messages;
+
+        found ??= entry;
+
+        if (exact && found !== undefined) {
+          return found;
+        }
+
+        unreadable ||= page.unreadable.length > 0;
+
+        const next = page.nextBeforeSeq;
+
+        if (next === undefined) {
+          if (unreadable) {
+            return yield* incomplete(
+              "a matching message could not be verified"
+            );
+          }
+
+          return found ?? (yield* notFound(id, pages));
+        }
+
+        if (beforeSeq !== undefined && next >= beforeSeq) {
+          return yield* incomplete("the mailbox cursor did not move backwards");
+        }
+
+        beforeSeq = next;
+      }
+
+      return yield* incomplete("older pages remain");
+    }).pipe(
+      Effect.timeoutOrElse({
+        duration: HISTORY_DEADLINE,
+        orElse: () => Effect.fail(incomplete("the lookup deadline expired")),
+      })
+    );
+  }
+);
+
 const readEntry = (
   id: string,
   saved: Option.Option<ReceivedMail>,
@@ -184,8 +284,8 @@ const readEntry = (
       return { ...saved.value, state: "acked" };
     }
 
-    return yield* locate(id).pipe(
-      Effect.map(({ entry }) =>
+    return yield* locateRead(id).pipe(
+      Effect.map((entry) =>
         Option.isSome(saved) && saved.value.ackOutcome !== undefined
           ? { ...entry, ackOutcome: saved.value.ackOutcome }
           : entry

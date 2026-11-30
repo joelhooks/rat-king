@@ -85,6 +85,7 @@ const withCitizen = (options: {
       levers: unreachable(),
       locate: unreachable,
       peek: unreachable,
+      readPage: unreachable,
       readReceived: unreachable,
       statusOf: unreachable,
     });

@@ -1,7 +1,7 @@
 {
   "effect": "4.1.4",
   "generatorVersion": "0.1.0",
-  "sourceDigest": "fd962e00338d430b6294f76eea9bbca9ea12f57b96b5962f280f48db5e6568a4",
+  "sourceDigest": "6fcc760089a026645b7d47bdb1a0c2487dd1c4156783c6ce564e1bdde5a2fa14",
   "sources": [
     "lexicons/sh/mschf/agentgraph/checkin.json",
     "lexicons/sh/mschf/agentgraph/friction.json",

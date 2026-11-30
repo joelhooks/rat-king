@@ -120,6 +120,14 @@ export const sqliteStore = (
   cellNameTables(sql);
 
   const transaction: Transaction = {
+    admissionsById: (id) =>
+      Array.from(
+        sql.exec(
+          "SELECT value FROM messages WHERE (sender,tid) IN (SELECT sender,tid FROM messages WHERE tid = ? LIMIT 2)",
+          id
+        ),
+        (row) => Schema.decodeUnknownSync(MessageRow)(row).value
+      ),
     admissionsThrough: (through, limit) =>
       readMessages(
         sql,

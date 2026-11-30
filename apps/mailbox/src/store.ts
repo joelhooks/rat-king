@@ -68,6 +68,7 @@ export interface Transaction {
   readonly attentionStatus: () => Status.MainValue | undefined;
   readonly setAttentionPreferences: (prefs: Prefs.MainValue) => void;
   readonly setAttentionStatus: (status: Status.MainValue) => void;
+  readonly admissionsById: (id: string) => readonly Message[];
   readonly delivered: () => readonly Message[];
   readonly pendingDelegations: () => readonly Message[];
   readonly recipient: () => string;

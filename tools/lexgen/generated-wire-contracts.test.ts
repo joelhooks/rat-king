@@ -1,5 +1,5 @@
 import { it } from "@effect/vitest";
-import { DateTime, Option, Schema } from "effect";
+import { DateTime, Effect, Option, Schema } from "effect";
 import { expect } from "vitest";
 
 import * as Defs from "../../packages/lexicon/src/defs.ts";
@@ -80,6 +80,45 @@ const wireCase = <
   roundTrip: () =>
     Schema.encodeSync(schema)(Schema.decodeUnknownSync(schema)(wire)),
 });
+
+it.effect.prop(
+  "listPage adds exact lookup without changing legacy requests or responses",
+  [sequence],
+  ([n]) =>
+    Effect.gen(function* compatibility() {
+      const recipientDid = did(n);
+
+      const legacy = [
+        ["recipientDid", recipientDid],
+        ["beforeSeq", String(n)],
+      ] as const;
+
+      const exact = [
+        ["recipientDid", recipientDid],
+        ["id", tid],
+      ] as const;
+
+      for (const entries of [legacy, exact]) {
+        const params = yield* Page.decodeParams(entries);
+
+        expect(Object.fromEntries(yield* Page.encodeParams(params))).toEqual(
+          Object.fromEntries(entries)
+        );
+      }
+
+      const legacyResponse = { events: [], latestSeq: n };
+
+      const exactResponse = { ...legacyResponse, matchedId: tid, messages: [] };
+
+      for (const response of [legacyResponse, exactResponse]) {
+        const decoded = yield* Schema.decodeEffect(Page.Output)(response);
+
+        expect(yield* Schema.encodeEffect(Page.Output)(decoded)).toEqual(
+          response
+        );
+      }
+    })
+);
 
 const cases = (n: number, payload: Uint8Array) => {
   const aad = {

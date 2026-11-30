@@ -5,7 +5,13 @@ import { Clock, Effect, Schema } from "effect";
 import { failure } from "./failure.ts";
 import { transitionMessage } from "./mailbox.ts";
 import { MailboxStore } from "./store.ts";
-import type { Transaction } from "./store.ts";
+import type { Message, Transaction } from "./store.ts";
+
+const wireMessage = ({ admission, current, envelope }: Message) => ({
+  admissionSeq: admission.seq,
+  envelope,
+  receipt: current,
+});
 
 const snapshot = (
   tx: Transaction,
@@ -15,13 +21,7 @@ const snapshot = (
 ): ListPage.OutputValue => {
   const rows = tx.admissionsThrough(through, limit + 1);
 
-  const messages = rows
-    .slice(0, limit)
-    .map(({ admission, current, envelope }) => ({
-      admissionSeq: admission.seq,
-      envelope,
-      receipt: current,
-    }));
+  const messages = rows.slice(0, limit).map(wireMessage);
 
   const last = messages.at(-1);
 
@@ -57,20 +57,33 @@ export const listPage = Effect.fn("Mailbox.listPage")(function* listPage(
     return yield* failure("Forbidden", 403);
   }
 
-  const { afterSeq, beforeSeq, limit = 50 } = params;
+  const { afterSeq, beforeSeq, id, limit = 50 } = params;
 
-  if (afterSeq !== undefined && beforeSeq !== undefined) {
+  if (
+    (afterSeq !== undefined && beforeSeq !== undefined) ||
+    (id !== undefined && (afterSeq !== undefined || beforeSeq !== undefined))
+  ) {
     return yield* failure("InvalidCursor");
   }
 
   const store = yield* MailboxStore;
 
-  return yield* store.transaction((tx) => {
+  return yield* store.transaction((tx): ListPage.OutputValue => {
     if (tx.recipient() !== params.recipientDid) {
       throw failure("Forbidden", 403);
     }
 
     const latestSeq = tx.watermark();
+
+    if (id !== undefined) {
+      return {
+        events: [],
+        latestSeq,
+        matchedId: id,
+        messages: tx.admissionsById(id).map(wireMessage),
+      };
+    }
+
     const through = beforeSeq === undefined ? latestSeq : beforeSeq - 1;
 
     if (

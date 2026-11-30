@@ -76,6 +76,7 @@ export type MessageValue = typeof Message.Type;
 export declare const Params: Schema.StructWithRest<Schema.Struct<{
     readonly afterSeq: Schema.optionalKey<Schema.Int>;
     readonly beforeSeq: Schema.optionalKey<Schema.Int>;
+    readonly id: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:tid">>;
     readonly limit: Schema.optionalKey<Schema.Int>;
     readonly recipientDid: Schema.brand<Schema.String, "Lexicon:did">;
 }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>;
@@ -210,6 +211,7 @@ export declare const Output: Schema.StructWithRest<Schema.Struct<{
         readonly $type: Schema.String;
     }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>]>>;
     readonly latestSeq: Schema.Int;
+    readonly matchedId: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:tid">>;
     readonly messages: Schema.optionalKey<Schema.$Array<Schema.StructWithRest<Schema.Struct<{
         readonly admissionSeq: Schema.Int;
         readonly envelope: Schema.StructWithRest<Schema.Struct<{
@@ -289,11 +291,13 @@ export type OutputValue = typeof Output.Type;
 export declare const ParamsFromQuery: Schema.compose<Schema.StructWithRest<Schema.Struct<{
     readonly afterSeq: Schema.optionalKey<Schema.Int>;
     readonly beforeSeq: Schema.optionalKey<Schema.Int>;
+    readonly id: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:tid">>;
     readonly limit: Schema.optionalKey<Schema.Int>;
     readonly recipientDid: Schema.brand<Schema.String, "Lexicon:did">;
 }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>, Schema.StructWithRest<Schema.Struct<{
     readonly afterSeq: Schema.optionalKey<Schema.FiniteFromString>;
     readonly beforeSeq: Schema.optionalKey<Schema.FiniteFromString>;
+    readonly id: Schema.optionalKey<Schema.String>;
     readonly limit: Schema.optionalKey<Schema.FiniteFromString>;
     readonly recipientDid: Schema.String;
 }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>>;
@@ -301,6 +305,7 @@ export declare const encodeParams: (params: {
     readonly [x: string]: Runtime.LexValue;
     readonly afterSeq?: number;
     readonly beforeSeq?: number;
+    readonly id?: string & import("effect/Brand").Brand<"Lexicon:tid">;
     readonly limit?: number;
     readonly recipientDid: string & import("effect/Brand").Brand<"Lexicon:did">;
 }) => Effect.Effect<readonly (readonly [string, string])[], Schema.SchemaError, never>;
@@ -308,6 +313,7 @@ export declare const decodeParams: (entries: readonly (readonly [string, string]
     readonly [x: string]: Runtime.LexValue;
     readonly afterSeq?: number;
     readonly beforeSeq?: number;
+    readonly id?: string & import("effect/Brand").Brand<"Lexicon:tid">;
     readonly limit?: number;
     readonly recipientDid: string & import("effect/Brand").Brand<"Lexicon:did">;
 }, Schema.SchemaError, never>;
@@ -459,6 +465,7 @@ export declare const Method: {
             readonly $type: Schema.String;
         }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>]>>;
         readonly latestSeq: Schema.Int;
+        readonly matchedId: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:tid">>;
         readonly messages: Schema.optionalKey<Schema.$Array<Schema.StructWithRest<Schema.Struct<{
             readonly admissionSeq: Schema.Int;
             readonly envelope: Schema.StructWithRest<Schema.Struct<{
@@ -538,6 +545,7 @@ export declare const Method: {
     readonly params: Schema.StructWithRest<Schema.Struct<{
         readonly afterSeq: Schema.optionalKey<Schema.Int>;
         readonly beforeSeq: Schema.optionalKey<Schema.Int>;
+        readonly id: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:tid">>;
         readonly limit: Schema.optionalKey<Schema.Int>;
         readonly recipientDid: Schema.brand<Schema.String, "Lexicon:did">;
     }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>;
