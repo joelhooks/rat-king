@@ -1,5 +1,5 @@
 /* oxlint-disable typescript/promise-function-async, promise/prefer-await-to-callbacks -- Express, Node HTTP and the official MCP SDK are the callback boundary. */
-// @effect-diagnostics nodeBuiltinImport:off asyncFunction:off globalDate:off -- The official MCP SDK's Express listener is the Promise boundary; rate windows read wall time there.
+// @effect-diagnostics nodeBuiltinImport:off asyncFunction:off -- The official MCP SDK's Express listener is the Promise boundary.
 import { createServer } from "node:http";
 
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
@@ -8,8 +8,9 @@ import {
   mcpAuthRouter,
 } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
+import { hostHeaderValidation } from "@modelcontextprotocol/sdk/server/middleware/hostHeaderValidation.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
-import { Effect, Option, Schedule, Schema } from "effect";
+import { Cause, Effect, Option, Schedule, Schema } from "effect";
 import type { Redacted } from "effect";
 import type { McpTest } from "effect/ai";
 import express from "express";
@@ -17,11 +18,23 @@ import type { NextFunction, Request, Response } from "express";
 
 import type { HostedConfig } from "./config.ts";
 import { checkPublicUrl, limits } from "./config.ts";
-import { FULL_SCOPE, Grants, grantsLayer, PROBE_SCOPE } from "./grants.ts";
+import { readExposure } from "./exposure.ts";
+import {
+  FULL_SCOPE,
+  Grants,
+  grantsLayer,
+  idRef,
+  PROBE_SCOPE,
+} from "./grants.ts";
 import type { ClientRecord } from "./grants.ts";
 import type { CallLog } from "./log.ts";
 import { sessionBridge } from "./mcp.ts";
-import { consentPage, oauthProvider } from "./provider.ts";
+import {
+  CONSENT_HEADERS,
+  consentPage,
+  messagePage,
+  oauthProvider,
+} from "./provider.ts";
 import { PUBLIC_CLIENT_GRANTS } from "./wire.ts";
 
 const rpcError = (
@@ -46,6 +59,13 @@ const Listening = Schema.Struct({ port: Schema.Int });
 
 const HttpStatus = Schema.Struct({ status: Schema.Int });
 
+const ErrorCode = Schema.Struct({ code: Schema.String });
+
+export class ListenFailed extends Schema.TaggedError<ListenFailed>()(
+  "ListenFailed",
+  { reason: Schema.String }
+) {}
+
 const grantOf = (auth: AuthInfo) =>
   Option.match(Schema.decodeUnknownOption(GrantExtra)(auth.extra), {
     onNone: () => "",
@@ -55,7 +75,9 @@ const grantOf = (auth: AuthInfo) =>
 const windowLimiter = (perMinute: number) => {
   const windows = new Map<string, { count: number; start: number }>();
 
-  return (key: string, now: number) => {
+  return (key: string) => {
+    const now = performance.now();
+
     const found = windows.get(key);
 
     if (found === undefined || now - found.start >= 60_000) {
@@ -88,6 +110,10 @@ const preregisteredRecord = (
     : { ...record, client_name: client.client_name };
 };
 
+const page = (res: Response, status: number, html: string) => {
+  res.status(status).set(CONSENT_HEADERS).type("html").send(html);
+};
+
 export interface HostedOptions {
   readonly client: McpTest.Client;
   readonly config: HostedConfig;
@@ -105,15 +131,34 @@ export const startHosted = Effect.fn("RatkingMcp.startHosted")(
     const http = createServer();
 
     const address = yield* Effect.acquireRelease(
-      Effect.callback<Option.Option<typeof Listening.Type>>((resume) => {
-        http.listen(config.listen.port, config.listen.host, () => {
-          resume(
-            Effect.succeed(
-              Schema.decodeUnknownOption(Listening)(http.address())
-            )
-          );
-        });
-      }),
+      Effect.callback<Option.Option<typeof Listening.Type>, ListenFailed>(
+        (resume) => {
+          http.once("error", (error) => {
+            resume(
+              Effect.fail(
+                new ListenFailed({
+                  reason: Option.match(
+                    Schema.decodeUnknownOption(ErrorCode)(error),
+                    {
+                      onNone: () => "The listener could not start",
+                      onSome: (failure) =>
+                        `The listener could not start: ${failure.code}`,
+                    }
+                  ),
+                })
+              )
+            );
+          });
+
+          http.listen(config.listen.port, config.listen.host, () => {
+            resume(
+              Effect.succeed(
+                Schema.decodeUnknownOption(Listening)(http.address())
+              )
+            );
+          });
+        }
+      ),
       () =>
         Effect.callback<boolean>((resume) => {
           http.closeAllConnections();
@@ -157,15 +202,44 @@ export const startHosted = Effect.fn("RatkingMcp.startHosted")(
       )
     );
 
-    const { consent, provider } = oauthProvider(grants, log);
+    const oauth = oauthProvider(grants, log);
 
-    const sessions = sessionBridge({ client: options.client, grants, log });
+    const sessions = sessionBridge({
+      client: options.client,
+      grants,
+      idleSeconds: settings.sessionIdleSeconds,
+      log,
+      perGrant: settings.sessionsPerGrant,
+    });
 
     yield* Effect.addFinalizer(() => sessions.closeAll);
 
     const limited = windowLimiter(settings.rateLimitPerMinute);
 
+    const consentLimited = windowLimiter(settings.consentAttemptsPerMinute);
+
     const fork = Effect.runForkWith(yield* Effect.context());
+
+    const guarded = (
+      route: string,
+      res: Response,
+      program: Effect.Effect<void>
+    ) =>
+      program.pipe(
+        Effect.catchCause((cause) =>
+          Effect.sync(() => {
+            log.event({
+              event: "http",
+              outcome: `error:${Cause.hasInterruptsOnly(cause) ? "Interrupted" : "Defect"}`,
+              route,
+            });
+
+            if (!res.headersSent) {
+              rpcError(res, 500, -32_603, "Internal error");
+            }
+          })
+        )
+      );
 
     const app = express();
 
@@ -174,17 +248,69 @@ export const startHosted = Effect.fn("RatkingMcp.startHosted")(
     app.set("trust proxy", "loopback");
 
     app.use(
+      hostHeaderValidation([publicUrl.hostname, ...(config.allowedHosts ?? [])])
+    );
+
+    const allowedOrigins = new Set([
+      publicUrl.origin,
+      ...(config.allowedOrigins ?? []),
+    ]);
+
+    const originGuard = (req: Request, res: Response, next: NextFunction) => {
+      const origin = req.get("origin");
+
+      if (origin !== undefined && !allowedOrigins.has(origin)) {
+        log.event({
+          event: "http",
+          outcome: "refused:Origin",
+          route: req.path,
+        });
+
+        rpcError(res, 403, -32_000, "Origin not allowed");
+
+        return;
+      }
+
+      next();
+    };
+
+    app.use(
       mcpAuthRouter({
         issuerUrl: publicUrl,
-        provider,
+        provider: oauth.provider,
         resourceName: "Rat King mail",
         resourceServerUrl: resourceUrl,
         scopesSupported: [FULL_SCOPE],
+        tokenOptions: {
+          rateLimit: {
+            max: settings.tokenRequestsPer15Minutes,
+            windowMs: 15 * 60 * 1000,
+          },
+        },
       })
     );
 
     const consentAnswer = (req: Request, res: Response) =>
       Effect.gen(function* answer() {
+        const retry = consentLimited(req.ip ?? "unknown");
+
+        if (retry > 0) {
+          log.event({ event: "consent", outcome: "refused:RateLimited" });
+
+          res.set("Retry-After", String(retry));
+
+          page(
+            res,
+            429,
+            messagePage(
+              "Too many attempts",
+              "Too many approval attempts from here. Wait a minute and try again."
+            )
+          );
+
+          return;
+        }
+
         const form = Schema.decodeUnknownOption(ConsentForm)(req.body);
 
         const request = Option.match(form, {
@@ -193,7 +319,7 @@ export const startHosted = Effect.fn("RatkingMcp.startHosted")(
         });
 
         const result = yield* Effect.promise(() =>
-          consent({
+          oauth.consent({
             code: Option.match(form, {
               onNone: () => "",
               onSome: (value) => value.code,
@@ -202,50 +328,63 @@ export const startHosted = Effect.fn("RatkingMcp.startHosted")(
           })
         );
 
-        res.set("Cache-Control", "no-store");
-
         if (result.kind === "approved") {
-          res.redirect(302, result.location);
+          page(res, 200, result.page);
 
           return;
         }
 
         if (result.kind === "expired") {
-          res
-            .status(400)
-            .type("text")
-            .send(
+          page(
+            res,
+            400,
+            messagePage(
+              "Request expired",
               "This approval request expired. Start the connection again from your client."
-            );
+            )
+          );
 
           return;
         }
 
-        res
-          .status(200)
-          .type("html")
-          .send(
-            consentPage({
-              clientName: result.clientName,
-              error: result.reason,
-              identity: grants.identity,
-              redirectHost: result.redirectHost,
-              request,
-            })
+        if (result.kind === "voided") {
+          page(
+            res,
+            400,
+            messagePage(
+              "Request voided",
+              "Too many wrong codes. This approval request is void; start the connection again from your client and ask the desk for a new code."
+            )
           );
+
+          return;
+        }
+
+        page(
+          res,
+          200,
+          consentPage({
+            clientName: result.clientName,
+            error: result.reason,
+            identity: grants.identity,
+            redirectHost: result.redirectHost,
+            request,
+          })
+        );
       });
 
     app.post(
       "/consent",
+      originGuard,
       express.urlencoded({ extended: false, limit: "4kb" }),
       (req: Request, res: Response) => {
-        fork(consentAnswer(req, res));
+        fork(guarded("consent", res, consentAnswer(req, res)));
       }
     );
 
     const bearer = requireBearerAuth({
       resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(resourceUrl),
-      verifier: provider,
+      verifier: oauth.provider,
     });
 
     const audit = (req: Request, res: Response, next: NextFunction) => {
@@ -265,13 +404,13 @@ export const startHosted = Effect.fn("RatkingMcp.startHosted")(
     const rate = (req: Request, res: Response, next: NextFunction) => {
       const key = req.auth === undefined ? "anonymous" : grantOf(req.auth);
 
-      const retry = limited(key, Date.now());
+      const retry = limited(key);
 
       if (retry > 0) {
         log.event({
-          client: req.auth?.clientId ?? null,
+          client: req.auth === undefined ? null : idRef(req.auth.clientId),
           event: "limit",
-          grant: key,
+          grant: idRef(key),
           outcome: "refused:RateLimited",
         });
 
@@ -303,6 +442,10 @@ export const startHosted = Effect.fn("RatkingMcp.startHosted")(
           scope: auth.scopes.includes(PROBE_SCOPE) ? PROBE_SCOPE : FULL_SCOPE,
         };
 
+        const parsed = Option.getOrNull(
+          Schema.decodeUnknownOption(Schema.Json)(req.body)
+        );
+
         const sessionId = req.get("mcp-session-id");
 
         if (sessionId !== undefined) {
@@ -321,7 +464,7 @@ export const startHosted = Effect.fn("RatkingMcp.startHosted")(
           }
 
           yield* Effect.promise(() =>
-            session.transport.handleRequest(req, res, req.body)
+            sessions.serve(session, req, res, parsed)
           );
 
           return;
@@ -335,15 +478,11 @@ export const startHosted = Effect.fn("RatkingMcp.startHosted")(
 
         const opened = yield* Effect.promise(() => sessions.open(caller));
 
-        const parsed = Schema.decodeUnknownOption(Schema.Json)(req.body);
-
-        yield* Effect.promise(() =>
-          opened.handle(req, res, Option.getOrNull(parsed))
-        );
+        yield* Effect.promise(() => opened.handle(req, res, parsed));
       });
 
-    app.all("/mcp", audit, bearer, rate, body, (req, res) => {
-      fork(mcpAnswer(req, res));
+    app.all("/mcp", originGuard, audit, bearer, rate, body, (req, res) => {
+      fork(guarded("mcp", res, mcpAnswer(req, res)));
     });
 
     app.use(
@@ -380,14 +519,43 @@ export const startHosted = Effect.fn("RatkingMcp.startHosted")(
       Effect.forkScoped
     );
 
+    yield* Effect.gen(function* housekeeping() {
+      yield* Effect.promise(() => sessions.sweep());
+
+      yield* grants.prune;
+
+      oauth.prune();
+    }).pipe(Effect.repeat(Schedule.spaced("60 seconds")), Effect.forkScoped);
+
+    const observed =
+      config.tailscale === undefined
+        ? { exposure: "unchecked", paths: [] }
+        : yield* readExposure(config.tailscale, publicUrl);
+
     log.event({
+      configuredExposure: config.exposure,
       event: "listen",
-      exposure: config.exposure,
+      exposure: observed.exposure,
       identity: options.identity,
       port,
       resource: resourceUrl.href,
+      servePaths: observed.paths,
     });
 
-    return { grants, port, publicUrl, resourceUrl, sessions };
+    if (observed.exposure === "public" && config.exposure !== "public") {
+      log.event({
+        event: "exposure",
+        outcome: "mismatch:FunnelOpenButConfigSaysTailnet",
+      });
+    }
+
+    return {
+      grants,
+      oauth,
+      port,
+      publicUrl,
+      resourceUrl,
+      sessions,
+    };
   }
 );

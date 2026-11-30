@@ -22,8 +22,14 @@ import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
 import { probeGrant, revoke } from "../src/hosted/admin.ts";
-import { FULL_SCOPE, Grants, grantsLayer } from "../src/hosted/grants.ts";
+import {
+  FULL_SCOPE,
+  Grants,
+  grantsLayer,
+  REFRESH_GRACE_SECONDS,
+} from "../src/hosted/grants.ts";
 import type { GrantRefused } from "../src/hosted/grants.ts";
+import { INBOX_URI } from "../src/hosted/mcp.ts";
 import { probe } from "../src/hosted/probe.ts";
 import {
   ACCESS_FIELD,
@@ -31,12 +37,15 @@ import {
   REFRESH_FIELD,
 } from "../src/hosted/wire.ts";
 import {
+  approvedLocation,
+  bearerClient,
   bodyOf,
   configFor,
   hosted,
   http,
   OAuthFailure,
   REDIRECT,
+  requestOf,
   SIGNING_KEY,
   textOf,
 } from "./hosted.ts";
@@ -85,8 +94,6 @@ const Registered = Schema.Struct({ client_id: Schema.String });
 
 const Issued = Schema.Struct({ [ACCESS_FIELD]: Schema.String });
 
-const REQUEST_FIELD = /name="request" value="(?<request>[^"]+)"/u;
-
 const JSON_HEADERS = {
   accept: "application/json, text/event-stream",
   "content-type": "application/json",
@@ -113,7 +120,7 @@ const authorizationCode = Effect.fn("Test.authorizationCode")(
 
     const page = yield* textOf(yield* http(authorize));
 
-    const request = REQUEST_FIELD.exec(page)?.groups?.request ?? "";
+    const request = requestOf(page);
 
     const consent = yield* http(new URL("/consent", origin), {
       body: new URLSearchParams({ code: consentCode, request }),
@@ -121,7 +128,10 @@ const authorizationCode = Effect.fn("Test.authorizationCode")(
       redirect: "manual",
     });
 
-    const location = new URL(consent.headers.get("location") ?? REDIRECT);
+    const location = Option.getOrElse(
+      approvedLocation(yield* textOf(consent)),
+      () => new URL(REDIRECT)
+    );
 
     return {
       code: location.searchParams.get("code") ?? "",
@@ -308,7 +318,7 @@ it.live.prop(
 );
 
 it.effect.prop(
-  "access tokens stop working once expired, revoked, or after a stolen refresh token is replayed",
+  "access tokens stop working once expired or revoked; concurrent and retried refreshes inside the grace window get the same rotated token; a guess changes nothing; a replay after the window revokes the grant",
   [Schema.Int.check(Schema.isBetween({ maximum: 3600, minimum: 1 }))],
   ([seconds]) =>
     Effect.gen(function* lifecycle() {
@@ -360,20 +370,105 @@ it.effect.prop(
 
       const stolen = yield* make();
 
-      const rotated = yield* grants.refresh({
+      const refreshWith = (refreshToken: string) =>
+        grants.refresh({
+          clientId: "client",
+          refreshToken,
+          resource: RESOURCE,
+        });
+
+      const [first, second] = yield* Effect.all(
+        [
+          refreshWith(stolen.tokens[REFRESH_FIELD]),
+          refreshWith(stolen.tokens[REFRESH_FIELD]),
+        ],
+        { concurrency: "unbounded" }
+      );
+
+      expect(first[REFRESH_FIELD]).not.toBe(stolen.tokens[REFRESH_FIELD]);
+
+      expect(second[REFRESH_FIELD]).toBe(first[REFRESH_FIELD]);
+
+      const guess = `rkrt.${stolen.record.grantId}.not-a-real-token`;
+
+      expect(refusal(yield* Effect.exit(refreshWith(guess)))).toEqual([
+        "invalid_grant",
+      ]);
+
+      expect(yield* grants.revokeToken("client", guess)).toBe(false);
+
+      expect(
+        Option.isSome(yield* grants.state.grant(stolen.record.grantId))
+      ).toBe(true);
+
+      yield* TestClock.adjust(`${REFRESH_GRACE_SECONDS + 1} seconds`);
+
+      expect(
+        refusal(yield* Effect.exit(refreshWith(stolen.tokens[REFRESH_FIELD])))
+      ).toEqual(["invalid_grant"]);
+
+      expect(
+        refusal(yield* Effect.exit(refreshWith(first[REFRESH_FIELD])))
+      ).toEqual(["invalid_grant"]);
+
+      expect(
+        refusal(yield* Effect.exit(grants.verify(first[ACCESS_FIELD])))
+      ).toEqual(["unverified"]);
+
+      const kept = yield* make();
+
+      expect(
+        yield* grants.revokeToken("client", kept.tokens[REFRESH_FIELD])
+      ).toBe(true);
+
+      expect(
+        refusal(yield* Effect.exit(grants.verify(kept.tokens[ACCESS_FIELD])))
+      ).toEqual(["unverified"]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 5 } }
+);
+
+it.effect.prop(
+  "refresh tokens, consent codes and authorization codes are refused once their lifetime passes",
+  [Schema.Int.check(Schema.isBetween({ maximum: 600, minimum: 1 }))],
+  ([seconds]) =>
+    Effect.gen(function* expiry() {
+      const directory = yield* FileSystem.FileSystem.use((fs) =>
+        fs.makeTempDirectoryScoped()
+      );
+
+      const grants = yield* grantsFor(directory, "tester");
+
+      const created = yield* grants.createGrant({
         clientId: "client",
-        refreshToken: stolen.tokens[REFRESH_FIELD],
+        identity: "tester",
+        refreshTokenSeconds: seconds,
+        resource: RESOURCE,
+        scope: FULL_SCOPE,
+      });
+
+      const consent = yield* grants.state.mintConsentCode("tester", seconds);
+
+      const authorization = yield* grants.issueCode({
+        challenge: "challenge",
+        clientId: "client",
+        identity: "tester",
+        redirectUri: REDIRECT,
         resource: RESOURCE,
       });
 
-      expect(rotated[REFRESH_FIELD]).not.toBe(stolen.tokens[REFRESH_FIELD]);
+      yield* grants.checkConsentCode(consent);
+
+      yield* grants.pendingCode("client", authorization);
+
+      yield* TestClock.adjust(`${Math.max(seconds, 60) + 1} seconds`);
 
       expect(
         refusal(
           yield* Effect.exit(
             grants.refresh({
               clientId: "client",
-              refreshToken: stolen.tokens[REFRESH_FIELD],
+              refreshToken: created.tokens[REFRESH_FIELD],
               resource: RESOURCE,
             })
           )
@@ -381,8 +476,12 @@ it.effect.prop(
       ).toEqual(["invalid_grant"]);
 
       expect(
-        refusal(yield* Effect.exit(grants.verify(rotated[ACCESS_FIELD])))
-      ).toEqual(["unverified"]);
+        refusal(yield* Effect.exit(grants.redeemConsentCode(consent)))
+      ).toEqual(["access_denied"]);
+
+      expect(
+        refusal(yield* Effect.exit(grants.pendingCode("client", authorization)))
+      ).toEqual(["invalid_grant"]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 5 } }
 );
@@ -505,8 +604,19 @@ it.live(
   { timeout: 60_000 }
 );
 
+const refusedCall = <A>(attempt: () => Promise<A>) =>
+  Effect.tryPromise({
+    catch: (cause) => (cause instanceof Error ? cause.message : "rejected"),
+    try: attempt,
+  }).pipe(
+    Effect.match({
+      onFailure: (message) => message,
+      onSuccess: () => "accepted",
+    })
+  );
+
 it.live(
-  "the health probe passes on the client's real path with a probe-only grant, the probe token cannot send, and revocation fails the probe at the token step",
+  "the health probe passes on the client's real path with a probe-only grant, leaves no session behind, and its token can neither send nor read or watch the inbox",
   () =>
     Effect.gen(function* health() {
       const server = yield* hosted([]);
@@ -516,62 +626,116 @@ it.live(
         publicUrl: server.origin.href,
       };
 
-      const issued = yield* probeGrant(config, "tester", 30);
+      const fs = yield* FileSystem.FileSystem;
 
-      const passed = yield* probe({
-        refreshToken: issued.refreshToken,
-        url: server.origin.href,
-      });
+      const directory = yield* fs.makeTempDirectoryScoped();
+
+      const tokenFile = `${directory}/probe.token`;
+
+      const issued = yield* probeGrant(config, "tester", 30, tokenFile);
+
+      expect(issued.tokenFile).toBe(tokenFile);
+
+      const refreshToken = (yield* fs.readFileString(tokenFile)).trim();
+
+      const mode = (yield* fs.stat(tokenFile)).mode % 0o1000;
+
+      expect(mode).toBe(0o600);
+
+      const passed = yield* probe({ refreshToken, url: server.origin.href });
 
       expect(passed.ok).toBe(true);
       expect(passed.pending).toBe(0);
+      expect(server.sessions.sessions.size).toBe(0);
 
       const access = yield* bodyOf(
         Issued,
         yield* token(server.origin, {
           client_id: "ratking-probe",
           grant_type: REFRESH_FIELD,
-          [REFRESH_FIELD]: issued.refreshToken,
+          [REFRESH_FIELD]: refreshToken,
         })
       );
 
-      const session = yield* rpc(server.resourceUrl, access[ACCESS_FIELD], {
-        id: 1,
-        jsonrpc: "2.0",
-        method: "initialize",
-        params: {
-          capabilities: {},
-          clientInfo: { name: "probe-scope", version: "1" },
-          protocolVersion: "2025-06-18",
-        },
-      });
+      const client = yield* bearerClient(
+        server.resourceUrl,
+        access[ACCESS_FIELD]
+      );
 
-      const sent = yield* textOf(
-        yield* rpc(
-          server.resourceUrl,
-          access[ACCESS_FIELD],
-          {
-            id: 2,
-            jsonrpc: "2.0",
-            method: "tools/call",
-            params: {
-              arguments: { message: "x", summary: "x", to: "peer" },
-              name: "send",
-            },
-          },
-          session.headers.get("mcp-session-id") ?? ""
-        )
+      const resources = yield* Effect.promise(() => client.listResources());
+
+      expect(resources.resources).toEqual([]);
+
+      const refusals = [
+        yield* refusedCall(() => client.readResource({ uri: INBOX_URI })),
+        yield* refusedCall(() => client.subscribeResource({ uri: INBOX_URI })),
+        yield* refusedCall(() =>
+          client.unsubscribeResource({ uri: INBOX_URI })
+        ),
+      ];
+
+      for (const refused of refusals) {
+        expect(refused).toContain("may not read or watch the inbox");
+      }
+
+      const sent = yield* refusedCall(() =>
+        client.callTool({
+          arguments: { message: "x", summary: "x", to: "peer" },
+          name: "send",
+        })
       );
 
       expect(sent).toContain("may only call pending and whoami");
 
+      const resourceLines = server.lines.filter((line) =>
+        line.includes('"event":"resource"')
+      );
+
+      expect(resourceLines).toHaveLength(1);
+      expect(resourceLines[0]).toContain('"outcome":"refused:Scope"');
+
       yield* revoke(config, { grant: issued.grantId });
 
       const failed = yield* Effect.flip(
-        probe({ refreshToken: issued.refreshToken, url: server.origin.href })
+        probe({ refreshToken, url: server.origin.href })
       );
 
       expect(failed.step).toBe("token");
+
+      expect(server.lines.join("\n")).not.toContain(refreshToken);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { timeout: 60_000 }
+);
+
+it.live(
+  "a hundred probe cycles end with no open sessions",
+  () =>
+    Effect.gen(function* leak() {
+      const server = yield* hosted([], {
+        rateLimitPerMinute: 10_000,
+        tokenRequestsPer15Minutes: 10_000,
+      });
+
+      const config = {
+        ...configFor(server.grantState),
+        publicUrl: server.origin.href,
+      };
+
+      const fs = yield* FileSystem.FileSystem;
+
+      const directory = yield* fs.makeTempDirectoryScoped();
+
+      yield* probeGrant(config, "tester", 30, `${directory}/probe.token`);
+
+      const refreshToken = (yield* fs.readFileString(
+        `${directory}/probe.token`
+      )).trim();
+
+      for (let cycle = 0; cycle < 100; cycle += 1) {
+        yield* probe({ refreshToken, url: server.origin.href });
+      }
+
+      expect(server.sessions.sessions.size).toBe(0);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { timeout: 120_000 }
 );

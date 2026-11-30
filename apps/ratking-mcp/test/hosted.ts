@@ -11,7 +11,7 @@ import type {
 } from "@modelcontextprotocol/sdk/shared/auth.js";
 import type { Notification } from "@modelcontextprotocol/sdk/types.js";
 import { Directory } from "@rat-king/ratking-client/directory";
-import { Effect, FileSystem, Layer, Redacted, Schema } from "effect";
+import { Effect, FileSystem, Layer, Option, Redacted, Schema } from "effect";
 
 import { harness } from "../../../packages/pi-ratking/test/harness.ts";
 import type { Mail } from "../../ratking-cli/test/fixture.ts";
@@ -167,13 +167,24 @@ export class MemoryProvider implements OAuthClientProvider {
 
 const REQUEST_FIELD = /name="request" value="(?<request>[^"]+)"/u;
 
+const REFRESH_TARGET = /http-equiv="refresh" content="0;url=(?<target>[^"]+)"/u;
+
+export const requestOf = (page: string) =>
+  REQUEST_FIELD.exec(page)?.groups?.request ?? "";
+
+export const approvedLocation = (page: string) =>
+  Option.map(
+    Option.fromNullishOr(REFRESH_TARGET.exec(page)?.groups?.target),
+    (target) => new URL(target.replaceAll("&amp;", "&"))
+  );
+
 export const approve = Effect.fn("Test.approve")(function* approve(
   authorizationUrl: URL,
   code: string
 ) {
   const page = yield* textOf(yield* http(authorizationUrl));
 
-  const request = REQUEST_FIELD.exec(page)?.groups?.request ?? "";
+  const request = requestOf(page);
 
   return yield* http(new URL("/consent", authorizationUrl), {
     body: new URLSearchParams({ code, request }),
@@ -210,6 +221,27 @@ export const connected = (
     return client;
   });
 
+export const bearerClient = (resource: URL, accessToken: string) =>
+  Effect.acquireRelease(
+    Effect.promise(async () => {
+      const transport = new StreamableHTTPClientTransport(resource, {
+        requestInit: { headers: { Authorization: `Bearer ${accessToken}` } },
+      });
+
+      const client = new Client({ name: "bearer-client", version: "1.0.0" });
+
+      await client.connect(bridgeTransport(transport));
+
+      return { client, transport };
+    }),
+    ({ client, transport }) =>
+      Effect.promise(async () => {
+        await transport.terminateSession().catch(() => null);
+
+        await client.close();
+      })
+  ).pipe(Effect.map(({ client }) => client));
+
 export const authorize = Effect.fn("Test.authorize")(function* authorize(
   resource: URL,
   provider: MemoryProvider,
@@ -237,7 +269,10 @@ export const authorize = Effect.fn("Test.authorize")(function* authorize(
 
   const response = yield* approve(provider.authorizationUrl, consentCode);
 
-  const location = new URL(response.headers.get("location") ?? REDIRECT);
+  const location = Option.getOrElse(
+    approvedLocation(yield* textOf(response)),
+    () => new URL(REDIRECT)
+  );
 
   const code = location.searchParams.get("code");
 

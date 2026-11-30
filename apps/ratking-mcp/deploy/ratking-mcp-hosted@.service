@@ -14,11 +14,11 @@ Environment=RATKING_CONFIG=/etc/ratking-mcp/ratking.json
 Environment=RAT_KING_SECRET_SOURCE=systemd
 EnvironmentFile=/etc/ratking-mcp/%i.env
 LoadCredential=rat_king_script_%i_identity:/etc/ratking-mcp/%i.identity
-LoadCredential=ratking_mcp_signing_key:/etc/ratking-mcp/signing.key
+LoadCredential=ratking_mcp_signing_key:/etc/ratking-mcp/%i.signing.key
 StateDirectory=ratking-mcp/%i
 StateDirectoryMode=0700
 WorkingDirectory=/var/lib/ratking-mcp/%i
-ExecStart=/usr/bin/node /opt/ratking-mcp/apps/ratking-mcp/bin/ratking-mcp.ts --as ${RATKING_MCP_AS} --http /etc/ratking-mcp/%i.json
+ExecStart=/opt/ratking-mcp/node /opt/ratking-mcp/apps/ratking-mcp/bin/ratking-mcp.ts --as ${RATKING_MCP_AS} --http /etc/ratking-mcp/%i.json
 Restart=on-failure
 RestartSec=15s
 NoNewPrivileges=yes
@@ -30,7 +30,7 @@ ProtectSystem=strict
 ReadWritePaths=/var/lib/ratking-mcp/%i
 InaccessiblePaths=-/run/user -/run/docker.sock
 IPAddressDeny=any
-IPAddressAllow=127.0.0.1/32 192.0.2.10/32
+IPAddressAllow=127.0.0.1/32 ::1/128 192.0.2.10/32
 UMask=0077
 
 [Install]

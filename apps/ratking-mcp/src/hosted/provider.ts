@@ -1,5 +1,5 @@
 /* oxlint-disable typescript/promise-function-async -- The official MCP SDK's OAuth provider interface is the Promise boundary. */
-// @effect-diagnostics asyncFunction:off globalDate:off -- The official MCP SDK's OAuth provider interface is the Promise boundary; consent requests expire on wall time there.
+// @effect-diagnostics asyncFunction:off -- The official MCP SDK's OAuth provider interface is the Promise boundary.
 import type { OAuthRegisteredClientsStore } from "@modelcontextprotocol/sdk/server/auth/clients.js";
 import {
   AccessDeniedError,
@@ -24,8 +24,8 @@ import type {
 import { Cause, Effect, Exit, Option, Schema } from "effect";
 import type { Response } from "express";
 
-import { ClientRecord, GrantRefused, randomToken } from "./grants.ts";
-import type { Grants } from "./grants.ts";
+import { ClientRecord, GrantRefused, idRef, randomToken } from "./grants.ts";
+import type { GrantsService } from "./grants.ts";
 import type { CallLog } from "./log.ts";
 
 const oauthErrors: Record<
@@ -68,6 +68,7 @@ const escape = (text: string) =>
     .replaceAll("'", "&#39;");
 
 interface Pending {
+  failures: number;
   readonly clientId: string;
   readonly clientName: string;
   readonly codeChallenge: string;
@@ -79,6 +80,38 @@ interface Pending {
 
 const CONSENT_SECONDS = 600;
 
+export const CONSENT_ATTEMPTS = 5;
+
+export const CONSENT_HEADERS = {
+  "Cache-Control": "no-store",
+  "Content-Security-Policy":
+    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+  "Referrer-Policy": "no-referrer",
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+};
+
+const PAGE_STYLE =
+  "font-family:system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:0 1rem";
+
+export const messagePage = (title: string, text: string) => `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escape(title)}</title></head>
+<body style="${PAGE_STYLE}">
+<h1>${escape(title)}</h1>
+<p>${escape(text)}</p>
+</body>
+</html>`;
+
+export const redirectPage = (location: string) => `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=${escape(location)}"><title>Rat King: approved</title></head>
+<body style="${PAGE_STYLE}">
+<h1>Approved</h1>
+<p>Returning you to <a href="${escape(location)}">your client</a>.</p>
+</body>
+</html>`;
+
 export const consentPage = (input: {
   readonly clientName: string;
   readonly error?: string;
@@ -88,10 +121,10 @@ export const consentPage = (input: {
 }) => `<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Rat King: approve connector</title></head>
-<body style="font-family:system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:0 1rem">
+<body style="${PAGE_STYLE}">
 <h1>Approve a Rat King connector</h1>
 <p><strong>${escape(input.clientName)}</strong> (returning to <code>${escape(input.redirectHost)}</code>) wants to read and send Rat King mail as <strong>${escape(input.identity)}</strong>.</p>
-<p>Enter the one-time code the desk sent you over Rat King. A wrong code does nothing; five wrong codes void every outstanding code.</p>
+<p>Enter the one-time code the desk sent you over Rat King. Five wrong codes void this approval request; start again from your client after that.</p>
 ${input.error === undefined ? "" : `<p role="alert" style="color:#b00020">${escape(input.error)}</p>`}
 <form method="post" action="/consent">
 <input type="hidden" name="request" value="${escape(input.request)}">
@@ -134,7 +167,15 @@ const asClient = (client: ClientRecord): OAuthClientInformationFull => {
   return full;
 };
 
-export const oauthProvider = (grants: Grants["Service"], log: CallLog) => {
+const reasonOf = (cause: Cause.Cause<GrantRefused>) => {
+  const failure = Cause.squash(cause);
+
+  return Schema.is(GrantRefused)(failure)
+    ? failure.reason
+    : "Consent failed; try again.";
+};
+
+export const oauthProvider = (grants: GrantsService, log: CallLog) => {
   const pending = new Map<string, Pending>();
 
   const clientsStore: OAuthRegisteredClientsStore = {
@@ -151,8 +192,8 @@ export const oauthProvider = (grants: Grants["Service"], log: CallLog) => {
       }
 
       log.event({
-        client: decoded.value.client_id,
-        clientName: decoded.value.client_name ?? null,
+        client: idRef(decoded.value.client_id),
+        clientName: decoded.value.client_name?.slice(0, 100) ?? null,
         event: "register",
         redirectUris: decoded.value.redirect_uris,
         tokenEndpointAuthMethod:
@@ -169,7 +210,7 @@ export const oauthProvider = (grants: Grants["Service"], log: CallLog) => {
     res: Response
   ) => {
     log.event({
-      client: client.client_id,
+      client: idRef(client.client_id),
       event: "authorize",
       redirectUri: params.redirectUri,
       resource: params.resource?.href ?? null,
@@ -199,7 +240,8 @@ export const oauthProvider = (grants: Grants["Service"], log: CallLog) => {
       clientId: client.client_id,
       clientName: client.client_name ?? client.client_id,
       codeChallenge: params.codeChallenge,
-      expiresAt: Date.now() + CONSENT_SECONDS * 1000,
+      expiresAt: performance.now() + CONSENT_SECONDS * 1000,
+      failures: 0,
       redirectUri: params.redirectUri,
       resource: grants.resource,
       state: params.state,
@@ -207,12 +249,7 @@ export const oauthProvider = (grants: Grants["Service"], log: CallLog) => {
 
     res
       .status(200)
-      .set({
-        "Cache-Control": "no-store",
-        "Content-Security-Policy":
-          "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
-        "X-Frame-Options": "DENY",
-      })
+      .set(CONSENT_HEADERS)
       .type("html")
       .send(
         consentPage({
@@ -226,58 +263,61 @@ export const oauthProvider = (grants: Grants["Service"], log: CallLog) => {
     return Promise.resolve();
   };
 
+  const refused = (found: Pending, reason: string) => {
+    found.failures += 1;
+
+    log.event({
+      attempts: found.failures,
+      client: idRef(found.clientId),
+      event: "consent",
+      outcome: "refused",
+    });
+
+    return found.failures >= CONSENT_ATTEMPTS
+      ? ({ kind: "voided" } as const)
+      : ({
+          clientName: found.clientName,
+          kind: "retry",
+          reason,
+          redirectHost: new URL(found.redirectUri).host,
+        } as const);
+  };
+
   const consent = async (input: {
     readonly code: string;
     readonly request: string;
   }) => {
     const found = pending.get(input.request);
 
-    if (found === undefined || found.expiresAt < Date.now()) {
+    if (found === undefined || found.expiresAt < performance.now()) {
       pending.delete(input.request);
 
-      return { kind: "expired" as const };
+      return { kind: "expired" } as const;
     }
 
-    const redeemed = await Effect.runPromiseExit(
-      grants.redeemConsentCode(input.code)
+    const checked = await Effect.runPromiseExit(
+      grants.checkConsentCode(input.code)
     );
 
-    if (Exit.isFailure(redeemed)) {
-      const failure = Cause.squash(redeemed.cause);
+    if (Exit.isFailure(checked)) {
+      const outcome = refused(found, reasonOf(checked.cause));
 
-      log.event({
-        client: found.clientId,
-        event: "consent",
-        outcome: "refused",
-      });
+      if (outcome.kind === "voided") {
+        pending.delete(input.request);
+      }
 
-      return {
-        clientName: found.clientName,
-        kind: "retry" as const,
-        reason: Schema.is(GrantRefused)(failure)
-          ? failure.reason
-          : "Consent failed; try again.",
-        redirectHost: new URL(found.redirectUri).host,
-      };
+      return outcome;
     }
-
-    pending.delete(input.request);
 
     const code = await run(
       grants.issueCode({
         challenge: found.codeChallenge,
         clientId: found.clientId,
-        identity: redeemed.value,
+        identity: checked.value,
         redirectUri: found.redirectUri,
         resource: found.resource,
       })
     );
-
-    log.event({
-      client: found.clientId,
-      event: "consent",
-      outcome: "approved",
-    });
 
     const target = new URL(found.redirectUri);
 
@@ -287,7 +327,45 @@ export const oauthProvider = (grants: Grants["Service"], log: CallLog) => {
       target.searchParams.set("state", found.state);
     }
 
-    return { kind: "approved" as const, location: target.href };
+    const page = redirectPage(target.href);
+
+    const redeemed = await Effect.runPromiseExit(
+      grants.redeemConsentCode(input.code)
+    );
+
+    if (Exit.isFailure(redeemed)) {
+      await Effect.runPromise(grants.discardCode(code));
+
+      const outcome = refused(found, reasonOf(redeemed.cause));
+
+      if (outcome.kind === "voided") {
+        pending.delete(input.request);
+      }
+
+      return outcome;
+    }
+
+    pending.delete(input.request);
+
+    log.event({
+      client: idRef(found.clientId),
+      event: "consent",
+      outcome: "approved",
+    });
+
+    return { kind: "approved", page } as const;
+  };
+
+  const prune = () => {
+    const now = performance.now();
+
+    for (const [request, found] of pending) {
+      if (found.expiresAt < now) {
+        pending.delete(request);
+      }
+    }
+
+    return pending.size;
   };
 
   const provider: OAuthServerProvider = {
@@ -321,10 +399,20 @@ export const oauthProvider = (grants: Grants["Service"], log: CallLog) => {
           resource: resource?.href,
         })
       ),
-    revokeToken: (
+    revokeToken: async (
       client: OAuthClientInformationFull,
       request: OAuthTokenRevocationRequest
-    ) => run(grants.revokeToken(client.client_id, request.token)),
+    ) => {
+      const revoked = await run(
+        grants.revokeToken(client.client_id, request.token)
+      );
+
+      log.event({
+        client: idRef(client.client_id),
+        event: "revoke",
+        outcome: revoked ? "revoked" : "ignored",
+      });
+    },
     verifyAccessToken: async (token): Promise<AuthInfo> => {
       const verified = await run(grants.verify(token));
 
@@ -339,5 +427,5 @@ export const oauthProvider = (grants: Grants["Service"], log: CallLog) => {
     },
   };
 
-  return { consent, provider };
+  return { consent, provider, prune };
 };

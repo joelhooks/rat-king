@@ -16,6 +16,9 @@ export const PreregisteredClient = Schema.Struct({
 
 export const HostedConfig = Schema.Struct({
   accessTokenSeconds: Schema.optionalKey(Positive),
+  allowedHosts: Schema.optionalKey(Schema.Array(Schema.NonEmptyString)),
+  allowedOrigins: Schema.optionalKey(Schema.Array(Schema.NonEmptyString)),
+  consentAttemptsPerMinute: Schema.optionalKey(Positive),
   exposure: Schema.Literals(["tailnet", "public"]),
   inboxPollSeconds: Schema.optionalKey(Positive),
   listen: Schema.Struct({ host: Schema.NonEmptyString, port: Port }),
@@ -25,26 +28,38 @@ export const HostedConfig = Schema.Struct({
   rateLimitPerMinute: Schema.optionalKey(Positive),
   redirectUriAllowlist: Schema.Array(Schema.NonEmptyString),
   refreshTokenSeconds: Schema.optionalKey(Positive),
+  sessionIdleSeconds: Schema.optionalKey(Positive),
+  sessionsPerGrant: Schema.optionalKey(Positive),
   signingKeySecret: Schema.NonEmptyString,
   stateDirectory: Schema.NonEmptyString,
+  tailscale: Schema.optionalKey(Schema.NonEmptyString),
+  tokenRequestsPer15Minutes: Schema.optionalKey(Positive),
 });
 
 export type HostedConfig = typeof HostedConfig.Type;
 
 export interface Limits {
   readonly accessTokenSeconds: number;
+  readonly consentAttemptsPerMinute: number;
   readonly inboxPollSeconds: number;
   readonly maxBodyBytes: number;
   readonly rateLimitPerMinute: number;
   readonly refreshTokenSeconds: number;
+  readonly sessionIdleSeconds: number;
+  readonly sessionsPerGrant: number;
+  readonly tokenRequestsPer15Minutes: number;
 }
 
 export const limits = (config: HostedConfig): Limits => ({
   accessTokenSeconds: config.accessTokenSeconds ?? 600,
+  consentAttemptsPerMinute: config.consentAttemptsPerMinute ?? 10,
   inboxPollSeconds: config.inboxPollSeconds ?? 5,
   maxBodyBytes: config.maxBodyBytes ?? 65_536,
   rateLimitPerMinute: config.rateLimitPerMinute ?? 60,
   refreshTokenSeconds: config.refreshTokenSeconds ?? 30 * 24 * 3600,
+  sessionIdleSeconds: config.sessionIdleSeconds ?? 1800,
+  sessionsPerGrant: config.sessionsPerGrant ?? 8,
+  tokenRequestsPer15Minutes: config.tokenRequestsPer15Minutes ?? 50,
 });
 
 export class HostedConfigError extends Schema.TaggedError<HostedConfigError>()(

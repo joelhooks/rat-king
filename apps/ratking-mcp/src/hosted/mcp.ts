@@ -1,6 +1,7 @@
 /* oxlint-disable typescript/promise-function-async, eslint/no-await-in-loop, unicorn/prefer-add-event-listener -- The official MCP SDK's handlers are the Promise boundary; inbox pages and push sessions are walked in order. */
 // @effect-diagnostics nodeBuiltinImport:off asyncFunction:off -- The official MCP SDK's request handlers are the Promise boundary; session ids and inbox fingerprints use the OS CSPRNG and SHA-256.
 import { createHash, randomUUID } from "node:crypto";
+import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { McpServer as SdkServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -20,8 +21,8 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { Cause, Effect, Exit, Option, Schema } from "effect";
 import type { McpSchema, McpTest } from "effect/ai";
 
-import { PROBE_SCOPE } from "./grants.ts";
-import type { Grants } from "./grants.ts";
+import { idRef, PROBE_SCOPE } from "./grants.ts";
+import type { GrantsService } from "./grants.ts";
 import type { CallLog } from "./log.ts";
 import { messageIds } from "./log.ts";
 import { bridgeTransport } from "./transport.ts";
@@ -86,7 +87,17 @@ interface Session {
   readonly caller: Caller;
   readonly server: SdkServer;
   readonly transport: StreamableHTTPServerTransport;
+  lastActive: number;
+  streams: number;
   subscribed: boolean;
+}
+
+export interface SessionOptions {
+  readonly client: McpTest.Client;
+  readonly grants: GrantsService;
+  readonly idleSeconds: number;
+  readonly log: CallLog;
+  readonly perGrant: number;
 }
 
 const outcomeOf = (result: CallToolResult) =>
@@ -97,11 +108,27 @@ const outcomeOf = (result: CallToolResult) =>
         { onNone: () => "ok", onSome: (refused) => `refused:${refused.failed}` }
       );
 
-export const sessionBridge = (options: {
-  readonly client: McpTest.Client;
-  readonly grants: Grants["Service"];
-  readonly log: CallLog;
-}) => {
+const refuseProbe = (caller: Caller) => {
+  if (caller.scope === PROBE_SCOPE) {
+    throw new McpError(
+      ErrorCode.InvalidRequest,
+      "The probe token may not read or watch the inbox"
+    );
+  }
+};
+
+const unknownResource = (uri: string) => {
+  if (uri !== INBOX_URI) {
+    throw new McpError(ErrorCode.InvalidParams, "Unknown resource");
+  }
+};
+
+const refs = (caller: Caller) => ({
+  client: idRef(caller.clientId),
+  grant: idRef(caller.grantId),
+});
+
+export const sessionBridge = (options: SessionOptions) => {
   const sessions = new Map<string, Session>();
 
   const callTool = async (name: string, args: Schema.Json) =>
@@ -119,18 +146,58 @@ export const sessionBridge = (options: {
       )
     );
 
-  const readInbox = async () => {
-    const result = await callTool("inbox", {});
+  const closeSession = async (id: string, session: Session) => {
+    sessions.delete(id);
+
+    try {
+      await session.transport.close();
+    } catch (error) {
+      options.log.event({
+        event: "session",
+        outcome: `close-error:${error instanceof Error ? error.name : "unknown"}`,
+      });
+    }
+  };
+
+  const fingerprint = async () => {
+    const seen: string[] = [];
+
+    let after = 0;
+
+    for (let page = 0; page < 50; page += 1) {
+      const result = await callTool("inbox", { after });
+
+      const decoded = Schema.decodeUnknownOption(InboxPage)(
+        result.structuredContent
+      );
+
+      if (Option.isNone(decoded)) {
+        break;
+      }
+
+      seen.push(...decoded.value.messages.map((message) => message.id));
+
+      if (!decoded.value.hasMore || decoded.value.throughSeq <= after) {
+        break;
+      }
+
+      after = decoded.value.throughSeq;
+    }
 
     return {
-      contents: [
-        {
-          mimeType: "application/json",
-          text: JSON.stringify(result.structuredContent ?? {}),
-          uri: INBOX_URI,
-        },
-      ],
+      digest: createHash("sha256")
+        .update(JSON.stringify(seen.toSorted()))
+        .digest("hex"),
+      ids: seen,
     };
+  };
+
+  let last:
+    | { readonly digest: string; readonly ids: readonly string[] }
+    | undefined;
+
+  const baseline = async () => {
+    last ??= await fingerprint();
   };
 
   const sessionOf = (transport: StreamableHTTPServerTransport) =>
@@ -171,9 +238,8 @@ export const sessionBridge = (options: {
 
       const record = (outcome: string, ids: readonly string[]) => {
         options.log.event({
-          client: caller.clientId,
+          ...refs(caller),
           event: "tool",
-          grant: caller.grantId,
           ids,
           latencyMs: Math.round(performance.now() - started),
           outcome,
@@ -212,30 +278,70 @@ export const sessionBridge = (options: {
     });
 
     server.setRequestHandler(ListResourcesRequestSchema, () => ({
-      resources: [
-        {
-          description:
-            "Unsettled mail for this identity. Subscribe to hear when it changes.",
-          mimeType: "application/json",
-          name: "inbox",
-          title: "Rat King inbox",
-          uri: INBOX_URI,
-        },
-      ],
+      resources:
+        caller.scope === PROBE_SCOPE
+          ? []
+          : [
+              {
+                description:
+                  "Unsettled mail for this identity. Subscribe to hear when it changes.",
+                mimeType: "application/json",
+                name: "inbox",
+                title: "Rat King inbox",
+                uri: INBOX_URI,
+              },
+            ],
     }));
 
-    server.setRequestHandler(ReadResourceRequestSchema, (request) => {
-      if (request.params.uri !== INBOX_URI) {
-        throw new McpError(ErrorCode.InvalidParams, "Unknown resource");
-      }
+    server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+      const started = performance.now();
 
-      return readInbox();
+      const record = (outcome: string, ids: readonly string[]) => {
+        options.log.event({
+          ...refs(caller),
+          event: "resource",
+          ids,
+          latencyMs: Math.round(performance.now() - started),
+          outcome,
+          uri: request.params.uri,
+        });
+      };
+
+      try {
+        refuseProbe(caller);
+
+        unknownResource(request.params.uri);
+
+        const result = await callTool("inbox", {});
+
+        const content = Option.getOrNull(
+          Schema.decodeUnknownOption(Schema.Json)(result.structuredContent)
+        );
+
+        record(outcomeOf(result), messageIds(content));
+
+        return {
+          contents: [
+            {
+              mimeType: "application/json",
+              text: JSON.stringify(content ?? {}),
+              uri: INBOX_URI,
+            },
+          ],
+        };
+      } catch (error) {
+        record(error instanceof McpError ? "refused:Scope" : "error", []);
+
+        throw error;
+      }
     });
 
-    server.setRequestHandler(SubscribeRequestSchema, (request) => {
-      if (request.params.uri !== INBOX_URI) {
-        throw new McpError(ErrorCode.InvalidParams, "Unknown resource");
-      }
+    server.setRequestHandler(SubscribeRequestSchema, async (request) => {
+      refuseProbe(caller);
+
+      unknownResource(request.params.uri);
+
+      await baseline();
 
       const session = sessionOf(transport);
 
@@ -244,16 +350,19 @@ export const sessionBridge = (options: {
       }
 
       options.log.event({
-        client: caller.clientId,
+        ...refs(caller),
         event: "subscribe",
-        grant: caller.grantId,
         uri: INBOX_URI,
       });
 
       return {};
     });
 
-    server.setRequestHandler(UnsubscribeRequestSchema, () => {
+    server.setRequestHandler(UnsubscribeRequestSchema, (request) => {
+      refuseProbe(caller);
+
+      unknownResource(request.params.uri);
+
       const session = sessionOf(transport);
 
       if (session !== undefined) {
@@ -270,6 +379,46 @@ export const sessionBridge = (options: {
     };
 
     return sdk;
+  };
+
+  const serve = async (
+    session: Session,
+    req: IncomingMessage,
+    res: ServerResponse,
+    body: Schema.Json
+  ) => {
+    session.lastActive = performance.now();
+
+    if (req.method === "GET") {
+      session.streams += 1;
+
+      res.on("close", () => {
+        session.streams -= 1;
+
+        session.lastActive = performance.now();
+      });
+    }
+
+    await session.transport.handleRequest(req, res, body);
+  };
+
+  const enforceCap = async (grantId: string) => {
+    const owned = [...sessions.entries()]
+      .filter(([, session]) => session.caller.grantId === grantId)
+      .toSorted(([, left], [, right]) => left.lastActive - right.lastActive);
+
+    for (const [id, session] of owned.slice(
+      0,
+      Math.max(0, owned.length - options.perGrant)
+    )) {
+      options.log.event({
+        ...refs(session.caller),
+        event: "session",
+        outcome: "evicted:Cap",
+      });
+
+      await closeSession(id, session);
+    }
   };
 
   const open = async (caller: Caller) => {
@@ -291,8 +440,8 @@ export const sessionBridge = (options: {
 
     return {
       handle: async (
-        req: Parameters<StreamableHTTPServerTransport["handleRequest"]>[0],
-        res: Parameters<StreamableHTTPServerTransport["handleRequest"]>[1],
+        req: IncomingMessage,
+        res: ServerResponse,
         body: Schema.Json
       ) => {
         await transport.handleRequest(req, res, body);
@@ -300,53 +449,81 @@ export const sessionBridge = (options: {
         for (const id of initialized) {
           sessions.set(id, {
             caller,
+            lastActive: performance.now(),
             server: sdk,
+            streams: 0,
             subscribed: false,
             transport,
           });
         }
 
+        if (initialized.size === 0) {
+          await transport.close();
+        }
+
         initialized.clear();
+
+        await enforceCap(caller.grantId);
       },
     };
   };
 
-  const fingerprint = async () => {
-    const seen: string[] = [];
+  const sweep = async () => {
+    const now = performance.now();
 
-    let after = 0;
+    let closed = 0;
 
-    for (let page = 0; page < 50; page += 1) {
-      const result = await callTool("inbox", { after });
+    for (const [id, session] of sessions) {
+      if (
+        session.streams <= 0 &&
+        now - session.lastActive > options.idleSeconds * 1000
+      ) {
+        await closeSession(id, session);
 
-      const decoded = Schema.decodeUnknownOption(InboxPage)(
-        result.structuredContent
-      );
-
-      if (Option.isNone(decoded)) {
-        break;
+        closed += 1;
       }
-
-      seen.push(...decoded.value.messages.map((message) => message.id));
-
-      if (!decoded.value.hasMore || decoded.value.throughSeq <= after) {
-        break;
-      }
-
-      after = decoded.value.throughSeq;
     }
 
-    return {
-      digest: createHash("sha256")
-        .update(JSON.stringify(seen.toSorted()))
-        .digest("hex"),
-      ids: seen,
-    };
+    if (closed > 0) {
+      options.log.event({
+        event: "session",
+        outcome: "expired",
+        sessions: closed,
+      });
+    }
+
+    return closed;
   };
 
-  let last:
-    | { readonly digest: string; readonly ids: readonly string[] }
-    | undefined;
+  const notifyOne = async (id: string, session: Session) => {
+    try {
+      const live = await Effect.runPromise(
+        options.grants.state
+          .grant(session.caller.grantId)
+          .pipe(Effect.orElseSucceed(Option.none))
+      );
+
+      if (Option.isNone(live)) {
+        await closeSession(id, session);
+
+        return false;
+      }
+
+      await session.server.server.sendResourceUpdated({ uri: INBOX_URI });
+
+      return true;
+    } catch (error) {
+      options.log.event({
+        ...refs(session.caller),
+        event: "notify",
+        outcome: `dropped:${error instanceof Error ? error.name : "unknown"}`,
+      });
+
+      await closeSession(id, session);
+
+      return false;
+    }
+  };
 
   const notify = async (
     subscribed: readonly (readonly [string, Session])[],
@@ -355,23 +532,9 @@ export const sessionBridge = (options: {
     let notified = 0;
 
     for (const [id, session] of subscribed) {
-      const live = await Effect.runPromise(
-        options.grants.state
-          .grant(session.caller.grantId)
-          .pipe(Effect.orElseSucceed(Option.none))
-      );
-
-      if (Option.isNone(live)) {
-        sessions.delete(id);
-
-        await session.transport.close();
-
-        continue;
+      if (await notifyOne(id, session)) {
+        notified += 1;
       }
-
-      await session.server.server.sendResourceUpdated({ uri: INBOX_URI });
-
-      notified += 1;
     }
 
     options.log.event({
@@ -422,9 +585,9 @@ export const sessionBridge = (options: {
 
   const closeAll = Effect.promise(() =>
     Promise.all(
-      [...sessions.values()].map((session) => session.transport.close())
+      [...sessions.entries()].map(([id, session]) => closeSession(id, session))
     )
   );
 
-  return { callTool, closeAll, open, sessions, watch };
+  return { callTool, closeAll, open, serve, sessions, sweep, watch };
 };

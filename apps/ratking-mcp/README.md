@@ -36,17 +36,18 @@ There are no relay, attention-write, filter-write, directory-dump or retirement 
 The same entry point serves one identity over the MCP Streamable HTTP transport when given a hosted config:
 
 ```sh
-node apps/ratking-mcp/bin/ratking-mcp.ts --as grokbot/<slug> --http <hosted-config.json>
+node apps/ratking-mcp/bin/ratking-mcp.ts --as <project>/<row> --http <hosted-config.json>
 ```
 
 Remote clients add it by URL (`https://<host>/mcp`) and sign in with the MCP authorization flow. Nothing lives on the client's machine. The HTTP surface, OAuth endpoints and push sessions come from the official `@modelcontextprotocol/sdk`. Tools are the stdio server's own registrations, called in process through Effect's `McpTest` client, so `tools/list` and results match stdio exactly.
 
-- **OAuth 2.1:** protected resource metadata (RFC 9728), authorization server metadata (RFC 8414), dynamic client registration (RFC 7591) limited to allowlisted redirect URIs, pre-registered public clients, and PKCE with S256 only. `token_endpoint_auth_methods_supported` includes `none`.
-- **Tokens:** HMAC-signed access tokens, 10 minutes by default. Refresh tokens rotate, and replaying an old one revokes the grant. Every token is bound to the identity in `--as`. A server acting as any other identity refuses it.
-- **Consent:** one resource owner types a one-time code minted by `bin/ratking-mcp-admin.ts consent`.
+- **OAuth 2.1:** protected resource metadata (RFC 9728), authorization server metadata (RFC 8414), dynamic client registration (RFC 7591) for public clients only and limited to allowlisted redirect URIs, pre-registered public clients, and PKCE with S256 only. `token_endpoint_auth_methods_supported` includes `none`.
+- **Tokens:** HMAC-signed access tokens, 10 minutes by default. Refresh tokens rotate under a lock. A lost response can be retried with the old token for 60 seconds and returns the same new token; replaying an earlier token after that revokes the grant, and a token that was never issued changes nothing. `/revoke` acts only on the caller's exact live token. Every token is bound to the identity in `--as`. A server acting as any other identity refuses it.
+- **Consent:** one resource owner types a one-time code minted by `bin/ratking-mcp-admin.ts consent`. The code is claimed atomically. Five wrong codes void only that approval request, and each source is rate-limited. Approval answers 200 with a page that navigates to the client, under a strict Content-Security-Policy.
+- **Origins and sessions:** the SDK's DNS-rebinding protection is on, with allowed hosts and origins from the public URL plus `allowedHosts` and `allowedOrigins`. Sessions close after 30 idle minutes without an open stream, and each grant keeps at most 8.
 - **Push:** the inbox is the resource `ratking://inbox` with `resources.subscribe`. The server sends `notifications/resources/updated` on the session's standalone SSE stream when the unsettled inbox changes. It finds changes with a lease-free peek every `inboxPollSeconds` (default 5), only while a session is subscribed. A reader would take the name's lease and fight `ack` and every other reader of the name; a peek holds nothing. The resource list never changes, so `listChanged` is false.
-- **Limits:** a per-grant rate limit (60 requests a minute by default, then 429 with `Retry-After`), a body cap (64 KiB by default, then 413), and one JSON log line per tool call with client, grant, tool, outcome, latency and message ids, never bodies or tokens.
-- **Probe:** `bin/ratking-mcp-probe.ts` checks the client's real path against the public URL using a probe-only grant that may call only `pending` and `whoami`.
+- **Limits:** a per-grant rate limit (60 requests a minute by default, then 429 with `Retry-After`), a body cap (64 KiB by default, then 413), and one JSON log line per tool call and inbox read with hashed client and grant references, tool, outcome, latency and message ids, never bodies or tokens.
+- **Probe:** `bin/ratking-mcp-probe.ts` checks the client's real path against the public URL using a probe-only grant that may call only `pending` and `whoami` and can't read or watch the inbox. It ends its session when done.
 
 [deploy/RUNBOOK.md](deploy/RUNBOOK.md) covers the unit, Tailscale Serve, secrets, consent, the probe and revocation.
 

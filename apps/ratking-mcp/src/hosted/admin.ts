@@ -1,9 +1,10 @@
-import { Clock, DateTime, Effect } from "effect";
+import { Clock, DateTime, Effect, FileSystem, Option } from "effect";
 
 import type { HostedConfig } from "./config.ts";
 import { checkPublicUrl } from "./config.ts";
 import {
   GrantRefused,
+  idRef,
   PROBE_CLIENT_ID,
   PROBE_SCOPE,
   randomToken,
@@ -31,6 +32,35 @@ export const resourceOf = (config: HostedConfig) =>
         )
       );
 
+const adminRefused = (reason: string) =>
+  new GrantRefused({ code: "invalid_request", reason });
+
+export const requireServiceUser = Effect.fn("RatkingMcp.requireServiceUser")(
+  function* requireServiceUser(config: HostedConfig, uid: number | undefined) {
+    const fs = yield* FileSystem.FileSystem;
+
+    const info = yield* fs
+      .stat(config.stateDirectory)
+      .pipe(
+        Effect.mapError(() =>
+          adminRefused(
+            "The state directory does not exist. Start the service once so it creates it, then run this as the service user."
+          )
+        )
+      );
+
+    const owner = Option.getOrUndefined(info.uid);
+
+    if (uid === undefined || owner === undefined || owner !== uid) {
+      return yield* adminRefused(
+        `Run this as the service user that owns the state directory (uid ${owner ?? "unknown"}), for example with sudo -u. Files written as anyone else break the service.`
+      );
+    }
+
+    return owner;
+  }
+);
+
 export const consentCode = Effect.fn("RatkingMcp.consentCode")(
   function* consentCode(
     config: HostedConfig,
@@ -44,7 +74,14 @@ export const consentCode = Effect.fn("RatkingMcp.consentCode")(
 );
 
 export const probeGrant = Effect.fn("RatkingMcp.probeGrant")(
-  function* probeGrant(config: HostedConfig, identity: string, days: number) {
+  function* probeGrant(
+    config: HostedConfig,
+    identity: string,
+    days: number,
+    tokenFile: string
+  ) {
+    const fs = yield* FileSystem.FileSystem;
+
     const state = yield* store(config.stateDirectory);
 
     const resource = yield* resourceOf(config);
@@ -66,9 +103,22 @@ export const probeGrant = Effect.fn("RatkingMcp.probeGrant")(
       scope: PROBE_SCOPE,
     };
 
+    yield* fs
+      .writeFileString(tokenFile, `${refreshToken}\n`, {
+        flag: "wx",
+        mode: 0o600,
+      })
+      .pipe(
+        Effect.mapError(() =>
+          adminRefused(
+            "Cannot create the token file. It must not exist yet, and its directory must be writable."
+          )
+        )
+      );
+
     yield* state.writeJson(state.files.grant(grantId), record);
 
-    return { grantId, refreshToken };
+    return { grantId, tokenFile };
   }
 );
 
@@ -80,7 +130,9 @@ export const listGrants = Effect.fn("RatkingMcp.listGrants")(
 
     return grants.map((grant) => ({
       clientId: grant.clientId,
+      clientRef: idRef(grant.clientId),
       grantId: grant.grantId,
+      grantRef: idRef(grant.grantId),
       identity: grant.identity,
       issuedAt: DateTime.formatIso(DateTime.makeUnsafe(grant.issuedAt)),
       refreshExpiresAt: DateTime.formatIso(

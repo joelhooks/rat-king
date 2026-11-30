@@ -109,8 +109,6 @@ it.live.prop(
 
       yield* Effect.promise(() => client.subscribeResource({ uri: INBOX_URI }));
 
-      yield* Effect.sleep("1500 millis");
-
       const arrived = yield* mail(server.who, 1, "accepted", {
         body,
         cc: [],

@@ -1,41 +1,70 @@
 #!/usr/bin/env node
 import { NodeRuntime, NodeServices } from "@effect/platform-node";
 import { AgentName } from "@rat-king/ratking-client/name";
-import { Effect, Schema } from "effect";
+import { Effect, Option, Schema } from "effect";
 
 import {
   consentCode,
   listGrants,
   probeGrant,
+  requireServiceUser,
   revoke,
 } from "../src/hosted/admin.ts";
 import type { HostedConfig } from "../src/hosted/config.ts";
 import { readHostedConfig } from "../src/hosted/config.ts";
 
 const USAGE = [
-  "ratking-mcp-admin consent --config <hosted.json> --as <name> [--minutes 10]",
-  "ratking-mcp-admin probe-grant --config <hosted.json> --as <name> [--days 365]",
+  "ratking-mcp-admin consent --config <hosted.json> --as <name> [--minutes 1-60]",
+  "ratking-mcp-admin probe-grant --config <hosted.json> --as <name> --out <new-file> [--days 1-3650]",
   "ratking-mcp-admin grants --config <hosted.json>",
   "ratking-mcp-admin revoke --config <hosted.json> (--grant <id> | --client <id> | --all)",
+  "Run every command as the service user, e.g. sudo -u ratking-mcp.",
 ].join("\n");
+
+const VALUED = new Set([
+  "as",
+  "client",
+  "config",
+  "days",
+  "grant",
+  "minutes",
+  "out",
+]);
+
+const parse = (argv: readonly string[]) => {
+  const flags = new Map<string, string>();
+
+  for (let index = 0; index < argv.length; index += 1) {
+    const key = argv[index] ?? "";
+
+    const name = key.startsWith("--") ? key.slice(2) : "";
+
+    const value = argv[index + 1];
+
+    if (name === "all" && !flags.has("all")) {
+      flags.set("all", "true");
+    } else if (
+      VALUED.has(name) &&
+      !flags.has(name) &&
+      value !== undefined &&
+      !value.startsWith("--")
+    ) {
+      flags.set(name, value);
+
+      index += 1;
+    } else {
+      return Option.none<Map<string, string>>();
+    }
+  }
+
+  return Option.some(flags);
+};
 
 const [command = "", ...rest] = process.argv.slice(2);
 
-const flags = new Map<string, string>();
+const parsed = parse(rest);
 
-for (let index = 0; index < rest.length; index += 1) {
-  const key = rest[index] ?? "";
-
-  const value = rest[index + 1];
-
-  if (key === "--all") {
-    flags.set("all", "true");
-  } else if (key.startsWith("--") && value !== undefined) {
-    flags.set(key.slice(2), value);
-
-    index += 1;
-  }
-}
+const flags = Option.getOrElse(parsed, () => new Map<string, string>());
 
 const print = (value: Schema.Json) =>
   Effect.sync(() => {
@@ -51,25 +80,44 @@ const usage = (why: string) =>
     process.exitCode = 2;
   });
 
-const identity = flags.get("as");
+const bounded = (name: string, fallback: number, maximum: number) => {
+  const raw = flags.get(name);
 
-const named = identity !== undefined && Schema.is(AgentName)(identity);
+  if (raw === undefined) {
+    return Option.some(fallback);
+  }
+
+  const value = /^[1-9][0-9]{0,4}$/u.test(raw) ? Number(raw) : 0;
+
+  return value >= 1 && value <= maximum ? Option.some(value) : Option.none();
+};
+
+const identity = Option.filter(
+  Option.fromNullishOr(flags.get("as")),
+  Schema.is(AgentName)
+);
 
 const consent = (config: HostedConfig) => {
-  const minutes = Number(flags.get("minutes") ?? "10");
+  const minutes = bounded("minutes", 10, 60);
 
-  return named && identity !== undefined
-    ? consentCode(config, identity, minutes).pipe(
-        Effect.flatMap((code) =>
-          print({
-            code,
-            expiresInMinutes: minutes,
-            identity,
-            next: "Send the code to the resource owner over Rat King with encrypt: true. It works once.",
-          })
-        )
-      )
-    : usage("consent needs a valid --as name");
+  if (Option.isNone(identity)) {
+    return usage("consent needs a valid --as name");
+  }
+
+  if (Option.isNone(minutes)) {
+    return usage("--minutes must be a whole number from 1 to 60");
+  }
+
+  return consentCode(config, identity.value, minutes.value).pipe(
+    Effect.flatMap((code) =>
+      print({
+        code,
+        expiresInMinutes: minutes.value,
+        identity: identity.value,
+        next: "Send the code to the resource owner over Rat King with encrypt: true. It works once.",
+      })
+    )
+  );
 };
 
 const grants = (config: HostedConfig) =>
@@ -77,26 +125,49 @@ const grants = (config: HostedConfig) =>
     Effect.flatMap((listed) => print({ grants: listed }))
   );
 
-const probe = (config: HostedConfig) =>
-  named && identity !== undefined
-    ? probeGrant(config, identity, Number(flags.get("days") ?? "365")).pipe(
-        Effect.flatMap((issued) =>
-          print({
-            grantId: issued.grantId,
-            next: "Store refreshToken in the secret store for the probe; it is shown once.",
-            refreshToken: issued.refreshToken,
-          })
-        )
-      )
-    : usage("probe-grant needs a valid --as name");
+const probe = (config: HostedConfig) => {
+  const days = bounded("days", 365, 3650);
+
+  const out = flags.get("out");
+
+  if (Option.isNone(identity)) {
+    return usage("probe-grant needs a valid --as name");
+  }
+
+  if (Option.isNone(days)) {
+    return usage("--days must be a whole number from 1 to 3650");
+  }
+
+  if (out === undefined) {
+    return usage(
+      "probe-grant needs --out <new-file>; the token is written there with mode 0600, never printed"
+    );
+  }
+
+  return probeGrant(config, identity.value, days.value, out).pipe(
+    Effect.flatMap((issued) =>
+      print({
+        grantId: issued.grantId,
+        next: "Move the token file's contents into the secret store for the probe, then delete the file.",
+        tokenFile: issued.tokenFile,
+      })
+    )
+  );
+};
 
 const revokeGrants = (config: HostedConfig) => {
   const grant = flags.get("grant");
 
   const client = flags.get("client");
 
-  if (flags.has("all")) {
-    return revoke(config, { all: true }).pipe(Effect.flatMap(print));
+  const chosen = [
+    flags.has("all"),
+    grant !== undefined,
+    client !== undefined,
+  ].filter(Boolean).length;
+
+  if (chosen !== 1) {
+    return usage("revoke needs exactly one of --grant, --client or --all");
   }
 
   if (grant !== undefined) {
@@ -104,7 +175,7 @@ const revokeGrants = (config: HostedConfig) => {
   }
 
   return client === undefined
-    ? usage("revoke needs --grant, --client or --all")
+    ? revoke(config, { all: true }).pipe(Effect.flatMap(print))
     : revoke(config, { client }).pipe(Effect.flatMap(print));
 };
 
@@ -115,24 +186,25 @@ const commands = new Map([
   ["revoke", revokeGrants],
 ]);
 
-const run = (config: HostedConfig) => {
-  const chosen = commands.get(command);
-
-  return chosen === undefined ? usage("Unknown command") : chosen(config);
-};
-
 const configPath = flags.get("config");
 
-if (configPath === undefined) {
+const chosen = commands.get(command);
+
+if (Option.isNone(parsed)) {
+  NodeRuntime.runMain(usage("Unknown, repeated or valueless flag"));
+} else if (chosen === undefined) {
+  NodeRuntime.runMain(usage("Unknown command"));
+} else if (configPath === undefined) {
   NodeRuntime.runMain(usage("--config is required"));
 } else {
   NodeRuntime.runMain(
     readHostedConfig(configPath).pipe(
-      Effect.flatMap(run),
+      Effect.tap((config) => requireServiceUser(config, process.getuid?.())),
+      Effect.flatMap(chosen),
       Effect.match({
         onFailure: (failure) => {
           process.stderr.write(
-            `${JSON.stringify({ failed: failure._tag, next: "Check the hosted config and the state directory's owner and mode.", why: failure.reason })}\n`
+            `${JSON.stringify({ failed: failure._tag, next: "Check the hosted config, and run as the service user that owns the state directory.", why: failure.reason })}\n`
           );
 
           process.exitCode = 1;

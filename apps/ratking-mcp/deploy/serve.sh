@@ -1,18 +1,29 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+readonly HTTPS_PORT=8443
+
+readonly PATHS=(
+  /mcp
+  /.well-known/oauth-protected-resource/mcp
+  /.well-known/oauth-authorization-server
+  /register
+  /authorize
+  /consent
+  /token
+  /revoke
+)
+
 usage() {
-  printf '%s\n' "usage: serve.sh <tailnet|public> <local-port> [--off]" >&2
+  printf '%s\n' "usage: serve.sh <tailnet|public> <hosted.json> [--off]" >&2
   exit 2
 }
 
-[[ $# -ge 2 ]] || usage
+[[ $# -ge 2 && $# -le 3 ]] || usage
 
 exposure=$1
-port=$2
+config=$2
 mode=${3:-on}
-
-[[ $port =~ ^[0-9]+$ ]] || usage
 
 case $exposure in
   tailnet) verb=serve ;;
@@ -20,13 +31,40 @@ case $exposure in
   *) usage ;;
 esac
 
-if [[ $mode == --off ]]; then
-  tailscale "$verb" --https=8443 off
-  exit 0
-fi
+[[ $mode == on || $mode == --off ]] || usage
 
-[[ $mode == on ]] || usage
+command -v jq >/dev/null || {
+  printf '%s\n' '{"failed":"Dependency","why":"jq is required to read listen.port from the hosted config","next":"install jq"}' >&2
+  exit 1
+}
 
-tailscale "$verb" --bg --https=8443 "http://127.0.0.1:${port}"
+[[ -r $config ]] || {
+  printf '%s\n' '{"failed":"Config","why":"the hosted config is not readable","next":"pass the instance hosted.json"}' >&2
+  exit 1
+}
 
-tailscale "$verb" status
+port=$(jq -er '.listen.port | select(type == "number" and . > 0 and . < 65536)' "$config") || {
+  printf '%s\n' '{"failed":"Config","why":"listen.port is missing or not a port number","next":"set listen.port in the hosted config"}' >&2
+  exit 1
+}
+
+host=$(jq -er '.listen.host' "$config")
+
+for path in "${PATHS[@]}"; do
+  if [[ $mode == --off ]]; then
+    tailscale "$verb" --https="$HTTPS_PORT" --set-path="$path" off
+  else
+    tailscale "$verb" --bg --https="$HTTPS_PORT" --set-path="$path" "http://${host}:${port}${path}"
+  fi
+done
+
+tailscale serve status --json |
+  jq -c --arg port "$HTTPS_PORT" '
+    (.Web // {} | to_entries | map(select(.key | endswith(":" + $port))) | first) as $web
+    | {
+        event: "serve",
+        exposure: (if $web == null then "unmapped"
+          elif (.AllowFunnel // {})[$web.key] == true then "public"
+          else "tailnet" end),
+        paths: (($web.value.Handlers // {}) | keys)
+      }'

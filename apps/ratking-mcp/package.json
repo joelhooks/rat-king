@@ -8,6 +8,9 @@
     "ratking-mcp-probe": "./bin/ratking-mcp-probe.ts"
   },
   "type": "module",
+  "scripts": {
+    "deploy:check": "deploy/check.sh"
+  },
   "dependencies": {
     "@effect/platform-node": "4.1.4",
     "@modelcontextprotocol/sdk": "1.29.0",

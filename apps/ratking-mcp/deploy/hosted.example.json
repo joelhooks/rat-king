@@ -16,9 +16,14 @@
       "redirect_uris": ["https://www.cursor.com/agents/mcp/oauth/callback"]
     }
   ],
+  "tailscale": "/usr/bin/tailscale",
   "accessTokenSeconds": 600,
   "refreshTokenSeconds": 2592000,
   "rateLimitPerMinute": 60,
+  "tokenRequestsPer15Minutes": 50,
+  "consentAttemptsPerMinute": 10,
   "maxBodyBytes": 65536,
-  "inboxPollSeconds": 5
+  "inboxPollSeconds": 5,
+  "sessionIdleSeconds": 1800,
+  "sessionsPerGrant": 8
 }

@@ -152,6 +152,8 @@ export const probe = Effect.fn("RatkingMcp.probe")(function* probe(input: {
 
         return listed.value.pending.length;
       } finally {
+        await transport.terminateSession().catch(() => null);
+
         await client.close();
       }
     },

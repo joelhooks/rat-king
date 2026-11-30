@@ -17,6 +17,7 @@ import {
   Path,
   Redacted,
   Schema,
+  Semaphore,
 } from "effect";
 
 import { ACCESS_FIELD, REFRESH_FIELD } from "./wire.ts";
@@ -36,9 +37,11 @@ export const GrantRecord = Schema.Struct({
   grantId: Schema.String,
   identity: Schema.String,
   issuedAt: Schema.Finite,
+  previousHashes: Schema.optionalKey(Schema.Array(Schema.String)),
   refreshExpiresAt: Schema.Finite,
   refreshHash: Schema.String,
   resource: Schema.String,
+  rotatedAt: Schema.optionalKey(Schema.Finite),
   scope: Scope,
 });
 
@@ -97,6 +100,8 @@ export const randomToken = (size = 32) => encode(randomBytes(size));
 export const sha256 = (value: string) =>
   createHash("sha256").update(value).digest("hex");
 
+export const idRef = (id: string) => sha256(id).slice(0, 12);
+
 const sameText = (left: string, right: string) => {
   const a = Buffer.from(left);
 
@@ -144,7 +149,9 @@ export interface GrantOptions {
 
 const CODE_SECONDS = 60;
 
-const CONSENT_FAILURE_LIMIT = 5;
+export const REFRESH_GRACE_SECONDS = 60;
+
+const PREVIOUS_HASH_LIMIT = 16;
 
 const CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -274,19 +281,17 @@ export const store = Effect.fn("RatkingMcp.grantStore")(function* store(
     }
   );
 
-  const clearConsentCodes = fs.readDirectory(files.consentDirectory).pipe(
-    Effect.mapError(failed("Cannot list consent codes")),
-    Effect.flatMap((names) =>
-      Effect.forEach(
-        names,
-        (name) => remove(path.join(files.consentDirectory, name)),
-        { discard: true }
-      )
-    )
-  );
+  const claim = (file: string) => {
+    const claimed = `${file}.${randomToken(6)}.claimed`;
+
+    return fs.rename(file, claimed).pipe(
+      Effect.as(Option.some(claimed)),
+      Effect.orElseSucceed(() => Option.none<string>())
+    );
+  };
 
   return {
-    clearConsentCodes,
+    claim,
     files,
     grant,
     grants,
@@ -307,7 +312,7 @@ const makeGrants = Effect.fn("RatkingMcp.makeGrants")(function* makeGrants(
 
   const codes = new Map<string, PendingCode>();
 
-  let consentFailures = 0;
+  const rotation = yield* Semaphore.make(1);
 
   const signature = (payload: string) =>
     createHmac("sha256", Redacted.value(options.signingKey))
@@ -367,44 +372,53 @@ const makeGrants = Effect.fn("RatkingMcp.makeGrants")(function* makeGrants(
     }
   );
 
+  const consentRefused = refuse(
+    "access_denied",
+    "That code is wrong, used or expired."
+  );
+
+  const liveConsent = (record: Option.Option<typeof ConsentRecord.Type>) =>
+    Clock.currentTimeMillis.pipe(
+      Effect.flatMap((now) =>
+        Option.isNone(record) ||
+        record.value.expiresAt < now ||
+        record.value.identity !== options.identity
+          ? Effect.fail(consentRefused)
+          : Effect.succeed(record.value.identity)
+      )
+    );
+
+  const checkConsentCode = (code: string) =>
+    state
+      .readJson(ConsentRecord, state.files.consent(code))
+      .pipe(Effect.flatMap(liveConsent));
+
   const redeemConsentCode = Effect.fn("RatkingMcp.redeemConsentCode")(
     function* redeemConsentCode(code: string) {
-      const now = yield* Clock.currentTimeMillis;
+      const claimed = yield* state.claim(state.files.consent(code));
 
-      const file = state.files.consent(code);
-
-      const found = yield* state.readJson(ConsentRecord, file);
-
-      yield* state.remove(file);
-
-      if (
-        Option.isNone(found) ||
-        found.value.expiresAt < now ||
-        found.value.identity !== options.identity
-      ) {
-        consentFailures += 1;
-
-        if (consentFailures >= CONSENT_FAILURE_LIMIT) {
-          consentFailures = 0;
-
-          yield* state.clearConsentCodes;
-
-          return yield* refuse(
-            "access_denied",
-            "Too many wrong codes. Every outstanding code is void; ask the desk for a new one."
-          );
-        }
-
-        return yield* refuse(
-          "access_denied",
-          "That code is wrong, used or expired."
-        );
+      if (Option.isNone(claimed)) {
+        return yield* consentRefused;
       }
 
-      consentFailures = 0;
+      const found = yield* state.readJson(ConsentRecord, claimed.value);
 
-      return found.value.identity;
+      yield* state.remove(claimed.value);
+
+      return yield* liveConsent(found);
     }
+  );
+
+  const prune = Clock.currentTimeMillis.pipe(
+    Effect.map((now) => {
+      for (const [code, found] of codes) {
+        if (found.expiresAt < now) {
+          codes.delete(code);
+        }
+      }
+
+      return codes.size;
+    })
   );
 
   const issueCode = Effect.fn("RatkingMcp.issueCode")(function* issueCode(
@@ -418,6 +432,11 @@ const makeGrants = Effect.fn("RatkingMcp.makeGrants")(function* makeGrants(
 
     return code;
   });
+
+  const discardCode = (code: string) =>
+    Effect.sync(() => {
+      codes.delete(code);
+    });
 
   const pendingCode = (clientId: string, code: string) =>
     Clock.currentTimeMillis.pipe(
@@ -543,7 +562,36 @@ const makeGrants = Effect.fn("RatkingMcp.makeGrants")(function* makeGrants(
     }
   );
 
-  const refresh = Effect.fn("RatkingMcp.refresh")(function* refresh(input: {
+  const rotatedFrom = (grantId: string, token: string) =>
+    `rkrt.${grantId}.${signature(`rotate:${token}`)}`;
+
+  const classify = (record: GrantRecord, token: string, now: number) => {
+    const presented = sha256(token);
+
+    if (sameText(presented, record.refreshHash)) {
+      return "current" as const;
+    }
+
+    const previous = record.previousHashes ?? [];
+
+    const [latest] = previous;
+
+    if (
+      latest !== undefined &&
+      sameText(presented, latest) &&
+      record.rotatedAt !== undefined &&
+      now - record.rotatedAt <= REFRESH_GRACE_SECONDS * 1000 &&
+      sameText(sha256(rotatedFrom(record.grantId, token)), record.refreshHash)
+    ) {
+      return "grace" as const;
+    }
+
+    return previous.some((hash) => sameText(presented, hash))
+      ? ("replayed" as const)
+      : ("unknown" as const);
+  };
+
+  const rotate = Effect.fn("RatkingMcp.rotate")(function* rotate(input: {
     readonly clientId: string;
     readonly refreshToken: string;
     readonly resource: string | undefined;
@@ -571,13 +619,19 @@ const makeGrants = Effect.fn("RatkingMcp.makeGrants")(function* makeGrants(
       );
     }
 
-    if (!sameText(sha256(input.refreshToken), record.refreshHash)) {
+    const presented = classify(record, input.refreshToken, now);
+
+    if (presented === "replayed") {
       yield* state.revokeGrant(grantId);
 
       return yield* refuse(
         "invalid_grant",
         "Refresh token reused; the grant is revoked"
       );
+    }
+
+    if (presented === "unknown") {
+      return yield* refuse("invalid_grant", "Unknown refresh token");
     }
 
     if (record.refreshExpiresAt < now) {
@@ -594,14 +648,32 @@ const makeGrants = Effect.fn("RatkingMcp.makeGrants")(function* makeGrants(
       return yield* tokensFor(record, input.refreshToken);
     }
 
-    const rotated = `rkrt.${grantId}.${randomToken()}`;
+    const rotated = rotatedFrom(grantId, input.refreshToken);
 
-    const next: GrantRecord = { ...record, refreshHash: sha256(rotated) };
+    if (presented === "grace") {
+      return yield* tokensFor(record, rotated);
+    }
+
+    const next: GrantRecord = {
+      ...record,
+      previousHashes: [
+        record.refreshHash,
+        ...(record.previousHashes ?? []),
+      ].slice(0, PREVIOUS_HASH_LIMIT),
+      refreshHash: sha256(rotated),
+      rotatedAt: now,
+    };
 
     yield* state.writeJson(state.files.grant(grantId), next);
 
     return yield* tokensFor(next, rotated);
   });
+
+  const refresh = (input: {
+    readonly clientId: string;
+    readonly refreshToken: string;
+    readonly resource: string | undefined;
+  }) => rotation.withPermits(1)(rotate(input));
 
   const verify = Effect.fn("RatkingMcp.verify")(function* verify(
     token: string
@@ -655,36 +727,58 @@ const makeGrants = Effect.fn("RatkingMcp.makeGrants")(function* makeGrants(
     return verified;
   });
 
+  const revokeRefresh = Effect.fn("RatkingMcp.revokeRefresh")(
+    function* revokeRefresh(clientId: string, token: string) {
+      const now = yield* Clock.currentTimeMillis;
+
+      const grantId = token.split(".")[1] ?? "";
+
+      const found = yield* state.grant(grantId);
+
+      if (
+        Option.isSome(found) &&
+        found.value.clientId === clientId &&
+        classify(found.value, token, now) !== "unknown"
+      ) {
+        yield* state.revokeGrant(grantId);
+
+        return true;
+      }
+
+      return false;
+    }
+  );
+
   const revokeToken = Effect.fn("RatkingMcp.revokeToken")(function* revokeToken(
     clientId: string,
     token: string
   ) {
-    const grantId = token.startsWith("rkrt.")
-      ? Option.fromNullishOr(token.split(".")[1])
-      : yield* verify(token).pipe(
-          Effect.map((verified) => Option.some(verified.grantId)),
-          Effect.orElseSucceed(Option.none<string>)
-        );
-
-    if (Option.isNone(grantId)) {
-      return;
+    if (token.startsWith("rkrt.")) {
+      return yield* rotation.withPermits(1)(revokeRefresh(clientId, token));
     }
 
-    const found = yield* state.grant(grantId.value);
+    const verified = yield* verify(token).pipe(Effect.option);
 
-    if (Option.isSome(found) && found.value.clientId === clientId) {
-      yield* state.revokeGrant(grantId.value);
+    if (Option.isNone(verified) || verified.value.clientId !== clientId) {
+      return false;
     }
+
+    yield* state.revokeGrant(verified.value.grantId);
+
+    return true;
   });
 
   return {
     allowedRedirect,
+    checkConsentCode,
     createGrant,
+    discardCode,
     exchangeCode,
     getClient,
     identity: options.identity,
     issueCode,
     pendingCode,
+    prune,
     redeemConsentCode,
     refresh,
     registerClient,
@@ -694,6 +788,8 @@ const makeGrants = Effect.fn("RatkingMcp.makeGrants")(function* makeGrants(
     verify,
   };
 });
+
+export type GrantsService = Effect.Success<ReturnType<typeof makeGrants>>;
 
 export class Grants extends Context.Service<
   Grants,
