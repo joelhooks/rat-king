@@ -53,3 +53,5 @@ export const KitManifest = Schema.Struct({
 });
 
 export type KitManifestValue = typeof KitManifest.Type;
+
+export const PROBE_HEADER = "x-grokbox-enrol";

@@ -10,6 +10,7 @@ import {
 import { HttpClient } from "effect/http";
 import { ChildProcessSpawner } from "effect/process";
 
+import * as ListNames from "../../../packages/lexicon/src/identity.listNames.ts";
 import * as Register from "../../../packages/lexicon/src/identity.register.ts";
 import * as Retire from "../../../packages/lexicon/src/identity.retireName.ts";
 import * as Runtime from "../../../packages/lexicon/src/runtime.ts";
@@ -24,22 +25,46 @@ import { runCommand } from "../../../packages/ratking-client/src/process.ts";
 import { SecretStore } from "../../../packages/ratking-client/src/secrets.ts";
 import { Whois } from "./gate.ts";
 import type { PeerValue } from "./gate.ts";
-import type { PublicDocument } from "./rotation.ts";
+import type { PublicDocument, RowValue } from "./rotation.ts";
 import {
+  fingerprintOfDocument,
+  generationOf,
   Generations,
   Ledger,
   LedgerError,
+  NameTaken,
   Registrar,
   RegistrarError,
 } from "./rotation.ts";
 
 const WhoisOutput = Schema.Struct({
   Node: Schema.Struct({
-    ComputedName: Schema.String,
-    MachineAuthorized: Schema.optionalKey(Schema.Boolean),
+    ComputedName: Schema.optionalKey(Schema.String),
+    Name: Schema.optionalKey(Schema.String),
+    StableID: Schema.optionalKey(Schema.String),
     Tags: Schema.optionalKey(Schema.Array(Schema.String)),
   }),
 });
+
+export const peerOfWhois = (json: string): Option.Option<PeerValue> =>
+  Schema.decodeUnknownOption(Schema.fromJsonString(WhoisOutput))(json).pipe(
+    Option.flatMap((output) => {
+      const node =
+        output.Node.ComputedName ?? output.Node.Name?.split(".")[0] ?? "";
+
+      if (node.length === 0) {
+        return Option.none();
+      }
+
+      const peer = { node, tags: output.Node.Tags ?? [] };
+
+      return Option.some(
+        output.Node.StableID === undefined
+          ? peer
+          : { ...peer, stableId: output.Node.StableID }
+      );
+    })
+  );
 
 export const tailscaleWhois = Layer.effect(
   Whois,
@@ -63,22 +88,39 @@ export const tailscaleWhois = Layer.effect(
         return Option.none<PeerValue>();
       }
 
-      const output = yield* Schema.decodeUnknownEffect(
-        Schema.fromJsonString(WhoisOutput)
-      )(result.value.stdout).pipe(Effect.option);
-
-      return output.pipe(
-        Option.map((value) => ({
-          authorized: value.Node.MachineAuthorized ?? false,
-          node: value.Node.ComputedName,
-          tags: value.Node.Tags ?? [],
-        }))
-      );
+      return peerOfWhois(result.value.stdout);
     });
 
     return Whois.of({ lookup });
   })
 );
+
+export const fileWhois = (file: string) =>
+  Layer.effect(
+    Whois,
+    Effect.gen(function* makeFileWhois() {
+      const fs = yield* FileSystem.FileSystem;
+
+      const table = yield* fs
+        .readFileString(file)
+        .pipe(
+          Effect.flatMap(
+            Schema.decodeUnknownEffect(
+              Schema.fromJsonString(Schema.Record(Schema.String, Schema.Json))
+            )
+          )
+        );
+
+      return Whois.of({
+        lookup: (address) =>
+          Effect.succeed(
+            Option.fromNullishOr(table[address.replace(/^::ffff:/u, "")]).pipe(
+              Option.flatMap((entry) => peerOfWhois(JSON.stringify(entry)))
+            )
+          ),
+      });
+    })
+  );
 
 const ledgerFailed = (reason: string) => () => new LedgerError({ reason });
 
@@ -142,10 +184,147 @@ export const fileLedger = (file: string) =>
     })
   );
 
+const NamePage = Schema.Struct({
+  cursor: Schema.optionalKey(Schema.String),
+  names: Schema.Array(
+    Schema.Struct({
+      document: Schema.Struct({
+        verificationMethod: Schema.Array(
+          Schema.Struct({
+            id: Schema.String,
+            publicKeyJwk: Schema.optionalKey(
+              Schema.Struct({
+                x: Schema.optionalKey(Schema.String),
+                y: Schema.optionalKey(Schema.String),
+              })
+            ),
+          })
+        ),
+      }),
+      name: Schema.String,
+    })
+  ),
+});
+
 const ErrorBody = Schema.Struct({
   error: Schema.String,
   message: Schema.optionalKey(Schema.String),
 });
+
+export interface IssuerAnswer {
+  readonly body: unknown;
+  readonly status: number;
+}
+
+export type IssuerSend = (
+  request: XrpcRequest
+) => Effect.Effect<IssuerAnswer, RegistrarError>;
+
+export const registrarOver = (send: IssuerSend) => {
+  const call = Effect.fn("Grokbox.issuerCall")(function* call(
+    nsid: string,
+    input: XrpcRequest["input"],
+    params?: XrpcRequest["params"]
+  ) {
+    const response = yield* send({
+      input,
+      method: params === undefined ? "POST" : "GET",
+      nsid,
+      params,
+    });
+
+    if (response.status !== 200) {
+      const error = Schema.decodeUnknownOption(ErrorBody)(response.body);
+
+      return yield* new RegistrarError({
+        code: Option.match(error, {
+          onNone: () => "",
+          onSome: (answer) => answer.error,
+        }),
+        reason: `${nsid} HTTP ${response.status} ${Option.match(error, {
+          onNone: () => "",
+          onSome: (answer) => `${answer.error} ${answer.message ?? ""}`.trim(),
+        })}`,
+      });
+    }
+
+    return response.body;
+  });
+
+  const page = Effect.fn("Grokbox.namePage")(function* page(
+    alias: string,
+    cursor: Option.Option<string>
+  ) {
+    const params = yield* Schema.encodeEffect(ListNames.Params)({
+      all: true,
+      limit: 100,
+      match: `${alias}-g`,
+      ...Option.match(cursor, {
+        onNone: () => ({}),
+        onSome: (value) => ({ cursor: value }),
+      }),
+    }).pipe(Effect.mapError(registrarFailed("name filter is not encodable")));
+
+    return yield* call(ListNames.Method.nsid, undefined, params).pipe(
+      Effect.flatMap((body) =>
+        Schema.decodeUnknownEffect(NamePage)(body).pipe(
+          Effect.mapError(registrarFailed("issuer answered an invalid list"))
+        )
+      )
+    );
+  });
+
+  const rows = Effect.fn("Grokbox.rows")(function* rows(alias: string) {
+    const found: RowValue[] = [];
+
+    let cursor = Option.none<string>();
+
+    for (let pages = 0; pages < 100; pages += 1) {
+      const listed = yield* page(alias, cursor);
+
+      for (const entry of listed.names) {
+        if (generationOf(alias, entry.name) !== undefined) {
+          found.push({
+            fingerprint: fingerprintOfDocument(entry.document),
+            name: entry.name,
+          });
+        }
+      }
+
+      if (listed.cursor === undefined) {
+        return found;
+      }
+
+      cursor = Option.some(listed.cursor);
+    }
+
+    return yield* new RegistrarError({
+      reason: `more than 100 pages of ${alias} rows`,
+    });
+  });
+
+  return Registrar.of({
+    register: (name, document) =>
+      encode({ document, name }).pipe(
+        Effect.flatMap((input) => call(Register.Method.nsid, input)),
+        Effect.mapError((refusal): NameTaken | RegistrarError =>
+          refusal.code === "NameTaken" ? new NameTaken({ row: name }) : refusal
+        ),
+        Effect.flatMap((body) =>
+          Schema.decodeUnknownEffect(Register.Output)(body).pipe(
+            Effect.mapError(registrarFailed("issuer answered an invalid body"))
+          )
+        ),
+        Effect.map((output) => output.did)
+      ),
+    retire: (name, successor) =>
+      encode({ name, successor }).pipe(
+        Effect.flatMap((input) => call(Retire.Method.nsid, input)),
+        Effect.asVoid
+      ),
+    rows,
+  });
+};
 
 export const issuerRegistrar = Layer.effect(
   Registrar,
@@ -166,9 +345,8 @@ export const issuerRegistrar = Layer.effect(
             ),
     });
 
-    const call = Effect.fn("Grokbox.issuerCall")(function* call(
-      nsid: string,
-      input: XrpcRequest["input"]
+    const send = Effect.fn("Grokbox.issuerSend")(function* send(
+      request: XrpcRequest
     ) {
       const host = yield* store.lease(service.host).pipe(
         Effect.flatMap((secret) =>
@@ -178,13 +356,6 @@ export const issuerRegistrar = Layer.effect(
         ),
         Effect.mapError(registrarFailed("host identity is not leasable"))
       );
-
-      const request: XrpcRequest = {
-        input,
-        method: "POST",
-        nsid,
-        params: undefined,
-      };
 
       const response = yield* Transport.use((transport) =>
         transport.request(request)
@@ -200,39 +371,9 @@ export const issuerRegistrar = Layer.effect(
         Effect.mapError(registrarFailed("issuer is unreachable"))
       );
 
-      if (response.status !== 200) {
-        return yield* new RegistrarError({
-          reason: `${nsid} HTTP ${response.status} ${Option.match(
-            Schema.decodeUnknownOption(ErrorBody)(response.body),
-            {
-              onNone: () => "",
-              onSome: (body) => `${body.error} ${body.message ?? ""}`.trim(),
-            }
-          )}`,
-        });
-      }
-
-      return response.body;
+      return { body: response.body, status: response.status };
     });
 
-    return Registrar.of({
-      register: (name, document) =>
-        encode({ document, name }).pipe(
-          Effect.flatMap((input) => call(Register.Method.nsid, input)),
-          Effect.flatMap((body) =>
-            Schema.decodeUnknownEffect(Register.Output)(body).pipe(
-              Effect.mapError(
-                registrarFailed("issuer answered an invalid body")
-              )
-            )
-          ),
-          Effect.map((output) => output.did)
-        ),
-      retire: (name, successor) =>
-        encode({ name, successor }).pipe(
-          Effect.flatMap((input) => call(Retire.Method.nsid, input)),
-          Effect.asVoid
-        ),
-    });
+    return registrarOver(send);
   })
 );

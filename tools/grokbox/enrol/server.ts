@@ -12,10 +12,10 @@ import {
 import type { HttpServerRequest } from "effect/http";
 import { HttpServerResponse } from "effect/http";
 
-import { decodeKeys } from "./contract.ts";
+import { decodeKeys, PROBE_HEADER } from "./contract.ts";
 import type { KitManifestValue } from "./contract.ts";
 import { admit, Limit, Whois } from "./gate.ts";
-import type { GatePolicy } from "./gate.ts";
+import type { GatePolicy, PeerValue } from "./gate.ts";
 import { enrol } from "./rotation.ts";
 import type { RotationPolicy } from "./rotation.ts";
 
@@ -104,7 +104,8 @@ const routeOf = (method: string, path: string, manifest: KitManifestValue) => {
 
 const enrolRoute = Effect.fn("Grokbox.enrolRoute")(function* enrolRoute(
   request: HttpServerRequest.HttpServerRequest,
-  settings: EnrolSettingsValue
+  settings: EnrolSettingsValue,
+  stableId: string | undefined
 ) {
   const text = yield* readBody(request);
 
@@ -121,7 +122,7 @@ const enrolRoute = Effect.fn("Grokbox.enrolRoute")(function* enrolRoute(
     )
   );
 
-  const outcome = yield* enrol(settings.rotation, keys).pipe(
+  const outcome = yield* enrol(settings.rotation, keys, stableId).pipe(
     Semaphore.withPermit(settings.enrolLock),
     Effect.catchTags({
       KeyRetired: (error) =>
@@ -139,9 +140,11 @@ const enrolRoute = Effect.fn("Grokbox.enrolRoute")(function* enrolRoute(
     })
   );
 
+  const { nodeChanged, ...answer } = outcome;
+
   return {
-    body: { ...outcome, config: settings.boxConfig },
-    outcome: `${outcome.rotated ? "rotated" : "repeat"} ${outcome.name} forwarding=${outcome.forwarding === "ok" ? "ok" : "pending"}`,
+    body: { ...answer, config: settings.boxConfig },
+    outcome: `${outcome.rotated ? "rotated" : "repeat"} ${outcome.name} forwarding=${outcome.forwarding === "ok" ? "ok" : "pending"}${nodeChanged ? " node-changed" : ""}`,
   };
 });
 
@@ -162,6 +165,10 @@ export const handle = Effect.fn("Grokbox.handle")(function* handle(
     onSome: (value) => value.node,
   });
 
+  const stableId = Option.getOrUndefined(
+    Option.flatMapNullishOr(peer, (value: PeerValue) => value.stableId)
+  );
+
   const log = (status: number, outcome: string) =>
     Effect.gen(function* line() {
       yield* Console.error(
@@ -171,6 +178,7 @@ export const handle = Effect.fn("Grokbox.handle")(function* handle(
           node,
           outcome,
           path: path.length > 80 ? path.slice(0, 80) : path,
+          stableId: stableId ?? "unknown",
           status,
         })
       );
@@ -198,7 +206,10 @@ export const handle = Effect.fn("Grokbox.handle")(function* handle(
     if (route === "probe") {
       return {
         outcome: "probe",
-        response: HttpServerResponse.empty({ status: 204 }),
+        response: HttpServerResponse.empty({
+          headers: { [PROBE_HEADER]: "1" },
+          status: 204,
+        }),
       };
     }
 
@@ -235,7 +246,7 @@ export const handle = Effect.fn("Grokbox.handle")(function* handle(
       };
     }
 
-    const enrolled = yield* enrolRoute(request, settings);
+    const enrolled = yield* enrolRoute(request, settings, stableId);
 
     return {
       outcome: enrolled.outcome,
@@ -244,7 +255,7 @@ export const handle = Effect.fn("Grokbox.handle")(function* handle(
   });
 
   return yield* served.pipe(
-    Effect.tap(({ outcome }) => log(200, outcome)),
+    Effect.tap(({ outcome, response }) => log(response.status, outcome)),
     Effect.map(({ response }) => response),
     Effect.catchTag("Refused", (refusal) =>
       log(refusal.status, `${refusal.error}: ${refusal.reason}`).pipe(
@@ -252,7 +263,6 @@ export const handle = Effect.fn("Grokbox.handle")(function* handle(
           path === "/bootstrap"
             ? HttpServerResponse.text(refusalScript(refusal), {
                 contentType: "text/x-shellscript",
-                status: refusal.status,
               })
             : HttpServerResponse.jsonUnsafe(
                 { error: refusal.error, reason: refusal.reason },

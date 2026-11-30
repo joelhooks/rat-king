@@ -14,11 +14,17 @@ import {
   Semaphore,
 } from "effect";
 import { FetchHttpClient, HttpServer, HttpServerRequest } from "effect/http";
+import type { PlatformError } from "effect/PlatformError";
 import type { ChildProcessSpawner } from "effect/process";
 
 import { settingsLayer } from "../../../packages/ratking-client/src/config.ts";
 import { secretStoreLayer } from "../../../packages/ratking-client/src/secrets.ts";
-import { fileLedger, issuerRegistrar } from "./adapters.ts";
+import {
+  fileLedger,
+  fileWhois,
+  issuerRegistrar,
+  tailscaleWhois,
+} from "./adapters.ts";
 import { bootstrapScript } from "./bootstrap-script.ts";
 import { KitManifest } from "./contract.ts";
 import { limitLayer } from "./gate.ts";
@@ -125,9 +131,26 @@ const limits = limitLayer({
   probe: { limit: 240, periodMs: 3_600_000 },
 });
 
-export const enrolServer = <E>(
-  whois: Layer.Layer<Whois, E, ChildProcessSpawner.ChildProcessSpawner>
-) =>
+export const whoisLayer = Layer.unwrap(
+  Effect.gen(function* chooseWhois() {
+    const file = yield* Config.option(
+      Config.String("GROKBOX_ENROL_WHOIS_FILE")
+    );
+
+    const chosen: Layer.Layer<
+      Whois,
+      PlatformError | Schema.SchemaError,
+      ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem
+    > = Option.match(file, {
+      onNone: () => tailscaleWhois,
+      onSome: (path) => fileWhois(path),
+    });
+
+    return chosen.pipe(Layer.provide(NodeServices.layer));
+  })
+);
+
+export const enrolServer = () =>
   Effect.gen(function* serve() {
     const host = yield* Config.String("GROKBOX_ENROL_HOST");
 
@@ -138,7 +161,7 @@ export const enrolServer = <E>(
     const services = Layer.mergeAll(
       Layer.effect(EnrolSettings, loadSettings),
       limits,
-      whois,
+      whoisLayer,
       fileLedger(ledger),
       issuerRegistrar.pipe(
         Layer.provide(secretStoreLayer),

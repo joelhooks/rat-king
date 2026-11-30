@@ -19,7 +19,7 @@ import { Option, Schema } from "effect";
 
 import { secretName } from "../../../packages/ratking-client/src/name.ts";
 import { addSecret, leaseSecret } from "../private-store.ts";
-import { EnrolResponse, Refusal } from "./contract.ts";
+import { EnrolResponse, PROBE_HEADER, Refusal } from "./contract.ts";
 import type { EnrolResponseValue } from "./contract.ts";
 import { documentFor } from "./rotation.ts";
 
@@ -63,6 +63,7 @@ export const proxyCandidates = (
 export interface Answer {
   readonly status: number;
   readonly body: string;
+  readonly marked: boolean;
 }
 
 export const send = async (
@@ -107,14 +108,18 @@ export const send = async (
     return fail("http", "no response");
   }
 
-  return { body: await readText(response), status: response.statusCode ?? 0 };
+  return {
+    body: await readText(response),
+    marked: response.headers[PROBE_HEADER] === "1",
+    status: response.statusCode ?? 0,
+  };
 };
 
-const reaches = async (url: string, route: Route) => {
+export const reaches = async (url: string, route: Route) => {
   try {
     const answer = await send(url, route, "GET", undefined, 8000);
 
-    return answer.status > 0 && answer.status < 500;
+    return answer.status === 204 && answer.marked;
   } catch {
     return false;
   }
@@ -174,12 +179,17 @@ export interface ProcessEntry {
 }
 
 const kitPatterns = [
-  /(?:^|[\s/])ratking-mcp(?:\.ts|\.mjs)?(?:\s|$)/u,
-  /apps\/ratking-(?:cli|mcp)\/bin\//u,
+  /apps\/ratking-cli\/bin\//u,
   /tools\/grokbox\//u,
   /(?:^|[\s/])ratking(?:\.mjs|\.ts)(?:\s|$)/u,
   /ratking-citizen/u,
   /wake[-_]bridge/u,
+];
+
+const sparedPatterns = [
+  /ratking-mcp/u,
+  /tailscale/u,
+  /(?:^|\/)ensure\.sh(?:\s|$)/u,
 ];
 
 export const staleProcesses = (
@@ -197,7 +207,7 @@ export const staleProcesses = (
       entry.uid === options.uid &&
       !options.spare.has(entry.pid) &&
       !line.includes(options.keep) &&
-      !/(?:^|\/)tailscaled?(?:\s|$)/u.test(entry.argv[0] ?? "") &&
+      !sparedPatterns.some((pattern) => pattern.test(line)) &&
       kitPatterns.some((pattern) => pattern.test(line))
     );
   });
@@ -341,25 +351,6 @@ const loadKeys = async (file: string, fresh: boolean) => {
   writePrivate(file, JSON.stringify(keys), 0o600);
 
   return keys;
-};
-
-const TailscaleStatus = Schema.fromJsonString(
-  Schema.Struct({ TUN: Schema.Boolean })
-);
-
-const tunMode = () => {
-  const status = spawnSync("tailscale", ["status", "--json"], {
-    encoding: "utf-8",
-    timeout: 5000,
-  });
-
-  return Option.match(
-    Schema.decodeUnknownOption(TailscaleStatus)(status.stdout ?? ""),
-    {
-      onNone: () => "unknown",
-      onSome: (parsed) => String(parsed.TUN),
-    }
-  );
 };
 
 export interface RebuildOptions {
@@ -562,37 +553,71 @@ const installLaunchers = (
   return cli;
 };
 
-const InboxOutput = Schema.fromJsonString(
-  Schema.Struct({ messages: Schema.Array(Schema.Unknown) })
+const InboxPage = Schema.fromJsonString(
+  Schema.Struct({
+    hasMore: Schema.optionalKey(Schema.Boolean),
+    messages: Schema.Array(Schema.Unknown),
+    throughSeq: Schema.Int,
+    unreadable: Schema.optionalKey(Schema.Array(Schema.Unknown)),
+  })
 );
+
+export type InboxPageValue = typeof InboxPage.Type;
+
+export const countUnread = (
+  peek: (after: number) => InboxPageValue,
+  maxPages = 200
+) => {
+  let after = 0;
+
+  let unread = 0;
+
+  for (let pages = 0; pages < maxPages; pages += 1) {
+    const page = peek(after);
+
+    unread += page.messages.length + (page.unreadable?.length ?? 0);
+
+    if (page.hasMore !== true || page.throughSeq <= after) {
+      return unread;
+    }
+
+    after = page.throughSeq;
+  }
+
+  return fail("inbox", `more than ${maxPages} inbox pages`);
+};
 
 const last = (output: string) => output.trim().split("\n").at(-1) ?? "";
 
-const unreadCount = (cli: string, options: RebuildOptions) => {
-  const inbox = spawnSync(cli, ["inbox", "--json"], {
-    encoding: "utf-8",
-    env: { HOME: options.home, PATH: options.env.PATH ?? "/usr/bin:/bin" },
-    timeout: 90_000,
+const unreadCount = (cli: string, options: RebuildOptions) =>
+  countUnread((after) => {
+    const inbox = spawnSync(
+      cli,
+      ["inbox", "--json", "--after", String(after)],
+      {
+        encoding: "utf-8",
+        env: { HOME: options.home, PATH: options.env.PATH ?? "/usr/bin:/bin" },
+        timeout: 90_000,
+      }
+    );
+
+    if (inbox.status !== 0) {
+      return fail(
+        "inbox",
+        last(`${inbox.stdout}\n${inbox.stderr}`).slice(0, 300) || "failed"
+      );
+    }
+
+    return Option.getOrElse(
+      Schema.decodeUnknownOption(InboxPage)(last(inbox.stdout)),
+      () => fail("inbox", "inbox answered without a message list")
+    );
   });
 
-  if (inbox.status !== 0) {
-    return fail(
-      "inbox",
-      last(`${inbox.stdout}\n${inbox.stderr}`).slice(0, 300) || "failed"
-    );
-  }
-
-  return Option.match(
-    Schema.decodeUnknownOption(InboxOutput)(last(inbox.stdout)),
-    {
-      onNone: () => fail("inbox", "inbox answered without a message list"),
-      onSome: (output) => output.messages.length,
-    }
-  );
-};
-
 const routeLabel = (route: Route) =>
-  route.mode === "direct" ? "direct" : `proxy ${route.proxy}`;
+  route.mode === "direct"
+    ? "direct, mode tun"
+    : `proxy ${route.proxy}, mode userspace`;
 
 export const rebuild = async (options: RebuildOptions) => {
   const root =
@@ -649,7 +674,7 @@ export const rebuild = async (options: RebuildOptions) => {
       ? ""
       : `; forwarding pending: ${enrolled.value.forwarding}`;
 
-  return `working: ${enrolled.value.alias} inbox ${unread} unread (row ${enrolled.value.name}, route ${routeLabel(route)}, tun ${tunMode()}, stopped ${stale.length} stale)${forwarding}`;
+  return `working: ${enrolled.value.alias} inbox ${unread} unread (row ${enrolled.value.name}, route ${routeLabel(route)}, ${process.arch}, stopped ${stale.length} stale)${forwarding}`;
 };
 
 const flag = (args: readonly string[], name: string) => {

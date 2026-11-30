@@ -2,8 +2,8 @@
 import { Clock, Context, Effect, Layer, Option, Ref, Schema } from "effect";
 
 export const Peer = Schema.Struct({
-  authorized: Schema.Boolean,
   node: Schema.String,
+  stableId: Schema.optionalKey(Schema.String),
   tags: Schema.Array(Schema.String),
 });
 
@@ -31,7 +31,7 @@ export const admit = (
     return Option.some("caller is not a known tailnet node");
   }
 
-  const { authorized, node, tags } = peer.value;
+  const { node, tags } = peer.value;
 
   if (node !== policy.node) {
     return Option.some(`node ${node} is not ${policy.node}`);
@@ -39,10 +39,6 @@ export const admit = (
 
   if (!tags.includes(policy.tag)) {
     return Option.some(`node ${node} does not carry ${policy.tag}`);
-  }
-
-  if (!authorized) {
-    return Option.some(`node ${node} is not authorized on the tailnet`);
   }
 
   return Option.none();

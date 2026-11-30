@@ -5,7 +5,7 @@ import type { PublicKeysValue } from "./contract.ts";
 
 export class RegistrarError extends Schema.TaggedError<RegistrarError>()(
   "RegistrarError",
-  { reason: Schema.String }
+  { code: Schema.optionalKey(Schema.String), reason: Schema.String }
 ) {}
 
 export class LedgerError extends Schema.TaggedError<LedgerError>()(
@@ -17,6 +17,17 @@ export class KeyRetired extends Schema.TaggedError<KeyRetired>()("KeyRetired", {
   row: Schema.String,
 }) {}
 
+export class NameTaken extends Schema.TaggedError<NameTaken>()("NameTaken", {
+  row: Schema.String,
+}) {}
+
+export const Row = Schema.Struct({
+  fingerprint: Schema.String,
+  name: Schema.String,
+});
+
+export type RowValue = typeof Row.Type;
+
 export const Generation = Schema.Struct({
   did: Schema.String,
   fingerprint: Schema.String,
@@ -24,6 +35,7 @@ export const Generation = Schema.Struct({
   generation: Schema.Int,
   name: Schema.String,
   registered: Schema.Boolean,
+  stableId: Schema.optionalKey(Schema.String),
 });
 
 export type GenerationValue = typeof Generation.Type;
@@ -52,7 +64,10 @@ export class Registrar extends Context.Service<
     readonly register: (
       name: string,
       document: PublicDocument
-    ) => Effect.Effect<string, RegistrarError>;
+    ) => Effect.Effect<string, RegistrarError | NameTaken>;
+    readonly rows: (
+      alias: string
+    ) => Effect.Effect<readonly RowValue[], RegistrarError>;
     readonly retire: (
       name: string,
       successor: string
@@ -117,46 +132,120 @@ export const documentFor = (
   ],
 });
 
-const target = (
-  policy: RotationPolicy,
+export const generationOf = (alias: string, name: string) => {
+  const prefix = `${alias}-g`;
+
+  const digits = name.startsWith(prefix) ? name.slice(prefix.length) : "";
+
+  return /^[1-9]\d{0,8}$/u.test(digits) ? Number(digits) : undefined;
+};
+
+interface DocumentKeys {
+  readonly verificationMethod: readonly {
+    readonly id: string;
+    readonly publicKeyJwk?: { readonly x?: string; readonly y?: string };
+  }[];
+}
+
+export const fingerprintOfDocument = (document: DocumentKeys) => {
+  const key = (fragment: string) =>
+    document.verificationMethod.find((method) =>
+      method.id.endsWith(`#${fragment}`)
+    )?.publicKeyJwk;
+
+  const signing = key("atproto");
+
+  const agreement = key("encryption");
+
+  return [signing?.x, signing?.y, agreement?.x, agreement?.y].every(
+    (part) => part !== undefined && part.length > 0
+  )
+    ? [signing?.x, signing?.y, agreement?.x, agreement?.y].join(".")
+    : "";
+};
+
+const withStableId = (
+  entry: GenerationValue,
+  stableId: string | undefined
+): GenerationValue => {
+  if (stableId === undefined) {
+    return entry;
+  }
+
+  return { ...entry, stableId };
+};
+
+const settledInLedger = (
   generations: readonly GenerationValue[],
   fingerprint: string
 ) => {
   const last = generations.at(-1);
 
-  if (last !== undefined && last.fingerprint === fingerprint) {
-    return { earlier: generations.slice(0, -1), rotated: false, slot: last };
+  return last !== undefined &&
+    last.fingerprint === fingerprint &&
+    last.registered &&
+    last.forwarded
+    ? last
+    : undefined;
+};
+
+const targetOf = (
+  alias: string,
+  listed: readonly RowValue[],
+  fingerprint: string
+) => {
+  const rows = listed
+    .flatMap((row) => {
+      const generation = generationOf(alias, row.name);
+
+      return generation === undefined ? [] : [{ ...row, generation }];
+    })
+    .toSorted((left, right) => left.generation - right.generation);
+
+  const top = rows.at(-1);
+
+  const mine = rows.find((row) => row.fingerprint === fingerprint);
+
+  if (mine !== undefined && mine.generation !== top?.generation) {
+    return { retired: mine.name } as const;
   }
 
-  if (last !== undefined && !last.registered) {
-    return {
-      earlier: generations.slice(0, -1),
-      rotated: true,
-      slot: { ...last, fingerprint, forwarded: false },
-    };
-  }
-
-  const generation = (last?.generation ?? 0) + 1;
-
-  const name = generationName(policy.alias, generation);
+  const generation = mine?.generation ?? (top?.generation ?? 0) + 1;
 
   return {
-    earlier: generations,
-    rotated: true,
-    slot: {
-      did: didOf(policy.didTemplate, name),
-      fingerprint,
-      forwarded: false,
-      generation,
-      name,
-      registered: false,
-    },
-  };
+    earlier: rows.filter((row) => row.generation < generation),
+    generation,
+    rotated: mine === undefined,
+  } as const;
 };
+
+const forwardEarlier = Effect.fn("Grokbox.forwardEarlier")(
+  function* forwardEarlier(
+    earlier: readonly { readonly name: string }[],
+    successor: string
+  ) {
+    const registrar = yield* Registrar;
+
+    const failures: string[] = [];
+
+    for (const row of earlier) {
+      yield* registrar.retire(row.name, successor).pipe(
+        Effect.catchTag("RegistrarError", (error) =>
+          Effect.sync(() => {
+            failures.push(`${row.name}: ${error.reason}`);
+          })
+        )
+      );
+    }
+
+    return failures;
+  }
+);
 
 export const enrol = Effect.fn("Grokbox.enrol")(function* enrol(
   policy: RotationPolicy,
-  keys: PublicKeysValue
+  keys: PublicKeysValue,
+  stableId?: string
 ) {
   const ledger = yield* Ledger;
 
@@ -166,6 +255,40 @@ export const enrol = Effect.fn("Grokbox.enrol")(function* enrol(
 
   const generations = yield* ledger.read;
 
+  const previous = generations.at(-1)?.stableId;
+
+  const nodeChanged =
+    stableId !== undefined && previous !== undefined && previous !== stableId;
+
+  const observed = stableId ?? previous;
+
+  const answer = (
+    entry: GenerationValue,
+    forwarding: string,
+    rotated: boolean
+  ) => ({
+    alias: policy.alias,
+    did: entry.did,
+    forwarding,
+    generation: entry.generation,
+    name: entry.name,
+    nodeChanged,
+    rotated,
+  });
+
+  const settled = settledInLedger(generations, fingerprint);
+
+  if (settled !== undefined) {
+    if (observed !== settled.stableId) {
+      yield* ledger.write([
+        ...generations.slice(0, -1),
+        withStableId(settled, observed),
+      ]);
+    }
+
+    return answer(settled, "ok", false);
+  }
+
   const retired = generations
     .slice(0, -1)
     .find((entry) => entry.fingerprint === fingerprint);
@@ -174,52 +297,73 @@ export const enrol = Effect.fn("Grokbox.enrol")(function* enrol(
     return yield* new KeyRetired({ row: retired.name });
   }
 
-  const { earlier, rotated, slot } = target(policy, generations, fingerprint);
+  const target = targetOf(
+    policy.alias,
+    yield* registrar.rows(policy.alias),
+    fingerprint
+  );
 
-  const save = (entry: GenerationValue) => ledger.write([...earlier, entry]);
-
-  const answer = (entry: GenerationValue, forwarding: string) => ({
-    alias: policy.alias,
-    did: entry.did,
-    forwarding,
-    generation: entry.generation,
-    name: entry.name,
-    rotated,
-  });
-
-  if (slot.registered && slot.forwarded) {
-    return answer(slot, "ok");
+  if ("retired" in target) {
+    return yield* new KeyRetired({ row: target.retired });
   }
 
-  yield* save(slot);
+  const name = generationName(policy.alias, target.generation);
 
-  const did = yield* registrar.register(slot.name, documentFor(slot.did, keys));
+  const did = didOf(policy.didTemplate, name);
 
-  if (did !== slot.did) {
+  const known = target.earlier.map((row) => ({
+    did: didOf(policy.didTemplate, row.name),
+    fingerprint: row.fingerprint,
+    forwarded: false,
+    generation: row.generation,
+    name: row.name,
+    registered: true,
+  }));
+
+  const pending = withStableId(
+    {
+      did,
+      fingerprint,
+      forwarded: false,
+      generation: target.generation,
+      name,
+      registered: false,
+    },
+    observed
+  );
+
+  yield* ledger.write([...known, pending]);
+
+  const bound = yield* registrar.register(name, documentFor(did, keys)).pipe(
+    Effect.catchTag("NameTaken", (error) =>
+      Effect.fail(
+        new RegistrarError({
+          reason: `${error.row} was bound to another key meanwhile; run the rebuild again`,
+        })
+      )
+    )
+  );
+
+  if (bound !== did) {
     return yield* new RegistrarError({
-      reason: `Issuer bound ${slot.name} to ${did}, not ${slot.did}`,
+      reason: `Issuer bound ${name} to ${bound}, not ${did}`,
     });
   }
 
-  const registered = { ...slot, registered: true };
+  const failures = yield* forwardEarlier(target.earlier, name);
 
-  yield* save(registered);
+  const forwarded = failures.length === 0;
 
-  const failures: string[] = [];
+  const current = { ...pending, forwarded, registered: true };
 
-  for (const entry of earlier.filter((item) => item.registered)) {
-    yield* registrar.retire(entry.name, slot.name).pipe(
-      Effect.catchTag("RegistrarError", (error) =>
-        Effect.sync(() => {
-          failures.push(`${entry.name}: ${error.reason}`);
-        })
-      )
-    );
-  }
+  yield* ledger.write([
+    ...known.map((row) => ({ ...row, forwarded })),
+    current,
+  ]);
 
-  const forwarded = { ...registered, forwarded: failures.length === 0 };
-
-  yield* save(forwarded);
-
-  return answer(forwarded, failures.length === 0 ? "ok" : failures.join("; "));
+  return answer(
+    current,
+    forwarded ? "ok" : failures.join("; "),
+    target.rotated
+  );
 });
