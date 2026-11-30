@@ -11,10 +11,17 @@ import { inboxLine, oneLine, readLines, short } from "./render.ts";
 import { sentBy } from "./sent.ts";
 import { commonFlags, named, toggle } from "./session.ts";
 
-const notFound = (id: string) =>
+const HISTORY_PAGE_CAP = 32;
+
+const HISTORY_DEADLINE = "60 seconds";
+
+const searched = (pages: number) =>
+  `searched ${pages} ${pages === 1 ? "page" : "pages"}`;
+
+const notFound = (id: string, pages: number) =>
   new AskFailed({
     code: "NoSuchMessage",
-    reason: `No message ${id} in this mailbox`,
+    reason: `No message ${id} in this mailbox (${searched(pages)})`,
   });
 
 const ambiguous = (id: string, ids: readonly string[]) =>
@@ -23,42 +30,74 @@ const ambiguous = (id: string, ids: readonly string[]) =>
     reason: `${id} matches ${ids.length} messages: ${ids.map(short).join(", ")}. Use more characters`,
   });
 
-export const matching = (entries: readonly Peeked[], id: string) => {
-  const exact = entries.filter((entry) => entry.received.id === id);
-
-  return exact.length > 0
-    ? exact
-    : entries.filter((entry) => entry.received.id.startsWith(id));
-};
-
 export const locate = Effect.fn("RatkingCli.locate")(function* locate(
   id: string
 ) {
   const inbox = yield* Inbox;
-  const recent = yield* inbox.peek();
-  const hits = matching(recent.messages, id);
 
-  const history =
-    hits.length > 0
-      ? recent.messages
-      : (yield* inbox.peek({ all: true })).messages;
+  let pages = 0;
 
-  const found = hits.length > 0 ? hits : matching(history, id);
+  let throughSeq = 0;
 
-  const [entry] = found;
+  const incomplete = () =>
+    new AskFailed({
+      code: "SearchIncomplete",
+      reason: `Could not confirm message ${id}: ${searched(pages)} throughSeq ${throughSeq}; the search did not reach the end. Continue with ratking inbox --all --after ${throughSeq}`,
+    });
 
-  if (entry === undefined) {
-    return yield* notFound(id);
-  }
+  return yield* Effect.gen(function* search() {
+    const recent = yield* inbox.peek();
 
-  if (found.length > 1) {
-    return yield* ambiguous(
-      id,
-      found.map((candidate) => candidate.received.id)
-    );
-  }
+    const unread = recent.messages.find((entry) => entry.received.id === id);
 
-  return { entry, history };
+    if (unread !== undefined) {
+      return { entry: unread, history: recent.messages };
+    }
+
+    const history: Peeked[] = [];
+
+    while (pages < HISTORY_PAGE_CAP) {
+      const page = yield* inbox.peek({ afterSeq: throughSeq, all: true });
+
+      pages += 1;
+
+      ({ throughSeq } = page);
+
+      history.push(...page.messages);
+
+      const exact = page.messages.find((entry) => entry.received.id === id);
+
+      if (exact !== undefined) {
+        return { entry: exact, history };
+      }
+
+      if (page.hasMore !== true) {
+        const found = history.filter((entry) =>
+          entry.received.id.startsWith(id)
+        );
+
+        if (found.length > 1) {
+          return yield* ambiguous(
+            id,
+            found.map((entry) => entry.received.id)
+          );
+        }
+
+        const [entry] = found;
+
+        return entry === undefined
+          ? yield* notFound(id, pages)
+          : { entry, history };
+      }
+    }
+
+    return yield* incomplete();
+  }).pipe(
+    Effect.timeoutOrElse({
+      duration: HISTORY_DEADLINE,
+      orElse: () => Effect.fail(incomplete()),
+    })
+  );
 });
 
 export const inboxCommand = Command.make(
@@ -145,31 +184,29 @@ const readEntry = (
       return { ...saved.value, state: "acked" };
     }
 
-    const found = yield* locate(id).pipe(
-      Effect.map(({ entry }) => Option.some(entry)),
+    return yield* locate(id).pipe(
+      Effect.map(({ entry }) =>
+        Option.isSome(saved) && saved.value.ackOutcome !== undefined
+          ? { ...entry, ackOutcome: saved.value.ackOutcome }
+          : entry
+      ),
       Effect.catchIf(
         (error) =>
           Schema.is(AskFailed)(error) && error.code === "NoSuchMessage",
-        () => Effect.succeed(Option.none<Peeked>())
+        (error) =>
+          Option.isSome(saved)
+            ? Effect.succeed({
+                ...saved.value,
+                state: saved.value.ackOutcome ?? "unknown",
+              })
+            : Effect.fail(
+                new AskFailed({
+                  code: "NoSuchMessage",
+                  reason: `${error.reason}; ${warning ?? "if shown earlier, it may have expired from the local journal"}`,
+                })
+              )
       )
     );
-
-    if (Option.isSome(found)) {
-      return Option.isSome(saved) && saved.value.ackOutcome !== undefined
-        ? { ...found.value, ackOutcome: saved.value.ackOutcome }
-        : found.value;
-    }
-
-    if (Option.isSome(saved)) {
-      return { ...saved.value, state: saved.value.ackOutcome ?? "unknown" };
-    }
-
-    const error = notFound(id);
-
-    return yield* new AskFailed({
-      code: error.code,
-      reason: `${error.reason}; ${warning ?? "if shown earlier, it may have expired from the local journal"}`,
-    });
   });
 
 export const readCommand = Command.make(
