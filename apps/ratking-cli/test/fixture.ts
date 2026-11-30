@@ -1,5 +1,6 @@
 import * as Defs from "@rat-king/lexicon/defs";
 import * as List from "@rat-king/lexicon/mailbox.list";
+import * as Page from "@rat-king/lexicon/mailbox.listPage";
 import * as Renew from "@rat-king/lexicon/runtime.renewLease";
 import { ownIdentity, prepare } from "@rat-king/mailbox-client";
 import { PayloadJson } from "@rat-king/ratking-client/payload";
@@ -340,6 +341,33 @@ export const fakeMailbox = (
           body: yield* listing(Number(url.searchParams.get("afterSeq") ?? 0)),
           status: 200,
         };
+      }
+
+      if (nsid === Page.Method.nsid) {
+        const id = url.searchParams.get("id");
+
+        const rows = mails.flatMap((row) =>
+          id === null || row.event.envelope.aad.messageId === id
+            ? [
+                {
+                  admissionSeq: row.event.seq,
+                  envelope: row.event.envelope,
+                  receipt: receiptOf(row),
+                },
+              ]
+            : []
+        );
+
+        const body = yield* Schema.decodeUnknownEffect(
+          Schema.toType(Page.Output)
+        )({
+          events: [],
+          latestSeq: Math.max(0, ...mails.map(({ event }) => event.seq)),
+          ...(id === null ? undefined : { matchedId: id }),
+          messages: rows,
+        }).pipe(Effect.flatMap(Schema.encodeEffect(Page.Output)));
+
+        return { body, status: 200 };
       }
 
       if (nsid.endsWith(".resolveLease")) {

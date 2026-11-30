@@ -5,12 +5,14 @@ import type * as AttentionStatus from "@rat-king/lexicon/attention.status";
 import * as Defs from "@rat-king/lexicon/defs";
 import * as ListNames from "@rat-king/lexicon/identity.listNames";
 import * as Retire from "@rat-king/lexicon/identity.retireName";
+import * as InboxPage from "@rat-king/lexicon/mailbox.listPage";
 import * as Runtime from "@rat-king/lexicon/runtime";
 import type * as Lease from "@rat-king/lexicon/runtime.lease";
 import { Transport } from "@rat-king/lexicon/transport";
 import type { Request as XrpcRequest } from "@rat-king/lexicon/transport";
 import { signedTurn } from "@rat-king/lexicon/turns";
 import {
+  listPage,
   MailboxClientError,
   ownIdentity,
   prepare,
@@ -319,6 +321,7 @@ export class AskFailed extends Schema.TaggedError<AskFailed>()("AskFailed", {
     "NoReader",
     "NoSuchMessage",
     "AmbiguousId",
+    "SearchIncomplete",
   ]),
   reason: Schema.String,
 }) {}
@@ -379,6 +382,23 @@ export interface Peek {
   readonly throughSeq: number;
   readonly unreadable: readonly Unreadable[];
 }
+
+export type ReadPageOptions = { readonly id: string } & (
+  | { readonly scope: "unread" }
+  | {
+      readonly scope: "history";
+      readonly beforeSeq?: number;
+    }
+);
+
+export interface ReadPage extends Pick<Peek, "messages" | "unreadable"> {
+  readonly matchedId?: string;
+  readonly nextBeforeSeq?: number;
+}
+
+export const isMessageId = Schema.is(
+  Runtime.lexString({ format: "tid", type: "string" })
+);
 
 export interface AttentionSnapshot {
   readonly enabled: boolean;
@@ -738,6 +758,9 @@ export class Inbox extends Context.Service<
     readonly levers: Effect.Effect<AttentionSnapshot, NotDelivered>;
     readonly locate: (name: string) => Effect.Effect<Located, NotDelivered>;
     readonly peek: (options?: PeekOptions) => Effect.Effect<Peek, NotDelivered>;
+    readonly readPage: (
+      options: ReadPageOptions
+    ) => Effect.Effect<ReadPage, NotDelivered>;
     readonly readReceived: (
       id: string
     ) => Effect.Effect<Option.Option<ReceivedMail>, NotDelivered>;
@@ -3931,6 +3954,144 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       : readCursor(own.name).pipe(Effect.map(Option.getOrElse(() => 0)));
   };
 
+  const openPeeked = Effect.fn("RatKing.openPeeked")(function* openPeeked(
+    own: Self,
+    client: Prepared,
+    {
+      envelope,
+      receipt,
+      seq,
+    }: Pick<Defs.MessageEventValue, "envelope" | "receipt" | "seq">
+  ) {
+    const opened = yield* client.open(envelope, receipt).pipe(
+      Effect.catch((error) =>
+        client.refresh(envelope.aad.senderDid).pipe(
+          Effect.andThen(client.open(envelope, receipt)),
+          Effect.mapError(() => error)
+        )
+      ),
+      Effect.result
+    );
+
+    if (Result.isFailure(opened)) {
+      return Result.fail({
+        id: envelope.aad.messageId,
+        reason: opened.failure.reason,
+        senderDid: envelope.aad.senderDid,
+        seq,
+      });
+    }
+
+    const message = opened.success;
+
+    return Result.succeed({
+      encrypted: message.encrypted ?? true,
+      received: yield* classify(own, message),
+      redelivered: receipt.state === "delivered",
+      seq,
+      state: receipt.state,
+    });
+  });
+
+  const readPage = Effect.fn("RatKing.readPage")(function* readPage(
+    options: ReadPageOptions
+  ) {
+    const own = yield* awaitSelf;
+
+    return yield* withClient(
+      own,
+      peersOf(yield* directory.documents),
+      (client) =>
+        Effect.gen(function* readMailboxPage(): Effect.fn.Return<
+          ReadPage,
+          MailboxClientError | NotDelivered
+        > {
+          const messages: Peeked[] = [];
+
+          const unreadable: Unreadable[] = [];
+
+          const add = Effect.fnUntraced(function* add(
+            event: Pick<Defs.MessageEventValue, "envelope" | "receipt" | "seq">
+          ) {
+            const opened = yield* openPeeked(own, client, event);
+
+            if (Result.isSuccess(opened)) {
+              messages.push(opened.success);
+            } else {
+              unreadable.push(opened.failure);
+            }
+          });
+
+          if (options.scope === "unread") {
+            const afterSeq = yield* afterSeqOf(own, {});
+
+            const page = yield* client.mailbox.list({ afterSeq, limit: 100 });
+
+            for (const event of page.events) {
+              if (
+                Schema.is(Defs.MessageEvent)(event) &&
+                unsettled(event) &&
+                event.envelope.aad.messageId === options.id
+              ) {
+                yield* add(event);
+              }
+            }
+
+            return { messages, unreadable };
+          }
+
+          const { beforeSeq, id } = options;
+
+          const params = yield* Schema.decodeUnknownEffect(InboxPage.Params)({
+            limit: 100,
+            recipientDid: own.did,
+            ...(beforeSeq === undefined ? undefined : { beforeSeq }),
+            ...(beforeSeq === undefined && isMessageId(id)
+              ? { id }
+              : undefined),
+          }).pipe(
+            Effect.mapError(() =>
+              refused("NotAttempted")("Invalid inbox page query")
+            )
+          );
+
+          const page = yield* Transport.use((transport) =>
+            listPage(transport, params)
+          ).pipe(
+            Effect.provide(
+              transportLayer(
+                settings.endpoint,
+                `${settings.serviceDid.replace(/#mailbox$/u, "")}#mailbox`,
+                own.identity
+              )
+            ),
+            Effect.provideService(HttpClient.HttpClient, http)
+          );
+
+          for (const row of page.messages ?? []) {
+            if (row.envelope.aad.messageId.startsWith(id)) {
+              yield* add({ ...row, seq: row.admissionSeq });
+            }
+          }
+
+          return {
+            ...(page.matchedId === undefined
+              ? undefined
+              : { matchedId: page.matchedId }),
+            ...(page.nextBeforeSeq === undefined
+              ? undefined
+              : { nextBeforeSeq: page.nextBeforeSeq }),
+            messages,
+            unreadable,
+          };
+        })
+    ).pipe(
+      Effect.mapError((error) =>
+        Schema.is(NotDelivered)(error) ? error : unreachable(error)
+      )
+    );
+  });
+
   const peek = Effect.fn("RatKing.peek")(function* peek(options?: PeekOptions) {
     const own = yield* awaitSelf;
     const afterSeq = yield* afterSeqOf(own, options);
@@ -3952,36 +4113,13 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
               continue;
             }
 
-            const opened = yield* client
-              .open(event.envelope, event.receipt)
-              .pipe(
-                Effect.catch((error) =>
-                  client.refresh(event.envelope.aad.senderDid).pipe(
-                    Effect.andThen(client.open(event.envelope, event.receipt)),
-                    Effect.mapError((retry) => ({ error, retry }))
-                  )
-                ),
-                Effect.result
-              );
+            const opened = yield* openPeeked(own, client, event);
 
-            if (Result.isFailure(opened)) {
-              unreadable.push({
-                id: event.receipt.message.messageId,
-                reason: opened.failure.error.reason,
-                senderDid: event.envelope.aad.senderDid,
-                seq: event.seq,
-              });
-
-              continue;
+            if (Result.isSuccess(opened)) {
+              messages.push(opened.success);
+            } else {
+              unreadable.push(opened.failure);
             }
-
-            messages.push({
-              encrypted: opened.success.encrypted ?? true,
-              received: yield* classify(own, opened.success),
-              redelivered: event.receipt.state === "delivered",
-              seq: event.seq,
-              state: event.receipt.state,
-            });
           }
 
           const result: Peek = {
@@ -4995,6 +5133,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         levers,
         locate,
         peek,
+        readPage,
         readReceived: (id) =>
           awaitSelf.pipe(
             Effect.flatMap(({ name }) => localMail(name)),

@@ -23,6 +23,11 @@
             "type": "integer",
             "minimum": 1
           },
+          "id": {
+            "type": "string",
+            "format": "tid",
+            "description": "Exact admission ID lookup. Do not combine with a sequence cursor."
+          },
           "limit": {
             "type": "integer",
             "minimum": 1,
@@ -56,6 +61,11 @@
             "latestSeq": {
               "type": "integer",
               "minimum": 0
+            },
+            "matchedId": {
+              "type": "string",
+              "format": "tid",
+              "description": "Present when the exact ID lookup ran, even with no matches. The messages array contains at most two rows, enough to detect an ID shared by different senders."
             },
             "messages": {
               "type": "array",

@@ -7,6 +7,7 @@ export declare const listPage: (transport: {
     readonly [x: string]: import("../lexicon/runtime.js").LexValue;
     readonly afterSeq?: number;
     readonly beforeSeq?: number;
+    readonly id?: string & import("effect/Brand").Brand<"Lexicon:tid">;
     readonly limit?: number;
     readonly recipientDid: string & import("effect/Brand").Brand<"Lexicon:did">;
 }) => Effect.Effect<{
@@ -149,6 +150,7 @@ export declare const listPage: (transport: {
         readonly seq: number;
     })[];
     readonly latestSeq: number;
+    readonly matchedId?: string & import("effect/Brand").Brand<"Lexicon:tid">;
     readonly messages?: readonly {
         readonly [x: string]: import("../lexicon/runtime.js").LexValue;
         readonly admissionSeq: number;
