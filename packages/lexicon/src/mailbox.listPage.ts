@@ -32,6 +32,14 @@ export const Params = Schema.StructWithRest(
         Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
       )
     ),
+    id: Schema.optionalKey(
+      Runtime.lexString({
+        description:
+          "Exact admission ID lookup. Do not combine with a sequence cursor.",
+        format: "tid",
+        type: "string",
+      }).pipe(Schema.brand("Lexicon:tid"))
+    ),
     limit: Schema.optionalKey(
       Schema.Int.check(
         Schema.isGreaterThanOrEqualTo(1),
@@ -111,6 +119,14 @@ export const Output = Schema.StructWithRest(
       Schema.isGreaterThanOrEqualTo(0),
       Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
     ),
+    matchedId: Schema.optionalKey(
+      Runtime.lexString({
+        description:
+          "Present when the exact ID lookup ran, even with no matches. The messages array contains at most two rows, enough to detect an ID shared by different senders.",
+        format: "tid",
+        type: "string",
+      }).pipe(Schema.brand("Lexicon:tid"))
+    ),
     messages: Schema.optionalKey(
       Schema.Array(Message).check(
         Schema.isMinLength(0),
@@ -139,6 +155,7 @@ export const ParamsFromQuery = Schema.StructWithRest(
   Schema.Struct({
     afterSeq: Schema.optionalKey(Schema.FiniteFromString),
     beforeSeq: Schema.optionalKey(Schema.FiniteFromString),
+    id: Schema.optionalKey(Schema.String),
     limit: Schema.optionalKey(Schema.FiniteFromString),
     recipientDid: Schema.String,
   }),

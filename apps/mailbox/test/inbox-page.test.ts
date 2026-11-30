@@ -20,14 +20,21 @@ import { testStore, unleasedSender } from "./helpers.ts";
 
 const operator = "did:web:operator.invalid";
 
-const seed = Effect.fn("Test.admissions")(function* seed(count: number) {
+const seed = Effect.fn("Test.admissions")(function* seed(
+  count: number,
+  duplicate?: string
+) {
   const { envelope } = yield* sealed();
   const store = yield* MailboxStore;
 
   yield* store.transaction((tx) => {
     for (let index = 1; index <= count; index += 1) {
       const seq = tx.watermark() + 1;
-      const message = { messageId: tid(1_800_000_000_000 + seq, 0), senderDid };
+
+      const message = {
+        messageId: duplicate ?? tid(1_800_000_000_000 + seq, 0),
+        senderDid: duplicate === undefined ? senderDid : operator,
+      };
 
       const copy = Schema.decodeUnknownSync(
         Schema.toType(Defs.EncryptedEnvelope)
@@ -120,6 +127,75 @@ it.effect(
         newestMessages: 50,
         reopenedEvents: 0,
       });
+    }).pipe(Effect.scoped)
+);
+
+it.effect.prop(
+  "an exact lookup returns a definite hit or miss only to the recipient and leaves custody and the log untouched",
+  [Schema.Int.check(Schema.isBetween({ maximum: 10, minimum: 1 }))],
+  ([seq]) =>
+    Effect.gen(function* lookup() {
+      const { list, params, storage } = yield* domain();
+
+      yield* seed(10).pipe(Effect.provide(storage.layer));
+
+      const snapshot = yield* list(params);
+
+      const { messageId: id } = yield* Schema.decodeUnknownEffect(
+        Defs.MessageRef
+      )({
+        messageId: tid(1_800_000_000_000 + seq, 0),
+        senderDid,
+      });
+
+      const missing = yield* Schema.decodeUnknownEffect(Page.Params)({
+        ...params,
+        id: tid(1_800_000_000_000, 0),
+      });
+
+      const hit = yield* list({ ...params, id });
+
+      expect(hit).toEqual({
+        events: [],
+        latestSeq: 10,
+        matchedId: id,
+        messages: snapshot.messages?.filter(
+          ({ admissionSeq }) => admissionSeq === seq
+        ),
+      });
+
+      expect(yield* list(missing)).toEqual({
+        events: [],
+        latestSeq: 10,
+        matchedId: missing.id,
+        messages: [],
+      });
+
+      expect(
+        (yield* list({ ...params, id }, operator).pipe(Effect.flip)).error
+      ).toBe("Forbidden");
+
+      expect(
+        (yield* list({ ...params, beforeSeq: seq, id }).pipe(Effect.flip)).error
+      ).toBe("InvalidCursor");
+
+      expect(yield* list(params)).toEqual(snapshot);
+
+      expect(
+        yield* MailboxStore.use((store) =>
+          store.transaction((tx) => tx.lease())
+        ).pipe(Effect.provide(storage.layer))
+      ).toBeUndefined();
+
+      yield* seed(1, id).pipe(Effect.provide(storage.layer));
+
+      const collision = yield* list({ ...params, id, limit: 1 });
+
+      expect(
+        collision.messages
+          ?.map(({ receipt }) => receipt.message.senderDid)
+          .toSorted()
+      ).toEqual([operator, senderDid].toSorted());
     }).pipe(Effect.scoped)
 );
 

@@ -1,9 +1,12 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import * as List from "@rat-king/lexicon/mailbox.list";
+import * as Page from "@rat-king/lexicon/mailbox.listPage";
 import { Directory } from "@rat-king/ratking-client/directory";
 import { AskFailed, Inbox, RatKing } from "@rat-king/ratking-client/ratking";
+import type { Peeked } from "@rat-king/ratking-client/ratking";
 import {
+  Clock,
   Console,
   Deferred,
   Effect,
@@ -11,17 +14,18 @@ import {
   FileSystem,
   Layer,
   Option,
+  Result,
   Schema,
 } from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
-import { POLL_MAX_PAGES } from "../../../packages/mailbox-client/src/mailbox.ts";
+import { tid } from "../../../packages/mailbox-client/src/tid.ts";
 import { runAction } from "../../../packages/pi-ratking/src/tool.ts";
 import { harness } from "../../../packages/pi-ratking/test/harness.ts";
 import { faulted } from "../src/faults.ts";
-import { locate } from "../src/inbox.ts";
+import { locateRead } from "../src/inbox.ts";
 import { runRatking } from "../src/main.ts";
 import { Wiring } from "../src/session.ts";
 import {
@@ -158,6 +162,9 @@ it.live(
           }
 
           const out = captured();
+
+          const beforeRead = fake.calls.length;
+
           yield* runRatking(["read", id, "--as", "tester", "--json"]).pipe(
             Effect.provideService(Console.Console, out.console),
             Effect.provideService(Wiring, wiring)
@@ -189,6 +196,12 @@ it.live(
           expect(
             document.warning?.includes("local received mail journal") ?? false
           ).toBe(mode === "corrupt");
+
+          if (mode === "corrupt") {
+            expect(
+              fake.calls.slice(beforeRead).map(({ nsid }) => nsid)
+            ).toEqual([List.Method.nsid]);
+          }
         }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
       { discard: true }
     ),
@@ -313,72 +326,135 @@ const exitCode = Effect.sync(() => {
   return code;
 });
 
-const readHistory =
-  (lookup: "exact" | "absent" | "ambiguous") =>
-  ([oldestState]: readonly [typeof State.Type]) =>
-    Effect.gen(function* readPagedMailbox() {
+const mailboxSize = 40_000;
+
+const fillerId = (seq: number) => tid(1_600_000_000_000 + seq, 0);
+
+it.live.prop(
+  "an exact ID finds either end of a 40,000-message mailbox in two read-only requests, including IDs out of admission order",
+  [Schema.Int.check(Schema.isBetween({ maximum: 99, minimum: 1 }))],
+  ([offset]) =>
+    Effect.gen(function* readLargeMailbox() {
       const fs = yield* FileSystem.FileSystem;
 
       const state = yield* fs.makeTempDirectoryScoped();
 
       const who = yield* people;
 
-      const oldest = yield* mail(who, 1, oldestState, { body: "old" });
+      const first = yield* mail(who, offset, "acked", { body: "oldest page" });
 
-      const lastSeq = 2 * POLL_MAX_PAGES + 1;
+      const last = yield* mail(who, mailboxSize - 99, "acked", {
+        body: "newest page",
+      });
 
-      const newest = yield* mail(who, lastSeq, "acked", { body: "settled" });
+      const rows = Array.from({ length: mailboxSize }, (_, index) =>
+        fillerId(index + 1)
+      );
 
-      const id = newest.event.receipt.message.messageId;
+      const recentId = last.event.envelope.aad.messageId;
 
-      const fake = fakeMailbox([oldest, newest]);
+      const oldestId = first.event.envelope.aad.messageId;
 
-      const admissions = new Map([
-        [1, oldest.event],
-        [lastSeq, newest.event],
-      ]);
+      rows[first.event.seq - 1] = oldestId;
 
-      const starts: number[] = [];
+      rows[last.event.seq - 1] = recentId;
+
+      const laterTid = tid((yield* Clock.currentTimeMillis) + 3000, 0);
+
+      rows[last.event.seq - 2] = laterTid;
+
+      expect(recentId < laterTid).toBe(true);
+
+      const missingId = fillerId(mailboxSize + 1);
+
+      rows[mailboxSize / 2] = fillerId(mailboxSize + 2);
+
+      const fake = fakeMailbox([first, last]);
+
+      const calls: { method: string; nsid: string; before: string | null }[] =
+        [];
+
+      let exactSupported = true;
+
+      let tampered = false;
 
       const http = HttpClient.make((request) =>
-        Effect.gen(function* listPage() {
+        Effect.gen(function* mailboxPage() {
           const url = new URL(request.url);
 
-          if (!url.pathname.endsWith(".list")) {
+          const nsid = url.pathname.replace("/xrpc/", "");
+
+          const before = url.searchParams.get("beforeSeq");
+
+          calls.push({ before, method: request.method, nsid });
+
+          if (nsid === List.Method.nsid) {
+            return HttpClientResponse.fromWeb(
+              request,
+              Response.json({
+                cursor: "unread-next",
+                events: [],
+                throughSeq: mailboxSize,
+              })
+            );
+          }
+
+          if (nsid !== Page.Method.nsid) {
             return yield* fake.http.execute(request);
           }
 
-          const after = Number(url.searchParams.get("afterSeq") ?? 0);
+          const requested = url.searchParams.get("id");
 
-          const cursor = url.searchParams.get("cursor");
+          const matchedId = exactSupported ? requested : null;
 
-          if (cursor === null) {
-            starts.push(after);
-          }
+          const end = before === null ? mailboxSize : Number(before) - 1;
 
-          const seq = cursor === null ? after + 1 : Number(cursor);
+          const start = Math.max(0, end - 100);
 
-          const event = admissions.get(seq) ?? {
-            $type: "sh.mschf.ratking.defs#receiptEvent" as const,
-            receipt: oldest.event.receipt,
-            seq,
-          };
+          const ordinals =
+            matchedId === null
+              ? rows
+                  .slice(start, end)
+                  .map((_, index) => start + index + 1)
+                  .toReversed()
+              : rows.flatMap((id, index) =>
+                  id === matchedId ? [index + 1] : []
+                );
 
-          const result = { events: [event], throughSeq: lastSeq };
+          const messages = ordinals.map((admissionSeq) => {
+            const source = admissionSeq === last.event.seq ? last : first;
 
-          if (seq < lastSeq) {
-            Object.assign(result, { cursor: String(seq + 1) });
-          }
+            const messageId = rows[admissionSeq - 1];
 
-          const page = yield* Schema.decodeUnknownEffect(
-            Schema.toType(List.Output)
-          )(result).pipe(
-            Effect.flatMap(Schema.encodeEffect(List.Output)),
-            Effect.orDie
-          );
+            return {
+              admissionSeq,
+              envelope: {
+                ...source.event.envelope,
+                aad: { ...source.event.envelope.aad, messageId },
+                ...(tampered ? { ciphertext: Uint8Array.of(1) } : undefined),
+              },
+              receipt: {
+                ...source.event.receipt,
+                message: { ...source.event.receipt.message, messageId },
+                seq: admissionSeq,
+              },
+            };
+          });
 
-          return HttpClientResponse.fromWeb(request, Response.json(page));
-        })
+          const body = yield* Schema.decodeUnknownEffect(
+            Schema.toType(Page.Output)
+          )({
+            events: [],
+            latestSeq: mailboxSize,
+            ...(matchedId === null ? undefined : { matchedId }),
+            ...(matchedId === null && start > 0
+              ? { nextBeforeSeq: start + 1 }
+              : undefined),
+            messages,
+          }).pipe(Effect.flatMap(Schema.encodeEffect(Page.Output)));
+
+          return HttpClientResponse.fromWeb(request, Response.json(body));
+        }).pipe(Effect.orDie)
       );
 
       const wiring = harness(state, http, [], { secrets: seeded(who) });
@@ -387,127 +463,242 @@ const readHistory =
         directory.record("peer", who.peerDocument)
       ).pipe(Effect.provide(wiring));
 
-      const out = captured();
+      const read = (id: string) =>
+        Effect.gen(function* cliRead() {
+          const out = captured();
 
-      const query = { absent: "missing", ambiguous: id.slice(0, 1), exact: id }[
-        lookup
-      ];
+          const start = calls.length;
 
-      yield* runRatking(["read", query, "--as", "tester", "--json"]).pipe(
-        Effect.provideService(Console.Console, out.console),
-        Effect.provideService(Wiring, wiring)
-      );
+          yield* runRatking(["read", id, "--as", "tester", "--json"]).pipe(
+            Effect.provideService(Console.Console, out.console),
+            Effect.provideService(Wiring, wiring)
+          );
 
-      const code = yield* exitCode;
+          return {
+            calls: calls.slice(start),
+            code: yield* exitCode,
+            json: out.stdout.join("\n"),
+          };
+        });
 
-      const json = out.stdout.join("\n");
+      for (const source of [first, last]) {
+        const id = source.event.envelope.aad.messageId;
 
-      if (lookup === "exact") {
-        const document = yield* Schema.decodeEffect(ReadDocument)(json);
+        const result = yield* read(id);
 
-        expect(document.message).toMatchObject({
-          body: "settled",
+        const doc = yield* Schema.decodeEffect(ReadDocument)(result.json);
+
+        expect(doc.message).toMatchObject({
           id,
+          seq: source.event.seq,
           state: "acked",
           verified: true,
         });
-        expect(code).toBeUndefined();
-      } else {
-        const document = yield* Schema.decodeEffect(
-          Schema.fromJsonString(Document)
-        )(json);
 
-        expect(code).toBe(2);
-        expect(document.ok).toBe(false);
-        expect(document.error?.tag).toBe(
-          lookup === "absent" ? "NoSuchMessage" : "AmbiguousId"
-        );
-        expect(document.error?.why).toContain(
-          lookup === "absent" ? "searched 3 pages" : "matches 2 messages"
-        );
+        expect(result.code).toBeUndefined();
+
+        expect(result.calls).toEqual([
+          { before: null, method: "GET", nsid: List.Method.nsid },
+          { before: null, method: "GET", nsid: Page.Method.nsid },
+        ]);
       }
 
-      expect(starts).toEqual([0, 0, POLL_MAX_PAGES, 2 * POLL_MAX_PAGES]);
-      expect(writes(fake.calls)).toEqual([]);
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
+      const missing = yield* read(missingId);
 
-it.live.prop(
-  "read verifies a settled message on history page three without writes",
-  [State],
-  readHistory("exact"),
-  { arbitrary: { runs: 4 }, timeout: 60_000 }
+      const refused = yield* Schema.decodeEffect(
+        Schema.fromJsonString(Document)
+      )(missing.json);
+
+      expect(missing.code).toBe(2);
+
+      expect(refused.error?.tag).toBe("NoSuchMessage");
+
+      expect(missing.calls).toHaveLength(2);
+
+      tampered = true;
+
+      const unverified = yield* read(recentId);
+
+      const bad = yield* Schema.decodeEffect(Schema.fromJsonString(Document))(
+        unverified.json
+      );
+
+      expect(unverified.code).toBe(2);
+
+      expect(bad.error?.tag).toBe("SearchIncomplete");
+
+      expect(bad.error?.why).toContain("could not be verified");
+
+      tampered = false;
+
+      exactSupported = false;
+
+      const older = yield* read(oldestId);
+
+      const stopped = yield* Schema.decodeEffect(
+        Schema.fromJsonString(Document)
+      )(older.json);
+
+      expect(older.code).toBe(2);
+
+      expect(stopped.error?.tag).toBe("SearchIncomplete");
+
+      expect(stopped.error?.why).toContain("searched 32 pages beforeSeq 36801");
+
+      expect(older.calls.slice(1)).toEqual(
+        Array.from({ length: 32 }, (_, index) => ({
+          before: index === 0 ? null : String(mailboxSize - index * 100 + 1),
+          method: "GET",
+          nsid: Page.Method.nsid,
+        }))
+      );
+
+      const recent = yield* read(recentId);
+
+      expect(
+        (yield* Schema.decodeEffect(ReadDocument)(recent.json)).message.id
+      ).toBe(recentId);
+
+      expect(recent.calls).toHaveLength(2);
+
+      expect(writes(calls)).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 2 }, timeout: 60_000 }
 );
 
-it.live.prop(
-  "read refuses NoSuchMessage only after searching the last history page",
-  [State],
-  readHistory("absent"),
-  { arbitrary: { runs: 4 }, timeout: 60_000 }
-);
+it.effect.prop(
+  "prefixes search newest-first to prove uniqueness, and refuse a second match on an older page",
+  [Schema.Boolean],
+  ([duplicate]) =>
+    Effect.gen(function* prefixSearch() {
+      const [newest, oldest] = [
+        tid(1_800_000_000_001, 0),
+        tid(1_800_000_000_000, 0),
+      ];
 
-it.live.prop(
-  "read refuses an ambiguous prefix shared by messages on separate pages",
-  [State],
-  readHistory("ambiguous"),
-  { arbitrary: { runs: 4 }, timeout: 60_000 }
-);
+      const id = newest.slice(0, 4);
 
-it.effect(
-  "an unfinished history search refuses with its page count and cursor",
-  () =>
-    Effect.gen(function* cappedSearch() {
-      const cursors: number[] = [];
+      const who = yield* people;
 
-      const error = yield* locate("missing").pipe(
+      const entry = (messageId: string, seq: number): Peeked => ({
+        encrypted: false,
+        received: {
+          body: "verified test mail",
+          cc: false,
+          did: who.peer.did,
+          from: "peer",
+          id: messageId,
+          kind: "message",
+          label: Option.none(),
+          replyTo: Option.none(),
+          summary: Option.none(),
+          thread: messageId,
+          to: "tester",
+          verified: true,
+        },
+        redelivered: false,
+        seq,
+        state: "acked",
+      });
+
+      const cursors: (number | undefined)[] = [];
+
+      const result = yield* locateRead(id).pipe(
         Effect.provide(
           Layer.mock(Inbox, {
-            peek: (options) =>
+            readPage: (options) =>
               Effect.sync(() => {
-                const after = options?.afterSeq ?? 0;
+                expect(options.scope).toBe("history");
 
-                if (options?.all === true) {
-                  cursors.push(after);
-                }
+                const before =
+                  options.scope === "history" ? options.beforeSeq : undefined;
 
-                return {
-                  hasMore: true,
-                  messages: [],
-                  throughSeq: after + 7,
-                  unreadable: [],
-                };
+                cursors.push(before);
+
+                return before === undefined
+                  ? {
+                      messages: [entry(newest, 90)],
+                      nextBeforeSeq: 90,
+                      throughSeq: 92,
+                      unreadable: [],
+                    }
+                  : {
+                      messages: duplicate ? [entry(oldest, 10)] : [],
+                      throughSeq: 92,
+                      unreadable: [],
+                    };
               }),
           })
         ),
-        Effect.flip
+        Effect.result
       );
 
-      expect(error).toBeInstanceOf(AskFailed);
-      expect(error.code).toBe("SearchIncomplete");
-      expect(cursors).toHaveLength(32);
-      const failure = faulted(error, { as: "tester" });
+      expect(cursors).toEqual([undefined, 90]);
 
-      expect(failure.code).toBe(2);
-      expect(failure.prompt.tag).toBe("SearchIncomplete");
-      expect(failure.prompt.why).toContain("searched 32 pages throughSeq 224");
+      if (duplicate) {
+        expect(Result.isFailure(result) && result.failure).toMatchObject({
+          code: "AmbiguousId",
+        });
+      } else {
+        expect(result).toEqual(Result.succeed(entry(newest, 90)));
+      }
     })
+);
+
+it.effect("an unfinished prefix search asks for a full ID", () =>
+  Effect.gen(function* cappedSearch() {
+    const cursors: number[] = [];
+
+    const error = yield* locateRead("missing").pipe(
+      Effect.provide(
+        Layer.mock(Inbox, {
+          readPage: (options) =>
+            Effect.sync(() => {
+              const before =
+                options.scope === "history" ? (options.beforeSeq ?? 100) : 0;
+
+              cursors.push(before);
+
+              return {
+                messages: [],
+                nextBeforeSeq: before - 1,
+                throughSeq: 100,
+                unreadable: [],
+              };
+            }),
+        })
+      ),
+      Effect.flip
+    );
+
+    expect(error).toBeInstanceOf(AskFailed);
+    expect(error.code).toBe("SearchIncomplete");
+    expect(cursors).toHaveLength(32);
+    const failure = faulted(error, { as: "tester" });
+
+    expect(failure.code).toBe(2);
+    expect(failure.prompt.tag).toBe("SearchIncomplete");
+    expect(failure.prompt.why).toContain("searched 32 pages beforeSeq 68");
+    expect(failure.prompt.why).toContain("Use the full message ID");
+  })
 );
 
 it.effect("the lookup deadline reports the last completed page", () =>
   Effect.gen(function* timedSearch() {
     const stalled = yield* Deferred.make<null>();
 
-    const search = yield* locate("missing").pipe(
+    const search = yield* locateRead("missing").pipe(
       Effect.provide(
         Layer.mock(Inbox, {
-          peek: (options) =>
-            options?.afterSeq === 17
+          readPage: (options) =>
+            options.scope === "history" && options.beforeSeq === 17
               ? Deferred.succeed(stalled, null).pipe(
                   Effect.andThen(Effect.never)
                 )
               : Effect.succeed({
-                  hasMore: true,
                   messages: [],
-                  throughSeq: 17,
+                  nextBeforeSeq: 17,
+                  throughSeq: 18,
                   unreadable: [],
                 }),
         })
@@ -523,7 +714,7 @@ it.effect("the lookup deadline reports the last completed page", () =>
     const error = yield* Fiber.join(search);
 
     expect(error.code).toBe("SearchIncomplete");
-    expect(error.reason).toContain("searched 1 page throughSeq 17");
+    expect(error.reason).toContain("searched 1 page beforeSeq 17");
   })
 );
 
