@@ -3,7 +3,15 @@ import { DatabaseSync } from "node:sqlite";
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import { runCommand } from "@rat-king/ratking-client/process";
-import { Arbitrary, DateTime, Effect, FileSystem, Path, Schema } from "effect";
+import {
+  Arbitrary,
+  DateTime,
+  Effect,
+  FileSystem,
+  Path,
+  Schedule,
+  Schema,
+} from "effect";
 import { expect } from "vitest";
 
 import { readProjection, t3 } from "../src/t3-wake.ts";
@@ -95,6 +103,50 @@ it.effect("runs the relay help with Node's TypeScript loader", () =>
     expect(run.stdout).toContain("--dry-run");
     expect(run.stdout).toContain("reconcile");
   }).pipe(Effect.provide(NodeServices.layer))
+);
+
+it.live(
+  "starts the service with no flags and stays up after opening the journal",
+  () =>
+    Effect.gen(function* serviceEntryPoint() {
+      const fs = yield* FileSystem.FileSystem;
+
+      const path = yield* Path.Path;
+
+      const scope = yield* fs.makeTempDirectoryScoped();
+
+      const file = path.join(scope, "config.json");
+
+      yield* fs.writeFileString(
+        file,
+        JSON.stringify({ threadAllowlist: [], threads: {} })
+      );
+
+      const ready = fs.exists(path.join(scope, "wake.sqlite")).pipe(
+        Effect.repeat({
+          schedule: Schedule.spaced("25 millis"),
+          until: (exists) => exists,
+        }),
+        Effect.delay("200 millis"),
+        Effect.as("running")
+      );
+
+      const processExit = runCommand([
+        "env",
+        `HOME=${scope}`,
+        `RATKING_T3_RELAY_CONFIG=${file}`,
+        `STATE_DIRECTORY=${scope}`,
+        process.execPath,
+        new URL("../bin/ratking-t3-relay.ts", import.meta.url).pathname,
+      ]).pipe(Effect.map(({ code }) => `exited with code ${code}`));
+
+      expect(
+        yield* Effect.raceFirst(processExit, ready).pipe(
+          Effect.timeout("10 seconds")
+        )
+      ).toBe("running");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { timeout: 15_000 }
 );
 
 it.effect(

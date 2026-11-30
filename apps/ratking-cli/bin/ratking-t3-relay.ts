@@ -10,6 +10,7 @@ const reconcileCommand = Command.make(
   "reconcile",
   {
     notAccepted: Flag.Boolean("not-accepted").pipe(
+      Flag.withDefault(false),
       Flag.withDescription(
         "Clear only after independently confirming T3 did not accept the turn"
       )
@@ -23,11 +24,13 @@ const command = Command.make(
   "ratking-t3-relay",
   {
     dryRun: Flag.Boolean("dry-run").pipe(
+      Flag.withDefault(false),
       Flag.withDescription(
         "Check config, local T3 status and signing key without sending or taking a lease"
       )
     ),
     once: Flag.Boolean("once").pipe(
+      Flag.withDefault(false),
       Flag.withDescription("Run the diagnostic exactly once, with --dry-run")
     ),
   },
