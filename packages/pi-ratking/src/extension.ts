@@ -1055,6 +1055,12 @@ const parameters = Type.Object({
   all: Type.Optional(
     Type.Boolean({ description: "List all names, including retired names." })
   ),
+  allowSecret: Type.Optional(
+    Type.Boolean({
+      description:
+        "Deliberately send a credential, sealed. Requires encrypt: true; the use is logged without the value, but your own local sent record still keeps the plaintext. Prefer a secret reference (its secret-store name, sc fetch).",
+    })
+  ),
   attachments: Type.Optional(
     Type.Array(
       Type.Object({
@@ -1102,7 +1108,7 @@ const parameters = Type.Object({
   encrypt: Type.Optional(
     Type.Boolean({
       description:
-        "End-to-end encrypt this send, ask or reply. Use it for secrets, credentials, customer data or private transcripts. Default: signed plaintext, readable by observers.",
+        "End-to-end encrypt this send, ask or reply. Use it for customer data or private transcripts; credentials are refused even when encrypted (see allowSecret). Default: signed plaintext, readable by observers.",
     })
   ),
   exempt: Type.Optional(Type.Array(Type.String(), { maxItems: 16 })),

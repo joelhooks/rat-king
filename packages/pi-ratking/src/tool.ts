@@ -36,6 +36,10 @@ import type {
   SendOptions,
   Status,
 } from "@rat-king/ratking-client/ratking";
+import {
+  findSecret,
+  secretRefusalPrompt,
+} from "@rat-king/ratking-client/secret-guard";
 import { withSummaryLead } from "@rat-king/ratking-client/summary";
 import { ThreadControl } from "@rat-king/ratking-client/thread-routing";
 import {
@@ -89,6 +93,7 @@ export const Attachment = Schema.Struct({
 export const ToolParams = Schema.Struct({
   action: Action,
   all: Schema.optionalKey(Schema.Boolean),
+  allowSecret: Schema.optionalKey(Schema.Boolean),
   attachments: Schema.optionalKey(Schema.Array(Attachment)),
   cc: Schema.optionalKey(Schema.Array(Schema.String)),
   ccOnPurpose: Schema.optionalKey(Schema.Boolean),
@@ -398,7 +403,9 @@ export const summarySubjectGuidance =
 export const description = (tool: string) =>
   `Rat King messaging: signed mail between named agents on any machine. Every message goes to a name's durable mailbox; whoever holds that name's lease reads it. A failed send is an error, never a silent fallback.
 
-Messages are signed plaintext by default, readable by operators and observers such as Joel's phone feed. Pass encrypt: true on send, ask or reply to end-to-end encrypt anything containing secrets, credentials, customer data or private transcripts. With encrypt: true, summary and attachments are sealed with the body; only the sender's local sent record stays readable.
+Messages are signed plaintext by default, readable by operators and observers such as Joel's phone feed. Pass encrypt: true on send, ask or reply to end-to-end encrypt anything containing customer data or private transcripts. With encrypt: true, summary and attachments are sealed with the body; only the sender's local sent record stays readable.
+
+A send whose body, summary, attachments or record carries a credential (private key, API token, labelled password) is refused before sealing, encrypted or not, because the receiver's transcript keeps the plaintext. Send a secret reference instead (its secret-store name, sc fetch). For a deliberate sealed hand-off pass allowSecret: true with encrypt: true; the use is logged without the value. Your own local sent record still keeps the plaintext.
 
 Address agents by Rat King name (for example switchboard, or project/row). list defaults to non-retired names, hides session/probe/canary names, and marks role targets. match filters names (a trailing / means prefix). status: live, idle, retired or unknown (or an array) selects observed standing. Live means the projected lease has not expired; unknown means standing was not verified. Degraded directories can return index-only results. Short or empty pages can still have a cursor. all: true includes retired and ephemeral names and DIDs without waking readers. Default pages use limit and offset; explicit status/all pages return cursor: for continuation with the same filters, up to 100 names and under 4 KB.
 
@@ -506,7 +513,14 @@ const withAttachments = (params: ToolParamsValue) =>
         ].join("\n\n")
   );
 
-const needMessage = (params: ToolParamsValue, lead?: string) =>
+export const SECRET_OVERRIDE = "allowSecret: true and encrypt: true";
+
+const attachmentSecret = (params: ToolParamsValue) =>
+  params.allowSecret === true
+    ? Option.none()
+    : findSecret({ attachments: params.attachments ?? [] });
+
+const needMerged = (params: ToolParamsValue, lead?: string) =>
   Option.match(
     Option.fromNullishOr(
       withSummaryLead(lead, Option.getOrUndefined(withAttachments(params)))
@@ -516,6 +530,17 @@ const needMessage = (params: ToolParamsValue, lead?: string) =>
       onSome: Effect.succeed,
     }
   );
+
+const needMessage = (params: ToolParamsValue, lead?: string) =>
+  Option.match(attachmentSecret(params), {
+    onNone: () => needMerged(params, lead),
+    onSome: (found) =>
+      Effect.fail(
+        loud(secretRefusalPrompt({ found, override: SECRET_OVERRIDE }), {
+          code: "SecretInMessage",
+        })
+      ),
+  });
 
 const needTo = (params: ToolParamsValue) =>
   params.to === undefined || params.to.trim() === ""
@@ -1080,13 +1105,22 @@ export const runAction = Effect.fn("RatKing.runAction")(function* runAction(
       NotDelivered: (error) =>
         Effect.succeed(
           loud(
-            error.addressed === undefined
-              ? notDeliveredText(error)
-              : ccRefusalPrompt({
+            Match.value(error).pipe(
+              Match.when({ secret: Match.defined }, ({ secret }) =>
+                secretRefusalPrompt({
+                  found: secret,
+                  override: SECRET_OVERRIDE,
+                })
+              ),
+              Match.when({ addressed: Match.defined }, ({ addressed }) =>
+                ccRefusalPrompt({
                   action: params.action,
-                  addressed: error.addressed,
+                  addressed,
                   call: (call) => toolCall(tool, call),
-                }),
+                })
+              ),
+              Match.orElse(notDeliveredText)
+            ),
             { code: error.code }
           )
         ),

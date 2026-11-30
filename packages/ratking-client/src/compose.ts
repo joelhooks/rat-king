@@ -3,6 +3,7 @@ import { clampSummary } from "./summary.ts";
 import type { ClampedSummary } from "./summary.ts";
 
 export interface SendingInput {
+  readonly allowSecret?: boolean | undefined;
   readonly critical?: boolean | undefined;
   readonly ccOnPurpose?: boolean | undefined;
   readonly encrypt?: boolean | undefined;
@@ -24,6 +25,10 @@ export const sendingOptions = (input: SendingInput): Sending => {
 
   if (input.critical !== undefined) {
     Object.assign(options, { critical: input.critical });
+  }
+
+  if (input.allowSecret === true) {
+    Object.assign(options, { allowSecret: true });
   }
 
   if (input.encrypt !== undefined) {

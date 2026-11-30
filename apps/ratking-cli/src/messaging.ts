@@ -25,6 +25,13 @@ import { commonFlags, named, toggle } from "./session.ts";
 
 const ASK_WINDOW = "10 minutes";
 
+export const ALLOW_SECRET_HELP =
+  "Deliberately send a credential, sealed. Requires --encrypt; the use is logged without the value, but your own local sent record still keeps the plaintext. Prefer a secret reference (its secret-store name, sc fetch).";
+
+const allowSecretFlag = toggle("allow-secret").pipe(
+  Flag.withDescription(ALLOW_SECRET_HELP)
+);
+
 const usage = (reason: string, fix: string) =>
   new Usage({
     accepted: "exactly one of --body or --record with --type",
@@ -88,6 +95,7 @@ export const sendCommand = Command.make(
   "send",
   {
     ...commonFlags,
+    allowSecret: allowSecretFlag,
     body: Flag.String("body").pipe(Flag.optional),
     cc: Flag.String("cc").pipe(Flag.atLeast(0)),
     ccOnPurpose: toggle("cc-on-purpose"),
@@ -104,6 +112,7 @@ export const sendCommand = Command.make(
         const ratking = yield* RatKing;
 
         const { clamp, options } = sendingOptions({
+          allowSecret: args.allowSecret ? true : undefined,
           ccOnPurpose: args.ccOnPurpose ? true : undefined,
           encrypt: args.encrypt ? true : undefined,
           quiet: args.quiet ? true : undefined,
@@ -201,6 +210,7 @@ export const askCommand = Command.make(
   "ask",
   {
     ...commonFlags,
+    allowSecret: allowSecretFlag,
     body: Flag.String("body").pipe(Flag.optional),
     cc: Flag.String("cc").pipe(Flag.atLeast(0)),
     ccOnPurpose: toggle("cc-on-purpose"),
@@ -221,6 +231,7 @@ export const askCommand = Command.make(
           const ratking = yield* RatKing;
 
           const { clamp, options } = sendingOptions({
+            allowSecret: args.allowSecret ? true : undefined,
             ccOnPurpose: args.ccOnPurpose ? true : undefined,
             encrypt: args.encrypt ? true : undefined,
             quiet: args.quiet ? true : undefined,
@@ -292,6 +303,7 @@ export const replyCommand = Command.make(
   "reply",
   {
     ...commonFlags,
+    allowSecret: allowSecretFlag,
     body: Flag.String("body").pipe(Flag.optional),
     ccOnPurpose: toggle("cc-on-purpose"),
     encrypt: toggle("encrypt"),
@@ -307,6 +319,7 @@ export const replyCommand = Command.make(
         const ratking = yield* RatKing;
 
         const { clamp, options } = sendingOptions({
+          allowSecret: args.allowSecret ? true : undefined,
           ccOnPurpose: args.ccOnPurpose ? true : undefined,
           encrypt: args.encrypt ? true : undefined,
           quiet: args.quiet ? true : undefined,
