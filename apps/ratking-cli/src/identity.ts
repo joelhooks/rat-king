@@ -8,6 +8,7 @@ import { Command } from "effect/cli";
 import type { Report } from "./output.ts";
 import { holderLine } from "./render.ts";
 import { conclude, commonFlags, resolveName } from "./session.ts";
+import { pendingLine, t3Thread } from "./t3.ts";
 
 export const whoamiCommand = Command.make("whoami", commonFlags, (args) =>
   conclude(
@@ -15,7 +16,7 @@ export const whoamiCommand = Command.make("whoami", commonFlags, (args) =>
     args,
     Effect.gen(function* whoami() {
       const inbox = yield* Inbox;
-      const located = yield* inbox.locate(yield* resolveName(args.as));
+      const located = yield* inbox.locate(yield* resolveName(args.as, false));
 
       const me = located.held
         ? Option.some(yield* inbox.attach(located.name))
@@ -24,6 +25,10 @@ export const whoamiCommand = Command.make("whoami", commonFlags, (args) =>
       const holder = me.pipe(Option.isSome)
         ? yield* inbox.holder
         : Option.none();
+
+      if (Option.isSome(me)) {
+        yield* pendingLine(located.name, args.json);
+      }
 
       const did = Option.match(me, {
         onNone: () => located.did,
@@ -107,7 +112,9 @@ export const doctorCommand = Command.make("doctor", commonFlags, (args) =>
         Effect.orElseSucceed(() => false)
       );
 
-      const name = yield* resolveName(args.as).pipe(Effect.option);
+      const name = Option.isSome(yield* t3Thread)
+        ? Option.some(yield* resolveName(args.as, false))
+        : yield* resolveName(args.as, false).pipe(Effect.option);
 
       const checks: readonly Check[] = [
         {

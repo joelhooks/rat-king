@@ -1,0 +1,682 @@
+import { NodeServices } from "@effect/platform-node";
+import { it } from "@effect/vitest";
+import {
+  Arbitrary,
+  ConfigProvider,
+  Effect,
+  FileSystem,
+  Layer,
+  Option,
+  Redacted,
+  Result,
+  Schema,
+} from "effect";
+import { HttpClient, HttpClientResponse } from "effect/http";
+import { expect } from "vitest";
+
+import { harness } from "../../pi-ratking/test/harness.ts";
+import { AgentName, secretName } from "../src/name.ts";
+import { SecretStore } from "../src/secrets.ts";
+import {
+  deriveRecord,
+  enrolAndMint,
+  enrolledName,
+  enrolThread,
+  isThreadName,
+  projectSlug,
+  standingOf,
+} from "../src/t3-enrollment.ts";
+
+const Hex = Schema.String.check(Schema.isPattern(/^[0-9a-fA-F]{8}$/u));
+
+const Tail = Schema.String.check(
+  Schema.isPattern(/^-[0-9a-f]{4}-[0-9a-f]{12}$/u)
+);
+
+const Slug = Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9]{0,10}$/u));
+
+const Pad = Schema.Literals(["", " ", "\t", "  \n"]);
+
+const Layout = Schema.Literals(["git", "worktree", "muster"]);
+
+const withHome = (home: string) =>
+  Effect.provide(
+    ConfigProvider.layer(ConfigProvider.fromEnv({ env: { HOME: home } }))
+  );
+
+const seats = (home: string) => `${home}/.local/state/rats-nest/t3-seats`;
+
+const project = Effect.fn("Test.project")(function* project(
+  layout: typeof Layout.Type,
+  base: string,
+  slug: string
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const temp = yield* fs.makeTempDirectoryScoped();
+  const root = `${temp}/${base}`;
+
+  yield* fs.makeDirectory(`${root}/.git/worktrees/side`, { recursive: true });
+  yield* fs.makeDirectory(`${root}/src/deep`, { recursive: true });
+  yield* fs.writeFileString(`${root}/.git/worktrees/side/commondir`, "../..\n");
+
+  const worktree = `${temp}/elsewhere/side`;
+
+  yield* fs.makeDirectory(`${worktree}/pkg`, { recursive: true });
+  yield* fs.writeFileString(
+    `${worktree}/.git`,
+    `gitdir: ${root}/.git/worktrees/side\n`
+  );
+
+  if (layout === "muster") {
+    yield* fs.makeDirectory(`${root}/.brain/data/muster`, { recursive: true });
+    yield* fs.writeFileString(
+      `${root}/.brain/data/muster/project.json`,
+      JSON.stringify({
+        agents: [
+          { name: "worker", role: "worker", state: "running" },
+          {
+            name: "old-desk",
+            role: "desk",
+            state: "closed",
+            updatedAt: "2026-11-29T00:00:00.000Z",
+          },
+          {
+            name: "live-desk",
+            role: "desk",
+            state: "running",
+            updatedAt: "2026-11-01T00:00:00.000Z",
+          },
+        ],
+        slug,
+      })
+    );
+  }
+
+  return {
+    cwd: layout === "git" ? `${root}/src/deep` : `${worktree}/pkg`,
+    desk:
+      layout === "muster" ? Option.some(`${slug}/live-desk`) : Option.none(),
+    slug: layout === "muster" ? slug : base,
+  };
+});
+
+it.effect.prop(
+  "a thread's name is the main repo's slug plus t3- and its first 8 hex, from a checkout, a linked worktree or a Muster slug, with or without mcp: and surrounding whitespace",
+  [
+    Arbitrary.schema(Hex),
+    Arbitrary.schema(Tail),
+    Arbitrary.schema(Schema.Boolean),
+    Arbitrary.schema(Pad),
+    Arbitrary.schema(Layout),
+    Arbitrary.schema(Slug),
+    Arbitrary.schema(Slug),
+  ],
+  ([hex, tail, prefixed, pad, layout, base, slug]) =>
+    Effect.gen(function* derivation() {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const bare = `${prefixed ? "mcp:" : ""}${hex}${tail}`;
+      const where = yield* project(layout, base, slug);
+
+      const record = yield* enrolThread(`${pad}${bare}${pad}`, where.cwd).pipe(
+        withHome(home)
+      );
+
+      const name = `${where.slug}/t3-${hex.toLowerCase()}`;
+
+      expect(record).toMatchObject({
+        lane: "t3",
+        name,
+        project: where.slug,
+        row: `t3-${hex.toLowerCase()}`,
+      });
+      expect(Option.fromNullishOr(record.desk)).toEqual(where.desk);
+      expect(yield* enrolledName(bare).pipe(withHome(home))).toEqual(
+        Option.some(name)
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 30 } }
+);
+
+it.effect.prop(
+  "a cwd outside any git repo, or in a repo rooted at $HOME, is refused and nothing is written",
+  [
+    Arbitrary.schema(Hex),
+    Arbitrary.schema(Tail),
+    Arbitrary.schema(Schema.Boolean),
+  ],
+  ([hex, tail, homeRepo]) =>
+    Effect.gen(function* refusedCwd() {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const cwd = `${home}/scratch/inner`;
+
+      yield* fs.makeDirectory(cwd, { recursive: true });
+
+      if (homeRepo) {
+        yield* fs.makeDirectory(`${home}/.git`);
+      }
+
+      const result = yield* enrolThread(`${hex}${tail}`, cwd).pipe(
+        withHome(home),
+        Effect.result
+      );
+
+      expect(Result.isFailure(result) && result.failure.reason).toContain(
+        homeRepo ? "rooted at $HOME" : "not inside a git repo"
+      );
+      expect(yield* fs.exists(seats(home))).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 10 } }
+);
+
+const Folder = Schema.String.check(
+  Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._ -]{0,79}$/u)
+);
+
+it.effect.prop(
+  "folder names with uppercase, dots, spaces, hyphens, leading digits or great length become a valid project segment keeping every letter and digit in order",
+  [Arbitrary.schema(Folder)],
+  ([folder]) =>
+    Effect.sync(() => {
+      const slug = projectSlug(folder);
+
+      expect(Schema.is(AgentName)(`${slug}/t3-00000000`)).toBe(true);
+      expect(slug.replaceAll("-", "")).toBe(
+        folder.toLowerCase().replaceAll(/[^a-z0-9]/gu, "")
+      );
+      expect(projectSlug(slug)).toBe(slug);
+    }),
+  { arbitrary: { runs: 200 } }
+);
+
+it.effect.prop(
+  "enrollment lands as a 0600 file in a 0700 folder, a second call returns the same record, and deriving alone writes nothing",
+  [Arbitrary.schema(Hex), Arbitrary.schema(Tail), Arbitrary.schema(Slug)],
+  ([hex, tail, base]) =>
+    Effect.gen(function* modes() {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const thread = `mcp:${hex}${tail}`;
+      const where = yield* project("git", base, base);
+
+      const derived = yield* deriveRecord(thread, where.cwd).pipe(
+        withHome(home)
+      );
+
+      expect(derived.enrolled).toBe(false);
+      expect(yield* fs.exists(seats(home))).toBe(false);
+
+      const first = yield* enrolThread(thread, where.cwd).pipe(withHome(home));
+      const again = yield* enrolThread(thread, where.cwd).pipe(withHome(home));
+
+      const folder = yield* fs.stat(seats(home));
+      const file = yield* fs.stat(`${seats(home)}/${thread}.json`);
+
+      expect(folder.mode % 0o1000).toBe(0o700);
+      expect(file.mode % 0o1000).toBe(0o600);
+      expect(again).toEqual(first);
+      expect(first.name).toBe(derived.record.name);
+      expect(
+        (yield* fs.readDirectory(seats(home))).filter((entry) =>
+          entry.endsWith(".tmp")
+        )
+      ).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 15 } }
+);
+
+it.live.prop(
+  "two threads sharing their first 8 hex that enrol at once: exactly one gets the name, the other is refused",
+  [
+    Arbitrary.schema(Hex),
+    Arbitrary.schema(Tail),
+    Arbitrary.schema(Tail),
+    Arbitrary.schema(Slug),
+  ],
+  ([hex, one, two, base]) =>
+    Effect.gen(function* collision() {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const where = yield* project("git", base, base);
+
+      const results = yield* Effect.all(
+        [`${hex}${one}`, `mcp:${hex}${two}`].map((thread) =>
+          enrolThread(thread, where.cwd).pipe(withHome(home), Effect.result)
+        ),
+        { concurrency: "unbounded" }
+      );
+
+      const refusals = results.flatMap((result) =>
+        Result.isFailure(result) ? [result.failure.reason] : []
+      );
+
+      expect(refusals).toHaveLength(1);
+      expect(refusals[0]).toContain("already belongs to another T3 thread");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 10 } }
+);
+
+it.effect.prop(
+  "a name once held by a retired thread is never handed to a new one",
+  [
+    Arbitrary.schema(Hex),
+    Arbitrary.schema(Tail),
+    Arbitrary.schema(Tail),
+    Arbitrary.schema(Slug),
+  ],
+  ([hex, old, fresh, base]) =>
+    Effect.gen(function* retired() {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const where = yield* project("git", base, base);
+      const folder = `${seats(home)}/retired`;
+
+      yield* fs.makeDirectory(folder, { mode: 0o700, recursive: true });
+      yield* fs.chmod(seats(home), 0o700);
+      yield* fs.chmod(folder, 0o700);
+      yield* fs.writeFileString(
+        `${folder}/${hex}${old}.json`,
+        JSON.stringify({
+          enrolledAt: "2026-11-01T00:00:00.000Z",
+          lane: "t3",
+          name: `${base}/t3-${hex.toLowerCase()}`,
+          project: base,
+          row: `t3-${hex.toLowerCase()}`,
+        }),
+        { mode: 0o600 }
+      );
+
+      const result = yield* enrolThread(`${hex}${fresh}`, where.cwd).pipe(
+        withHome(home),
+        Effect.result
+      );
+
+      expect(Result.isFailure(result) && result.failure.reason).toContain(
+        "a retired thread held this name"
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 10 } }
+);
+
+const Extra = Schema.String.check(Schema.isPattern(/^[0-9a-z-]{1,6}$/u));
+
+it.effect.prop(
+  "only a row of exactly t3- plus 8 lowercase hex digits counts as a thread name",
+  [Arbitrary.schema(Hex), Arbitrary.schema(Extra), Arbitrary.schema(Slug)],
+  ([hex, extra, base]) =>
+    Effect.sync(() => {
+      const lower = hex.toLowerCase();
+
+      expect(isThreadName(`${base}/t3-${lower}`)).toBe(true);
+      expect(isThreadName(`${base}/t3-${lower}${extra}`)).toBe(false);
+      expect(isThreadName(`${base}/t3-${lower.slice(1)}`)).toBe(false);
+      expect(isThreadName(`${base}/t3-${extra}`)).toBe(
+        /^[0-9a-f]{8}$/u.test(extra)
+      );
+    }),
+  { arbitrary: { runs: 100 } }
+);
+
+const agentRow = (index: number) => ({
+  brief: null,
+  clone: null,
+  createdAt: "2026-10-01T00:00:00.000Z",
+  cwd: `/work/${index}`,
+  delivery: "proven",
+  lane: `lane-${index % 17}`,
+  machine: "local",
+  name: `worker-${index}`,
+  owner: `owner-${index}`,
+  pane: null,
+  restarts: index % 3,
+  role: "worker",
+  sessionId: `session-${index}`,
+  side: null,
+  state: index % 2 === 0 ? "running" : "closed",
+  updatedAt: `2026-11-${String((index % 28) + 1).padStart(2, "0")}T00:00:00.000Z`,
+});
+
+const DeskCase = Schema.Literals(["preferred", "latest"]);
+
+it.effect.prop(
+  "a real-shaped 457-row Muster file with extra fields and one malformed row still yields its slug and desk; side desks are skipped and <project>-desk wins",
+  [
+    Arbitrary.schema(Slug),
+    Arbitrary.schema(DeskCase),
+    Arbitrary.schema(
+      Schema.Int.check(Schema.isBetween({ maximum: 456, minimum: 0 }))
+    ),
+  ],
+  ([slug, deskCase, broken]) =>
+    Effect.gen(function* muster() {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const root = `${yield* fs.makeTempDirectoryScoped()}/checkout`;
+
+      yield* fs.makeDirectory(`${root}/.git`, { recursive: true });
+      yield* fs.makeDirectory(`${root}/.brain/data/muster`, {
+        recursive: true,
+      });
+
+      const agents: unknown[] = Array.from({ length: 457 }, (_, index) =>
+        agentRow(index)
+      );
+
+      agents[broken] = { name: 7, role: ["desk"] };
+
+      agents.push(
+        {
+          ...agentRow(900),
+          name: "side-desk",
+          role: "desk",
+          side: "review",
+          state: "running",
+          updatedAt: "2026-11-30T00:00:00.000Z",
+        },
+        {
+          ...agentRow(901),
+          name: "recent-desk",
+          role: "desk",
+          state: "running",
+          updatedAt: "2026-11-29T00:00:00.000Z",
+        }
+      );
+
+      if (deskCase === "preferred") {
+        agents.push({
+          ...agentRow(902),
+          name: `${slug}-desk`,
+          role: "desk",
+          state: "closed",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        });
+      }
+
+      yield* fs.writeFileString(
+        `${root}/.brain/data/muster/project.json`,
+        JSON.stringify({ agents, label: "Shaped", slug, version: 1 })
+      );
+
+      const record = yield* enrolThread(
+        "0123abcd-0000-4000-8000-000000000000",
+        root
+      ).pipe(withHome(home));
+
+      expect(record.project).toBe(slug);
+      expect(record.desk).toBe(
+        deskCase === "preferred"
+          ? `${slug}/${slug}-desk`
+          : `${slug}/recent-desk`
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 8 } }
+);
+
+it.effect.prop(
+  "a submodule's gitdir pointer without commondir names the submodule's own work tree",
+  [Arbitrary.schema(Slug), Arbitrary.schema(Slug)],
+  ([outer, inner]) =>
+    Effect.gen(function* submodule() {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const root = `${yield* fs.makeTempDirectoryScoped()}/${outer}`;
+
+      yield* fs.makeDirectory(`${root}/.git/modules/module-${inner}`, {
+        recursive: true,
+      });
+      yield* fs.makeDirectory(`${root}/vendor/${inner}/src`, {
+        recursive: true,
+      });
+      yield* fs.writeFileString(
+        `${root}/vendor/${inner}/.git`,
+        `gitdir: ../../.git/modules/module-${inner}\n`
+      );
+
+      const derived = yield* deriveRecord(
+        "abcdef01-0000-4000-8000-000000000000",
+        `${root}/vendor/${inner}/src`
+      ).pipe(withHome(home));
+
+      expect(derived.record.project).toBe(inner);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 8 } }
+);
+
+const Damage = Schema.Literals(["mode", "json"]);
+
+it.effect.prop(
+  "an unreadable seat record whose thread could hold the name is a loud failure, never Unknown; one for another hex is ignored",
+  [
+    Arbitrary.schema(Hex),
+    Arbitrary.schema(Tail),
+    Arbitrary.schema(Slug),
+    Arbitrary.schema(Damage),
+    Arbitrary.schema(Schema.Boolean),
+    Arbitrary.schema(Schema.Boolean),
+  ],
+  ([hex, tail, slug, damage, retired, matching]) =>
+    Effect.gen(function* unreadable() {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const lower = hex.toLowerCase();
+      const other = lower === "00000000" ? "11111111" : "00000000";
+      const folder = retired ? `${seats(home)}/retired` : seats(home);
+      const thread = `mcp:${matching ? lower : other}${tail}`;
+
+      yield* fs.makeDirectory(folder, { mode: 0o700, recursive: true });
+      yield* fs.chmod(seats(home), 0o700);
+      yield* fs.chmod(folder, 0o700);
+      yield* fs.writeFileString(
+        `${folder}/${thread}.json`,
+        damage === "json"
+          ? "{not json"
+          : JSON.stringify({
+              enrolledAt: "2026-11-01T00:00:00.000Z",
+              lane: "t3",
+              name: `${slug}/t3-${lower}`,
+              project: slug,
+              row: `t3-${lower}`,
+            })
+      );
+      yield* fs.chmod(
+        `${folder}/${thread}.json`,
+        damage === "mode" ? 0o644 : 0o600
+      );
+
+      const result = yield* standingOf(`${slug}/t3-${lower}`).pipe(
+        withHome(home),
+        Effect.result
+      );
+
+      if (matching) {
+        expect(
+          Result.isFailure(result) && JSON.stringify(result.failure)
+        ).toContain(`${folder}/${thread}.json`);
+
+        return;
+      }
+
+      expect(Result.isSuccess(result) && result.success._tag).toBe("Unknown");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 20 } }
+);
+
+it.effect.prop(
+  "a stale temp file left beside a seat record never blocks enrolment",
+  [Arbitrary.schema(Hex), Arbitrary.schema(Tail), Arbitrary.schema(Slug)],
+  ([hex, tail, base]) =>
+    Effect.gen(function* staleTemp() {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const where = yield* project("git", base, base);
+      const thread = `${hex}${tail}`;
+      const file = `${seats(home)}/${thread}.json`;
+
+      yield* fs.makeDirectory(seats(home), { mode: 0o700, recursive: true });
+      yield* fs.chmod(seats(home), 0o700);
+      yield* fs.writeFileString(`${file}.${process.pid}.tmp`, "stale");
+
+      const record = yield* enrolThread(thread, where.cwd).pipe(withHome(home));
+
+      expect(record.name).toBe(`${base}/t3-${hex.toLowerCase()}`);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 6 } }
+);
+
+const unreachable = HttpClient.make((request) =>
+  Effect.succeed(
+    HttpClientResponse.fromWeb(
+      request,
+      Response.json({ error: "MailboxUnavailable" }, { status: 503 })
+    )
+  )
+);
+
+it.live.prop(
+  "the CLI and a Pi reader minting one thread's name at once, from separate state folders, converge on a single key",
+  [Arbitrary.schema(Hex), Arbitrary.schema(Tail), Arbitrary.schema(Slug)],
+  ([hex, tail, base]) =>
+    Effect.gen(function* converge() {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const where = yield* project("git", base, base);
+      const thread = `mcp:${hex}${tail}`;
+      const secrets = new Map<string, string>();
+      const adds: string[] = [];
+
+      const store = SecretStore.of({
+        add: (key, value) =>
+          Effect.sync(() => {
+            adds.push(key);
+          }).pipe(
+            Effect.andThen(Effect.sleep("300 millis")),
+            Effect.andThen(
+              Effect.sync(() => {
+                secrets.set(key, Redacted.value(value));
+              })
+            )
+          ),
+        exists: (key) => Effect.sync(() => secrets.has(key)),
+        lease: (key) =>
+          Effect.sync(() => Redacted.make(secrets.get(key) ?? "")),
+      });
+
+      const mint = Effect.gen(function* mintOnce() {
+        const state = yield* fs.makeTempDirectoryScoped();
+
+        return yield* enrolAndMint(thread, where.cwd).pipe(
+          Effect.provide(
+            Layer.merge(
+              harness(state, unreachable, [], { secretStore: store }),
+              ConfigProvider.layer(
+                ConfigProvider.fromEnv({ env: { HOME: home } })
+              )
+            )
+          )
+        );
+      });
+
+      const minted = yield* Effect.all([mint, mint, mint], {
+        concurrency: "unbounded",
+      });
+
+      const name = `${base}/t3-${hex.toLowerCase()}`;
+
+      expect(adds).toEqual([secretName(name)]);
+      expect(
+        new Set(minted.map((each) => JSON.stringify(each.identity))).size
+      ).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 6 }, timeout: 60_000 }
+);
+
+it.live.prop(
+  "an enrolled thread whose key is held mints without waiting on its enrol lock",
+  [Arbitrary.schema(Hex), Arbitrary.schema(Tail), Arbitrary.schema(Slug)],
+  ([hex, tail, base]) =>
+    Effect.gen(function* heldKey() {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const where = yield* project("git", base, base);
+      const thread = `mcp:${hex}${tail}`;
+      const row = `t3-${hex.toLowerCase()}`;
+      const secrets = new Map<string, string>();
+      const state = yield* fs.makeTempDirectoryScoped();
+
+      const mint = enrolAndMint(thread, where.cwd).pipe(
+        Effect.provide(
+          Layer.merge(
+            harness(state, unreachable, [], { secrets }),
+            ConfigProvider.layer(
+              ConfigProvider.fromEnv({ env: { HOME: home } })
+            )
+          )
+        )
+      );
+
+      yield* mint;
+      yield* fs.makeDirectory(`${seats(home)}/.locks/enrol-${row}.lock`, {
+        mode: 0o700,
+        recursive: true,
+      });
+
+      const minted = yield* mint.pipe(Effect.timeout("3 seconds"));
+
+      expect(minted.record.name).toBe(`${base}/${row}`);
+      expect([...secrets.keys()]).toEqual([secretName(minted.record.name)]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 4 }, timeout: 60_000 }
+);
+
+it.live.prop(
+  "two threads minting at once against a slow key store do not wait on each other's enrol lock",
+  [Arbitrary.schema(Tail), Arbitrary.schema(Slug)],
+  ([tail, base]) =>
+    Effect.gen(function* parallelThreads() {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const where = yield* project("git", base, base);
+      const secrets = new Map<string, string>();
+
+      const store = SecretStore.of({
+        add: (key, value) =>
+          Effect.sleep("1500 millis").pipe(
+            Effect.andThen(
+              Effect.sync(() => {
+                secrets.set(key, Redacted.value(value));
+              })
+            )
+          ),
+        exists: (key) => Effect.sync(() => secrets.has(key)),
+        lease: (key) =>
+          Effect.sync(() => Redacted.make(secrets.get(key) ?? "")),
+      });
+
+      const mint = (hex: string) =>
+        Effect.gen(function* mintThread() {
+          const state = yield* fs.makeTempDirectoryScoped();
+
+          return yield* enrolAndMint(`mcp:${hex}${tail}`, where.cwd).pipe(
+            Effect.provide(
+              Layer.merge(
+                harness(state, unreachable, [], { secretStore: store }),
+                ConfigProvider.layer(
+                  ConfigProvider.fromEnv({ env: { HOME: home } })
+                )
+              )
+            )
+          );
+        });
+
+      const minted = yield* Effect.all([mint("aaaaaaaa"), mint("bbbbbbbb")], {
+        concurrency: "unbounded",
+      }).pipe(Effect.timeout("2500 millis"));
+
+      expect(minted.map((each) => each.record.row)).toEqual([
+        "t3-aaaaaaaa",
+        "t3-bbbbbbbb",
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 3 }, timeout: 60_000 }
+);

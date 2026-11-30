@@ -43,6 +43,7 @@ import {
   Match,
   Option,
   Path,
+  Predicate,
   Ref,
   Result,
   Schedule,
@@ -50,7 +51,7 @@ import {
   Semaphore,
 } from "effect";
 import type { Scope } from "effect";
-import { HttpClient } from "effect/http";
+import { HttpClient, HttpClientError } from "effect/http";
 
 import type { RetryEvent } from "../../mailbox-client/src/retry-metrics.ts";
 import { AskJournal, askAge, openAsks } from "./asks.ts";
@@ -78,6 +79,7 @@ import type { QuietAsk } from "./errors.ts";
 import {
   claimName,
   ensureIdentity,
+  IdentityError,
   publicDocument,
   signerSelection,
 } from "./identity.ts";
@@ -170,6 +172,15 @@ import {
   SecretFound,
 } from "./secret-guard.ts";
 import { locateIdentitySecret, SecretStore } from "./secrets.ts";
+import {
+  deskOnRecord,
+  enrolAndMint,
+  isThreadName,
+  standingOf,
+  stillMinting,
+  undeliverableReason,
+} from "./t3-enrollment.ts";
+import type { MintOptions, Standing } from "./t3-enrollment.ts";
 import { durableThreads } from "./thread-journal.ts";
 import {
   openThreadRouting,
@@ -200,6 +211,10 @@ export const NotDeliveredCode = Schema.Literals([
   "AskAimedAtCc",
   "SecretInMessage",
   "SecretOverrideUnsealed",
+  "T3Undeliverable",
+  "T3LookupUnavailable",
+  "T3LookupRefused",
+  "T3SeatUnreadable",
 ]);
 
 export class NotDelivered extends Schema.TaggedError<NotDelivered>()(
@@ -207,6 +222,7 @@ export class NotDelivered extends Schema.TaggedError<NotDelivered>()(
   {
     addressed: Schema.optionalKey(AskAimedAtCc),
     code: NotDeliveredCode,
+    desk: Schema.optionalKey(Schema.String),
     reason: Schema.String,
     secret: Schema.optionalKey(SecretFound),
   }
@@ -824,6 +840,37 @@ const inheritedThreadEncryption = (
     ? { encrypt: source.encrypted }
     : {};
 };
+
+const threadIdentity = (
+  thread: { readonly thread: string; readonly cwd: string },
+  claimed: string,
+  options: MintOptions
+) =>
+  enrolAndMint(thread.thread, thread.cwd, options).pipe(
+    Effect.mapError((failure) => new IdentityError({ reason: failure.reason })),
+    Effect.filterOrFail(
+      (minted) => minted.record.name === claimed,
+      (minted) =>
+        new IdentityError({
+          reason: `T3 thread ${thread.thread} enrolled as ${minted.record.name}, not ${claimed}`,
+        })
+    ),
+    Effect.map((minted) => minted.identity)
+  );
+
+const absent = (failure: { readonly _tag: string }) =>
+  Schema.is(MailboxClientError)(failure) && failure.status === 404;
+
+const transient = (failure: { readonly _tag: string }) =>
+  HttpClientError.isHttpClientError(failure) ||
+  Predicate.isTagged(failure, "TimeoutError") ||
+  (Schema.is(MailboxClientError)(failure) &&
+    (failure.status === undefined || failure.status >= 500));
+
+const lookupCause = (failure: { readonly _tag: string }) =>
+  Schema.is(MailboxClientError)(failure) && failure.status !== undefined
+    ? `${reasonOf(failure)} (HTTP ${failure.status})`
+    : reasonOf(failure);
 
 export const makeRatKing = Effect.gen(function* makeRatKing() {
   const settings = yield* Settings;
@@ -2249,6 +2296,85 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     };
   };
 
+  const t3Refusal = (row: string, standing: Standing) => {
+    const failure = refused("T3Undeliverable")(
+      undeliverableReason(row, standing)
+    );
+
+    return Option.match(deskOnRecord(standing), {
+      onNone: () => failure,
+      onSome: (desk) =>
+        new NotDelivered({ code: failure.code, desk, reason: failure.reason }),
+    });
+  };
+
+  const lookupFault = (
+    row: string,
+    found: Standing,
+    failure: { readonly _tag: string },
+    now: number
+  ) => {
+    if (absent(failure) && stillMinting(found, now)) {
+      return refused("T3LookupUnavailable")(
+        `${row} was enrolled under 2 minutes ago and is still minting; nothing was sent`
+      );
+    }
+
+    if (absent(failure)) {
+      return t3Refusal(row, found);
+    }
+
+    return transient(failure)
+      ? refused("T3LookupUnavailable")(
+          `Could not check whether ${row} exists: ${lookupCause(failure)}; nothing was sent`
+        )
+      : refused("T3LookupRefused")(
+          `The mailbox refused the lookup of ${row}: ${lookupCause(failure)}; this sender's key or registration was not accepted, and nothing was sent`
+        );
+  };
+
+  const resolveRow = Effect.fn("RatKing.resolveRow")(function* resolveRow(
+    identity: Parameters<typeof ownIdentity>[0],
+    row: string
+  ) {
+    const standing = isThreadName(row)
+      ? Option.some(
+          yield* standingOf(row).pipe(
+            services,
+            Effect.mapError((failure) =>
+              refused("T3SeatUnreadable")(
+                `${reasonOf(failure)}; nothing was sent`
+              )
+            )
+          )
+        )
+      : Option.none<Standing>();
+
+    const gone = standing.pipe(
+      Option.filter((found) => Predicate.isTagged(found, "Gone"))
+    );
+
+    if (Option.isSome(gone)) {
+      return yield* t3Refusal(row, gone.value);
+    }
+
+    const now = yield* Clock.currentTimeMillis;
+
+    return yield* directory.resolve(row).pipe(
+      Effect.catchTag("UnknownName", (error) =>
+        lookup(identity, row).pipe(
+          Effect.mapError((failure) =>
+            Option.match(standing, {
+              onNone: () =>
+                refused("UnknownName")(`${error.name}: ${error.reason}`),
+              onSome: (found) => lookupFault(row, found, failure, now),
+            })
+          )
+        )
+      )
+    );
+  });
+
   const transmit = Effect.fn("RatKing.transmit")(function* transmit<B>(
     to: string,
     body: string | LexiconRecordValue,
@@ -2305,17 +2431,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         onSome: (route) => route.name,
       });
 
-      const found = yield* directory
-        .resolve(row)
-        .pipe(
-          Effect.catchTag("UnknownName", (error) =>
-            lookup(own.identity, row).pipe(
-              Effect.mapError(() =>
-                refused("UnknownName")(`${error.name}: ${error.reason}`)
-              )
-            )
-          )
-        );
+      const found = yield* resolveRow(own.identity, row);
 
       const target: Target = Option.isSome(forwarded)
         ? { ...found, name, resolvedTo: row }
@@ -3436,11 +3552,18 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       Effect.gen(function* establish() {
         yield* setState(ReaderState.Minting({ name: claimed.name }));
 
-        const identity = yield* ensureIdentity(
-          claimed.name,
-          facts.parent,
-          facts.successor === true && facts.succeeds !== undefined
-        );
+        const identity =
+          facts.t3Thread === undefined
+            ? yield* ensureIdentity(
+                claimed.name,
+                facts.parent,
+                facts.successor === true && facts.succeeds !== undefined
+              )
+            : yield* threadIdentity(facts.t3Thread, claimed.name, {
+                parent: facts.parent,
+                requireExisting:
+                  facts.successor === true && facts.succeeds !== undefined,
+              });
 
         return {
           did: identity.did,

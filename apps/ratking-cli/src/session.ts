@@ -20,6 +20,7 @@ import { Usage } from "./faults.ts";
 import type { Fault } from "./faults.ts";
 import { emit, refuse } from "./output.ts";
 import type { Report } from "./output.ts";
+import { pendingLine, requireMinted, t3Thread, threadSigner } from "./t3.ts";
 
 export const clientLayer = ratKingLayer.pipe(
   Layer.provideMerge(issuerLayer),
@@ -49,7 +50,13 @@ export interface Common {
 }
 
 export const resolveName = Effect.fn("RatkingCli.resolveName")(
-  function* resolveName(as: Option.Option<string>) {
+  function* resolveName(as: Option.Option<string>, sends: boolean) {
+    const thread = yield* t3Thread;
+
+    if (Option.isSome(thread)) {
+      return yield* threadSigner(thread.value, as, sends);
+    }
+
     if (Option.isSome(as)) {
       return as.value;
     }
@@ -104,20 +111,43 @@ export const conclude = (
     })
   );
 
-export const named = (
+const attachedAs = (
   command: string,
   common: Common,
   body: (me: Attached) => Effect.Effect<Report, Fault, ClientServices>,
-  duration: Duration.Input = Deadline.OPERATION_MS
+  duration: Duration.Input,
+  sends: boolean
 ) =>
   conclude(
     command,
     common,
     Effect.gen(function* attachedName() {
       const inbox = yield* Inbox;
-      const me = yield* inbox.attach(yield* resolveName(common.as));
+      const name = yield* resolveName(common.as, sends);
 
-      return yield* body(me);
+      if (!sends && Option.isSome(yield* t3Thread)) {
+        yield* requireMinted(yield* inbox.locate(name));
+      }
+
+      const me = yield* inbox.attach(name);
+
+      return yield* body(me).pipe(
+        Effect.ensuring(pendingLine(me.name, common.json))
+      );
     }),
     duration
   );
+
+export const named = (
+  command: string,
+  common: Common,
+  body: (me: Attached) => Effect.Effect<Report, Fault, ClientServices>,
+  duration: Duration.Input = Deadline.OPERATION_MS
+) => attachedAs(command, common, body, duration, false);
+
+export const sending = (
+  command: string,
+  common: Common,
+  body: (me: Attached) => Effect.Effect<Report, Fault, ClientServices>,
+  duration: Duration.Input = Deadline.OPERATION_MS
+) => attachedAs(command, common, body, duration, true);

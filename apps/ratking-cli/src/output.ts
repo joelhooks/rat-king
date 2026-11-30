@@ -1,4 +1,4 @@
-import { Console, Effect } from "effect";
+import { Console, Effect, Predicate } from "effect";
 
 import { faulted, promptText } from "./faults.ts";
 import type { Fault, Ground } from "./faults.ts";
@@ -37,8 +37,18 @@ export const refuse = Effect.fn("RatkingCli.refuse")(function* refuse(
 ) {
   const { code, prompt } = faulted(fault, ground);
 
+  const desk = Predicate.isTagged(fault, "NotDelivered")
+    ? fault.desk
+    : undefined;
+
   if (json) {
-    yield* Console.log(JSON.stringify({ command, error: prompt, ok: false }));
+    yield* Console.log(
+      JSON.stringify({
+        command,
+        error: withField(prompt, "desk", desk),
+        ok: false,
+      })
+    );
   }
 
   yield* Console.error(promptText(prompt));
