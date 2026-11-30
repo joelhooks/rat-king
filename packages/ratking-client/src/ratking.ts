@@ -302,6 +302,7 @@ export class AskFailed extends Schema.TaggedError<AskFailed>()("AskFailed", {
     "NoReader",
     "NoSuchMessage",
     "AmbiguousId",
+    "SearchIncomplete",
   ]),
   reason: Schema.String,
 }) {}
