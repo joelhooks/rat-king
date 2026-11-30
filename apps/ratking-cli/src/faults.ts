@@ -10,6 +10,7 @@ import type {
   NotDelivered,
 } from "@rat-king/ratking-client/ratking";
 import type { SelfRetireError } from "@rat-king/ratking-client/retirement";
+import { secretRefusalFields } from "@rat-king/ratking-client/secret-guard";
 import { Match, Predicate, Schema } from "effect";
 
 export class Usage extends Schema.TaggedError<Usage>()("Usage", {
@@ -236,7 +237,19 @@ const promptOf = (fault: Fault, ground: Ground): PromptInput =>
     Match.exhaustive
   );
 
+export const SECRET_OVERRIDE = "--allow-secret --encrypt";
+
 export const faulted = (fault: Fault, ground: Ground): Faulted => {
+  if (Predicate.isTagged(fault, "NotDelivered") && fault.secret !== undefined) {
+    return {
+      code: 2,
+      prompt: secretRefusalFields({
+        found: fault.secret,
+        override: SECRET_OVERRIDE,
+      }),
+    };
+  }
+
   if (
     Predicate.isTagged(fault, "NotDelivered") &&
     fault.addressed !== undefined

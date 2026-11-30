@@ -3,9 +3,9 @@
 The Rat King command line. It is a client of `@rat-king/ratking-client`, the same core the Pi tool uses.
 
 ```
-ratking send  --to <name> [--cc <name>]... [--summary <line>] (--body <text|-> | --record <file> --type <nsid>) [--encrypt] [--cc-on-purpose]
-ratking ask   --to <name> --body <text|-> [--summary <line>] [--wait --timeout <s>] [--due-by <epoch-ms>]
-ratking reply <id> --body <text|-> [--summary <line>] [--only-sender] [--to <asker>]
+ratking send  --to <name> [--cc <name>]... [--summary <line>] (--body <text|-> | --record <file> --type <nsid>) [--encrypt] [--cc-on-purpose] [--allow-secret]
+ratking ask   --to <name> --body <text|-> [--summary <line>] [--wait --timeout <s>] [--due-by <epoch-ms>] [--encrypt] [--allow-secret]
+ratking reply <id> --body <text|-> [--summary <line>] [--only-sender] [--to <asker>] [--encrypt] [--allow-secret]
 ratking inbox [--all] [--after <seq>] [--hold]
 ratking read <id>
 ratking thread <id>

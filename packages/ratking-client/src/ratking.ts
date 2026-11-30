@@ -163,6 +163,12 @@ import { awaitRestartGate } from "./restart-gate.ts";
 import { countRetry, emptyRetries } from "./retry-counters.ts";
 import { listRoles, resolveRecipient } from "./roles.ts";
 import type { RoleEntry, Route } from "./roles.ts";
+import {
+  guardOutbound,
+  OVERRIDE_NEEDS_ENCRYPT,
+  secretRefusal,
+  SecretFound,
+} from "./secret-guard.ts";
 import { locateIdentitySecret, SecretStore } from "./secrets.ts";
 import { durableThreads } from "./thread-journal.ts";
 import {
@@ -192,6 +198,8 @@ export const NotDeliveredCode = Schema.Literals([
   "RoleUnresolved",
   "ReaderCannotRender",
   "AskAimedAtCc",
+  "SecretInMessage",
+  "SecretOverrideUnsealed",
 ]);
 
 export class NotDelivered extends Schema.TaggedError<NotDelivered>()(
@@ -200,8 +208,93 @@ export class NotDelivered extends Schema.TaggedError<NotDelivered>()(
     addressed: Schema.optionalKey(AskAimedAtCc),
     code: NotDeliveredCode,
     reason: Schema.String,
+    secret: Schema.optionalKey(SecretFound),
   }
 ) {}
+
+export interface SecretGuarded {
+  readonly allowSecret?: boolean | undefined;
+  readonly encrypt?: boolean | undefined;
+  readonly summary?: string | undefined;
+}
+
+export const RECORD_UNSCANNABLE =
+  "The record does not convert to JSON, so it cannot be checked for credentials; nothing was sent";
+
+export const recordJson = (record: LexiconRecordValue) =>
+  Effect.try({
+    catch: () =>
+      new NotDelivered({ code: "NotAttempted", reason: RECORD_UNSCANNABLE }),
+    try: () => JSON.stringify(record),
+  }).pipe(
+    Effect.flatMap((text) =>
+      Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Json))(
+        text ?? ""
+      ).pipe(
+        Effect.mapError(
+          () =>
+            new NotDelivered({
+              code: "NotAttempted",
+              reason: RECORD_UNSCANNABLE,
+            })
+        )
+      )
+    )
+  );
+
+export const guardSecret = Effect.fn("RatKing.guardSecret")(
+  function* guardSecret(
+    action: "ask" | "reply" | "send",
+    to: string,
+    body: string | LexiconRecordValue,
+    options: SecretGuarded | undefined
+  ) {
+    const text = Option.liftPredicate(body, Schema.is(Schema.String));
+
+    const outcome = guardOutbound({
+      allowSecret: options?.allowSecret,
+      body: Option.getOrUndefined(text),
+      encrypt: options?.encrypt,
+      record: Schema.is(Schema.String)(body)
+        ? undefined
+        : yield* recordJson(body),
+      summary: options?.summary,
+    });
+
+    return yield* Match.value(outcome).pipe(
+      Match.tag("Clean", () => Effect.void),
+      Match.tag("OverrideNeedsEncrypt", () =>
+        Effect.fail(
+          new NotDelivered({
+            code: "SecretOverrideUnsealed",
+            reason: OVERRIDE_NEEDS_ENCRYPT,
+          })
+        )
+      ),
+      Match.tag("Refused", ({ found }) =>
+        Effect.fail(
+          new NotDelivered({
+            code: "SecretInMessage",
+            reason: secretRefusal(found),
+            secret: found,
+          })
+        )
+      ),
+      Match.tag("Overridden", ({ found }) =>
+        Effect.logWarning("Rat King secret override used").pipe(
+          Effect.annotateLogs({
+            action,
+            attachment: found.attachment ?? "",
+            field: found.field,
+            kind: found.kind,
+            to,
+          })
+        )
+      ),
+      Match.exhaustive
+    );
+  }
+);
 
 export class AskFailed extends Schema.TaggedError<AskFailed>()("AskFailed", {
   code: Schema.Literals([
@@ -450,6 +543,7 @@ const sealingPhase = (encrypt: boolean) =>
   encrypt ? SendPhase.Sealing() : SendPhase.Sending();
 
 export interface SendOptions {
+  readonly allowSecret?: boolean;
   readonly ccOnPurpose?: boolean;
   readonly copyTo?: string;
   readonly critical?: boolean;
@@ -499,6 +593,7 @@ export const markVia = (
 
 export type AskOptions = Pick<
   SendOptions,
+  | "allowSecret"
   | "ccOnPurpose"
   | "critical"
   | "encrypt"
@@ -571,6 +666,7 @@ export class RatKing extends Context.Service<
       body: string | LexiconRecordValue,
       options?: Pick<
         SendOptions,
+        | "allowSecret"
         | "ccOnPurpose"
         | "encrypt"
         | "kind"
@@ -4154,6 +4250,8 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
   const ratking = RatKing.of({
     ask: Effect.fn("RatKing.ask")(function* ask(to, body, timeout, options) {
+      yield* guardSecret("ask", to, body, options);
+
       const bound = Duration.millis(
         Math.min(
           600_000,
@@ -4435,6 +4533,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       ];
     }),
     reply: Effect.fn("RatKing.reply")(function* reply(id, body, options) {
+      yield* guardSecret("reply", options?.to ?? id, body, options);
       yield* unlessBarred;
 
       if (options?.quiet === true && options.kind === "ask") {
@@ -4614,6 +4713,8 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     }).pipe(foreground),
     run,
     send: Effect.fn("RatKing.send")(function* send(to, body, options) {
+      yield* guardSecret("send", to, body, options);
+
       if (options?.quiet === true && options.kind === "ask") {
         return yield* quietAsk();
       }
