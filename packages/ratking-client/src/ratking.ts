@@ -178,6 +178,7 @@ import {
   isThreadName,
   standingOf,
   stillMinting,
+  T3_RELAY_RENDER,
   undeliverableReason,
 } from "./t3-enrollment.ts";
 import type { MintOptions, Standing } from "./t3-enrollment.ts";
@@ -712,6 +713,7 @@ export class RatKing extends Context.Service<
 >()("pi-ratking/RatKing") {}
 
 interface FollowOptions {
+  readonly reader?: "t3-relay";
   readonly session: string;
   readonly ready: Effect.Effect<void>;
   readonly retrying: Effect.Effect<void>;
@@ -865,7 +867,9 @@ const transient = (failure: { readonly _tag: string }) =>
   HttpClientError.isHttpClientError(failure) ||
   Predicate.isTagged(failure, "TimeoutError") ||
   (Schema.is(MailboxClientError)(failure) &&
-    (failure.status === undefined || failure.status >= 500));
+    (failure.error === "MailboxUnavailable" ||
+      failure.status === 429 ||
+      (failure.status !== undefined && failure.status >= 500)));
 
 const lookupCause = (failure: { readonly _tag: string }) =>
   Schema.is(MailboxClientError)(failure) && failure.status !== undefined
@@ -2329,7 +2333,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           `Could not check whether ${row} exists: ${lookupCause(failure)}; nothing was sent`
         )
       : refused("T3LookupRefused")(
-          `The mailbox refused the lookup of ${row}: ${lookupCause(failure)}; this sender's key or registration was not accepted, and nothing was sent`
+          `The lookup of ${row} failed: ${lookupCause(failure)}; nothing was sent`
         );
   };
 
@@ -2504,6 +2508,57 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       }
     );
 
+    const checkT3Relays = Effect.fn("RatKing.checkT3Relays")(
+      function* checkT3Relays(client: Prepared) {
+        for (const target of targets) {
+          const name = target.resolvedTo ?? target.name;
+
+          if (!isThreadName(name)) {
+            continue;
+          }
+
+          const current = yield* client
+            .presence(target.did)
+            .pipe(
+              Effect.mapError((failure) =>
+                refused("T3LookupUnavailable")(
+                  `Could not check the live relay for ${name}: ${lookupCause(failure)}; nothing was sent`
+                )
+              )
+            );
+
+          if (
+            !current.held ||
+            current.renders?.includes(T3_RELAY_RENDER) !== true
+          ) {
+            const standing = yield* standingOf(name).pipe(
+              services,
+              Effect.option
+            );
+
+            const desk = standing.pipe(Option.flatMap(deskOnRecord));
+
+            const reason = `T3Undeliverable: ${name} has no live T3 relay`;
+
+            return yield* Option.match(desk, {
+              onNone: () =>
+                refused("T3Undeliverable")(
+                  `${reason}; its desk is not known on this host`
+                ),
+              onSome: (deskName) =>
+                new NotDelivered({
+                  code: "T3Undeliverable",
+                  desk: deskName,
+                  reason: `${reason}; its desk is ${deskName}`,
+                }),
+            });
+          }
+        }
+
+        return yield* Effect.void;
+      }
+    );
+
     return yield* Effect.gen(function* sealAndSend() {
       const client = yield* prepare({
         endpoint: settings.endpoint,
@@ -2511,6 +2566,8 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         peers: targets.map((target) => target.document),
         serviceDid: settings.serviceDid,
       });
+
+      yield* checkT3Relays(client);
 
       const textBody = Match.value(body).pipe(
         Match.when(Match.string, (text) => Option.some(text)),
@@ -3977,13 +4034,17 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         `${provisionLabel(own.name)}.json`
       );
 
-      const saved = yield* fs.readFileString(checkpoint).pipe(
-        Effect.flatMap(
-          Schema.decodeUnknownEffect(Schema.fromJsonString(Cursor))
-        ),
-        Effect.map(({ afterSeq }) => afterSeq),
-        Effect.orElseSucceed(() => 0)
-      );
+      const relay = options.reader === "t3-relay";
+
+      const saved = relay
+        ? 0
+        : yield* fs.readFileString(checkpoint).pipe(
+            Effect.flatMap(
+              Schema.decodeUnknownEffect(Schema.fromJsonString(Cursor))
+            ),
+            Effect.map(({ afterSeq }) => afterSeq),
+            Effect.orElseSucceed(() => 0)
+          );
 
       const client = yield* prepare({
         endpoint: settings.endpoint,
@@ -4007,25 +4068,31 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
               item,
               meta.ackOutcome.pipe(
                 Effect.mapError(unreachable),
-                Effect.flatMap((outcome) =>
-                  outcome === "delegated"
-                    ? refused("NotAttempted")(
-                        "Delegated mail cannot be acknowledged by this reader"
+                Effect.flatMap((outcome) => {
+                  if (outcome === "delegated") {
+                    return refused("NotAttempted")(
+                      "Delegated mail cannot be acknowledged by this reader"
+                    );
+                  }
+
+                  if (relay) {
+                    return Effect.void;
+                  }
+
+                  return writePrivateJson(
+                    checkpoint,
+                    JSON.stringify({ afterSeq: meta.seq })
+                  ).pipe(
+                    Effect.provideService(FileSystem.FileSystem, fs),
+                    Effect.provideService(Path.Path, path),
+                    Effect.tapError(() =>
+                      Effect.logWarning(
+                        "Rat King citizen cursor not written; settled mail will be skipped on replay"
                       )
-                    : writePrivateJson(
-                        checkpoint,
-                        JSON.stringify({ afterSeq: meta.seq })
-                      ).pipe(
-                        Effect.provideService(FileSystem.FileSystem, fs),
-                        Effect.provideService(Path.Path, path),
-                        Effect.tapError(() =>
-                          Effect.logWarning(
-                            "Rat King citizen cursor not written; settled mail will be skipped on replay"
-                          )
-                        ),
-                        Effect.ignore
-                      )
-                )
+                    ),
+                    Effect.ignore
+                  );
+                })
               )
             );
           }),
@@ -4035,14 +4102,14 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           failOnHeld: true,
           harness: {
             $type: "sh.mschf.ratking.runtime.lease#other",
-            kind: "ratking-mcp",
+            kind: relay ? "ratking-t3-relay" : "ratking-mcp",
             sessionId: options.session,
           },
           idlePollInterval: "30 seconds",
           leaseName: own.name,
           onDrained: () => options.ready,
           onRetry: () => options.retrying,
-          renders: RENDERS,
+          renders: relay ? [...RENDERS, T3_RELAY_RENDER] : RENDERS,
         }
       );
     },

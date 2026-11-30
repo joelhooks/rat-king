@@ -302,18 +302,17 @@ it.effect.prop(
 const Extra = Schema.String.check(Schema.isPattern(/^[0-9a-z-]{1,6}$/u));
 
 it.effect.prop(
-  "only a row of exactly t3- plus 8 lowercase hex digits counts as a thread name",
+  "only t3- rows with 8 or 12 lowercase hex digits count as thread names",
   [Arbitrary.schema(Hex), Arbitrary.schema(Extra), Arbitrary.schema(Slug)],
   ([hex, extra, base]) =>
     Effect.sync(() => {
       const lower = hex.toLowerCase();
 
       expect(isThreadName(`${base}/t3-${lower}`)).toBe(true);
-      expect(isThreadName(`${base}/t3-${lower}${extra}`)).toBe(false);
-      expect(isThreadName(`${base}/t3-${lower.slice(1)}`)).toBe(false);
-      expect(isThreadName(`${base}/t3-${extra}`)).toBe(
-        /^[0-9a-f]{8}$/u.test(extra)
+      expect(isThreadName(`${base}/t3-${lower}${extra}`)).toBe(
+        /^[0-9a-f]{4}$/u.test(extra)
       );
+      expect(isThreadName(`${base}/t3-${lower.slice(1)}`)).toBe(false);
     }),
   { arbitrary: { runs: 100 } }
 );

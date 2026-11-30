@@ -16,7 +16,7 @@ export const whoamiCommand = Command.make("whoami", commonFlags, (args) =>
     args,
     Effect.gen(function* whoami() {
       const inbox = yield* Inbox;
-      const located = yield* inbox.locate(yield* resolveName(args.as, false));
+      const located = yield* inbox.locate(yield* resolveName(args.as, true));
 
       const me = located.held
         ? Option.some(yield* inbox.attach(located.name))
@@ -27,7 +27,7 @@ export const whoamiCommand = Command.make("whoami", commonFlags, (args) =>
         : Option.none();
 
       if (Option.isSome(me)) {
-        yield* pendingLine(located.name, args.json);
+        yield* pendingLine(located.name);
       }
 
       const did = Option.match(me, {

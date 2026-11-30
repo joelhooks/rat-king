@@ -3,6 +3,7 @@ import { it } from "@effect/vitest";
 import { Directory } from "@rat-king/ratking-client/directory";
 import { secretName } from "@rat-king/ratking-client/name";
 import { SecretError, SecretStore } from "@rat-king/ratking-client/secrets";
+import { T3_RELAY_RENDER } from "@rat-king/ratking-client/t3-enrollment";
 import type { EnrollmentValue } from "@rat-king/ratking-client/t3-enrollment";
 import {
   Arbitrary,
@@ -20,9 +21,9 @@ import { HttpClient, HttpClientResponse } from "effect/http";
 import { expect } from "vitest";
 
 import { harness } from "../../../packages/pi-ratking/test/harness.ts";
-import { runRatking } from "../src/main.ts";
+import { command as registered, runRatking } from "../src/main.ts";
 import { Wiring } from "../src/session.ts";
-import { Cwd, signsAs } from "../src/t3.ts";
+import { Cwd, operatorInThread, signsAs } from "../src/t3.ts";
 import { captured, fakeMailbox, mail, people, seeded } from "./fixture.ts";
 
 const Hex = Schema.String.check(Schema.isPattern(/^[0-9a-f]{8}$/u));
@@ -110,7 +111,7 @@ const invoke = (
 };
 
 const pendingText = (name: string, count: number) =>
-  `🐀 T3 ${name} · ${count} unread held for this thread · read with: ratking inbox --hold`;
+  `🐀 T3 ${name} · ${count} unread held for this thread · read with: ratking inbox`;
 
 const Command = Schema.Literals([
   "whoami",
@@ -131,8 +132,30 @@ const argsFor = (command: typeof Command.Type, id: string) =>
     whoami: ["whoami"],
   })[command];
 
-const sends = (command: typeof Command.Type) =>
-  command === "send" || command === "reply" || command === "ask";
+it("fences every registered operator command in T3", () => {
+  const agentCommands = new Set([
+    "ask",
+    "attention",
+    "doctor",
+    "filter",
+    "inbox",
+    "pending",
+    "read",
+    "reply",
+    "role",
+    "send",
+    "thread",
+    "whoami",
+  ]);
+
+  for (const command of registered.subcommands.flatMap(
+    (group) => group.commands
+  )) {
+    expect(operatorInThread([command.name]), command.name).toBe(
+      !agentCommands.has(command.name)
+    );
+  }
+});
 
 const Refused = Schema.Literals(["as-desk", "env-desk"]);
 
@@ -188,10 +211,16 @@ it.effect.prop(
   { arbitrary: { runs: 40 }, timeout: 60_000 }
 );
 
-const Allowed = Schema.Literals(["none", "as-own", "env-own", "env-off"]);
+const Allowed = Schema.Literals([
+  "none",
+  "as-own",
+  "env-own",
+  "env-off",
+  "env-empty",
+]);
 
 it.effect.prop(
-  "with no override, its own name or RATKING_NAME=off, only send, reply and ask enrol and mint the thread's name; other commands write nothing",
+  "first use enrolls and mints the thread despite an empty or off RATKING_NAME",
   [
     Arbitrary.schema(Hex),
     Arbitrary.schema(Tail),
@@ -224,6 +253,7 @@ it.effect.prop(
 
       const env = {
         "as-own": base,
+        "env-empty": { ...base, RATKING_NAME: "" },
         "env-off": { ...base, RATKING_NAME: "off" },
         "env-own": { ...base, RATKING_NAME: own },
         none: base,
@@ -239,17 +269,53 @@ it.effect.prop(
       yield* exitCode;
 
       expect(out.stderr.join("\n")).not.toContain("signs as");
-      expect(out.stderr.join("\n").includes("send once first")).toBe(
-        command === "inbox"
-      );
       expect([...secrets.keys()]).toEqual(
-        sends(command) ? [secretName(own)] : []
+        command === "doctor" ? [] : [secretName(own)]
       );
       expect(yield* fs.exists(`${seats(home)}/${thread}.json`)).toBe(
-        sends(command)
+        command !== "doctor"
       );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 24 }, timeout: 60_000 }
+);
+
+it.effect.prop(
+  "a malformed send does not enrol or mint a fresh T3 thread",
+  [Arbitrary.schema(Hex), Arbitrary.schema(Tail), Arbitrary.schema(Slug)],
+  ([hex, tail, slug]) =>
+    Effect.gen(function* refusedSend() {
+      const fs = yield* FileSystem.FileSystem;
+
+      const home = yield* fs.makeTempDirectoryScoped();
+
+      const root = yield* checkout(slug);
+
+      const thread = `mcp:${hex}${tail}`;
+
+      const secrets = new Map<string, string>();
+
+      const box = fakeMailbox([]);
+
+      const wiring = harness(
+        yield* fs.makeTempDirectoryScoped(),
+        box.http,
+        [],
+        { secrets }
+      );
+
+      yield* invoke(wiring, { HOME: home, T3CODE_THREAD_ID: thread }, root, [
+        "send",
+        "--to",
+        "peer",
+        "--json",
+      ]);
+
+      expect(yield* exitCode).toBe(2);
+      expect(secrets.size).toBe(0);
+      expect(yield* fs.exists(seats(home))).toBe(false);
+      expect(box.sends).toHaveLength(0);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 8 }, timeout: 60_000 }
 );
 
 const Operator = Schema.Literals([
@@ -361,13 +427,6 @@ it.effect.prop(
 
           expect(yield* fs.exists(seats(home))).toBe(false);
 
-          if (operator === "own-to-sibling") {
-            expect(stderr).not.toContain("cannot hand its mail");
-            expect(stderr).not.toContain("cannot use operator authority");
-
-            return;
-          }
-
           expect(code).toBe(2);
           expect(stderr).toContain(operatorExpectation(operator, thread, own));
         }).pipe(Effect.scoped)
@@ -383,7 +442,7 @@ const failingStore = SecretStore.of({
 });
 
 it.effect.prop(
-  "a mint failure fails only the send and names its cause",
+  "a mint failure names its cause on both send and first identity use",
   [Arbitrary.schema(Hex), Arbitrary.schema(Tail), Arbitrary.schema(Slug)],
   ([hex, tail, slug]) =>
     Effect.gen(function* mintFailure() {
@@ -424,10 +483,10 @@ it.effect.prop(
 
       const whoami = yield* invoke(wiring, env, root, ["whoami", "--json"]);
 
-      expect(yield* exitCode).toBeUndefined();
+      expect(yield* exitCode).toBe(2);
       expect(
         yield* Schema.decodeEffect(Document)(whoami.stdout.join("\n"))
-      ).toMatchObject({ key: { held: false }, name: own, ok: true });
+      ).toMatchObject({ error: { tag: "NoIdentity" }, ok: false });
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 6 }, timeout: 60_000 }
 );
@@ -435,7 +494,7 @@ it.effect.prop(
 const State = Schema.Literals(["accepted", "delivered", "acked", "expired"]);
 
 it.effect.prop(
-  "plain inbox in a T3 thread prints exactly its unsettled count on stderr, or pending: unavailable when the count lookup fails, acks nothing, and prints nothing under --json",
+  "plain inbox in a T3 thread prints exactly its unsettled count on stderr, or pending: unavailable when the count lookup fails, acks nothing, including under --json",
   [
     Arbitrary.schema(Hex),
     Arbitrary.schema(Tail),
@@ -501,10 +560,17 @@ it.effect.prop(
       ).length;
 
       const line = outage
-        ? `🐀 T3 ${own} · pending: unavailable · read with: ratking inbox --hold`
+        ? `🐀 T3 ${own} · pending: unavailable · read with: ratking inbox`
         : pendingText(own, unsettled);
 
-      expect(out.stderr).toEqual(json ? [] : [line]);
+      expect(out.stderr).toEqual([line]);
+
+      if (json) {
+        expect(
+          (yield* Schema.decodeEffect(Document)(out.stdout.join("\n"))).ok
+        ).toBe(true);
+      }
+
       expect(
         mailbox.calls.filter((call) =>
           WRITES.some((write) => call.nsid.endsWith(write))
@@ -518,7 +584,7 @@ it.effect.prop(
 const Sending = Schema.Literals(["send", "reply", "ask"]);
 
 it.effect.prop(
-  "send, reply and ask in a T3 thread each print the pending line, and none under --json",
+  "send, reply and ask in a T3 thread each print the pending line, including under --json",
   [
     Arbitrary.schema(Hex),
     Arbitrary.schema(Tail),
@@ -561,9 +627,9 @@ it.effect.prop(
 
       expect(yield* exitCode).toBeUndefined();
       expect(mailbox.sends).toHaveLength(1);
-      expect(out.stderr.filter((line) => line.startsWith("🐀 T3"))).toEqual(
-        json ? [] : [pendingText(own, 1)]
-      );
+      expect(out.stderr.filter((line) => line.startsWith("🐀 T3"))).toEqual([
+        pendingText(own, 1),
+      ]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 12 }, timeout: 60_000 }
 );
@@ -574,10 +640,12 @@ const Standing = Schema.Literals([
   "never",
   "unauthorized",
   "forbidden",
+  "rate-limited",
   "unavailable",
   "active-unminted",
   "active-minting",
   "active-outage",
+  "active-no-relay",
   "unreadable-retired",
   "active",
 ]);
@@ -585,12 +653,14 @@ const Standing = Schema.Literals([
 const peerStatus = {
   active: [503, "MailboxUnavailable"],
   "active-minting": [404, "DocumentNotFound"],
+  "active-no-relay": [404, "DocumentNotFound"],
   "active-outage": [503, "MailboxUnavailable"],
   "active-unminted": [404, "DocumentNotFound"],
   forbidden: [403, "Forbidden"],
   gone: [503, "MailboxUnavailable"],
   "gone-no-desk": [503, "MailboxUnavailable"],
   never: [404, "DocumentNotFound"],
+  "rate-limited": [429, "RateLimitExceeded"],
   unauthorized: [401, "NotRegistered"],
   unavailable: [503, "MailboxUnavailable"],
   "unreadable-retired": [404, "DocumentNotFound"],
@@ -607,12 +677,18 @@ const lookupFault = (seen: Refusal): Expected => {
   const table: Record<typeof Standing.Type, Expected> = {
     active: Option.none(),
     "active-minting": Option.some([unavailable, "still minting", retry]),
+    "active-no-relay": Option.some([
+      "T3Undeliverable",
+      "has no live T3 relay",
+      `--to ${seen.desk}`,
+    ]),
     "active-outage": Option.some([unavailable, http, retry]),
     "active-unminted": Option.none(),
     forbidden: Option.some([refused, http, "ratking doctor"]),
     gone: Option.none(),
     "gone-no-desk": Option.none(),
     never: Option.none(),
+    "rate-limited": Option.some([unavailable, http, retry]),
     unauthorized: Option.some([refused, http, "ratking doctor"]),
     unavailable: Option.some([unavailable, http, retry]),
     "unreadable-retired": Option.some([
@@ -756,13 +832,28 @@ it.effect.prop(
       }
 
       const [status, error] = peerStatus[standing];
-      const http = peerAnswers(mailbox.http, status, error);
+      const lookup = peerAnswers(mailbox.http, status, error);
+
+      const http = HttpClient.make((request) =>
+        request.url.includes("getPresence")
+          ? Effect.succeed(
+              HttpClientResponse.fromWeb(
+                request,
+                Response.json({
+                  did: who.peerDocument.id,
+                  held: true,
+                  renders: standing === "active" ? [T3_RELAY_RENDER] : [],
+                })
+              )
+            )
+          : lookup.execute(request)
+      );
 
       const wiring = harness(yield* fs.makeTempDirectoryScoped(), http, [], {
         secrets: seeded(who),
       });
 
-      if (standing === "active") {
+      if (standing === "active" || standing === "active-no-relay") {
         yield* Directory.use((directory) =>
           directory.record(target, who.peerDocument)
         ).pipe(Effect.provide(wiring));

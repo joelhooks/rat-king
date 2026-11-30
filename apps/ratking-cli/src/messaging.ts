@@ -107,98 +107,110 @@ export const sendCommand = Command.make(
     type: Flag.String("type").pipe(Flag.optional),
   },
   (args) =>
-    sending("send", args, (me) =>
-      Effect.gen(function* send() {
-        const ratking = yield* RatKing;
+    sending(
+      "send",
+      args,
+      (me) =>
+        Effect.gen(function* send() {
+          const ratking = yield* RatKing;
 
-        const { clamp, options } = sendingOptions({
-          allowSecret: args.allowSecret ? true : undefined,
-          ccOnPurpose: args.ccOnPurpose ? true : undefined,
-          encrypt: args.encrypt ? true : undefined,
-          quiet: args.quiet ? true : undefined,
-          summary: Option.getOrUndefined(args.summary),
-        });
+          const { clamp, options } = sendingOptions({
+            allowSecret: args.allowSecret ? true : undefined,
+            ccOnPurpose: args.ccOnPurpose ? true : undefined,
+            encrypt: args.encrypt ? true : undefined,
+            quiet: args.quiet ? true : undefined,
+            summary: Option.getOrUndefined(args.summary),
+          });
 
-        const withCc: SendOptions = { ...options, cc: args.cc };
+          const withCc: SendOptions = { ...options, cc: args.cc };
 
-        const recordFile = Option.getOrUndefined(args.record);
+          const recordFile = Option.getOrUndefined(args.record);
 
-        const text =
-          recordFile === undefined
-            ? yield* messageText(args.body, clamp?.full)
-            : "";
+          const text =
+            recordFile === undefined
+              ? yield* messageText(args.body, clamp?.full)
+              : "";
 
-        const delivered = yield* recordFile === undefined
-          ? ratking.send(args.to.trim(), text, withCc)
-          : Effect.gen(function* sendRecord() {
-              const fs = yield* FileSystem.FileSystem;
+          const delivered = yield* recordFile === undefined
+            ? ratking.send(args.to.trim(), text, withCc)
+            : Effect.gen(function* sendRecord() {
+                const fs = yield* FileSystem.FileSystem;
 
-              const raw = yield* fs
-                .readFileString(recordFile)
-                .pipe(
-                  Effect.mapError(() =>
-                    usage(
-                      "record: supply a readable JSON file",
-                      "ratking send --to <name> --record <file.json> --type <nsid>"
+                const raw = yield* fs
+                  .readFileString(recordFile)
+                  .pipe(
+                    Effect.mapError(() =>
+                      usage(
+                        "record: supply a readable JSON file",
+                        "ratking send --to <name> --record <file.json> --type <nsid>"
+                      )
                     )
+                  );
+
+                const json = yield* Schema.decodeUnknownEffect(
+                  Schema.fromJsonString(Schema.Json)
+                )(raw).pipe(
+                  Effect.mapError(
+                    () =>
+                      new InvalidRecord({ reason: "record: supply valid JSON" })
                   )
                 );
 
-              const json = yield* Schema.decodeUnknownEffect(
-                Schema.fromJsonString(Schema.Json)
-              )(raw).pipe(
-                Effect.mapError(
-                  () =>
-                    new InvalidRecord({ reason: "record: supply valid JSON" })
-                )
-              );
+                const value = yield* validateRecord(
+                  Option.getOrUndefined(args.type),
+                  json
+                );
 
-              const value = yield* validateRecord(
-                Option.getOrUndefined(args.type),
-                json
-              );
+                return yield* ratking.send(
+                  args.to.trim(),
+                  JSON.stringify(value),
+                  {
+                    ...withCc,
+                    kind: "data",
+                    summary: Option.getOrElse(args.summary, () =>
+                      recordSummary(value)
+                    ),
+                  }
+                );
+              });
 
-              return yield* ratking.send(
-                args.to.trim(),
-                JSON.stringify(value),
-                {
-                  ...withCc,
-                  kind: "data",
-                  summary: Option.getOrElse(args.summary, () =>
-                    recordSummary(value)
-                  ),
-                }
-              );
-            });
+          yield* recordSent({
+            body: text,
+            from: me.name,
+            id: delivered.id,
+            seq: delivered.seq,
+            summary: Option.getOrElse(args.summary, () => text),
+            thread: delivered.id,
+            to: delivered.to,
+          });
 
-        yield* recordSent({
-          body: text,
-          from: me.name,
-          id: delivered.id,
-          seq: delivered.seq,
-          summary: Option.getOrElse(args.summary, () => text),
-          thread: delivered.id,
-          to: delivered.to,
-        });
-
-        return {
-          document: withField(
-            withField(
-              { delivered: deliveredDocument(delivered) },
-              "hint",
-              delivered.hint
+          return {
+            document: withField(
+              withField(
+                { delivered: deliveredDocument(delivered) },
+                "hint",
+                delivered.hint
+              ),
+              "note",
+              clamp?.note
             ),
-            "note",
-            clamp?.note
-          ),
-          lines: [
-            sentLine("sent", delivered),
-            ...presenceLines(delivered),
-            ...(delivered.hint === undefined ? [] : [delivered.hint]),
-            ...(clamp === undefined ? [] : [clamp.note]),
-          ],
-        } satisfies Report;
-      })
+            lines: [
+              sentLine("sent", delivered),
+              ...presenceLines(delivered),
+              ...(delivered.hint === undefined ? [] : [delivered.hint]),
+              ...(clamp === undefined ? [] : [clamp.note]),
+            ],
+          } satisfies Report;
+        }),
+      undefined,
+      Option.isSome(args.body) !== Option.isSome(args.record) &&
+        Option.isSome(args.type) === Option.isSome(args.record) &&
+        args.to.trim() !== ""
+        ? Effect.void
+        : usage(
+            "Invalid destination or body/record flags",
+            'ratking send --to <name> --body "..."'
+          )
     )
 ).pipe(
   Command.withDescription(

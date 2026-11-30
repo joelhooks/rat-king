@@ -60,6 +60,8 @@ const MusterProject = Schema.fromJsonString(
 
 export const T3_LANE = "t3";
 
+export const T3_RELAY_RENDER = "ratking:t3-relay";
+
 const fail = (reason: string) => new T3EnrollmentError({ reason });
 
 const privateMode = (mode: number) => mode % 0o100 === 0;
@@ -77,7 +79,7 @@ export const threadRow = (thread: string) => {
 const rowOf = (name: string) => name.slice(name.lastIndexOf("/") + 1);
 
 export const isThreadName = (name: string) =>
-  /^t3-[0-9a-f]{8}$/u.test(rowOf(name));
+  /^t3-(?:[0-9a-f]{8}|[0-9a-f]{12})$/u.test(rowOf(name));
 
 export const projectSlug = (text: string) =>
   text
@@ -324,6 +326,8 @@ const seatsIn = Effect.fn("T3.seatsIn")(function* seatsIn(folder: string) {
   return seats;
 });
 
+export const activeSeats = seatsFolder.pipe(Effect.flatMap(seatsIn));
+
 export type Standing = Data.TaggedEnum<{
   Active: { readonly record: EnrollmentValue; readonly thread: string };
   Gone: { readonly record: EnrollmentValue; readonly thread: string };
@@ -335,9 +339,20 @@ export const Standings = Data.taggedEnum<Standing>();
 const holds = (name: string) => (seat: Seat) =>
   Option.exists(seat.record, (record) => record.name === name);
 
-const mightHold = (name: string) => (seat: Seat) =>
-  Option.isNone(seat.record) &&
-  Option.contains(threadRow(seat.thread), rowOf(name));
+const mightHold = (name: string) => (seat: Seat) => {
+  const row = rowOf(name);
+
+  const councilSuffix = seat.thread
+    .replaceAll("-", "")
+    .slice(-12)
+    .toLowerCase();
+
+  return (
+    Option.isNone(seat.record) &&
+    (Option.contains(threadRow(seat.thread), row) ||
+      row === `t3-${councilSuffix}`)
+  );
+};
 
 export const standingOf = Effect.fn("T3.standingOf")(function* standingOf(
   name: string
@@ -377,9 +392,15 @@ export const standingOf = Effect.fn("T3.standingOf")(function* standingOf(
 
 const MINTING_WINDOW_MILLIS = 120_000;
 
-export const stillMinting = (standing: Standing, now: number) =>
-  Predicate.isTagged(standing, "Active") &&
-  now - Date.parse(standing.record.enrolledAt) < MINTING_WINDOW_MILLIS;
+export const stillMinting = (standing: Standing, now: number) => {
+  if (!Predicate.isTagged(standing, "Active")) {
+    return false;
+  }
+
+  const age = now - Date.parse(standing.record.enrolledAt);
+
+  return age >= 0 && age < MINTING_WINDOW_MILLIS;
+};
 
 export const deskOnRecord = (standing: Standing) =>
   Standings.$match(standing, {
@@ -424,6 +445,38 @@ const privateFolder = Effect.fn("T3.privateFolder")(function* privateFolder(
 
   return folder;
 });
+
+export const markThreadGone = Effect.fn("T3.markThreadGone")(
+  function* markThreadGone(thread: string, row: string) {
+    if (!Schema.is(ThreadId)(thread) || !isThreadName(row)) {
+      return yield* fail("Invalid T3 thread id or row");
+    }
+
+    const fs = yield* FileSystem.FileSystem;
+
+    const path = yield* Path.Path;
+
+    const folder = yield* seatsFolder;
+
+    const retired = yield* privateFolder(path.join(folder, "retired"));
+
+    const target = path.join(retired, `${thread}.json`);
+
+    return yield* withLock(
+      path.join(folder, ".locks"),
+      `enrol-${row}`,
+      Effect.gen(function* retire() {
+        if (yield* present(target)) {
+          return yield* fail(
+            "T3 retirement already exists; inspect the enrollment before retrying"
+          );
+        }
+
+        return yield* fs.rename(path.join(folder, `${thread}.json`), target);
+      })
+    );
+  }
+);
 
 export const deriveRecord = Effect.fn("T3.deriveRecord")(
   function* deriveRecord(raw: string, cwd: string) {

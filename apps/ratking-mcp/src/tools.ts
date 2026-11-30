@@ -2,6 +2,7 @@
 import { sendingOptions } from "@rat-king/ratking-client/compose";
 import { Settings } from "@rat-king/ratking-client/config";
 import { Directory } from "@rat-king/ratking-client/directory";
+import { quoteMail } from "@rat-king/ratking-client/quoted-mail";
 import { Inbox, NotDelivered, RatKing } from "@rat-king/ratking-client/ratking";
 import type {
   AskOptions,
@@ -130,6 +131,7 @@ export const entry = (item: Peeked) => {
     encrypted: item.encrypted,
     from: received.from,
     id: received.id,
+    quotedMail: quoteMail(item),
     redelivered: item.redelivered,
     seq: item.seq,
     state: item.state,

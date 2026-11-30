@@ -1,0 +1,10 @@
+{
+  "quietMinutes": 15,
+  "wakesPerHour": 6,
+  "threadAllowlist": ["example/t3-01234567"],
+  "threads": {
+    "example/t3-01234567": {
+      "senders": ["example/desk"]
+    }
+  }
+}

@@ -117,7 +117,7 @@ const notDelivered = (failure: NotDelivered, ground: Ground): PromptInput =>
       why: failure.reason,
     })),
     Match.when("T3Undeliverable", () => ({
-      accepted: "a T3 thread name with a live enrollment on this host",
+      accepted: "a T3 thread name with a live relay lease",
       debug: `ratking resolve ${ground.to ?? "<name>"}`,
       fix:
         failure.desk === undefined
@@ -134,9 +134,9 @@ const notDelivered = (failure: NotDelivered, ground: Ground): PromptInput =>
       why: failure.reason,
     })),
     Match.when("T3LookupRefused", () => ({
-      accepted: "a sender key and registration the mailbox accepts",
+      accepted: "a successful peer lookup with a valid identity document",
       debug: `ratking doctor ${asFlag(ground)}`,
-      fix: `ratking doctor ${asFlag(ground)}; a retry will fail the same way until the key or registration is fixed`,
+      fix: `ratking doctor ${asFlag(ground)}; check the reported mailbox response before retrying`,
       tag: "T3LookupRefused",
       why: failure.reason,
     })),
