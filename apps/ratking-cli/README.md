@@ -32,7 +32,13 @@ ratking resolve --names <file> --out <new-file>
 
 Client commands take `--as <name>` and `--json`. `health` defaults its signer to `operator`, not the inspected name. Other client commands normally use `RATKING_NAME` when `--as` is omitted.
 
-In a detected non-desk harness, the default is `<project>/<harness>-<id>`, where the ID is a digest of the harness session ID. This is a send-only name: `whoami` shows it without minting, the first send mints it through the host issuer, and `inbox --hold` refuses it. `--as` cannot select the inherited name (including its aliases), but a distinct name with a local key still works. T3 keeps its own rules. Outside T3, the CLI checks Claude Code, Codex (thread ID before root session ID), OpenCode, Grok, then Pi. A saved Pi fork reuses its recorded name when present. Normal desk Bash and callers without a recognized session marker keep the existing default.
+In a detected non-desk harness, the default is `<project>/<harness>-<id>`. The ID is a digest of the harness session ID; a resume that changes the ID gets a new name. An unscoped inherited name supplies the project if it is a valid project slug. Otherwise the CLI warns and keeps the inherited name.
+
+T3 keeps first priority. Next come Claude Code, Codex (thread before root), OpenCode and Grok. Pi exports its chosen `RATKING_NAME` and stamps `RATKING_PI_SESSION`. Bash for that session uses its actual name, including named forks and Muster rows. A Pi child with a different `PI_SESSION_ID` derives its own. An unstamped Pi or caller without a session marker keeps the old default. Pi clears inherited foreign session markers at extension load.
+
+`whoami` previews without minting. The first send calls the same locked `ensureIdentity` in `packages/ratking-client/src/identity.ts` as T3's `enrolAndMint` in `packages/ratking-client/src/t3-enrollment.ts`. The lock covers checking for a key, storing a new key and registering it with `issuer.ensure`. Before minting, `inbox`, `pending` and `read` report the missing key without failing. After minting they peek as the harness without taking a lease. `ask` and `reply` name the reply mailbox. Harness names are send-only; `inbox --hold` is not available on that path, and the CLI has no separate ack command.
+
+`--as` cannot select the inherited name or its aliases. This is attribution, not isolation: a caller can unset `RATKING_NAME` or select another held key, including another desk's. Each detected session can mint one identity. Retiring identities unused for 30 days is a follow-up, not an automatic cleanup.
 
 ## Client proof
 

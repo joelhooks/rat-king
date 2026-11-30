@@ -164,6 +164,8 @@ import {
 } from "./retire.ts";
 import type { RetireOutcome, Retirement } from "./retire.ts";
 import { forkLabel, parentSessionId } from "./session-parent.ts";
+import { shellIdentity } from "./shell-identity.ts";
+import type { ShellIdentity } from "./shell-identity.ts";
 import { T3_NOT_ENROLLED, threadName } from "./t3-enrollment.ts";
 import { callView, resultView } from "./tool-view.ts";
 import {
@@ -941,6 +943,7 @@ export const withTurnWait = <A, E, R>(
 export interface ExtensionOptions {
   readonly drainClock?: DrainClock;
   readonly drainSetting?: Effect.Effect<string>;
+  readonly shell?: ShellIdentity;
   readonly layer: Layer.Layer<Services, NotConfigured>;
   readonly facts: (
     session: string,
@@ -2504,7 +2507,18 @@ export const ratkingExtension = (options: ExtensionOptions) =>
 
           let recorded = names.at(-1);
 
+          const publishShellName = (name: string) => {
+            if (collected.disabled !== true) {
+              options.shell?.publish(start.session, name);
+            }
+          };
+
           ownName = Option.getOrUndefined(collected.env);
+
+          if (current() && ownName !== undefined) {
+            publishShellName(ownName);
+          }
+
           ownLabel = collected.label ?? (() => collected.pane);
 
           turns = turnReporter(collected, start.turnCount, start.rememberTurn);
@@ -2612,6 +2626,9 @@ export const ratkingExtension = (options: ExtensionOptions) =>
                 )
               ) {
                 ownName = named.value;
+
+                publishShellName(named.value);
+
                 remember(named.value);
               }
 
@@ -2741,6 +2758,8 @@ export const ratkingExtension = (options: ExtensionOptions) =>
 
     // oxlint-disable-next-line eslint/require-await -- Pi awaits session_start; Rat King starts in the background so this returns at once.
     const restartReader = async (start: SessionStart) => {
+      options.shell?.reset();
+
       currentStart = start;
       retired = false;
       retirement = undefined;
@@ -3046,16 +3065,12 @@ export const ratkingExtension = (options: ExtensionOptions) =>
     pi.onSessionStart(restartReader);
     pi.onSessionEnd(async () => {
       currentStart = undefined;
+
       await (drainRelease ?? stop());
+
+      options.shell?.reset();
     });
   };
-
-const production = ratkingExtension({
-  drainSetting,
-  facts: collectFacts,
-  layer: appLayer,
-  tool: toolName.pipe(Effect.provide(NodeServices.layer)),
-});
 
 export const asPiExtension =
   (install: ReturnType<typeof ratkingExtension>): ExtensionFactory =>
@@ -3063,4 +3078,21 @@ export const asPiExtension =
     await install(piHost(pi));
   };
 
-export default asPiExtension(production);
+const production: ExtensionFactory = async (pi) => {
+  const shell = shellIdentity(process.env);
+
+  await asPiExtension(
+    ratkingExtension({
+      drainSetting,
+      facts: (...args) =>
+        collectFacts(...args).pipe(
+          Effect.provideService(ConfigProvider.ConfigProvider, shell.config())
+        ),
+      layer: appLayer,
+      shell,
+      tool: toolName.pipe(Effect.provide(NodeServices.layer)),
+    })
+  )(pi);
+};
+
+export default production;

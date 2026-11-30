@@ -21,9 +21,12 @@ import { withField } from "./output.ts";
 import type { Report } from "./output.ts";
 import { pendingLines, recipientsOf, sentLine, short } from "./render.ts";
 import { recordSent } from "./sent.ts";
-import { commonFlags, named, sending, toggle } from "./session.ts";
+import { commonFlags, peeking, sending, toggle } from "./session.ts";
 
 const ASK_WINDOW = "10 minutes";
+
+const replyMailboxLine = (name: string, as: Option.Option<string>) =>
+  `Replies go to ${name}: ratking inbox${Option.isSome(as) ? ` --as ${name}` : ""}`;
 
 export const ALLOW_SECRET_HELP =
   "Deliberately send a credential, sealed. Requires --encrypt; the use is logged without the value, but your own local sent record still keeps the plaintext. Prefer a secret reference (its secret-store name, sc fetch).";
@@ -304,7 +307,10 @@ export const askCommand = Command.make(
 
           return {
             document: withField(
-              { delivered: deliveredDocument(delivered) },
+              {
+                delivered: deliveredDocument(delivered),
+                replyMailbox: me.name,
+              },
               "reply",
               reply === undefined
                 ? undefined
@@ -315,10 +321,11 @@ export const askCommand = Command.make(
                 ? [
                     sentLine("asked", delivered),
                     ...presenceLines(delivered),
-                    "The reply arrives as a message: ratking inbox",
+                    replyMailboxLine(me.name, args.as),
                   ]
                 : [
                     sentLine("asked", delivered),
+                    replyMailboxLine(me.name, args.as),
                     `🐀 reply from ${reply.from} · ${short(reply.id)}`,
                     "",
                     reply.body,
@@ -391,11 +398,13 @@ export const replyCommand = Command.make(
           return {
             document: {
               delivered: deliveredDocument(delivered),
+              replyMailbox: me.name,
               replyTo: parent,
             },
             lines: [
               `${sentLine("replied", delivered)} · to ${short(parent)}`,
               ...presenceLines(delivered),
+              replyMailboxLine(me.name, args.as),
             ],
           } satisfies Report;
         })
@@ -407,7 +416,7 @@ export const replyCommand = Command.make(
 );
 
 export const pendingCommand = Command.make("pending", commonFlags, (args) =>
-  named("pending", args, () =>
+  peeking("pending", args, () =>
     Effect.gen(function* pending() {
       const inbox = yield* Inbox;
       const ratking = yield* RatKing;

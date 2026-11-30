@@ -14,7 +14,7 @@ import { withField } from "./output.ts";
 import type { Report } from "./output.ts";
 import { inboxLine, oneLine, readLines, short } from "./render.ts";
 import { sentBy } from "./sent.ts";
-import { commonFlags, named, toggle } from "./session.ts";
+import { commonFlags, named, peeking, toggle } from "./session.ts";
 
 const HISTORY_PAGE_CAP = 32;
 
@@ -178,7 +178,7 @@ export const inboxCommand = Command.make(
           } satisfies Report;
         }),
       Deadline.OPERATION_MS,
-      args.hold ? "hold" : "attach"
+      args.hold ? "hold" : "peek"
     )
 ).pipe(
   Command.withDescription(
@@ -321,7 +321,7 @@ export const readCommand = Command.make(
   "read",
   { ...commonFlags, id: Argument.String("id") },
   (args) =>
-    named("read", args, () =>
+    peeking("read", args, () =>
       Effect.gen(function* read() {
         const inbox = yield* Inbox;
         const local = yield* inbox.readReceived(args.id).pipe(Effect.result);
@@ -357,7 +357,7 @@ export const threadCommand = Command.make(
   "thread",
   { ...commonFlags, id: Argument.String("id") },
   (args) =>
-    named("thread", args, (me) =>
+    peeking("thread", args, (me) =>
       Effect.gen(function* thread() {
         const { entry, history } = yield* locate(args.id);
         const root = threadOf(entry.received);

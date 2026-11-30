@@ -51,14 +51,16 @@ export interface Common {
   readonly json: boolean;
 }
 
-type NameUse = "send" | "attach" | "hold" | "whoami" | "inspect";
+type NameUse = "send" | "attach" | "peek" | "hold" | "whoami" | "inspect";
 
-export const resolveName = Effect.fn("RatkingCli.resolveName")(
-  function* resolveName(as: Option.Option<string>, use: NameUse) {
+export const resolveSigner = Effect.fn("RatkingCli.resolveSigner")(
+  function* resolveSigner(as: Option.Option<string>, use: NameUse) {
     const thread = yield* t3Thread;
 
     if (Option.isSome(thread)) {
-      return yield* threadSigner(thread.value, as, use !== "inspect");
+      const name = yield* threadSigner(thread.value, as, use !== "inspect");
+
+      return { derived: false, name };
     }
 
     const env = yield* inheritedName;
@@ -88,15 +90,15 @@ export const resolveName = Effect.fn("RatkingCli.resolveName")(
         );
       }
 
-      return name;
+      return selected;
     }
 
     if (Option.isSome(as)) {
-      return as.value;
+      return { derived: false, name: as.value };
     }
 
     if (env !== undefined) {
-      return env;
+      return { derived: false, name: env };
     }
 
     return yield* new Usage({
@@ -160,7 +162,16 @@ const attachedAs = <A>(
 
       const inbox = yield* Inbox;
 
-      const name = yield* resolveName(common.as, use);
+      const { derived, name } = yield* resolveSigner(common.as, use);
+
+      if (derived && use === "peek" && !(yield* inbox.locate(name)).held) {
+        return {
+          document: { identity: "not-yet-minted", name },
+          lines: [
+            `🐀 ${name} has no key on this machine yet. The first send mints the name.`,
+          ],
+        } satisfies Report;
+      }
 
       const me = yield* inbox.attach(name);
 
@@ -176,8 +187,14 @@ export const named = (
   common: Common,
   body: (me: Attached) => Effect.Effect<Report, Fault, ClientServices>,
   duration: Duration.Input = Deadline.OPERATION_MS,
-  use: "attach" | "hold" = "attach"
+  use: "attach" | "peek" | "hold" = "attach"
 ) => attachedAs(command, common, body, duration, Effect.void, use);
+
+export const peeking = (
+  command: string,
+  common: Common,
+  body: (me: Attached) => Effect.Effect<Report, Fault, ClientServices>
+) => named(command, common, body, Deadline.OPERATION_MS, "peek");
 
 export const sending = <A>(
   command: string,

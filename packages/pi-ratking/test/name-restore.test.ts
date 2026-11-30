@@ -29,6 +29,7 @@ import {
   parseNameEntries,
 } from "../src/name.ts";
 import type { NameEntryValue } from "../src/name.ts";
+import { shellIdentity } from "../src/shell-identity.ts";
 import type { ToolParamsValue } from "../src/tool.ts";
 import { quietSocket } from "./fake-mailbox.ts";
 import { harness } from "./harness.ts";
@@ -117,6 +118,7 @@ interface Run {
   readonly claimed: Option.Option<string>;
   readonly notices: readonly string[];
   readonly statuses: readonly (string | undefined)[];
+  readonly stamp: Readonly<Record<string, string>>;
   readonly tool: string;
 }
 
@@ -156,6 +158,11 @@ const session = (script: Script) =>
   Effect.gen(function* restoreSession() {
     const fs = yield* FileSystem.FileSystem;
     const state = yield* fs.makeTempDirectoryScoped();
+
+    const env = { ...script.env };
+
+    const shell = shellIdentity(env);
+
     const notices: string[] = [];
     const statuses: (string | undefined)[] = [];
     let claimed = Option.none<string>();
@@ -227,11 +234,10 @@ const session = (script: Script) =>
       await ratkingExtension({
         facts: (id, label, interactive, entries) =>
           collectFacts(id, label, interactive, entries).pipe(
-            Effect.provide(
-              ConfigProvider.layer(ConfigProvider.fromEnv({ env: script.env }))
-            )
+            Effect.provide(ConfigProvider.layer(shell.config()))
           ),
         layer,
+        shell,
         tool: Effect.succeed("ratking"),
       })(pi);
 
@@ -269,11 +275,13 @@ const session = (script: Script) =>
       return result?.content.map((part) => part.text ?? "").join("") ?? "";
     });
 
+    const stamp = { ...env };
+
     yield* Effect.promise(async () => {
       await ended();
     });
 
-    return { claimed, notices, statuses, tool: text } satisfies Run;
+    return { claimed, notices, stamp, statuses, tool: text } satisfies Run;
   }).pipe(Effect.scoped);
 
 it.live(
@@ -293,7 +301,15 @@ it.live(
         { name: "switchboard", session: "revived", source: "env" },
       ]);
 
-      const reclaimed = yield* session({ ...script, env: {} });
+      const reclaimed = yield* session({
+        ...script,
+        env: { CLAUDE_CODE_SESSION_ID: "old-foreign-session" },
+      });
+
+      expect(reclaimed.stamp).toEqual({
+        RATKING_NAME: "switchboard",
+        RATKING_PI_SESSION: "revived",
+      });
 
       expect(reclaimed.claimed).toEqual(Option.some("switchboard"));
       expect(script.store).toHaveLength(1);
