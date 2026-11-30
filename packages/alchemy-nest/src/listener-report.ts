@@ -1,5 +1,3 @@
-import type { InstanceLayout } from "./instance.ts";
-
 export interface ListenerRow {
   readonly line: string;
   readonly address: string;
@@ -23,41 +21,16 @@ export const foreignWording = (row: ListenerRow) =>
 const seenWording = (row: ListenerRow) =>
   `${row.address}:${row.port} ${holder(row.line)}`;
 
-export const foreignRows = (
-  rows: readonly ListenerRow[],
-  inStack: (part: string) => boolean
-) =>
-  rows.filter(
-    ({ line, unit }) =>
-      unit === undefined &&
-      !(
-        /(?:^|\s)cgroup:(?<path>\/\S+)/u
-          .exec(line)
-          ?.groups?.path?.split("/")
-          .some(inStack) ?? false
-      )
-  );
-
 export const unique = (rows: readonly string[]) => [...new Set(rows)];
 
-export const foreignReport = (
-  rows: readonly ListenerRow[],
-  inStack: (part: string) => boolean
-) => unique(foreignRows(rows, inStack).map(foreignWording));
+export const foreignReport = (rows: readonly ListenerRow[]) =>
+  unique(rows.map(foreignWording));
 
 export const mismatchReport = (
-  rows: readonly ListenerRow[],
-  inStack: (part: string) => boolean
+  owned: readonly ListenerRow[],
+  foreign: readonly ListenerRow[]
 ) =>
   [
-    ...foreignReport(rows, inStack),
-    `listeners seen: ${unique(rows.map(seenWording)).join(", ")}`,
+    ...foreignReport(foreign),
+    `listeners seen: ${unique(owned.map(seenWording)).join(", ")}`,
   ].join("; ");
-
-export const inStack = (part: string) =>
-  part === "rat-king.slice" || part.startsWith("rat-king-");
-
-export const inLayoutStack = (layout: InstanceLayout) => (part: string) =>
-  part === layout.slice ||
-  part === layout.storeUnit ||
-  part === layout.nodeUnit;

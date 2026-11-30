@@ -1,17 +1,27 @@
 import { it } from "@effect/vitest";
-import { Effect, Fiber, Result, Schema } from "effect";
+import { Duration, Effect, Fiber, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
 import { nodeUnit } from "../src/service-units.ts";
-import { waitForStorage } from "../src/storage-readiness.ts";
+import {
+  STORAGE_READY_BOUND,
+  STORAGE_READY_POLL,
+  waitForStorage,
+} from "../src/storage-readiness.ts";
+
+const bound = Duration.toMillis(STORAGE_READY_BOUND);
+
+const poll = Duration.toMillis(STORAGE_READY_POLL);
 
 it.effect.prop(
-  "node starts only after authenticated bucket readiness, not a running service or open port",
+  "the storage wait returns once the bucket accepts a write, and otherwise gives up at the bound, never later, so celld still starts",
   [
     Schema.Struct({
-      pending: Schema.Int.check(Schema.isBetween({ maximum: 5, minimum: 0 })),
-      ready: Schema.Boolean,
+      mode: Schema.Literals(["ready", "refusing", "hung"]),
+      pending: Schema.Int.check(
+        Schema.isBetween({ maximum: (bound / poll) * 2, minimum: 0 })
+      ),
     }),
   ],
   ([input]) =>
@@ -22,34 +32,46 @@ it.effect.prop(
         waitForStorage(
           {
             exec: (argv) =>
-              Effect.sync(() => {
-                expect(argv.at(-1)).toBe("writable");
-                calls += 1;
+              input.mode === "hung"
+                ? Effect.never
+                : Effect.sync(() => {
+                    expect(argv.at(-1)).toBe("writable");
+                    calls += 1;
 
-                return {
-                  code: 0,
-                  stdout: JSON.stringify({
-                    status: input.ready && calls > input.pending ? 200 : 503,
+                    return {
+                      code: 0,
+                      stdout: JSON.stringify({
+                        status:
+                          input.mode === "ready" && calls > input.pending
+                            ? 200
+                            : 503,
+                      }),
+                    };
                   }),
-                };
-              }),
           },
           {
             bucket: "fixture.invalid",
             endpoint: "http://127.0.0.1:8333",
             home: "/home/example",
           }
-        ).pipe(Effect.result)
+        )
       );
 
-      yield* TestClock.adjust("31 seconds");
-      const result = yield* Fiber.join(child);
-      expect(Result.isSuccess(result)).toBe(input.ready);
+      const readyAt = input.pending * poll;
+      const gives = input.mode === "ready" && readyAt < bound;
+      const settlesAt = gives ? readyAt : bound;
 
-      if (input.ready) {
+      if (settlesAt > 0) {
+        yield* TestClock.adjust(Duration.millis(settlesAt - 1));
+        expect(child.pollUnsafe()).toBeUndefined();
+      }
+
+      yield* TestClock.adjust(Duration.millis(settlesAt > 0 ? 1 : 0));
+      expect(child.pollUnsafe()).toBeDefined();
+      expect(yield* Fiber.join(child)).toBe(gives ? "Ready" : "TimedOut");
+
+      if (gives) {
         expect(calls).toBe(input.pending + 1);
-      } else {
-        expect(calls).toBeLessThanOrEqual(120);
       }
     })
 );

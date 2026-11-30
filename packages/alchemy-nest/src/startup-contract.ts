@@ -9,6 +9,7 @@ import {
   assessListeners,
   ListenerExposure,
   readListeners,
+  warnForeign,
 } from "./listeners.ts";
 import { bootstrapProbe, probeEnvironment } from "./probes.ts";
 import type { ProbeRunnerMode } from "./probes.ts";
@@ -102,6 +103,7 @@ export const assertStarted = Effect.fn("UnitStartup.assertStarted")(
 
       if (Predicate.isTagged(assessment, "Ready")) {
         yield* Effect.log("STARTUP_LISTENERS_PASSED", assessment.receipt);
+        yield* warnForeign(listeners.text, listeners.unitCgroups);
 
         return yield* Effect.void;
       }

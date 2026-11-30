@@ -25,6 +25,8 @@ const name = "rat-king-seaweedfs.service";
 
 const unitPath = `${home}/.config/systemd/user/${name}`;
 
+const storeCgroup = `/user.slice/rat.slice/rat-king.slice/${name}`;
+
 class RecoveryFake extends Context.Service<
   RecoveryFake,
   {
@@ -46,9 +48,12 @@ const fakeLayer = Layer.effectContext(
         if (argv[0] === "ss") {
           return {
             code: 0,
-            stdout:
-              'LISTEN 0 4096 0.0.0.0:18333 0.0.0.0:* users:(("weed",pid=12,fd=3))',
+            stdout: `LISTEN 0 4096 0.0.0.0:18333 0.0.0.0:* users:(("weed",pid=12,fd=3)) cgroup:${storeCgroup}`,
           };
+        }
+
+        if (argv.includes("--property=ControlGroup") && argv.includes(name)) {
+          return { code: 0, stdout: storeCgroup };
         }
 
         if (

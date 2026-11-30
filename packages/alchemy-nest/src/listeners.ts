@@ -2,7 +2,13 @@ import { Data, Effect } from "effect";
 
 import { must } from "./host-shell.ts";
 import type { Interface } from "./host-shell.ts";
-import { declaredListeners, listenerUnits } from "./listener-contract.ts";
+import {
+  declaredListeners,
+  listenerUnits,
+} from "./instance-listener-contract.ts";
+import type { InstanceLayout } from "./instance.ts";
+import { foreignReport } from "./listener-report.ts";
+import type { ListenerRow } from "./listener-report.ts";
 
 export type ListenerAssessment =
   | { readonly _tag: "Ready"; readonly receipt: string }
@@ -16,9 +22,14 @@ export class ListenerExposure extends Data.TaggedError("ListenerExposure")<{
   readonly receipt: string;
 }> {}
 
-const reservedPorts = new Set(
-  declaredListeners("", true, true).map(({ port }) => port)
-);
+export interface OwnedListener extends ListenerRow {
+  readonly unit: string;
+}
+
+export interface ListenerClasses {
+  readonly owned: readonly OwnedListener[];
+  readonly foreign: readonly ListenerRow[];
+}
 
 const listenerKey = ({
   unit,
@@ -30,16 +41,49 @@ const listenerKey = ({
   readonly port: number;
 }) => `${unit}|${address}|${port}`;
 
-export const stackListeners = (
+const declaredUnits = (layout?: InstanceLayout) =>
+  layout === undefined ? listenerUnits : [layout.storeUnit, layout.nodeUnit];
+
+const stackPorts = (layout?: InstanceLayout) =>
+  new Set(
+    layout === undefined
+      ? declaredListeners("", true, true).map(({ port }) => port)
+      : Object.values(layout.ports)
+  );
+
+const nearStack = (cgroup: string, layout?: InstanceLayout) =>
+  cgroup
+    .split("/")
+    .some((part) =>
+      layout === undefined
+        ? part === "rat-king.slice" || part.startsWith("rat-king-")
+        : part === layout.slice || declaredUnits(layout).includes(part)
+    );
+
+const owner = (
+  cgroup: string | undefined,
+  unitCgroups: ReadonlyMap<string, string>,
+  units: readonly string[]
+) =>
+  cgroup === undefined
+    ? undefined
+    : units.find((name) => {
+        const own = unitCgroups.get(name);
+
+        return (
+          own !== undefined && (cgroup === own || cgroup.startsWith(`${own}/`))
+        );
+      });
+
+export const classifyListeners = (
   text: string,
-  unitCgroups: ReadonlyMap<string, string> = new Map()
-) => {
-  const owned: {
-    readonly line: string;
-    readonly unit: string | undefined;
-    readonly address: string;
-    readonly port: number;
-  }[] = [];
+  unitCgroups: ReadonlyMap<string, string> = new Map(),
+  layout?: InstanceLayout
+): ListenerClasses => {
+  const owned: OwnedListener[] = [];
+  const foreign: ListenerRow[] = [];
+  const ports = stackPorts(layout);
+  const units = declaredUnits(layout);
 
   for (const line of text.split("\n")) {
     if (line.trim() === "" || line.trim().startsWith("State")) {
@@ -51,26 +95,31 @@ export const stackListeners = (
     const address = local.slice(0, separator).replaceAll(/^\[|\]$/gu, "");
     const port = Number(local.slice(separator + 1));
     const cgroup = /(?:^|\s)cgroup:(?<path>\/\S+)/u.exec(line)?.groups?.path;
+    const unit = owner(cgroup, unitCgroups, units);
 
-    const unit = listenerUnits.find(
-      (name) => unitCgroups.get(name) === cgroup && cgroup !== undefined
-    );
-
-    const stackCgroup =
-      cgroup
-        ?.split("/")
-        .some(
-          (part) => part === "rat-king.slice" || part.startsWith("rat-king-")
-        ) === true;
-
-    if (unit === undefined && !stackCgroup && !reservedPorts.has(port)) {
-      continue;
+    if (unit !== undefined) {
+      owned.push({ address, line, port, unit });
+    } else if (
+      ports.has(port) ||
+      (cgroup !== undefined && nearStack(cgroup, layout))
+    ) {
+      foreign.push({ address, line, port, unit: undefined });
     }
-
-    owned.push({ address, line, port, unit });
   }
 
-  return owned;
+  return { foreign, owned };
+};
+
+export const warnForeign = (
+  text: string,
+  unitCgroups: ReadonlyMap<string, string>,
+  layout?: InstanceLayout
+) => {
+  const { foreign } = classifyListeners(text, unitCgroups, layout);
+
+  return foreign.length === 0
+    ? Effect.void
+    : Effect.logWarning("FOREIGN_LISTENERS", foreignReport(foreign).join("; "));
 };
 
 export const assessListeners = (
@@ -78,14 +127,15 @@ export const assessListeners = (
   publicIPv4: string,
   nodeExpected: boolean,
   sidecarExpected = false,
-  unitCgroups: ReadonlyMap<string, string> = new Map()
+  unitCgroups: ReadonlyMap<string, string> = new Map(),
+  layout?: InstanceLayout
 ): ListenerAssessment => {
   const declared = new Set(
-    declaredListeners(publicIPv4, true, true).map(listenerKey)
+    declaredListeners(publicIPv4, true, true, layout).map(listenerKey)
   );
 
   const remaining = new Set(
-    declaredListeners(publicIPv4, nodeExpected, sidecarExpected).map(
+    declaredListeners(publicIPv4, nodeExpected, sidecarExpected, layout).map(
       listenerKey
     )
   );
@@ -94,16 +144,12 @@ export const assessListeners = (
   const lines: string[] = [];
   let early = false;
 
-  for (const { address, line, port, unit } of stackListeners(
-    text,
-    unitCgroups
-  )) {
-    lines.push(line);
+  for (const row of classifyListeners(text, unitCgroups, layout).owned) {
+    lines.push(row.line);
 
-    const key =
-      unit === undefined ? undefined : listenerKey({ address, port, unit });
+    const key = listenerKey(row);
 
-    if (key === undefined || !declared.has(key) || seen.has(key)) {
+    if (!declared.has(key) || seen.has(key)) {
       return Assessment.Violation({ receipt: lines.join("\n") });
     }
 
@@ -121,11 +167,12 @@ export const assessListeners = (
 };
 
 export const readListeners = Effect.fn("Listeners.read")(function* read(
-  shell: Pick<Interface, "exec">
+  shell: Pick<Interface, "exec">,
+  layout?: InstanceLayout
 ) {
   const unitCgroups = new Map<string, string>();
 
-  for (const unit of listenerUnits) {
+  for (const unit of declaredUnits(layout)) {
     const result = yield* shell.exec([
       "systemctl",
       "--user",

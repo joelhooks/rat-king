@@ -1,10 +1,15 @@
-import { Effect, Option, Schema } from "effect";
+import { Duration, Effect, Option, Schema } from "effect";
 
-import { refuse } from "./files.ts";
 import type { Interface } from "./host-shell.ts";
 import { s3Script } from "./s3-script.ts";
 
+export const STORAGE_READY_BOUND = Duration.seconds(120);
+
+export const STORAGE_READY_POLL = Duration.millis(250);
+
 const Response = Schema.Struct({ status: Schema.Int });
+
+export type StorageReadiness = "Ready" | "TimedOut";
 
 export const waitForStorage = Effect.fn("Startup.waitForStorage")(
   function* waitForStorage(
@@ -13,44 +18,51 @@ export const waitForStorage = Effect.fn("Startup.waitForStorage")(
       readonly home: string;
       readonly endpoint: string;
       readonly bucket: string;
+      readonly configuration?: string;
     }
   ) {
-    for (let attempt = 0; attempt < 120; attempt += 1) {
-      const result = yield* shell.exec([
+    const writable = shell
+      .exec([
         "python3",
         "-c",
         s3Script,
-        `${input.home}/.config/rat-king/s3.json`,
+        `${input.configuration ?? `${input.home}/.config/rat-king`}/s3.json`,
         input.endpoint,
         input.bucket,
         "writable",
-      ]);
+      ])
+      .pipe(
+        Effect.map(
+          (result) =>
+            result.code === 0 &&
+            Option.exists(
+              Schema.decodeUnknownOption(Schema.fromJsonString(Response))(
+                result.stdout
+              ),
+              ({ status }) => status === 200
+            )
+        ),
+        Effect.orElseSucceed(() => false)
+      );
 
-      const response = Schema.decodeUnknownOption(
-        Schema.fromJsonString(Response)
-      )(result.stdout);
+    const poll: Effect.Effect<StorageReadiness> = Effect.gen(
+      function* untilReady() {
+        while (!(yield* writable)) {
+          yield* Effect.sleep(STORAGE_READY_POLL);
+        }
 
-      if (
-        result.code === 0 &&
-        Option.isSome(response) &&
-        response.value.status === 200
-      ) {
-        return yield* Effect.void;
+        return "Ready" as const;
       }
-
-      yield* Effect.sleep("250 millis");
-    }
-
-    return yield* refuse(
-      "Storage did not accept an authenticated conditional write before node startup"
     );
-  },
-  (effect) =>
-    effect.pipe(
+
+    return yield* poll.pipe(
       Effect.timeoutOrElse({
-        duration: "120 seconds",
+        duration: STORAGE_READY_BOUND,
         orElse: () =>
-          refuse("Storage readiness deadline exceeded before node startup"),
+          Effect.logError(
+            `STORAGE_NOT_READY_STARTING_ANYWAY: ${input.bucket} at ${input.endpoint} did not accept an authenticated conditional write within ${Duration.format(STORAGE_READY_BOUND)}; celld starts without it`
+          ).pipe(Effect.as("TimedOut" as const)),
       })
-    )
+    );
+  }
 );
