@@ -632,7 +632,24 @@ def worker(config, root):
             (root/'children-stopped.json').write_text(json.dumps(stopped))
 
 
-def orchestrate(config, receipt_path):
+def acquire_backup_lock(path, owned):
+    try:
+        fd = os.open(canonical(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        owned.callback(os.close, fd)
+        require(stat.S_ISREG(os.fstat(fd).st_mode), 'Mailbox backup lock is not a regular file')
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise RuntimeError('Mailbox backup lock is busy') from None
+    except OSError:
+        raise RuntimeError('Mailbox backup lock is unavailable') from None
+
+
+def orchestrate(config, receipt_path, *, backup_lock=None):
+    with contextlib.ExitStack() as owned:
+        return run_drill(config, receipt_path, backup_lock, owned)
+
+
+def run_drill(config, receipt_path, backup_lock, owned):
     run_id = uuid.uuid4().hex
     receipt = new_receipt(run_id)
     start = time.monotonic()
@@ -642,6 +659,9 @@ def orchestrate(config, receipt_path):
     identity = None
     group = None
     try:
+        if backup_lock is not None:
+            acquire_backup_lock(backup_lock, owned)
+
         backup_idle()
         require_linux_isolation()
         parent = canonical(config['scratchParent'])
@@ -766,6 +786,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('config')
     parser.add_argument('receipt')
+    parser.add_argument('--backup-lock')
     args = parser.parse_args()
     config = json.loads(args.config)
     receipt_path = canonical(args.receipt)
@@ -773,7 +794,7 @@ def main():
     lock_fd = os.open(str(receipt_path) + '.lock', os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
     with os.fdopen(lock_fd, 'w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return orchestrate(config, receipt_path)
+        return orchestrate(config, receipt_path, backup_lock=args.backup_lock)
 
 
 if __name__ == '__main__':

@@ -1,0 +1,201 @@
+import { homedir } from "node:os";
+
+import { NodeServices } from "@effect/platform-node";
+import { it } from "@effect/vitest";
+import { Effect, Schema } from "effect";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { expect } from "vitest";
+
+import { backupUnit } from "../../../stacks/nest/backup-units.ts";
+import {
+  restoreDrillService,
+  restoreDrillTimer,
+} from "../../../stacks/nest/restore-drill-units.ts";
+import { restoreDrill } from "../../../stacks/nest/restore-drill.ts";
+import { StageConfig } from "../../../stacks/nest/stage-config.ts";
+import { localExec } from "../src/local-exec.ts";
+import { renderUnit } from "../src/systemd.ts";
+
+it("renders an opt-in user timer for Pacific daylight hours without off-slot catch-up", () => {
+  const service = restoreDrillService({
+    home: "/srv/example",
+    node: "/opt/example/bin/node",
+    ready: "runner-ready",
+    source: "/srv/example/source tree",
+    stageFile: "/srv/example/fleet.json",
+  });
+
+  const timer = restoreDrillTimer(service.home, "service-ready");
+
+  expect(timer.scope).toBe("user");
+
+  expect(renderUnit(timer)).toContain(
+    "OnCalendar=Wed *-*-* 13:00:00 America/Los_Angeles\nPersistent=false\nUnit=rat-king-restore-drill.service"
+  );
+
+  expect(service.scope).toBe("user");
+
+  expect(service.started).toBe(false);
+
+  expect(renderUnit(service)).toContain(
+    'ExecStart=":/opt/example/bin/node" "/srv/example/source tree/stacks/nest/cli.ts" restore-drill-weekly\n'
+  );
+
+  expect(renderUnit(service)).toContain(
+    'Environment="RAT_KING_STAGE_CONFIG=/srv/example/fleet.json"\n'
+  );
+});
+
+it.effect.prop(
+  "the scheduled launcher uses the backup's live lock path and selects the qualified user isolation",
+  [StageConfig],
+  ([base]) =>
+    Effect.gen(function* scheduled() {
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+
+      const config = {
+        ...base,
+        restoreDrill: {
+          bucket: "example-cells",
+          celld: "/bin/celld",
+          isolationScope: "system" as const,
+          knownDid: "did:web:example.invalid",
+          knownName: "example/desk",
+          messageDid: "did:web:reader.example.invalid",
+          node: "/bin/node",
+          receipts: "/srv/example/drill.jsonl",
+          scratchParent: "/srv/example/scratch",
+          weed: "/bin/weed",
+          weekly: {
+            source: "/srv/example/release",
+            stageFile: "/srv/example/fleet.json",
+          },
+        },
+        runtime: { ...base.runtime, RAT_KING_STAGE: "fleet" as const },
+      };
+
+      const backup = renderUnit(
+        backupUnit({
+          backupRoot: "/srv/example/backup",
+          commit: "example",
+          dataRoot: "/srv/example/data",
+          home: homedir(),
+          ready: "example",
+          version: "example",
+        })
+      );
+
+      const boundary = ChildProcessSpawner.make((command) => {
+        if (!ChildProcess.isStandardCommand(command)) {
+          return Effect.die("expected a standard command");
+        }
+
+        const [script, settings, file, , lock] = Schema.decodeUnknownSync(
+          Schema.Tuple([
+            Schema.String,
+            Schema.String,
+            Schema.String,
+            Schema.Literal("--backup-lock"),
+            Schema.String,
+          ])
+        )(command.args);
+
+        expect(command.command).toBe("python3");
+
+        expect(file).toBe(config.restoreDrill.receipts);
+
+        expect(backup).toContain(
+          `ExecStart=/usr/bin/flock --nonblock "${lock}" `
+        );
+
+        return spawner
+          .spawn(
+            ChildProcess.make("python3", [
+              "-c",
+              "import json, pathlib, runpy, sys; m=runpy.run_path(sys.argv[1]); c=m['worker_command'](json.loads(sys.argv[2]),'example.service',pathlib.Path('/scratch/example')); assert c[:2]==['systemd-run','--user'] and all(f in c for f in ('PrivateNetwork=yes','PrivateUsers=yes','ProtectControlGroups=private')); sys.exit(42)",
+              script,
+              settings,
+            ])
+          )
+          .pipe(
+            Effect.tap((handle) =>
+              Effect.tap(handle.exitCode, (code) =>
+                Effect.sync(() => {
+                  expect(Number(code)).toBe(42);
+                })
+              )
+            )
+          );
+      });
+
+      const result = yield* restoreDrill(config, "weekly").pipe(
+        Effect.provideService(
+          ChildProcessSpawner.ChildProcessSpawner,
+          boundary
+        ),
+        Effect.flip
+      );
+
+      expect(result).toMatchObject({
+        reason: "Restore drill failed; inspect its JSONL receipt",
+      });
+    }).pipe(Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 5 } }
+);
+
+const fixture = String.raw`
+import contextlib, fcntl, io, json, pathlib, runpy, sys, tempfile
+
+drill = runpy.run_path(sys.argv[1], run_name='fixture')
+
+with tempfile.TemporaryDirectory() as temp:
+    home = pathlib.Path(temp).resolve()
+    lock_path = home / 'mailbox-backup.lock'
+    receipts = home / 'receipts.jsonl'
+    lock_path.touch()
+
+    def check_backup_idle():
+        with lock_path.open() as backup:
+            try:
+                fcntl.flock(backup, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError('Fixture stopped before archive work') from None
+            raise AssertionError('Did not hold the backup lock during archive preflight')
+
+    drill['orchestrate'].__globals__['backup_idle'] = check_backup_idle
+
+    with contextlib.redirect_stdout(io.StringIO()), lock_path.open() as backup:
+        fcntl.flock(backup, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert drill['orchestrate']({}, receipts, backup_lock=str(lock_path)) == 1
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert drill['orchestrate']({}, receipts, backup_lock=str(lock_path)) == 1
+
+    busy, free = map(json.loads, receipts.read_text().splitlines())
+    assert 'backup lock is busy' in busy['error'], busy
+    assert 'Fixture stopped before archive work' in free['error'], free
+    for receipt in (busy, free):
+        assert receipt['status'] == 'fail' and receipt['finishedAt']
+        assert receipt['teardown'] == {'unitAbsent': True, 'processesAbsent': True, 'rootAbsent': True}
+
+    with lock_path.open() as backup:
+        fcntl.flock(backup, fcntl.LOCK_EX | fcntl.LOCK_NB)
+`;
+
+it.effect(
+  "holds the backup flock through the drill and receipts a lock conflict",
+  () =>
+    Effect.gen(function* checkLock() {
+      const shell = yield* localExec;
+
+      const result = yield* shell.exec([
+        "python3",
+        "-c",
+        fixture,
+        new URL("../../../stacks/nest/restore-drill.py", import.meta.url)
+          .pathname,
+      ]);
+
+      expect(result.code).toBe(0);
+    }).pipe(Effect.provide(NodeServices.layer))
+);

@@ -121,6 +121,7 @@ const program = Effect.gen(function* launcher() {
       "restore",
       "restore-snapshot",
       "restore-drill",
+      "restore-drill-weekly",
       "listeners",
       "destroy-plan",
       "destroy",
@@ -226,6 +227,7 @@ const program = Effect.gen(function* launcher() {
     ),
     Match.when("mint-host", () => mintHost(config)),
     Match.when("restore-drill", () => restoreDrill(config)),
+    Match.when("restore-drill-weekly", () => restoreDrill(config, "weekly")),
     Match.when(Match.is("provision", "mailbox"), () =>
       Effect.gen(function* mailboxCommand() {
         const mailbox = yield* Effect.tryPromise({

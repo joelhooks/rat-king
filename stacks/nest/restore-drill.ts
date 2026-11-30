@@ -1,3 +1,5 @@
+import { homedir } from "node:os";
+
 import { Console, Effect, Schema } from "effect";
 import { createMachine, transition } from "xstate";
 
@@ -75,7 +77,10 @@ export const PassingDrillReceipt = Schema.Struct({
 });
 
 export const restoreDrill = Effect.fn("MailboxRestore.drill")(
-  function* restoreDrill(config: StageConfigValue) {
+  function* restoreDrill(
+    config: StageConfigValue,
+    mode: "manual" | "weekly" = "manual"
+  ) {
     if (
       config.runtime.RAT_KING_STAGE !== "fleet" ||
       config.restoreDrill === undefined
@@ -83,6 +88,12 @@ export const restoreDrill = Effect.fn("MailboxRestore.drill")(
       return yield* refuse(
         "Restore drill requires fleet stage and explicit restoreDrill configuration"
       );
+    }
+
+    const { weekly, ...settings } = config.restoreDrill;
+
+    if (mode === "weekly" && weekly === undefined) {
+      return yield* refuse("Weekly restore drill is not configured");
     }
 
     let state = restoreDrillLifecycle.resolveState({
@@ -95,25 +106,36 @@ export const restoreDrill = Effect.fn("MailboxRestore.drill")(
     };
 
     checkpoint("started");
+
     const shell = yield* localExec;
-    const settings = config.restoreDrill;
+
+    const workerSettings = {
+      ...settings,
+      backupRoot: config.runtime.RAT_KING_BACKUP_ROOT,
+      inventory: config.runtime.RATS_NEST_INSTANCE,
+    };
+
+    if (mode === "weekly") {
+      workerSettings.isolationScope = "user";
+    }
 
     const result = yield* shell.exec([
       "python3",
       new URL("restore-drill.py", import.meta.url).pathname,
-      JSON.stringify({
-        ...settings,
-        backupRoot: config.runtime.RAT_KING_BACKUP_ROOT,
-        inventory: config.runtime.RATS_NEST_INSTANCE,
-      }),
+      JSON.stringify(workerSettings),
       settings.receipts,
+      ...(mode === "weekly"
+        ? ["--backup-lock", `${homedir()}/.config/rat-king/mailbox-backup.lock`]
+        : []),
     ]);
 
     const output = yield* Schema.decodeUnknownEffect(Schema.String)(
       result.stdout
     );
 
-    yield* Console.log(output.trim());
+    if (mode === "manual") {
+      yield* Console.log(output.trim());
+    }
 
     if (result.code !== 0) {
       checkpoint("failed");

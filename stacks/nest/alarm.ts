@@ -102,6 +102,7 @@ export interface AlarmPorts<R> {
 }
 
 const summaries: Partial<Record<AlarmKeyValue, string>> = {
+  "backup.restore-drill": "Mailbox restore drill needs attention",
   "backup.sessions-index": "Session index backup failed or is stale",
   "cache.rewrites": "Claude sessions are rebuilding their prompt cache",
   "celld.down": "Mailbox health is unavailable",

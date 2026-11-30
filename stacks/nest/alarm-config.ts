@@ -25,6 +25,7 @@ const FixedAlarmKey = Schema.Literals([
   "digest.fail",
   "cache.rewrites",
   "instance.down",
+  "backup.restore-drill",
   "backup.sessions-index",
   "recall.flowing-canary",
   "client.drift",
@@ -223,6 +224,7 @@ const AlarmCommon = Schema.Struct({
   renotifyMinutes: Schema.optionalKey(
     Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))
   ),
+  restoreDrillReceipt: Schema.optionalKey(MaintenanceStatusPath),
   sessionsBackup: Schema.optionalKey(
     Schema.Struct({
       alarmFile: Schema.NonEmptyString,
@@ -320,6 +322,7 @@ export const alarmKeys: readonly AlarmKeyValue[] = [
   "digest.fail",
   "cache.rewrites",
   "instance.down",
+  "backup.restore-drill",
   "backup.sessions-index",
   "recall.flowing-canary",
   "client.drift",
