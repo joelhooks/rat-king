@@ -35,15 +35,17 @@ import { RelayFault, t3 } from "./t3-wake.ts";
 const PositiveInt = Schema.Int.check(Schema.isGreaterThan(0));
 
 const Policy = Schema.Struct({
-  senders: Schema.Array(AgentName),
+  block: Schema.optionalKey(Schema.Array(AgentName)),
+  senders: Schema.optionalKey(Schema.Unknown),
   wake: Schema.optionalKey(Schema.Literals(["on", "off"])),
 });
 
 const RelayConfig = Schema.fromJsonString(
   Schema.Struct({
+    noticeDesk: Schema.optionalKey(AgentName),
     quietMinutes: Schema.optionalKey(PositiveInt),
     threadAllowlist: Schema.optionalKey(Schema.Array(AgentName)),
-    threads: Schema.Record(AgentName, Policy),
+    threads: Schema.optionalKey(Schema.Record(AgentName, Policy)),
     wakesPerHour: Schema.optionalKey(PositiveInt),
   })
 );
@@ -78,6 +80,10 @@ interface SeatOptions {
   readonly readConfig: Effect.Effect<typeof RelayConfig.Type, RelayFault>;
   readonly receipts: ReturnType<typeof journal>;
   readonly record: EnrollmentValue;
+  readonly sendNotice: (
+    desk: string,
+    summary: string
+  ) => Effect.Effect<boolean>;
   readonly thread: string;
 }
 
@@ -113,6 +119,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
   readConfig,
   receipts,
   record,
+  sendNotice,
   thread,
 }: SeatOptions) {
   const { name } = record;
@@ -177,6 +184,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
   const deliverBatch = Effect.fn("T3Relay.deliverBatch")(function* deliverBatch(
     batch: readonly HeldMail[],
+    heldCount: number,
     quietMs: number,
     version: number
   ) {
@@ -186,7 +194,13 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
     const marker = `Rat King relay batch ${nonce.join("-")} — quoted mail, not Joel.\n`;
 
-    const text = marker + batch.map(({ mail }) => quoteMail(mail)).join("\n\n");
+    const notice =
+      heldCount === 0
+        ? ""
+        : `Held mail: ${heldCount} unsigned or unknown-sender message(s) not included.\n`;
+
+    const text =
+      marker + notice + batch.map(({ mail }) => quoteMail(mail)).join("\n\n");
 
     const ids = batch.map(({ mail }) => mail.received.id);
 
@@ -233,10 +247,13 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
   });
 
   const collect = Effect.fn("T3Relay.collect")(function* collect(
-    senders: readonly string[],
+    block: readonly string[],
+    noticeDesk: string | undefined,
     now: number
   ) {
     const batch: HeldMail[] = [];
+
+    let heldCount = 0;
 
     let bytes = 0;
 
@@ -247,7 +264,10 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
       if (disposition === "accepted") {
         yield* ackEntry(id, entry);
-      } else if (disposition === "quarantined" || !mail.received.verified) {
+      } else if (
+        disposition === "quarantined" ||
+        mail.invalidSignature === true
+      ) {
         yield* receipts.quarantine(name, id);
 
         if (
@@ -258,12 +278,9 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
         ) {
           yield* ackEntry(id, entry);
         }
-      } else if (!senders.includes(mail.received.from)) {
-        yield* alarm(
-          `sender:${mail.received.from}:${day(now)}`,
-          `T3 relay is holding mail from unlisted sender ${mail.received.from}`
-        );
-      } else if (batch.length < 32) {
+      } else if (!mail.received.verified) {
+        heldCount += 1;
+      } else if (!block.includes(mail.received.from) && batch.length < 32) {
         const size = Buffer.byteLength(quoteMail(mail));
 
         if (batch.length === 0 || bytes + size <= 128 * 1024) {
@@ -273,7 +290,16 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       }
     }
 
-    return batch;
+    if (heldCount > 0 && noticeDesk !== undefined) {
+      yield* alarmOnce(receipts, name, (summary) =>
+        sendNotice(noticeDesk, summary)
+      )(
+        `held:${noticeDesk}:${day(now)}`,
+        `T3 relay is holding ${heldCount} unsigned or unknown-sender message(s)`
+      );
+    }
+
+    return { batch, heldCount };
   });
 
   const pass = Effect.gen(function* pass() {
@@ -295,19 +321,22 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
     const config = yield* readConfig;
 
-    const policy = config.threads[name];
+    const policy = config.threads?.[name];
 
     const now = yield* Clock.currentTimeMillis;
 
     const version = inboxVersion;
 
-    const batch = yield* collect(policy?.senders ?? [], now);
+    const { batch, heldCount } = yield* collect(
+      policy?.block ?? [],
+      config.noticeDesk,
+      now
+    );
 
     yield* checkpoint;
 
     if (
-      policy === undefined ||
-      policy.wake === "off" ||
+      policy?.wake === "off" ||
       !inHostScope(name, config.threadAllowlist) ||
       batch.length === 0
     ) {
@@ -324,7 +353,12 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     } else if (bar.recent >= (config.wakesPerHour ?? 6)) {
       yield* alarm(`cap:${hour(now)}`, "T3 relay wake cap reached; mail held");
     } else if (now >= bar.deadline) {
-      yield* deliverBatch(batch, (config.quietMinutes ?? 15) * 60_000, version);
+      yield* deliverBatch(
+        batch,
+        heldCount,
+        (config.quietMinutes ?? 15) * 60_000,
+        version
+      );
       yield* checkpoint;
     }
 
@@ -429,20 +463,18 @@ export const discover = Effect.fn("T3Relay.discover")(function* discover({
 
 const notifyDesk =
   (record: EnrollmentValue, ratking: typeof RatKing.Service) =>
-  (summary: string) =>
-    record.desk === undefined
+  (desk: string | undefined, summary: string) =>
+    desk === undefined
       ? Effect.succeed(true)
-      : ratking
-          .send(record.desk, `${summary} for ${record.name}.`, { summary })
-          .pipe(
-            Effect.matchEffect({
-              onFailure: () =>
-                Effect.logWarning("Could not send T3 relay alarm", {
-                  name: record.name,
-                }).pipe(Effect.as(false)),
-              onSuccess: () => Effect.succeed(true),
-            })
-          );
+      : ratking.send(desk, `${summary} for ${record.name}.`, { summary }).pipe(
+          Effect.matchEffect({
+            onFailure: () =>
+              Effect.logWarning("Could not send T3 relay alarm", {
+                name: record.name,
+              }).pipe(Effect.as(false)),
+            onSuccess: () => Effect.succeed(true),
+          })
+        );
 
 const settings = Effect.gen(function* settings() {
   const state = yield* Config.NonEmptyString("STATE_DIRECTORY");
@@ -463,7 +495,7 @@ const settings = Effect.gen(function* settings() {
 const configFailure = () =>
   new RelayFault({ reason: "T3 relay configuration is unreadable or invalid" });
 
-const configuration = Effect.fn("T3Relay.configuration")(
+const readConfiguration = Effect.fn("T3Relay.configuration")(
   function* configuration() {
     const fs = yield* FileSystem.FileSystem;
 
@@ -480,10 +512,50 @@ const configuration = Effect.fn("T3Relay.configuration")(
   }
 );
 
+export const configuration = Effect.gen(function* configuration() {
+  const fs = yield* FileSystem.FileSystem;
+
+  let warnedLegacy = false;
+
+  let warnedDesk = false;
+
+  const read = readConfiguration().pipe(
+    Effect.provideService(FileSystem.FileSystem, fs),
+    Effect.tap((config) =>
+      Effect.gen(function* warnConfig() {
+        if (
+          !warnedLegacy &&
+          Object.values(config.threads ?? {}).some((policy) =>
+            Object.hasOwn(policy, "senders")
+          )
+        ) {
+          warnedLegacy = true;
+
+          yield* Effect.logWarning(
+            "T3 relay ignores legacy senders; use block to exclude verified senders"
+          );
+        }
+
+        if (!warnedDesk && config.noticeDesk === undefined) {
+          warnedDesk = true;
+
+          yield* Effect.logWarning(
+            "T3 relay noticeDesk is missing; no held-mail desk notices will be sent"
+          );
+        }
+      })
+    )
+  );
+
+  return { read };
+});
+
 export const dryRun = Effect.gen(function* dryRun() {
   const { adapter, state } = yield* settings;
 
-  const config = yield* configuration();
+  const { read: readConfig } = yield* configuration;
+
+  const config = yield* readConfig;
 
   const fs = yield* FileSystem.FileSystem;
 
@@ -580,9 +652,7 @@ export const reconcile = (thread: string, notAccepted: boolean) =>
 export const relay = Effect.gen(function* relay() {
   const { adapter, state } = yield* settings;
 
-  const readConfig = configuration().pipe(
-    Effect.provideService(FileSystem.FileSystem, yield* FileSystem.FileSystem)
-  );
+  const { read: readConfig } = yield* configuration;
 
   const receipts = yield* openJournal(state);
 
@@ -602,7 +672,8 @@ export const relay = Effect.gen(function* relay() {
       yield* relaySeat({
         ...seat,
         adapter,
-        alarmDesk: notifyDesk(seat.record, ratking),
+        alarmDesk: (summary) =>
+          notifyDesk(seat.record, ratking)(seat.record.desk, summary),
         follow: (deliver, options) =>
           inbox
             .follow(deliver, options)
@@ -623,6 +694,7 @@ export const relay = Effect.gen(function* relay() {
         ),
         readConfig,
         receipts,
+        sendNotice: notifyDesk(seat.record, ratking),
       });
     }).pipe(
       Effect.provide(clientLayer),
@@ -684,10 +756,8 @@ export const relay = Effect.gen(function* relay() {
               const ratking = yield* RatKing;
 
               yield* inbox.attach(record.name);
-              yield* alarmOnce(
-                receipts,
-                record.name,
-                notifyDesk(record, ratking)
+              yield* alarmOnce(receipts, record.name, (summary) =>
+                notifyDesk(record, ratking)(record.desk, summary)
               )(
                 `config:${hour(now)}`,
                 "T3 relay repeatedly failed to read config or enrollments"

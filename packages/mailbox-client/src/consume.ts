@@ -136,12 +136,13 @@ export interface ConsumeOptions {
   readonly unopenable?: (
     event: Defs.MessageEventValue,
     error: MailboxClientError
-  ) => Effect.Effect<Option.Option<OpenedMessage>>;
+  ) => Effect.Effect<Option.Option<OpenedMessage>, MailboxClientError>;
   readonly onSkip?: (skipped: Skipped) => Effect.Effect<void>;
   readonly onInvalidSignature?: (
     event: Defs.MessageEventValue,
     meta: MessageMeta
   ) => Effect.Effect<void, MailboxClientError>;
+  readonly onUnverified?: ConsumeOptions["onInvalidSignature"];
 }
 
 export const consume = <E, R>(
@@ -610,29 +611,58 @@ export const consume = <E, R>(
                         seq: event.seq,
                       });
 
-                let invalidSignature = false;
+                const rejectionHandler = (error: MailboxClientError) =>
+                  Match.value(error.error).pipe(
+                    Match.when(
+                      "InvalidSignature",
+                      () => options.onInvalidSignature
+                    ),
+                    Match.whenOr(
+                      "UnknownSender",
+                      "UnsignedMessage",
+                      () => options.onUnverified
+                    ),
+                    Match.orElse(() => null)
+                  ) ?? null;
 
-                const opened = yield* mailbox
+                type OpenResult =
+                  | { readonly kind: "opened"; readonly message: OpenedMessage }
+                  | {
+                      readonly kind: "rejected";
+                      readonly reject: NonNullable<
+                        ConsumeOptions["onInvalidSignature"]
+                      >;
+                    };
+
+                const candidate = yield* mailbox
                   .open(event.envelope, event.receipt)
                   .pipe(
                     Effect.map(Option.some),
+                    Effect.catch((error) =>
+                      unopenable !== undefined &&
+                      rejectionHandler(error) === null
+                        ? unopenable(event, error)
+                        : Effect.fail(error)
+                    ),
+                    Effect.map(
+                      Option.map((message): OpenResult => ({
+                        kind: "opened",
+                        message,
+                      }))
+                    ),
                     Effect.catch((error) => {
-                      if (
-                        error.error === "InvalidSignature" &&
-                        options.onInvalidSignature !== undefined
-                      ) {
-                        invalidSignature = true;
+                      const reject = rejectionHandler(error);
 
-                        return Effect.succeed(Option.none<OpenedMessage>());
-                      }
-
-                      return unopenable === undefined
+                      return reject === null
                         ? Effect.fail(error)
-                        : unopenable(event, error);
+                        : Effect.succeedSome<OpenResult>({
+                            kind: "rejected",
+                            reject,
+                          });
                     })
                   );
 
-                if (Option.isNone(opened) && !invalidSignature) {
+                if (Option.isNone(candidate)) {
                   yield* skip("unopenable");
 
                   return;
@@ -700,10 +730,9 @@ export const consume = <E, R>(
                 };
 
                 const handled: Effect.Effect<void, E | MailboxClientError, R> =
-                  Option.isSome(opened)
-                    ? handler(opened.value, meta)
-                    : (options.onInvalidSignature?.(event, meta) ??
-                      Effect.void);
+                  candidate.value.kind === "opened"
+                    ? handler(candidate.value.message, meta)
+                    : candidate.value.reject(event, meta);
 
                 handed.add(key);
                 yield* handled.pipe(

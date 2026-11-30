@@ -242,11 +242,17 @@ const openPass = Effect.fn("RatKingMailbox.openPass")(function* openPass(
     });
   }
 
-  const deskKey = yield* resolver.resolve(
-    via.deskDid,
-    `${via.deskDid}#atproto`,
-    "authentication"
-  );
+  const deskKey = yield* resolver
+    .resolve(via.deskDid, `${via.deskDid}#atproto`, "authentication")
+    .pipe(
+      Effect.mapError(
+        () =>
+          new MailboxClientError({
+            error: "UnknownSigningKey",
+            reason: "Unauthorized sender signing key",
+          })
+      )
+    );
 
   const key = yield* Schema.decodeUnknownEffect(PublicKey)(
     yield* cryptoOperation(
@@ -630,15 +636,29 @@ export const layer = (
 
             return result;
           },
-          Effect.mapError((failure) =>
-            Schema.is(EnvelopeFailure)(failure) &&
-            failure.reason === "Invalid application signature"
-              ? new MailboxClientError({
-                  error: "InvalidSignature",
+          Effect.mapError((failure) => {
+            if (Schema.is(EnvelopeFailure)(failure)) {
+              const errors = {
+                "Invalid application signature": "InvalidSignature",
+                "Missing application signature": "UnsignedMessage",
+                "Unauthorized sender signing key": "UnknownSigningKey",
+                "Unauthorized signing key": "InvalidSignature",
+              } as const;
+
+              const error = Object.entries(errors).find(
+                ([reason]) => reason === failure.reason
+              )?.[1];
+
+              if (error !== undefined) {
+                return new MailboxClientError({
+                  error,
                   reason: failure.reason,
-                })
-              : clientError(failure)
-          )
+                });
+              }
+            }
+
+            return clientError(failure);
+          })
         ),
         poll,
         putDidDocument: Effect.fn("RatKingMailbox.putDidDocument")((document) =>

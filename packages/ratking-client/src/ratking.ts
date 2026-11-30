@@ -365,6 +365,7 @@ export interface Peeked {
   readonly encrypted: boolean;
   readonly received: Inbound | InboundRecord;
   readonly redelivered: boolean;
+  readonly invalidSignature?: true;
   readonly seq: number;
   readonly state: string;
 }
@@ -4278,6 +4279,95 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         serviceDid: settings.serviceDid,
       });
 
+      const unverifiedDelivery = (
+        event: Defs.MessageEventValue,
+        meta: MessageMeta,
+        invalidSignature: boolean
+      ) => {
+        const { message } = event.receipt;
+
+        const item: Peeked = {
+          encrypted: true,
+          received: {
+            body: "",
+            cc: false,
+            did: message.senderDid,
+            from: message.senderDid,
+            id: message.messageId,
+            kind: "message",
+            label: Option.none(),
+            replyTo: Option.none(),
+            summary: Option.none(),
+            verified: false,
+          },
+          redelivered: meta.redelivered,
+          seq: meta.seq,
+          state: meta.redelivered ? "delivered" : "accepted",
+        };
+
+        if (invalidSignature) {
+          Object.assign(item, { invalidSignature: true });
+        }
+
+        return deliver(
+          item,
+          meta.ackOutcome.pipe(
+            Effect.mapError(unreachable),
+            Effect.flatMap((outcome) =>
+              outcome === "delegated"
+                ? refused("NotAttempted")(
+                    "Delegated mail cannot be acknowledged by this reader"
+                  )
+                : Effect.void
+            )
+          )
+        ).pipe(
+          Effect.mapError(
+            (failure) => new MailboxClientError({ reason: failure.reason })
+          )
+        );
+      };
+
+      const relayRecovery: Pick<ConsumeOptions, "onUnverified" | "unopenable"> =
+        {};
+
+      if (relay) {
+        Object.assign(relayRecovery, {
+          onUnverified: (event: Defs.MessageEventValue, meta: MessageMeta) =>
+            unverifiedDelivery(event, meta, false),
+          unopenable: (
+            event: Defs.MessageEventValue,
+            error: MailboxClientError
+          ) =>
+            error.error === "UnknownSigningKey"
+              ? client
+                  .refresh(
+                    event.receipt.via?.deskDid ?? event.envelope.aad.senderDid
+                  )
+                  .pipe(
+                    Effect.catchIf(
+                      absent,
+                      () =>
+                        new MailboxClientError({
+                          error: "UnknownSender",
+                          reason: "Sender is not in the mailbox directory",
+                        })
+                    ),
+                    Effect.andThen(client.open(event.envelope, event.receipt)),
+                    Effect.catchIf(
+                      (failure) => failure.error === "UnknownSigningKey",
+                      () =>
+                        new MailboxClientError({
+                          error: "InvalidSignature",
+                          reason: "Unauthorized sender signing key",
+                        })
+                    ),
+                    Effect.map(Option.some)
+                  )
+              : Effect.fail(error),
+        } satisfies typeof relayRecovery);
+      }
+
       return yield* client.consume(
         (message, meta) =>
           Effect.gen(function* followDelivery() {
@@ -4333,53 +4423,16 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           idlePollInterval: "30 seconds",
           leaseName: own.name,
           onDrained: () => options.ready,
-          onInvalidSignature: (event, meta) => {
-            if (!relay) {
-              return Effect.fail(
-                new MailboxClientError({
-                  error: "InvalidSignature",
-                  reason: "Invalid application signature",
-                })
-              );
-            }
-
-            const { message } = event.receipt;
-
-            return deliver(
-              {
-                encrypted: true,
-                received: {
-                  body: "",
-                  cc: false,
-                  did: message.senderDid,
-                  from: message.senderDid,
-                  id: message.messageId,
-                  kind: "message",
-                  label: Option.none(),
-                  replyTo: Option.none(),
-                  summary: Option.none(),
-                  verified: false,
-                },
-                redelivered: meta.redelivered,
-                seq: meta.seq,
-                state: meta.redelivered ? "delivered" : "accepted",
-              },
-              meta.ackOutcome.pipe(
-                Effect.mapError(unreachable),
-                Effect.flatMap((outcome) =>
-                  outcome === "delegated"
-                    ? refused("NotAttempted")(
-                        "Delegated mail cannot be acknowledged by this reader"
-                      )
-                    : Effect.void
-                )
-              )
-            ).pipe(
-              Effect.mapError(
-                (failure) => new MailboxClientError({ reason: failure.reason })
-              )
-            );
-          },
+          onInvalidSignature: (event, meta) =>
+            relay
+              ? unverifiedDelivery(event, meta, true)
+              : Effect.fail(
+                  new MailboxClientError({
+                    error: "InvalidSignature",
+                    reason: "Invalid application signature",
+                  })
+                ),
+          ...relayRecovery,
           onRetry: () => options.retrying,
           renders: relay ? [...RENDERS, T3_RELAY_RENDER] : RENDERS,
         }
