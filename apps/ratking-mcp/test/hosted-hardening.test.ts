@@ -140,7 +140,11 @@ it.live(
 
       expect(yield* textOf(wrong)).toContain("wrong, used or expired");
 
-      const code = yield* server.grants.state.mintConsentCode("tester", 600);
+      const code = yield* server.grants.state.mintConsentCode(
+        "tester",
+        600,
+        PRE_CLIENT
+      );
 
       const approved = yield* submit(server.origin, request, code);
 
@@ -183,10 +187,14 @@ it.live(
     Effect.gen(function* voiding() {
       const server = yield* hosted([], {
         ...preregistered,
-        consentAttemptsPerMinute: CONSENT_ATTEMPTS + 2,
+        consentAttemptsPerMinute: CONSENT_ATTEMPTS + 1,
       });
 
-      const code = yield* server.grants.state.mintConsentCode("tester", 600);
+      const code = yield* server.grants.state.mintConsentCode(
+        "tester",
+        600,
+        PRE_CLIENT
+      );
 
       const attacked = requestOf(
         yield* textOf(yield* startAuthorization(server.origin))
@@ -216,7 +224,11 @@ it.live(
         true
       );
 
-      const limited = yield* submit(server.origin, fresh, "AGAIN");
+      const third = requestOf(
+        yield* textOf(yield* startAuthorization(server.origin))
+      );
+
+      const limited = yield* submit(server.origin, third, "AGAIN");
 
       expect(limited.status).toBe(429);
       expect(Number(limited.headers.get("retry-after"))).toBeGreaterThan(0);
@@ -232,11 +244,15 @@ it.live.prop(
     Effect.gen(function* race() {
       const server = yield* hosted([]);
 
-      const code = yield* server.grants.state.mintConsentCode("tester", 600);
+      const code = yield* server.grants.state.mintConsentCode(
+        "tester",
+        600,
+        PRE_CLIENT
+      );
 
       const exits = yield* Effect.all(
         Array.from({ length: racers }, () =>
-          Effect.exit(server.grants.redeemConsentCode(code))
+          Effect.exit(server.grants.redeemConsentCode(code, PRE_CLIENT))
         ),
         { concurrency: "unbounded" }
       );
@@ -492,6 +508,7 @@ it.live.prop(
 
       const status = {
         AllowFunnel: served === "public" ? { [key]: true } : {},
+        TCP: { "8443": { HTTPS: true } },
         Web:
           served === "unmapped"
             ? {}

@@ -16,7 +16,8 @@
     "@modelcontextprotocol/sdk": "1.29.0",
     "@rat-king/ratking-client": "workspace:*",
     "effect": "4.1.4",
-    "express": "5.2.1"
+    "express": "5.2.1",
+    "express-rate-limit": "8.7.0"
   },
   "devDependencies": {
     "@effect/vitest": "4.1.4",

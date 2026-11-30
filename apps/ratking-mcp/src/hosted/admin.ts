@@ -3,6 +3,7 @@ import { Clock, DateTime, Effect, FileSystem, Option } from "effect";
 import type { HostedConfig } from "./config.ts";
 import { checkPublicUrl } from "./config.ts";
 import {
+  ClientRecord,
   GrantRefused,
   idRef,
   PROBE_CLIENT_ID,
@@ -61,15 +62,111 @@ export const requireServiceUser = Effect.fn("RatkingMcp.requireServiceUser")(
   }
 );
 
+const writeSecretFile = (file: string, value: string) =>
+  FileSystem.FileSystem.use((fs) =>
+    fs.writeFileString(file, `${value}\n`, { flag: "wx", mode: 0o600 })
+  ).pipe(
+    Effect.mapError(() =>
+      adminRefused(
+        "Cannot create the output file. It must not exist yet, and its directory must be writable."
+      )
+    )
+  );
+
+export const knownClient = Effect.fn("RatkingMcp.knownClient")(
+  function* knownClient(config: HostedConfig, clientId: string) {
+    if (
+      (config.preregisteredClients ?? []).some(
+        (client) => client.client_id === clientId
+      )
+    ) {
+      return clientId;
+    }
+
+    const state = yield* store(config.stateDirectory);
+
+    const found = yield* state.readJson(
+      ClientRecord,
+      state.files.client(clientId)
+    );
+
+    if (Option.isNone(found)) {
+      return yield* adminRefused(
+        "No registered or preregistered client has that id. List them with the clients command."
+      );
+    }
+
+    return clientId;
+  }
+);
+
 export const consentCode = Effect.fn("RatkingMcp.consentCode")(
   function* consentCode(
     config: HostedConfig,
-    identity: string,
-    minutes: number
+    input: {
+      readonly clientId: string;
+      readonly codeFile: string;
+      readonly identity: string;
+      readonly minutes: number;
+    }
   ) {
+    yield* knownClient(config, input.clientId);
+
     const state = yield* store(config.stateDirectory);
 
-    return yield* state.mintConsentCode(identity, minutes * 60);
+    const code = yield* state.mintConsentCode(
+      input.identity,
+      input.minutes * 60,
+      input.clientId
+    );
+
+    yield* writeSecretFile(input.codeFile, code).pipe(
+      Effect.tapError(() => state.remove(state.files.consent(code)))
+    );
+
+    return { codeFile: input.codeFile };
+  }
+);
+
+export const listClients = Effect.fn("RatkingMcp.listClients")(
+  function* listClients(config: HostedConfig) {
+    const state = yield* store(config.stateDirectory);
+
+    const files = yield* state.list(state.files.clientsDirectory);
+
+    const registered = yield* Effect.all(
+      files.map((file) =>
+        state
+          .readJson(ClientRecord, file)
+          .pipe(Effect.orElseSucceed(() => Option.none()))
+      )
+    );
+
+    return [
+      ...(config.preregisteredClients ?? []).map((client) => ({
+        clientId: client.client_id,
+        clientName: client.client_name ?? null,
+        clientRef: idRef(client.client_id),
+        redirectUris: [...client.redirect_uris],
+        registeredAt: null,
+        source: "preregistered",
+      })),
+      ...registered
+        .flatMap((found) => Option.toArray(found))
+        .map((client) => ({
+          clientId: client.client_id,
+          clientName: client.client_name ?? null,
+          clientRef: idRef(client.client_id),
+          redirectUris: [...client.redirect_uris],
+          registeredAt:
+            client.client_id_issued_at === undefined
+              ? null
+              : DateTime.formatIso(
+                  DateTime.makeUnsafe(client.client_id_issued_at * 1000)
+                ),
+          source: "dynamic",
+        })),
+    ];
   }
 );
 
@@ -80,8 +177,6 @@ export const probeGrant = Effect.fn("RatkingMcp.probeGrant")(
     days: number,
     tokenFile: string
   ) {
-    const fs = yield* FileSystem.FileSystem;
-
     const state = yield* store(config.stateDirectory);
 
     const resource = yield* resourceOf(config);
@@ -103,20 +198,11 @@ export const probeGrant = Effect.fn("RatkingMcp.probeGrant")(
       scope: PROBE_SCOPE,
     };
 
-    yield* fs
-      .writeFileString(tokenFile, `${refreshToken}\n`, {
-        flag: "wx",
-        mode: 0o600,
-      })
-      .pipe(
-        Effect.mapError(() =>
-          adminRefused(
-            "Cannot create the token file. It must not exist yet, and its directory must be writable."
-          )
-        )
-      );
-
     yield* state.writeJson(state.files.grant(grantId), record);
+
+    yield* writeSecretFile(tokenFile, refreshToken).pipe(
+      Effect.tapError(() => state.revokeGrant(grantId))
+    );
 
     return { grantId, tokenFile };
   }

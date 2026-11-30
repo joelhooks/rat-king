@@ -58,6 +58,7 @@ const grantsFor = (stateDirectory: string, identity: string, seconds = 60) =>
       grantsLayer({
         accessTokenSeconds: seconds,
         identity,
+        maxClients: 200,
         preregistered: [],
         redirectUriAllowlist: [REDIRECT],
         refreshTokenSeconds: 3600,
@@ -284,7 +285,11 @@ it.live.prop(
         yield* register(server.origin, REDIRECT)
       );
 
-      const consent = yield* server.grants.state.mintConsentCode("tester", 600);
+      const consent = yield* server.grants.state.mintConsentCode(
+        "tester",
+        600,
+        registered.client_id
+      );
 
       const { code, state } = yield* authorizationCode(
         server.origin,
@@ -447,7 +452,11 @@ it.effect.prop(
         scope: FULL_SCOPE,
       });
 
-      const consent = yield* grants.state.mintConsentCode("tester", seconds);
+      const consent = yield* grants.state.mintConsentCode(
+        "tester",
+        seconds,
+        "client"
+      );
 
       const authorization = yield* grants.issueCode({
         challenge: "challenge",
@@ -457,7 +466,7 @@ it.effect.prop(
         resource: RESOURCE,
       });
 
-      yield* grants.checkConsentCode(consent);
+      yield* grants.checkConsentCode(consent, "client");
 
       yield* grants.pendingCode("client", authorization);
 
@@ -476,7 +485,7 @@ it.effect.prop(
       ).toEqual(["invalid_grant"]);
 
       expect(
-        refusal(yield* Effect.exit(grants.redeemConsentCode(consent)))
+        refusal(yield* Effect.exit(grants.redeemConsentCode(consent, "client")))
       ).toEqual(["access_denied"]);
 
       expect(
@@ -530,10 +539,10 @@ it.effect.prop(
         )
       ).toEqual(["invalid_grant"]);
 
-      const code = yield* mine.state.mintConsentCode(owner, 600);
+      const code = yield* mine.state.mintConsentCode(owner, 600, "client");
 
       expect(
-        refusal(yield* Effect.exit(theirs.redeemConsentCode(code)))
+        refusal(yield* Effect.exit(theirs.redeemConsentCode(code, "client")))
       ).toEqual(["access_denied"]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 10 } }
@@ -645,7 +654,7 @@ it.live(
       const passed = yield* probe({ refreshToken, url: server.origin.href });
 
       expect(passed.ok).toBe(true);
-      expect(passed.pending).toBe(0);
+      expect(passed.name).toBe("tester");
       expect(server.sessions.sessions.size).toBe(0);
 
       const access = yield* bodyOf(
@@ -685,7 +694,7 @@ it.live(
         })
       );
 
-      expect(sent).toContain("may only call pending and whoami");
+      expect(sent).toContain("may only call whoami");
 
       const resourceLines = server.lines.filter((line) =>
         line.includes('"event":"resource"')

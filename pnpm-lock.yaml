@@ -403,6 +403,9 @@ importers:
       express:
         specifier: 5.2.1
         version: 5.2.1
+      express-rate-limit:
+        specifier: 8.7.0
+        version: 8.7.0(express@5.2.1)
     devDependencies:
       '@effect/vitest':
         specifier: 4.1.4

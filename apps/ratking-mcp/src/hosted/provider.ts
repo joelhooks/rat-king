@@ -113,6 +113,7 @@ export const redirectPage = (location: string) => `<!doctype html>
 </html>`;
 
 export const consentPage = (input: {
+  readonly clientId: string;
   readonly clientName: string;
   readonly error?: string;
   readonly identity: string;
@@ -123,7 +124,13 @@ export const consentPage = (input: {
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Rat King: approve connector</title></head>
 <body style="${PAGE_STYLE}">
 <h1>Approve a Rat King connector</h1>
-<p><strong>${escape(input.clientName)}</strong> (returning to <code>${escape(input.redirectHost)}</code>) wants to read and send Rat King mail as <strong>${escape(input.identity)}</strong>.</p>
+<p>A client wants to read and send Rat King mail as <strong>${escape(input.identity)}</strong>.</p>
+<dl>
+<dt>Client id</dt><dd><code>${escape(input.clientId)}</code></dd>
+<dt>Returns to</dt><dd><code>${escape(input.redirectHost)}</code></dd>
+<dt>Name (supplied by the client, unverified)</dt><dd>${escape(input.clientName)}</dd>
+</dl>
+<p>Approve only if the client id matches the one the desk named when it sent your code. The code works only for that client.</p>
 <p>Enter the one-time code the desk sent you over Rat King. Five wrong codes void this approval request; start again from your client after that.</p>
 ${input.error === undefined ? "" : `<p role="alert" style="color:#b00020">${escape(input.error)}</p>`}
 <form method="post" action="/consent">
@@ -253,6 +260,7 @@ export const oauthProvider = (grants: GrantsService, log: CallLog) => {
       .type("html")
       .send(
         consentPage({
+          clientId: client.client_id,
           clientName: client.client_name ?? client.client_id,
           identity: grants.identity,
           redirectHost: new URL(params.redirectUri).host,
@@ -276,6 +284,7 @@ export const oauthProvider = (grants: GrantsService, log: CallLog) => {
     return found.failures >= CONSENT_ATTEMPTS
       ? ({ kind: "voided" } as const)
       : ({
+          clientId: found.clientId,
           clientName: found.clientName,
           kind: "retry",
           reason,
@@ -296,7 +305,7 @@ export const oauthProvider = (grants: GrantsService, log: CallLog) => {
     }
 
     const checked = await Effect.runPromiseExit(
-      grants.checkConsentCode(input.code)
+      grants.checkConsentCode(input.code, found.clientId)
     );
 
     if (Exit.isFailure(checked)) {
@@ -330,7 +339,7 @@ export const oauthProvider = (grants: GrantsService, log: CallLog) => {
     const page = redirectPage(target.href);
 
     const redeemed = await Effect.runPromiseExit(
-      grants.redeemConsentCode(input.code)
+      grants.redeemConsentCode(input.code, found.clientId)
     );
 
     if (Exit.isFailure(redeemed)) {
@@ -427,5 +436,7 @@ export const oauthProvider = (grants: GrantsService, log: CallLog) => {
     },
   };
 
-  return { consent, provider, prune };
+  const clientOf = (request: string) => pending.get(request)?.clientId;
+
+  return { clientOf, consent, provider, prune };
 };

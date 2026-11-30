@@ -64,11 +64,20 @@ it.live.prop(
 
       const server = yield* hosted(mails);
 
-      const code = yield* server.grants.state.mintConsentCode("tester", 600);
+      const minted: string[] = [];
 
       const provider = new MemoryProvider();
 
-      const consent = yield* authorize(server.resourceUrl, provider, code);
+      const consent = yield* authorize(
+        server.resourceUrl,
+        provider,
+        (clientId) =>
+          server.grants.state
+            .mintConsentCode("tester", 600, clientId)
+            .pipe(Effect.tap((code) => Effect.sync(() => minted.push(code))))
+      );
+
+      const code = minted[0] ?? "missing";
 
       expect(new URL(consent.location).origin).toBe("http://127.0.0.1:9");
 
@@ -176,11 +185,11 @@ it.live(
     Effect.gen(function* parity() {
       const server = yield* hosted([]);
 
-      const code = yield* server.grants.state.mintConsentCode("tester", 600);
-
       const provider = new MemoryProvider();
 
-      yield* authorize(server.resourceUrl, provider, code);
+      yield* authorize(server.resourceUrl, provider, (clientId) =>
+        server.grants.state.mintConsentCode("tester", 600, clientId)
+      );
 
       const client = yield* connected(server.resourceUrl, provider);
 

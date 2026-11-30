@@ -1,15 +1,32 @@
 import { Effect, Option, Schema, Stream } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-const Handler = Schema.Struct({ Proxy: Schema.optionalKey(Schema.String) });
+const Handler = Schema.Struct({
+  Path: Schema.optionalKey(Schema.String),
+  Proxy: Schema.optionalKey(Schema.String),
+  Text: Schema.optionalKey(Schema.String),
+});
 
-const WebEntry = Schema.Struct({
+const WebServer = Schema.Struct({
   Handlers: Schema.optionalKey(Schema.Record(Schema.String, Handler)),
 });
 
-const ServeStatus = Schema.Struct({
+const TcpPort = Schema.Struct({
+  HTTP: Schema.optionalKey(Schema.Boolean),
+  HTTPS: Schema.optionalKey(Schema.Boolean),
+  TCPForward: Schema.optionalKey(Schema.String),
+  TerminateTLS: Schema.optionalKey(Schema.String),
+});
+
+const ServeLayer = Schema.Struct({
   AllowFunnel: Schema.optionalKey(Schema.Record(Schema.String, Schema.Boolean)),
-  Web: Schema.optionalKey(Schema.Record(Schema.String, WebEntry)),
+  TCP: Schema.optionalKey(Schema.Record(Schema.String, TcpPort)),
+  Web: Schema.optionalKey(Schema.Record(Schema.String, WebServer)),
+});
+
+export const ServeStatus = Schema.Struct({
+  ...ServeLayer.fields,
+  Foreground: Schema.optionalKey(Schema.Record(Schema.String, ServeLayer)),
 });
 
 export interface Exposure {
@@ -17,8 +34,11 @@ export interface Exposure {
   readonly paths: readonly string[];
 }
 
+const portOf = (publicUrl: URL) =>
+  publicUrl.port === "" ? "443" : publicUrl.port;
+
 export const serveKey = (publicUrl: URL) =>
-  `${publicUrl.hostname}:${publicUrl.port === "" ? "443" : publicUrl.port}`;
+  `${publicUrl.hostname}:${portOf(publicUrl)}`;
 
 export const exposureOf = (
   status: typeof ServeStatus.Type,
@@ -26,17 +46,36 @@ export const exposureOf = (
 ): Exposure => {
   const key = serveKey(publicUrl);
 
-  const web = status.Web?.[key];
+  const port = portOf(publicUrl);
 
-  if (web === undefined) {
+  const layers = [status, ...Object.values(status.Foreground ?? {})];
+
+  const handlers = layers.flatMap((layer) =>
+    Object.keys(layer.Web?.[key]?.Handlers ?? {})
+  );
+
+  const https = layers.some((layer) => layer.TCP?.[port]?.HTTPS === true);
+
+  if (!https || handlers.length === 0) {
     return { exposure: "unmapped", paths: [] };
   }
 
   return {
-    exposure: status.AllowFunnel?.[key] === true ? "public" : "tailnet",
-    paths: Object.keys(web.Handlers ?? {}).toSorted(),
+    exposure: layers.some((layer) => layer.AllowFunnel?.[key] === true)
+      ? "public"
+      : "tailnet",
+    paths: [...new Set(handlers)].toSorted(),
   };
 };
+
+export const decodeServeStatus = (text: string, publicUrl: URL): Exposure =>
+  Option.match(
+    Schema.decodeUnknownOption(Schema.fromJsonString(ServeStatus))(text),
+    {
+      onNone: () => ({ exposure: "unknown", paths: [] }),
+      onSome: (status) => exposureOf(status, publicUrl),
+    }
+  );
 
 const unknown: Exposure = { exposure: "unknown", paths: [] };
 
@@ -57,18 +96,12 @@ export const readExposure = (tailscale: string, publicUrl: URL) =>
       { concurrency: "unbounded" }
     );
 
-    if (Number(result.code) !== 0) {
-      return unknown;
-    }
-
-    const status = Schema.decodeUnknownOption(
-      Schema.fromJsonString(ServeStatus)
-    )(Buffer.concat(result.stdout).toString("utf-8"));
-
-    return Option.match(status, {
-      onNone: () => unknown,
-      onSome: (decoded) => exposureOf(decoded, publicUrl),
-    });
+    return Number(result.code) === 0
+      ? decodeServeStatus(
+          Buffer.concat(result.stdout).toString("utf-8"),
+          publicUrl
+        )
+      : unknown;
   }).pipe(
     Effect.scoped,
     Effect.timeout("10 seconds"),

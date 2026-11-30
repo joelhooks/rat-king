@@ -61,9 +61,12 @@ export const ClientRecord = Schema.Struct({
 export type ClientRecord = typeof ClientRecord.Type;
 
 const ConsentRecord = Schema.Struct({
+  clientId: Schema.String,
   expiresAt: Schema.Finite,
   identity: Schema.String,
 });
+
+const Tombstone = Schema.Struct({ revokedAt: Schema.Finite });
 
 const AccessPayload = Schema.Struct({
   c: Schema.String,
@@ -139,13 +142,19 @@ interface PendingCode {
 export interface GrantOptions {
   readonly accessTokenSeconds: number;
   readonly identity: string;
+  readonly maxClients: number;
   readonly preregistered: readonly ClientRecord[];
   readonly redirectUriAllowlist: readonly string[];
+  readonly refreshAbsoluteSeconds?: number | undefined;
   readonly refreshTokenSeconds: number;
   readonly resource: string;
   readonly signingKey: Redacted.Redacted;
   readonly stateDirectory: string;
 }
+
+export const UNUSED_CLIENT_SECONDS = 24 * 3600;
+
+const LEFTOVER_SECONDS = 3600;
 
 const CODE_SECONDS = 60;
 
@@ -165,6 +174,7 @@ const probeClient: ClientRecord = {
 
 const layout = (path: Path.Path, root: string) => ({
   client: (id: string) => path.join(root, "clients", `${sha256(id)}.json`),
+  clientsDirectory: path.join(root, "clients"),
   consent: (code: string) =>
     path.join(root, "consent", `${sha256(code.trim().toUpperCase())}.json`),
   consentDirectory: path.join(root, "consent"),
@@ -174,6 +184,7 @@ const layout = (path: Path.Path, root: string) => ({
   grant: (id: string) => path.join(root, "grants", `${id}.json`),
   grantsDirectory: path.join(root, "grants"),
   revoked: (id: string) => path.join(root, "revoked", id),
+  revokedDirectory: path.join(root, "revoked"),
 });
 
 const GRANT_ID = /^[A-Za-z0-9_-]{16,64}$/u;
@@ -265,7 +276,11 @@ export const store = Effect.fn("RatkingMcp.grantStore")(function* store(
   );
 
   const mintConsentCode = Effect.fn("RatkingMcp.mintConsentCode")(
-    function* mintConsentCode(identity: string, seconds: number) {
+    function* mintConsentCode(
+      identity: string,
+      seconds: number,
+      clientId: string
+    ) {
       const now = yield* Clock.currentTimeMillis;
 
       const code = [...randomBytes(12)]
@@ -273,6 +288,7 @@ export const store = Effect.fn("RatkingMcp.grantStore")(function* store(
         .join("");
 
       yield* writeJson(files.consent(code), {
+        clientId,
         expiresAt: now + seconds * 1000,
         identity,
       });
@@ -290,12 +306,31 @@ export const store = Effect.fn("RatkingMcp.grantStore")(function* store(
     );
   };
 
+  const list = (directory: string) =>
+    fs.readDirectory(directory).pipe(
+      Effect.map((names) => names.map((name) => path.join(directory, name))),
+      Effect.mapError(failed("Cannot list grant state"))
+    );
+
+  const modifiedAt = (file: string) =>
+    fs.stat(file).pipe(
+      Effect.map((info) =>
+        Option.match(info.mtime, {
+          onNone: () => 0,
+          onSome: (date) => date.getTime(),
+        })
+      ),
+      Effect.orElseSucceed(() => 0)
+    );
+
   return {
     claim,
     files,
     grant,
     grants,
+    list,
     mintConsentCode,
+    modifiedAt,
     readJson,
     remove,
     revokeGrant,
@@ -359,16 +394,35 @@ const makeGrants = Effect.fn("RatkingMcp.makeGrants")(function* makeGrants(
         return yield* refuse("invalid_client_metadata", "Reserved client id");
       }
 
-      if (client.token_endpoint_auth_method !== "none") {
+      const method = client.token_endpoint_auth_method ?? "none";
+
+      if (method !== "none") {
         return yield* refuse(
           "invalid_client_metadata",
           "Only public clients using PKCE may register; set token_endpoint_auth_method to none"
         );
       }
 
-      yield* state.writeJson(state.files.client(client.client_id), client);
+      const registered = yield* state.list(state.files.clientsDirectory);
 
-      return client;
+      if (registered.length >= options.maxClients) {
+        return yield* refuse(
+          "invalid_client_metadata",
+          "Registration is full; try again later"
+        );
+      }
+
+      const now = yield* Clock.currentTimeMillis;
+
+      const record: ClientRecord = {
+        ...client,
+        client_id_issued_at: Math.floor(now / 1000),
+        token_endpoint_auth_method: "none",
+      };
+
+      yield* state.writeJson(state.files.client(record.client_id), record);
+
+      return record;
     }
   );
 
@@ -377,24 +431,28 @@ const makeGrants = Effect.fn("RatkingMcp.makeGrants")(function* makeGrants(
     "That code is wrong, used or expired."
   );
 
-  const liveConsent = (record: Option.Option<typeof ConsentRecord.Type>) =>
+  const liveConsent = (
+    record: Option.Option<typeof ConsentRecord.Type>,
+    clientId: string
+  ) =>
     Clock.currentTimeMillis.pipe(
       Effect.flatMap((now) =>
         Option.isNone(record) ||
         record.value.expiresAt < now ||
-        record.value.identity !== options.identity
+        record.value.identity !== options.identity ||
+        record.value.clientId !== clientId
           ? Effect.fail(consentRefused)
           : Effect.succeed(record.value.identity)
       )
     );
 
-  const checkConsentCode = (code: string) =>
+  const checkConsentCode = (code: string, clientId: string) =>
     state
       .readJson(ConsentRecord, state.files.consent(code))
-      .pipe(Effect.flatMap(liveConsent));
+      .pipe(Effect.flatMap((record) => liveConsent(record, clientId)));
 
   const redeemConsentCode = Effect.fn("RatkingMcp.redeemConsentCode")(
-    function* redeemConsentCode(code: string) {
+    function* redeemConsentCode(code: string, clientId: string) {
       const claimed = yield* state.claim(state.files.consent(code));
 
       if (Option.isNone(claimed)) {
@@ -405,21 +463,114 @@ const makeGrants = Effect.fn("RatkingMcp.makeGrants")(function* makeGrants(
 
       yield* state.remove(claimed.value);
 
-      return yield* liveConsent(found);
+      return yield* liveConsent(found, clientId);
     }
   );
 
-  const prune = Clock.currentTimeMillis.pipe(
-    Effect.map((now) => {
-      for (const [code, found] of codes) {
-        if (found.expiresAt < now) {
-          codes.delete(code);
-        }
-      }
+  const tombstoneMs =
+    Math.max(
+      options.refreshTokenSeconds,
+      options.refreshAbsoluteSeconds ?? 0,
+      options.accessTokenSeconds
+    ) * 1000;
 
-      return codes.size;
-    })
-  );
+  const prune = Effect.gen(function* prune() {
+    const now = yield* Clock.currentTimeMillis;
+
+    for (const [code, found] of codes) {
+      if (found.expiresAt < now) {
+        codes.delete(code);
+      }
+    }
+
+    const removed = { clients: 0, consent: 0, grants: 0, tombstones: 0 };
+
+    const leftover = (file: string) =>
+      state
+        .modifiedAt(file)
+        .pipe(
+          Effect.map(
+            (modified) =>
+              !file.endsWith(".json") &&
+              modified < now - LEFTOVER_SECONDS * 1000
+          )
+        );
+
+    for (const file of yield* state.list(state.files.consentDirectory)) {
+      const record = file.endsWith(".json")
+        ? yield* state
+            .readJson(ConsentRecord, file)
+            .pipe(Effect.orElseSucceed(() => Option.none()))
+        : Option.none();
+
+      const expired = Option.match(record, {
+        onNone: () => file.endsWith(".json"),
+        onSome: (found) => found.expiresAt < now,
+      });
+
+      if (expired || (yield* leftover(file))) {
+        yield* state.remove(file);
+
+        removed.consent += 1;
+      }
+    }
+
+    const live = new Set<string>();
+
+    for (const file of yield* state.list(state.files.grantsDirectory)) {
+      const record = file.endsWith(".json")
+        ? yield* state
+            .readJson(GrantRecord, file)
+            .pipe(Effect.orElseSucceed(() => Option.none()))
+        : Option.none();
+
+      if (Option.isSome(record) && record.value.refreshExpiresAt < now) {
+        yield* state.remove(file);
+
+        removed.grants += 1;
+      } else if (Option.isSome(record)) {
+        live.add(record.value.clientId);
+      } else if (yield* leftover(file)) {
+        yield* state.remove(file);
+      }
+    }
+
+    for (const file of yield* state.list(state.files.clientsDirectory)) {
+      const record = file.endsWith(".json")
+        ? yield* state
+            .readJson(ClientRecord, file)
+            .pipe(Effect.orElseSucceed(() => Option.none()))
+        : Option.none();
+
+      const unused = Option.match(record, {
+        onNone: () => false,
+        onSome: (client) =>
+          !live.has(client.client_id) &&
+          (client.client_id_issued_at ?? 0) * 1000 <
+            now - UNUSED_CLIENT_SECONDS * 1000,
+      });
+
+      if (unused || (yield* leftover(file))) {
+        yield* state.remove(file);
+
+        removed.clients += 1;
+      }
+    }
+
+    for (const file of yield* state.list(state.files.revokedDirectory)) {
+      const record = yield* state
+        .readJson(Tombstone, file)
+        .pipe(Effect.orElseSucceed(() => Option.none()));
+
+      if (Option.isSome(record) && record.value.revokedAt < now - tombstoneMs) {
+        yield* state.remove(file);
+
+        removed.tombstones += 1;
+      }
+    }
+
+    return { ...removed, codes: codes.size };
+  });
 
   const issueCode = Effect.fn("RatkingMcp.issueCode")(function* issueCode(
     pending: Omit<PendingCode, "expiresAt">
@@ -438,6 +589,11 @@ const makeGrants = Effect.fn("RatkingMcp.makeGrants")(function* makeGrants(
       codes.delete(code);
     });
 
+  const foreignCode = refuse(
+    "invalid_grant",
+    "Unknown, expired, used or foreign authorization code"
+  );
+
   const pendingCode = (clientId: string, code: string) =>
     Clock.currentTimeMillis.pipe(
       Effect.flatMap((now) => {
@@ -446,13 +602,27 @@ const makeGrants = Effect.fn("RatkingMcp.makeGrants")(function* makeGrants(
         return found === undefined ||
           found.clientId !== clientId ||
           found.expiresAt < now
-          ? Effect.fail(
-              refuse(
-                "invalid_grant",
-                "Unknown, expired or foreign authorization code"
-              )
-            )
+          ? Effect.fail(foreignCode)
           : Effect.succeed(found);
+      })
+    );
+
+  const takeCode = (clientId: string, code: string) =>
+    Clock.currentTimeMillis.pipe(
+      Effect.flatMap((now) => {
+        const found = codes.get(code);
+
+        if (
+          found === undefined ||
+          found.clientId !== clientId ||
+          found.expiresAt < now
+        ) {
+          return Effect.fail(foreignCode);
+        }
+
+        codes.delete(code);
+
+        return Effect.succeed(found);
       })
     );
 
@@ -535,9 +705,7 @@ const makeGrants = Effect.fn("RatkingMcp.makeGrants")(function* makeGrants(
       readonly redirectUri: string | undefined;
       readonly resource: string | undefined;
     }) {
-      const found = yield* pendingCode(input.clientId, input.code);
-
-      codes.delete(input.code);
+      const found = yield* takeCode(input.clientId, input.code);
 
       if (
         input.redirectUri !== undefined &&
@@ -638,6 +806,16 @@ const makeGrants = Effect.fn("RatkingMcp.makeGrants")(function* makeGrants(
       return yield* refuse("invalid_grant", "Refresh token expired");
     }
 
+    if (
+      options.refreshAbsoluteSeconds !== undefined &&
+      record.issuedAt + options.refreshAbsoluteSeconds * 1000 < now
+    ) {
+      return yield* refuse(
+        "invalid_grant",
+        "The grant reached its absolute lifetime; sign in again"
+      );
+    }
+
     if (record.identity !== options.identity) {
       return yield* refuse("invalid_grant", "Grant is for another identity");
     }
@@ -660,6 +838,7 @@ const makeGrants = Effect.fn("RatkingMcp.makeGrants")(function* makeGrants(
         record.refreshHash,
         ...(record.previousHashes ?? []),
       ].slice(0, PREVIOUS_HASH_LIMIT),
+      refreshExpiresAt: now + options.refreshTokenSeconds * 1000,
       refreshHash: sha256(rotated),
       rotatedAt: now,
     };

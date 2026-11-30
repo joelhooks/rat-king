@@ -22,6 +22,7 @@ import {
   socketLayer,
 } from "../../ratking-cli/test/fixture.ts";
 import type { HostedConfig } from "../src/hosted/config.ts";
+import type { GrantRefused } from "../src/hosted/grants.ts";
 import { serveHosted } from "../src/hosted/main.ts";
 import { bridgeTransport } from "../src/hosted/transport.ts";
 import { PUBLIC_CLIENT_GRANTS } from "../src/hosted/wire.ts";
@@ -245,7 +246,7 @@ export const bearerClient = (resource: URL, accessToken: string) =>
 export const authorize = Effect.fn("Test.authorize")(function* authorize(
   resource: URL,
   provider: MemoryProvider,
-  consentCode: string
+  mint: (clientId: string) => Effect.Effect<string, GrantRefused>
 ) {
   const transport = new StreamableHTTPClientTransport(resource, {
     authProvider: provider,
@@ -266,6 +267,10 @@ export const authorize = Effect.fn("Test.authorize")(function* authorize(
       new Error("Expected the server to demand authorization")
     );
   }
+
+  const clientId = provider.information?.client_id ?? "";
+
+  const consentCode = yield* mint(clientId);
 
   const response = yield* approve(provider.authorizationUrl, consentCode);
 

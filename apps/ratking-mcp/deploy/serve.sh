@@ -3,6 +3,10 @@ set -euo pipefail
 
 readonly HTTPS_PORT=8443
 
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+node=${RATKING_MCP_NODE:-/opt/ratking-mcp/node}
+
 readonly PATHS=(
   /mcp
   /.well-known/oauth-protected-resource/mcp
@@ -58,13 +62,4 @@ for path in "${PATHS[@]}"; do
   fi
 done
 
-tailscale serve status --json |
-  jq -c --arg port "$HTTPS_PORT" '
-    (.Web // {} | to_entries | map(select(.key | endswith(":" + $port))) | first) as $web
-    | {
-        event: "serve",
-        exposure: (if $web == null then "unmapped"
-          elif (.AllowFunnel // {})[$web.key] == true then "public"
-          else "tailnet" end),
-        paths: (($web.value.Handlers // {}) | keys)
-      }'
+"$node" "$here/../bin/ratking-mcp-exposure.ts" --config "$config"

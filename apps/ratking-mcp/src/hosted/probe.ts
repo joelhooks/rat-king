@@ -37,7 +37,7 @@ const json = async (response: Response) => {
   return parsed;
 };
 
-const Pending = Schema.Struct({ pending: Schema.Array(Schema.Unknown) });
+const Identity = Schema.Struct({ did: Schema.String, name: Schema.String });
 
 const Refused = Schema.Struct({ failed: Schema.String });
 
@@ -111,8 +111,8 @@ export const probe = Effect.fn("RatkingMcp.probe")(function* probe(input: {
     "Token endpoint refused the probe refresh token"
   );
 
-  const pending = yield* step(
-    "pending",
+  const name = yield* step(
+    "whoami",
     async () => {
       const client = new Client({
         name: "ratking-mcp-probe",
@@ -131,10 +131,10 @@ export const probe = Effect.fn("RatkingMcp.probe")(function* probe(input: {
 
         const result = await client.callTool({
           arguments: {},
-          name: "pending",
+          name: "whoami",
         });
 
-        const listed = Schema.decodeUnknownOption(Pending)(
+        const listed = Schema.decodeUnknownOption(Identity)(
           result.structuredContent
         );
 
@@ -150,17 +150,17 @@ export const probe = Effect.fn("RatkingMcp.probe")(function* probe(input: {
           );
         }
 
-        return listed.value.pending.length;
+        return listed.value.name;
       } finally {
         await transport.terminateSession().catch(() => null);
 
         await client.close();
       }
     },
-    "MCP pending call failed"
+    "MCP whoami call failed"
   );
 
   const finished = yield* Clock.currentTimeMillis;
 
-  return { latencyMs: finished - started, ok: true as const, pending };
+  return { latencyMs: finished - started, name, ok: true as const };
 });

@@ -195,6 +195,12 @@ it.live(
         configPath,
         JSON.stringify({
           ...configFor(stateDirectory),
+          preregisteredClients: [
+            {
+              client_id: "example-client",
+              redirect_uris: ["http://127.0.0.1:9/callback"],
+            },
+          ],
           publicUrl: "https://mcp.example.invalid:8443/",
         })
       );
@@ -236,7 +242,35 @@ it.live(
         [["probe-grant", "--config", configPath, "--as", "tester"], 2],
         [["revoke", "--config", configPath, "--all", "--grant", "x"], 2],
         [["grants", "--config", missingPath], 1],
-        [["consent", "--config", configPath, "--as", "tester"], 0],
+        [["consent", "--config", configPath, "--as", "tester"], 2],
+        [
+          [
+            "consent",
+            "--config",
+            configPath,
+            "--as",
+            "tester",
+            "--client",
+            "unknown-client",
+            "--out",
+            `${directory}/unknown.code`,
+          ],
+          1,
+        ],
+        [
+          [
+            "consent",
+            "--config",
+            configPath,
+            "--as",
+            "tester",
+            "--client",
+            "example-client",
+            "--out",
+            `${directory}/consent.code`,
+          ],
+          0,
+        ],
       ];
 
       for (const [args, expected] of cases) {

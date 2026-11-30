@@ -29,7 +29,7 @@ import { bridgeTransport } from "./transport.ts";
 
 export const INBOX_URI = "ratking://inbox";
 
-const PROBE_TOOLS = new Set(["pending", "whoami"]);
+const PROBE_TOOLS = new Set(["whoami"]);
 
 export const SERVER_INFO = {
   name: "ratking-mcp",
@@ -252,7 +252,7 @@ export const sessionBridge = (options: SessionOptions) => {
 
         throw new McpError(
           ErrorCode.InvalidRequest,
-          "The probe token may only call pending and whoami"
+          "The probe token may only call whoami"
         );
       }
 
@@ -422,19 +422,33 @@ export const sessionBridge = (options: SessionOptions) => {
   };
 
   const open = async (caller: Caller) => {
-    const initialized = new Set<string>();
+    const built = new Map<"server", SdkServer>();
 
-    const transport = new StreamableHTTPServerTransport({
-      onsessionclosed: (id) => {
-        sessions.delete(id);
-      },
-      onsessioninitialized: (id) => {
-        initialized.add(id);
-      },
-      sessionIdGenerator: randomUUID,
-    });
+    const transport: StreamableHTTPServerTransport =
+      new StreamableHTTPServerTransport({
+        onsessionclosed: (id) => {
+          sessions.delete(id);
+        },
+        onsessioninitialized: (id) => {
+          const server = built.get("server");
+
+          if (server !== undefined) {
+            sessions.set(id, {
+              caller,
+              lastActive: performance.now(),
+              server,
+              streams: 0,
+              subscribed: false,
+              transport,
+            });
+          }
+        },
+        sessionIdGenerator: randomUUID,
+      });
 
     const sdk = build(caller, transport);
+
+    built.set("server", sdk);
 
     await sdk.connect(bridgeTransport(transport));
 
@@ -446,22 +460,14 @@ export const sessionBridge = (options: SessionOptions) => {
       ) => {
         await transport.handleRequest(req, res, body);
 
-        for (const id of initialized) {
-          sessions.set(id, {
-            caller,
-            lastActive: performance.now(),
-            server: sdk,
-            streams: 0,
-            subscribed: false,
-            transport,
-          });
-        }
-
-        if (initialized.size === 0) {
+        if (
+          transport.sessionId === undefined ||
+          !sessions.has(transport.sessionId)
+        ) {
           await transport.close();
-        }
 
-        initialized.clear();
+          return;
+        }
 
         await enforceCap(caller.grantId);
       },

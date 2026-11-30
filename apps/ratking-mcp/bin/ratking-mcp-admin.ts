@@ -5,6 +5,7 @@ import { Effect, Option, Schema } from "effect";
 
 import {
   consentCode,
+  listClients,
   listGrants,
   probeGrant,
   requireServiceUser,
@@ -14,7 +15,8 @@ import type { HostedConfig } from "../src/hosted/config.ts";
 import { readHostedConfig } from "../src/hosted/config.ts";
 
 const USAGE = [
-  "ratking-mcp-admin consent --config <hosted.json> --as <name> [--minutes 1-60]",
+  "ratking-mcp-admin consent --config <hosted.json> --as <name> --client <client-id> --out <new-file> [--minutes 1-60]",
+  "ratking-mcp-admin clients --config <hosted.json>",
   "ratking-mcp-admin probe-grant --config <hosted.json> --as <name> --out <new-file> [--days 1-3650]",
   "ratking-mcp-admin grants --config <hosted.json>",
   "ratking-mcp-admin revoke --config <hosted.json> (--grant <id> | --client <id> | --all)",
@@ -100,6 +102,10 @@ const identity = Option.filter(
 const consent = (config: HostedConfig) => {
   const minutes = bounded("minutes", 10, 60);
 
+  const clientId = flags.get("client");
+
+  const codeFile = flags.get("out");
+
   if (Option.isNone(identity)) {
     return usage("consent needs a valid --as name");
   }
@@ -108,17 +114,34 @@ const consent = (config: HostedConfig) => {
     return usage("--minutes must be a whole number from 1 to 60");
   }
 
-  return consentCode(config, identity.value, minutes.value).pipe(
-    Effect.flatMap((code) =>
+  if (clientId === undefined || codeFile === undefined) {
+    return usage(
+      "consent needs --client <client-id> (see the clients command) and --out <new-file>; the code is written there with mode 0600, never printed"
+    );
+  }
+
+  return consentCode(config, {
+    clientId,
+    codeFile,
+    identity: identity.value,
+    minutes: minutes.value,
+  }).pipe(
+    Effect.flatMap((written) =>
       print({
-        code,
+        clientId,
+        codeFile: written.codeFile,
         expiresInMinutes: minutes.value,
         identity: identity.value,
-        next: "Send the code to the resource owner over Rat King with encrypt: true. It works once.",
+        next: "Send the file's code to the resource owner over Rat King with encrypt: true, naming the client id, then delete the file. It works once, for that client only.",
       })
     )
   );
 };
+
+const clients = (config: HostedConfig) =>
+  listClients(config).pipe(
+    Effect.flatMap((listed) => print({ clients: listed }))
+  );
 
 const grants = (config: HostedConfig) =>
   listGrants(config).pipe(
@@ -180,6 +203,7 @@ const revokeGrants = (config: HostedConfig) => {
 };
 
 const commands = new Map([
+  ["clients", clients],
   ["consent", consent],
   ["grants", grants],
   ["probe-grant", probe],

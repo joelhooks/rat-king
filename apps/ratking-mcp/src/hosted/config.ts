@@ -23,10 +23,12 @@ export const HostedConfig = Schema.Struct({
   inboxPollSeconds: Schema.optionalKey(Positive),
   listen: Schema.Struct({ host: Schema.NonEmptyString, port: Port }),
   maxBodyBytes: Schema.optionalKey(Positive),
+  maxClients: Schema.optionalKey(Positive),
   preregisteredClients: Schema.optionalKey(Schema.Array(PreregisteredClient)),
   publicUrl: Schema.optionalKey(Schema.NonEmptyString),
   rateLimitPerMinute: Schema.optionalKey(Positive),
   redirectUriAllowlist: Schema.Array(Schema.NonEmptyString),
+  refreshAbsoluteSeconds: Schema.optionalKey(Positive),
   refreshTokenSeconds: Schema.optionalKey(Positive),
   sessionIdleSeconds: Schema.optionalKey(Positive),
   sessionsPerGrant: Schema.optionalKey(Positive),
@@ -43,6 +45,7 @@ export interface Limits {
   readonly consentAttemptsPerMinute: number;
   readonly inboxPollSeconds: number;
   readonly maxBodyBytes: number;
+  readonly maxClients: number;
   readonly rateLimitPerMinute: number;
   readonly refreshTokenSeconds: number;
   readonly sessionIdleSeconds: number;
@@ -55,6 +58,7 @@ export const limits = (config: HostedConfig): Limits => ({
   consentAttemptsPerMinute: config.consentAttemptsPerMinute ?? 10,
   inboxPollSeconds: config.inboxPollSeconds ?? 5,
   maxBodyBytes: config.maxBodyBytes ?? 65_536,
+  maxClients: config.maxClients ?? 200,
   rateLimitPerMinute: config.rateLimitPerMinute ?? 60,
   refreshTokenSeconds: config.refreshTokenSeconds ?? 30 * 24 * 3600,
   sessionIdleSeconds: config.sessionIdleSeconds ?? 1800,

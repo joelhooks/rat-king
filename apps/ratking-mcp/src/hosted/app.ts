@@ -16,6 +16,7 @@ import type { McpTest } from "effect/ai";
 import express from "express";
 import type { NextFunction, Request, Response } from "express";
 
+import { callerKey, windowLimiter } from "./caller.ts";
 import type { HostedConfig } from "./config.ts";
 import { checkPublicUrl, limits } from "./config.ts";
 import { readExposure } from "./exposure.ts";
@@ -24,6 +25,7 @@ import {
   Grants,
   grantsLayer,
   idRef,
+  PROBE_CLIENT_ID,
   PROBE_SCOPE,
 } from "./grants.ts";
 import type { ClientRecord } from "./grants.ts";
@@ -50,6 +52,14 @@ const rpcError = (
 
 const GrantExtra = Schema.Struct({ grantId: Schema.String });
 
+const ClientIdForm = Schema.Struct({ client_id: Schema.String });
+
+const clientIdOf = (body: Request["body"]) =>
+  Option.match(Schema.decodeUnknownOption(ClientIdForm)(body), {
+    onNone: () => "anonymous",
+    onSome: (form) => form.client_id,
+  });
+
 const ConsentForm = Schema.Struct({
   code: Schema.String,
   request: Schema.String,
@@ -71,28 +81,6 @@ const grantOf = (auth: AuthInfo) =>
     onNone: () => "",
     onSome: (extra) => extra.grantId,
   });
-
-const windowLimiter = (perMinute: number) => {
-  const windows = new Map<string, { count: number; start: number }>();
-
-  return (key: string) => {
-    const now = performance.now();
-
-    const found = windows.get(key);
-
-    if (found === undefined || now - found.start >= 60_000) {
-      windows.set(key, { count: 1, start: now });
-
-      return 0;
-    }
-
-    found.count += 1;
-
-    return found.count > perMinute
-      ? Math.ceil((found.start + 60_000 - now) / 1000)
-      : 0;
-  };
-};
 
 const preregisteredRecord = (
   client: NonNullable<HostedConfig["preregisteredClients"]>[number]
@@ -189,11 +177,13 @@ export const startHosted = Effect.fn("RatkingMcp.startHosted")(
         grantsLayer({
           accessTokenSeconds: settings.accessTokenSeconds,
           identity: options.identity,
+          maxClients: settings.maxClients,
           preregistered,
           redirectUriAllowlist: [
             ...config.redirectUriAllowlist,
             ...preregistered.flatMap((client) => client.redirect_uris),
           ],
+          refreshAbsoluteSeconds: config.refreshAbsoluteSeconds,
           refreshTokenSeconds: settings.refreshTokenSeconds,
           resource: resourceUrl.href,
           signingKey: options.signingKey,
@@ -283,6 +273,13 @@ export const startHosted = Effect.fn("RatkingMcp.startHosted")(
         scopesSupported: [FULL_SCOPE],
         tokenOptions: {
           rateLimit: {
+            keyGenerator: (request: Request) => {
+              const clientId = clientIdOf(request.body);
+
+              return clientId === PROBE_CLIENT_ID
+                ? "probe"
+                : callerKey(request, `client:${clientId}`);
+            },
             max: settings.tokenRequestsPer15Minutes,
             windowMs: 15 * 60 * 1000,
           },
@@ -292,7 +289,16 @@ export const startHosted = Effect.fn("RatkingMcp.startHosted")(
 
     const consentAnswer = (req: Request, res: Response) =>
       Effect.gen(function* answer() {
-        const retry = consentLimited(req.ip ?? "unknown");
+        const form = Schema.decodeUnknownOption(ConsentForm)(req.body);
+
+        const request = Option.match(form, {
+          onNone: () => "",
+          onSome: (value) => value.request,
+        });
+
+        const retry = consentLimited.check(
+          callerKey(req, `client:${oauth.clientOf(request) ?? "unknown"}`)
+        );
 
         if (retry > 0) {
           log.event({ event: "consent", outcome: "refused:RateLimited" });
@@ -310,13 +316,6 @@ export const startHosted = Effect.fn("RatkingMcp.startHosted")(
 
           return;
         }
-
-        const form = Schema.decodeUnknownOption(ConsentForm)(req.body);
-
-        const request = Option.match(form, {
-          onNone: () => "",
-          onSome: (value) => value.request,
-        });
 
         const result = yield* Effect.promise(() =>
           oauth.consent({
@@ -364,6 +363,7 @@ export const startHosted = Effect.fn("RatkingMcp.startHosted")(
           res,
           200,
           consentPage({
+            clientId: result.clientId,
             clientName: result.clientName,
             error: result.reason,
             identity: grants.identity,
@@ -404,7 +404,7 @@ export const startHosted = Effect.fn("RatkingMcp.startHosted")(
     const rate = (req: Request, res: Response, next: NextFunction) => {
       const key = req.auth === undefined ? "anonymous" : grantOf(req.auth);
 
-      const retry = limited(key);
+      const retry = limited.check(key);
 
       if (retry > 0) {
         log.event({
@@ -522,9 +522,26 @@ export const startHosted = Effect.fn("RatkingMcp.startHosted")(
     yield* Effect.gen(function* housekeeping() {
       yield* Effect.promise(() => sessions.sweep());
 
-      yield* grants.prune;
+      const pruned = yield* grants.prune;
 
       oauth.prune();
+
+      limited.prune();
+
+      consentLimited.prune();
+
+      if (
+        pruned.clients + pruned.consent + pruned.grants + pruned.tombstones >
+        0
+      ) {
+        log.event({
+          clients: pruned.clients,
+          consent: pruned.consent,
+          event: "prune",
+          grants: pruned.grants,
+          tombstones: pruned.tombstones,
+        });
+      }
     }).pipe(Effect.repeat(Schedule.spaced("60 seconds")), Effect.forkScoped);
 
     const observed =
