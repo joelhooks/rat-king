@@ -1,6 +1,5 @@
 [Unit]
 Description=Rat King relay for enrolled T3 threads
-After=network-online.target
 
 [Service]
 Type=exec

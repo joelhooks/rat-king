@@ -4503,69 +4503,81 @@ var layer = (config, resolverLayer = staticResolver(config.documents)) => Layer5
         )
       },
       list,
-      open: Effect29.fn("RatKingMailbox.open")(function* open3(input, receipt) {
-        const envelope = yield* Schema47.decodeUnknownEffect(
-          Schema47.toType(EncryptedEnvelope)
-        )(input);
-        const payload = yield* openReceived(
-          envelope,
-          receipt,
-          identity,
-          resolver
-        );
-        const body = yield* decodeBody(payload.body);
-        const via = receipt?.via;
-        const carbonCopy = yield* Schema47.decodeUnknownEffect(
-          Schema47.fromJsonString(
-            Schema47.Struct({
-              $type: Schema47.Literal("sh.mschf.ratking.mailbox.cc"),
-              body: Schema47.String,
-              primary: Schema47.Struct({
-                messageId: Schema47.String,
-                recipientDid: Schema47.String,
-                senderDid: Schema47.String
+      open: Effect29.fn("RatKingMailbox.open")(
+        function* open3(input, receipt) {
+          const envelope = yield* Schema47.decodeUnknownEffect(
+            Schema47.toType(EncryptedEnvelope)
+          )(input);
+          const payload = yield* openReceived(
+            envelope,
+            receipt,
+            identity,
+            resolver
+          );
+          const body = yield* decodeBody(payload.body);
+          const via = receipt?.via;
+          const carbonCopy = yield* Schema47.decodeUnknownEffect(
+            Schema47.fromJsonString(
+              Schema47.Struct({
+                $type: Schema47.Literal("sh.mschf.ratking.mailbox.cc"),
+                body: Schema47.String,
+                primary: Schema47.Struct({
+                  messageId: Schema47.String,
+                  recipientDid: Schema47.String,
+                  senderDid: Schema47.String
+                })
               })
-            })
-          )
-        )(body).pipe(Effect29.option);
-        const result = {
-          body,
-          encrypted: !plaintext(envelope),
-          senderDid: payload.aad.senderDid,
-          tid: payload.aad.messageId,
-          verified: true
-        };
-        if (payload.aad.expiresAt !== void 0) {
-          result.expiresAt = payload.aad.expiresAt;
-        }
-        if (via !== void 0) {
-          result.via = { desk: via.desk, deskDid: via.deskDid, run: via.run };
-        }
-        if (receipt?.delegatedTo !== void 0) {
-          result.delegatedTo = receipt.delegatedTo;
-        }
-        if (receipt?.delegatedFor !== void 0 && receipt.originalId !== void 0) {
-          result.delegatedFor = receipt.delegatedFor;
-          result.originalId = receipt.originalId;
-          result.tid = receipt.message.messageId;
-        }
-        if (Option4.isSome(carbonCopy)) {
-          if (carbonCopy.value.primary.senderDid !== payload.aad.senderDid || carbonCopy.value.primary.messageId !== payload.replyTo?.messageId || payload.replyTo.senderDid !== payload.aad.senderDid) {
-            return yield* new MailboxClientError({
-              reason: "Invalid CC primary link"
-            });
+            )
+          )(body).pipe(Effect29.option);
+          const result = {
+            body,
+            encrypted: !plaintext(envelope),
+            senderDid: payload.aad.senderDid,
+            tid: payload.aad.messageId,
+            verified: true
+          };
+          if (payload.aad.expiresAt !== void 0) {
+            result.expiresAt = payload.aad.expiresAt;
           }
-          result.cc = carbonCopy.value.primary;
-          result.body = carbonCopy.value.body;
-        }
-        if (payload.replyTo !== void 0) {
-          result.replyTo = payload.replyTo;
-        }
-        if (payload.urgent !== void 0) {
-          result.urgent = payload.urgent;
-        }
-        return result;
-      }, Effect29.mapError(clientError)),
+          if (via !== void 0) {
+            result.via = {
+              desk: via.desk,
+              deskDid: via.deskDid,
+              run: via.run
+            };
+          }
+          if (receipt?.delegatedTo !== void 0) {
+            result.delegatedTo = receipt.delegatedTo;
+          }
+          if (receipt?.delegatedFor !== void 0 && receipt.originalId !== void 0) {
+            result.delegatedFor = receipt.delegatedFor;
+            result.originalId = receipt.originalId;
+            result.tid = receipt.message.messageId;
+          }
+          if (Option4.isSome(carbonCopy)) {
+            if (carbonCopy.value.primary.senderDid !== payload.aad.senderDid || carbonCopy.value.primary.messageId !== payload.replyTo?.messageId || payload.replyTo.senderDid !== payload.aad.senderDid) {
+              return yield* new MailboxClientError({
+                reason: "Invalid CC primary link"
+              });
+            }
+            result.cc = carbonCopy.value.primary;
+            result.body = carbonCopy.value.body;
+          }
+          if (payload.replyTo !== void 0) {
+            result.replyTo = payload.replyTo;
+          }
+          if (payload.urgent !== void 0) {
+            result.urgent = payload.urgent;
+          }
+          return result;
+        },
+        Effect29.mapError(
+          (failure3) => Schema47.is(EnvelopeFailure)(failure3) && failure3.reason === "Invalid application signature" ? new MailboxClientError({
+            error: "InvalidSignature",
+            reason: failure3.reason
+          }) : clientError(failure3)
+        )
+      ),
       poll,
       putDidDocument: Effect29.fn("RatKingMailbox.putDidDocument")(
         (document) => Schema47.decodeUnknownEffect(Schema47.toType(Input))({
@@ -5213,17 +5225,21 @@ var consume = (mailbox, did, handler, options) => Effect31.scoped(
               senderDid: event.receipt.message.senderDid,
               seq: event.seq
             });
+            let invalidSignature = false;
             const opened = yield* mailbox.open(event.envelope, event.receipt).pipe(
               Effect31.map(Option5.some),
-              Effect31.catch(
-                (error) => unopenable === void 0 ? Effect31.fail(error) : unopenable(event, error)
-              )
+              Effect31.catch((error) => {
+                if (error.error === "InvalidSignature" && options.onInvalidSignature !== void 0) {
+                  invalidSignature = true;
+                  return Effect31.succeed(Option5.none());
+                }
+                return unopenable === void 0 ? Effect31.fail(error) : unopenable(event, error);
+              })
             );
-            if (Option5.isNone(opened)) {
+            if (Option5.isNone(opened) && !invalidSignature) {
               yield* skip("unopenable");
               return;
             }
-            const message = opened.value;
             const input = { ...fence(), message: event.receipt.message };
             const delivered = yield* mailbox.deliver(input).pipe(
               Effect31.map(
@@ -5272,13 +5288,15 @@ var consume = (mailbox, did, handler, options) => Effect31.scoped(
                 () => Effect31.succeed("expired")
               )
             );
-            handed.add(key);
-            yield* handler(message, {
+            const meta = {
               ack,
               ackOutcome,
               redelivered: event.receipt.state === "delivered",
               seq: event.seq
-            }).pipe(
+            };
+            const handled = Option5.isSome(opened) ? handler(opened.value, meta) : options.onInvalidSignature?.(event, meta) ?? Effect31.void;
+            handed.add(key);
+            yield* handled.pipe(
               Effect31.onError(() => Effect31.sync(() => handed.delete(key)))
             );
             if (options.ackOnReturn !== false) {
@@ -6141,6 +6159,7 @@ var sendSealed = Effect40.fn("Mailbox.sendSealed")(function* sendSealed2(envelop
   return yield* client.sendSealed(envelope, fence);
 });
 var failure2 = (reason) => new MailboxClientError({ reason });
+var invalidPeer = (reason) => new MailboxClientError({ error: "InvalidPeerDocument", reason });
 var directIntent = { wakeReason: "to", woke: true };
 var sameDocument = (a, b) => base64url2(canonical(a)) === base64url2(canonical(b));
 var prepare = Effect40.fn("Mailbox.prepare")(function* prepare2(options) {
@@ -6404,21 +6423,32 @@ var prepare = Effect40.fn("Mailbox.prepare")(function* prepare2(options) {
           Effect40.mapError(clientError)
         )
       }).pipe(Effect40.mapError(clientError));
-      if (response.kind !== "json" || response.status !== 200) {
+      if (response.status !== 200) {
         return yield* new MailboxClientError({
           reason: "Peer directory request refused",
           status: response.status
         });
       }
+      if (response.kind !== "json") {
+        return yield* invalidPeer("Peer directory response is not JSON");
+      }
       const output = yield* Schema64.decodeUnknownEffect(Output15)(
         response.body
-      ).pipe(Effect40.mapError(clientError));
+      ).pipe(
+        Effect40.mapError(
+          () => invalidPeer("Peer directory response has an invalid document")
+        )
+      );
       const peer = yield* Schema64.decodeUnknownEffect(Document)(
         output.document
-      ).pipe(Effect40.mapError(clientError));
+      ).pipe(
+        Effect40.mapError(
+          () => invalidPeer("Peer directory returned an invalid DID document")
+        )
+      );
       const existing = peers.get(did);
       if (peer.id !== did || existing !== void 0 && !sameDocument(existing, peer)) {
-        return yield* failure2(
+        return yield* invalidPeer(
           "Peer directory conflict; retained trusted document"
         );
       }

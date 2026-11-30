@@ -1,7 +1,9 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
+import { MailboxClientError } from "@rat-king/mailbox-client";
 import { Directory } from "@rat-king/ratking-client/directory";
 import { secretName } from "@rat-king/ratking-client/name";
+import { transient } from "@rat-king/ratking-client/ratking";
 import { SecretError, SecretStore } from "@rat-king/ratking-client/secrets";
 import { T3_RELAY_RENDER } from "@rat-king/ratking-client/t3-enrollment";
 import type { EnrollmentValue } from "@rat-king/ratking-client/t3-enrollment";
@@ -21,7 +23,7 @@ import { HttpClient, HttpClientResponse } from "effect/http";
 import { expect } from "vitest";
 
 import { harness } from "../../../packages/pi-ratking/test/harness.ts";
-import { command as registered, runRatking } from "../src/main.ts";
+import { cliLogger, command as registered, runRatking } from "../src/main.ts";
 import { Wiring } from "../src/session.ts";
 import { Cwd, operatorInThread, signsAs } from "../src/t3.ts";
 import { captured, fakeMailbox, mail, people, seeded } from "./fixture.ts";
@@ -102,6 +104,7 @@ const invoke = (
   const output = captured();
 
   return runRatking(args).pipe(
+    Effect.provide(cliLogger),
     Effect.provideService(Console.Console, output.console),
     Effect.provideService(Wiring, wiring),
     Effect.provideService(Cwd, cwd),
@@ -280,7 +283,7 @@ it.effect.prop(
 );
 
 it.effect.prop(
-  "a malformed send does not enrol or mint a fresh T3 thread",
+  "malformed send, ask and reply do not enrol or mint a fresh T3 thread",
   [Arbitrary.schema(Hex), Arbitrary.schema(Tail), Arbitrary.schema(Slug)],
   ([hex, tail, slug]) =>
     Effect.gen(function* refusedSend() {
@@ -303,14 +306,28 @@ it.effect.prop(
         { secrets }
       );
 
-      yield* invoke(wiring, { HOME: home, T3CODE_THREAD_ID: thread }, root, [
-        "send",
-        "--to",
-        "peer",
-        "--json",
-      ]);
+      for (const args of [
+        ["send", "--to", "peer"],
+        ["ask", "--to", "peer"],
+        ["reply", "3mzkpkz7qbw2x"],
+        [
+          "send",
+          "--to",
+          "peer",
+          "--type",
+          "sh.mschf.agentgraph.turn",
+          "--record",
+          "missing.json",
+        ],
+      ]) {
+        yield* invoke(wiring, { HOME: home, T3CODE_THREAD_ID: thread }, root, [
+          ...args,
+          "--json",
+        ]);
 
-      expect(yield* exitCode).toBe(2);
+        expect(yield* exitCode).toBe(2);
+      }
+
       expect(secrets.size).toBe(0);
       expect(yield* fs.exists(seats(home))).toBe(false);
       expect(box.sends).toHaveLength(0);
@@ -494,7 +511,7 @@ it.effect.prop(
 const State = Schema.Literals(["accepted", "delivered", "acked", "expired"]);
 
 it.effect.prop(
-  "plain inbox in a T3 thread prints exactly its unsettled count on stderr, or pending: unavailable when the count lookup fails, acks nothing, including under --json",
+  "plain inbox alongside a T3 relay lease prints exactly its unsettled count on stderr, or pending: unavailable when the count lookup fails, acks nothing, including under --json",
   [
     Arbitrary.schema(Hex),
     Arbitrary.schema(Tail),
@@ -519,7 +536,19 @@ it.effect.prop(
         )
       );
 
-      const mailbox = fakeMailbox(mails);
+      const now = yield* Clock.currentTimeMillis;
+
+      const mailbox = fakeMailbox(mails, {
+        did: who.tester.did,
+        expiresAt: DateTime.formatIso(DateTime.makeUnsafe(now + 60_000)),
+        generation: 1,
+        harness: {
+          $type: "sh.mschf.ratking.runtime.lease#other",
+          kind: "ratking-t3-relay",
+          sessionId: "t3-relay:thread",
+        },
+        leaseId: "3mzkpkz7qbw2x",
+      });
 
       let lists = 0;
 
@@ -646,12 +675,15 @@ const Standing = Schema.Literals([
   "active-minting",
   "active-outage",
   "active-no-relay",
+  "active-legacy",
+  "malformed-document",
   "unreadable-retired",
   "active",
 ]);
 
 const peerStatus = {
   active: [503, "MailboxUnavailable"],
+  "active-legacy": [503, "MailboxUnavailable"],
   "active-minting": [404, "DocumentNotFound"],
   "active-no-relay": [404, "DocumentNotFound"],
   "active-outage": [503, "MailboxUnavailable"],
@@ -659,6 +691,7 @@ const peerStatus = {
   forbidden: [403, "Forbidden"],
   gone: [503, "MailboxUnavailable"],
   "gone-no-desk": [503, "MailboxUnavailable"],
+  "malformed-document": [200, "NotADocument"],
   never: [404, "DocumentNotFound"],
   "rate-limited": [429, "RateLimitExceeded"],
   unauthorized: [401, "NotRegistered"],
@@ -676,6 +709,7 @@ const lookupFault = (seen: Refusal): Expected => {
 
   const table: Record<typeof Standing.Type, Expected> = {
     active: Option.none(),
+    "active-legacy": Option.none(),
     "active-minting": Option.some([unavailable, "still minting", retry]),
     "active-no-relay": Option.some([
       "T3Undeliverable",
@@ -687,6 +721,11 @@ const lookupFault = (seen: Refusal): Expected => {
     forbidden: Option.some([refused, http, "ratking doctor"]),
     gone: Option.none(),
     "gone-no-desk": Option.none(),
+    "malformed-document": Option.some([
+      refused,
+      "invalid document",
+      "ratking doctor",
+    ]),
     never: Option.none(),
     "rate-limited": Option.some([unavailable, http, retry]),
     unauthorized: Option.some([refused, http, "ratking doctor"]),
@@ -752,7 +791,7 @@ const expectUndeliverable = (seen: Refusal) => {
 };
 
 const expectRefusal = (seen: Refusal) => {
-  if (seen.standing === "active") {
+  if (seen.standing === "active" || seen.standing === "active-legacy") {
     expect(seen.document.ok).toBe(true);
     expect(seen.sends).toBe(1);
 
@@ -841,8 +880,9 @@ it.effect.prop(
                 request,
                 Response.json({
                   did: who.peerDocument.id,
-                  held: true,
-                  renders: standing === "active" ? [T3_RELAY_RENDER] : [],
+                  held: standing !== "active-no-relay",
+                  renders:
+                    standing === "active" ? [T3_RELAY_RENDER] : undefined,
                 })
               )
             )
@@ -853,7 +893,11 @@ it.effect.prop(
         secrets: seeded(who),
       });
 
-      if (standing === "active" || standing === "active-no-relay") {
+      if (
+        standing === "active" ||
+        standing === "active-legacy" ||
+        standing === "active-no-relay"
+      ) {
         yield* Directory.use((directory) =>
           directory.record(target, who.peerDocument)
         ).pipe(Effect.provide(wiring));
@@ -888,4 +932,85 @@ it.effect.prop(
       });
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 40 }, timeout: 60_000 }
+);
+
+it.effect.prop(
+  "a T3 copy without a relay does not stop the primary send",
+  [Arbitrary.schema(Hex), Arbitrary.schema(Slug)],
+  ([hex, slug]) =>
+    Effect.gen(function* optionalCopy() {
+      const fs = yield* FileSystem.FileSystem;
+
+      const who = yield* people;
+
+      const home = yield* fs.makeTempDirectoryScoped();
+
+      const target = `${slug}/t3-${hex}`;
+
+      const mailbox = fakeMailbox([]);
+
+      const http = HttpClient.make((request) =>
+        request.url.includes("getPresence")
+          ? Effect.succeed(
+              HttpClientResponse.fromWeb(
+                request,
+                Response.json({ did: who.otherDocument.id, held: false })
+              )
+            )
+          : mailbox.http.execute(request)
+      );
+
+      const wiring = harness(yield* fs.makeTempDirectoryScoped(), http, [], {
+        secrets: seeded(who),
+      });
+
+      yield* Directory.use((directory) =>
+        directory
+          .record("peer", who.peerDocument)
+          .pipe(Effect.andThen(directory.record(target, who.otherDocument)))
+      ).pipe(Effect.provide(wiring));
+
+      const out = yield* invoke(wiring, { HOME: home }, home, [
+        "send",
+        "--as",
+        "tester",
+        "--to",
+        "peer",
+        "--cc",
+        target,
+        "--body",
+        "hello",
+        "--json",
+      ]);
+
+      expect(yield* exitCode).toBeUndefined();
+      expect(
+        (yield* Schema.decodeEffect(Document)(out.stdout.join("\n"))).ok
+      ).toBe(true);
+      expect(out.stderr.join("\n")).toContain("T3 copy skipped: no live relay");
+      expect(mailbox.sends.map(({ aad }) => aad.recipientDid)).toEqual([
+        who.peerDocument.id,
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 8 } }
+);
+
+const LookupStatus = Schema.Union([
+  Schema.Undefined,
+  Schema.Literals([400, 401, 403, 404, 429, 500, 503]),
+]);
+
+it.prop(
+  "status-less failures and retryable HTTP statuses stay retryable",
+  [Arbitrary.schema(LookupStatus)],
+  ([status]) => {
+    const fields =
+      status === undefined
+        ? { reason: "socket reset" }
+        : { reason: "HTTP failure", status };
+
+    expect(transient(new MailboxClientError(fields))).toBe(
+      status === undefined || status === 429 || status >= 500
+    );
+  }
 );

@@ -13,8 +13,10 @@ export const local = <A>(reason: string, tryRead: () => A) =>
 const Projection = Schema.Struct({
   archived_at: Schema.NullOr(Schema.String),
   completed_at: Schema.NullOr(Schema.String),
+  created_at: Schema.String,
   deleted_at: Schema.NullOr(Schema.String),
   run_id: Schema.NullOr(Schema.String),
+  updated_at: Schema.String,
 });
 
 const ThreadView = Schema.Struct({
@@ -44,6 +46,7 @@ const idle = new Set([
   "failed",
   "cancelled",
   "interrupted",
+  "rolled_back",
 ]);
 
 export const wakeCheck = ({
@@ -57,7 +60,11 @@ export const wakeCheck = ({
   readonly now: number;
   readonly quietMs: number;
 }) => {
-  const quietSince = Date.parse(projection.completed_at ?? "");
+  const quietSince = Date.parse(
+    projection.run_id === null
+      ? projection.created_at
+      : (projection.completed_at ?? projection.updated_at)
+  );
 
   return !thread.archived &&
     projection.archived_at === null &&
@@ -65,39 +72,73 @@ export const wakeCheck = ({
     idle.has(thread.status) &&
     thread.activeRunId === null &&
     thread.pendingRequestCount === 0 &&
-    projection.run_id !== null &&
     thread.latestRunId === projection.run_id &&
+    (projection.run_id === null
+      ? thread.status === "idle"
+      : thread.status !== "idle") &&
     Number.isFinite(quietSince) &&
     now - quietSince >= quietMs
     ? {
+        activeRunId: thread.activeRunId,
         checkedAt: now,
         pendingRequestCount: thread.pendingRequestCount,
+        projectionSchema: 120,
+        quietMs,
         quietSince,
-        settledRun: projection.run_id,
+        settledRun: projection.run_id ?? `initial:${projection.created_at}`,
         status: thread.status,
       }
     : undefined;
 };
 
-export const t3 = (binary: string, base: string) => {
-  const projection = (thread: string) =>
-    local("T3 projection is unavailable", () => {
-      const db = new DatabaseSync(`${base}/userdata/statev2.sqlite`, {
-        readOnly: true,
-      });
+export const readProjection = (file: string, thread: string) =>
+  local("T3 projection is unavailable", () => {
+    const db = new DatabaseSync(file, {
+      readOnly: true,
+    });
 
-      try {
-        const row = db
-          .prepare(`SELECT t.archived_at, t.deleted_at, r.completed_at, r.run_id
+    try {
+      const row = db
+        .prepare(`SELECT t.archived_at, t.created_at, t.deleted_at, t.updated_at, r.completed_at, r.run_id
         FROM orchestration_v2_projection_threads t
         LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = (
           SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = t.thread_id ORDER BY ordinal DESC LIMIT 1
         ) WHERE t.thread_id = ?`)
-          .get(thread);
+        .get(thread);
 
-        return row === undefined
-          ? undefined
-          : Schema.decodeUnknownSync(Projection)(row);
+      return row === undefined
+        ? undefined
+        : Schema.decodeUnknownSync(Projection)(row);
+    } finally {
+      db.close();
+    }
+  });
+
+export const t3 = (binary: string, base: string) => {
+  const file = `${base}/userdata/statev2.sqlite`;
+
+  const projection = (thread: string) => readProjection(file, thread);
+
+  const acceptedRun = (thread: string, marker: string) =>
+    local("Could not reconcile T3 delivery against projection", () => {
+      const db = new DatabaseSync(file, { readOnly: true });
+
+      try {
+        const rows = db
+          .prepare(`SELECT DISTINCT m.run_id AS runId FROM orchestration_v2_projection_messages m
+        JOIN orchestration_v2_projection_runs r ON r.run_id = m.run_id AND r.thread_id = m.thread_id
+        WHERE m.thread_id = ? AND m.role = 'user' AND substr(json_extract(m.payload_json, '$.text'), 1, length(?)) = ? LIMIT 2`)
+          .all(thread, marker, marker);
+
+        const runs = Schema.decodeUnknownSync(
+          Schema.Array(Schema.Struct({ runId: Schema.String }))
+        )(rows);
+
+        if (runs.length > 1) {
+          throw new Error("Ambiguous T3 acceptance");
+        }
+
+        return runs[0]?.runId ?? null;
       } finally {
         db.close();
       }
@@ -120,7 +161,7 @@ export const t3 = (binary: string, base: string) => {
     ]);
 
     if (shown.code !== 0) {
-      return null;
+      return yield* new RelayFault({ reason: "T3 thread show failed" });
     }
 
     const { thread } = yield* Schema.decodeEffect(Show)(shown.stdout);
@@ -128,7 +169,9 @@ export const t3 = (binary: string, base: string) => {
     const latest = yield* projection(threadId);
 
     if (latest === undefined || thread.threadId !== threadId) {
-      return null;
+      return yield* new RelayFault({
+        reason: "T3 thread show disagrees with the projection",
+      });
     }
 
     return (
@@ -169,5 +212,5 @@ export const t3 = (binary: string, base: string) => {
     return receipt;
   });
 
-  return { check, projection, send };
+  return { acceptedRun, check, projection, send };
 };

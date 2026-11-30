@@ -113,18 +113,21 @@ export const conclude = (
     })
   );
 
-const attachedAs = (
+const attachedAs = <A>(
   command: string,
   common: Common,
-  body: (me: Attached) => Effect.Effect<Report, Fault, ClientServices>,
+  body: (
+    me: Attached,
+    prepared: A
+  ) => Effect.Effect<Report, Fault, ClientServices>,
   duration: Duration.Input,
-  before: Effect.Effect<void, Fault>
+  before: Effect.Effect<A, Fault, ClientServices>
 ) =>
   conclude(
     command,
     common,
     Effect.gen(function* attachedName() {
-      yield* before;
+      const prepared = yield* before;
 
       const inbox = yield* Inbox;
 
@@ -132,7 +135,9 @@ const attachedAs = (
 
       const me = yield* inbox.attach(name);
 
-      return yield* body(me).pipe(Effect.ensuring(pendingLine(me.name)));
+      return yield* body(me, prepared).pipe(
+        Effect.ensuring(pendingLine(me.name))
+      );
     }),
     duration
   );
@@ -144,10 +149,13 @@ export const named = (
   duration: Duration.Input = Deadline.OPERATION_MS
 ) => attachedAs(command, common, body, duration, Effect.void);
 
-export const sending = (
+export const sending = <A>(
   command: string,
   common: Common,
-  body: (me: Attached) => Effect.Effect<Report, Fault, ClientServices>,
-  duration: Duration.Input = Deadline.OPERATION_MS,
-  before: Effect.Effect<void, Fault> = Effect.void
+  before: Effect.Effect<A, Fault, ClientServices>,
+  body: (
+    me: Attached,
+    prepared: A
+  ) => Effect.Effect<Report, Fault, ClientServices>,
+  duration: Duration.Input = Deadline.OPERATION_MS
 ) => attachedAs(command, common, body, duration, before);

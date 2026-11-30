@@ -32,7 +32,10 @@ export const refreshDocument = (
         return "did-mismatch";
       }
 
-      if (error.reason === "Mailbox operation failed") {
+      if (
+        error.error === "InvalidPeerDocument" ||
+        error.reason === "Mailbox operation failed"
+      ) {
         return "invalid-document";
       }
 

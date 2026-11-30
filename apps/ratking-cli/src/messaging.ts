@@ -78,8 +78,7 @@ const presenceLines = (delivered: Delivered) =>
   delivered.presence === undefined ? [] : [delivered.presence];
 
 const messageText = Effect.fn("RatkingCli.messageText")(function* messageText(
-  body: Option.Option<string>,
-  lead: string | undefined
+  body: Option.Option<string>
 ) {
   if (Option.isNone(body)) {
     return yield* usage(
@@ -88,8 +87,79 @@ const messageText = Effect.fn("RatkingCli.messageText")(function* messageText(
     );
   }
 
-  return withSummaryLead(lead, yield* readBody(body.value)) ?? "";
+  return yield* readBody(body.value);
 });
+
+const preflightBody = (
+  body: Option.Option<string>,
+  target: string | undefined
+) =>
+  target?.trim() === ""
+    ? Effect.fail(usage("Missing destination", "Supply a Rat King name"))
+    : messageText(body);
+
+const prepareRecord = Effect.fn("RatkingCli.prepareRecord")(
+  function* prepareRecord(recordFile: string, type: string) {
+    const fs = yield* FileSystem.FileSystem;
+
+    const raw = yield* fs
+      .readFileString(recordFile)
+      .pipe(
+        Effect.mapError(() =>
+          usage(
+            "record: supply a readable JSON file",
+            "ratking send --to <name> --record <file.json> --type <nsid>"
+          )
+        )
+      );
+
+    const json = yield* Schema.decodeUnknownEffect(
+      Schema.fromJsonString(Schema.Json)
+    )(raw).pipe(
+      Effect.mapError(
+        () => new InvalidRecord({ reason: "record: supply valid JSON" })
+      )
+    );
+
+    const value = yield* validateRecord(type, json);
+
+    return value;
+  }
+);
+
+interface SendInput {
+  readonly body: Option.Option<string>;
+  readonly record: Option.Option<string>;
+  readonly type: Option.Option<string>;
+  readonly to: string;
+}
+
+const preflightSend = Effect.fn("RatkingCli.preflightSend")(
+  function* preflightSend(args: SendInput) {
+    if (
+      args.to.trim() === "" ||
+      Option.isSome(args.body) === Option.isSome(args.record) ||
+      Option.isSome(args.type) !== Option.isSome(args.record)
+    ) {
+      return yield* usage(
+        "Invalid destination or body/record flags",
+        'ratking send --to <name> --body "..."'
+      );
+    }
+
+    if (Option.isSome(args.record) && Option.isSome(args.type)) {
+      return {
+        kind: "record" as const,
+        value: yield* prepareRecord(args.record.value, args.type.value),
+      };
+    }
+
+    return {
+      kind: "message" as const,
+      text: yield* messageText(args.body),
+    };
+  }
+);
 
 export const sendCommand = Command.make(
   "send",
@@ -107,110 +177,63 @@ export const sendCommand = Command.make(
     type: Flag.String("type").pipe(Flag.optional),
   },
   (args) =>
-    sending(
-      "send",
-      args,
-      (me) =>
-        Effect.gen(function* send() {
-          const ratking = yield* RatKing;
+    sending("send", args, preflightSend(args), (me, prepared) =>
+      Effect.gen(function* send() {
+        const ratking = yield* RatKing;
 
-          const { clamp, options } = sendingOptions({
-            allowSecret: args.allowSecret ? true : undefined,
-            ccOnPurpose: args.ccOnPurpose ? true : undefined,
-            encrypt: args.encrypt ? true : undefined,
-            quiet: args.quiet ? true : undefined,
-            summary: Option.getOrUndefined(args.summary),
-          });
+        const { clamp, options } = sendingOptions({
+          allowSecret: args.allowSecret ? true : undefined,
+          ccOnPurpose: args.ccOnPurpose ? true : undefined,
+          encrypt: args.encrypt ? true : undefined,
+          quiet: args.quiet ? true : undefined,
+          summary: Option.getOrUndefined(args.summary),
+        });
 
-          const withCc: SendOptions = { ...options, cc: args.cc };
+        const withCc: SendOptions = { ...options, cc: args.cc };
 
-          const recordFile = Option.getOrUndefined(args.record);
+        const text =
+          prepared.kind === "message"
+            ? (withSummaryLead(clamp?.full, prepared.text) ?? "")
+            : "";
 
-          const text =
-            recordFile === undefined
-              ? yield* messageText(args.body, clamp?.full)
-              : "";
-
-          const delivered = yield* recordFile === undefined
-            ? ratking.send(args.to.trim(), text, withCc)
-            : Effect.gen(function* sendRecord() {
-                const fs = yield* FileSystem.FileSystem;
-
-                const raw = yield* fs
-                  .readFileString(recordFile)
-                  .pipe(
-                    Effect.mapError(() =>
-                      usage(
-                        "record: supply a readable JSON file",
-                        "ratking send --to <name> --record <file.json> --type <nsid>"
-                      )
-                    )
-                  );
-
-                const json = yield* Schema.decodeUnknownEffect(
-                  Schema.fromJsonString(Schema.Json)
-                )(raw).pipe(
-                  Effect.mapError(
-                    () =>
-                      new InvalidRecord({ reason: "record: supply valid JSON" })
-                  )
-                );
-
-                const value = yield* validateRecord(
-                  Option.getOrUndefined(args.type),
-                  json
-                );
-
-                return yield* ratking.send(
-                  args.to.trim(),
-                  JSON.stringify(value),
-                  {
-                    ...withCc,
-                    kind: "data",
-                    summary: Option.getOrElse(args.summary, () =>
-                      recordSummary(value)
-                    ),
-                  }
-                );
-              });
-
-          yield* recordSent({
-            body: text,
-            from: me.name,
-            id: delivered.id,
-            seq: delivered.seq,
-            summary: Option.getOrElse(args.summary, () => text),
-            thread: delivered.id,
-            to: delivered.to,
-          });
-
-          return {
-            document: withField(
-              withField(
-                { delivered: deliveredDocument(delivered) },
-                "hint",
-                delivered.hint
+        const delivered = yield* prepared.kind === "message"
+          ? ratking.send(args.to.trim(), text, withCc)
+          : ratking.send(args.to.trim(), JSON.stringify(prepared.value), {
+              ...withCc,
+              kind: "data",
+              summary: Option.getOrElse(args.summary, () =>
+                recordSummary(prepared.value)
               ),
-              "note",
-              clamp?.note
+            });
+
+        yield* recordSent({
+          body: text,
+          from: me.name,
+          id: delivered.id,
+          seq: delivered.seq,
+          summary: Option.getOrElse(args.summary, () => text),
+          thread: delivered.id,
+          to: delivered.to,
+        });
+
+        return {
+          document: withField(
+            withField(
+              { delivered: deliveredDocument(delivered) },
+              "hint",
+              delivered.hint
             ),
-            lines: [
-              sentLine("sent", delivered),
-              ...presenceLines(delivered),
-              ...(delivered.hint === undefined ? [] : [delivered.hint]),
-              ...(clamp === undefined ? [] : [clamp.note]),
-            ],
-          } satisfies Report;
-        }),
-      undefined,
-      Option.isSome(args.body) !== Option.isSome(args.record) &&
-        Option.isSome(args.type) === Option.isSome(args.record) &&
-        args.to.trim() !== ""
-        ? Effect.void
-        : usage(
-            "Invalid destination or body/record flags",
-            'ratking send --to <name> --body "..."'
-          )
+            "note",
+            clamp?.note
+          ),
+          lines: [
+            sentLine("sent", delivered),
+            ...presenceLines(delivered),
+            ...(delivered.hint === undefined ? [] : [delivered.hint]),
+            ...(clamp === undefined ? [] : [clamp.note]),
+          ],
+        } satisfies Report;
+      })
     )
 ).pipe(
   Command.withDescription(
@@ -238,7 +261,8 @@ export const askCommand = Command.make(
     sending(
       "ask",
       args,
-      (me) =>
+      preflightBody(args.body, args.to),
+      (me, text) =>
         Effect.gen(function* ask() {
           const ratking = yield* RatKing;
 
@@ -250,7 +274,7 @@ export const askCommand = Command.make(
             summary: Option.getOrUndefined(args.summary),
           });
 
-          const message = yield* messageText(args.body, clamp?.full);
+          const message = withSummaryLead(clamp?.full, text) ?? "";
           const asking: AskOptions = { ...options, cc: args.cc };
 
           if (Option.isSome(args.dueBy)) {
@@ -326,51 +350,55 @@ export const replyCommand = Command.make(
     to: Flag.String("to").pipe(Flag.optional),
   },
   (args) =>
-    sending("reply", args, (me) =>
-      Effect.gen(function* reply() {
-        const ratking = yield* RatKing;
+    sending(
+      "reply",
+      args,
+      preflightBody(args.body, Option.getOrUndefined(args.to)),
+      (me, text) =>
+        Effect.gen(function* reply() {
+          const ratking = yield* RatKing;
 
-        const { clamp, options } = sendingOptions({
-          allowSecret: args.allowSecret ? true : undefined,
-          ccOnPurpose: args.ccOnPurpose ? true : undefined,
-          encrypt: args.encrypt ? true : undefined,
-          quiet: args.quiet ? true : undefined,
-          summary: Option.getOrUndefined(args.summary),
-        });
+          const { clamp, options } = sendingOptions({
+            allowSecret: args.allowSecret ? true : undefined,
+            ccOnPurpose: args.ccOnPurpose ? true : undefined,
+            encrypt: args.encrypt ? true : undefined,
+            quiet: args.quiet ? true : undefined,
+            summary: Option.getOrUndefined(args.summary),
+          });
 
-        const message = yield* messageText(args.body, clamp?.full);
+          const message = withSummaryLead(clamp?.full, text) ?? "";
 
-        const { entry } = yield* locate(args.id);
-        const parent = entry.received.id;
+          const { entry } = yield* locate(args.id);
+          const parent = entry.received.id;
 
-        const delivered = yield* ratking.reply(parent, message, {
-          ...options,
-          replyAll: !args.onlySender,
-          to: Option.getOrUndefined(args.to),
-        });
+          const delivered = yield* ratking.reply(parent, message, {
+            ...options,
+            replyAll: !args.onlySender,
+            to: Option.getOrUndefined(args.to),
+          });
 
-        yield* recordSent({
-          body: message,
-          from: me.name,
-          id: delivered.id,
-          replyTo: parent,
-          seq: delivered.seq,
-          summary: Option.getOrElse(args.summary, () => message),
-          thread: threadOf(entry.received),
-          to: delivered.to,
-        });
-
-        return {
-          document: {
-            delivered: deliveredDocument(delivered),
+          yield* recordSent({
+            body: message,
+            from: me.name,
+            id: delivered.id,
             replyTo: parent,
-          },
-          lines: [
-            `${sentLine("replied", delivered)} · to ${short(parent)}`,
-            ...presenceLines(delivered),
-          ],
-        } satisfies Report;
-      })
+            seq: delivered.seq,
+            summary: Option.getOrElse(args.summary, () => message),
+            thread: threadOf(entry.received),
+            to: delivered.to,
+          });
+
+          return {
+            document: {
+              delivered: deliveredDocument(delivered),
+              replyTo: parent,
+            },
+            lines: [
+              `${sentLine("replied", delivered)} · to ${short(parent)}`,
+              ...presenceLines(delivered),
+            ],
+          } satisfies Report;
+        })
     )
 ).pipe(
   Command.withDescription(

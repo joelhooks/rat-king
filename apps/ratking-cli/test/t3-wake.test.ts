@@ -14,7 +14,25 @@ const Condition = Schema.Literals([
   "too-recent",
   "future",
   "invalid-date",
+  "initial",
+  "fallback",
+  "rolled_back",
+  "preparing",
+  "queued",
+  "starting",
+  "running",
+  "waiting",
 ]);
+
+const statuses: Partial<Record<typeof Condition.Type, string>> = {
+  initial: "idle",
+  preparing: "preparing",
+  queued: "queued",
+  rolled_back: "rolled_back",
+  running: "running",
+  starting: "starting",
+  waiting: "waiting",
+};
 
 it.prop(
   "only an idle, unblocked thread whose current run settled outside the quiet window can wake",
@@ -39,25 +57,43 @@ it.prop(
 
     const completed = DateTime.formatIso(DateTime.makeUnsafe(time));
 
+    const completion = new Map([
+      ["invalid-date", "not a date"],
+      ["fallback", null],
+    ]);
+
+    const latestRunId = new Map([
+      ["initial", null],
+      ["stale", "run-2"],
+    ]);
+
     const proof = wakeCheck({
       now,
       projection: {
         archived_at: condition === "archived" ? completed : null,
-        completed_at: condition === "invalid-date" ? "not a date" : completed,
+        completed_at: completion.has(condition)
+          ? (completion.get(condition) ?? null)
+          : completed,
+        created_at: completed,
         deleted_at: condition === "deleted" ? completed : null,
-        run_id: "run-1",
+        run_id: condition === "initial" ? null : "run-1",
+        updated_at: completed,
       },
       quietMs,
       thread: {
         activeRunId: condition === "active" ? "run-2" : null,
         archived: false,
-        latestRunId: condition === "stale" ? "run-2" : "run-1",
+        latestRunId: latestRunId.has(condition)
+          ? (latestRunId.get(condition) ?? null)
+          : "run-1",
         pendingRequestCount: condition === "approval" ? 1 : 0,
-        status: "completed",
+        status: statuses[condition] ?? "completed",
         threadId: "thread-1",
       },
     });
 
-    expect(proof === undefined).toBe(condition !== "eligible");
+    expect(proof !== undefined).toBe(
+      ["eligible", "initial", "fallback", "rolled_back"].includes(condition)
+    );
   }
 );
