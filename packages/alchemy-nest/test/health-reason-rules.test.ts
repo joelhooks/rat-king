@@ -85,7 +85,7 @@ it.prop(
 );
 
 it.prop(
-  "foreign listener evidence fails even if the expected count balances",
+  "a foreign listener is a warn line, never a failure, when the declared count balances",
   [epoch, positive],
   ([now, count]) => {
     const foreign = [`foreign listener on port ${count}`];
@@ -94,7 +94,7 @@ it.prop(
         ...healthy(now),
         listeners: { count, expected: count, foreign },
       })
-    ).toEqual({ reasons: foreign, status: "fail" });
+    ).toEqual({ reasons: foreign, status: "warn" });
   }
 );
 

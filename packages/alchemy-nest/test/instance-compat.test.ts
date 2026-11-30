@@ -18,7 +18,7 @@ it.live(
       );
 
       expect(textDigest(bundle)).toBe(
-        "f335fc7e39e64bd1c85765af1c3b68332ec205f4fbea089d1fc23b85d47a37a8"
+        "638ae487917521a761bf6680701914aa3439498236368663d0cad84b061f1349"
       );
     }).pipe(Effect.provide(NodePath.layer))
 );

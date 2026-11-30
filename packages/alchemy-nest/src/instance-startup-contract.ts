@@ -6,18 +6,19 @@ import { assertDeletePath } from "./delete-custody.ts";
 import { refuse } from "./files.ts";
 import { HostShell } from "./host-shell.ts";
 import type { HostError, Interface } from "./host-shell.ts";
+import { bootstrapProbe, probeEnvironment } from "./instance-probes.ts";
+import type { ProbeRunnerMode } from "./instance-probes.ts";
+import type { InstanceLayout } from "./instance.ts";
 import {
   assessListeners,
   ListenerExposure,
   readListeners,
-} from "./instance-listeners.ts";
-import { bootstrapProbe, probeEnvironment } from "./instance-probes.ts";
-import type { ProbeRunnerMode } from "./instance-probes.ts";
-import type { InstanceLayout } from "./instance.ts";
+  warnForeign,
+} from "./listeners.ts";
 import { s3Script } from "./s3-script.ts";
 import { UnitStartup } from "./unit-startup.ts";
 
-export { assessListeners } from "./instance-listeners.ts";
+export { assessListeners } from "./listeners.ts";
 
 export const stopUnit = Effect.fn("UnitStartup.stopUnit")(function* stopUnit(
   shell: Pick<Interface, "exec">,
@@ -108,6 +109,7 @@ export const assertStarted = Effect.fn("UnitStartup.assertStarted")(
 
       if (Predicate.isTagged(assessment, "Ready")) {
         yield* Effect.log("STARTUP_LISTENERS_PASSED", assessment.receipt);
+        yield* warnForeign(listeners.text, listeners.unitCgroups, layout);
 
         return yield* Effect.void;
       }

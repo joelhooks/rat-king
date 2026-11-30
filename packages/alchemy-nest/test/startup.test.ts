@@ -65,20 +65,29 @@ const store = ports.map((port) => line(port)).join("\n");
 
 const complete = `${store}\n${line(18_788, nodeUnit)}\n${line(18_787, nodeUnit, address)}`;
 
-it("rejects wildcard internal listeners and wrong unit or user ownership", () => {
+it("rejects wildcard internal listeners and a declared unit on another unit's port; another user's listener is foreign", () => {
   for (const output of [
     complete.replace("127.0.0.1:18788", "0.0.0.0:18788"),
     complete.replace(cgroup(nodeUnit), cgroup(storeUnit)),
-    complete.replace(cgroup(nodeUnit), cgroup(nodeUnit, 1001)),
   ]) {
     expect(
       assessListeners(output, address, true, false, unitCgroups)._tag
     ).toBe("Violation");
   }
+
+  expect(
+    assessListeners(
+      complete.replace(cgroup(nodeUnit), cgroup(nodeUnit, 1001)),
+      address,
+      true,
+      false,
+      unitCgroups
+    )._tag
+  ).toBe("Waiting");
 });
 
 it.prop(
-  "a listener outside the full declared set is always a violation; a declared listener arriving early never is",
+  "a declared unit's listener outside the declared set is a violation, a foreign listener never is, and a declared listener arriving early never is",
   {
     early: Arbitrary.schema(
       Schema.Array(
@@ -102,6 +111,7 @@ it.prop(
             nodeUnit,
             sidecarUnit,
             "rat-king-unknown.service",
+            "rat-king-tailnet.service",
             "sshd.service",
             "foreign-user",
             "missing",
@@ -167,14 +177,9 @@ it.prop(
       ...extras,
     ];
 
-    const reserved = new Set([...ports, 18_787, 18_788, 18_789]);
+    const owners = new Set([storeUnit, nodeUnit, sidecarUnit]);
 
-    const scoped = listeners.filter(
-      ({ unit, port }) =>
-        unit.startsWith("rat-king-") ||
-        unit === "foreign-user" ||
-        reserved.has(port)
-    );
+    const scoped = listeners.filter(({ unit }) => owners.has(unit));
 
     const seen = new Set(scoped.map(key));
 

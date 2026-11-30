@@ -4,14 +4,10 @@ import { HttpClient } from "effect/http";
 import { HostError } from "../../packages/alchemy-nest/src/host-shell.ts";
 import type { Interface } from "../../packages/alchemy-nest/src/host-shell.ts";
 import { declaredListeners } from "../../packages/alchemy-nest/src/listener-contract.ts";
+import { foreignReport } from "../../packages/alchemy-nest/src/listener-report.ts";
 import {
-  foreignReport,
-  foreignRows,
-  inStack,
-} from "../../packages/alchemy-nest/src/listener-report.ts";
-import {
+  classifyListeners,
   readListeners,
-  stackListeners,
 } from "../../packages/alchemy-nest/src/listeners.ts";
 import { AlarmSourcesOff } from "./alarm-config.ts";
 import { BACKUP_OWNER, backupCover } from "./alarm-maintenance.ts";
@@ -252,7 +248,7 @@ const storageFindings = (
     failures.push(`listeners ${listeners.count}/${listeners.expected}`);
   }
 
-  failures.push(...(listeners?.foreign ?? []));
+  warnings.push(...(listeners?.foreign ?? []));
 
   if (slots?.alarm === true) {
     failures.push("storage alarm");
@@ -660,19 +656,19 @@ export const collectHealth = Effect.fn("Nest.health")(function* collectHealth(
   });
 
   const listeners = readListeners({ exec: (argv) => bounded(argv) }).pipe(
-    Effect.map((evidence) => ({
-      count:
-        stackListeners(evidence.text, evidence.unitCgroups).length -
-        foreignRows(
-          stackListeners(evidence.text, evidence.unitCgroups),
-          inStack
-        ).length,
-      expected: declaredListeners(input.publicIPv4, true, input.sidecar).length,
-      foreign: foreignReport(
-        stackListeners(evidence.text, evidence.unitCgroups),
-        inStack
-      ),
-    }))
+    Effect.map((evidence) => {
+      const { owned, foreign } = classifyListeners(
+        evidence.text,
+        evidence.unitCgroups
+      );
+
+      return {
+        count: owned.length,
+        expected: declaredListeners(input.publicIPv4, true, input.sidecar)
+          .length,
+        foreign: foreignReport(foreign),
+      };
+    })
   );
 
   const slots = bounded([

@@ -69,14 +69,73 @@ const naming = {
   ),
 };
 
-it("a clean layout is Ready", () => {
-  expect(assessListeners(clean, address, true, false, unitCgroups)._tag).toBe(
-    "Ready"
-  );
+const Stranger = Schema.Struct({
+  bind: Schema.Literals(["127.0.0.1", "0.0.0.0", "[::]", "[::1]", address]),
+  cgroup: Schema.Literals([
+    "/user.slice/session-3.scope",
+    "/user.slice/rat.slice/rat-king.slice/rat-king-tailnet.service",
+    "/user.slice/rat.slice/rat-king.slice/rat-king-backup.service",
+    "/user.slice/user-1001.slice/rat.slice/rat-king.slice/rat-king-celld.service",
+    "",
+  ]),
+  port: Schema.Union([
+    Schema.Literals(
+      declaredListeners(address, true, true).map(({ port }) => port)
+    ),
+    Schema.Int.check(Schema.isBetween({ maximum: 65_535, minimum: 1 })),
+  ]),
 });
 
+const stranger = ({
+  bind,
+  cgroup: path,
+  port,
+}: {
+  readonly bind: string;
+  readonly cgroup: string;
+  readonly port: number;
+}) =>
+  `LISTEN 0 128 ${bind}:${port} 0.0.0.0:* users:(("stranger",pid=99,fd=9))${path === "" ? "" : ` cgroup:${path}`}`;
+
+it.prop(
+  "foreign listeners never change the gate's verdict, and a missing declared listener is never Ready",
+  {
+    drop: Arbitrary.schema(
+      Schema.Int.check(Schema.isBetween({ maximum: 12, minimum: -1 }))
+    ),
+    foreigners: Arbitrary.schema(
+      Schema.Array(Stranger).check(Schema.isMaxLength(8))
+    ),
+  },
+  ({ drop, foreigners }) => {
+    const ours = clean.split("\n").filter((_, index) => index !== drop);
+    const missing = ours.length < clean.split("\n").length;
+
+    const alone = assessListeners(
+      ours.join("\n"),
+      address,
+      true,
+      false,
+      unitCgroups
+    )._tag;
+
+    const mixed = assessListeners(
+      [...ours, ...foreigners.map(stranger)]
+        .toSorted((a, b) => a.localeCompare(b))
+        .join("\n"),
+      address,
+      true,
+      false,
+      unitCgroups
+    )._tag;
+
+    expect(mixed).toBe(alone);
+    expect(mixed).toBe(missing ? "Waiting" : "Ready");
+  }
+);
+
 it.effect.prop(
-  "a foreign listener on a stack port fails the probe and names its process, address-agnostic",
+  "a foreign listener on a stack port passes the probe and stops nothing, address-agnostic",
   { ...naming, v6: Arbitrary.schema(Schema.Boolean) },
   ({ pid, process, v6 }) =>
     Effect.gen(function* foreignPort() {
@@ -84,17 +143,14 @@ it.effect.prop(
 
       const output = `${clean}\n${foreign(process, pid, v6 ? "[::1]" : "127.0.0.1")}`;
 
-      const failure = yield* listenerProbe(
+      const result = yield* listenerProbe(
         yield* scripted(output, calls),
         address,
         true,
         false
       ).pipe(Effect.result);
 
-      expect(Result.isFailure(failure)).toBe(true);
-      expect(String(Result.isFailure(failure) && failure.failure)).toContain(
-        `port 18787 held by ${process} (pid ${pid}), not a Rat King unit`
-      );
+      expect(Result.isSuccess(result)).toBe(true);
       expect(calls.some((argv) => argv.includes("stop"))).toBe(false);
     })
 );
@@ -124,10 +180,15 @@ it.effect.prop(
 
 it.effect.prop(
   "the digest names a foreign listener and does not count it as ours",
-  naming,
-  ({ pid, process }) =>
+  { ...naming, tailnet: Arbitrary.schema(Schema.Boolean) },
+  ({ pid, process, tailnet }) =>
     Effect.gen(function* digest() {
-      const output = `${clean}\n${foreign(process, pid)}`;
+      const output = `${clean}\n${
+        tailnet
+          ? `LISTEN 0 4096 0.0.0.0:${pid} 0.0.0.0:* users:(("${process}",pid=${pid},fd=9)) cgroup:/user.slice/rat.slice/rat-king.slice/rat-king-tailnet.service`
+          : foreign(process, pid)
+      }`;
+
       const inner = yield* scripted(output);
 
       const facts = yield* collectHealth(
@@ -161,9 +222,10 @@ it.effect.prop(
         )
       );
 
+      const wording = `port ${tailnet ? pid : 18_787} held by ${process} (pid ${pid}), not a Rat King unit`;
+
       expect(facts.listeners?.count).toBe(facts.listeners?.expected);
-      expect(assess(facts).reasons).toContain(
-        `port 18787 held by ${process} (pid ${pid}), not a Rat King unit`
-      );
+      expect(facts.listeners?.foreign).toStrictEqual([wording]);
+      expect(assess(facts).reasons).toContain(wording);
     })
 );

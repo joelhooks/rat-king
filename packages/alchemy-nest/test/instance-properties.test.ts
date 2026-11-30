@@ -4,9 +4,9 @@ import { expect } from "vitest";
 
 import { deploymentStageLayout } from "../src/deployment-stage.ts";
 import { declaredListeners } from "../src/instance-listener-contract.ts";
-import { assessListeners } from "../src/instance-listeners.ts";
 import { InstanceNameSchema, instanceLayout } from "../src/instance.ts";
 import type { InstanceLayout } from "../src/instance.ts";
+import { assessListeners } from "../src/listeners.ts";
 import { nodeUnit, sliceUnit, storeUnit } from "../src/service-units.ts";
 import {
   storageRetentionTimer,

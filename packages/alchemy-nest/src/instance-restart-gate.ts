@@ -3,13 +3,13 @@ import { Config, Effect, Schema } from "effect";
 
 import { AbsolutePath, refuse } from "./files.ts";
 import { assertStarted, stopUnits } from "./instance-startup-contract.ts";
-import { waitForStorage } from "./instance-storage-readiness.ts";
 import {
   InstanceNameSchema,
   PortBaseSchema,
   instanceLayout,
 } from "./instance.ts";
 import { localExec } from "./local-exec.ts";
+import { waitForStorage } from "./storage-readiness.ts";
 
 const program = Effect.gen(function* restartGate() {
   const address = yield* Schema.decodeUnknownEffect(Schema.String)(
