@@ -180,6 +180,7 @@ import {
   isThreadName,
   standingOf,
   stillMinting,
+  T3_RELAY_RENDER,
   undeliverableReason,
 } from "./t3-enrollment.ts";
 import type { MintOptions, Standing } from "./t3-enrollment.ts";
@@ -732,6 +733,8 @@ export class RatKing extends Context.Service<
 >()("pi-ratking/RatKing") {}
 
 interface FollowOptions {
+  readonly afterSeq?: number;
+  readonly reader?: "t3-relay";
   readonly session: string;
   readonly ready: Effect.Effect<void>;
   readonly retrying: Effect.Effect<void>;
@@ -884,11 +887,15 @@ const threadIdentity = (
 const absent = (failure: { readonly _tag: string }) =>
   Schema.is(MailboxClientError)(failure) && failure.status === 404;
 
-const transient = (failure: { readonly _tag: string }) =>
+export const transient = (failure: { readonly _tag: string }) =>
   HttpClientError.isHttpClientError(failure) ||
   Predicate.isTagged(failure, "TimeoutError") ||
   (Schema.is(MailboxClientError)(failure) &&
-    (failure.status === undefined || failure.status >= 500));
+    failure.error !== "InvalidPeerDocument" &&
+    (failure.error === "MailboxUnavailable" ||
+      failure.status === 429 ||
+      failure.status === undefined ||
+      failure.status >= 500));
 
 const lookupCause = (failure: { readonly _tag: string }) =>
   Schema.is(MailboxClientError)(failure) && failure.status !== undefined
@@ -2352,7 +2359,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           `Could not check whether ${row} exists: ${lookupCause(failure)}; nothing was sent`
         )
       : refused("T3LookupRefused")(
-          `The mailbox refused the lookup of ${row}: ${lookupCause(failure)}; this sender's key or registration was not accepted, and nothing was sent`
+          `The lookup of ${row} failed: ${lookupCause(failure)}; nothing was sent`
         );
   };
 
@@ -2398,6 +2405,63 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     );
   });
 
+  const optionalCopy = (skip: boolean, name: string, failure: NotDelivered) =>
+    skip
+      ? Effect.logWarning("T3 copy skipped: recipient could not be resolved", {
+          name,
+        }).pipe(Effect.as(Option.none<Target>()))
+      : Effect.fail(failure);
+
+  const resolveTarget = Effect.fn("RatKing.resolveTarget")(
+    function* resolveTarget(
+      identity: Parameters<typeof ownIdentity>[0],
+      name: string,
+      copy: boolean
+    ) {
+      const route = yield* resolveRecipient(issuerCall(identity), name).pipe(
+        Deadline.timeoutOrElse({
+          duration: ROUTE_MS,
+          orElse: () => Effect.succeed(Option.none<Route>()),
+        }),
+        Effect.mapError((refusal) => refused(refusal.code)(refusal.reason)),
+        Effect.result
+      );
+
+      if (Result.isFailure(route)) {
+        return yield* optionalCopy(
+          copy && isThreadName(name),
+          name,
+          route.failure
+        );
+      }
+
+      const forwarded = route.success.pipe(
+        Option.filter((item) => item.chain.length > 1)
+      );
+
+      const row = Option.match(forwarded, {
+        onNone: () => name,
+        onSome: (destination) => destination.name,
+      });
+
+      const resolved = yield* resolveRow(identity, row).pipe(Effect.result);
+
+      if (Result.isFailure(resolved)) {
+        return yield* optionalCopy(
+          copy && isThreadName(row),
+          name,
+          resolved.failure
+        );
+      }
+
+      const found = resolved.success;
+
+      return Option.some(
+        Option.isSome(forwarded) ? { ...found, name, resolvedTo: row } : found
+      );
+    }
+  );
+
   const transmit = Effect.fn("RatKing.transmit")(function* transmit<B>(
     to: string,
     body: string | LexiconRecordValue,
@@ -2438,27 +2502,17 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     for (const name of names) {
       yield* reportPhase(options, SendPhase.Resolving({ name }));
 
-      const forwarded = (yield* resolveRecipient(
-        issuerCall(own.identity),
-        name
-      ).pipe(
-        Deadline.timeoutOrElse({
-          duration: ROUTE_MS,
-          orElse: () => Effect.succeed(Option.none<Route>()),
-        }),
-        Effect.mapError((refusal) => refused(refusal.code)(refusal.reason))
-      )).pipe(Option.filter((route) => route.chain.length > 1));
+      const resolved = yield* resolveTarget(
+        own.identity,
+        name,
+        name !== names[0]
+      );
 
-      const row = Option.match(forwarded, {
-        onNone: () => name,
-        onSome: (route) => route.name,
-      });
+      if (Option.isNone(resolved)) {
+        continue;
+      }
 
-      const found = yield* resolveRow(own.identity, row);
-
-      const target: Target = Option.isSome(forwarded)
-        ? { ...found, name, resolvedTo: row }
-        : found;
+      const target = resolved.value;
 
       if (
         target.did === own.did &&
@@ -2505,11 +2559,12 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     const checkReaders = Effect.fn("RatKing.checkReaders")(
       function* checkReaders(
         type: string,
+        deliverable: readonly Target[],
         presence: (
           did: string
         ) => Effect.Effect<PresenceValue, MailboxClientError>
       ) {
-        for (const target of targets) {
+        for (const target of deliverable) {
           const current = yield* presenceOf(target.did, presence(target.did));
 
           const reason = readerCannotRender(
@@ -2527,6 +2582,93 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       }
     );
 
+    const checkT3Relays = Effect.fn("RatKing.checkT3Relays")(
+      function* checkT3Relays(client: Prepared) {
+        const deliverable: Target[] = [];
+
+        for (const target of targets) {
+          const name = target.resolvedTo ?? target.name;
+
+          if (!isThreadName(name)) {
+            deliverable.push(target);
+
+            continue;
+          }
+
+          const presence = yield* client
+            .presence(target.did)
+            .pipe(Effect.result);
+
+          if (Result.isFailure(presence)) {
+            if (target !== primary) {
+              yield* Effect.logWarning(
+                "Could not check the T3 relay for a copy; copy skipped",
+                { name }
+              );
+
+              continue;
+            }
+
+            return yield* refused("T3LookupUnavailable")(
+              `Could not check the live relay for ${name}: ${lookupCause(presence.failure)}; nothing was sent`
+            );
+          }
+
+          const current = presence.success;
+
+          if (current.held && current.renders === undefined) {
+            yield* Effect.logWarning(
+              "T3 relay capability unavailable on this mailbox version",
+              { name }
+            );
+
+            deliverable.push(target);
+
+            continue;
+          }
+
+          if (
+            !current.held ||
+            current.renders?.includes(T3_RELAY_RENDER) !== true
+          ) {
+            if (target !== primary) {
+              yield* Effect.logWarning("T3 copy skipped: no live relay", {
+                name,
+              });
+
+              continue;
+            }
+
+            const standing = yield* standingOf(name).pipe(
+              services,
+              Effect.option
+            );
+
+            const desk = standing.pipe(Option.flatMap(deskOnRecord));
+
+            const reason = `T3Undeliverable: ${name} has no live T3 relay`;
+
+            return yield* Option.match(desk, {
+              onNone: () =>
+                refused("T3Undeliverable")(
+                  `${reason}; its desk is not known on this host`
+                ),
+              onSome: (deskName) =>
+                new NotDelivered({
+                  code: "T3Undeliverable",
+                  desk: deskName,
+                  reason: `${reason}; its desk is ${deskName}`,
+                }),
+            });
+          }
+
+          deliverable.push(target);
+        }
+
+        return deliverable;
+      }
+    );
+
     return yield* Effect.gen(function* sealAndSend() {
       const client = yield* prepare({
         endpoint: settings.endpoint,
@@ -2534,6 +2676,8 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         peers: targets.map((target) => target.document),
         serviceDid: settings.serviceDid,
       });
+
+      const deliverable = yield* checkT3Relays(client);
 
       const textBody = Match.value(body).pipe(
         Match.when(Match.string, (text) => Option.some(text)),
@@ -2570,8 +2714,8 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           body: Option.getOrElse(textBody, () => ""),
           cc:
             options.copyTo === undefined
-              ? targets.slice(1).map(targetRow)
-              : targets.map(targetRow),
+              ? deliverable.slice(1).map(targetRow)
+              : deliverable.map(targetRow),
           from: own.name,
           thread: options.thread ?? id,
           to: options.copyTo ?? targetRow(primary),
@@ -2619,12 +2763,12 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           Option.getOrElse(json, () => Option.getOrElse(textBody, () => ""))
         );
 
-        yield* checkReaders(type, client.presence);
+        yield* checkReaders(type, deliverable, client.presence);
       }
 
       const envelopes: Defs.EncryptedEnvelopeValue[] = [];
 
-      for (const target of targets) {
+      for (const target of deliverable) {
         envelopes.push(
           yield* client.seal(
             target.did,
@@ -2646,7 +2790,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       yield* observed("dispatch", options.onDispatch);
 
       for (const envelope of envelopes) {
-        const target = targets.find(
+        const target = deliverable.find(
           (entry) => entry.did === envelope.aad.recipientDid
         );
 
@@ -2796,7 +2940,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
       const recipients = recipientLevels(
         primary.name,
-        targets.slice(1).map((target) => target.name),
+        deliverable.slice(1).map((target) => target.name),
         options.kind ?? "message",
         options.quiet
       );
@@ -2812,7 +2956,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         body: Option.getOrElse(textBody, () =>
           Option.getOrElse(json, () => "")
         ),
-        cc: targets.slice(1).map((target) => target.name),
+        cc: deliverable.slice(1).map((target) => target.name),
         encrypted: encrypt,
         from: own.name,
         kind: options.kind ?? "message",
@@ -4115,13 +4259,17 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         `${provisionLabel(own.name)}.json`
       );
 
-      const saved = yield* fs.readFileString(checkpoint).pipe(
-        Effect.flatMap(
-          Schema.decodeUnknownEffect(Schema.fromJsonString(Cursor))
-        ),
-        Effect.map(({ afterSeq }) => afterSeq),
-        Effect.orElseSucceed(() => 0)
-      );
+      const relay = options.reader === "t3-relay";
+
+      const saved = relay
+        ? (options.afterSeq ?? 0)
+        : yield* fs.readFileString(checkpoint).pipe(
+            Effect.flatMap(
+              Schema.decodeUnknownEffect(Schema.fromJsonString(Cursor))
+            ),
+            Effect.map(({ afterSeq }) => afterSeq),
+            Effect.orElseSucceed(() => 0)
+          );
 
       const client = yield* prepare({
         endpoint: settings.endpoint,
@@ -4145,25 +4293,31 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
               item,
               meta.ackOutcome.pipe(
                 Effect.mapError(unreachable),
-                Effect.flatMap((outcome) =>
-                  outcome === "delegated"
-                    ? refused("NotAttempted")(
-                        "Delegated mail cannot be acknowledged by this reader"
+                Effect.flatMap((outcome) => {
+                  if (outcome === "delegated") {
+                    return refused("NotAttempted")(
+                      "Delegated mail cannot be acknowledged by this reader"
+                    );
+                  }
+
+                  if (relay) {
+                    return Effect.void;
+                  }
+
+                  return writePrivateJson(
+                    checkpoint,
+                    JSON.stringify({ afterSeq: meta.seq })
+                  ).pipe(
+                    Effect.provideService(FileSystem.FileSystem, fs),
+                    Effect.provideService(Path.Path, path),
+                    Effect.tapError(() =>
+                      Effect.logWarning(
+                        "Rat King citizen cursor not written; settled mail will be skipped on replay"
                       )
-                    : writePrivateJson(
-                        checkpoint,
-                        JSON.stringify({ afterSeq: meta.seq })
-                      ).pipe(
-                        Effect.provideService(FileSystem.FileSystem, fs),
-                        Effect.provideService(Path.Path, path),
-                        Effect.tapError(() =>
-                          Effect.logWarning(
-                            "Rat King citizen cursor not written; settled mail will be skipped on replay"
-                          )
-                        ),
-                        Effect.ignore
-                      )
-                )
+                    ),
+                    Effect.ignore
+                  );
+                })
               )
             );
           }),
@@ -4173,14 +4327,61 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           failOnHeld: true,
           harness: {
             $type: "sh.mschf.ratking.runtime.lease#other",
-            kind: "ratking-mcp",
+            kind: relay ? "ratking-t3-relay" : "ratking-mcp",
             sessionId: options.session,
           },
           idlePollInterval: "30 seconds",
           leaseName: own.name,
           onDrained: () => options.ready,
+          onInvalidSignature: (event, meta) => {
+            if (!relay) {
+              return Effect.fail(
+                new MailboxClientError({
+                  error: "InvalidSignature",
+                  reason: "Invalid application signature",
+                })
+              );
+            }
+
+            const { message } = event.receipt;
+
+            return deliver(
+              {
+                encrypted: true,
+                received: {
+                  body: "",
+                  cc: false,
+                  did: message.senderDid,
+                  from: message.senderDid,
+                  id: message.messageId,
+                  kind: "message",
+                  label: Option.none(),
+                  replyTo: Option.none(),
+                  summary: Option.none(),
+                  verified: false,
+                },
+                redelivered: meta.redelivered,
+                seq: meta.seq,
+                state: meta.redelivered ? "delivered" : "accepted",
+              },
+              meta.ackOutcome.pipe(
+                Effect.mapError(unreachable),
+                Effect.flatMap((outcome) =>
+                  outcome === "delegated"
+                    ? refused("NotAttempted")(
+                        "Delegated mail cannot be acknowledged by this reader"
+                      )
+                    : Effect.void
+                )
+              )
+            ).pipe(
+              Effect.mapError(
+                (failure) => new MailboxClientError({ reason: failure.reason })
+              )
+            );
+          },
           onRetry: () => options.retrying,
-          renders: RENDERS,
+          renders: relay ? [...RENDERS, T3_RELAY_RENDER] : RENDERS,
         }
       );
     },

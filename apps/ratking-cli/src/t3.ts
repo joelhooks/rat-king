@@ -1,17 +1,17 @@
 import { Settings } from "@rat-king/ratking-client/config";
 import { canonicalName } from "@rat-king/ratking-client/name";
 import { Inbox, NotDelivered } from "@rat-king/ratking-client/ratking";
-import type { Located } from "@rat-king/ratking-client/ratking";
 import {
   deriveRecord,
   enrolAndMint,
   isThreadName,
+  standingOf,
 } from "@rat-king/ratking-client/t3-enrollment";
-import { Config, Console, Context, Effect, Option } from "effect";
+import { Config, Console, Context, Effect, Option, Predicate } from "effect";
 
 import { Usage } from "./faults.ts";
 
-export const HOLD_COMMAND = "ratking inbox --hold";
+const PEEK_COMMAND = "ratking inbox";
 
 export const Cwd = Context.Reference<string>("ratking-cli/Cwd", {
   defaultValue: () => process.cwd(),
@@ -24,7 +24,8 @@ export const t3Thread = Config.option(Config.String("T3CODE_THREAD_ID")).pipe(
 );
 
 const ratkingName = Config.option(Config.String("RATKING_NAME")).pipe(
-  Effect.map(Option.filter((name) => name !== "off")),
+  Effect.map(Option.map((name) => name.trim())),
+  Effect.map(Option.filter((name) => name !== "off" && name !== "")),
   Effect.orElseSucceed(() => Option.none<string>())
 );
 
@@ -134,24 +135,22 @@ export const threadGuard = (
               return yield* Effect.fail(successorRefusal(own, next));
             }
 
+            const standing = yield* standingOf(next).pipe(
+              Effect.mapError(() => successorRefusal(own, next))
+            );
+
+            if (!Predicate.isTagged(standing, "Active")) {
+              return yield* successorRefusal(own, next);
+            }
+
             return own;
           }),
       })
     )
   );
 
-export const requireMinted = (located: Located) =>
-  located.held
-    ? Effect.void
-    : Effect.fail(
-        new Usage({
-          accepted: "a T3 thread name that a send has minted on this machine",
-          fix: `ratking send --to <desk> --summary "..." --body "..." mints ${located.name}`,
-          reason: `T3 thread name ${located.name} has no key yet; send once first to mint it`,
-        })
-      );
-
 const OPERATOR = new Set([
+  "health",
   "identity",
   "provision",
   "unretire",
@@ -201,11 +200,11 @@ export const operatorRefusal = (thread: string) =>
   });
 
 const pendingText = (name: string, count: string) =>
-  `🐀 T3 ${name} · ${count} unread held for this thread · read with: ${HOLD_COMMAND}`;
+  `🐀 T3 ${name} · ${count} unread held for this thread · read with: ${PEEK_COMMAND}`;
 
-export const pendingLine = (name: string, json: boolean) =>
+export const pendingLine = (name: string) =>
   Effect.gen(function* printPending() {
-    if (json || Option.isNone(yield* t3Thread)) {
+    if (Option.isNone(yield* t3Thread)) {
       return;
     }
 
@@ -216,7 +215,7 @@ export const pendingLine = (name: string, json: boolean) =>
     yield* Console.error(
       Option.match(peeked, {
         onNone: () =>
-          `🐀 T3 ${name} · pending: unavailable · read with: ${HOLD_COMMAND}`,
+          `🐀 T3 ${name} · pending: unavailable · read with: ${PEEK_COMMAND}`,
         onSome: (found) =>
           pendingText(
             name,

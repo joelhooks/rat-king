@@ -1,5 +1,5 @@
 import { NodeServices, NodeCrypto } from "@effect/platform-node";
-import { Effect, Layer, Logger, Option } from "effect";
+import { Effect, Layer, Logger, Option, References } from "effect";
 import { Command } from "effect/cli";
 
 import { isUsageError, refuseUsage } from "../../mailbox/cli/usage.ts";
@@ -59,6 +59,7 @@ const runCommand = (args: readonly string[]) =>
     args
   ).pipe(
     Effect.catchIf(isUsageError, refuseUsage(command, args)),
+    Effect.provideService(References.MinimumLogLevel, "Warn"),
     Effect.provide(NodeCrypto.layer)
   );
 

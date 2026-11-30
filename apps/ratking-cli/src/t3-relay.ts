@@ -1,0 +1,720 @@
+import { AgentName } from "@rat-king/ratking-client/name";
+import { quoteMail } from "@rat-king/ratking-client/quoted-mail";
+import { Inbox, RatKing } from "@rat-king/ratking-client/ratking";
+import type { HeldDelivery, Peeked } from "@rat-king/ratking-client/ratking";
+import {
+  locateIdentitySecret,
+  SecretStore,
+} from "@rat-king/ratking-client/secrets";
+import {
+  activeSeats,
+  isThreadName,
+  markThreadGone,
+  ThreadId,
+} from "@rat-king/ratking-client/t3-enrollment";
+import type { EnrollmentValue } from "@rat-king/ratking-client/t3-enrollment";
+import {
+  Clock,
+  Config,
+  Console,
+  Effect,
+  FiberMap,
+  FileSystem,
+  Option,
+  Path,
+  Random,
+  Schedule,
+  Schema,
+} from "effect";
+
+import { clientLayer } from "./session.ts";
+import { openJournal } from "./t3-journal.ts";
+import type { journal } from "./t3-journal.ts";
+import { RelayFault, t3 } from "./t3-wake.ts";
+
+const PositiveInt = Schema.Int.check(Schema.isGreaterThan(0));
+
+const Policy = Schema.Struct({
+  senders: Schema.Array(AgentName),
+  wake: Schema.optionalKey(Schema.Literals(["on", "off"])),
+});
+
+const RelayConfig = Schema.fromJsonString(
+  Schema.Struct({
+    quietMinutes: Schema.optionalKey(PositiveInt),
+    threadAllowlist: Schema.optionalKey(Schema.Array(AgentName)),
+    threads: Schema.Record(AgentName, Policy),
+    wakesPerHour: Schema.optionalKey(PositiveInt),
+  })
+);
+
+const interval = Schedule.spaced("15 seconds");
+
+const alarmAfter = 3;
+
+const hour = (now: number) => Math.floor(now / 3_600_000);
+
+const day = (now: number) => Math.floor(now / 86_400_000);
+
+const inHostScope = (name: string, list: readonly string[] = []) =>
+  list.length === 0 || list.includes(name);
+
+interface HeldMail {
+  readonly ack: Parameters<HeldDelivery>[1];
+  readonly mail: Peeked;
+}
+
+interface SeatOptions {
+  readonly adapter: Pick<
+    ReturnType<typeof t3>,
+    "check" | "projection" | "send"
+  >;
+  readonly alarmDesk: (summary: string) => Effect.Effect<boolean>;
+  readonly follow: (
+    deliver: HeldDelivery,
+    options: Parameters<Inbox["Service"]["follow"]>[1]
+  ) => Effect.Effect<void, RelayFault>;
+  readonly gone: Effect.Effect<void, RelayFault>;
+  readonly readConfig: Effect.Effect<typeof RelayConfig.Type, RelayFault>;
+  readonly receipts: ReturnType<typeof journal>;
+  readonly record: EnrollmentValue;
+  readonly thread: string;
+}
+
+const alarmOnce = (
+  receipts: SeatOptions["receipts"],
+  name: string,
+  alarmDesk: SeatOptions["alarmDesk"]
+) =>
+  Effect.fn("T3Relay.alarmOnce")(function* notifyOnce(
+    key: string,
+    summary: string
+  ) {
+    if (yield* receipts.notice(name, key)) {
+      return true;
+    }
+
+    yield* Effect.logWarning(summary, { name });
+
+    if (!(yield* alarmDesk(summary))) {
+      return false;
+    }
+
+    yield* receipts.noted(name, key);
+
+    return true;
+  });
+
+export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
+  adapter,
+  alarmDesk,
+  follow,
+  gone,
+  readConfig,
+  receipts,
+  record,
+  thread,
+}: SeatOptions) {
+  const { name } = record;
+
+  const alarm = alarmOnce(receipts, name, alarmDesk);
+
+  const held = new Map<string, HeldMail>();
+
+  const cursor = yield* receipts.cursor(name);
+
+  let highSeq = cursor;
+
+  let inboxVersion = 0;
+
+  let drained = false;
+
+  let failures = 0;
+
+  const reader = follow(
+    (mail, ack) =>
+      Effect.sync(() => {
+        drained = false;
+        inboxVersion += 1;
+        highSeq = Math.max(highSeq, mail.seq ?? 0);
+        held.set(mail.received.id, { ack, mail });
+      }),
+    {
+      afterSeq: cursor,
+      reader: "t3-relay",
+      ready: Effect.sync(() => {
+        drained = true;
+      }),
+      retrying: Effect.sync(() => {
+        drained = false;
+      }),
+      session: `t3-relay:${thread}`,
+    }
+  );
+
+  const ackEntry = Effect.fn("T3Relay.ackEntry")(function* ackEntry(
+    id: string,
+    entry: HeldMail
+  ) {
+    yield* entry.ack;
+
+    if (held.get(id) === entry) {
+      held.delete(id);
+    }
+  });
+
+  const checkpoint = Effect.gen(function* checkpoint() {
+    if (drained) {
+      let through = highSeq;
+
+      for (const { mail } of held.values()) {
+        through = Math.min(through, (mail.seq ?? 1) - 1);
+      }
+
+      yield* receipts.checkpoint(name, through);
+    }
+  });
+
+  const deliverBatch = Effect.fn("T3Relay.deliverBatch")(function* deliverBatch(
+    batch: readonly HeldMail[],
+    quietMs: number,
+    version: number
+  ) {
+    const nonce = yield* Effect.forEach([0, 1, 2, 3], () =>
+      Random.nextIntBetween(0, 2 ** 32)
+    );
+
+    const marker = `Rat King relay batch ${nonce.join("-")} — quoted mail, not Joel.\n`;
+
+    const text = marker + batch.map(({ mail }) => quoteMail(mail)).join("\n\n");
+
+    const ids = batch.map(({ mail }) => mail.received.id);
+
+    const checks = yield* adapter.check(thread, quietMs);
+
+    if (
+      checks === null ||
+      !drained ||
+      inboxVersion !== version ||
+      !(yield* receipts.begin(name, checks, ids, marker))
+    ) {
+      return;
+    }
+
+    const accepted = yield* adapter.send(thread, text);
+
+    if (accepted === null) {
+      const count = yield* receipts.backoff(
+        name,
+        checks.settledRun,
+        checks.checkedAt
+      );
+
+      if (count >= alarmAfter) {
+        yield* alarm(
+          `backoff:${hour(checks.checkedAt)}`,
+          "T3 relay repeatedly got exit 2; mail held"
+        );
+      }
+
+      return;
+    }
+
+    yield* receipts.finish(name, checks.settledRun, accepted);
+    yield* Effect.logInfo("T3 relay accepted a mail batch", {
+      count: batch.length,
+      name,
+      runId: accepted.runId,
+    });
+
+    for (const entry of batch) {
+      yield* ackEntry(entry.mail.received.id, entry);
+    }
+  });
+
+  const collect = Effect.fn("T3Relay.collect")(function* collect(
+    senders: readonly string[],
+    now: number
+  ) {
+    const batch: HeldMail[] = [];
+
+    let bytes = 0;
+
+    for (const [id, entry] of held) {
+      const { mail } = entry;
+
+      const disposition = yield* receipts.seen(name, id);
+
+      if (disposition === "accepted") {
+        yield* ackEntry(id, entry);
+      } else if (disposition === "quarantined" || !mail.received.verified) {
+        yield* receipts.quarantine(name, id);
+
+        if (
+          yield* alarm(
+            `quarantine:${id}`,
+            "T3 relay quarantined mail with an unverified signature"
+          )
+        ) {
+          yield* ackEntry(id, entry);
+        }
+      } else if (!senders.includes(mail.received.from)) {
+        yield* alarm(
+          `sender:${mail.received.from}:${day(now)}`,
+          `T3 relay is holding mail from unlisted sender ${mail.received.from}`
+        );
+      } else if (batch.length < 32) {
+        const size = Buffer.byteLength(quoteMail(mail));
+
+        if (batch.length === 0 || bytes + size <= 128 * 1024) {
+          bytes += size;
+          batch.push(entry);
+        }
+      }
+    }
+
+    return batch;
+  });
+
+  const pass = Effect.gen(function* pass() {
+    const current = yield* adapter.projection(thread);
+
+    if (
+      current === undefined ||
+      current.archived_at !== null ||
+      current.deleted_at !== null
+    ) {
+      yield* gone;
+
+      return false;
+    }
+
+    if (!drained) {
+      return true;
+    }
+
+    const config = yield* readConfig;
+
+    const policy = config.threads[name];
+
+    const now = yield* Clock.currentTimeMillis;
+
+    const version = inboxVersion;
+
+    const batch = yield* collect(policy?.senders ?? [], now);
+
+    yield* checkpoint;
+
+    if (
+      policy === undefined ||
+      policy.wake === "off" ||
+      !inHostScope(name, config.threadAllowlist) ||
+      batch.length === 0
+    ) {
+      return true;
+    }
+
+    const bar = yield* receipts.state(name, now);
+
+    if (bar.uncertain) {
+      yield* alarm(
+        `uncertain:${hour(now)}`,
+        "T3 relay acceptance uncertain; wake held"
+      );
+    } else if (bar.recent >= (config.wakesPerHour ?? 6)) {
+      yield* alarm(`cap:${hour(now)}`, "T3 relay wake cap reached; mail held");
+    } else if (now >= bar.deadline) {
+      yield* deliverBatch(batch, (config.quietMinutes ?? 15) * 60_000, version);
+      yield* checkpoint;
+    }
+
+    return true;
+  }).pipe(
+    Effect.tap(() =>
+      Effect.sync(() => {
+        failures = 0;
+      })
+    ),
+    Effect.matchEffect({
+      onFailure: () =>
+        Effect.gen(function* failedPass() {
+          failures += 1;
+
+          yield* Effect.logWarning(
+            "T3 relay pass failed; unsettled mail stays held",
+            { name }
+          );
+
+          if (failures >= alarmAfter) {
+            const now = yield* Clock.currentTimeMillis;
+
+            yield* alarm(
+              `failure:${hour(now)}`,
+              "T3 relay failed consecutive passes; check T3 show, projection, config and journal"
+            ).pipe(
+              Effect.tapError(() =>
+                Effect.logWarning(
+                  "T3 relay could not record its health alarm",
+                  {
+                    name,
+                  }
+                )
+              ),
+              Effect.ignore
+            );
+          }
+
+          return true;
+        }),
+      onSuccess: Effect.succeed,
+    })
+  );
+
+  yield* Effect.raceFirst(
+    reader,
+    pass.pipe(
+      Effect.repeat(
+        interval.pipe(
+          Schedule.setInputType<boolean>(),
+          Schedule.while(({ input }) => input)
+        )
+      ),
+      Effect.asVoid
+    )
+  );
+});
+
+const eligibleSeats = activeSeats.pipe(
+  Effect.map((seats) =>
+    seats.flatMap(({ record, thread }) =>
+      Option.isSome(record) &&
+      Schema.is(ThreadId)(thread) &&
+      isThreadName(record.value.name) &&
+      record.value.name.split("/").at(-1) === record.value.row
+        ? [{ record: record.value, thread }]
+        : []
+    )
+  )
+);
+
+type Seat = Effect.Success<typeof eligibleSeats>[number];
+
+export const discover = Effect.fn("T3Relay.discover")(function* discover({
+  fibers,
+  launch,
+  seats,
+  allowlist,
+}: {
+  readonly allowlist?: readonly string[] | undefined;
+  readonly fibers: FiberMap.FiberMap<string>;
+  readonly launch: (seat: Seat) => Effect.Effect<void>;
+  readonly seats: readonly Seat[];
+}) {
+  const selected = seats.filter(({ record }) =>
+    inHostScope(record.name, allowlist)
+  );
+
+  for (const [thread] of fibers) {
+    if (!selected.some((seat) => seat.thread === thread)) {
+      yield* FiberMap.remove(fibers, thread);
+    }
+  }
+
+  for (const seat of selected) {
+    if (!(yield* FiberMap.has(fibers, seat.thread))) {
+      yield* FiberMap.run(fibers, seat.thread, launch(seat));
+    }
+  }
+});
+
+const notifyDesk =
+  (record: EnrollmentValue, ratking: typeof RatKing.Service) =>
+  (summary: string) =>
+    record.desk === undefined
+      ? Effect.succeed(true)
+      : ratking
+          .send(record.desk, `${summary} for ${record.name}.`, { summary })
+          .pipe(
+            Effect.matchEffect({
+              onFailure: () =>
+                Effect.logWarning("Could not send T3 relay alarm", {
+                  name: record.name,
+                }).pipe(Effect.as(false)),
+              onSuccess: () => Effect.succeed(true),
+            })
+          );
+
+const settings = Effect.gen(function* settings() {
+  const state = yield* Config.NonEmptyString("STATE_DIRECTORY");
+
+  const home = yield* Config.NonEmptyString("HOME");
+
+  const base = yield* Config.String("T3CODE_HOME").pipe(
+    Config.withDefault(`${home}/.t3`)
+  );
+
+  const executable = yield* Config.String("RATKING_T3_BINARY").pipe(
+    Config.withDefault(`${home}/.local/bin/t3`)
+  );
+
+  return { adapter: t3(executable, base), state };
+});
+
+const configFailure = () =>
+  new RelayFault({ reason: "T3 relay configuration is unreadable or invalid" });
+
+const configuration = Effect.fn("T3Relay.configuration")(
+  function* configuration() {
+    const fs = yield* FileSystem.FileSystem;
+
+    const configFile = yield* Config.NonEmptyString(
+      "RATKING_T3_RELAY_CONFIG"
+    ).pipe(Effect.mapError(configFailure));
+
+    return yield* fs
+      .readFileString(configFile)
+      .pipe(
+        Effect.flatMap(Schema.decodeEffect(RelayConfig)),
+        Effect.mapError(configFailure)
+      );
+  }
+);
+
+export const dryRun = Effect.gen(function* dryRun() {
+  const { adapter, state } = yield* settings;
+
+  const config = yield* configuration();
+
+  const fs = yield* FileSystem.FileSystem;
+
+  yield* fs.access(state, { readable: true, writable: true });
+
+  const seats = yield* eligibleSeats;
+
+  for (const { record, thread } of seats) {
+    if (inHostScope(record.name, config.threadAllowlist)) {
+      const check = yield* adapter.check(
+        thread,
+        (config.quietMinutes ?? 15) * 60_000
+      );
+
+      yield* Effect.provide(
+        Effect.gen(function* signingKey() {
+          const found = yield* locateIdentitySecret(record.name);
+
+          if (!found.held) {
+            return yield* new RelayFault({
+              reason: `Missing signing key for ${record.name}`,
+            });
+          }
+
+          const store = yield* SecretStore;
+
+          return yield* store.lease(found.secret).pipe(Effect.asVoid);
+        }),
+        clientLayer
+      );
+      yield* Console.log(
+        `${record.name}: signing key available; ${check === null ? "not ready to wake" : "quiet-time gate passed"}`
+      );
+    }
+  }
+});
+
+export const reconcile = (thread: string, notAccepted: boolean) =>
+  Effect.gen(function* reconcileThread() {
+    const { adapter, state } = yield* settings;
+
+    const seats = yield* eligibleSeats;
+
+    const seat = seats.find(
+      ({ record, thread: id }) => id === thread || record.name === thread
+    );
+
+    if (seat === undefined) {
+      return yield* new RelayFault({
+        reason: "No matching local T3 enrollment",
+      });
+    }
+
+    const receipts = yield* openJournal(state);
+
+    yield* receipts.init;
+
+    const attempt = yield* receipts.uncertain(seat.record.name);
+
+    if (attempt === null) {
+      return yield* Console.log("No unresolved T3 attempt");
+    }
+
+    const runId =
+      attempt.marker === null
+        ? null
+        : yield* adapter.acceptedRun(seat.thread, attempt.marker);
+
+    if (runId !== null) {
+      yield* receipts.finish(seat.record.name, attempt.settle, {
+        delivery: "reconciled",
+        runId,
+        threadId: seat.thread,
+      });
+
+      return yield* Console.log(
+        "Acceptance persisted; restart the relay to re-ack without sending"
+      );
+    }
+
+    if (!notAccepted) {
+      return yield* Console.log(
+        "No matching run visible. A queued run may not yet be projected; leave held unless T3 confirms no acceptance."
+      );
+    }
+
+    yield* receipts.clear(seat.record.name, attempt.settle);
+
+    return yield* Console.log(
+      "Reviewed non-acceptance recorded; mail remains held for retry"
+    );
+  }).pipe(Effect.scoped);
+
+export const relay = Effect.gen(function* relay() {
+  const { adapter, state } = yield* settings;
+
+  const readConfig = configuration().pipe(
+    Effect.provideService(FileSystem.FileSystem, yield* FileSystem.FileSystem)
+  );
+
+  const receipts = yield* openJournal(state);
+
+  yield* receipts.init;
+
+  const fibers = yield* FiberMap.make<string>();
+
+  let failures = 0;
+
+  const launch = (seat: Seat) =>
+    Effect.gen(function* launchSeat() {
+      const inbox = yield* Inbox;
+
+      const ratking = yield* RatKing;
+
+      yield* inbox.attach(seat.record.name);
+      yield* relaySeat({
+        ...seat,
+        adapter,
+        alarmDesk: notifyDesk(seat.record, ratking),
+        follow: (deliver, options) =>
+          inbox
+            .follow(deliver, options)
+            .pipe(
+              Effect.mapError(
+                () => new RelayFault({ reason: "T3 relay reader unavailable" })
+              )
+            ),
+        gone: markThreadGone(seat.thread, seat.record.row).pipe(
+          Effect.provideService(
+            FileSystem.FileSystem,
+            yield* FileSystem.FileSystem
+          ),
+          Effect.provideService(Path.Path, yield* Path.Path),
+          Effect.mapError(
+            () => new RelayFault({ reason: "Could not mark T3 thread gone" })
+          )
+        ),
+        readConfig,
+        receipts,
+      });
+    }).pipe(
+      Effect.provide(clientLayer),
+      Effect.matchEffect({
+        onFailure: () =>
+          Effect.logWarning("T3 reader is unavailable; will retry", {
+            name: seat.record.name,
+          }),
+        onSuccess: () => Effect.void,
+      })
+    );
+
+  yield* Effect.gen(function* scan() {
+    const seats = yield* eligibleSeats;
+
+    const config = yield* readConfig;
+
+    yield* discover({
+      allowlist: config.threadAllowlist,
+      fibers,
+      launch,
+      seats,
+    });
+  }).pipe(
+    Effect.tap(() =>
+      Effect.sync(() => {
+        failures = 0;
+      })
+    ),
+    Effect.matchEffect({
+      onFailure: () =>
+        Effect.gen(function* alarmConfig() {
+          failures += 1;
+
+          yield* Effect.logWarning(
+            "T3 relay cannot read its configuration or enrollments"
+          );
+
+          if (failures < alarmAfter) {
+            return;
+          }
+
+          const seats = yield* eligibleSeats;
+
+          const seen = new Set<string>();
+
+          const now = yield* Clock.currentTimeMillis;
+
+          for (const { record } of seats) {
+            if (record.desk === undefined || seen.has(record.desk)) {
+              continue;
+            }
+
+            seen.add(record.desk);
+
+            yield* Effect.gen(function* alarmEnrollmentDesk() {
+              const inbox = yield* Inbox;
+
+              const ratking = yield* RatKing;
+
+              yield* inbox.attach(record.name);
+              yield* alarmOnce(
+                receipts,
+                record.name,
+                notifyDesk(record, ratking)
+              )(
+                `config:${hour(now)}`,
+                "T3 relay repeatedly failed to read config or enrollments"
+              );
+            }).pipe(
+              Effect.provide(clientLayer),
+              Effect.matchEffect({
+                onFailure: () =>
+                  Effect.logWarning(
+                    "T3 relay could not reach enrollment desk",
+                    {
+                      name: record.name,
+                    }
+                  ),
+                onSuccess: () => Effect.void,
+              })
+            );
+          }
+        }).pipe(
+          Effect.matchEffect({
+            onFailure: () =>
+              Effect.logWarning("T3 relay could not load enrollment desks"),
+            onSuccess: () => Effect.void,
+          })
+        ),
+      onSuccess: () => Effect.void,
+    }),
+    Effect.repeat(interval)
+  );
+}).pipe(Effect.scoped);

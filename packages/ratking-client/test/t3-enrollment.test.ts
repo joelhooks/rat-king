@@ -23,8 +23,12 @@ import {
   enrolledName,
   enrolThread,
   isThreadName,
+  markThreadGone,
   projectSlug,
   standingOf,
+  Standings,
+  stillMinting,
+  T3EnrollmentError,
 } from "../src/t3-enrollment.ts";
 
 const Hex = Schema.String.check(Schema.isPattern(/^[0-9a-fA-F]{8}$/u));
@@ -38,6 +42,28 @@ const Slug = Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9]{0,10}$/u));
 const Pad = Schema.Literals(["", " ", "\t", "  \n"]);
 
 const Layout = Schema.Literals(["git", "worktree", "muster"]);
+
+it.prop(
+  "future and unparseable enrollments never report minting",
+  [Arbitrary.schema(Slug)],
+  ([slug]) => {
+    const thread = "01234567-0123-0123-0123-0123456789ab";
+
+    for (const enrolledAt of ["bad date", "2026-01-01T00:00:00.001Z"]) {
+      const record = {
+        enrolledAt,
+        lane: "t3",
+        name: `${slug}/t3-01234567`,
+        project: slug,
+        row: "t3-01234567",
+      };
+
+      expect(
+        stillMinting(Standings.Active({ record, thread }), Date.UTC(2026, 0, 1))
+      ).toBe(false);
+    }
+  }
+);
 
 const withHome = (home: string) =>
   Effect.provide(
@@ -136,6 +162,76 @@ it.effect.prop(
       );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 30 } }
+);
+
+it.effect.prop(
+  "retirement preserves standing and refuses reuse; a new T3 fork derives its own identity",
+  [Arbitrary.schema(Hex), Arbitrary.schema(Tail), Arbitrary.schema(Slug)],
+  ([hex, tail, slug]) =>
+    Effect.gen(function* retireAndFork() {
+      const fs = yield* FileSystem.FileSystem;
+
+      const home = yield* fs.makeTempDirectoryScoped();
+
+      const where = yield* project("git", slug, slug);
+
+      const id = `mcp:${hex}${tail}`;
+
+      const changed = hex.toLowerCase().startsWith("a")
+        ? `b${hex.slice(1)}`
+        : `a${hex.slice(1)}`;
+
+      const forkId = `mcp:${changed}${tail}`;
+
+      const record = yield* enrolThread(id, where.cwd).pipe(withHome(home));
+
+      const fork = yield* enrolThread(forkId, where.cwd).pipe(withHome(home));
+
+      expect(fork.name).not.toBe(record.name);
+      yield* markThreadGone(id, record.row).pipe(withHome(home));
+      expect(yield* standingOf(record.name).pipe(withHome(home))).toEqual(
+        Standings.Gone({ record, thread: id })
+      );
+      expect(yield* enrolledName(id).pipe(withHome(home))).toEqual(
+        Option.none()
+      );
+      expect(
+        Result.isFailure(
+          yield* enrolThread(id, where.cwd).pipe(withHome(home), Effect.result)
+        )
+      ).toBe(true);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 8 } }
+);
+
+it.effect.prop(
+  "an unreadable council seat fences its 12-hex name",
+  [Arbitrary.schema(Hex), Arbitrary.schema(Tail), Arbitrary.schema(Slug)],
+  ([hex, tail, slug]) =>
+    Effect.gen(function* councilSeat() {
+      const fs = yield* FileSystem.FileSystem;
+
+      const home = yield* fs.makeTempDirectoryScoped();
+
+      const folder = seats(home);
+
+      yield* fs.makeDirectory(folder, { mode: 0o700, recursive: true });
+      yield* fs.writeFileString(`${folder}/mcp:${hex}${tail}.json`, "invalid", {
+        mode: 0o600,
+      });
+
+      const outcome = yield* standingOf(`${slug}/t3-${tail.slice(-12)}`).pipe(
+        withHome(home),
+        Effect.result
+      );
+
+      expect(
+        Result.isFailure(outcome) &&
+          Schema.is(T3EnrollmentError)(outcome.failure) &&
+          outcome.failure.reason
+      ).toContain("standing");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 8 } }
 );
 
 it.effect.prop(
@@ -302,18 +398,17 @@ it.effect.prop(
 const Extra = Schema.String.check(Schema.isPattern(/^[0-9a-z-]{1,6}$/u));
 
 it.effect.prop(
-  "only a row of exactly t3- plus 8 lowercase hex digits counts as a thread name",
+  "only t3- rows with 8 or 12 lowercase hex digits count as thread names",
   [Arbitrary.schema(Hex), Arbitrary.schema(Extra), Arbitrary.schema(Slug)],
   ([hex, extra, base]) =>
     Effect.sync(() => {
       const lower = hex.toLowerCase();
 
       expect(isThreadName(`${base}/t3-${lower}`)).toBe(true);
-      expect(isThreadName(`${base}/t3-${lower}${extra}`)).toBe(false);
-      expect(isThreadName(`${base}/t3-${lower.slice(1)}`)).toBe(false);
-      expect(isThreadName(`${base}/t3-${extra}`)).toBe(
-        /^[0-9a-f]{8}$/u.test(extra)
+      expect(isThreadName(`${base}/t3-${lower}${extra}`)).toBe(
+        /^[0-9a-f]{4}$/u.test(extra)
       );
+      expect(isThreadName(`${base}/t3-${lower.slice(1)}`)).toBe(false);
     }),
   { arbitrary: { runs: 100 } }
 );

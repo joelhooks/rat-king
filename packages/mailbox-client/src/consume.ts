@@ -138,6 +138,10 @@ export interface ConsumeOptions {
     error: MailboxClientError
   ) => Effect.Effect<Option.Option<OpenedMessage>>;
   readonly onSkip?: (skipped: Skipped) => Effect.Effect<void>;
+  readonly onInvalidSignature?: (
+    event: Defs.MessageEventValue,
+    meta: MessageMeta
+  ) => Effect.Effect<void, MailboxClientError>;
 }
 
 export const consume = <E, R>(
@@ -606,24 +610,34 @@ export const consume = <E, R>(
                         seq: event.seq,
                       });
 
+                let invalidSignature = false;
+
                 const opened = yield* mailbox
                   .open(event.envelope, event.receipt)
                   .pipe(
                     Effect.map(Option.some),
-                    Effect.catch((error) =>
-                      unopenable === undefined
+                    Effect.catch((error) => {
+                      if (
+                        error.error === "InvalidSignature" &&
+                        options.onInvalidSignature !== undefined
+                      ) {
+                        invalidSignature = true;
+
+                        return Effect.succeed(Option.none<OpenedMessage>());
+                      }
+
+                      return unopenable === undefined
                         ? Effect.fail(error)
-                        : unopenable(event, error)
-                    )
+                        : unopenable(event, error);
+                    })
                   );
 
-                if (Option.isNone(opened)) {
+                if (Option.isNone(opened) && !invalidSignature) {
                   yield* skip("unopenable");
 
                   return;
                 }
 
-                const message = opened.value;
                 const input = { ...fence(), message: event.receipt.message };
 
                 const delivered = yield* mailbox.deliver(input).pipe(
@@ -678,13 +692,21 @@ export const consume = <E, R>(
                   )
                 );
 
-                handed.add(key);
-                yield* handler(message, {
+                const meta = {
                   ack,
                   ackOutcome,
                   redelivered: event.receipt.state === "delivered",
                   seq: event.seq,
-                }).pipe(
+                };
+
+                const handled: Effect.Effect<void, E | MailboxClientError, R> =
+                  Option.isSome(opened)
+                    ? handler(opened.value, meta)
+                    : (options.onInvalidSignature?.(event, meta) ??
+                      Effect.void);
+
+                handed.add(key);
+                yield* handled.pipe(
                   Effect.onError(() => Effect.sync(() => handed.delete(key)))
                 );
 

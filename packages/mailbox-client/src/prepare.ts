@@ -143,6 +143,9 @@ export interface PrepareOptions {
 
 const failure = (reason: string) => new MailboxClientError({ reason });
 
+const invalidPeer = (reason: string) =>
+  new MailboxClientError({ error: "InvalidPeerDocument", reason });
+
 const directIntent = { wakeReason: "to", woke: true } as const;
 
 const sameDocument = (a: PeerDocument, b: PeerDocument) =>
@@ -540,20 +543,32 @@ export const prepare = Effect.fn("Mailbox.prepare")(function* prepare(
         })
         .pipe(Effect.mapError(clientError));
 
-      if (response.kind !== "json" || response.status !== 200) {
+      if (response.status !== 200) {
         return yield* new MailboxClientError({
           reason: "Peer directory request refused",
           status: response.status,
         });
       }
 
+      if (response.kind !== "json") {
+        return yield* invalidPeer("Peer directory response is not JSON");
+      }
+
       const output = yield* Schema.decodeUnknownEffect(Peer.Output)(
         response.body
-      ).pipe(Effect.mapError(clientError));
+      ).pipe(
+        Effect.mapError(() =>
+          invalidPeer("Peer directory response has an invalid document")
+        )
+      );
 
       const peer = yield* Schema.decodeUnknownEffect(Document)(
         output.document
-      ).pipe(Effect.mapError(clientError));
+      ).pipe(
+        Effect.mapError(() =>
+          invalidPeer("Peer directory returned an invalid DID document")
+        )
+      );
 
       const existing = peers.get(did);
 
@@ -561,7 +576,7 @@ export const prepare = Effect.fn("Mailbox.prepare")(function* prepare(
         peer.id !== did ||
         (existing !== undefined && !sameDocument(existing, peer))
       ) {
-        return yield* failure(
+        return yield* invalidPeer(
           "Peer directory conflict; retained trusted document"
         );
       }

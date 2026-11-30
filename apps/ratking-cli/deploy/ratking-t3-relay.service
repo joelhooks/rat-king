@@ -1,0 +1,17 @@
+[Unit]
+Description=Rat King relay for enrolled T3 threads
+
+[Service]
+Type=exec
+Environment=RATKING_T3_RELAY_CONFIG=%h/.config/rat-king/t3-relay.json
+EnvironmentFile=%h/.config/rat-king/t3-relay.env
+ExecStart=/usr/bin/env ${RATKING_T3_RELAY_NODE} ${RATKING_T3_RELAY_ENTRY}
+StateDirectory=ratking-t3-relay
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=15s
+
+[Install]
+WantedBy=default.target

@@ -541,90 +541,105 @@ export const layer = (
           ),
         },
         list,
-        open: Effect.fn("RatKingMailbox.open")(function* open(input, receipt) {
-          const envelope = yield* Schema.decodeUnknownEffect(
-            Schema.toType(Defs.EncryptedEnvelope)
-          )(input);
+        open: Effect.fn("RatKingMailbox.open")(
+          function* open(input, receipt) {
+            const envelope = yield* Schema.decodeUnknownEffect(
+              Schema.toType(Defs.EncryptedEnvelope)
+            )(input);
 
-          const payload = yield* openReceived(
-            envelope,
-            receipt,
-            identity,
-            resolver
-          );
+            const payload = yield* openReceived(
+              envelope,
+              receipt,
+              identity,
+              resolver
+            );
 
-          const body = yield* decodeBody(payload.body);
-          const via = receipt?.via;
+            const body = yield* decodeBody(payload.body);
+            const via = receipt?.via;
 
-          const carbonCopy = yield* Schema.decodeUnknownEffect(
-            Schema.fromJsonString(
-              Schema.Struct({
-                $type: Schema.Literal("sh.mschf.ratking.mailbox.cc"),
-                body: Schema.String,
-                primary: Schema.Struct({
-                  messageId: Schema.String,
-                  recipientDid: Schema.String,
-                  senderDid: Schema.String,
-                }),
-              })
-            )
-          )(body).pipe(Effect.option);
+            const carbonCopy = yield* Schema.decodeUnknownEffect(
+              Schema.fromJsonString(
+                Schema.Struct({
+                  $type: Schema.Literal("sh.mschf.ratking.mailbox.cc"),
+                  body: Schema.String,
+                  primary: Schema.Struct({
+                    messageId: Schema.String,
+                    recipientDid: Schema.String,
+                    senderDid: Schema.String,
+                  }),
+                })
+              )
+            )(body).pipe(Effect.option);
 
-          const result: MutableOpenedMessage = {
-            body,
-            encrypted: !plaintext(envelope),
-            senderDid: payload.aad.senderDid,
-            tid: payload.aad.messageId,
-            verified: true,
-          };
+            const result: MutableOpenedMessage = {
+              body,
+              encrypted: !plaintext(envelope),
+              senderDid: payload.aad.senderDid,
+              tid: payload.aad.messageId,
+              verified: true,
+            };
 
-          if (payload.aad.expiresAt !== undefined) {
-            result.expiresAt = payload.aad.expiresAt;
-          }
-
-          if (via !== undefined) {
-            result.via = { desk: via.desk, deskDid: via.deskDid, run: via.run };
-          }
-
-          if (receipt?.delegatedTo !== undefined) {
-            result.delegatedTo = receipt.delegatedTo;
-          }
-
-          if (
-            receipt?.delegatedFor !== undefined &&
-            receipt.originalId !== undefined
-          ) {
-            result.delegatedFor = receipt.delegatedFor;
-            result.originalId = receipt.originalId;
-            result.tid = receipt.message.messageId;
-          }
-
-          if (Option.isSome(carbonCopy)) {
-            if (
-              carbonCopy.value.primary.senderDid !== payload.aad.senderDid ||
-              carbonCopy.value.primary.messageId !==
-                payload.replyTo?.messageId ||
-              payload.replyTo.senderDid !== payload.aad.senderDid
-            ) {
-              return yield* new MailboxClientError({
-                reason: "Invalid CC primary link",
-              });
+            if (payload.aad.expiresAt !== undefined) {
+              result.expiresAt = payload.aad.expiresAt;
             }
 
-            result.cc = carbonCopy.value.primary;
-            result.body = carbonCopy.value.body;
-          }
+            if (via !== undefined) {
+              result.via = {
+                desk: via.desk,
+                deskDid: via.deskDid,
+                run: via.run,
+              };
+            }
 
-          if (payload.replyTo !== undefined) {
-            result.replyTo = payload.replyTo;
-          }
+            if (receipt?.delegatedTo !== undefined) {
+              result.delegatedTo = receipt.delegatedTo;
+            }
 
-          if (payload.urgent !== undefined) {
-            result.urgent = payload.urgent;
-          }
+            if (
+              receipt?.delegatedFor !== undefined &&
+              receipt.originalId !== undefined
+            ) {
+              result.delegatedFor = receipt.delegatedFor;
+              result.originalId = receipt.originalId;
+              result.tid = receipt.message.messageId;
+            }
 
-          return result;
-        }, Effect.mapError(clientError)),
+            if (Option.isSome(carbonCopy)) {
+              if (
+                carbonCopy.value.primary.senderDid !== payload.aad.senderDid ||
+                carbonCopy.value.primary.messageId !==
+                  payload.replyTo?.messageId ||
+                payload.replyTo.senderDid !== payload.aad.senderDid
+              ) {
+                return yield* new MailboxClientError({
+                  reason: "Invalid CC primary link",
+                });
+              }
+
+              result.cc = carbonCopy.value.primary;
+              result.body = carbonCopy.value.body;
+            }
+
+            if (payload.replyTo !== undefined) {
+              result.replyTo = payload.replyTo;
+            }
+
+            if (payload.urgent !== undefined) {
+              result.urgent = payload.urgent;
+            }
+
+            return result;
+          },
+          Effect.mapError((failure) =>
+            Schema.is(EnvelopeFailure)(failure) &&
+            failure.reason === "Invalid application signature"
+              ? new MailboxClientError({
+                  error: "InvalidSignature",
+                  reason: failure.reason,
+                })
+              : clientError(failure)
+          )
+        ),
         poll,
         putDidDocument: Effect.fn("RatKingMailbox.putDidDocument")((document) =>
           Schema.decodeUnknownEffect(Schema.toType(Put.Input))({

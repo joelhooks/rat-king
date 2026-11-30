@@ -135,6 +135,7 @@ it.effect.prop(
 
 const Outcome = Schema.Literals([
   "opens",
+  "invalidSignature",
   "recovers",
   "unopenable",
   "settled",
@@ -147,6 +148,11 @@ const expectedSteps = (outcome: typeof Outcome.Type, seq: number) =>
       `recover? ${seq}`,
       `skip ${seq} unopenable`,
     ]),
+    Match.when("invalidSignature", () => [
+      "deliver",
+      `quarantine ${seq}`,
+      "ack",
+    ]),
     Match.when("settled", () => ["deliver", `skip ${seq} settled`]),
     Match.when("recovers", () => [
       `recover? ${seq}`,
@@ -158,7 +164,7 @@ const expectedSteps = (outcome: typeof Outcome.Type, seq: number) =>
   );
 
 it.effect.prop(
-  "unopenable and already settled messages never block later mail: each is skipped and reported, and a recovered one is taken in",
+  "settled, unopenable and bad-signature mail cannot block later mail or reach the trusted handler",
   [
     Arbitrary.schema(
       Schema.Array(Outcome).check(Schema.isMinLength(1), Schema.isMaxLength(6))
@@ -258,6 +264,15 @@ it.effect.prop(
               Effect.suspend(() => {
                 current += 1;
 
+                if (outcomeAt(current) === "invalidSignature") {
+                  return Effect.fail(
+                    new MailboxClientError({
+                      error: "InvalidSignature",
+                      reason: "Invalid application signature",
+                    })
+                  );
+                }
+
                 return ["recovers", "unopenable"].includes(outcomeAt(current))
                   ? Effect.fail(
                       new MailboxClientError({
@@ -281,6 +296,10 @@ it.effect.prop(
           }),
         {
           harness: lease.harness,
+          onInvalidSignature: (event) =>
+            Effect.sync(() => {
+              steps.push(`quarantine ${event.seq}`);
+            }),
           onSkip: ({ messageId, reason, senderDid, seq }) =>
             Effect.sync(() => {
               expect(messageId).not.toBe("");
