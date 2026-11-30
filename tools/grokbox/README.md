@@ -79,6 +79,52 @@ The script verifies published binary SHA-256 checksums, keeps node state under `
 
 An existing checkout at a different SHA is a refusal, not an automatic reset. Runtime files live in `${XDG_RUNTIME_DIR:-/tmp}/tailscale-<uid>`, not the persistent state directory. The script checks the recorded process command line and scans for a daemon using the socket before removing stale runtime files. It refuses a live unresponsive daemon. A new daemon gets up to 30 seconds to answer status before join. The script reports the failed step; the host supervisor owns later retries and the long-lived daemon.
 
+## Rebuild with one command (enrol service)
+
+A hosted bot whose machine gets reset can rebuild its whole kit with one command. The kit covers the connector, the config, the launch environment and a fresh key. The command needs a tailnet route to the operator's enrol service, which is the only thing the bot must reach:
+
+```sh
+curl -sS http://<enrol-host>:<port>/bootstrap | sh
+```
+
+It prints one line: `working: <alias> inbox N unread (row <alias>-gN, route direct|proxy <url>, tun true|false|unknown, stopped K stale)`, or `failed: <step>: <reason>`. Running it again is safe. It reuses the key it already holds and does not rotate.
+
+### What the script does
+
+`/bootstrap` is rendered for one pinned kit. It fetches `kit/<sha256>.tgz` from the service and refuses any bytes whose sha256 differs. The kit holds four esbuild bundles: `box.mjs`, `ratking.mjs`, `ratking-mcp.mjs` and `secrets.mjs`. When the system `node` is not exactly the pinned version, the script also fetches the official Node tarball, pinned by its own sha256.
+
+`box.mjs` then works through these steps:
+
+1. Finds a route. It tries the service directly first, then each `http://` proxy from `http_proxy`, `HTTP_PROXY`, `ALL_PROXY` and `http://127.0.0.1:1055`.
+2. Stops stale kit processes owned by this uid: old `ratking-mcp`, `ratking`, `tools/grokbox/` and wake-bridge command lines. It matches each process by its command line under `/proc`, never by `pkill`, and spares its own ancestors, `tailscaled` and anything run from the current kit.
+3. Generates a P-256 key pair into `~/.local/share/rat-king/box-key.json` (0600), unless one is already there.
+4. Sends only the public JWKs to `POST /enrol`.
+5. Installs the identity into the file shim and seeds the local directory with its own row. It writes `pi.json` and three wrappers in `~/.local/bin`: `ratking-secrets`, `ratking-grokbot` (the CLI) and `ratking-mcp-grokbot` (the MCP launch command).
+6. Runs `inbox` as the new row.
+
+The wrappers set `NODE_USE_ENV_PROXY=1`, `HTTP_PROXY` and `HTTPS_PROXY` only when the route needs a proxy. Point the bot's MCP connector at `~/.local/bin/ratking-mcp-grokbot` once; later rebuilds keep that path.
+
+### Why the row changes on each rotation
+
+The issuer cannot rotate the key of an existing name: a different document gets `NameTaken` or `DocumentConflict`. Each new key therefore gets a generation row, `<alias>-g1`, `<alias>-g2` and so on. The service registers that row with its enrolled host identity. Then it retires every earlier generation with the new row as successor, which the registering host may do. The operator retires `<alias>` once, with successor `<alias>-g1`. After that, mail to `<alias>` resolves `<alias> → g1 → gN`, two hops however many rotations happen. Unread mail left in an earlier generation's mailbox stays there; only its key could read it.
+
+### The service
+
+`node tools/grokbox/enrol-server.mjs` serves `/bootstrap`, `/probe`, the pinned kit, the pinned Node tarball and `/enrol` on one listener. Every call goes through `tailscale whois` on the peer address and must come from exactly the configured node, carrying the configured tag. Refusals give a plain reason, and a refused `/bootstrap` is a script that prints it as a `failed:` line. Calls are rate-limited per route, and each one writes one JSON log line to stderr with the node, route, status and outcome, never key material.
+
+Build the kit with `node tools/grokbox/enrol/build-kit.ts <out-dir> [--node-tarball <file>]`. Without `--node-tarball`, it downloads the official linux-x64 tarball for the builder's Node version and checks it against `SHASUMS256.txt`. The service refuses to start on a kit built from a dirty tree unless `GROKBOX_ENROL_ALLOW_DIRTY=1`.
+
+Configuration comes only from the environment, and there are no defaults:
+
+- `GROKBOX_ENROL_HOST` and `GROKBOX_ENROL_PORT`: the listen address.
+- `GROKBOX_ENROL_URL`: the base URL the bot uses.
+- `GROKBOX_ENROL_NODE` and `GROKBOX_ENROL_TAG`: the only caller allowed.
+- `GROKBOX_ENROL_ALIAS`: the stable name, for example `grokbot/<slug>`.
+- `GROKBOX_ENROL_KIT_DIR`: holds `manifest.json`, `kit.tgz` and the Node tarball.
+- `GROKBOX_ENROL_BOX_CONFIG`: the bot's `pi.json` template. It needs `endpoint`, `serviceDid` and `didTemplate`, and must have no `issuer`, `secretsCommand` or private key.
+- `GROKBOX_ENROL_LEDGER`: the generation ledger file.
+- `RATKING_CONFIG`: the service's own `pi.json`, whose service `issuer.host` names the enrolled host identity it registers with.
+
 ## MCP
 
 After the MCP app is installed, configure each bot's local stdio server as:

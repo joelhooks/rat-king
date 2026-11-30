@@ -6,5 +6,5 @@
     "lib": ["ES2023", "DOM"],
     "types": ["node"]
   },
-  "include": ["*.ts", "test/**/*.ts", "*.config.ts"]
+  "include": ["*.ts", "enrol/**/*.ts", "test/**/*.ts", "*.config.ts"]
 }
