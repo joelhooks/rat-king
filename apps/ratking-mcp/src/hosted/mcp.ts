@@ -172,7 +172,9 @@ export const sessionBridge = (options: SessionOptions) => {
       );
 
       if (Option.isNone(decoded)) {
-        break;
+        options.log.event({ event: "watch", outcome: "error:InboxPage" });
+
+        throw new Error("Mailbox inbox page was invalid");
       }
 
       seen.push(...decoded.value.messages.map((message) => message.id));
@@ -257,6 +259,20 @@ export const sessionBridge = (options: SessionOptions) => {
       }
 
       try {
+        if (caller.scope === PROBE_SCOPE) {
+          const mailbox = await callTool("inbox", { after: 0 });
+
+          if (
+            mailbox.isError === true ||
+            !Schema.is(InboxPage)(mailbox.structuredContent)
+          ) {
+            throw new McpError(
+              ErrorCode.InternalError,
+              "Mailbox health check failed"
+            );
+          }
+        }
+
         const result = await callTool(name, args);
 
         record(

@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly HTTPS_PORT=8443
-
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 node=${RATKING_MCP_NODE:-/opt/ratking-mcp/node}
@@ -52,13 +50,22 @@ port=$(jq -er '.listen.port | select(type == "number" and . > 0 and . < 65536)' 
   exit 1
 }
 
-host=$(jq -er '.listen.host' "$config")
+host=$(jq -er '.listen.host | strings' "$config")
+
+if [[ $host == *:* && $host != \[* ]]; then
+  host="[$host]"
+fi
+
+public_url=$(jq -er '.publicUrl | strings' "$config")
+https_port=$("$node" -e 'const url = new URL(process.argv[1]); if (url.protocol !== "https:" || url.href !== url.origin + "/") process.exit(2); console.log(url.port || "443")' -- "$public_url")
+
+tailscale=$(jq -er '.tailscale | strings | select(startswith("/"))' "$config")
 
 for path in "${PATHS[@]}"; do
   if [[ $mode == --off ]]; then
-    tailscale "$verb" --https="$HTTPS_PORT" --set-path="$path" off
+    "$tailscale" "$verb" --https="$https_port" --set-path="$path" off
   else
-    tailscale "$verb" --bg --https="$HTTPS_PORT" --set-path="$path" "http://${host}:${port}${path}"
+    "$tailscale" "$verb" --bg --https="$https_port" --set-path="$path" "http://${host}:${port}${path}"
   fi
 done
 

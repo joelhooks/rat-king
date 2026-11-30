@@ -3,10 +3,7 @@
 import { createServer } from "node:http";
 
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
-import {
-  getOAuthProtectedResourceMetadataUrl,
-  mcpAuthRouter,
-} from "@modelcontextprotocol/sdk/server/auth/router.js";
+import { getOAuthProtectedResourceMetadataUrl } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import { hostHeaderValidation } from "@modelcontextprotocol/sdk/server/middleware/hostHeaderValidation.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
@@ -16,7 +13,7 @@ import type { McpTest } from "effect/ai";
 import express from "express";
 import type { NextFunction, Request, Response } from "express";
 
-import { callerKey, windowLimiter } from "./caller.ts";
+import { callerKey, directLoopback, urlHost, windowLimiter } from "./caller.ts";
 import type { HostedConfig } from "./config.ts";
 import { checkPublicUrl, limits } from "./config.ts";
 import { readExposure } from "./exposure.ts";
@@ -25,12 +22,12 @@ import {
   Grants,
   grantsLayer,
   idRef,
-  PROBE_CLIENT_ID,
   PROBE_SCOPE,
 } from "./grants.ts";
 import type { ClientRecord } from "./grants.ts";
 import type { CallLog } from "./log.ts";
 import { sessionBridge } from "./mcp.ts";
+import { oauthRouter } from "./oauth-router.ts";
 import {
   CONSENT_HEADERS,
   consentPage,
@@ -51,14 +48,6 @@ const rpcError = (
 };
 
 const GrantExtra = Schema.Struct({ grantId: Schema.String });
-
-const ClientIdForm = Schema.Struct({ client_id: Schema.String });
-
-const clientIdOf = (body: Request["body"]) =>
-  Option.match(Schema.decodeUnknownOption(ClientIdForm)(body), {
-    onNone: () => "anonymous",
-    onSome: (form) => form.client_id,
-  });
 
 const ConsentForm = Schema.Struct({
   code: Schema.String,
@@ -116,7 +105,23 @@ export const startHosted = Effect.fn("RatkingMcp.startHosted")(
 
     const settings = limits(config);
 
-    const http = createServer();
+    const app = express();
+
+    let ready = false;
+
+    app.use((_req, res, next) => {
+      if (!ready) {
+        res.status(503).end();
+
+        return;
+      }
+
+      next();
+    });
+
+    const http = createServer((request, response) => {
+      app(request, response);
+    });
 
     const address = yield* Effect.acquireRelease(
       Effect.callback<Option.Option<typeof Listening.Type>, ListenFailed>(
@@ -163,7 +168,7 @@ export const startHosted = Effect.fn("RatkingMcp.startHosted")(
     });
 
     const publicUrl = yield* checkPublicUrl(
-      config.publicUrl ?? `http://${config.listen.host}:${port}/`
+      config.publicUrl ?? `http://${urlHost(config.listen.host)}:${port}/`
     );
 
     const resourceUrl = new URL("/mcp", publicUrl);
@@ -231,59 +236,58 @@ export const startHosted = Effect.fn("RatkingMcp.startHosted")(
         )
       );
 
-    const app = express();
-
     app.disable("x-powered-by");
 
     app.set("trust proxy", "loopback");
 
-    app.use(
-      hostHeaderValidation([publicUrl.hostname, ...(config.allowedHosts ?? [])])
-    );
+    const hosts = [publicUrl.hostname, ...(config.allowedHosts ?? [])];
+
+    const publicHost = hostHeaderValidation(hosts);
+
+    const tokenHost = hostHeaderValidation([...hosts, "127.0.0.1", "[::1]"]);
+
+    app.use((req, res, next) => {
+      const guard =
+        req.path === "/token" && directLoopback(req) ? tokenHost : publicHost;
+
+      guard(req, res, next);
+    });
 
     const allowedOrigins = new Set([
       publicUrl.origin,
       ...(config.allowedOrigins ?? []),
     ]);
 
-    const originGuard = (req: Request, res: Response, next: NextFunction) => {
-      const origin = req.get("origin");
+    const originGuard =
+      (allowOpaque: boolean) =>
+      (req: Request, res: Response, next: NextFunction) => {
+        const origin = req.get("origin");
 
-      if (origin !== undefined && !allowedOrigins.has(origin)) {
-        log.event({
-          event: "http",
-          outcome: "refused:Origin",
-          route: req.path,
-        });
+        if (
+          origin !== undefined &&
+          !(allowOpaque && origin === "null") &&
+          !allowedOrigins.has(origin)
+        ) {
+          log.event({
+            event: "http",
+            outcome: "refused:Origin",
+            route: req.path,
+          });
 
-        rpcError(res, 403, -32_000, "Origin not allowed");
+          rpcError(res, 403, -32_000, "Origin not allowed");
 
-        return;
-      }
+          return;
+        }
 
-      next();
-    };
+        next();
+      };
 
     app.use(
-      mcpAuthRouter({
-        issuerUrl: publicUrl,
+      oauthRouter({
+        issuer: publicUrl,
         provider: oauth.provider,
-        resourceName: "Rat King mail",
-        resourceServerUrl: resourceUrl,
-        scopesSupported: [FULL_SCOPE],
-        tokenOptions: {
-          rateLimit: {
-            keyGenerator: (request: Request) => {
-              const clientId = clientIdOf(request.body);
-
-              return clientId === PROBE_CLIENT_ID
-                ? "probe"
-                : callerKey(request, `client:${clientId}`);
-            },
-            max: settings.tokenRequestsPer15Minutes,
-            windowMs: 15 * 60 * 1000,
-          },
-        },
+        resource: resourceUrl,
+        tokenBudget: settings.tokenRequestsPer15Minutes,
       })
     );
 
@@ -375,7 +379,7 @@ export const startHosted = Effect.fn("RatkingMcp.startHosted")(
 
     app.post(
       "/consent",
-      originGuard,
+      originGuard(true),
       express.urlencoded({ extended: false, limit: "4kb" }),
       (req: Request, res: Response) => {
         fork(guarded("consent", res, consentAnswer(req, res)));
@@ -481,9 +485,17 @@ export const startHosted = Effect.fn("RatkingMcp.startHosted")(
         yield* Effect.promise(() => opened.handle(req, res, parsed));
       });
 
-    app.all("/mcp", originGuard, audit, bearer, rate, body, (req, res) => {
-      fork(guarded("mcp", res, mcpAnswer(req, res)));
-    });
+    app.all(
+      "/mcp",
+      originGuard(false),
+      audit,
+      bearer,
+      rate,
+      body,
+      (req, res) => {
+        fork(guarded("mcp", res, mcpAnswer(req, res)));
+      }
+    );
 
     app.use(
       // oxlint-disable-next-line anti-slop/no-unknown-parameters -- Express's error boundary hands over whatever a middleware threw; only its numeric status is read.
@@ -510,9 +522,7 @@ export const startHosted = Effect.fn("RatkingMcp.startHosted")(
       }
     );
 
-    http.on("request", (req, res) => {
-      app(req, res);
-    });
+    ready = true;
 
     yield* Effect.promise(() => sessions.watch()).pipe(
       Effect.repeat(Schedule.spaced(`${settings.inboxPollSeconds} seconds`)),

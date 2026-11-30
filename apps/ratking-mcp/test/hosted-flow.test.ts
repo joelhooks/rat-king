@@ -149,6 +149,13 @@ it.live.prop(
 
       expect(JSON.stringify(read.structuredContent)).toContain(body);
 
+      const ack = yield* Effect.promise(() =>
+        client.callTool({ arguments: { ids: [id] }, name: "ack" })
+      );
+
+      expect(ack.structuredContent).toEqual({ acked: [id] });
+      expect(arrived.state).toBe("acked");
+
       yield* Effect.promise(() => client.close());
 
       const log = server.lines.join("\n");
@@ -170,7 +177,11 @@ it.live.prop(
 
       const calls = lines.filter((line) => line.event === "tool");
 
-      expect(calls.map((line) => line.tool)).toEqual(["pending", "read"]);
+      expect(calls.map((line) => line.tool)).toEqual([
+        "pending",
+        "read",
+        "ack",
+      ]);
 
       expect(calls[1]?.ids).toEqual([id]);
 

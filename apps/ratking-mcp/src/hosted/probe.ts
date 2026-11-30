@@ -44,15 +44,41 @@ const Refused = Schema.Struct({ failed: Schema.String });
 export const probe = Effect.fn("RatkingMcp.probe")(function* probe(input: {
   readonly url: string;
   readonly refreshToken: string;
+  readonly tokenOrigin?: string;
   readonly timeoutMs?: number;
 }) {
   const started = yield* Clock.currentTimeMillis;
 
   const signal = AbortSignal.timeout(input.timeoutMs ?? 15_000);
 
-  const origin = new URL(input.url);
+  const origin = URL.parse(input.url);
+
+  if (origin === null) {
+    return yield* new ProbeFailed({
+      reason: "Expected an MCP origin URL",
+      step: "resource-metadata",
+    });
+  }
 
   const resource = new URL("/mcp", origin);
+
+  const local = URL.parse(input.tokenOrigin ?? origin.origin);
+
+  if (
+    local === null ||
+    !["http:", "https:"].includes(local.protocol) ||
+    !["127.0.0.1", "[::1]"].includes(local.hostname) ||
+    local.username !== "" ||
+    local.password !== "" ||
+    local.pathname !== "/" ||
+    local.search !== "" ||
+    local.hash !== ""
+  ) {
+    return yield* new ProbeFailed({
+      reason: "Set --token-origin to the numeric loopback listener origin",
+      step: "token",
+    });
+  }
 
   const protectedResource = yield* step(
     "resource-metadata",
@@ -91,12 +117,19 @@ export const probe = Effect.fn("RatkingMcp.probe")(function* probe(input: {
     "Authorization server metadata missing or malformed"
   );
 
+  if (authorization.token_endpoint !== new URL("/token", origin).href) {
+    return yield* new ProbeFailed({
+      reason: "Metadata names an unexpected token endpoint",
+      step: "authorization-metadata",
+    });
+  }
+
   const tokens = yield* step(
     "token",
     async () =>
       OAuthTokensSchema.parse(
         await json(
-          await fetch(authorization.token_endpoint, {
+          await fetch(new URL("/token", local), {
             body: new URLSearchParams({
               client_id: PROBE_CLIENT_ID,
               grant_type: REFRESH_FIELD,
@@ -104,6 +137,7 @@ export const probe = Effect.fn("RatkingMcp.probe")(function* probe(input: {
               resource: resource.href,
             }),
             method: "POST",
+            redirect: "error",
             signal,
           })
         )

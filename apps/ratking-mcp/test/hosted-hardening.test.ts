@@ -58,9 +58,15 @@ const startAuthorization = (origin: URL) => {
   return http(authorize);
 };
 
-const submit = (origin: URL, request: string, code: string) =>
+const submit = (
+  origin: URL,
+  request: string,
+  code: string,
+  browserOrigin?: string
+) =>
   http(new URL("/consent", origin), {
     body: new URLSearchParams({ code, request }),
+    headers: browserOrigin === undefined ? {} : { origin: browserOrigin },
     method: "POST",
     redirect: "manual",
   });
@@ -146,7 +152,12 @@ it.live(
         PRE_CLIENT
       );
 
-      const approved = yield* submit(server.origin, request, code);
+      const approved = yield* submit(
+        server.origin,
+        request,
+        code,
+        server.origin.origin
+      );
 
       expect(approved.status).toBe(200);
 
@@ -174,11 +185,80 @@ it.live(
 
       expect(exchanged.status).toBe(200);
 
+      const authorizationCode = target.searchParams.get("code") ?? "";
+
+      expect(authorizationCode).not.toBe("");
+      expect(server.lines.join("\n")).not.toContain(authorizationCode);
+
       const reused = yield* submit(server.origin, request, code);
 
       expect(reused.status).toBe(400);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { timeout: 60_000 }
+);
+
+it.live(
+  "opaque browser origins can post consent only with a live request and the right code",
+  () =>
+    Effect.gen(function* opaque() {
+      const server = yield* hosted([], preregistered);
+
+      const request = requestOf(
+        yield* textOf(yield* startAuthorization(server.origin))
+      );
+
+      const code = yield* server.grants.state.mintConsentCode(
+        "tester",
+        600,
+        PRE_CLIENT
+      );
+
+      const foreign = yield* submit(
+        server.origin,
+        request,
+        code,
+        "https://foreign.example.invalid"
+      );
+
+      expect(foreign.status).toBe(403);
+
+      const unbound = yield* submit(
+        server.origin,
+        "unknown-request",
+        code,
+        "null"
+      );
+
+      expect(unbound.status).toBe(400);
+
+      const refused = yield* submit(
+        server.origin,
+        request,
+        "WRONGCODE000",
+        "null"
+      );
+
+      expect(Option.isNone(approvedLocation(yield* textOf(refused)))).toBe(
+        true
+      );
+
+      const approved = yield* submit(server.origin, request, code, "null");
+
+      expect(approved.status).toBe(200);
+      expect(Option.isSome(approvedLocation(yield* textOf(approved)))).toBe(
+        true
+      );
+
+      const grant = yield* fullGrant(server);
+
+      const mcp = yield* initialize(
+        server.resourceUrl,
+        grant.tokens[ACCESS_FIELD],
+        { origin: "null" }
+      );
+
+      expect(mcp.status).toBe(403);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
 it.live(

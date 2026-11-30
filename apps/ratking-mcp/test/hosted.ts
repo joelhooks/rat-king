@@ -12,6 +12,7 @@ import type {
 import type { Notification } from "@modelcontextprotocol/sdk/types.js";
 import { Directory } from "@rat-king/ratking-client/directory";
 import { Effect, FileSystem, Layer, Option, Redacted, Schema } from "effect";
+import { HttpClient, HttpClientResponse } from "effect/http";
 
 import { harness } from "../../../packages/pi-ratking/test/harness.ts";
 import type { Mail } from "../../ratking-cli/test/fixture.ts";
@@ -63,7 +64,8 @@ export const OAuthFailure = Schema.Struct({ error: Schema.String });
 
 export const hosted = Effect.fn("Test.hosted")(function* hosted(
   mails: Mail[],
-  overrides: Partial<HostedConfig> = {}
+  overrides: Partial<HostedConfig> = {},
+  mailboxDown = false
 ) {
   const fs = yield* FileSystem.FileSystem;
 
@@ -77,7 +79,18 @@ export const hosted = Effect.fn("Test.hosted")(function* hosted(
 
   const lines: string[] = [];
 
-  const wiring = harness(state, fake.http, [], {
+  const mailbox = HttpClient.transform(fake.http, (effect, request) =>
+    mailboxDown === true && new URL(request.url).pathname.endsWith(".list")
+      ? Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            Response.json({ error: "MailboxUnavailable" }, { status: 503 })
+          )
+        )
+      : effect
+  );
+
+  const wiring = harness(state, mailbox, [], {
     secrets: seeded(who),
   }).pipe(Layer.provideMerge(socketLayer));
 

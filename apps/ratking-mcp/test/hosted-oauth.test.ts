@@ -56,7 +56,8 @@ const grantsFor = (
   stateDirectory: string,
   identity: string,
   seconds = 60,
-  refreshSeconds = 3600
+  refreshSeconds = 3600,
+  refreshAbsoluteSeconds?: number
 ) =>
   Grants.use(Effect.succeed).pipe(
     Effect.provide(
@@ -66,6 +67,7 @@ const grantsFor = (
         maxClients: 200,
         preregistered: [],
         redirectUriAllowlist: [REDIRECT],
+        refreshAbsoluteSeconds,
         refreshTokenSeconds: refreshSeconds,
         resource: RESOURCE,
         signingKey: Redacted.make(SIGNING_KEY),
@@ -214,9 +216,9 @@ it.live(
       expect(resource.authorization_servers).toEqual([server.origin.href]);
       expect(authorization.issuer).toBe(server.origin.href);
       expect(authorization.code_challenge_methods_supported).toEqual(["S256"]);
-      expect(authorization.token_endpoint_auth_methods_supported).toContain(
-        "none"
-      );
+      expect(authorization.token_endpoint_auth_methods_supported).toEqual([
+        "none",
+      ]);
       expect(authorization.registration_endpoint).toBe(
         new URL("/register", server.origin).href
       );
@@ -383,7 +385,7 @@ it.live(
 );
 
 it.live(
-  "token limits use the Serve source when forwarded, fall back to client id, and give the probe its own budget",
+  "token limits use the Serve source when forwarded and fall back to client id",
   () =>
     Effect.gen(function* budgets() {
       const server = yield* hosted([], { tokenRequestsPer15Minutes: 1 });
@@ -406,8 +408,6 @@ it.live(
         yield* exchange("a"),
         yield* exchange("a"),
         yield* exchange("b"),
-        yield* exchange("ratking-probe", "198.51.100.1"),
-        yield* exchange("ratking-probe", "198.51.100.2"),
       ];
 
       expect(attempts.map((attempt) => attempt.status === 429)).toEqual([
@@ -417,9 +417,142 @@ it.live(
         false,
         true,
         false,
-        false,
-        true,
       ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.live(
+  "forwarded probe exchanges cannot spend the direct loopback budget",
+  () =>
+    Effect.gen(function* localProbe() {
+      const publicUrl = "https://connector.example.invalid:8443/";
+
+      const server = yield* hosted([], {
+        publicUrl,
+        tokenRequestsPer15Minutes: 1,
+      });
+
+      const local = new URL(`http://127.0.0.1:${server.port}/token`);
+
+      const fs = yield* FileSystem.FileSystem;
+
+      const tokenFile = `${server.grantState}/out`;
+
+      yield* probeGrant(
+        { ...configFor(server.grantState), publicUrl },
+        "tester",
+        1,
+        tokenFile
+      );
+
+      const refreshToken = (yield* fs.readFileString(tokenFile)).trim();
+
+      const exchange = (headers: Record<string, string>) =>
+        http(local, {
+          body: new URLSearchParams({
+            client_id: "ratking-probe",
+            grant_type: REFRESH_FIELD,
+            [REFRESH_FIELD]: refreshToken,
+            resource: server.resourceUrl.href,
+          }),
+          headers,
+          method: "POST",
+        });
+
+      const refused = yield* exchange({
+        host: server.origin.host,
+        "x-forwarded-for": "198.51.100.1",
+      });
+
+      expect(refused.status).toBe(403);
+      expect((yield* exchange({})).status).toBe(200);
+      expect((yield* exchange({})).status).toBe(429);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.live(
+  "register, authorize and revoke keep forwarded and local caller budgets separate",
+  () =>
+    Effect.gen(function* endpointBudgets() {
+      const server = yield* hosted([]);
+
+      const endpoints = [
+        { count: 20, method: "POST", path: "/register" },
+        { count: 100, method: "GET", path: "/authorize" },
+        { count: 50, method: "POST", path: "/revoke" },
+      ];
+
+      for (const endpoint of endpoints) {
+        const request = (source?: string, clientId = "first") => {
+          const url = new URL(endpoint.path, server.origin);
+
+          const fields = new URLSearchParams({ client_id: clientId });
+
+          if (endpoint.method === "GET") {
+            url.search = fields.toString();
+          }
+
+          return http(url, {
+            body: endpoint.method === "POST" ? fields : null,
+            headers: source === undefined ? {} : { "x-forwarded-for": source },
+            method: endpoint.method,
+            redirect: "manual",
+          }).pipe(Effect.tap((response) => textOf(response)));
+        };
+
+        for (let index = 0; index < endpoint.count; index += 1) {
+          const response = yield* request("198.51.100.1");
+
+          expect(response.status).not.toBe(429);
+          expect((yield* request()).status).not.toBe(429);
+        }
+
+        expect((yield* request("198.51.100.1", "second")).status).toBe(429);
+        expect((yield* request("198.51.100.2")).status).not.toBe(429);
+        expect((yield* request()).status).toBe(429);
+
+        const otherLocal = yield* request(undefined, "second");
+
+        expect(otherLocal.status === 429).toBe(endpoint.path === "/register");
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "an absolute refresh cap wins over continued use, and a foreign client cannot refresh the grant",
+  () =>
+    Effect.gen(function* absolute() {
+      const directory = yield* FileSystem.FileSystem.use((fs) =>
+        fs.makeTempDirectoryScoped()
+      );
+
+      const grants = yield* grantsFor(directory, "tester", 60, 100, 40);
+
+      const grant = yield* grants.createGrant({
+        clientId: "owner",
+        identity: "tester",
+        resource: RESOURCE,
+        scope: FULL_SCOPE,
+      });
+
+      const refresh = (clientId: string, refreshToken: string) =>
+        grants.refresh({ clientId, refreshToken, resource: RESOURCE });
+
+      expect(
+        refusal(
+          yield* Effect.exit(refresh("other", grant.tokens[REFRESH_FIELD]))
+        )
+      ).toEqual(["invalid_grant"]);
+
+      yield* TestClock.adjust("30 seconds");
+
+      const latest = yield* refresh("owner", grant.tokens[REFRESH_FIELD]);
+
+      yield* TestClock.adjust("11 seconds");
+
+      expect(
+        refusal(yield* Effect.exit(refresh("owner", latest[REFRESH_FIELD])))
+      ).toEqual(["invalid_grant"]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
@@ -542,7 +675,14 @@ it.effect(
 
 it.live("concurrent registrations cannot exceed the dynamic-client cap", () =>
   Effect.gen(function* capacity() {
-    const server = yield* hosted([], { maxClients: 2 });
+    const clientId = "known-client";
+
+    const server = yield* hosted([], {
+      maxClients: 2,
+      preregisteredClients: [
+        { client_id: clientId, redirect_uris: [REDIRECT] },
+      ],
+    });
 
     const requests = Array.from({ length: 4 }, () =>
       register(server.origin, REDIRECT, "none")
@@ -553,6 +693,31 @@ it.live("concurrent registrations cannot exceed the dynamic-client cap", () =>
     expect(
       responses.map((response) => response.status).toSorted((a, b) => a - b)
     ).toEqual([201, 201, 400, 400]);
+
+    const consent = yield* server.grants.state.mintConsentCode(
+      "tester",
+      600,
+      clientId
+    );
+
+    const verifier = "v".repeat(43);
+
+    const { code } = yield* authorizationCode(
+      server.origin,
+      clientId,
+      verifier,
+      consent
+    );
+
+    const result = yield* token(server.origin, {
+      client_id: clientId,
+      code,
+      code_verifier: verifier,
+      grant_type: "authorization_code",
+      redirect_uri: REDIRECT,
+    });
+
+    expect(result.status).toBe(200);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
@@ -954,6 +1119,33 @@ it.live(
       expect(server.lines.join("\n")).not.toContain(refreshToken);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { timeout: 60_000 }
+);
+
+it.live("the probe fails when the mailbox list endpoint is down", () =>
+  Effect.gen(function* mailbox() {
+    const server = yield* hosted([], {}, true);
+
+    const fs = yield* FileSystem.FileSystem;
+
+    const tokenFile = `${server.grantState}/out`;
+
+    const config = {
+      ...configFor(server.grantState),
+      publicUrl: server.origin.href,
+    };
+
+    yield* probeGrant(config, "tester", 1, tokenFile);
+
+    const refreshToken = (yield* fs.readFileString(tokenFile)).trim();
+
+    const failure = yield* Effect.flip(
+      probe({ refreshToken, url: server.origin.href })
+    );
+
+    expect(failure.step).toBe("whoami");
+    expect(failure.reason).toContain("Mailbox health check failed");
+    expect(server.sessions.sessions.size).toBe(0);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
 it.live(

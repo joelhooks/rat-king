@@ -4,18 +4,29 @@ import { Effect } from "effect";
 
 import { probe } from "../src/hosted/probe.ts";
 
-const [flag, url] = process.argv.slice(2);
+const [flag, url, tokenFlag, tokenOrigin, ...extra] = process.argv.slice(2);
 
 const refreshToken = process.env.RATKING_MCP_PROBE_REFRESH ?? "";
 
-if (flag !== "--url" || url === undefined || refreshToken.length === 0) {
+if (
+  flag !== "--url" ||
+  url === undefined ||
+  refreshToken.length === 0 ||
+  extra.length > 0 ||
+  (tokenFlag !== undefined &&
+    (tokenFlag !== "--token-origin" || tokenOrigin === undefined))
+) {
   process.stdout.write(
-    `${JSON.stringify({ next: "RATKING_MCP_PROBE_REFRESH=<from the secret store> ratking-mcp-probe --url https://<host>", ok: false, reason: "Exactly --url and a probe refresh token in RATKING_MCP_PROBE_REFRESH are required.", step: "usage" })}\n`
+    `${JSON.stringify({ next: "RATKING_MCP_PROBE_REFRESH=<from the secret store> ratking-mcp-probe --url https://<host> --token-origin http://127.0.0.1:<port>", ok: false, reason: "Provide --url, --token-origin for a non-loopback URL, and the leased probe refresh token.", step: "usage" })}\n`
   );
   process.exitCode = 2;
 } else {
   NodeRuntime.runMain(
-    probe({ refreshToken, url }).pipe(
+    probe(
+      tokenOrigin === undefined
+        ? { refreshToken, url }
+        : { refreshToken, tokenOrigin, url }
+    ).pipe(
       Effect.match({
         onFailure: (failure) => {
           process.stdout.write(

@@ -3,6 +3,13 @@ import { ipKeyGenerator } from "express-rate-limit";
 
 const LOOPBACK = /^(?:127\.|::1$|::ffff:127\.)/u;
 
+export const directLoopback = (request: Request) =>
+  LOOPBACK.test(request.socket.remoteAddress ?? "") &&
+  request.get("x-forwarded-for") === undefined;
+
+export const urlHost = (host: string) =>
+  host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+
 export const callerKey = (request: Request, fallback: string) => {
   const address = request.ip;
 

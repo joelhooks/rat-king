@@ -9,8 +9,8 @@ StartLimitBurst=5
 Type=exec
 User=ratking-mcp
 Group=ratking-mcp
-Environment=HOME=/var/lib/ratking-mcp
-Environment=RATKING_CONFIG=/etc/ratking-mcp/ratking.json
+Environment=HOME=/var/lib/ratking-mcp/%i
+Environment=RATKING_CONFIG=/etc/ratking-mcp/%i.client.json
 Environment=RAT_KING_SECRET_SOURCE=systemd
 EnvironmentFile=/etc/ratking-mcp/%i.env
 LoadCredential=rat_king_script_%i_identity:/etc/ratking-mcp/%i.identity

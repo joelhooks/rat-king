@@ -13,7 +13,7 @@ sudo -u ratking-mcp /opt/ratking-mcp/node /opt/ratking-mcp/apps/ratking-mcp/bin/
 ## What runs
 
 - One process per identity, under the template unit `ratking-mcp-hosted@<slug>.service`, as the dedicated no-login user `ratking-mcp`. `/etc/ratking-mcp/<slug>.env` sets `RATKING_MCP_AS=<name>`. The hosted config is `/etc/ratking-mcp/<slug>.json`.
-- It listens on loopback only. Tailscale Serve terminates TLS with the node's tailnet certificate on a dedicated HTTPS port (8443) and proxies exactly these paths to the listener: `/mcp`, `/.well-known/oauth-protected-resource/mcp`, `/.well-known/oauth-authorization-server`, `/register`, `/authorize`, `/consent`, `/token` and `/revoke`. Nothing else on the port or the host is mapped. The OAuth endpoints have to be reachable along with `/mcp`, because the server is its own authorization server: the issuer is the port's origin, and clients register, authorize and exchange tokens there.
+- It listens on loopback only. Tailscale Serve terminates TLS with the node's tailnet certificate on the dedicated HTTPS port in `publicUrl` (8443 in the example) and proxies exactly these paths to the listener: `/mcp`, `/.well-known/oauth-protected-resource/mcp`, `/.well-known/oauth-authorization-server`, `/register`, `/authorize`, `/consent`, `/token` and `/revoke`. Nothing else on the port or the host is mapped. The OAuth endpoints have to be reachable along with `/mcp`, because the server is its own authorization server: the issuer is the port's origin, and clients register, authorize and exchange tokens there.
 - Grant state (registered clients, grants, revocation tombstones, unused consent codes) lives in `stateDirectory`, mode 0700, files 0600, owned by `ratking-mcp`. Refresh tokens are stored only as SHA-256 hashes. Dynamic registration accepts only public PKCE clients (`token_endpoint_auth_method: none`), so no client secret is ever issued or stored.
 
 ## Secrets
@@ -48,14 +48,14 @@ Mint the key on the operator host, never on the client's computer:
 1. Create the user: `useradd --system --home-dir /var/lib/ratking-mcp --shell /usr/bin/nologin ratking-mcp`.
 2. Install the approved checkout at `/opt/ratking-mcp` with `corepack pnpm install --frozen-lockfile`.
 3. Install the pinned Node as `/opt/ratking-mcp/node`, root-owned 0755. On a mise host, copy the binary mise resolves for the checkout: `install -m 0755 "$(cd /opt/ratking-mcp && mise which node)" /opt/ratking-mcp/node`. The unit can't run the mise path directly: systemd forbids a variable as the program to run, and `ProtectHome=yes` hides `/home` from the service. Repeat this step when the repository's Node pin changes.
-4. Write `/etc/ratking-mcp/<slug>.json` from `hosted.example.json` (mode 0640, group `ratking-mcp`, so the admin CLI can read it), `/etc/ratking-mcp/<slug>.env`, and `/etc/ratking-mcp/ratking.json` as the client config for this host's mailbox. Set `stateDirectory` to `/var/lib/ratking-mcp/<slug>/grants`, inside the unit's `StateDirectory`. Set `tailscale` to the absolute path of the tailscale CLI so startup reads back what Serve really exposes.
+4. Write `/etc/ratking-mcp/<slug>.json` from `hosted.example.json` (mode 0640, group `ratking-mcp`, so the admin CLI can read it), `/etc/ratking-mcp/<slug>.env`, and `/etc/ratking-mcp/<slug>.client.json` for the mailbox client. In the client config, set `state` to `/var/lib/ratking-mcp/<slug>/client`. Omit `directory` to use `client/directory.json` under that same root, or point it to another file within the instance directory. The client keeps sent and received records, reader journals and lease state, cursors, locks, threads, and quarantine under `state`. The unit sets HOME and the working directory to the instance root; issuer scratch, if used, stays in its private `/tmp`. In the hosted config, set `stateDirectory` to `/var/lib/ratking-mcp/<slug>/grants` and `tailscale` to the absolute path of the Tailscale CLI.
 5. Replace the invented `IPAddressAllow` address in the unit with the mailbox peer's tailnet address. Loopback (`127.0.0.1` and `::1`) stays allowed so Serve can reach the listener. Name resolution needs no extra rule while the host resolves through the loopback stub (`127.0.0.53`, systemd-resolved). If the mailbox URL in `ratking.json` is a name and the host uses another resolver, add that resolver's address too, or use the peer's address in the URL.
-6. Run `pnpm --filter @rat-king/ratking-mcp deploy:check <instance-unit-file>` on the unit you will install. It refuses the example peer address, then runs shellcheck and `systemd-analyze verify`. Keep `rat_king_script_%i_identity` as the credential slot: `%i` is the identity's slug, with the slash replaced by a hyphen.
+6. Run `pnpm --filter @rat-king/ratking-mcp deploy:check <instance-unit-file> <slug> <client.json> <hosted.json>` on the files you will install. It refuses the example peer address or any writable config path outside the instance's state directory, then runs shellcheck and `systemd-analyze verify`. Keep `rat_king_script_%i_identity` as the credential slot: `%i` is the identity's slug, with the slash replaced by a hyphen.
 
 ## Start
 
 1. `systemctl enable --now ratking-mcp-hosted@<slug>.service`.
-2. `serve.sh tailnet /etc/ratking-mcp/<slug>.json`. It reads the listen address from the config, maps the eight paths, then prints one JSON line read back from `tailscale serve status --json`: `{"event":"serve","exposure":"tailnet","paths":[...]}`.
+2. `serve.sh tailnet /etc/ratking-mcp/<slug>.json`. It reads the listen address, HTTPS port and Tailscale executable from the config, maps the eight paths, then prints one JSON line read back from `tailscale serve status --json`: `{"event":"serve","exposure":"tailnet","paths":[...]}`.
 3. Restart the unit once Serve is set, then check its first log line: `{"event":"listen","configuredExposure":"tailnet","exposure":"tailnet","servePaths":[...],...}`. `exposure` is what Serve actually has (`tailnet`, `public`, `unmapped` or `unknown` when the read-back failed). An `exposure` event with `mismatch:FunnelOpenButConfigSaysTailnet` means Funnel is open while the config says tailnet: close it or fix the config.
 
 The script and the service use the same read-back matcher. It looks for an HTTPS listener and handlers for the exact host and port in `publicUrl`, including foreground listeners. A matching Funnel entry means `public`. Check the reported paths and exposure on the real host before connecting a client.
@@ -71,17 +71,17 @@ There is one resource owner. The authorization page asks for a one-time code:
 3. Send the code, client ID and redirect host to the resource owner over Rat King with `encrypt: true`, then remove the file. The owner checks the ID and redirect host on the page before entering the code. The displayed name is marked unverified.
 4. The code works once for that identity and client, and expires after the given minutes. The server claims it atomically. The resulting authorization code is also single-use, even across simultaneous exchanges.
 5. Five wrong codes void only that approval request. The owner can start again from the client and use their still-valid code. The source also gets 10 approval attempts a minute (`consentAttemptsPerMinute`).
-6. On success, the page returns 200 and navigates to the callback without relaxing `form-action 'self'`. Verify that navigation in Chromium at go-live.
+6. On success, the page returns 200 and navigates to the callback without relaxing `form-action 'self'`. The no-referrer policy can make the browser send `Origin: null`. Only the consent POST accepts that origin, and it still needs the unguessable handle for the live request and a valid code for its client. Verify the form and callback in Chromium at go-live.
 
 Why this one: it needs no new credential type, the code travels only over the channel already trusted for their identity, it can't be replayed, and a guess is bounded (60 bits of code, five tries per request, rate-limited per source). A passkey would be stronger at the device level but needs WebAuthn registration and a recovery story first.
 
 ## Redirect URIs
 
-`redirectUriAllowlist` holds exact URIs. Dynamic registration and authorization both refuse anything else. Registration treats an omitted authentication method as `none` and refuses explicit confidential-client methods. Cursor's callback, `https://www.cursor.com/agents/mcp/oauth/callback`, comes from an unofficial forum guide. The server logs what each live client actually sends (`"event":"register"` and `"event":"authorize"` with `redirectUris` and `redirectUri`). Record the first live value and correct the allowlist to match.
+Preregister the Grok Bot in `preregisteredClients`: choose a fixed public client ID, configure that ID in the connector, and set `redirect_uris` to its verified callback. Preregistered IDs are available even when `maxClients` has stopped dynamic registration. `redirectUriAllowlist` holds exact URIs. Dynamic registration and authorization both refuse anything else. Registration treats an omitted authentication method as `none` and refuses explicit confidential-client methods. Cursor's callback, `https://www.cursor.com/agents/mcp/oauth/callback`, comes from an unofficial forum guide. The server logs what each live client actually sends (`"event":"register"` and `"event":"authorize"` with `redirectUris` and `redirectUri`). Record the first live value and correct the allowlist to match.
 
 ## Health probe
 
-The host's alarm runs the probe once per cycle. It follows the client's real path against the public URL: protected resource metadata, authorization server metadata, a refresh-token exchange as the probe-only client `ratking-probe`, an MCP `initialize`, a `whoami` call, and a session `DELETE` so no session is left behind.
+Run the alarm probe on the same host as the service. It fetches the discovery documents and opens MCP at the advertised URL. It exchanges the refresh token as `ratking-probe` directly on the loopback listener, not through Serve. The probe-scoped `whoami` checks the mailbox with a lease-free read before returning the name and DID; it never returns mail. The probe terminates its MCP session when done.
 
 1. Mint the probe grant once. The token is written to a new 0600 file, never printed:
 
@@ -94,18 +94,18 @@ The host's alarm runs the probe once per cycle. It follows the client's real pat
 2. Each cycle:
 
    ```sh
-   RATKING_MCP_PROBE_REFRESH=<leased> node bin/ratking-mcp-probe.ts --url https://mcp.example.invalid:8443
+   RATKING_MCP_PROBE_REFRESH=<leased> node bin/ratking-mcp-probe.ts --url https://mcp.example.invalid:8443 --token-origin http://127.0.0.1:18790
    ```
 
    It prints one JSON line: `{"ok":true,"latencyMs":...,"name":"<name>"}` and exits 0, `{"ok":false,"step":"...","reason":"..."}` and exits 1, or a usage line and exits 2. Alarm the owning desk on a non-zero exit or no output.
 
-Probe refresh tokens don't rotate. They expire at the time set by `--days`. Probe access tokens can call only `whoami`, not `pending` or any inbox resource operation. Probe token exchanges have their own rate-limit bucket.
+Probe refresh tokens don't rotate. They expire at the time set by `--days`. Probe access tokens can call only `whoami`, not `pending` or any inbox resource operation. Probe token exchanges have their own rate-limit bucket and are refused unless the TCP peer is loopback with no `X-Forwarded-For`. The local token origin must be a numeric loopback address. Use the listener port from the instance config.
 
 ## Sessions
 
 A session closes after 30 minutes with no request and no open event stream (`sessionIdleSeconds`). Each grant keeps at most 8 sessions (`sessionsPerGrant`); opening another closes its least recently used one. Housekeeping runs every minute. It drops expired authorization codes, approval requests and local rate windows. On disk it removes expired consent files and grants past their refresh expiry, clients older than 24 hours with no live grant, and revocation tombstones past the configured retention window. Dynamic registration is capped at 200 clients by default (`maxClients`).
 
-The token and consent limits use the forwarded address when Serve connects from loopback. Without a forwarded address they fall back to the client ID when available. Keep the listener on loopback and verify the forwarded source on the real Serve path before mounting.
+Registration, authorization, revocation, token and consent limits use the forwarded address when Serve connects from loopback. Without a forwarded address they fall back to the client ID when available. Keep the listener on loopback and verify the forwarded source on the real Serve path before mounting.
 
 ## Revoke and rotate
 
