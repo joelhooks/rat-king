@@ -30,7 +30,9 @@ ratking snapshot --out <new-directory>
 ratking resolve --names <file> --out <new-file>
 ```
 
-Client commands take `--as <name>` (default `RATKING_NAME`) and `--json`. `health` defaults its signer to `operator`, not the inspected name.
+Client commands take `--as <name>` and `--json`. `health` defaults its signer to `operator`, not the inspected name. Other client commands normally use `RATKING_NAME` when `--as` is omitted.
+
+In a detected non-desk harness, the default is `<project>/<harness>-<id>`, where the ID is a digest of the harness session ID. This is a send-only name: `whoami` shows it without minting, the first send mints it through the host issuer, and `inbox --hold` refuses it. `--as` cannot select the inherited name (including its aliases), but a distinct name with a local key still works. T3 keeps its own rules. Outside T3, the CLI checks Claude Code, Codex (thread ID before root session ID), OpenCode, Grok, then Pi. A saved Pi fork reuses its recorded name when present. Normal desk Bash and callers without a recognized session marker keep the existing default.
 
 ## Client proof
 

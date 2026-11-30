@@ -25,6 +25,7 @@ import { Argument, Command } from "effect/cli";
 import { Header } from "../../../packages/pi-ratking/src/ui/header.ts";
 import { Party } from "../../../packages/pi-ratking/src/ui/party.ts";
 import { Text, oneLine } from "../../../packages/pi-ratking/src/ui/text.ts";
+import { guardHarnessAs } from "./harness.ts";
 import { conclude, commonFlags } from "./session.ts";
 
 const plain = {
@@ -79,6 +80,8 @@ export const healthCommand = Command.make(
       "health",
       args,
       Effect.gen(function* health() {
+        yield* guardHarnessAs(args.as);
+
         const settings = yield* Settings;
         const inbox = yield* Inbox;
         const located = yield* inbox.locate(args.name);

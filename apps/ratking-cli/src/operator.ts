@@ -21,9 +21,10 @@ import {
 import type { ProvisionArgs } from "../../mailbox/cli/main.ts";
 import { retireName, unretireName } from "../../mailbox/cli/retire.ts";
 import { secretStoreLayer } from "../../mailbox/cli/secrets.ts";
+import { guardHarnessAs } from "./harness.ts";
 import { refuse } from "./output.ts";
 import { localDirectoryLayer } from "./retired-import.ts";
-import { threadGuard } from "./t3.ts";
+import { t3Thread, threadGuard } from "./t3.ts";
 
 const authority = Effect.gen(function* authority() {
   return {
@@ -107,7 +108,15 @@ const retireCommand = Command.make(
     if (Option.isSome(args.as)) {
       const name = args.as.value;
 
-      return threadGuard(name, args.successor).pipe(
+      const guard = t3Thread.pipe(
+        Effect.flatMap((thread) =>
+          Option.isSome(thread)
+            ? threadGuard(name, args.successor)
+            : guardHarnessAs(args.as)
+        )
+      );
+
+      return guard.pipe(
         Effect.andThen(retireAsName(name, args.successor)),
         Effect.provide(selfRetireLayer),
         Effect.matchEffect({
