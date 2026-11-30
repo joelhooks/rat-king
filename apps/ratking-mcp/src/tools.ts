@@ -31,13 +31,15 @@ export const tools = Toolkit.make(
       "Return this bot's name and public DID. Never provisions a missing key.",
     parameters: Tool.EmptyParams,
     success: Schema.Json,
-  }),
+  })
+    .annotate(Tool.Destructive, false)
+    .annotate(Tool.Readonly, true),
   Tool.make("send", {
     description:
       "Send signed mail. Use encrypt: true for sensitive content. quiet defers the recipient wake; cc gets a quiet copy.",
     parameters: Schema.Struct(sending),
     success: Schema.Json,
-  }),
+  }).annotate(Tool.Destructive, false),
   Tool.make("ask", {
     description:
       "Ask asynchronously. Returns immediately; the reply arrives as mail. quiet asks are refused.",
@@ -46,7 +48,7 @@ export const tools = Toolkit.make(
       dueBy: Schema.optionalKey(Schema.Int),
     }),
     success: Schema.Json,
-  }),
+  }).annotate(Tool.Destructive, false),
   Tool.make("reply", {
     description:
       "Reply by full message id, to all thread participants by default.",
@@ -60,7 +62,7 @@ export const tools = Toolkit.make(
       to: Schema.optionalKey(Text),
     }),
     success: Schema.Json,
-  }),
+  }).annotate(Tool.Destructive, false),
   Tool.make("inbox", {
     description:
       "Read unsettled mail without acknowledging. In citizen mode, call without a cursor to see the current batch; settle it before reading the next.",
@@ -70,42 +72,54 @@ export const tools = Toolkit.make(
       ),
     }),
     success: Schema.Json,
-  }),
+  })
+    .annotate(Tool.Destructive, false)
+    .annotate(Tool.Readonly, true),
   Tool.make("read", {
     description:
       "Read one full message id from mailbox history. Does not acknowledge it.",
     parameters: Schema.Struct({ id: Text }),
     success: Schema.Json,
-  }),
+  })
+    .annotate(Tool.Destructive, false)
+    .annotate(Tool.Readonly, true),
   Tool.make("ack", {
     description:
       "Acknowledge only handled ids. In citizen mode, settle an ordered prefix of the current inbox batch using its printed ids.",
     parameters: Schema.Struct({ ids: Schema.NonEmptyArray(Text) }),
     success: Schema.Json,
-  }),
+  }).annotate(Tool.Destructive, false),
   Tool.make("wake", {
     description:
       "Inspect the current citizen batch token without reading or acknowledging mail.",
     parameters: Tool.EmptyParams,
     success: Schema.Json,
-  }),
+  })
+    .annotate(Tool.Destructive, false)
+    .annotate(Tool.Readonly, true),
   Tool.make("pending", {
     description: "List unanswered inbound asks and open outbound asks.",
     parameters: Tool.EmptyParams,
     success: Schema.Json,
-  }),
+  })
+    .annotate(Tool.Destructive, false)
+    .annotate(Tool.Readonly, true),
   Tool.make("lookup", {
     description:
       "Look up one name in the configured directory. Never dumps the directory or mints an identity.",
     parameters: Schema.Struct({ name: Text }),
     success: Schema.Json,
-  }),
+  })
+    .annotate(Tool.Destructive, false)
+    .annotate(Tool.Readonly, true),
   Tool.make("list", {
     description:
       "List the roles this bot may address: each role name, the row it delivers to and its role line. Address a role by its name.",
     parameters: Tool.EmptyParams,
     success: Schema.Json,
   })
+    .annotate(Tool.Destructive, false)
+    .annotate(Tool.Readonly, true)
 );
 
 export const entry = (item: Peeked) => {

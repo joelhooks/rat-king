@@ -31,6 +31,28 @@ Peeking, reading, lookup and sending do not start a reader. Only `ack` takes a l
 
 There are no relay, attention-write, filter-write, directory-dump or retirement tools. `list` returns roles, not rows. The app does not install a wake bridge or deploy services.
 
+## Hosted over Streamable HTTP with OAuth
+
+The same entry point serves one identity over the MCP Streamable HTTP transport when given a hosted config:
+
+```sh
+node apps/ratking-mcp/bin/ratking-mcp.ts --as <project>/<row> --http <hosted-config.json>
+```
+
+Remote clients add it by URL (`https://<host>/mcp`) and sign in with the MCP authorization flow. Nothing lives on the client's machine. The HTTP surface, OAuth endpoints and push sessions come from the official `@modelcontextprotocol/sdk`. Tools are the stdio server's own registrations, called in process through Effect's `McpTest` client, so `tools/list` and results match stdio exactly.
+
+- **OAuth 2.1:** protected resource metadata (RFC 9728), authorization server metadata (RFC 8414), dynamic client registration (RFC 7591) for public clients only and limited to allowlisted redirect URIs, pre-registered public clients, and PKCE with S256 only. An omitted token endpoint authentication method defaults to `none`; explicit confidential-client methods are refused. An authorization code can be exchanged only once, even under concurrency.
+- **Tokens:** access tokens last 10 minutes by default. Each refresh rotation resets the idle deadline to 30 days by default (`refreshTokenSeconds`). Set `refreshAbsoluteSeconds` only if you want a hard lifetime cap. A lost response can be retried for 60 seconds without extending the deadline. Replaying a retained previous token after the grace period revokes the grant; a guessed token changes nothing. Every token is bound to the identity in `--as`.
+- **Consent:** run `ratking-mcp-admin clients` to find the client ID, then `ratking-mcp-admin consent --client <client-id> --out <new-file>` with the instance config and identity. The CLI writes the one-time code to a 0600 file, not stdout. The approval page shows the bound client ID and redirect host, and marks the client name as unverified. Five wrong codes void only that approval request.
+- **Origins and sessions:** the SDK's DNS-rebinding protection is on, with allowed hosts and origins from the public URL plus `allowedHosts` and `allowedOrigins`. Sessions close after 30 idle minutes without an open stream, and each grant keeps at most 8.
+- **Push:** the inbox is the resource `ratking://inbox` with `resources.subscribe`. The server sends `notifications/resources/updated` on the session's standalone SSE stream when the unsettled inbox changes. It finds changes with a lease-free peek every `inboxPollSeconds` (default 5), only while a session is subscribed. A reader would take the name's lease and fight `ack` and every other reader of the name; a peek holds nothing. The resource list never changes, so `listChanged` is false.
+- **Limits:** a per-grant rate limit (60 requests a minute by default, then 429 with `Retry-After`), a body cap (64 KiB by default, then 413), and one JSON log line per tool call and inbox read with hashed client and grant references, tool, outcome, latency and message ids, never bodies or tokens.
+- **Registration and cleanup:** `maxClients` defaults to 200 dynamic clients. Housekeeping removes unused clients after 24 hours, expired grants and consent files, old revocation tombstones, and stale local rate windows. Preregistered clients do not count against the cap. OAuth and consent limits use Serve's forwarded source on loopback, with a client-ID fallback when available.
+- **Probe:** `bin/ratking-mcp-probe.ts` checks discovery and MCP on the advertised origin, but exchanges its token directly over loopback with no forwarded address. Its only tool is `whoami`, which performs a mailbox read without returning mail. It cannot call `pending` or read or watch the inbox. Its exchanges have a separate rate-limit bucket.
+- **Deployment checks:** the script and service use the same Serve status matcher, including Funnel and foreground listeners. `deploy:check <unit> <slug> <client.json> <hosted.json>` refuses the example peer address or write paths outside the instance directory before checking the unit and scripts.
+
+[deploy/RUNBOOK.md](deploy/RUNBOOK.md) covers the unit, Tailscale Serve, secrets, consent, the probe and revocation.
+
 ## Leased citizen reader
 
 The [Antigravity plugin](../../plugins/antigravity-ratking/README.md) uses the same tools through a dedicated host socket. In this mode `inbox` returns the current ordered batch, and `ack` settles only its handled prefix under the existing lease. The citizen reader checks for missed subscription notices after 30 seconds of socket silence. The ordinary stdio entrypoint keeps its short-lease behavior.

@@ -1,0 +1,37 @@
+[Unit]
+Description=Rat King hosted MCP server (Streamable HTTP and OAuth) for %i
+After=network-online.target tailscaled.service
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=ratking-mcp
+Group=ratking-mcp
+Environment=HOME=/var/lib/ratking-mcp/%i
+Environment=RATKING_CONFIG=/etc/ratking-mcp/%i.client.json
+Environment=RAT_KING_SECRET_SOURCE=systemd
+EnvironmentFile=/etc/ratking-mcp/%i.env
+LoadCredential=rat_king_script_%i_identity:/etc/ratking-mcp/%i.identity
+LoadCredential=ratking_mcp_signing_key:/etc/ratking-mcp/%i.signing.key
+StateDirectory=ratking-mcp/%i
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/ratking-mcp/%i
+ExecStart=/opt/ratking-mcp/node /opt/ratking-mcp/apps/ratking-mcp/bin/ratking-mcp.ts --as ${RATKING_MCP_AS} --http /etc/ratking-mcp/%i.json
+Restart=on-failure
+RestartSec=15s
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictSUIDSGID=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/ratking-mcp/%i
+InaccessiblePaths=-/run/user -/run/docker.sock
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/32 ::1/128 192.0.2.10/32
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

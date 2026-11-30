@@ -1,0 +1,32 @@
+{
+  "TCP": {
+    "443": { "HTTPS": true },
+    "8443": { "HTTPS": true }
+  },
+  "Web": {
+    "connector.example.invalid:443": {
+      "Handlers": {
+        "/": { "Text": "Unrelated server" }
+      }
+    },
+    "connector.example.invalid:8443": {
+      "Handlers": {
+        "/mcp": { "Proxy": "http://127.0.0.1:18790/mcp" },
+        "/token": { "Proxy": "http://127.0.0.1:18790/token" }
+      }
+    }
+  },
+  "AllowFunnel": { "connector.example.invalid:8443": true },
+  "Foreground": {
+    "example-session": {
+      "TCP": { "10000": { "HTTPS": true } },
+      "Web": {
+        "connector.example.invalid:10000": {
+          "Handlers": {
+            "/mcp": { "Proxy": "http://127.0.0.1:18790/mcp" }
+          }
+        }
+      }
+    }
+  }
+}

@@ -47,5 +47,11 @@
     "sha256": "60459f516bb6612ae9921dd2e66d9aaf4b4e4e3d2b4763218e78aed713201b54",
     "rules": ["secret-name"],
     "reason": "Owner-approved public Cloudflare analytics token environment name with an invented fake test value, never a credential."
+  },
+  {
+    "path": "apps/ratking-mcp/src/hosted/wire.ts",
+    "sha256": "04b25f4a99b3c3cc0a1532d24389bf01570559b6fc96f5ba48f629740c48989b",
+    "rules": ["secret-name"],
+    "reason": "Owner-approved OAuth 2.1 (RFC 6749) wire field names for the hosted MCP token endpoint. No credential names or values."
   }
 ]

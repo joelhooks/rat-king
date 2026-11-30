@@ -3,16 +3,25 @@
   "version": "0.1.0",
   "private": true,
   "bin": {
-    "ratking-mcp": "./bin/ratking-mcp.ts"
+    "ratking-mcp": "./bin/ratking-mcp.ts",
+    "ratking-mcp-admin": "./bin/ratking-mcp-admin.ts",
+    "ratking-mcp-probe": "./bin/ratking-mcp-probe.ts"
   },
   "type": "module",
+  "scripts": {
+    "deploy:check": "deploy/check.sh"
+  },
   "dependencies": {
     "@effect/platform-node": "4.1.4",
+    "@modelcontextprotocol/sdk": "1.29.0",
     "@rat-king/ratking-client": "workspace:*",
-    "effect": "4.1.4"
+    "effect": "4.1.4",
+    "express": "5.2.1",
+    "express-rate-limit": "8.7.0"
   },
   "devDependencies": {
     "@effect/vitest": "4.1.4",
+    "@types/express": "5.0.6",
     "fast-check": "4.10.2",
     "vitest": "5.1.2"
   }
