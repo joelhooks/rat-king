@@ -8,6 +8,7 @@ import { Command } from "effect/cli";
 import type { Report } from "./output.ts";
 import { holderLine } from "./render.ts";
 import { conclude, commonFlags, resolveName } from "./session.ts";
+import { pendingLine } from "./t3.ts";
 
 export const whoamiCommand = Command.make("whoami", commonFlags, (args) =>
   conclude(
@@ -24,6 +25,10 @@ export const whoamiCommand = Command.make("whoami", commonFlags, (args) =>
       const holder = me.pipe(Option.isSome)
         ? yield* inbox.holder
         : Option.none();
+
+      if (Option.isSome(me)) {
+        yield* pendingLine(located.name);
+      }
 
       const did = Option.match(me, {
         onNone: () => located.did,

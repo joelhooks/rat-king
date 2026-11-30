@@ -43,6 +43,7 @@ import {
   Match,
   Option,
   Path,
+  Predicate,
   Ref,
   Result,
   Schedule,
@@ -170,6 +171,12 @@ import {
   SecretFound,
 } from "./secret-guard.ts";
 import { locateIdentitySecret, SecretStore } from "./secrets.ts";
+import {
+  isThreadName,
+  standingOf,
+  undeliverableReason,
+} from "./t3-enrollment.ts";
+import type { Standing } from "./t3-enrollment.ts";
 import { durableThreads } from "./thread-journal.ts";
 import {
   openThreadRouting,
@@ -200,6 +207,7 @@ export const NotDeliveredCode = Schema.Literals([
   "AskAimedAtCc",
   "SecretInMessage",
   "SecretOverrideUnsealed",
+  "T3Undeliverable",
 ]);
 
 export class NotDelivered extends Schema.TaggedError<NotDelivered>()(
@@ -2249,6 +2257,43 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     };
   };
 
+  const resolveRow = Effect.fn("RatKing.resolveRow")(function* resolveRow(
+    identity: Parameters<typeof ownIdentity>[0],
+    row: string
+  ) {
+    const standing = isThreadName(row)
+      ? Option.some(yield* standingOf(row).pipe(services))
+      : Option.none<Standing>();
+
+    const undeliverable = (tag: "Gone" | "Unknown") =>
+      standing.pipe(
+        Option.filter((found) => Predicate.isTagged(found, tag)),
+        Option.map((found) =>
+          refused("T3Undeliverable")(undeliverableReason(row, found))
+        )
+      );
+
+    const gone = undeliverable("Gone");
+
+    if (Option.isSome(gone)) {
+      return yield* gone.value;
+    }
+
+    return yield* directory
+      .resolve(row)
+      .pipe(
+        Effect.catchTag("UnknownName", (error) =>
+          lookup(identity, row).pipe(
+            Effect.mapError(() =>
+              Option.getOrElse(undeliverable("Unknown"), () =>
+                refused("UnknownName")(`${error.name}: ${error.reason}`)
+              )
+            )
+          )
+        )
+      );
+  });
+
   const transmit = Effect.fn("RatKing.transmit")(function* transmit<B>(
     to: string,
     body: string | LexiconRecordValue,
@@ -2305,17 +2350,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         onSome: (route) => route.name,
       });
 
-      const found = yield* directory
-        .resolve(row)
-        .pipe(
-          Effect.catchTag("UnknownName", (error) =>
-            lookup(own.identity, row).pipe(
-              Effect.mapError(() =>
-                refused("UnknownName")(`${error.name}: ${error.reason}`)
-              )
-            )
-          )
-        );
+      const found = yield* resolveRow(own.identity, row);
 
       const target: Target = Option.isSome(forwarded)
         ? { ...found, name, resolvedTo: row }

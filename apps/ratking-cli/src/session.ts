@@ -20,6 +20,7 @@ import { Usage } from "./faults.ts";
 import type { Fault } from "./faults.ts";
 import { emit, refuse } from "./output.ts";
 import type { Report } from "./output.ts";
+import { pendingLine, t3Thread, threadSigner } from "./t3.ts";
 
 export const clientLayer = ratKingLayer.pipe(
   Layer.provideMerge(issuerLayer),
@@ -50,6 +51,12 @@ export interface Common {
 
 export const resolveName = Effect.fn("RatkingCli.resolveName")(
   function* resolveName(as: Option.Option<string>) {
+    const thread = yield* t3Thread;
+
+    if (Option.isSome(thread)) {
+      return yield* threadSigner(thread.value, as);
+    }
+
     if (Option.isSome(as)) {
       return as.value;
     }
@@ -117,7 +124,7 @@ export const named = (
       const inbox = yield* Inbox;
       const me = yield* inbox.attach(yield* resolveName(common.as));
 
-      return yield* body(me);
+      return yield* body(me).pipe(Effect.ensuring(pendingLine(me.name)));
     }),
     duration
   );

@@ -116,6 +116,14 @@ const notDelivered = (failure: NotDelivered, ground: Ground): PromptInput =>
       tag: "RoleUnresolved",
       why: failure.reason,
     })),
+    Match.when("T3Undeliverable", () => ({
+      accepted:
+        "a T3 thread name with a live enrollment on this host, or the desk named in the reason",
+      debug: `ratking resolve ${ground.to ?? "<name>"}`,
+      fix: `ratking send ${asFlag(ground)} --to <the desk named above> --summary "..." --body "..."`,
+      tag: "T3Undeliverable",
+      why: failure.reason.replace(/^T3Undeliverable: /u, ""),
+    })),
     Match.when("ReaderCannotRender", () => ({
       accepted:
         "a plain message, or a recipient whose reader renders this record type",

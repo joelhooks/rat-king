@@ -164,7 +164,7 @@ import {
 } from "./retire.ts";
 import type { RetireOutcome, Retirement } from "./retire.ts";
 import { forkLabel, parentSessionId } from "./session-parent.ts";
-import { enrolledName, T3_NOT_ENROLLED } from "./t3-enrollment.ts";
+import { T3_NOT_ENROLLED, threadName } from "./t3-enrollment.ts";
 import { callView, resultView } from "./tool-view.ts";
 import {
   cancelledText,
@@ -559,7 +559,7 @@ const legacyName = (
   });
 
 const t3Name = (thread: string) =>
-  enrolledName(thread).pipe(
+  threadName(thread, process.cwd()).pipe(
     Effect.map((name) => ({
       choice: { name, source: "env" } satisfies NameChoice,
       disabled: false,

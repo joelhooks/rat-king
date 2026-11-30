@@ -90,6 +90,43 @@ it.effect.prop(
 );
 
 it.effect.prop(
+  "an unenrolled T3 Pi thread is enrolled on demand under its own t3- name instead of staying nameless",
+  [Arbitrary.schema(Schema.String.check(Schema.isUUID(4)))],
+  ([id]) =>
+    Effect.gen(function* proof() {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const row = `t3-${id.slice(0, 8).toLowerCase()}`;
+
+      const facts = yield* collectFacts(
+        "fresh",
+        undefined,
+        false,
+        [],
+        undefined,
+        "rpc"
+      ).pipe(
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromEnv({
+              env: { HOME: home, T3CODE_THREAD_ID: `mcp:${id}` },
+            })
+          )
+        )
+      );
+
+      expect(facts.nameless).toBe(false);
+      expect(Option.getOrThrow(facts.env).endsWith(`/${row}`)).toBe(true);
+      expect(
+        yield* fs.exists(
+          `${home}/.local/state/rats-nest/t3-seats/mcp:${id}.json`
+        )
+      ).toBe(true);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 10 } }
+);
+
+it.effect.prop(
   "tui, print and ordinary rpc still use their original environment override",
   [Arbitrary.schema(Schema.Literals(["tui", "print", "rpc"]))],
   ([mode]) =>
