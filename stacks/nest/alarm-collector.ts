@@ -14,7 +14,6 @@ import {
 } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-import { HostShell } from "../../packages/alchemy-nest/src/host-shell.ts";
 import { shellQuote } from "../../packages/alchemy-nest/src/ssh.ts";
 import { HeartbeatJson } from "../../packages/ratking-client/src/reader-health.ts";
 import { collectSessionsBackup } from "./alarm-backups.ts";
@@ -24,7 +23,7 @@ import { collectInstanceHealth } from "./alarm-instances.ts";
 import { readMaintenance } from "./alarm-maintenance.ts";
 import type { ReaderWindowFacts } from "./alarm-reader-windows.ts";
 import { collectRecallCanary } from "./alarm-recall.ts";
-import { collectRestoreDrill } from "./alarm-restore-drill.ts";
+import { observeRestoreDrill } from "./alarm-restore-drill.ts";
 import type { DeployMarker, WindowReceipt } from "./alarm-sources.ts";
 import { AlarmFacts, CacheBreach, sightReaders } from "./alarm-sources.ts";
 import type { WakeSighting, WakeTarget } from "./alarm-wakes.ts";
@@ -329,21 +328,13 @@ const doctorEvidence = (
       });
 
 const collectLiveRestoreDrill = (path: string) =>
-  Effect.gen(function* readLiveReceipt() {
-    return yield* collectRestoreDrill(path, (yield* HostShell).read);
-  }).pipe(
-    Effect.provide(
-      connection.pipe(
-        Layer.provide(
-          Layer.mergeAll(
-            NodeServices.layer,
-            NodeCrypto.layer,
-            AuthProvidersLive
-          )
-        )
+  observeRestoreDrill(
+    path,
+    connection.pipe(
+      Layer.provide(
+        Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, AuthProvidersLive)
       )
-    ),
-    Effect.catchDefect(() => Effect.succeed("unavailable" as const))
+    )
   );
 
 const collectConfiguredRestoreDrill = (

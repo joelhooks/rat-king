@@ -1,11 +1,16 @@
 import { homedir } from "node:os";
 
-import { Console, Effect, Schema } from "effect";
+import { Console, Effect, Result, Runtime, Schema } from "effect";
 import { createMachine, transition } from "xstate";
 
 import { refuse } from "../../packages/alchemy-nest/src/files.ts";
 import { localExec } from "../../packages/alchemy-nest/src/local-exec.ts";
 import { MailboxKeyProof } from "./restore-drill-mailbox-projection.ts";
+import {
+  RestoreDrillFailure,
+  WeeklyLauncherFailure,
+} from "./restore-drill-receipts.ts";
+import { loadStageConfig } from "./stage-config.ts";
 import type { StageConfigValue } from "./stage-config.ts";
 
 const Text = Schema.NonEmptyString;
@@ -76,6 +81,32 @@ export const PassingDrillReceipt = Schema.Struct({
   }),
 });
 
+const JournalSummary = Schema.fromJsonString(
+  Schema.Struct({
+    failureReason: Schema.optionalKey(RestoreDrillFailure),
+    runId: PassingDrillReceipt.fields.runId,
+    status: Schema.Literals(["pass", "fail"]),
+    teardown: Schema.Struct({
+      processesAbsent: Schema.optionalKey(Schema.Boolean),
+      rootAbsent: Schema.optionalKey(Schema.Boolean),
+      unitAbsent: Schema.optionalKey(Schema.Boolean),
+    }),
+  })
+);
+
+const logDrillSummary = (output: string) => {
+  const receipt = Schema.decodeResult(JournalSummary)(output);
+
+  return Result.isFailure(receipt)
+    ? Console.error(
+        "Weekly restore drill returned no readable receipt; inspecting systemd result"
+      )
+    : Console.log(
+        "Weekly restore drill receipt:",
+        JSON.stringify(receipt.success)
+      );
+};
+
 export const restoreDrill = Effect.fn("MailboxRestore.drill")(
   function* restoreDrill(
     config: StageConfigValue,
@@ -133,9 +164,9 @@ export const restoreDrill = Effect.fn("MailboxRestore.drill")(
       result.stdout
     );
 
-    if (mode === "manual") {
-      yield* Console.log(output.trim());
-    }
+    yield* mode === "weekly"
+      ? logDrillSummary(output.trim())
+      : Console.log(output.trim());
 
     if (result.code !== 0) {
       checkpoint("failed");
@@ -162,5 +193,32 @@ export const restoreDrill = Effect.fn("MailboxRestore.drill")(
     }
 
     return yield* Effect.void;
+  }
+);
+
+const launchError = (code: keyof typeof WeeklyLauncherFailure) =>
+  Object.assign(new Error(`Weekly restore drill: ${code}`), {
+    [Runtime.errorExitCode]: WeeklyLauncherFailure[code],
+  });
+
+export const scheduledRestoreDrill = Effect.fn("MailboxRestore.scheduled")(
+  function* scheduledRestoreDrill(expectedReceipt: string | undefined) {
+    const config = yield* loadStageConfig.pipe(
+      Effect.mapError(() => launchError("config-invalid"))
+    );
+
+    if (config.runtime.RAT_KING_STAGE !== "fleet") {
+      return yield* Effect.fail(launchError("wrong-stage"));
+    }
+
+    if (config.restoreDrill?.weekly === undefined) {
+      return yield* Effect.fail(launchError("not-configured"));
+    }
+
+    if (config.restoreDrill.receipts !== expectedReceipt) {
+      return yield* Effect.fail(launchError("receipt-mismatch"));
+    }
+
+    return yield* restoreDrill(config, "weekly");
   }
 );

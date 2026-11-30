@@ -1,6 +1,7 @@
 import { Schema } from "effect";
 
 import type { UnitProps } from "../../packages/alchemy-nest/src/systemd.ts";
+import { restoreDrillFailureScript } from "./restore-drill-receipts.ts";
 
 const schedule = "Wed *-*-* 13:00:00 America/Los_Angeles";
 
@@ -19,6 +20,7 @@ export const WeeklyRestoreDrill = Schema.Struct({
 export const WeeklyRestoreDrillLaunch = Schema.Struct({
   ...WeeklyRestoreDrill.fields,
   node: absolute,
+  receipts: absolute,
 });
 
 export const restoreDrillService = (
@@ -42,7 +44,11 @@ export const restoreDrillService = (
         ["Type", "oneshot"],
         [
           "ExecStart",
-          `${quote(`:${input.node}`)} ${quote(`${input.source}/stacks/nest/cli.ts`)} restore-drill-weekly`,
+          `${quote(`:${input.node}`)} ${quote(`${input.source}/stacks/nest/cli.ts`)} restore-drill-weekly ${quote(input.receipts)}`,
+        ],
+        [
+          "ExecStopPost",
+          `${quote(":/usr/bin/python3")} -I -c ${quote(`exec(${JSON.stringify(restoreDrillFailureScript)})`)} ${quote(input.receipts)}`,
         ],
         ["Environment", quote(`RAT_KING_STAGE_CONFIG=${input.stageFile}`)],
         ["Environment", quote(`HOME=${input.home}`)],
@@ -52,7 +58,9 @@ export const restoreDrillService = (
         ["UMask", "0077"],
         ["TimeoutStartSec", "4h"],
         ["TimeoutStopSec", "5min"],
-        ["KillMode", "mixed"],
+        ["KillMode", "control-group"],
+        ["StandardOutput", "journal"],
+        ["StandardError", "journal"],
       ],
       name: "Service",
     },

@@ -21,6 +21,7 @@ it("renders an opt-in user timer for Pacific daylight hours without off-slot cat
     home: "/srv/example",
     node: "/opt/example/bin/node",
     ready: "runner-ready",
+    receipts: "/srv/example/receipts.jsonl",
     source: "/srv/example/source tree",
     stageFile: "/srv/example/fleet.json",
   });
@@ -38,11 +39,17 @@ it("renders an opt-in user timer for Pacific daylight hours without off-slot cat
   expect(service.started).toBe(false);
 
   expect(renderUnit(service)).toContain(
-    'ExecStart=":/opt/example/bin/node" "/srv/example/source tree/stacks/nest/cli.ts" restore-drill-weekly\n'
+    'ExecStart=":/opt/example/bin/node" "/srv/example/source tree/stacks/nest/cli.ts" restore-drill-weekly "/srv/example/receipts.jsonl"\n'
   );
 
   expect(renderUnit(service)).toContain(
     'Environment="RAT_KING_STAGE_CONFIG=/srv/example/fleet.json"\n'
+  );
+
+  expect(renderUnit(service)).toContain("KillMode=control-group\n");
+
+  expect(renderUnit(service)).toMatch(
+    /ExecStopPost=.*\/usr\/bin\/python3.*"\/srv\/example\/receipts\.jsonl"/u
   );
 });
 

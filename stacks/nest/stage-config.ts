@@ -299,6 +299,7 @@ export const stageProvider = Effect.fn("Nest.stageProvider")(
           : JSON.stringify({
               ...config.restoreDrill.weekly,
               node: config.restoreDrill.node,
+              receipts: config.restoreDrill.receipts,
             }),
       RAT_KING_SHIP_ATTEMPT:
         config.shipAttempt === undefined

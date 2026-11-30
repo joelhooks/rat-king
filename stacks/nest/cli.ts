@@ -41,6 +41,7 @@ import { HealthOutputJson, summarize } from "./health.ts";
 import { maintenanceCommand } from "./maintenance-command.ts";
 import { mintHost } from "./mint-host.ts";
 import { opsDigest, opsHealth, opsMailboxHealth } from "./ops-read.ts";
+import { scheduledRestoreDrill } from "./restore-drill.ts";
 import { restoreDrill } from "./restore.ts";
 import { sealCommand, sealedSendCommand } from "./seal.ts";
 import { sendCommand } from "./send.ts";
@@ -121,7 +122,6 @@ const program = Effect.gen(function* launcher() {
       "restore",
       "restore-snapshot",
       "restore-drill",
-      "restore-drill-weekly",
       "listeners",
       "destroy-plan",
       "destroy",
@@ -227,7 +227,6 @@ const program = Effect.gen(function* launcher() {
     ),
     Match.when("mint-host", () => mintHost(config)),
     Match.when("restore-drill", () => restoreDrill(config)),
-    Match.when("restore-drill-weekly", () => restoreDrill(config, "weekly")),
     Match.when(Match.is("provision", "mailbox"), () =>
       Effect.gen(function* mailboxCommand() {
         const mailbox = yield* Effect.tryPromise({
@@ -341,6 +340,10 @@ const program = Effect.gen(function* launcher() {
 });
 
 const scriptCommand = () => {
+  if (process.argv[2] === "restore-drill-weekly") {
+    return scheduledRestoreDrill(process.argv[3]);
+  }
+
   if (process.argv[2] === "ship-build") {
     return Effect.tryPromise({
       catch: () =>

@@ -1,0 +1,210 @@
+import { NodeServices } from "@effect/platform-node";
+import { it } from "@effect/vitest";
+import { provideFreshArtifactStore } from "alchemy/Artifacts";
+import { AuthProvidersLive } from "alchemy/Auth/Registry";
+import { deploy } from "alchemy/Deploy";
+import { layerNonInteractive } from "alchemy/Interaction";
+import * as Provider from "alchemy/Provider";
+import { InMemoryService, State } from "alchemy/State";
+import { ConfigProvider, Effect, FileSystem, Layer, Redacted } from "effect";
+import { expect } from "vitest";
+
+import { RuntimeFiles } from "../../../packages/alchemy-nest/src/agent-runtime-files.ts";
+import { Deployment } from "../../../packages/alchemy-nest/src/deployment.ts";
+import { makeFakeShell } from "../../../packages/alchemy-nest/src/fake-shell.ts";
+import { textDigest } from "../../../packages/alchemy-nest/src/files.ts";
+import { HostShell } from "../../../packages/alchemy-nest/src/host-shell.ts";
+import { SystemdUnitProvider } from "../../../packages/alchemy-nest/src/providers.ts";
+import { SecretSource } from "../../../packages/alchemy-nest/src/secret-source.ts";
+import {
+  readUnit,
+  reconcileUnit,
+} from "../../../packages/alchemy-nest/src/systemd.ts";
+import { renderProviders } from "../../../packages/alchemy-nest/test/instance-render.ts";
+import { mailboxManifest } from "../../../stacks/nest/prepared-manifest.ts";
+import {
+  restoreDrillService,
+  restoreDrillTimer,
+} from "../../../stacks/nest/restore-drill-units.ts";
+import { nestStack } from "../../../stacks/nest/stack.ts";
+
+const deployment = Provider.succeed(Deployment, {
+  delete: () => Effect.void,
+  list: () => Effect.succeed([]),
+  read: ({ output }) => Effect.succeed(output),
+  reconcile: ({ news }) => Effect.succeed({ ...news, sha256: "example" }),
+});
+
+const runtimeFiles = Provider.succeed(RuntimeFiles, {
+  delete: () => Effect.void,
+  list: () => Effect.succeed([]),
+  read: ({ output }) => Effect.succeed(output),
+  reconcile: () =>
+    Effect.die("Fleet deployment must not start an agent runtime"),
+});
+
+const payload = {
+  backup: "never execute backup fixture",
+  cli: "never execute CLI fixture",
+  commit: "a".repeat(40),
+  manifest: mailboxManifest,
+  restart: "never execute gate fixture",
+  version: "0.0.1",
+  worker: "never execute worker fixture",
+};
+
+const home = "/home/example";
+
+const service = "rat-king-restore-drill.service";
+
+const timer = "rat-king-restore-drill.timer";
+
+const unitDirectory = `${home}/.config/systemd/user`;
+
+const did = "did:web:example.invalid";
+
+const weekly = {
+  node: "/opt/example/bin/node",
+  receipts: "/srv/example/receipts.jsonl",
+  source: "/srv/example/source",
+  stageFile: "/srv/example/fleet.json",
+};
+
+it.effect(
+  "nestStack declares only the opted-in timer, and deploy never starts its drill even on changed readiness",
+  () =>
+    Effect.gen(function* deployDrill() {
+      const fs = yield* FileSystem.FileSystem;
+
+      const dir = yield* fs.makeTempDirectoryScoped();
+
+      const inventory = `${dir}/inventory.json`;
+
+      const documents = `${dir}/documents.json`;
+
+      yield* fs.writeFileString(
+        inventory,
+        JSON.stringify({
+          domains: ["example.invalid"],
+          hosts: ["example"],
+          ips: ["192.0.2.1"],
+          nodes: {
+            example: {
+              dataRoot: "/srv/example/data",
+              home,
+              ssh: "example.invalid",
+              tailnetIPv4: "192.0.2.1",
+            },
+          },
+          s3Credentials: {
+            accessKey: "fixture-access",
+            secretKey: "fixture-secret",
+          },
+          secretNames: ["example"],
+          sites: ["example"],
+        })
+      );
+
+      yield* fs.chmod(inventory, 0o600);
+
+      yield* fs.writeFileString(
+        documents,
+        JSON.stringify([
+          {
+            authentication: [],
+            id: did,
+            keyAgreement: [],
+            verificationMethod: [],
+          },
+        ])
+      );
+
+      const host = yield* makeFakeShell();
+
+      const providers = Layer.mergeAll(
+        renderProviders,
+        SystemdUnitProvider().pipe(
+          Layer.provide(Layer.succeed(HostShell, host.shell))
+        ),
+        deployment,
+        runtimeFiles,
+        Layer.succeed(SecretSource, {
+          resolve: () => Effect.succeed(Redacted.make("example")),
+        })
+      );
+
+      const state = Layer.succeed(State, InMemoryService({}));
+
+      const stack = nestStack(undefined, payload, { providers, state });
+
+      const run = (enabled: boolean) =>
+        deploy({ stack, stage: "fixture" }).pipe(
+          Effect.provideService(
+            ConfigProvider.ConfigProvider,
+            ConfigProvider.fromUnknown({
+              RATS_NEST_INSTANCE: inventory,
+              RAT_KING_BACKUP_ROOT: "/srv/example/backup",
+              RAT_KING_DOCUMENTS: documents,
+              RAT_KING_LIVE_NODE: "example",
+              RAT_KING_OPERATOR_DIDS: JSON.stringify([did]),
+              RAT_KING_RESTORE_DRILL_WEEKLY: enabled
+                ? JSON.stringify(weekly)
+                : undefined,
+              RAT_KING_SERVICE_DID: did,
+              RAT_KING_STAGE: "fleet",
+            })
+          ),
+          provideFreshArtifactStore,
+          Effect.provide([state, AuthProvidersLive, layerNonInteractive()]),
+          Effect.orDie
+        );
+
+      yield* run(false);
+
+      expect(
+        yield* host.shell.stat(`${unitDirectory}/${service}`)
+      ).toBeUndefined();
+
+      expect(
+        yield* host.shell.stat(`${unitDirectory}/${timer}`)
+      ).toBeUndefined();
+
+      yield* run(true);
+
+      const timerState = yield* readUnit(
+        host.shell,
+        restoreDrillTimer(home, "fixture")
+      );
+
+      expect(timerState).toMatchObject({ active: true, enabled: true });
+
+      const props = restoreDrillService({
+        ...weekly,
+        home,
+        ready: "changed-backup-lock",
+      });
+
+      const previous = yield* readUnit(
+        host.shell,
+        restoreDrillService({ ...weekly, home, ready: textDigest("") })
+      );
+
+      expect(previous).toMatchObject({ active: false, enabled: false });
+
+      const revised = yield* reconcileUnit(host.shell, props, previous, false);
+
+      expect(revised.configSha256).not.toBe(previous?.configSha256);
+
+      expect(revised).toMatchObject({ active: false, enabled: false });
+
+      const calls = yield* host.calls();
+
+      expect(
+        calls.some(
+          ({ argv }) =>
+            argv.includes(service) &&
+            (argv.includes("start") || argv.includes("restart"))
+        )
+      ).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);

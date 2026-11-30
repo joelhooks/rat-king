@@ -632,6 +632,34 @@ def worker(config, root):
             (root/'children-stopped.json').write_text(json.dumps(stopped))
 
 
+class DrillFailure(RuntimeError):
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
+
+
+class DrillDeadline:
+    def __init__(self):
+        self.reason = None
+        self.cleaning = False
+
+    def interrupt(self, signum, _frame):
+        if self.reason is not None:
+            return
+
+        self.reason = 'timeout' if signum == signal.SIGALRM else 'interrupted'
+        if not self.cleaning:
+            raise DrillFailure(self.reason, 'Scheduled restore drill exceeded its deadline' if self.reason == 'timeout' else 'Scheduled restore drill was interrupted')
+
+    def arm(self, owned):
+        for kind in (signal.SIGTERM, signal.SIGALRM):
+            previous = signal.signal(kind, self.interrupt)
+            owned.callback(signal.signal, kind, previous)
+
+        signal.alarm(3 * 3600 + 55 * 60)
+        owned.callback(signal.alarm, 0)
+
+
 def acquire_backup_lock(path, owned):
     try:
         fd = os.open(canonical(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -639,18 +667,24 @@ def acquire_backup_lock(path, owned):
         require(stat.S_ISREG(os.fstat(fd).st_mode), 'Mailbox backup lock is not a regular file')
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        raise RuntimeError('Mailbox backup lock is busy') from None
+        raise DrillFailure('backup-lock-busy', 'Mailbox backup lock is busy') from None
     except OSError:
-        raise RuntimeError('Mailbox backup lock is unavailable') from None
+        raise DrillFailure('backup-lock-unavailable', 'Mailbox backup lock is unavailable') from None
 
 
 def orchestrate(config, receipt_path, *, backup_lock=None):
     with contextlib.ExitStack() as owned:
-        return run_drill(config, receipt_path, backup_lock, owned)
+        deadline = DrillDeadline()
+        invocation = os.environ.get('INVOCATION_ID', '') if backup_lock is not None else ''
+        run_id = invocation if re.fullmatch(r'[a-f0-9]{32}', invocation) else uuid.uuid4().hex
+
+        if backup_lock is not None:
+            deadline.arm(owned)
+
+        return run_drill(config, receipt_path, backup_lock, owned, deadline, run_id)
 
 
-def run_drill(config, receipt_path, backup_lock, owned):
-    run_id = uuid.uuid4().hex
+def run_drill(config, receipt_path, backup_lock, owned, deadline, run_id):
     receipt = new_receipt(run_id)
     start = time.monotonic()
     root = None
@@ -712,7 +746,15 @@ def run_drill(config, receipt_path, backup_lock, owned):
         receipt['isolation'] = {k: proof[k] for k in ('ports', 'namespace')}
     except BaseException as error:
         receipt['error'] = type(error).__name__ + ': ' + str(error)
+        if isinstance(error, DrillFailure):
+            receipt['failureReason'] = error.reason
+        elif isinstance(error, subprocess.TimeoutExpired):
+            receipt['failureReason'] = 'timeout'
     finally:
+        deadline.cleaning = True
+        if backup_lock is not None:
+            signal.alarm(0)
+
         cleanup_start = time.monotonic()
         try:
             if launched:
@@ -761,8 +803,17 @@ def run_drill(config, receipt_path, backup_lock, owned):
         receipt['timings']['teardownSeconds'] = round(time.monotonic() - cleanup_start, 3)
         receipt['timings']['totalSeconds'] = round(time.monotonic() - start, 3)
         if root is not None:
-            receipt.setdefault('disk', {})['freeAfterBytes'] = shutil.disk_usage(root.parent).free
+            with contextlib.suppress(OSError):
+                receipt.setdefault('disk', {})['freeAfterBytes'] = shutil.disk_usage(root.parent).free
+
+        if deadline.reason is not None:
+            receipt['error'] = receipt['error'] or 'Scheduled restore drill cancelled during teardown'
+            receipt['failureReason'] = deadline.reason
+
         receipt['status'] = 'pass' if receipt['error'] is None and passed(receipt) else 'fail'
+        if receipt['status'] == 'fail' and backup_lock is not None:
+            receipt.setdefault('failureReason', 'drill-failed')
+
         receipt['finishedAt'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
         append_receipt(receipt_path, receipt)
         print(json.dumps(receipt, sort_keys=True), flush=True)
