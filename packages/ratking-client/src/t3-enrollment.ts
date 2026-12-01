@@ -18,6 +18,7 @@ import { ensureIdentity } from "./identity.ts";
 import { withLock } from "./lock.ts";
 import { AgentName } from "./name.ts";
 import { locateIdentitySecret } from "./secrets.ts";
+import { projectionFile, readProjection, t3Base } from "./t3-projection.ts";
 
 export class T3EnrollmentError extends Schema.TaggedError<T3EnrollmentError>()(
   "T3EnrollmentError",
@@ -363,7 +364,12 @@ export const standingOf = Effect.fn("T3.standingOf")(function* standingOf(
   const path = yield* Path.Path;
   const folder = yield* seatsFolder;
   const active = yield* seatsIn(folder);
-  const retired = yield* seatsIn(path.join(folder, "retired"));
+
+  const retired = [
+    ...(yield* seatsIn(path.join(folder, "retired"))),
+    ...(yield* seatsIn(path.join(folder, "retired", "relay"))),
+  ];
+
   const unreadable = [...active, ...retired].find(mightHold(name));
 
   if (unreadable !== undefined) {
@@ -463,13 +469,18 @@ export const markThreadGone = Effect.fn("T3.markThreadGone")(
 
     const retired = yield* privateFolder(path.join(folder, "retired"));
 
-    const target = path.join(retired, `${thread}.json`);
+    const relay = yield* privateFolder(path.join(retired, "relay"));
+
+    const target = path.join(relay, `${thread}.json`);
 
     return yield* withLock(
       path.join(folder, ".locks"),
       `enrol-${row}`,
       Effect.gen(function* retire() {
-        if (yield* present(target)) {
+        if (
+          (yield* present(target)) ||
+          (yield* present(path.join(retired, `${thread}.json`)))
+        ) {
           return yield* fail(
             "T3 retirement already exists; inspect the enrollment before retrying"
           );
@@ -494,6 +505,18 @@ export const deriveRecord = Effect.fn("T3.deriveRecord")(
 
     if (Option.isSome(existing)) {
       return { enrolled: true, record: existing.value, thread };
+    }
+
+    const path = yield* Path.Path;
+
+    const folder = yield* seatsFolder;
+
+    const retired = yield* readRecord(
+      path.join(folder, "retired", "relay", `${thread}.json`)
+    );
+
+    if (Option.isSome(retired)) {
+      return { enrolled: false, record: retired.value, thread };
     }
 
     const row = threadRow(thread);
@@ -561,6 +584,40 @@ const claim = Effect.fn("T3.claim")(function* claim(
   }
 
   const standing = yield* standingOf(record.name);
+
+  const relayRetired = path.join(folder, "retired", "relay", `${thread}.json`);
+
+  if (yield* present(relayRetired)) {
+    const prior = yield* inspectRecord(relayRetired);
+
+    if (
+      !Predicate.isTagged(standing, "Gone") ||
+      standing.thread !== thread ||
+      prior.name !== record.name
+    ) {
+      return yield* fail(
+        `T3 thread ${thread} cannot restore its enrollment; inspect the seat records`
+      );
+    }
+
+    const base = yield* t3Base;
+
+    const current = yield* readProjection(projectionFile(base), thread);
+
+    if (
+      current === undefined ||
+      current.archived_at !== null ||
+      current.deleted_at !== null
+    ) {
+      return yield* fail(
+        `T3 thread ${thread} is retired; no live T3 projection row confirms it can return`
+      );
+    }
+
+    yield* fs.rename(relayRetired, file);
+
+    return prior;
+  }
 
   if (Predicate.isTagged(standing, "Gone")) {
     return yield* fail(

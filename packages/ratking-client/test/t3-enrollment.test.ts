@@ -1,3 +1,5 @@
+import { DatabaseSync } from "node:sqlite";
+
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import {
@@ -720,6 +722,86 @@ it.live.prop(
       ).toBe(1);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 6 }, timeout: 60_000 }
+);
+
+it.effect.prop(
+  "only an exact live projection restores the relay-retired seat and its original key",
+  [Arbitrary.schema(Hex), Arbitrary.schema(Tail), Arbitrary.schema(Slug)],
+  ([hex, tail, slug]) =>
+    Effect.gen(function* restore() {
+      const fs = yield* FileSystem.FileSystem;
+
+      const home = yield* fs.makeTempDirectoryScoped();
+
+      const where = yield* project("git", slug, slug);
+
+      const state = yield* fs.makeTempDirectoryScoped();
+
+      const thread = `mcp:${hex}${tail}`;
+
+      const base = `${home}/.t3/userdata`;
+
+      const wiring = harness(state, unreachable);
+
+      const mint = enrolAndMint(thread, where.cwd).pipe(
+        Effect.provide(wiring),
+        withHome(home)
+      );
+
+      const before = yield* mint;
+
+      yield* markThreadGone(thread, before.record.row).pipe(withHome(home));
+      yield* fs.makeDirectory(base, { recursive: true });
+
+      const db = yield* Effect.acquireRelease(
+        Effect.sync(() => new DatabaseSync(`${base}/statev2.sqlite`)),
+        (handle) =>
+          Effect.sync(() => {
+            handle.close();
+          })
+      );
+
+      yield* Effect.sync(() => {
+        db.exec(`CREATE TABLE orchestration_v2_projection_threads (
+      thread_id TEXT PRIMARY KEY, archived_at TEXT, deleted_at TEXT, created_at TEXT, updated_at TEXT
+    ); CREATE TABLE orchestration_v2_projection_runs (
+      run_id TEXT PRIMARY KEY, thread_id TEXT, ordinal INTEGER, completed_at TEXT
+    );`);
+      });
+
+      expect(Result.isFailure(yield* mint.pipe(Effect.result))).toBe(true);
+
+      yield* Effect.sync(() =>
+        db
+          .prepare(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?, 'then', NULL, 'then', 'then')"
+          )
+          .run(thread)
+      );
+      expect(Result.isFailure(yield* mint.pipe(Effect.result))).toBe(true);
+
+      yield* Effect.sync(() =>
+        db
+          .prepare(
+            "UPDATE orchestration_v2_projection_threads SET archived_at = NULL WHERE thread_id = ?"
+          )
+          .run(thread)
+      );
+
+      const after = yield* mint;
+
+      expect(after).toEqual(before);
+      expect(
+        yield* standingOf(before.record.name).pipe(withHome(home))
+      ).toEqual(Standings.Active({ record: before.record, thread }));
+
+      yield* fs.rename(
+        `${seats(home)}/${thread}.json`,
+        `${seats(home)}/retired/${thread}.json`
+      );
+      expect(Result.isFailure(yield* mint.pipe(Effect.result))).toBe(true);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 8 } }
 );
 
 it.live.prop(
