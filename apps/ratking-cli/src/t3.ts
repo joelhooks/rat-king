@@ -53,22 +53,21 @@ const guardedName = Effect.fn("RatkingCli.guardedName")(function* guardedName(
 
   const own = derived.record.name;
 
-  const asked = [
-    ["--as", as],
-    ["RATKING_NAME", yield* ratkingName],
-  ] as const;
+  const different = (name: string) =>
+    canonicalName(settings.reserved, name) !== own;
 
-  for (const [source, other] of asked) {
-    if (
-      Option.isSome(other) &&
-      canonicalName(settings.reserved, other.value) !== own
-    ) {
-      return yield* new Usage({
-        accepted: `no --as and no RATKING_NAME, or exactly ${own}`,
-        fix: `drop ${source}; ratking signs as ${own} in this thread`,
-        reason: signsAs(derived.thread, own),
-      });
-    }
+  if (Option.exists(as, different)) {
+    return yield* new Usage({
+      accepted: `no --as, or exactly ${own}`,
+      fix: `drop --as; ratking signs as ${own} in this thread`,
+      reason: signsAs(derived.thread, own),
+    });
+  }
+
+  if (Option.exists(yield* ratkingName, different)) {
+    yield* Console.error(
+      `Warning: ignoring inherited RATKING_NAME; this T3 thread signs as ${own}`
+    );
   }
 
   return own;

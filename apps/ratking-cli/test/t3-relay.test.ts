@@ -2,7 +2,7 @@ import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import { MailboxClientError } from "@rat-king/mailbox-client";
 import { Directory } from "@rat-king/ratking-client/directory";
-import { secretName } from "@rat-king/ratking-client/name";
+import { didFor, secretName } from "@rat-king/ratking-client/name";
 import { transient } from "@rat-king/ratking-client/ratking";
 import { SecretError, SecretStore } from "@rat-king/ratking-client/secrets";
 import { T3_RELAY_RENDER } from "@rat-king/ratking-client/t3-enrollment";
@@ -26,7 +26,14 @@ import { harness } from "../../../packages/pi-ratking/test/harness.ts";
 import { cliLogger, command as registered, runRatking } from "../src/main.ts";
 import { Wiring } from "../src/session.ts";
 import { Cwd, operatorInThread, signsAs } from "../src/t3.ts";
-import { captured, fakeMailbox, mail, people, seeded } from "./fixture.ts";
+import {
+  captured,
+  fakeMailbox,
+  mail,
+  people,
+  peopleFor,
+  seeded,
+} from "./fixture.ts";
 
 const Hex = Schema.String.check(Schema.isPattern(/^[0-9a-f]{8}$/u));
 
@@ -160,18 +167,15 @@ it("fences every registered operator command in T3", () => {
   }
 });
 
-const Refused = Schema.Literals(["as-desk", "env-desk"]);
-
 it.effect.prop(
-  "every command in a T3 thread refuses --as or RATKING_NAME for a desk, writing and minting nothing",
+  "every command in a T3 thread refuses an explicit --as for a desk, writing and minting nothing",
   [
     Arbitrary.schema(Hex),
     Arbitrary.schema(Tail),
     Arbitrary.schema(Slug),
     Arbitrary.schema(Command),
-    Arbitrary.schema(Refused),
   ],
-  ([hex, tail, slug, command, mode]) =>
+  ([hex, tail, slug, command]) =>
     Effect.gen(function* guard() {
       const fs = yield* FileSystem.FileSystem;
       const home = yield* fs.makeTempDirectoryScoped();
@@ -189,17 +193,12 @@ it.effect.prop(
         { secrets }
       );
 
-      const base = { HOME: home, T3CODE_THREAD_ID: thread };
-
-      const env = mode === "env-desk" ? { ...base, RATKING_NAME: desk } : base;
-
-      const flags = mode === "as-desk" ? ["--as", desk] : [];
-
-      const out = yield* invoke(wiring, env, root, [
-        ...argsFor(command, "3n3k23fa"),
-        "--json",
-        ...flags,
-      ]);
+      const out = yield* invoke(
+        wiring,
+        { HOME: home, RATKING_NAME: desk, T3CODE_THREAD_ID: thread },
+        root,
+        [...argsFor(command, "3n3k23fa"), "--json", "--as", desk]
+      );
 
       const document = yield* Schema.decodeEffect(Document)(
         out.stdout.join("\n")
@@ -613,7 +612,7 @@ it.effect.prop(
 const Sending = Schema.Literals(["send", "reply", "ask"]);
 
 it.effect.prop(
-  "first send enrols an MCP launch thread; send, reply and ask print the pending line, including under --json",
+  "first send enrols an MCP launch thread; send, reply and ask ignore inherited names, sign as the thread and print the pending line",
   [
     Arbitrary.schema(Hex),
     Arbitrary.schema(Tail),
@@ -624,12 +623,19 @@ it.effect.prop(
   ([hex, tail, slug, command, json]) =>
     Effect.gen(function* sendingLine() {
       const fs = yield* FileSystem.FileSystem;
-      const who = yield* people;
+
       const home = yield* fs.makeTempDirectoryScoped();
+
       const root = yield* checkout(slug);
+
       const own = `${slug}/t3-${hex}`;
-      const tester = seeded(who).values().next().value ?? "";
-      const secrets = new Map([[secretName(own), tester]]);
+
+      const did = didFor("did:web:{agent}.agents.example.invalid", {}, own);
+
+      const who = yield* peopleFor(did);
+
+      const secrets = new Map([[secretName(own), JSON.stringify(who.tester)]]);
+
       const held = yield* mail(who, 1, "accepted", { body: "ask me" });
       const mailbox = fakeMailbox([held]);
 
@@ -648,6 +654,7 @@ it.effect.prop(
         wiring,
         {
           HOME: home,
+          RATKING_NAME: `${slug}/desk`,
           T3CODE_THREAD_ID:
             command === "send"
               ? `mcp:launch:${hex.repeat(8)}`
@@ -662,6 +669,15 @@ it.effect.prop(
 
       expect(yield* exitCode).toBeUndefined();
       expect(mailbox.sends).toHaveLength(1);
+
+      expect(mailbox.sends[0]?.aad.senderDid).toBe(did);
+
+      expect(
+        out.stderr.filter((line) => line.includes("RATKING_NAME"))
+      ).toEqual([
+        `Warning: ignoring inherited RATKING_NAME; this T3 thread signs as ${own}`,
+      ]);
+
       expect(out.stderr.filter((line) => line.startsWith("🐀 T3"))).toEqual([
         pendingText(own, 1),
       ]);
