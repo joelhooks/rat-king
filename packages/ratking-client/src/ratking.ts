@@ -810,6 +810,7 @@ export class Inbox extends Context.Service<
     readonly readReceived: (
       id: string
     ) => Effect.Effect<Option.Option<ReceivedMail>, NotDelivered>;
+    readonly sentBySelf: (id: string) => Effect.Effect<boolean, NotDelivered>;
     readonly statusOf: (
       name: string
     ) => Effect.Effect<AttentionStatus.MainValue, NotDelivered>;
@@ -2197,7 +2198,10 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
             Effect.andThen(writeCursor(own.name, seq)),
             Effect.andThen(consumed)
           ),
-        renders: RENDERS,
+        renders:
+          facts.t3Thread === undefined
+            ? RENDERS
+            : [...RENDERS, T3_RELAY_RENDER],
         unopenable: (event, error) =>
           recover(quarantineDir(own.name), client)(event, error).pipe(
             Effect.provideService(FileSystem.FileSystem, fs),
@@ -2712,6 +2716,14 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     }
   );
 
+  const sentIdFile = (own: Self, id: string) =>
+    path.join(
+      settings.state,
+      "t3-sent",
+      provisionLabel(own.name),
+      `${id}.json`
+    );
+
   const transmit = Effect.fn("RatKing.transmit")(function* transmit<B>(
     to: string,
     body: string | LexiconRecordValue,
@@ -3221,6 +3233,26 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
               )
             ),
         });
+
+        if (isThreadName(own.name)) {
+          yield* writePrivateJson(
+            sentIdFile(own, delivered.id),
+            JSON.stringify(own.did)
+          ).pipe(
+            Effect.provideService(FileSystem.FileSystem, fs),
+            Effect.provideService(Path.Path, path),
+            Effect.tapError(() =>
+              Effect.logWarning(
+                "Rat King could not record T3 send for reply priority",
+                {
+                  id: delivered.id,
+                  name: own.name,
+                }
+              )
+            ),
+            Effect.ignore
+          );
+        }
 
         accepted.push(delivered);
       }
@@ -4328,6 +4360,14 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       Object.assign(direct, { expiresAt: message.expiresAt });
     }
 
+    if (inbound.reply !== undefined) {
+      Object.assign(direct, { reply: inbound.reply });
+    }
+
+    if (inbound.thread !== undefined) {
+      Object.assign(direct, { thread: inbound.thread });
+    }
+
     return direct;
   });
 
@@ -4532,6 +4572,26 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     ).pipe(
       Effect.mapError((error) =>
         Schema.is(NotDelivered)(error) ? error : unreachable(error)
+      )
+    );
+  });
+
+  const sentBySelf = Effect.fn("RatKing.sentBySelf")(function* sentBySelf(
+    id: string
+  ) {
+    if (!isMessageId(id)) {
+      return false;
+    }
+
+    const own = yield* awaitSelf;
+
+    return yield* fs.readFileString(sentIdFile(own, id)).pipe(
+      Effect.map((stored) => stored === JSON.stringify(own.did)),
+      Effect.catchReason("PlatformError", "NotFound", () =>
+        Effect.succeed(false)
+      ),
+      Effect.mapError(() =>
+        refused("NotAttempted")("Could not read T3 sent-mail index")
       )
     );
   });
@@ -5648,6 +5708,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
               )
             )
           ),
+        sentBySelf,
         statusOf,
       })
     )

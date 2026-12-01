@@ -61,10 +61,12 @@ export type Verdict = Data.TaggedEnum<{
 
 export const Verdicts = Data.taggedEnum<Verdict>();
 
-const senderOf = (arrival: Arrival) =>
+type Sender = Partial<Arrival>;
+
+const senderOf = (arrival: Sender) =>
   arrival.sender ?? (arrival.verified === true ? arrival.from : undefined);
 
-export const isOperator = (arrival: Arrival) =>
+export const isOperator = (arrival: Sender) =>
   senderOf(arrival) === "joel" || senderOf(arrival) === "operator";
 
 const joelVerdict = (arrival: Arrival, levers: Levers): Verdict | undefined =>
