@@ -1,13 +1,18 @@
 import { it } from "@effect/vitest";
+import { InvalidRecord } from "@rat-king/ratking-client/agentgraph";
+import { NotConfigured } from "@rat-king/ratking-client/config";
+import { quietAsk } from "@rat-king/ratking-client/errors";
 import {
   AskFailed,
   LeaseHeld,
   NotDelivered,
+  NotDeliveredCode,
 } from "@rat-king/ratking-client/ratking";
+import { SelfRetireError } from "@rat-king/ratking-client/retirement";
 import { Schema } from "effect";
 import { expect } from "vitest";
 
-import { faulted, promptText } from "../src/faults.ts";
+import { faulted, promptText, Usage } from "../src/faults.ts";
 import type { Fault } from "../src/faults.ts";
 
 const Reason = Schema.String.check(
@@ -55,6 +60,49 @@ it.prop(
       expect(lines[1]?.startsWith("Accepted: ")).toBe(true);
       expect(lines[2]?.startsWith("Fix: ")).toBe(true);
       expect(lines[3]?.startsWith("Debug: ")).toBe(true);
+    }
+  }
+);
+
+it.prop(
+  "T3 fault guidance never tells a thread to select a different signer",
+  [Reason],
+  ([reason]) => {
+    const faults: readonly Fault[] = [
+      ...NotDeliveredCode.literals.map(
+        (code) => new NotDelivered({ code, reason })
+      ),
+      new AskFailed({ code: "NoReply", reason }),
+      new AskFailed({ code: "NoReader", reason }),
+      new AskFailed({ code: "NoSuchMessage", reason }),
+      new LeaseHeld({
+        expiresAt: "2099-01-01T00:00:00.000Z",
+        harness: "pi",
+        holder: "peer",
+        name: "tester",
+        reason,
+      }),
+      new NotConfigured({ reason }),
+      new InvalidRecord({ reason }),
+      quietAsk(),
+      new SelfRetireError({ code: "NoIdentity", reason }),
+      new Usage({
+        accepted: "a thread's own sender",
+        fix: "ask the desk",
+        reason,
+      }),
+    ];
+
+    for (const fault of faults) {
+      const { prompt } = faulted(fault, {
+        as: "test-project/t3-17d7c521",
+        thread: true,
+        to: "peer",
+      });
+
+      expect([prompt.accepted, prompt.fix, prompt.debug].join(" ")).not.toMatch(
+        /--as\b|\bRATKING_NAME\b/u
+      );
     }
   }
 );

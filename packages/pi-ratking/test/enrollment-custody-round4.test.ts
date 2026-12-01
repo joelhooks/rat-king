@@ -90,23 +90,32 @@ const probe = (options: {
   });
 
 it.effect.prop(
-  "enrollment admits exactly the 240-character thread id boundary",
+  "240 characters is the legacy filename boundary; longer IDs require a raw-ID binding",
   [count],
   ([n]) =>
     Effect.gen(function* lengthBoundary() {
       const id = `${n}`.padEnd(240, "x");
       const body = JSON.stringify(record(n));
       const accepted = yield* probe({ body, id });
-      const denied = yield* probe({ body, id: `${id}x` });
+      const longer = `${id}x`;
+      const denied = yield* probe({ body, id: longer });
+
+      const bound = yield* probe({
+        body: JSON.stringify({ ...record(n), threadId: longer }),
+        id: longer,
+      });
+
       expect(accepted.name).toEqual(Option.some(record(n).name));
       expect(accepted.reads[0]).toMatch(new RegExp(`/${id}\\.json$`, "u"));
-      expect(denied).toEqual({ name: Option.none(), reads: [], stats: [] });
+      expect(denied.name).toEqual(Option.none());
+      expect(bound.name).toEqual(Option.some(record(n).name));
+      expect(bound.reads[0]).toMatch(/\/~[0-9a-f]{64}\.json$/u);
     })
 );
 
 it.effect.prop(
-  "invalid first thread-id characters are rejected before filesystem lookup",
-  [count, Schema.Literals([":", "_", "-"])],
+  "control characters in raw thread IDs are rejected before filesystem lookup",
+  [count, Schema.Literals(["\u0000", "\u0007", "\u007F"])],
   ([n, start]) =>
     Effect.gen(function* invalidFirst() {
       expect(

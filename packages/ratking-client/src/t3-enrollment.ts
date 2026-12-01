@@ -11,6 +11,7 @@ import {
   Result,
   Schema,
 } from "effect";
+import { Digest } from "effect/crypto";
 
 import { reasonOf } from "./errors.ts";
 import type { ForkParent } from "./fork.ts";
@@ -18,6 +19,7 @@ import { ensureIdentity } from "./identity.ts";
 import { withLock } from "./lock.ts";
 import { AgentName } from "./name.ts";
 import { locateIdentitySecret } from "./secrets.ts";
+import { threadWorkspace } from "./t3-project.ts";
 import { projectionFile, readProjection, t3Base } from "./t3-projection.ts";
 
 export class T3EnrollmentError extends Schema.TaggedError<T3EnrollmentError>()(
@@ -25,9 +27,24 @@ export class T3EnrollmentError extends Schema.TaggedError<T3EnrollmentError>()(
   { reason: Schema.String }
 ) {}
 
-export const ThreadId = Schema.String.check(
-  Schema.isPattern(/^[a-zA-Z0-9][a-zA-Z0-9:_-]{0,239}$/u)
-);
+export const ThreadId = Schema.String.check(Schema.isPattern(/^[^\p{Cc}]+$/u));
+
+const legacySeatKey = /^[a-zA-Z0-9][a-zA-Z0-9:_-]{0,239}$/u;
+
+const nativeSubagent = (thread: string) =>
+  thread.startsWith("thread:subagent:");
+
+const digestOf = (thread: string) =>
+  Digest.Digest.use((digest) =>
+    digest.digestHex(Digest.sha256, new TextEncoder().encode(thread))
+  ).pipe(Effect.provide(Digest.layerWebCrypto));
+
+const hashedRow = (digest: string) => `t3-${digest.slice(0, 12)}`;
+
+const seatKey = (thread: string) =>
+  legacySeatKey.test(thread)
+    ? Effect.succeed(thread)
+    : Effect.map(digestOf(thread), (digest) => `~${digest}`);
 
 export const Enrollment = Schema.Struct({
   desk: Schema.optionalKey(AgentName),
@@ -40,7 +57,12 @@ export const Enrollment = Schema.Struct({
 
 export type EnrollmentValue = typeof Enrollment.Type;
 
-const EnrollmentJson = Schema.fromJsonString(Enrollment);
+const EnrollmentJson = Schema.fromJsonString(
+  Schema.Struct({
+    ...Enrollment.fields,
+    threadId: Schema.optionalKey(ThreadId),
+  })
+);
 
 const MusterRow = Schema.Struct({
   name: Schema.String,
@@ -69,16 +91,25 @@ const privateMode = (mode: number) => mode % 0o100 === 0;
 
 const modeText = (mode: number) => `0${(mode % 0o1000).toString(8)}`;
 
-export const threadRow = (thread: string) => {
-  const hex =
-    /^(?:mcp:(?:launch:)?)?(?<head>[0-9a-fA-F]{8})[a-zA-Z0-9_-]*$/u.exec(
-      thread.trim()
-    )?.groups?.head;
+export const threadRow = Effect.fn("T3.threadRow")(function* threadRow(
+  raw: string
+) {
+  const thread = raw.trim();
 
-  return hex === undefined
-    ? Option.none<string>()
-    : Option.some(`t3-${hex.toLowerCase()}`);
-};
+  if (!Schema.is(ThreadId)(thread) || nativeSubagent(thread)) {
+    return Option.none<string>();
+  }
+
+  const hex =
+    /^(?:mcp:(?:launch:)?)?(?<head>[0-9a-fA-F]{8})[a-zA-Z0-9_-]*$/u.exec(thread)
+      ?.groups?.head;
+
+  return Option.some(
+    hex === undefined
+      ? hashedRow(yield* digestOf(thread))
+      : `t3-${hex.toLowerCase()}`
+  );
+});
 
 const rowOf = (name: string) => name.slice(name.lastIndexOf("/") + 1);
 
@@ -245,7 +276,7 @@ const inspectRecord = Effect.fn("T3.inspectRecord")(
       );
     }
 
-    return yield* fs.readFileString(file).pipe(
+    const { threadId, ...seat } = yield* fs.readFileString(file).pipe(
       Effect.flatMap(Schema.decodeEffect(EnrollmentJson)),
       Effect.mapError((failure) =>
         fail(
@@ -253,6 +284,22 @@ const inspectRecord = Effect.fn("T3.inspectRecord")(
         )
       )
     );
+
+    const key = path.basename(file, ".json");
+
+    const thread = threadId ?? key;
+
+    if (
+      (threadId === undefined && !legacySeatKey.test(key)) ||
+      nativeSubagent(thread) ||
+      (yield* seatKey(thread)) !== key
+    ) {
+      return yield* fail(
+        `${file} does not match its T3 thread ID; inspect the seat before retrying`
+      );
+    }
+
+    return { record: seat, thread };
   },
   Effect.mapError((failure) =>
     Schema.is(T3EnrollmentError)(failure)
@@ -261,24 +308,28 @@ const inspectRecord = Effect.fn("T3.inspectRecord")(
   )
 );
 
-const readRecord = (file: string) =>
-  inspectRecord(file).pipe(
-    Effect.option,
-    Effect.orElseSucceed(() => Option.none<EnrollmentValue>())
-  );
-
 export const enrolledRecord = Effect.fn("T3.enrolledRecord")(
   function* enrolledRecord(raw: string) {
     const thread = raw.trim();
 
-    if (!Schema.is(ThreadId)(thread)) {
+    if (!Schema.is(ThreadId)(thread) || nativeSubagent(thread)) {
       return Option.none<EnrollmentValue>();
     }
 
     const path = yield* Path.Path;
+
     const folder = yield* seatsFolder;
 
-    return yield* readRecord(path.join(folder, `${thread}.json`));
+    return yield* inspectRecord(
+      path.join(folder, `${yield* seatKey(thread)}.json`)
+    ).pipe(
+      Effect.option,
+      Effect.map(
+        Option.flatMap((seat) =>
+          seat.thread === thread ? Option.some(seat.record) : Option.none()
+        )
+      )
+    );
   },
   Effect.orElseSucceed(() => Option.none<EnrollmentValue>())
 );
@@ -321,9 +372,11 @@ const seatsIn = Effect.fn("T3.seatsIn")(function* seatsIn(folder: string) {
       file,
       problem: Result.isFailure(inspected) ? inspected.failure.reason : "",
       record: Result.isSuccess(inspected)
-        ? Option.some(inspected.success)
+        ? Option.some(inspected.success.record)
         : Option.none(),
-      thread: entry.slice(0, -5),
+      thread: Result.isSuccess(inspected)
+        ? inspected.success.thread
+        : entry.slice(0, -5),
     });
   }
 
@@ -343,20 +396,28 @@ export const Standings = Data.taggedEnum<Standing>();
 const holds = (name: string) => (seat: Seat) =>
   Option.exists(seat.record, (record) => record.name === name);
 
-const mightHold = (name: string) => (seat: Seat) => {
-  const row = rowOf(name);
+const mightHold = (name: string) => (seat: Seat) =>
+  Effect.gen(function* mightHoldSeat() {
+    if (Option.isSome(seat.record)) {
+      return false;
+    }
 
-  const councilSuffix = seat.thread
-    .replaceAll("-", "")
-    .slice(-12)
-    .toLowerCase();
+    const row = rowOf(name);
 
-  return (
-    Option.isNone(seat.record) &&
-    (Option.contains(threadRow(seat.thread), row) ||
-      row === `t3-${councilSuffix}`)
-  );
-};
+    const councilSuffix = seat.thread
+      .replaceAll("-", "")
+      .slice(-12)
+      .toLowerCase();
+
+    const digest = /^~(?<digest>[0-9a-f]{64})$/u.exec(seat.thread)?.groups
+      ?.digest;
+
+    return (
+      Option.contains(yield* threadRow(seat.thread), row) ||
+      row === hashedRow(digest ?? (yield* digestOf(seat.thread))) ||
+      row === `t3-${councilSuffix}`
+    );
+  });
 
 export const standingOf = Effect.fn("T3.standingOf")(function* standingOf(
   name: string
@@ -370,11 +431,14 @@ export const standingOf = Effect.fn("T3.standingOf")(function* standingOf(
     ...(yield* seatsIn(path.join(folder, "retired", "relay"))),
   ];
 
-  const unreadable = [...active, ...retired].find(mightHold(name));
+  const unreadable = yield* Effect.findFirst(
+    [...active, ...retired],
+    mightHold(name)
+  );
 
-  if (unreadable !== undefined) {
+  if (Option.isSome(unreadable)) {
     return yield* fail(
-      `T3 standing for ${name} is unreadable: ${unreadable.file}: ${unreadable.problem}`
+      `T3 standing for ${name} is unreadable: ${unreadable.value.file}: ${unreadable.value.problem}`
     );
   }
 
@@ -471,7 +535,9 @@ export const markThreadGone = Effect.fn("T3.markThreadGone")(
 
     const relay = yield* privateFolder(path.join(retired, "relay"));
 
-    const target = path.join(relay, `${thread}.json`);
+    const filename = `${yield* seatKey(thread)}.json`;
+
+    const target = path.join(relay, filename);
 
     return yield* withLock(
       path.join(folder, ".locks"),
@@ -479,14 +545,14 @@ export const markThreadGone = Effect.fn("T3.markThreadGone")(
       Effect.gen(function* retire() {
         if (
           (yield* present(target)) ||
-          (yield* present(path.join(retired, `${thread}.json`)))
+          (yield* present(path.join(retired, filename)))
         ) {
           return yield* fail(
             "T3 retirement already exists; inspect the enrollment before retrying"
           );
         }
 
-        return yield* fs.rename(path.join(folder, `${thread}.json`), target);
+        return yield* fs.rename(path.join(folder, filename), target);
       })
     );
   }
@@ -495,10 +561,19 @@ export const markThreadGone = Effect.fn("T3.markThreadGone")(
 export const deriveRecord = Effect.fn("T3.deriveRecord")(
   function* deriveRecord(raw: string, cwd: string) {
     const thread = raw.trim();
-    const invalid = `${raw} is not a valid T3 thread id`;
 
-    if (!Schema.is(ThreadId)(thread)) {
-      return yield* fail(invalid);
+    if (nativeSubagent(thread)) {
+      return yield* fail(
+        "A provider-native T3 subagent has no Rat King signing identity. Have the parent thread send the message itself."
+      );
+    }
+
+    const row = yield* threadRow(thread);
+
+    if (Option.isNone(row)) {
+      return yield* fail(
+        "T3 thread ID is empty or contains a control character; ask the desk to check the provider environment"
+      );
     }
 
     const existing = yield* enrolledRecord(thread);
@@ -511,23 +586,35 @@ export const deriveRecord = Effect.fn("T3.deriveRecord")(
 
     const folder = yield* seatsFolder;
 
-    const retired = yield* readRecord(
-      path.join(folder, "retired", "relay", `${thread}.json`)
-    );
+    const filename = `${yield* seatKey(thread)}.json`;
 
-    if (Option.isSome(retired)) {
-      return { enrolled: false, record: retired.value, thread };
+    const retired = yield* inspectRecord(
+      path.join(folder, "retired", "relay", filename)
+    ).pipe(Effect.option);
+
+    if (Option.isSome(retired) && retired.value.thread === thread) {
+      return { enrolled: false, record: retired.value.record, thread };
     }
 
-    const row = threadRow(thread);
+    const workspace = yield* threadWorkspace(thread);
 
-    if (Option.isNone(row)) {
-      return yield* fail(
-        `T3 thread ${thread}: expected an ID starting with 8 hex digits, optionally after mcp: or mcp:launch:; no name derived`
-      );
-    }
+    const project = yield* Option.match(workspace, {
+      onNone: () =>
+        projectOf(cwd).pipe(
+          Effect.mapError((error) =>
+            fail(
+              `T3's local database could not resolve a project workspace for this thread. Cwd fallback failed: ${reasonOf(error)}`
+            )
+          )
+        ),
+      onSome: (root) =>
+        projectOf(root).pipe(
+          Effect.mapError((error) =>
+            fail(`T3's project workspace could not be used: ${reasonOf(error)}`)
+          )
+        ),
+    });
 
-    const project = yield* projectOf(cwd);
     const name = `${project.slug}/${row.value}`;
 
     const unnamed = `${name} is not a valid Rat King name; run from the thread's project checkout`;
@@ -564,14 +651,17 @@ const claim = Effect.fn("T3.claim")(function* claim(
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const folder = yield* seatsFolder;
-  const file = path.join(folder, `${thread}.json`);
+  const filename = `${yield* seatKey(thread)}.json`;
+
+  const file = path.join(folder, filename);
+
   const again = yield* enrolledRecord(thread);
 
   if (Option.isSome(again)) {
     return again.value;
   }
 
-  if (yield* present(path.join(folder, "retired", `${thread}.json`))) {
+  if (yield* present(path.join(folder, "retired", filename))) {
     return yield* fail(
       `T3 thread ${thread} is retired; a retired thread is never re-enrolled`
     );
@@ -585,7 +675,7 @@ const claim = Effect.fn("T3.claim")(function* claim(
 
   const standing = yield* standingOf(record.name);
 
-  const relayRetired = path.join(folder, "retired", "relay", `${thread}.json`);
+  const relayRetired = path.join(folder, "retired", "relay", filename);
 
   if (yield* present(relayRetired)) {
     const prior = yield* inspectRecord(relayRetired);
@@ -593,7 +683,8 @@ const claim = Effect.fn("T3.claim")(function* claim(
     if (
       !Predicate.isTagged(standing, "Gone") ||
       standing.thread !== thread ||
-      prior.name !== record.name
+      prior.thread !== thread ||
+      prior.record.name !== record.name
     ) {
       return yield* fail(
         `T3 thread ${thread} cannot restore its enrollment; inspect the seat records`
@@ -616,7 +707,7 @@ const claim = Effect.fn("T3.claim")(function* claim(
 
     yield* fs.rename(relayRetired, file);
 
-    return prior;
+    return prior.record;
   }
 
   if (Predicate.isTagged(standing, "Gone")) {
@@ -637,7 +728,7 @@ const claim = Effect.fn("T3.claim")(function* claim(
 
   yield* fs.writeFileString(
     temp,
-    yield* Schema.encodeEffect(EnrollmentJson)(record),
+    yield* Schema.encodeEffect(EnrollmentJson)({ ...record, threadId: thread }),
     { flag: "wx", mode: 0o600 }
   );
   yield* fs.chmod(temp, 0o600);

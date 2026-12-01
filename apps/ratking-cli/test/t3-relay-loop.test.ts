@@ -714,10 +714,12 @@ it.effect.prop(
 
 it.effect.prop(
   "starts a reader for every seat and stops it when enrollment disappears",
-  [Arbitrary.schema(ThreadId)],
-  ([otherThread]) =>
+  [Schema.Int.check(Schema.isBetween({ maximum: 9999, minimum: 1 }))],
+  ([suffix]) =>
     Effect.gen(function* discoveryModel() {
       const fibers = yield* FiberMap.make<string>();
+
+      const otherThread = `thread:delegated-task:command%3Amcp%3A${suffix}`;
 
       const seats = [
         { record, thread },
@@ -731,5 +733,6 @@ it.effect.prop(
       expect(yield* FiberMap.has(fibers, otherThread)).toBe(true);
       yield* discover({ fibers, launch, seats: [] });
       expect(yield* FiberMap.has(fibers, thread)).toBe(false);
+      expect(yield* FiberMap.has(fibers, otherThread)).toBe(false);
     }).pipe(Effect.scoped)
 );

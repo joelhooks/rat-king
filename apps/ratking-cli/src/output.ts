@@ -35,7 +35,16 @@ export const refuse = Effect.fn("RatkingCli.refuse")(function* refuse(
   ground: Ground,
   fault: Fault
 ) {
-  const { code, prompt } = faulted(fault, ground);
+  const { code, prompt: rendered } = faulted(fault, ground);
+
+  const prompt = {
+    ...rendered,
+    fix: ground.recovery ?? rendered.fix,
+    tag:
+      ground.thread === true && rendered.tag === "Usage"
+        ? "T3CommandRefused"
+        : rendered.tag,
+  };
 
   const desk = Predicate.isTagged(fault, "NotDelivered")
     ? fault.desk
@@ -54,6 +63,11 @@ export const refuse = Effect.fn("RatkingCli.refuse")(function* refuse(
   yield* Console.error(promptText(prompt));
 
   yield* Effect.sync(() => {
-    process.exitCode = code;
+    process.exitCode =
+      ground.thread === true &&
+      code === 2 &&
+      !Predicate.isTagged(fault, "Usage")
+        ? 1
+        : code;
   });
 });

@@ -52,8 +52,20 @@ it.effect.prop(
         { name, session: "original", source: "env" },
       ];
 
+      const cwd = `${home}/test-project`;
+
+      yield* fs.makeDirectory(`${cwd}/.git`, { recursive: true });
+
       const facts = (session: string, thread: string, parent?: string) =>
-        collectFacts(session, undefined, false, entries, parent, "rpc").pipe(
+        collectFacts(
+          session,
+          undefined,
+          false,
+          entries,
+          parent,
+          "rpc",
+          cwd
+        ).pipe(
           Effect.provide(
             ConfigProvider.layer(
               ConfigProvider.fromEnv({
@@ -77,11 +89,13 @@ it.effect.prop(
       }
 
       for (const parent of [undefined, "original"]) {
-        expect(yield* facts("other", `fork-${id}`, parent)).toMatchObject({
-          env: Option.none(),
-          nameless: true,
-          reads: false,
-        });
+        const fork = yield* facts("other", `fork-${id}`, parent);
+
+        expect(Option.getOrUndefined(fork.env)).toMatch(
+          /^test-project\/t3-[0-9a-f]{12}$/u
+        );
+
+        expect(fork.env).not.toEqual(Option.some(name));
       }
 
       yield* fs.writeFileString(
@@ -89,10 +103,21 @@ it.effect.prop(
         '{"name":"bare-name"}',
         { mode: 0o600 }
       );
-      expect((yield* facts("other", "invalid")).env).toEqual(Option.none());
-      expect((yield* facts("other", `../t3-seats/mcp:${id}`)).env).toEqual(
-        Option.none()
+      expect((yield* facts("other", "invalid")).env).not.toEqual(
+        Option.some("bare-name")
       );
+
+      expect((yield* facts("other", `../t3-seats/mcp:${id}`)).env).not.toEqual(
+        Option.some(name)
+      );
+
+      expect(
+        (yield* facts(
+          "other",
+          `thread:subagent:${id.slice(0, 8).repeat(2)}`,
+          "original"
+        )).env
+      ).toEqual(Option.none());
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 25 } }
 );

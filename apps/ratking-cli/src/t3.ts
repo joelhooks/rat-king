@@ -19,7 +19,6 @@ export const Cwd = Context.Reference<string>("ratking-cli/Cwd", {
 
 export const t3Thread = Config.option(Config.String("T3CODE_THREAD_ID")).pipe(
   Effect.map(Option.map((thread) => thread.trim())),
-  Effect.map(Option.filter((thread) => thread !== "")),
   Effect.orElseSucceed(() => Option.none<string>())
 );
 
@@ -32,13 +31,8 @@ const ratkingName = Config.option(Config.String("RATKING_NAME")).pipe(
 export const signsAs = (thread: string, name: string) =>
   `T3 thread ${thread} signs as ${name}; desk keys stay with the desk`;
 
-const unnamed = (thread: string, reason: string) =>
-  new Usage({
-    accepted:
-      "a T3 thread run from its project's git checkout, named <project>/t3-<8 hex>",
-    fix: `run ratking from the thread's project checkout, or ask the desk to enrol thread ${thread}`,
-    reason,
-  });
+const unnamed = (reason: string) =>
+  new NotDelivered({ code: "NoIdentity", reason });
 
 const guardedName = Effect.fn("RatkingCli.guardedName")(function* guardedName(
   thread: string,
@@ -48,7 +42,7 @@ const guardedName = Effect.fn("RatkingCli.guardedName")(function* guardedName(
   const cwd = yield* Cwd;
 
   const derived = yield* deriveRecord(thread, cwd).pipe(
-    Effect.mapError((error) => unnamed(thread, error.reason))
+    Effect.mapError((error) => unnamed(error.reason))
   );
 
   const own = derived.record.name;
@@ -101,7 +95,7 @@ const projectOf = (name: string) => name.slice(0, name.indexOf("/"));
 const successorRefusal = (own: string, successor: string) =>
   new Usage({
     accepted: `no --successor, or another T3 thread name in ${projectOf(own)}`,
-    fix: `ratking retire --as ${own}`,
+    fix: "drop --successor, or choose a live sibling from the same project",
     reason: `T3 thread name ${own} cannot hand its mail to ${successor}; only another thread in the same project may succeed it`,
   });
 
