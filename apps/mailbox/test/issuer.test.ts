@@ -544,18 +544,18 @@ it.effect.prop(
 
 it.effect.prop(
   "an unbound configured or backfilled DID can only be retired by an operator, with a stable tombstone",
-  [Arbitrary.schema(Schema.Boolean)],
-  ([configured]) =>
+  [Schema.Literals(["configured", "backfilled", "both"])],
+  ([source]) =>
     Effect.gen(function* retireDirectoryDocument() {
       const name = "proxy-owner.muster";
       const successor = "fitness-owner.muster";
-      const did = nameDid(didTemplate, name);
+      const did = `did:web:${name}.example.invalid`;
       const successorDid = nameDid(didTemplate, successor);
       const db = yield* testStoreFor(did);
       const target = yield* testStoreFor(successorDid);
       const store = issuerStore(db.sql);
 
-      if (!configured) {
+      if (source !== "configured") {
         expect(
           yield* backfillDocumentJson(
             JSON.stringify(publicDocument(did, 0)),
@@ -581,7 +581,7 @@ it.effect.prop(
             issuerHandlers({
               config: Option.some({ didTemplate, reserved: [] }),
               operators: [operator],
-              staticDids: new Set(configured ? [did] : []),
+              staticDids: new Set(source === "backfilled" ? [] : [did]),
             }).pipe(
               Layer.provide(store),
               Layer.provide(Layer.mock(DocumentRegistry, {})),
