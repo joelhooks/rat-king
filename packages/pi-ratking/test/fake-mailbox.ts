@@ -68,6 +68,7 @@ export const fakeMailbox = (
   directory?: {
     readonly missing: string;
     readonly live?: readonly Schema.Json[];
+    readonly rejectAtAdmission?: boolean;
   }
 ): FakeMailbox => {
   const requests: Defs.EncryptedEnvelopeValue[] = [];
@@ -162,6 +163,13 @@ export const fakeMailbox = (
 
       requests.push(input.envelope);
       Deferred.doneUnsafe(seen, Effect.succeed(true));
+
+      if (directory?.rejectAtAdmission === true) {
+        return HttpClientResponse.fromWeb(
+          request,
+          Response.json({ error: "NotRegistered" }, { status: 404 })
+        );
+      }
 
       if (mode === "flaky" && requests.length === 1) {
         return HttpClientResponse.fromWeb(

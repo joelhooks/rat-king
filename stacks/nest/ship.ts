@@ -58,7 +58,7 @@ export interface PreparedShipPorts<R = never> extends Omit<
   readonly select: (
     saved: typeof ShipCheckpoint.Type,
     now: number
-  ) => Effect.Effect<Option.Option<PreparedSelection>, never, R>;
+  ) => Effect.Effect<Option.Option<PreparedSelection>, FleetError, R>;
   readonly deployPrepared: (
     payload: PreparedFleetPayload
   ) => ReturnType<ShipPorts<R>["deploy"]>;

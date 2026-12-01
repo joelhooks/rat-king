@@ -14,7 +14,7 @@ import { HttpClient, HttpClientResponse } from "effect/http";
 import { expect } from "vitest";
 
 import { document, identity } from "../../mailbox-client/test/identity.ts";
-import { missingPeerResponse } from "./fake-mailbox.ts";
+import { fakeMailbox, missingPeerResponse } from "./fake-mailbox.ts";
 import { harness } from "./harness.ts";
 
 const Status = Schema.Literals([400, 403, 409, 500, 503]);
@@ -93,4 +93,90 @@ it.live.prop(
       }).pipe(Effect.provide(harness(state, http)));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 20 }, timeout: 120_000 }
+);
+
+it.live.prop(
+  "both unknown-recipient routes suggest nearby reserved names, roles and live desks",
+  [Schema.Literals(["reserved", "role", "desk"]), Schema.Boolean],
+  ([kind, admission]) =>
+    Effect.gen(function* typo() {
+      const state = yield* FileSystem.FileSystem.use((fs) =>
+        fs.makeTempDirectoryScoped()
+      );
+
+      const examples = {
+        desk: ["project/deks", "project/desk"],
+        reserved: ["switchbaord", "switchboard"],
+        role: ["build-reviwe", "build-review"],
+      } as const;
+
+      const [wrong, right] = examples[kind];
+      const wrongDid = `did:web:${wrong.replace("/", ".")}.agents.example.invalid`;
+      const deskDid = "did:web:project.desk.agents.example.invalid";
+
+      const deskDocument = yield* Schema.decodeUnknownEffect(Schema.Json)(
+        yield* document(yield* identity(deskDid))
+      );
+
+      const fake = fakeMailbox(
+        "accept",
+        [
+          {
+            name: "build-review",
+            role: "Reviews builds",
+            target: "project/desk",
+          },
+        ],
+        {
+          live: [
+            {
+              did: deskDid,
+              document: deskDocument,
+              name: "project/desk",
+              status: "live",
+            },
+          ],
+          missing: wrongDid,
+          rejectAtAdmission: admission,
+        }
+      );
+
+      yield* Effect.gen(function* proof() {
+        if (admission) {
+          const directory = yield* Directory;
+          yield* directory.record(
+            wrong,
+            yield* document(yield* identity(wrongDid))
+          );
+        }
+
+        const ratking = yield* RatKing;
+
+        yield* ratking.run(
+          {
+            alive: () => false,
+            env: Option.some("tester"),
+            pane: Option.none(),
+            pid: 1,
+            session: "test-session",
+          },
+          () => Effect.void
+        );
+
+        const refusal = yield* ratking.send(wrong, "hello").pipe(Effect.flip);
+
+        expect(refusal.code).toBe("UnknownName");
+        expect(refusal.reason).toContain(`did you mean ${right}?`);
+        expect(fake.requests).toHaveLength(admission ? 1 : 0);
+      }).pipe(
+        Effect.provide(
+          harness(state, fake.http, [], {
+            reserved: {
+              switchboard: { did: "did:web:switchboard.example.invalid" },
+            },
+          })
+        )
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 30 }, timeout: 120_000 }
 );

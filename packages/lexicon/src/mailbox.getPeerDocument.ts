@@ -20,7 +20,17 @@ export const Input = Schema.Undefined;
 export type InputValue = typeof Input.Type;
 
 export const Output = Schema.StructWithRest(
-  Schema.Struct({ document: Defs.DidDocument }),
+  Schema.Struct({
+    directory: Schema.optionalKey(
+      Runtime.lexString({
+        enum: ["projected", "degraded", "bootstrap"],
+        type: "string",
+      }).pipe(
+        Schema.decodeTo(Schema.Literals(["projected", "degraded", "bootstrap"]))
+      )
+    ),
+    document: Defs.DidDocument,
+  }),
   [Schema.Record(Schema.String, Runtime.Data)]
 );
 
@@ -58,6 +68,7 @@ export const KnownErrors = [
   "Forbidden",
   "DocumentNotFound",
   "NotRegistered",
+  "Retired",
   "MailboxUnavailable",
 ] as const;
 

@@ -2378,10 +2378,23 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     function* unknownRecipient(identity: RuntimeIdentity, name: string) {
       const retired = yield* directory.retired;
       const successor = retired[name]?.successor;
-      const candidates: string[] = [];
+      const candidates = Object.keys(settings.reserved);
 
       if (successor === undefined) {
-        yield* Effect.gen(function* readLiveNames() {
+        const roles = listRoles(issuerCall(identity)).pipe(
+          Effect.tap((entries) =>
+            Effect.sync(() => {
+              candidates.push(
+                ...entries
+                  .filter(({ target }) => retired[target] === undefined)
+                  .map(({ name: role }) => role)
+              );
+            })
+          ),
+          Effect.ignore
+        );
+
+        const rows = Effect.gen(function* readLiveNames() {
           let cursor: string | undefined;
           const cursors = new Set<string>();
 
@@ -2422,12 +2435,25 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
             cursors.add(output.cursor);
             ({ cursor } = output);
           }
-        }).pipe(Deadline.timeout(ROUTE_MS), Effect.ignore);
+        }).pipe(Effect.ignore);
+
+        yield* Effect.all([roles, rows], { concurrency: "unbounded" }).pipe(
+          Deadline.timeout(ROUTE_MS),
+          Effect.ignore
+        );
       }
 
-      const suggestion = successor ?? closestName(name, candidates);
+      const suggestion =
+        successor ??
+        closestName(
+          name,
+          candidates.filter(
+            (candidate) =>
+              candidate !== name && retired[candidate] === undefined
+          )
+        );
 
-      return `${name} is not registered${suggestion === undefined ? "" : `; did you mean ${suggestion}?`}. Nothing was sent to it.`;
+      return `${name} is not registered${suggestion === undefined ? "." : `; did you mean ${suggestion}?`} Nothing was sent to it.`;
     }
   );
 
@@ -2544,6 +2570,10 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       const now = yield* Clock.currentTimeMillis;
 
       return yield* lookupFault(row, standing.value, document.failure, now);
+    }
+
+    if (document.failure.error === "Retired") {
+      return yield* refused("Retired")(document.failure.reason);
     }
 
     if (notRegistered(document.failure)) {

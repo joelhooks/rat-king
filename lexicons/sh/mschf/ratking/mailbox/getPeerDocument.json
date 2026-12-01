@@ -15,7 +15,10 @@
         "schema": {
           "type": "object",
           "required": ["document"],
-          "properties": { "document": { "type": "ref", "ref": "sh.mschf.ratking.defs#didDocument" } }
+          "properties": {
+            "directory": { "type": "string", "enum": ["projected", "degraded", "bootstrap"] },
+            "document": { "type": "ref", "ref": "sh.mschf.ratking.defs#didDocument" }
+          }
         }
       },
       "errors": [
@@ -23,6 +26,7 @@
         { "name": "Forbidden" },
         { "name": "DocumentNotFound" },
         { "name": "NotRegistered" },
+        { "name": "Retired" },
         { "name": "MailboxUnavailable" }
       ]
     }

@@ -111,6 +111,7 @@ export interface IssuerTransaction {
   readonly retire: (retired: RetiredName) => void;
   readonly unretire: (name: string, retiredAt?: number) => void;
   readonly retired: (after: string, limit: number) => readonly RetiredName[];
+  readonly retiredDid: (did: string) => RetiredName | undefined;
   readonly retiredEntry: (name: string) => RetiredName | undefined;
   readonly role: (name: string) => RoleEntry | undefined;
   readonly setRole: (entry: RoleEntry) => void;
@@ -250,6 +251,7 @@ export const issuerStore = (sql: Sql) => {
     "CREATE TABLE IF NOT EXISTS scan_reads (caller TEXT NOT NULL, at INTEGER NOT NULL, reads INTEGER NOT NULL, PRIMARY KEY(caller, at))"
   );
   sql.exec("CREATE INDEX IF NOT EXISTS scan_reads_expiry ON scan_reads (at)");
+  sql.exec("CREATE INDEX IF NOT EXISTS retired_did ON retired (did)");
 
   const transaction: IssuerTransaction = {
     authDocument: (did) => {
@@ -483,6 +485,14 @@ export const issuerStore = (sql: Sql) => {
         ),
         (row) => projectRetired(Schema.decodeUnknownSync(RetiredRow)(row))
       ),
+    retiredDid: (did) =>
+      Array.from(
+        sql.exec(
+          "SELECT name,did,retired_at AS retiredAt,successor,by,updated_at AS updatedAt FROM retired WHERE did=? LIMIT 1",
+          did
+        ),
+        (row) => projectRetired(Schema.decodeUnknownSync(RetiredRow)(row))
+      ).at(0),
     retiredEntry: (name) =>
       Array.from(
         sql.exec(

@@ -3,7 +3,9 @@ import { it } from "@effect/vitest";
 import * as Defs from "@rat-king/lexicon/defs";
 import * as Enroll from "@rat-king/lexicon/identity.enrollHost";
 import * as ListNames from "@rat-king/lexicon/identity.listNames";
+import * as ListRetired from "@rat-king/lexicon/identity.listRetired";
 import * as Register from "@rat-king/lexicon/identity.register";
+import * as ResolveRecipient from "@rat-king/lexicon/identity.resolveRecipient";
 import * as Retire from "@rat-king/lexicon/identity.retireName";
 import * as Unretire from "@rat-king/lexicon/identity.unretireName";
 import type { Request as XrpcRequest } from "@rat-king/lexicon/transport";
@@ -16,6 +18,7 @@ import {
   didFor,
 } from "../../../packages/ratking-client/src/name.ts";
 import { Caller } from "../src/caller.ts";
+import { backfillDocumentJson } from "../src/directory-backfill.ts";
 import {
   AgentName,
   decideRegistration,
@@ -524,4 +527,116 @@ it.effect.prop(
       });
     }).pipe(Effect.scoped),
   { arbitrary: { runs: 25 }, timeout: 30_000 }
+);
+
+it.effect.prop(
+  "an unbound configured or backfilled DID can only be retired by an operator, with a stable tombstone",
+  [Arbitrary.schema(Schema.Boolean)],
+  ([configured]) =>
+    Effect.gen(function* retireDirectoryDocument() {
+      const name = "old-owner";
+      const successor = "current-desk";
+      const did = nameDid(didTemplate, name);
+      const successorDid = nameDid(didTemplate, successor);
+      const db = yield* testStoreFor(did);
+      const target = yield* testStoreFor(successorDid);
+      const store = issuerStore(db.sql);
+
+      if (!configured) {
+        expect(
+          yield* backfillDocumentJson(
+            JSON.stringify(publicDocument(did, 0)),
+            true,
+            did
+          ).pipe(Effect.provide(store))
+        ).toBe("backfilled");
+      }
+
+      const successorDocument = yield* Schema.decodeUnknownEffect(
+        Defs.DidDocument
+      )(publicDocument(successorDid, 0));
+
+      yield* MailboxStore.use((mailbox) =>
+        mailbox.transaction((tx) => {
+          tx.setDocument(successorDocument);
+        })
+      ).pipe(Effect.provide(target.layer));
+
+      const route = (caller: string, request: XrpcRequest) =>
+        issuerRoute(request).pipe(
+          Effect.provide(
+            issuerHandlers({
+              config: Option.some({ didTemplate, reserved: [] }),
+              operators: [operator],
+              staticDids: new Set(configured ? [did] : []),
+            }).pipe(
+              Layer.provide(store),
+              Layer.provide(Layer.mock(DocumentRegistry, {})),
+              Layer.provide(
+                storeRetirements(
+                  (peer) =>
+                    MailboxStore.pipe(
+                      Effect.provide(peer === did ? db.layer : target.layer)
+                    ),
+                  store
+                )
+              ),
+              Layer.provide(Layer.succeed(Caller, { did: caller }))
+            )
+          )
+        );
+
+      const retire = (caller: string) =>
+        route(caller, {
+          input: { name, successor },
+          method: "POST",
+          nsid: Retire.Method.nsid,
+          params: undefined,
+        });
+
+      expect((yield* retire(did)).status).toBe(403);
+
+      const setLeaseUntil = (expiresAt: number) =>
+        MailboxStore.use((mailbox) =>
+          mailbox.transaction((tx) => {
+            tx.setLease({ expiresAt, generation: 1, leaseId: "fixture" });
+          })
+        ).pipe(Effect.provide(db.layer));
+
+      yield* setLeaseUntil(1_900_000_000_000);
+      const held = yield* retire(operator);
+
+      expect(held.status).toBe(409);
+      expect(held.body).toContain("LeaseLive");
+
+      yield* setLeaseUntil(0);
+
+      const first = yield* retire(operator);
+      expect(first.status).toBe(200);
+      expect(yield* retire(operator)).toEqual(first);
+
+      const retired = yield* route(operator, {
+        input: undefined,
+        method: "GET",
+        nsid: ListRetired.Method.nsid,
+        params: {},
+      });
+
+      const listed = yield* Schema.decodeEffect(
+        Schema.fromJsonString(ListRetired.Output)
+      )(retired.body);
+
+      expect(listed.retired).toMatchObject([{ did, name, successor }]);
+
+      const resolved = yield* route(operator, {
+        input: undefined,
+        method: "GET",
+        nsid: ResolveRecipient.Method.nsid,
+        params: { name },
+      });
+
+      expect(resolved.status).toBe(410);
+      expect(resolved.body).toContain(successor);
+    }).pipe(Effect.scoped),
+  { arbitrary: { runs: 5 } }
 );

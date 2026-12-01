@@ -6,6 +6,7 @@ import { failure } from "./failure.ts";
 import { IssuerStore } from "./issuer-store.ts";
 import {
   NameCommand,
+  retireCommand,
   NameState,
   Ticket,
   TicketOutcome,
@@ -123,10 +124,11 @@ const compensateTicket = Effect.fn("Issuer.compensateTicket")(
     const reversal =
       successorCheck.previous === null
         ? NameCommand.cases.Clear.make({ name: command.retirement.name })
-        : NameCommand.cases.Retire.make({
-            holderMayRetire: command.holderMayRetire,
-            retirement: successorCheck.previous,
-          });
+        : retireCommand(
+            successorCheck.previous,
+            command.holderMayRetire,
+            command.directoryOnly
+          );
 
     const reply = yield* applyTicket(cells, {
       command: reversal,

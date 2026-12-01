@@ -318,6 +318,10 @@ export const preparedStageProvider = (config: StageConfigValue) =>
       const env = yield* readCredentialEnvironment;
       const provider = yield* stageProvider(config, env);
 
+      const stageFile = yield* Config.option(
+        Config.String("RAT_KING_STAGE_CONFIG")
+      );
+
       const entry = yield* Config.option(
         Config.String("RAT_KING_SHIP_RUNTIME_ENTRY")
       );
@@ -326,6 +330,7 @@ export const preparedStageProvider = (config: StageConfigValue) =>
         provider,
         ConfigProvider.fromUnknown({
           RAT_KING_SHIP_RUNTIME_ENTRY: Option.getOrUndefined(entry),
+          RAT_KING_STAGE_CONFIG: Option.getOrUndefined(stageFile),
         })
       );
     })

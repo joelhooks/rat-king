@@ -159,11 +159,25 @@ export const storeRetirements = (
                 ).pipe(Effect.provide(issuer))
           )
         ),
-      retire: (did, retirement, holderMayRetire) =>
+      retire: (
+        did,
+        retirement,
+        holderMayRetire,
+        _expected,
+        _successorCheck,
+        directoryOnly
+      ) =>
         mailbox(did).pipe(
           Effect.flatMap((store) =>
             store.transaction((tx) => {
-              markRetired(tx, [], retirement, holderMayRetire);
+              markRetired(
+                tx,
+                [],
+                retirement,
+                holderMayRetire,
+                retirement.retiredAt,
+                directoryOnly
+              );
 
               return 0;
             })

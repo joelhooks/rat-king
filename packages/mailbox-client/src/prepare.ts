@@ -561,7 +561,10 @@ export const prepare = Effect.fn("Mailbox.prepare")(function* prepare(
             : Option.none();
 
         const refusal = {
-          reason: "Peer directory request refused",
+          reason:
+            Option.isSome(result) && result.value.error === "Retired"
+              ? (result.value.message ?? "Peer is retired")
+              : "Peer directory request refused",
           status: response.status,
         };
 

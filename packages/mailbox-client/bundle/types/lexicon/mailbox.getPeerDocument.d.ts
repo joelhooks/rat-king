@@ -7,6 +7,7 @@ export type ParamsValue = typeof Params.Type;
 export declare const Input: Schema.Undefined;
 export type InputValue = typeof Input.Type;
 export declare const Output: Schema.StructWithRest<Schema.Struct<{
+    readonly directory: Schema.optionalKey<Schema.compose<Schema.Literals<readonly ["projected", "degraded", "bootstrap"]>, Schema.String>>;
     readonly document: Schema.StructWithRest<Schema.Struct<{
         readonly authentication: Schema.$Array<Schema.String>;
         readonly id: Schema.brand<Schema.String, "Lexicon:did">;
@@ -42,7 +43,7 @@ export declare const ErrorBody: Schema.StructWithRest<Schema.Struct<{
     readonly message: Schema.optionalKey<Schema.String>;
 }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>;
 export type ErrorBodyValue = typeof ErrorBody.Type;
-export declare const KnownErrors: readonly ["AuthRequired", "Forbidden", "DocumentNotFound", "NotRegistered", "MailboxUnavailable"];
+export declare const KnownErrors: readonly ["AuthRequired", "Forbidden", "DocumentNotFound", "NotRegistered", "Retired", "MailboxUnavailable"];
 export type KnownError = (typeof KnownErrors)[number];
 export declare const isKnownError: (value: string) => value is KnownError;
 export declare const Method: {
@@ -56,6 +57,7 @@ export declare const Method: {
     readonly method: "GET";
     readonly nsid: "sh.mschf.ratking.mailbox.getPeerDocument";
     readonly output: Schema.StructWithRest<Schema.Struct<{
+        readonly directory: Schema.optionalKey<Schema.compose<Schema.Literals<readonly ["projected", "degraded", "bootstrap"]>, Schema.String>>;
         readonly document: Schema.StructWithRest<Schema.Struct<{
             readonly authentication: Schema.$Array<Schema.String>;
             readonly id: Schema.brand<Schema.String, "Lexicon:did">;

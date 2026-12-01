@@ -37,7 +37,10 @@ import {
 } from "../../../stacks/nest/ship-config.ts";
 import { withShipLock } from "../../../stacks/nest/ship-lock.ts";
 import { readCommand } from "../../../stacks/nest/ship-process.ts";
-import { FleetError } from "../../../stacks/nest/stage-config.ts";
+import {
+  FleetError,
+  preparedStageProvider,
+} from "../../../stacks/nest/stage-config.ts";
 import type { StageConfigValue } from "../../../stacks/nest/stage-config.ts";
 
 const workerBytes =
@@ -140,7 +143,7 @@ const stage = (root: string): StageConfigValue => {
 };
 
 it.effect.prop(
-  "run deploy gives the fake Alchemy provider candidate manifest bytes and ambient credentials",
+  "prepared apply gives Alchemy candidate bytes, current stage variables and ambient credentials",
   [Schema.Int.check(Schema.isBetween({ maximum: 28, minimum: 1 }))],
   ([day]) =>
     Effect.gen(function* checkApply() {
@@ -221,7 +224,11 @@ it.effect.prop(
         stageFile,
         JSON.stringify({
           ...fixture,
-          runtime: { ...fixture.runtime, RAT_KING_SECRET_SOURCE: "systemd" },
+          runtime: {
+            ...fixture.runtime,
+            RAT_KING_NAME_STATE_VIEWS: "projected",
+            RAT_KING_SECRET_SOURCE: "systemd",
+          },
         }),
         {
           mode: 0o600,
@@ -306,6 +313,7 @@ it.effect.prop(
       yield* run([bundleFile, sha, digest(bytes)]);
       expect(applied).toHaveLength(1);
       expect(applied[0]?.config).toContain(`"compatibility_date":"${date}"`);
+      expect(applied[0]?.config).toContain('"NAME_STATE_VIEWS":"projected"');
       expect(applied[0]?.projection).toBe("systemd:fixture-credential");
       expect(applied[0]?.worker).toBe(workerBytes);
     }).pipe(Effect.provide(NodeServices.layer)),
@@ -551,5 +559,93 @@ printf '%s\\n' '${JSON.stringify({ ok: true, result: { check_runs: [], sha: push
       expect(orphaned.stderrTail).toContain("ShipLockSupervisorLost");
 
       return yield* Effect.void;
+    }).pipe(Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "a prepared worker refuses runtime drift before arming deployment or recovery",
+  () =>
+    Effect.gen(function* refuseChangedStage() {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped();
+      const config = testShipStage(root);
+      const stageFile = `${root}/stage.json`;
+      const checkpoint = `${root}/checkpoint`;
+      const previous = "b".repeat(40);
+      const saved = JSON.stringify({ failed: "", successful: previous });
+
+      yield* fs.writeFileString(checkpoint, saved);
+      yield* fs.writeFileString(stageFile, JSON.stringify(config));
+
+      const worker = shipCommand(
+        config,
+        Effect.die("Runtime drift must never recover storage"),
+        [
+          "--candidate-file",
+          `${root}/candidates`,
+          "--artifact-helper",
+          `${root}/helper`,
+        ],
+        {
+          drifted: Effect.succeed(false),
+          evidence: {
+            artifact: () =>
+              Effect.succeed({
+                backup: workerBytes,
+                cli: workerBytes,
+                commit: sha,
+                manifest: mailboxManifest,
+                restart: workerBytes,
+                version: "1.2.3",
+                worker: workerBytes,
+              }),
+            eligible: Effect.succeed(new Set([sha])),
+            fence: () => Effect.succeed(true),
+            firstParent: () => Effect.succeed(previous),
+            head: Effect.succeed(sha),
+          },
+          workspace: () => Effect.void,
+        }
+      ).pipe(
+        Effect.provide(
+          preparedStageProvider(config).pipe(
+            Layer.provide(
+              ConfigProvider.layer(
+                ConfigProvider.fromUnknown({
+                  RAT_KING_STAGE_CONFIG: stageFile,
+                })
+              )
+            )
+          )
+        )
+      );
+
+      yield* fs.writeFileString(
+        stageFile,
+        JSON.stringify({
+          ...config,
+          runtime: {
+            ...config.runtime,
+            RAT_KING_NAME_STATE_VIEWS: "projected",
+          },
+        })
+      );
+
+      const refusal = yield* worker.pipe(Effect.flip);
+
+      expect(Schema.is(FleetError)(refusal) && refusal.reason).toBe(
+        "StageRuntimeDrift: stage runtime changed; needs legacy ship"
+      );
+
+      const current = yield* Schema.decodeEffect(
+        Schema.fromJsonString(ShipCheckpoint)
+      )(yield* fs.readFileString(checkpoint));
+
+      expect(current).toMatchObject({ failed: "", successful: previous });
+      expect(
+        (yield* fs.readDirectory(`${root}/releases`)).some((name) =>
+          name.startsWith("attempt-")
+        )
+      ).toBe(false);
     }).pipe(Effect.provide(NodeServices.layer))
 );

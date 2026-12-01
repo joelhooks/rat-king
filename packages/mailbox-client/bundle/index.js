@@ -4729,7 +4729,17 @@ var Params17 = Schema48.StructWithRest(
 );
 var Input15 = Schema48.Undefined;
 var Output15 = Schema48.StructWithRest(
-  Schema48.Struct({ document: DidDocument }),
+  Schema48.Struct({
+    directory: Schema48.optionalKey(
+      lexString({
+        enum: ["projected", "degraded", "bootstrap"],
+        type: "string"
+      }).pipe(
+        Schema48.decodeTo(Schema48.Literals(["projected", "degraded", "bootstrap"]))
+      )
+    ),
+    document: DidDocument
+  }),
   [Schema48.Record(Schema48.String, Data)]
 );
 var ParamsFromQuery7 = Schema48.StructWithRest(
@@ -6484,7 +6494,7 @@ var prepare = Effect40.fn("Mailbox.prepare")(function* prepare2(options) {
       if (response.status !== 200) {
         const result = response.kind === "json" ? Schema64.decodeUnknownOption(XrpcErrorBody)(response.body) : Option7.none();
         const refusal2 = {
-          reason: "Peer directory request refused",
+          reason: Option7.isSome(result) && result.value.error === "Retired" ? result.value.message ?? "Peer is retired" : "Peer directory request refused",
           status: response.status
         };
         if (Option7.isSome(result)) {

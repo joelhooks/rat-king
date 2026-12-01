@@ -45,7 +45,7 @@ import {
 } from "./list-names.ts";
 import type { ProjectionViews } from "./list-names.ts";
 import type { SuccessorCheckValue } from "./name-state.ts";
-import { isoTime } from "./retirement.ts";
+import { isoTime, retiredMessage } from "./retirement.ts";
 import { MAX_HOPS, resolveRoute } from "./roles.ts";
 import type { RouteView } from "./roles.ts";
 import type { RetirementValue } from "./store.ts";
@@ -75,7 +75,8 @@ export class NamedCell extends Context.Service<
       retirement: RetirementValue,
       holderMayRetire: boolean,
       expected?: number,
-      successorCheck?: SuccessorCheckValue
+      successorCheck?: SuccessorCheckValue,
+      directoryOnly?: boolean
     ) => Effect.Effect<number, XrpcFailure>;
     readonly repoint: (
       did: string,
@@ -230,6 +231,13 @@ export const issuerHandlers = (
         Effect.provideService(IssuerStore, store)
       );
 
+      const directoryOnly = (name: string, did: string) =>
+        store.transaction(
+          (tx) =>
+            tx.binding(name) === undefined &&
+            (policy.staticDids.has(did) || tx.authDocument(did) !== undefined)
+        );
+
       const subject = Effect.fn("Issuer.subject")(function* subject(
         name: string
       ) {
@@ -268,18 +276,19 @@ export const issuerHandlers = (
 
         const { did, host } = found.value;
 
+        const onlyDirectory = yield* directoryOnly(name, did);
+
         const hostMayManage =
           !policy.staticDids.has(did) && Option.contains(host, caller.did);
 
         if (
           !policy.operators.includes(caller.did) &&
-          caller.did !== did &&
-          !hostMayManage
+          (onlyDirectory || (caller.did !== did && !hostMayManage))
         ) {
           return yield* Effect.fail(failure("Forbidden", 403));
         }
 
-        return did;
+        return { did, onlyDirectory };
       });
 
       const successorDid = Effect.fn("Issuer.successorDid")(
@@ -333,6 +342,34 @@ export const issuerHandlers = (
         return yield* Effect.void;
       });
 
+      const settledDirectoryRetirement = Effect.fn(
+        "Issuer.settledDirectoryRetirement"
+      )(function* settledDirectoryRetirement(
+        did: string,
+        input: Retire.InputValue,
+        standing: Effect.Success<ReturnType<typeof retirements.presence>>
+      ) {
+        const { retirement, leaseExpiresAt } = standing;
+
+        if (
+          retirement === undefined ||
+          retirement.successor !== input.successor ||
+          (leaseExpiresAt ?? 0) > (yield* Clock.currentTimeMillis)
+        ) {
+          return null;
+        }
+
+        const indexed = yield* store.transaction((tx) =>
+          tx.retiredEntry(input.name)
+        );
+
+        return indexed?.did === did &&
+          indexed.retiredAt === retirement.retiredAt &&
+          indexed.successor === retirement.successor
+          ? retiredOutput({ ...retirement, did })
+          : null;
+      });
+
       const requireOperator = Effect.fn("Issuer.requireOperator")(
         function* requireOperator() {
           if (!policy.operators.includes(caller.did)) {
@@ -382,6 +419,10 @@ export const issuerHandlers = (
           const current = yield* retirements.current(entry.did);
 
           if (current !== undefined) {
+            if (yield* directoryOnly(name, entry.did)) {
+              return yield* failure("Retired", 410, retiredMessage(current));
+            }
+
             return Option.some(current);
           }
 
@@ -729,7 +770,7 @@ export const issuerHandlers = (
           }
         ),
         retireName: Effect.fn("Issuer.retireName")(function* retireName(input) {
-          const did = yield* subject(input.name);
+          const { did, onlyDirectory } = yield* subject(input.name);
 
           if (yield* isRole(input.name)) {
             return yield* failure(
@@ -748,6 +789,16 @@ export const issuerHandlers = (
             );
           }
 
+          const previous = yield* retirements.presence(did);
+
+          const settled = onlyDirectory
+            ? yield* settledDirectoryRetirement(did, input, previous)
+            : null;
+
+          if (settled !== null) {
+            return yield* output(Retire.Output, settled);
+          }
+
           const toRole =
             input.successor !== undefined && (yield* isRole(input.successor));
 
@@ -764,8 +815,6 @@ export const issuerHandlers = (
             yield* requireLive(input.name, input.successor, successorAt);
           }
 
-          const previous = yield* retirements.presence(did);
-
           const retirement: RetirementValue = {
             by: caller.did,
             name: input.name,
@@ -776,7 +825,7 @@ export const issuerHandlers = (
             Object.assign(retirement, { successor: input.successor });
           }
 
-          const holderMayRetire = caller.did === did;
+          const holderMayRetire = !onlyDirectory && caller.did === did;
 
           yield* retirements.retire(
             did,
@@ -790,7 +839,8 @@ export const issuerHandlers = (
                   expected: "registered-unretired",
                   name: input.successor,
                   previous: previous.retirement ?? null,
-                }
+                },
+            onlyDirectory
           );
 
           return yield* output(
@@ -873,7 +923,7 @@ export const issuerHandlers = (
           function* setSuccessor(input) {
             yield* requireOperator();
 
-            const did = yield* subject(input.name);
+            const { did } = yield* subject(input.name);
 
             if (yield* isRole(input.name)) {
               return yield* failure(
@@ -911,7 +961,7 @@ export const issuerHandlers = (
         ),
         unretireName: Effect.fn("Issuer.unretireName")(
           function* unretireName(input) {
-            const did = yield* subject(input.name);
+            const { did } = yield* subject(input.name);
             const cleared = yield* retirements.clear(did, input.name);
 
             return yield* output(Unretire.Output, {

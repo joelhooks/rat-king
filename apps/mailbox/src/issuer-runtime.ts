@@ -22,7 +22,7 @@ import {
   projectionViews,
 } from "./list-names.ts";
 import type { ProjectionViews } from "./list-names.ts";
-import { NameCommand } from "./name-state.ts";
+import { NameCommand, retireCommand } from "./name-state.ts";
 import { mailboxCall, runNameTicket } from "./name-tickets.ts";
 import type { TicketCells } from "./name-tickets.ts";
 import { Retirement } from "./store.ts";
@@ -168,13 +168,20 @@ export const routeIssuer = (input: {
           );
         }
       ),
-      retire: (did, retirement, holderMayRetire, expected, successorCheck) =>
+      retire: (
+        did,
+        retirement,
+        holderMayRetire,
+        expected,
+        successorCheck,
+        directoryOnly
+      ) =>
         did === trafficDid
           ? Effect.fail(failure("Forbidden", 403))
           : runNameTicket(
               mailboxes,
               did,
-              NameCommand.cases.Retire.make({ holderMayRetire, retirement }),
+              retireCommand(retirement, holderMayRetire, directoryOnly),
               expected,
               successorCheck
             ).pipe(

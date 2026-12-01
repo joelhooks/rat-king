@@ -11,11 +11,12 @@ import { isoTime } from "./retirement.ts";
 
 export const projectionViews = (value?: string) => {
   const enabled = new Set(value?.split(","));
+  const all = enabled.has("projected");
 
   return {
-    names: enabled.has("names"),
-    retired: enabled.has("retired"),
-    snapshot: enabled.has("snapshot"),
+    names: all || enabled.has("names"),
+    retired: all || enabled.has("retired"),
+    snapshot: all || enabled.has("snapshot"),
   };
 };
 

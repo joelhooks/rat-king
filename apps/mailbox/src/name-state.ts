@@ -18,10 +18,25 @@ export type NameStateValue = typeof NameState.Type;
 export const NameCommand = Schema.TaggedUnion({
   Clear: { name: Schema.NonEmptyString },
   Repoint: { successor: Schema.NonEmptyString, updatedAt: Count },
-  Retire: { holderMayRetire: Schema.Boolean, retirement: Retirement },
+  Retire: {
+    directoryOnly: Schema.optionalKey(Schema.Boolean),
+    holderMayRetire: Schema.Boolean,
+    retirement: Retirement,
+  },
 });
 
 export type NameCommandValue = typeof NameCommand.Type;
+
+export const retireCommand = (
+  retirement: typeof Retirement.Type,
+  holderMayRetire: boolean,
+  directoryOnly?: boolean
+) =>
+  NameCommand.cases.Retire.make(
+    directoryOnly === true
+      ? { directoryOnly, holderMayRetire, retirement }
+      : { holderMayRetire, retirement }
+  );
 
 export const SuccessorCheck = Schema.Struct({
   did: NameState.fields.did,

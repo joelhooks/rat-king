@@ -2,6 +2,7 @@ import type { Path } from "effect";
 import {
   Console,
   Effect,
+  Equal,
   FileSystem,
   Option,
   Ref,
@@ -40,7 +41,7 @@ import type { PreparedEvidence } from "./ship-select.ts";
 import { preparedBackoff, selectPrepared } from "./ship-select.ts";
 import { shipLoop } from "./ship.ts";
 import type { PreparedShipPorts, ShipPorts } from "./ship.ts";
-import { FleetError, causeDetail } from "./stage-config.ts";
+import { FleetError, causeDetail, loadStageConfig } from "./stage-config.ts";
 import type { StageConfigValue } from "./stage-config.ts";
 
 const Checks = Schema.Struct({
@@ -259,6 +260,26 @@ interface PreparedCommandPorts {
   readonly page?: (text: string) => Effect.Effect<void, FleetError, Services>;
   readonly workspace?: typeof verifyShipWorkspace;
 }
+
+const guardPreparedRuntime = Effect.fn("Ship.guardPreparedRuntime")(
+  function* guardPreparedRuntime(config: StageConfigValue) {
+    const current = yield* loadStageConfig.pipe(
+      Effect.mapError(
+        () =>
+          new FleetError({
+            reason:
+              "StageRuntimeDrift: cannot read current stage; needs legacy ship",
+          })
+      )
+    );
+
+    return Equal.equals(config.runtime, current.runtime)
+      ? undefined
+      : yield* new FleetError({
+          reason: "StageRuntimeDrift: stage runtime changed; needs legacy ship",
+        });
+  }
+);
 
 export const shipCommand = Effect.fn("Ship.command")(
   function* shipCommand(
@@ -512,7 +533,12 @@ export const shipCommand = Effect.fn("Ship.command")(
                   Effect.as(Option.none())
                 ),
               onSuccess: Effect.succeed,
-            })
+            }),
+            Effect.tap((selection) =>
+              Option.isSome(selection)
+                ? guardPreparedRuntime(config)
+                : Effect.void
+            )
           ),
       };
 

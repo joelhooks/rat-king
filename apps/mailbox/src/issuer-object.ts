@@ -85,18 +85,46 @@ export class Issuer extends DurableObject<Bindings> {
     );
   }
 
-  private resolveDirectoryBootstrap(configured?: string) {
+  private configuredDirectoryMode(configured?: string) {
     const local = directoryMode(this.env.NAME_STATE_VIEWS);
     const request = directoryMode(configured);
 
-    return IssuerStore.use((store) =>
-      store.transaction((tx) => {
-        if (local === "projected" || request === "projected") {
-          return tx.directoryBootstrap("projected");
-        }
+    if (local === "projected" || request === "projected") {
+      return "projected";
+    }
 
-        return tx.directoryBootstrap(local === "degraded" ? local : request);
-      })
+    return local === "degraded" ? local : request;
+  }
+
+  private resolveDirectoryBootstrap(configured?: string) {
+    const mode = this.configuredDirectoryMode(configured);
+
+    return IssuerStore.use((store) =>
+      store.transaction((tx) => tx.directoryBootstrap(mode))
+    );
+  }
+
+  directoryPeerState(did: string, configured?: string) {
+    const mode = this.configuredDirectoryMode(configured);
+
+    return Effect.runPromise(
+      IssuerStore.use((store) =>
+        store.transaction((tx) => {
+          const bootstrap = tx.directoryBootstrap(mode);
+          const observed = tx.observation(did);
+
+          const directory =
+            mode === "bootstrap" && !bootstrap ? "degraded" : mode;
+
+          return {
+            directory,
+            retirement:
+              observed === undefined
+                ? tx.retiredDid(did)
+                : (observed.retirement ?? undefined),
+          };
+        })
+      ).pipe(Effect.provide(this.store))
     );
   }
 
