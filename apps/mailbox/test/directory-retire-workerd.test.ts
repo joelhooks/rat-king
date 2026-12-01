@@ -35,7 +35,7 @@ const worker :Workerd.Worker = (
 );`;
 
 it.effect(
-  "workerd tickets retire and restore a backfill-only DID; sends refuse while keys stay readable",
+  "workerd retires cached template DIDs as self and off-template backfills as operator",
   () =>
     Effect.gen(function* exerciseWorker() {
       const fs = yield* FileSystem.FileSystem;

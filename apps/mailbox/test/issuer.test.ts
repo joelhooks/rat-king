@@ -7,6 +7,7 @@ import * as ListRetired from "@rat-king/lexicon/identity.listRetired";
 import * as Register from "@rat-king/lexicon/identity.register";
 import * as ResolveRecipient from "@rat-king/lexicon/identity.resolveRecipient";
 import * as Retire from "@rat-king/lexicon/identity.retireName";
+import * as SetSuccessor from "@rat-king/lexicon/identity.setSuccessor";
 import * as Unretire from "@rat-king/lexicon/identity.unretireName";
 import type { Request as XrpcRequest } from "@rat-king/lexicon/transport";
 import {
@@ -383,6 +384,15 @@ const register = (claim: Claim): fc.AsyncCommand<Model, Real> => ({
   toString: () => `register(${JSON.stringify(claim)})`,
 });
 
+const modelRuntime = Effect.context().pipe(
+  Effect.map(
+    (context) =>
+      async <A, E>(effect: Effect.Effect<A, E>) =>
+        // oxlint-disable-next-line effect-tests/no-manual-effect-runtime-in-tests -- fast-check AsyncCommand requires a Promise; the owning property uses it.effect.
+        await Effect.runPromiseWith(context)(effect)
+  )
+);
+
 const Index = (size: number) =>
   Schema.Int.check(
     Schema.isGreaterThanOrEqualTo(0),
@@ -483,11 +493,7 @@ it.effect.prop(
           Layer.provide(Layer.succeed(Caller, { did: caller }))
         );
 
-      const context = yield* Effect.context();
-
-      const run = async <A, E>(effect: Effect.Effect<A, E>) =>
-        // oxlint-disable-next-line effect-tests/no-manual-effect-runtime-in-tests -- fast-check AsyncCommand requires a Promise; the owning property uses it.effect.
-        await Effect.runPromiseWith(context)(effect);
+      const run = yield* modelRuntime;
 
       const real: Real = {
         mailboxDocument: async (did) =>
@@ -543,11 +549,159 @@ it.effect.prop(
 );
 
 it.effect.prop(
+  "a cached template DID can manage its own retirement without an issuer binding",
+  [Arbitrary.schema(AgentName), Schema.Boolean],
+  ([name, configured]) =>
+    Effect.gen(function* retireTemplateDid() {
+      const did = nameDid(didTemplate, name);
+
+      const db = yield* testStoreFor(did);
+
+      const issuer = issuerStore(db.sql);
+
+      const successor = name === "next" ? "alternate" : "next";
+
+      const successorDid = nameDid(didTemplate, successor);
+
+      const target = yield* testStoreFor(successorDid);
+
+      const document = publicDocument(did, 0);
+
+      yield* IssuerStore.use((store) =>
+        store.transaction((tx) => {
+          tx.cacheAuthDocument(document);
+        })
+      ).pipe(Effect.provide(issuer));
+
+      for (const [peerDocument, mailboxLayer] of [
+        [document, db.layer],
+        [publicDocument(successorDid, 0), target.layer],
+      ] as const) {
+        const stored = yield* Schema.decodeUnknownEffect(Defs.DidDocument)(
+          peerDocument
+        );
+
+        yield* MailboxStore.use((mailbox) =>
+          mailbox.transaction((tx) => {
+            tx.setDocument(stored);
+          })
+        ).pipe(Effect.provide(mailboxLayer));
+      }
+
+      const route = (caller: string, request: XrpcRequest) =>
+        issuerRoute(request).pipe(
+          Effect.provide(
+            issuerHandlers({
+              config: Option.some({ didTemplate, reserved: [] }),
+              operators: [operator],
+              staticDids: new Set(configured ? [did] : []),
+            }).pipe(
+              Layer.provide(issuer),
+              Layer.provide(Layer.mock(DocumentRegistry, {})),
+              Layer.provide(
+                storeRetirements(
+                  (peer) =>
+                    MailboxStore.pipe(
+                      Effect.provide(peer === did ? db.layer : target.layer)
+                    ),
+                  issuer
+                )
+              ),
+              Layer.provide(Layer.succeed(Caller, { did: caller }))
+            )
+          )
+        );
+
+      const run = yield* modelRuntime;
+
+      interface RetirementModel {
+        state: "live" | "retired" | "repointed";
+      }
+
+      const step = (
+        caller: string,
+        request: XrpcRequest,
+        next?: RetirementModel["state"]
+      ): fc.AsyncCommand<RetirementModel, typeof route> => ({
+        check: () => true,
+        run: async (model, handle) => {
+          const result = await run(handle(caller, request));
+
+          expect(result.status).toBe(next === undefined ? 403 : 200);
+
+          if (next === undefined) {
+            expect(errorOf(result.body)).toBe("Forbidden");
+          } else {
+            model.state = next;
+          }
+
+          const listed = await run(
+            handle(operator, {
+              input: undefined,
+              method: "GET",
+              nsid: ListRetired.Method.nsid,
+              params: {},
+            })
+          );
+
+          const { retired } = Schema.decodeUnknownSync(
+            Schema.fromJsonString(ListRetired.Output)
+          )(listed.body);
+
+          expect(
+            retired.map((row) => [row.did, row.name, row.by, row.successor])
+          ).toEqual(
+            model.state === "live"
+              ? []
+              : [
+                  [
+                    did,
+                    name,
+                    did,
+                    model.state === "repointed" ? successor : undefined,
+                  ],
+                ]
+          );
+        },
+        toString: () => `${request.nsid} as ${caller}`,
+      });
+
+      const stranger = "did:web:stranger.example.invalid";
+
+      const retire = post(Retire.Method.nsid, { name });
+
+      const repoint = post(SetSuccessor.Method.nsid, { name, successor });
+
+      const restore = post(Unretire.Method.nsid, { name });
+
+      yield* Effect.tryPromise({
+        catch: (cause) => new TestFailure({ message: String(cause) }),
+        try: async () => {
+          const model: RetirementModel = { state: "live" };
+
+          await fc.asyncModelRun(
+            () => ({ model, real: route }),
+            [
+              step(stranger, retire),
+              step(did, retire, "retired"),
+              step(did, repoint),
+              step(operator, repoint, "repointed"),
+              step(stranger, restore),
+              step(did, restore, "live"),
+            ]
+          );
+        },
+      });
+    }).pipe(Effect.scoped),
+  { arbitrary: { runs: 12 } }
+);
+
+it.effect.prop(
   "an unbound configured or backfilled DID can only be retired by an operator, with a stable tombstone",
   [Schema.Literals(["configured", "backfilled", "both"])],
   ([source]) =>
     Effect.gen(function* retireDirectoryDocument() {
-      const name = "proxy-owner.muster";
+      const name = "cliproxy-owner.muster";
       const successor = "fitness-owner.muster";
       const did = `did:web:${name}.example.invalid`;
       const successorDid = nameDid(didTemplate, successor);
@@ -699,6 +853,34 @@ it.effect.prop(
 
       expect(resolved.status).toBe(410);
       expect(resolved.body).toContain(successor);
+
+      const repoint = post(SetSuccessor.Method.nsid, { name, successor });
+
+      expect((yield* route(did, repoint)).status).toBe(403);
+
+      const repointed = yield* route(operator, repoint);
+
+      expect(repointed.status).toBe(200);
+
+      expect(
+        yield* Schema.decodeEffect(Schema.fromJsonString(SetSuccessor.Output))(
+          repointed.body
+        )
+      ).toMatchObject({ did, name, successor });
+
+      const restore = post(Unretire.Method.nsid, { name });
+
+      expect((yield* route(did, restore)).status).toBe(403);
+
+      const restored = yield* route(operator, restore);
+
+      expect(restored.status).toBe(200);
+
+      expect(
+        yield* Schema.decodeEffect(Schema.fromJsonString(Unretire.Output))(
+          restored.body
+        )
+      ).toEqual({ cleared: true, did, name });
     }).pipe(Effect.scoped),
   { arbitrary: { runs: 5 } }
 );

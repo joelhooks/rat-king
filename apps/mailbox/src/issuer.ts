@@ -284,6 +284,7 @@ export const issuerHandlers = (
           (tx) =>
             tx.binding(name) === undefined &&
             !tx.issuedDid(did) &&
+            !Option.contains(templateDidIn(policy, name), did) &&
             (policy.staticDids.has(did) || tx.authDocument(did) !== undefined)
         );
 
@@ -320,6 +321,8 @@ export const issuerHandlers = (
             };
           }
 
+          const templated = Option.getOrUndefined(templateDidIn(policy, name));
+
           const matched = directoryDid(policy, tx, name);
 
           if (matched !== undefined) {
@@ -331,7 +334,11 @@ export const issuerHandlers = (
               );
             }
 
-            return { did: matched, host: undefined, onlyDirectory: true };
+            return {
+              did: matched,
+              host: undefined,
+              onlyDirectory: matched !== templated,
+            };
           }
 
           if (name.includes(".")) {
@@ -341,8 +348,6 @@ export const issuerHandlers = (
               `No directory document matches ${name}.`
             );
           }
-
-          const templated = Option.getOrUndefined(templateDidIn(policy, name));
 
           if (templated === undefined) {
             throw failure(
