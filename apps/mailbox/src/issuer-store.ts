@@ -10,6 +10,7 @@ import {
   beginCompensation,
   claimDueTickets,
   directoryBootstrap,
+  directoryCutover,
   decodeProjection,
   finishTicket,
   observeName,
@@ -95,6 +96,7 @@ export interface IssuerTransaction {
     compensation: CompensationValue
   ) => TicketValue | undefined;
   readonly binding: (name: string) => Binding | undefined;
+  readonly issuedDid: (did: string) => boolean;
   readonly bind: (
     name: string,
     binding: Binding,
@@ -122,6 +124,17 @@ export interface IssuerTransaction {
 export class IssuerStore extends Context.Service<
   IssuerStore,
   {
+    readonly readPeer: (
+      did: string,
+      readCutover: boolean
+    ) => Effect.Effect<
+      {
+        readonly cutover: boolean;
+        readonly document: string | undefined;
+        readonly retirement: RetiredName | undefined;
+      },
+      XrpcFailure
+    >;
     readonly transaction: <A>(
       operation: (tx: IssuerTransaction) => A
     ) => Effect.Effect<A, XrpcFailure>;
@@ -388,6 +401,8 @@ export const issuerStore = (sql: Sql) => {
     enrolled: (host) =>
       [...sql.exec("SELECT did FROM hosts WHERE did=?", host)].length > 0,
     finishTicket: (ticket) => finishTicket(sql, ticket),
+    issuedDid: (did) =>
+      [...sql.exec("SELECT 1 FROM names WHERE did=?", did)].length > 0,
     names: (after, limit, filter = "active", match = "") =>
       Array.from(
         sql.exec(
@@ -488,7 +503,7 @@ export const issuerStore = (sql: Sql) => {
     retiredDid: (did) =>
       Array.from(
         sql.exec(
-          "SELECT name,did,retired_at AS retiredAt,successor,by,updated_at AS updatedAt FROM retired WHERE did=? LIMIT 1",
+          "SELECT name,did,retired_at AS retiredAt,successor,by,updated_at AS updatedAt FROM retired WHERE did=? ORDER BY retired_at DESC, name ASC LIMIT 1",
           did
         ),
         (row) => projectRetired(Schema.decodeUnknownSync(RetiredRow)(row))
@@ -563,6 +578,16 @@ export const issuerStore = (sql: Sql) => {
   return Layer.succeed(
     IssuerStore,
     IssuerStore.of({
+      readPeer: (did, readCutover) =>
+        storageOperation(() => {
+          const doc = transaction.authDocument(did);
+
+          return {
+            cutover: readCutover && directoryCutover(sql),
+            document: doc === undefined ? undefined : JSON.stringify(doc),
+            retirement: transaction.retiredDid(did),
+          };
+        }),
       transaction: (operation) =>
         storageOperation(() => sql.transaction(() => operation(transaction))),
     })

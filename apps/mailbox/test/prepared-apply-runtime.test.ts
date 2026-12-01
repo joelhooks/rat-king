@@ -5,10 +5,12 @@ import * as Provider from "alchemy/Provider";
 import {
   Config,
   ConfigProvider,
+  Console,
   Effect,
   FileSystem,
   Layer,
   Path,
+  Predicate,
   Redacted,
   Result,
   Schema,
@@ -40,6 +42,7 @@ import { readCommand } from "../../../stacks/nest/ship-process.ts";
 import {
   FleetError,
   preparedStageProvider,
+  StageConfig,
 } from "../../../stacks/nest/stage-config.ts";
 import type { StageConfigValue } from "../../../stacks/nest/stage-config.ts";
 
@@ -562,13 +565,35 @@ printf '%s\\n' '${JSON.stringify({ ok: true, result: { check_runs: [], sha: push
     }).pipe(Effect.provide(NodeServices.layer))
 );
 
-it.effect(
-  "a prepared worker refuses runtime drift before arming deployment or recovery",
-  () =>
+it.effect.each(["set", "unset", "drift"] as const)(
+  "prepared ship with a %s stage path deploys only current runtime and exits its loop",
+  (scenario) =>
     Effect.gen(function* refuseChangedStage() {
       const fs = yield* FileSystem.FileSystem;
       const root = yield* fs.makeTempDirectoryScoped();
-      const config = testShipStage(root);
+      const fixtureConfig = testShipStage(root);
+
+      const config = {
+        ...fixtureConfig,
+        runtime: {
+          ...fixtureConfig.runtime,
+          RAT_KING_NAME_STATE_VIEWS: "projected",
+        },
+      };
+
+      const logs: unknown[][] = [];
+
+      const capture = (...args: unknown[]) => {
+        logs.push(args);
+      };
+
+      const testConsole = {};
+
+      const console = Object.assign(testConsole, yield* Console.Console, {
+        error: capture,
+        log: capture,
+      });
+
       const stageFile = `${root}/stage.json`;
       const checkpoint = `${root}/checkpoint`;
       const previous = "b".repeat(40);
@@ -576,6 +601,17 @@ it.effect(
 
       yield* fs.writeFileString(checkpoint, saved);
       yield* fs.writeFileString(stageFile, JSON.stringify(config));
+
+      let attempts = 0;
+      let selections = 0;
+
+      const changeRuntime = fs.writeFileString(
+        stageFile,
+        JSON.stringify({
+          ...config,
+          runtime: { ...config.runtime, RAT_KING_NAME_STATE_VIEWS: "names" },
+        })
+      );
 
       const worker = shipCommand(
         config,
@@ -587,7 +623,7 @@ it.effect(
           `${root}/helper`,
         ],
         {
-          drifted: Effect.succeed(false),
+          drifted: Effect.sync(() => attempts > 0),
           evidence: {
             artifact: () =>
               Effect.succeed({
@@ -602,8 +638,34 @@ it.effect(
             eligible: Effect.succeed(new Set([sha])),
             fence: () => Effect.succeed(true),
             firstParent: () => Effect.succeed(previous),
-            head: Effect.succeed(sha),
+            head: Effect.gen(function* selectedHead() {
+              selections += 1;
+
+              if (scenario === "drift") {
+                yield* changeRuntime.pipe(Effect.orDie);
+              }
+
+              return sha;
+            }),
           },
+          execute: (_command, _args, _cwd, env) =>
+            Effect.gen(function* applyFixture() {
+              attempts += 1;
+
+              const file =
+                env?.RAT_KING_STAGE_CONFIG ??
+                (yield* Effect.die("Missing attempt stage config"));
+
+              const payload = yield* Schema.decodeEffect(
+                Schema.fromJsonString(StageConfig)
+              )(yield* fs.readFileString(file));
+
+              expect(payload.runtime.RAT_KING_NAME_STATE_VIEWS).toBe(
+                "projected"
+              );
+
+              return { code: 0, output: "", stderrTail: undefined };
+            }).pipe(Effect.orDie),
           workspace: () => Effect.void,
         }
       ).pipe(
@@ -612,40 +674,50 @@ it.effect(
             Layer.provide(
               ConfigProvider.layer(
                 ConfigProvider.fromUnknown({
-                  RAT_KING_STAGE_CONFIG: stageFile,
+                  RAT_KING_STAGE_CONFIG:
+                    scenario === "unset" ? undefined : stageFile,
                 })
               )
             )
           )
-        )
+        ),
+        Effect.provideService(Console.Console, console)
       );
 
-      yield* fs.writeFileString(
-        stageFile,
+      yield* worker.pipe(Effect.timeout("10 seconds"));
+
+      const drifted = scenario === "drift";
+
+      const errors = logs
+        .flat()
+        .filter(Predicate.isString)
+        .filter((line) => line.startsWith("StageRuntimeDrift:"));
+
+      expect(errors).toEqual(
+        drifted
+          ? ["StageRuntimeDrift: stage runtime changed; needs legacy ship"]
+          : []
+      );
+      expect(logs.at(-1)).toEqual([
         JSON.stringify({
-          ...config,
-          runtime: {
-            ...config.runtime,
-            RAT_KING_NAME_STATE_VIEWS: "projected",
-          },
-        })
-      );
-
-      const refusal = yield* worker.pipe(Effect.flip);
-
-      expect(Schema.is(FleetError)(refusal) && refusal.reason).toBe(
-        "StageRuntimeDrift: stage runtime changed; needs legacy ship"
-      );
+          runner: `${drifted ? "stage runtime changed" : "code changed"}; exiting for launchd restart`,
+        }),
+      ]);
+      expect(attempts).toBe(drifted ? 0 : 1);
+      expect(selections).toBe(1);
 
       const current = yield* Schema.decodeEffect(
         Schema.fromJsonString(ShipCheckpoint)
       )(yield* fs.readFileString(checkpoint));
 
-      expect(current).toMatchObject({ failed: "", successful: previous });
+      expect(current).toMatchObject({
+        failed: "",
+        successful: drifted ? previous : sha,
+      });
       expect(
         (yield* fs.readDirectory(`${root}/releases`)).some((name) =>
           name.startsWith("attempt-")
         )
-      ).toBe(false);
+      ).toBe(!drifted);
     }).pipe(Effect.provide(NodeServices.layer))
 );

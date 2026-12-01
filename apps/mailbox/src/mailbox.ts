@@ -377,11 +377,19 @@ export const mailboxHandlers = (policy: MailboxPolicy) =>
             return yield* Effect.fail(failure("UnsupportedEnvelope"));
           }
 
-          yield* resolver.resolve(
-            envelope.aad.recipientDid,
-            envelope.aad.recipientKeyId,
-            "keyAgreement"
-          );
+          yield* resolver
+            .resolve(
+              envelope.aad.recipientDid,
+              envelope.aad.recipientKeyId,
+              "keyAgreement"
+            )
+            .pipe(
+              Effect.tapError(() =>
+                store.transaction((tx) => {
+                  refuseRetired(tx);
+                })
+              )
+            );
 
           let signed: Defs.SigningPayloadValue | undefined;
 

@@ -40,6 +40,10 @@ export const projectionTables = (sql: Sql) => {
 
 export type DirectoryMode = "bootstrap" | "degraded" | "projected";
 
+export const directoryCutover = (sql: Sql) =>
+  [...sql.exec("SELECT singleton FROM directory_cutover WHERE singleton=1")]
+    .length > 0;
+
 export const directoryBootstrap = (sql: Sql, mode: DirectoryMode) => {
   if (mode === "projected") {
     sql.exec("INSERT OR IGNORE INTO directory_cutover VALUES (1)");
@@ -49,11 +53,7 @@ export const directoryBootstrap = (sql: Sql, mode: DirectoryMode) => {
     return false;
   }
 
-  const [cutover] = sql.exec(
-    "SELECT singleton FROM directory_cutover WHERE singleton=1"
-  );
-
-  return cutover === undefined;
+  return !directoryCutover(sql);
 };
 
 export const decodeProjection = Schema.decodeUnknownSync(StateRow);

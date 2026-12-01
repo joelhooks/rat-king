@@ -23,6 +23,15 @@ export declare const Output: Schema.StructWithRest<Schema.Struct<{
             }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>;
         }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>>;
     }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>;
+    readonly retired: Schema.optionalKey<Schema.StructWithRest<Schema.Struct<{
+        readonly by: Schema.brand<Schema.String, "Lexicon:did">;
+        readonly did: Schema.brand<Schema.String, "Lexicon:did">;
+        readonly name: Schema.String;
+        readonly observedAt: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:datetime">>;
+        readonly retiredAt: Schema.brand<Schema.String, "Lexicon:datetime">;
+        readonly successor: Schema.optionalKey<Schema.String>;
+        readonly updatedAt: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:datetime">>;
+    }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>>;
 }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>;
 export type OutputValue = typeof Output.Type;
 export declare const ParamsFromQuery: Schema.compose<Schema.StructWithRest<Schema.Struct<{
@@ -43,7 +52,7 @@ export declare const ErrorBody: Schema.StructWithRest<Schema.Struct<{
     readonly message: Schema.optionalKey<Schema.String>;
 }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>;
 export type ErrorBodyValue = typeof ErrorBody.Type;
-export declare const KnownErrors: readonly ["AuthRequired", "Forbidden", "DocumentNotFound", "NotRegistered", "Retired", "MailboxUnavailable"];
+export declare const KnownErrors: readonly ["AuthRequired", "Forbidden", "DocumentNotFound", "NotRegistered", "MailboxUnavailable"];
 export type KnownError = (typeof KnownErrors)[number];
 export declare const isKnownError: (value: string) => value is KnownError;
 export declare const Method: {
@@ -73,6 +82,15 @@ export declare const Method: {
                 }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>;
             }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>>;
         }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>;
+        readonly retired: Schema.optionalKey<Schema.StructWithRest<Schema.Struct<{
+            readonly by: Schema.brand<Schema.String, "Lexicon:did">;
+            readonly did: Schema.brand<Schema.String, "Lexicon:did">;
+            readonly name: Schema.String;
+            readonly observedAt: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:datetime">>;
+            readonly retiredAt: Schema.brand<Schema.String, "Lexicon:datetime">;
+            readonly successor: Schema.optionalKey<Schema.String>;
+            readonly updatedAt: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:datetime">>;
+        }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>>;
     }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>;
     readonly outputEncoding: "application/json";
     readonly params: Schema.StructWithRest<Schema.Struct<{

@@ -35,7 +35,7 @@ const worker :Workerd.Worker = (
 );`;
 
 it.effect(
-  "workerd retires a backfilled DID and refuses named and direct lookup with its successor",
+  "workerd tickets retire and restore a backfill-only DID; sends refuse while keys stay readable",
   () =>
     Effect.gen(function* exerciseWorker() {
       const fs = yield* FileSystem.FileSystem;

@@ -410,7 +410,8 @@ export const checkRecipientRegistration = Effect.fn(
 export const peerDocument = (
   env: PeerBindings,
   issuer: string,
-  did: string
+  did: string,
+  cached?: string
 ) => {
   const configured = configuredDocuments(env);
   const isConfigured = configured.some((candidate) => candidate.id === did);
@@ -418,17 +419,24 @@ export const peerDocument = (
   return lookupPeerDocument(
     {
       configured,
-      registered: (peer) =>
-        isConfigured
-          ? Effect.succeed(Option.getOrUndefined(Option.none<string>()))
-          : requireRegistration(env, peer).pipe(
-              Effect.andThen(
-                Effect.tryPromise({
-                  catch: () => failure("MailboxUnavailable", 503),
-                  try: () => env.MAILBOX.getByName(peer).registeredDocument(),
-                })
-              )
-            ),
+      registered: Effect.fn("Directory.peerRegistration")(
+        function* peerRegistration(peer) {
+          if (isConfigured) {
+            return Option.getOrUndefined(Option.none<string>());
+          }
+
+          if (cached !== undefined) {
+            return cached;
+          }
+
+          yield* requireRegistration(env, peer);
+
+          return yield* Effect.tryPromise({
+            catch: () => failure("MailboxUnavailable", 503),
+            try: () => env.MAILBOX.getByName(peer).registeredDocument(),
+          });
+        }
+      ),
     },
     issuer,
     did

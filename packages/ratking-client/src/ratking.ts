@@ -2354,7 +2354,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         serviceDid: settings.serviceDid,
       });
 
-      return yield* client.refresh(did);
+      return yield* client.refresh(did, "send");
     }).pipe(
       Effect.scoped,
       Effect.provideService(HttpClient.HttpClient, http),
@@ -2566,14 +2566,14 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       return { did, document: document.success, name: row };
     }
 
+    if (document.failure.error === "Retired") {
+      return yield* refused("Retired")(document.failure.reason);
+    }
+
     if (Option.isSome(standing)) {
       const now = yield* Clock.currentTimeMillis;
 
       return yield* lookupFault(row, standing.value, document.failure, now);
-    }
-
-    if (document.failure.error === "Retired") {
-      return yield* refused("Retired")(document.failure.reason);
     }
 
     if (notRegistered(document.failure)) {

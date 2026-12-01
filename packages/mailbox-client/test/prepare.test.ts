@@ -20,6 +20,63 @@ import { prepare, ownIdentity, SendOutcomes } from "../src/prepare.ts";
 import { document, identity } from "./identity.ts";
 
 it.effect.prop(
+  "refresh retains a retired peer's keys for reads but refuses send with the successor",
+  [Schema.Boolean],
+  ([retired]) =>
+    Effect.gen(function* readOldPeer() {
+      const sender = yield* identity("did:web:sender.invalid");
+      const oldPeer = yield* identity("did:web:retired.invalid");
+      const remote = yield* document(oldPeer);
+      const successor = "current-desk.muster";
+
+      const response = retired
+        ? {
+            document: remote,
+            retired: {
+              by: sender.did,
+              did: oldPeer.did,
+              name: "old-desk.muster",
+              retiredAt: "2026-01-01T00:00:00.000Z",
+              successor,
+            },
+          }
+        : { document: remote };
+
+      const http = HttpClient.make((request) =>
+        Effect.succeed(
+          HttpClientResponse.fromWeb(request, Response.json(response))
+        )
+      );
+
+      const client = yield* prepare({
+        endpoint: "https://mailbox.invalid",
+        own: yield* ownIdentity(sender),
+        peers: [],
+        serviceDid: "did:web:service.invalid",
+      }).pipe(Effect.provideService(HttpClient.HttpClient, http));
+
+      expect(yield* client.refresh(oldPeer.did)).toEqual(remote);
+
+      const send = yield* client
+        .refresh(oldPeer.did, "send")
+        .pipe(Effect.result);
+
+      if (retired) {
+        expect(send).toMatchObject({
+          failure: { error: "Retired", status: 410 },
+        });
+
+        if (Result.isFailure(send)) {
+          expect(send.failure.reason).toContain(successor);
+        }
+      } else {
+        expect(send).toMatchObject({ success: remote });
+      }
+    }).pipe(Effect.scoped),
+  { arbitrary: { runs: 6 } }
+);
+
+it.effect.prop(
   "CC failure cannot change primary; uncertain retry preserves ciphertext and receipt",
   [Arbitrary.schema(Schema.Literals([200, 409, 503]))],
   ([status]) =>

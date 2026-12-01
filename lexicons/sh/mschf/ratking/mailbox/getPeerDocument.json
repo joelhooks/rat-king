@@ -17,7 +17,8 @@
           "required": ["document"],
           "properties": {
             "directory": { "type": "string", "enum": ["projected", "degraded", "bootstrap"] },
-            "document": { "type": "ref", "ref": "sh.mschf.ratking.defs#didDocument" }
+            "document": { "type": "ref", "ref": "sh.mschf.ratking.defs#didDocument" },
+            "retired": { "type": "ref", "ref": "sh.mschf.ratking.identity.retireName#retirement" }
           }
         }
       },
@@ -26,7 +27,6 @@
         { "name": "Forbidden" },
         { "name": "DocumentNotFound" },
         { "name": "NotRegistered" },
-        { "name": "Retired" },
         { "name": "MailboxUnavailable" }
       ]
     }

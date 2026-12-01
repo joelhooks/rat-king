@@ -97,7 +97,7 @@ it.live.prop(
 
 it.live.prop(
   "both unknown-recipient routes suggest nearby reserved names, roles and live desks",
-  [Schema.Literals(["reserved", "role", "desk"]), Schema.Boolean],
+  [Schema.Literals(["reserved", "role", "desk", "far"]), Schema.Boolean],
   ([kind, admission]) =>
     Effect.gen(function* typo() {
       const state = yield* FileSystem.FileSystem.use((fs) =>
@@ -106,6 +106,7 @@ it.live.prop(
 
       const examples = {
         desk: ["project/deks", "project/desk"],
+        far: ["zzzzzzzzzzzzzzzz", null],
         reserved: ["switchbaord", "switchboard"],
         role: ["build-reviwe", "build-review"],
       } as const;
@@ -166,7 +167,13 @@ it.live.prop(
         const refusal = yield* ratking.send(wrong, "hello").pipe(Effect.flip);
 
         expect(refusal.code).toBe("UnknownName");
-        expect(refusal.reason).toContain(`did you mean ${right}?`);
+
+        if (right === null) {
+          expect(refusal.reason).not.toContain("did you mean");
+        } else {
+          expect(refusal.reason).toContain(`did you mean ${right}?`);
+        }
+
         expect(fake.requests).toHaveLength(admission ? 1 : 0);
       }).pipe(
         Effect.provide(
@@ -179,4 +186,69 @@ it.live.prop(
       );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 30 }, timeout: 120_000 }
+);
+
+it.live.prop(
+  "both legacy 410 and retirement metadata refuse a send without queuing and name the successor",
+  [Schema.Boolean],
+  ([legacy]) =>
+    Effect.gen(function* retiredPeer() {
+      const state = yield* FileSystem.FileSystem.use((fs) =>
+        fs.makeTempDirectoryScoped()
+      );
+
+      const did = "did:web:former-desk.agents.example.invalid";
+      const successor = "current-desk";
+
+      const fake = fakeMailbox("accept", [], {
+        lookup: legacy
+          ? {
+              body: {
+                error: "Retired",
+                message: `current row is ${successor}`,
+              },
+              status: 410,
+            }
+          : {
+              body: {
+                document: yield* Schema.decodeUnknownEffect(Schema.Json)(
+                  yield* document(yield* identity(did))
+                ),
+                retired: {
+                  by: "did:web:operator.example.invalid",
+                  did,
+                  name: "former-desk",
+                  retiredAt: "2026-01-01T00:00:00.000Z",
+                  successor,
+                },
+              },
+              status: 200,
+            },
+        missing: did,
+      });
+
+      yield* Effect.gen(function* proof() {
+        const ratking = yield* RatKing;
+
+        yield* ratking.run(
+          {
+            alive: () => false,
+            env: Option.some("tester"),
+            pane: Option.none(),
+            pid: 1,
+            session: "test-session",
+          },
+          () => Effect.void
+        );
+
+        const refusal = yield* ratking
+          .send("former-desk", "hello")
+          .pipe(Effect.flip);
+
+        expect(refusal.code).toBe("Retired");
+        expect(refusal.reason).toContain(successor);
+        expect(fake.requests).toHaveLength(0);
+      }).pipe(Effect.provide(harness(state, fake.http, [])));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 8 } }
 );

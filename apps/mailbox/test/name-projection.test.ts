@@ -62,7 +62,9 @@ const Commands = Schema.Array(
   })
 ).check(Schema.isMaxLength(36));
 
-const fixture = Effect.gen(function* fixture() {
+const makeFixture = Effect.fn("Projection.fixture")(function* fixture(
+  directoryOnly: boolean
+) {
   const cell = yield* testStoreFor(did);
   const index = yield* testStoreFor("did:web:issuer.example.invalid");
   const layer = issuerStore(index.sql);
@@ -77,11 +79,20 @@ const fixture = Effect.gen(function* fixture() {
 
   const apply = (ticket: TicketValue) =>
     store.standingTransaction(1000, (tx, stage) =>
-      applyNameTicket(cell.sql, tx, ticket, [{ id: did }], 1000, stage)
+      applyNameTicket(
+        cell.sql,
+        tx,
+        ticket,
+        directoryOnly ? [] : [{ id: did }],
+        1000,
+        stage
+      )
     );
 
   return { apply, cell, current, index, issuer, layer, leases };
 });
+
+const fixture = makeFixture(false);
 
 interface Model {
   lease?: RuntimeLease.MainValue | undefined;
@@ -399,16 +410,24 @@ it.effect.prop(
 it.effect.prop(
   "a lost source or successor answer leaves guarded retire due; compensation survives loss and never overwrites a newer revision",
   {
+    directoryOnly: Schema.Boolean,
     firstLoss: Schema.Literals(["source", "successor"]),
     previouslyRetired: Schema.Boolean,
     race: Schema.Boolean,
     successor: Schema.Literals(["missing", "retired", "valid"]),
     undoLoss: Schema.Boolean,
   },
-  ({ firstLoss, previouslyRetired, undoLoss, race, successor }) =>
+  ({
+    directoryOnly,
+    firstLoss,
+    previouslyRetired,
+    undoLoss,
+    race,
+    successor,
+  }) =>
     Effect.gen(function* retryGuardedRetirement() {
       yield* TestClock.setTime(1000);
-      const real = yield* fixture;
+      const real = yield* makeFixture(directoryOnly);
 
       const previous = previouslyRetired
         ? { ...retirement, successor: "previous" }
@@ -417,7 +436,8 @@ it.effect.prop(
       if (previous !== null) {
         yield* real.apply({
           command: NameCommand.cases.Retire.make({
-            holderMayRetire: true,
+            directoryOnly,
+            holderMayRetire: !directoryOnly,
             retirement: previous,
           }),
           did,
@@ -507,7 +527,8 @@ it.effect.prop(
         cells,
         did,
         NameCommand.cases.Retire.make({
-          holderMayRetire: true,
+          directoryOnly,
+          holderMayRetire: !directoryOnly,
           retirement: guardedRetirement,
         }),
         before.version,

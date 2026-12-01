@@ -2,13 +2,22 @@ import * as ListNames from "@rat-king/lexicon/identity.listNames";
 import * as ListRetired from "@rat-king/lexicon/identity.listRetired";
 import * as Resolve from "@rat-king/lexicon/identity.resolveRecipient";
 import * as Retire from "@rat-king/lexicon/identity.retireName";
+import * as SetSuccessor from "@rat-king/lexicon/identity.setSuccessor";
+import * as Unretire from "@rat-king/lexicon/identity.unretireName";
 import * as Peer from "@rat-king/lexicon/mailbox.getPeerDocument";
-import { Clock, Effect, Equal, Schema } from "effect";
+import * as Send from "@rat-king/lexicon/mailbox.send";
+import * as Lease from "@rat-king/lexicon/runtime.lease";
+import { Clock, DateTime, Effect, Equal, Schema } from "effect";
 import { uuidV4Unsafe } from "effect/crypto/SecureRandom";
 import { constant, flow } from "effect/Function";
+import { HttpClient } from "effect/http";
 
 import { serviceToken } from "../../../../packages/mailbox-client/src/auth.ts";
 import { importSigning } from "../../../../packages/mailbox-client/src/identity.ts";
+import {
+  ownIdentity,
+  prepare,
+} from "../../../../packages/mailbox-client/src/prepare.ts";
 import {
   document,
   identity,
@@ -44,24 +53,24 @@ export default {
 
       const operator = yield* identity("did:web:operator.example.invalid");
 
-      const subject = yield* identity(
-        "did:web:former-owner.agents.example.invalid"
-      );
+      const name = "proxy-owner.muster";
+      const next = "fitness-owner.muster";
+      const alternate = "alternate-owner.muster";
+
+      const subject = yield* identity(`did:web:${name}.agents.example.invalid`);
 
       const successor = yield* identity(
-        "did:web:current-desk.agents.example.invalid"
+        `did:web:${next}.agents.example.invalid`
+      );
+
+      const other = yield* identity(
+        `did:web:${alternate}.agents.example.invalid`
       );
 
       const subjectDocument = yield* document(subject);
       const successorDocument = yield* document(successor);
 
-      const signedEnv = {
-        ...env,
-        DID_DOCUMENTS: JSON.stringify([
-          yield* document(operator),
-          subjectDocument,
-        ]),
-      };
+      const operatorDocument = yield* document(operator);
 
       const call = Effect.fn("Fixture.call")(function* call(
         nsid: string,
@@ -69,7 +78,7 @@ export default {
           readonly query?: URLSearchParams;
           readonly input?: Schema.Json;
           readonly self?: boolean;
-          readonly views?: "projected";
+          readonly views?: "projected" | "names" | "names,retired,snapshot";
         } = {}
       ) {
         const caller = options.self === true ? subject : operator;
@@ -103,10 +112,18 @@ export default {
             : { body: JSON.stringify(options.input), headers, method: "POST" }
         );
 
-        const workerEnv =
-          options.views === undefined
-            ? signedEnv
-            : { ...signedEnv, NAME_STATE_VIEWS: options.views };
+        const workerEnv = {
+          ...env,
+          DID_DOCUMENTS: JSON.stringify(
+            options.self === true
+              ? [operatorDocument, subjectDocument]
+              : [operatorDocument]
+          ),
+        };
+
+        if (options.views !== undefined) {
+          Object.assign(workerEnv, { NAME_STATE_VIEWS: options.views });
+        }
 
         const response = yield* Effect.promise(
           constant(worker.fetch(request, workerEnv))
@@ -132,28 +149,52 @@ export default {
         "backfilled"
       );
 
-      const target = env.MAILBOX.getByName(successor.did);
-
-      yield* requireEqual(
-        yield* Effect.promise(
-          constant(target.storeDocument(JSON.stringify(successorDocument)))
-        ),
-        "stored"
+      yield* Effect.promise(
+        constant(
+          issuer.cacheDirectoryDocument(JSON.stringify(operatorDocument))
+        )
       );
+
+      for (const target of [
+        operatorDocument,
+        successorDocument,
+        yield* document(other),
+      ]) {
+        const mailbox = env.MAILBOX.getByName(target.id);
+
+        yield* requireEqual(
+          yield* Effect.promise(
+            constant(mailbox.storeDocument(JSON.stringify(target)))
+          ),
+          "stored"
+        );
+      }
 
       const query = new URLSearchParams({ did: subject.did });
       const bootstrap = yield* call(Peer.Method.nsid, { query });
 
-      const projected = yield* call(Peer.Method.nsid, {
+      const literal = yield* call(Peer.Method.nsid, {
         query,
         views: "projected",
       });
+
+      const partial = yield* call(Peer.Method.nsid, { query, views: "names" });
+
+      const stillBootstrap = yield* call(Peer.Method.nsid, { query });
+      const views = "names,retired,snapshot";
+
+      yield* requireEqual(
+        (yield* call(ListNames.Method.nsid, { views })).status,
+        200
+      );
 
       const degraded = yield* call(Peer.Method.nsid, { query });
 
       for (const [response, mode] of [
         [bootstrap, "bootstrap"],
-        [projected, "projected"],
+        [literal, "degraded"],
+        [partial, "projected"],
+        [stillBootstrap, "bootstrap"],
         [degraded, "degraded"],
       ] as const) {
         yield* requireEqual(response.status, 200);
@@ -165,18 +206,60 @@ export default {
         yield* requireEqual(peer.directory ?? null, mode);
       }
 
-      const input = { name: "former-owner", successor: "current-desk" };
+      const input = { name, successor: next };
 
+      const selfRetire = yield* call(Retire.Method.nsid, { input, self: true });
+      yield* requireEqual(selfRetire, {
+        body: { error: "Forbidden", message: "Forbidden" },
+        status: 403,
+      });
+
+      const cell = env.MAILBOX.getByName(subject.did);
+
+      const expiresAt = DateTime.formatIso(
+        DateTime.makeUnsafe((yield* Clock.currentTimeMillis) + 120_000)
+      );
+
+      const leaseJson = yield* Effect.promise(
+        constant(
+          cell.acquireLease(
+            JSON.stringify({
+              did: subject.did,
+              expiresAt,
+              harness: {
+                $type: "sh.mschf.ratking.runtime.lease#pi",
+                sessionId: "fixture",
+              },
+            })
+          )
+        )
+      );
+
+      const { leaseId, generation } = yield* Schema.decodeUnknownEffect(
+        Schema.fromJsonString(Lease.Main)
+      )(leaseJson);
+
+      const held = yield* call(Retire.Method.nsid, { input });
+      yield* requireEqual(held.status, 409);
       yield* requireEqual(
-        (yield* call(Retire.Method.nsid, { input, self: true })).status,
-        403
+        yield* Schema.decodeUnknownEffect(
+          Schema.Struct({ error: Schema.String })
+        )(held.body),
+        { error: "LeaseLive" }
+      );
+      yield* Effect.promise(
+        constant(
+          cell.releaseLease(
+            JSON.stringify({ did: subject.did, generation, leaseId })
+          )
+        )
       );
 
       const retired = yield* call(Retire.Method.nsid, { input });
       yield* requireEqual(retired.status, 200);
       yield* requireEqual(yield* call(Retire.Method.nsid, { input }), retired);
 
-      const list = yield* call(ListNames.Method.nsid);
+      const list = yield* call(ListNames.Method.nsid, { views });
       yield* requireEqual(list.status, 200);
 
       const names = yield* Schema.decodeUnknownEffect(ListNames.Output)(
@@ -184,13 +267,11 @@ export default {
       );
 
       yield* requireEqual(
-        names.names.some(({ name }) => name === input.name),
+        names.names.some((row) => row.name === input.name),
         false
       );
 
-      const index = yield* call(ListRetired.Method.nsid, {
-        views: "projected",
-      });
+      const index = yield* call(ListRetired.Method.nsid, { views });
 
       yield* requireEqual(index.status, 200);
 
@@ -199,15 +280,42 @@ export default {
       );
 
       yield* requireEqual(
-        listed.retired.map(({ did, name, successor: next }) => [
-          did,
-          name,
-          next ?? null,
-        ]),
+        listed.retired.map((row) => [row.did, row.name, row.successor ?? null]),
         [[subject.did, input.name, input.successor]]
       );
 
       const peer = yield* call(Peer.Method.nsid, { query });
+      yield* requireEqual(peer.status, 200);
+
+      const peerDocument = yield* Schema.decodeUnknownEffect(Peer.Output)(
+        peer.body
+      );
+
+      yield* requireEqual(peerDocument.document.id, subject.did);
+      yield* requireEqual(peerDocument.retired?.successor ?? null, next);
+
+      const sender = yield* prepare({
+        endpoint: "https://mail.example.invalid",
+        own: yield* ownIdentity(operator),
+        peers: [subjectDocument],
+        serviceDid: env.SERVICE_DID,
+      }).pipe(
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.make(() => Effect.die("fixture must never dial HTTP"))
+        )
+      );
+
+      const envelope = yield* sender.seal(subject.did, "after retirement");
+
+      const send = yield* call(Send.Method.nsid, {
+        input: yield* Schema.encodeUnknownEffect(Send.Input)({
+          envelope,
+          wakeReason: "to",
+          woke: false,
+        }),
+        views,
+      });
 
       const resolved = yield* call(Resolve.Method.nsid, {
         query: new URLSearchParams({ name: input.name }),
@@ -218,7 +326,7 @@ export default {
         message: Schema.String,
       });
 
-      for (const result of [peer, resolved]) {
+      for (const result of [send, resolved]) {
         const refusal = yield* Schema.decodeUnknownEffect(Refusal)(result.body);
 
         yield* requireEqual(result.status, 410);
@@ -226,8 +334,55 @@ export default {
         yield* requireEqual(refusal.message.includes(input.successor), true);
       }
 
+      const replaced = yield* call(Retire.Method.nsid, {
+        input: { name, successor: alternate },
+      });
+
+      yield* requireEqual(replaced.status, 200);
+      yield* requireEqual(
+        (yield* Schema.decodeUnknownEffect(Retire.Output)(replaced.body))
+          .successor ?? null,
+        alternate
+      );
+
+      const repointed = yield* call(SetSuccessor.Method.nsid, { input });
+      yield* requireEqual(repointed.status, 200);
+      yield* requireEqual(
+        (yield* Schema.decodeUnknownEffect(SetSuccessor.Output)(repointed.body))
+          .successor ?? null,
+        next
+      );
+
+      const closed = yield* call(Retire.Method.nsid, { input: { name } });
+      yield* requireEqual(closed.status, 200);
+      yield* requireEqual(
+        (yield* Schema.decodeUnknownEffect(Retire.Output)(closed.body))
+          .successor ?? null,
+        null
+      );
+
+      const undo = yield* call(Unretire.Method.nsid, { input: { name } });
+      yield* requireEqual(undo.status, 200);
+      yield* requireEqual(
+        (yield* Schema.decodeUnknownEffect(Unretire.Output)(undo.body)).cleared,
+        true
+      );
+      yield* requireEqual(
+        (yield* Schema.decodeUnknownEffect(ListRetired.Output)(
+          (yield* call(ListRetired.Method.nsid, { views })).body
+        )).retired.length,
+        0
+      );
+      const restored = yield* call(Peer.Method.nsid, { query });
+      yield* requireEqual(restored.status, 200);
+      yield* requireEqual(
+        (yield* Schema.decodeUnknownEffect(Peer.Output)(restored.body))
+          .retired === undefined,
+        true
+      );
+
       return yield* Effect.void;
-    }),
+    }, Effect.scoped),
     Effect.runPromise
   ),
 };

@@ -1,6 +1,7 @@
 import { Effect, Schema } from "effect";
 
 import * as Defs from "./defs.ts";
+import * as IdentityRetireName from "./identity.retireName.ts";
 import * as Query from "./query.ts";
 import * as Runtime from "./runtime.ts";
 
@@ -30,6 +31,7 @@ export const Output = Schema.StructWithRest(
       )
     ),
     document: Defs.DidDocument,
+    retired: Schema.optionalKey(IdentityRetireName.Retirement),
   }),
   [Schema.Record(Schema.String, Runtime.Data)]
 );
@@ -68,7 +70,6 @@ export const KnownErrors = [
   "Forbidden",
   "DocumentNotFound",
   "NotRegistered",
-  "Retired",
   "MailboxUnavailable",
 ] as const;
 

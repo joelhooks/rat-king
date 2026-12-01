@@ -207,6 +207,9 @@ const output = <S extends Schema.Top>(schema: S, value: S["Encoded"]) =>
 
 const isName = Schema.is(AgentName);
 
+const isDirectoryName = (name: string) =>
+  (!name.includes("/") && isName(name.replace(".", "/"))) || isName(name);
+
 const reservedIn = (policy: IssuerPolicy, name: string) =>
   Option.exists(policy.config, (config) => config.reserved.includes(name));
 
@@ -235,13 +238,14 @@ export const issuerHandlers = (
         store.transaction(
           (tx) =>
             tx.binding(name) === undefined &&
+            !tx.issuedDid(did) &&
             (policy.staticDids.has(did) || tx.authDocument(did) !== undefined)
         );
 
       const subject = Effect.fn("Issuer.subject")(function* subject(
         name: string
       ) {
-        if (!isName(name)) {
+        if (!isDirectoryName(name)) {
           return yield* Effect.fail(failure("InvalidName"));
         }
 
@@ -277,6 +281,10 @@ export const issuerHandlers = (
         const { did, host } = found.value;
 
         const onlyDirectory = yield* directoryOnly(name, did);
+
+        if (!isName(name) && !onlyDirectory) {
+          return yield* failure("InvalidName");
+        }
 
         const hostMayManage =
           !policy.staticDids.has(did) && Option.contains(host, caller.did);
@@ -754,7 +762,7 @@ export const issuerHandlers = (
         }),
         resolveRecipient: Effect.fn("Issuer.resolveRecipient")(
           function* resolveRecipient(params) {
-            if (!isName(params.name)) {
+            if (!isDirectoryName(params.name)) {
               return yield* failure("InvalidName");
             }
 
@@ -782,7 +790,9 @@ export const issuerHandlers = (
 
           if (
             input.successor !== undefined &&
-            (!isName(input.successor) || input.successor === input.name)
+            (!isDirectoryName(input.successor) ||
+              nameDid("{agent}", input.successor) ===
+                nameDid("{agent}", input.name))
           ) {
             return yield* Effect.fail(
               failure("InvalidName", 400, "Invalid successor")
@@ -933,7 +943,11 @@ export const issuerHandlers = (
               );
             }
 
-            if (!isName(input.successor) || input.successor === input.name) {
+            if (
+              !isDirectoryName(input.successor) ||
+              nameDid("{agent}", input.successor) ===
+                nameDid("{agent}", input.name)
+            ) {
               return yield* failure("InvalidName", 400, "Invalid successor");
             }
 

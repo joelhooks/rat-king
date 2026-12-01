@@ -9,14 +9,26 @@ import * as ResolveRecipient from "@rat-king/lexicon/identity.resolveRecipient";
 import * as Retire from "@rat-king/lexicon/identity.retireName";
 import * as Unretire from "@rat-king/lexicon/identity.unretireName";
 import type { Request as XrpcRequest } from "@rat-king/lexicon/transport";
-import { Arbitrary, Effect, Layer, Option, Result, Schema } from "effect";
+import {
+  Arbitrary,
+  Effect,
+  Layer,
+  Option,
+  Predicate,
+  Result,
+  Schema,
+} from "effect";
+import { HttpClient, HttpClientResponse } from "effect/http";
 import * as fc from "fast-check";
 import { expect } from "vitest";
 
+import { identity } from "../../../packages/mailbox-client/test/identity.ts";
 import {
   AgentName as PiAgentName,
   didFor,
 } from "../../../packages/ratking-client/src/name.ts";
+import { retireName as retireFromCli } from "../cli/retire.ts";
+import { SecretStore } from "../cli/secrets.ts";
 import { Caller } from "../src/caller.ts";
 import { backfillDocumentJson } from "../src/directory-backfill.ts";
 import {
@@ -33,6 +45,7 @@ import {
   issuerRoute,
   NamedCell,
 } from "../src/issuer.ts";
+import { projectionViews } from "../src/list-names.ts";
 import { storeDocument } from "../src/mailbox.ts";
 import { MailboxStore } from "../src/store.ts";
 import { TestFailure } from "./celld.ts";
@@ -534,8 +547,8 @@ it.effect.prop(
   [Arbitrary.schema(Schema.Boolean)],
   ([configured]) =>
     Effect.gen(function* retireDirectoryDocument() {
-      const name = "old-owner";
-      const successor = "current-desk";
+      const name = "proxy-owner.muster";
+      const successor = "fitness-owner.muster";
       const did = nameDid(didTemplate, name);
       const successorDid = nameDid(didTemplate, successor);
       const db = yield* testStoreFor(did);
@@ -611,9 +624,58 @@ it.effect.prop(
 
       yield* setLeaseUntil(0);
 
+      const credential = yield* identity(operator);
+
+      const cli = HttpClient.make((request) =>
+        Effect.gen(function* retireUsingOperator() {
+          expect(request.headers.authorization).toMatch(/^Bearer /u);
+
+          if (!Predicate.isTagged(request.body, "Uint8Array")) {
+            return yield* Effect.die("Expected encoded retire request");
+          }
+
+          const input = yield* Schema.decodeEffect(
+            Schema.fromJsonString(Schema.Json)
+          )(new TextDecoder().decode(request.body.body));
+
+          const result = yield* route(operator, {
+            input,
+            method: "POST",
+            nsid: Retire.Method.nsid,
+            params: undefined,
+          });
+
+          return HttpClientResponse.fromWeb(
+            request,
+            new Response(result.body, { status: result.status })
+          );
+        }).pipe(Effect.orDie)
+      );
+
+      const fromCli = yield* retireFromCli(
+        {
+          endpoint: "https://mail.example.invalid",
+          operatorSecret: "fixture",
+          serviceDid: "did:web:mail.example.invalid",
+        },
+        name,
+        Option.some(successor)
+      ).pipe(
+        Effect.provideService(HttpClient.HttpClient, cli),
+        Effect.provide(
+          Layer.mock(SecretStore, {
+            lease: () => Effect.succeed(JSON.stringify(credential)),
+          })
+        )
+      );
+
       const first = yield* retire(operator);
       expect(first.status).toBe(200);
-      expect(yield* retire(operator)).toEqual(first);
+      expect(
+        yield* Schema.decodeEffect(Schema.fromJsonString(Retire.Output))(
+          first.body
+        )
+      ).toEqual(fromCli);
 
       const retired = yield* route(operator, {
         input: undefined,
@@ -639,4 +701,141 @@ it.effect.prop(
       expect(resolved.body).toContain(successor);
     }).pipe(Effect.scoped),
   { arbitrary: { runs: 5 } }
+);
+
+it.effect.prop(
+  "an issued DID never takes the directory-only path, including through its dotted spelling",
+  [Arbitrary.schema(AgentName), Schema.Boolean],
+  ([leaf, configured]) =>
+    Effect.gen(function* issuedName() {
+      const name = `fixture/${leaf.split("/").at(-1) ?? ""}`;
+      const alias = name.replace("/", ".");
+      const did = nameDid(didTemplate, name);
+      const { sql } = yield* testStoreFor(did);
+      const layer = issuerStore(sql);
+      const store = yield* IssuerStore.pipe(Effect.provide(layer));
+      const document = publicDocument(did, 0);
+
+      yield* store.transaction((tx) => {
+        tx.bind(
+          name,
+          { did, fingerprint: fingerprint(document), host: operator },
+          document
+        );
+      });
+
+      const retireIssued = (input: string) =>
+        issuerRoute({
+          input: { name: input },
+          method: "POST",
+          nsid: Retire.Method.nsid,
+          params: undefined,
+        });
+
+      const projectedNames = issuerRoute({
+        input: undefined,
+        method: "GET",
+        nsid: ListNames.Method.nsid,
+        params: {},
+      }).pipe(
+        Effect.flatMap(({ body }) =>
+          Schema.decodeEffect(Schema.fromJsonString(ListNames.Output))(body)
+        )
+      );
+
+      yield* Effect.gen(function* verifyClassification() {
+        expect((yield* projectedNames).names.map((row) => row.name)).toContain(
+          name
+        );
+        expect((yield* retireIssued(alias)).status).toBe(400);
+        expect((yield* retireIssued(name)).status).toBe(200);
+        expect(
+          (yield* projectedNames).names.map((row) => row.name)
+        ).not.toContain(name);
+      }).pipe(
+        Effect.provide(
+          issuerHandlers(
+            {
+              config: Option.some({ didTemplate, reserved: [] }),
+              operators: [operator],
+              staticDids: new Set(configured ? [did] : []),
+            },
+            projectionViews("names")
+          ).pipe(
+            Layer.provide(layer),
+            Layer.provide(Layer.mock(DocumentRegistry, {})),
+            Layer.provide(Layer.succeed(Caller, { did: operator })),
+            Layer.provide(
+              Layer.mock(NamedCell, {
+                presence: () => Effect.succeed({ exists: true }),
+                retire: (
+                  recipient,
+                  retirement,
+                  holder,
+                  _version,
+                  _successor,
+                  onlyDirectory
+                ) => {
+                  expect(onlyDirectory).toBe(false);
+                  expect(holder).toBe(false);
+
+                  return store.transaction((tx) => {
+                    tx.retire({ ...retirement, did: recipient });
+
+                    tx.observe({
+                      did: recipient,
+                      leaseExpiresAt: 0,
+                      leaseGeneration: 0,
+                      observedAt: retirement.retiredAt,
+                      retirement,
+                      version: 1,
+                    });
+
+                    return 1;
+                  });
+                },
+              })
+            )
+          )
+        )
+      );
+    }).pipe(Effect.scoped),
+  { arbitrary: { runs: 12 } }
+);
+
+it.effect.prop(
+  "retired DID metadata picks the newest tombstone regardless of insertion order",
+  [Schema.Boolean],
+  ([reverse]) =>
+    Effect.gen(function* newestRetirement() {
+      const did = "did:web:alias.example.invalid";
+      const { sql } = yield* testStoreFor(did);
+      const store = yield* IssuerStore.pipe(Effect.provide(issuerStore(sql)));
+
+      const older = {
+        by: operator,
+        did,
+        name: "first",
+        retiredAt: 1,
+        successor: "previous",
+      };
+
+      const newer = {
+        by: operator,
+        did,
+        name: "second",
+        retiredAt: 2,
+        successor: "current",
+      };
+
+      const result = yield* store.transaction((tx) => {
+        for (const row of reverse ? [newer, older] : [older, newer]) {
+          tx.retire(row);
+        }
+
+        return tx.retiredDid(did);
+      });
+
+      expect(result).toEqual(newer);
+    }).pipe(Effect.scoped)
 );

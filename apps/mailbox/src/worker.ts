@@ -78,7 +78,11 @@ import { issuerInstance } from "./issuer-object.ts";
 import { issuerMethods } from "./issuer.ts";
 import { jsonResponse } from "./json-response.ts";
 import { validLease } from "./lease.ts";
-import { directoryMode, isDirectoryMethod } from "./list-names.ts";
+import {
+  directoryMode,
+  isDirectoryMethod,
+  retiredOutput,
+} from "./list-names.ts";
 import {
   Caller,
   mailboxHandlers,
@@ -99,7 +103,6 @@ import {
   markRetired,
   presenceOf,
   repointRetirement,
-  retiredMessage,
   standingOf,
 } from "./retirement.ts";
 import { SenderFence } from "./sender-fence.ts";
@@ -1944,6 +1947,7 @@ const peerResponse = Effect.fn("Mailbox.peerResponse")(function* peerResponse(
     directory === undefined
       ? {
           directory: directoryMode(env.NAME_STATE_VIEWS),
+          document: undefined,
           retirement: undefined,
         }
       : yield* mailboxCall(() =>
@@ -1952,16 +1956,17 @@ const peerResponse = Effect.fn("Mailbox.peerResponse")(function* peerResponse(
             .directoryPeerState(params.did, env.NAME_STATE_VIEWS)
         );
 
+  const document = yield* peerDocument(env, issuer, params.did, state.document);
+
+  const value = { directory: state.directory, document };
+
   if (state.retirement !== undefined) {
-    return yield* failure("Retired", 410, retiredMessage(state.retirement));
+    Object.assign(value, { retired: retiredOutput(state.retirement) });
   }
 
-  const document = yield* peerDocument(env, issuer, params.did);
-
-  const output = yield* Schema.decodeUnknownEffect(Peer.Output)({
-    directory: state.directory,
-    document,
-  }).pipe(Effect.mapError(() => failure("MailboxUnavailable", 503)));
+  const output = yield* Schema.decodeUnknownEffect(Peer.Output)(value).pipe(
+    Effect.mapError(() => failure("MailboxUnavailable", 503))
+  );
 
   return Response.json(yield* Schema.encodeEffect(Peer.Output)(output));
 });

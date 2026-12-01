@@ -1,5 +1,6 @@
 import type { Path } from "effect";
 import {
+  Config,
   Console,
   Effect,
   Equal,
@@ -255,6 +256,7 @@ type Services =
   | HttpClient.HttpClient;
 
 interface PreparedCommandPorts {
+  readonly execute?: typeof execute;
   readonly evidence?: PreparedEvidence<Services>;
   readonly drifted?: Effect.Effect<boolean>;
   readonly page?: (text: string) => Effect.Effect<void, FleetError, Services>;
@@ -263,6 +265,22 @@ interface PreparedCommandPorts {
 
 const guardPreparedRuntime = Effect.fn("Ship.guardPreparedRuntime")(
   function* guardPreparedRuntime(config: StageConfigValue) {
+    const path = yield* Config.option(
+      Config.String("RAT_KING_STAGE_CONFIG")
+    ).pipe(
+      Effect.mapError(
+        () =>
+          new FleetError({
+            reason:
+              "StageRuntimeDrift: cannot read current stage; needs legacy ship",
+          })
+      )
+    );
+
+    if (Option.isNone(path)) {
+      return yield* Effect.void;
+    }
+
     const current = yield* loadStageConfig.pipe(
       Effect.mapError(
         () =>
@@ -273,11 +291,13 @@ const guardPreparedRuntime = Effect.fn("Ship.guardPreparedRuntime")(
       )
     );
 
-    return Equal.equals(config.runtime, current.runtime)
-      ? undefined
-      : yield* new FleetError({
-          reason: "StageRuntimeDrift: stage runtime changed; needs legacy ship",
-        });
+    if (!Equal.equals(config.runtime, current.runtime)) {
+      return yield* new FleetError({
+        reason: "StageRuntimeDrift: stage runtime changed; needs legacy ship",
+      });
+    }
+
+    return yield* Effect.void;
   }
 );
 
@@ -406,6 +426,17 @@ export const shipCommand = Effect.fn("Ship.command")(
       const backoff = preparedBackoff();
       const poll = yield* Ref.make(Math.max(300, ship.intervalSeconds));
       const compacted = yield* Ref.make(false);
+      const stageDrift = yield* Ref.make(Option.none<string>());
+
+      const currentRuntime = guardPreparedRuntime(config).pipe(
+        Effect.matchEffect({
+          onFailure: (error) =>
+            Ref.set(stageDrift, Option.some(error.reason)).pipe(
+              Effect.as(false)
+            ),
+          onSuccess: () => Effect.succeed(true),
+        })
+      );
 
       const ports: PreparedShipPorts<Services> = {
         ...shared,
@@ -426,7 +457,7 @@ export const shipCommand = Effect.fn("Ship.command")(
           yield* writePrivateJson(configPath, JSON.stringify(attempt.config));
           yield* fs.writeFile(artifact, bytes, { flag: "wx", mode: 0o600 });
 
-          const result = yield* execute(
+          const result = yield* (fixture.execute ?? execute)(
             process.execPath,
             [
               `${import.meta.dirname}/prepared-apply.ts`,
@@ -443,7 +474,7 @@ export const shipCommand = Effect.fn("Ship.command")(
         }, boundDeploy),
         select: (state, now) =>
           Effect.gen(function* selectAndRecord() {
-            if (yield* drifted) {
+            if ((yield* drifted) || !(yield* currentRuntime)) {
               return Option.none();
             }
 
@@ -534,15 +565,27 @@ export const shipCommand = Effect.fn("Ship.command")(
                 ),
               onSuccess: Effect.succeed,
             }),
-            Effect.tap((selection) =>
-              Option.isSome(selection)
-                ? guardPreparedRuntime(config)
-                : Effect.void
+            Effect.flatMap(
+              Effect.fn("Ship.confirmSelectedRuntime")(
+                function* confirmSelectedRuntime(selection) {
+                  if (Option.isNone(selection) || (yield* currentRuntime)) {
+                    return selection;
+                  }
+
+                  return Option.none();
+                }
+              )
             )
           ),
       };
 
-      return yield* shipLoop(ports, saved, Ref.get(poll), drifted);
+      return yield* shipLoop(
+        ports,
+        saved,
+        Ref.get(poll),
+        drifted,
+        Ref.get(stageDrift)
+      );
     }
 
     const ports: ShipPorts<Services> = {

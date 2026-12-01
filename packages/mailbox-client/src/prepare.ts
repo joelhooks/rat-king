@@ -538,7 +538,7 @@ export const prepare = Effect.fn("Mailbox.prepare")(function* prepare(
   });
 
   const refresh = Effect.fn("Mailbox.refresh")(
-    function* refresh(did: string) {
+    function* refresh(did: string, purpose: "read" | "send" = "read") {
       const params = yield* Schema.decodeUnknownEffect(Peer.Params)({
         did,
       }).pipe(Effect.mapError(clientError));
@@ -586,6 +586,16 @@ export const prepare = Effect.fn("Mailbox.prepare")(function* prepare(
           invalidPeer("Peer directory response has an invalid document")
         )
       );
+
+      if (purpose === "send" && output.retired !== undefined) {
+        const { name, retiredAt, successor } = output.retired;
+
+        return yield* new MailboxClientError({
+          error: "Retired",
+          reason: `${name} was retired at ${retiredAt}; ${successor === undefined ? "no successor" : `current row is ${successor}`}`,
+          status: 410,
+        });
+      }
 
       const peer = yield* Schema.decodeUnknownEffect(Document)(
         output.document

@@ -4718,46 +4718,92 @@ var layer = (config, resolverLayer = staticResolver(config.documents)) => Layer5
 );
 
 // packages/lexicon/src/mailbox.getPeerDocument.ts
-import { Effect as Effect30, Schema as Schema48 } from "effect";
-var Params17 = Schema48.StructWithRest(
+import { Effect as Effect30, Schema as Schema49 } from "effect";
+
+// packages/lexicon/src/identity.retireName.ts
+import { Schema as Schema48 } from "effect";
+var Retirement = Schema48.StructWithRest(
   Schema48.Struct({
+    by: lexString({ format: "did", type: "string" }).pipe(
+      Schema48.brand("Lexicon:did")
+    ),
     did: lexString({ format: "did", type: "string" }).pipe(
       Schema48.brand("Lexicon:did")
+    ),
+    name: lexString({ maxLength: 128, type: "string" }),
+    observedAt: Schema48.optionalKey(
+      lexString({ format: "datetime", type: "string" }).pipe(
+        Schema48.brand("Lexicon:datetime")
+      )
+    ),
+    retiredAt: lexString({ format: "datetime", type: "string" }).pipe(
+      Schema48.brand("Lexicon:datetime")
+    ),
+    successor: Schema48.optionalKey(
+      lexString({ maxLength: 128, type: "string" })
+    ),
+    updatedAt: Schema48.optionalKey(
+      lexString({
+        description: "When identity.setSuccessor last re-pointed the retirement.",
+        format: "datetime",
+        type: "string"
+      }).pipe(Schema48.brand("Lexicon:datetime"))
     )
   }),
   [Schema48.Record(Schema48.String, Data)]
 );
-var Input15 = Schema48.Undefined;
-var Output15 = Schema48.StructWithRest(
+var Params17 = Schema48.Undefined;
+var Input15 = Schema48.StructWithRest(
   Schema48.Struct({
-    directory: Schema48.optionalKey(
+    name: lexString({ maxLength: 128, type: "string" }),
+    successor: Schema48.optionalKey(
+      lexString({ maxLength: 128, type: "string" })
+    )
+  }),
+  [Schema48.Record(Schema48.String, Data)]
+);
+
+// packages/lexicon/src/mailbox.getPeerDocument.ts
+var Params18 = Schema49.StructWithRest(
+  Schema49.Struct({
+    did: lexString({ format: "did", type: "string" }).pipe(
+      Schema49.brand("Lexicon:did")
+    )
+  }),
+  [Schema49.Record(Schema49.String, Data)]
+);
+var Input16 = Schema49.Undefined;
+var Output15 = Schema49.StructWithRest(
+  Schema49.Struct({
+    directory: Schema49.optionalKey(
       lexString({
         enum: ["projected", "degraded", "bootstrap"],
         type: "string"
       }).pipe(
-        Schema48.decodeTo(Schema48.Literals(["projected", "degraded", "bootstrap"]))
+        Schema49.decodeTo(Schema49.Literals(["projected", "degraded", "bootstrap"]))
       )
     ),
-    document: DidDocument
+    document: DidDocument,
+    retired: Schema49.optionalKey(Retirement)
   }),
-  [Schema48.Record(Schema48.String, Data)]
+  [Schema49.Record(Schema49.String, Data)]
 );
-var ParamsFromQuery7 = Schema48.StructWithRest(
-  Schema48.Struct({ did: Schema48.String }),
-  [Schema48.Record(Schema48.String, Data)]
-).pipe(Schema48.decodeTo(Params17));
+var ParamsFromQuery7 = Schema49.StructWithRest(
+  Schema49.Struct({ did: Schema49.String }),
+  [Schema49.Record(Schema49.String, Data)]
+).pipe(Schema49.decodeTo(Params18));
 var encodeParams13 = Effect30.fn("lexicon.encodeParams")(
   function* encodeParams14(params) {
     return entries(
-      yield* Schema48.decodeUnknownEffect(Params2)(
-        yield* Schema48.encodeEffect(ParamsFromQuery7)(params)
+      yield* Schema49.decodeUnknownEffect(Params2)(
+        yield* Schema49.encodeEffect(ParamsFromQuery7)(params)
       )
     );
   }
 );
 var decodeParams13 = Effect30.fn("lexicon.decodeParams")(
   function* decodeParams14(entries2) {
-    return yield* Schema48.decodeUnknownEffect(ParamsFromQuery7)(
+    return yield* Schema49.decodeUnknownEffect(ParamsFromQuery7)(
       parameters(entries2)
     );
   }
@@ -4766,13 +4812,13 @@ var ErrorBody15 = XrpcErrorBody;
 var Method16 = {
   defaults: {},
   error: ErrorBody15,
-  input: Input15,
+  input: Input16,
   inputEncoding: "",
   method: "GET",
   nsid: "sh.mschf.ratking.mailbox.getPeerDocument",
   output: Output15,
   outputEncoding: "application/json",
-  params: Params17,
+  params: Params18,
   path: "/xrpc/sh.mschf.ratking.mailbox.getPeerDocument"
 };
 
@@ -4791,20 +4837,20 @@ import {
 } from "effect";
 
 // packages/lexicon/src/attention.receipt.ts
-import { Schema as Schema49 } from "effect";
-var Main9 = Schema49.StructWithRest(
-  Schema49.Struct({
-    $type: Schema49.Literal("sh.mschf.ratking.attention.receipt"),
+import { Schema as Schema50 } from "effect";
+var Main9 = Schema50.StructWithRest(
+  Schema50.Struct({
+    $type: Schema50.Literal("sh.mschf.ratking.attention.receipt"),
     operation: lexString({
       enum: ["putPreferences", "putStatus"],
       type: "string"
-    }).pipe(Schema49.decodeTo(Schema49.Literals(["putPreferences", "putStatus"]))),
-    seq: Schema49.Int.check(
-      Schema49.isGreaterThanOrEqualTo(1),
-      Schema49.isLessThanOrEqualTo(9007199254740991)
+    }).pipe(Schema50.decodeTo(Schema50.Literals(["putPreferences", "putStatus"]))),
+    seq: Schema50.Int.check(
+      Schema50.isGreaterThanOrEqualTo(1),
+      Schema50.isLessThanOrEqualTo(9007199254740991)
     )
   }),
-  [Schema49.Record(Schema49.String, Data)]
+  [Schema50.Record(Schema50.String, Data)]
 );
 
 // packages/mailbox-client/src/consume.ts
@@ -4817,7 +4863,7 @@ import {
   Option as Option5,
   Random,
   Schedule as Schedule3,
-  Schema as Schema51,
+  Schema as Schema52,
   Stream as Stream2
 } from "effect";
 import { createMachine, initialTransition, transition } from "xstate";
@@ -4851,8 +4897,8 @@ var handoffHistory = () => {
 };
 
 // packages/mailbox-client/src/retry-metrics.ts
-import { Match as Match2, Schema as Schema50 } from "effect";
-var RetryEvent = Schema50.Literals([
+import { Match as Match2, Schema as Schema51 } from "effect";
+var RetryEvent = Schema51.Literals([
   "acquireOk",
   "acquireLeaseHeld",
   "acquireMailboxUnavailable",
@@ -5250,10 +5296,10 @@ var consume = (mailbox, did, handler, options) => Effect31.scoped(
         (batch) => Effect31.forEach(
           batch.events,
           (event) => Effect31.gen(function* accept() {
-            if (Schema51.is(Main9)(event) && options.onAttentionReceipt !== void 0) {
+            if (Schema52.is(Main9)(event) && options.onAttentionReceipt !== void 0) {
               yield* options.onAttentionReceipt(event);
             }
-            if (!Schema51.is(MessageEvent)(event)) {
+            if (!Schema52.is(MessageEvent)(event)) {
               return;
             }
             const key = JSON.stringify([
@@ -5381,7 +5427,7 @@ var consume = (mailbox, did, handler, options) => Effect31.scoped(
         )
       ),
       Effect31.catch((error) => {
-        if (Schema51.is(MailboxClientError)(error) && error.error === "LeaseMismatch") {
+        if (Schema52.is(MailboxClientError)(error) && error.error === "LeaseMismatch") {
           return lost(error);
         }
         return Effect31.fail(error);
@@ -5392,55 +5438,55 @@ var consume = (mailbox, did, handler, options) => Effect31.scoped(
 );
 
 // packages/lexicon/src/device.pendingPush.ts
-import { Effect as Effect32, Schema as Schema52 } from "effect";
-var Notice2 = Schema52.StructWithRest(
-  Schema52.Struct({
-    admissionSeq: Schema52.Int.check(
-      Schema52.isGreaterThanOrEqualTo(1),
-      Schema52.isLessThanOrEqualTo(9007199254740991)
+import { Effect as Effect32, Schema as Schema53 } from "effect";
+var Notice2 = Schema53.StructWithRest(
+  Schema53.Struct({
+    admissionSeq: Schema53.Int.check(
+      Schema53.isGreaterThanOrEqualTo(1),
+      Schema53.isLessThanOrEqualTo(9007199254740991)
     ),
     body: lexString({ maxLength: 280, type: "string" }),
     environment: lexString({
       enum: ["sandbox", "production"],
       type: "string"
-    }).pipe(Schema52.decodeTo(Schema52.Literals(["sandbox", "production"]))),
+    }).pipe(Schema53.decodeTo(Schema53.Literals(["sandbox", "production"]))),
     messageId: lexString({ format: "tid", type: "string" }).pipe(
-      Schema52.brand("Lexicon:tid")
+      Schema53.brand("Lexicon:tid")
     ),
     title: lexString({ maxLength: 128, type: "string" }),
     token: lexString({ maxLength: 512, minLength: 2, type: "string" })
   }),
-  [Schema52.Record(Schema52.String, Data)]
+  [Schema53.Record(Schema53.String, Data)]
 );
-var Params18 = Schema52.StructWithRest(
-  Schema52.Struct({
+var Params19 = Schema53.StructWithRest(
+  Schema53.Struct({
     recipientDid: lexString({ format: "did", type: "string" }).pipe(
-      Schema52.brand("Lexicon:did")
+      Schema53.brand("Lexicon:did")
     )
   }),
-  [Schema52.Record(Schema52.String, Data)]
+  [Schema53.Record(Schema53.String, Data)]
 );
-var Input16 = Schema52.Undefined;
-var Output16 = Schema52.StructWithRest(
-  Schema52.Struct({ notice: Schema52.optionalKey(Notice2) }),
-  [Schema52.Record(Schema52.String, Data)]
+var Input17 = Schema53.Undefined;
+var Output16 = Schema53.StructWithRest(
+  Schema53.Struct({ notice: Schema53.optionalKey(Notice2) }),
+  [Schema53.Record(Schema53.String, Data)]
 );
-var ParamsFromQuery8 = Schema52.StructWithRest(
-  Schema52.Struct({ recipientDid: Schema52.String }),
-  [Schema52.Record(Schema52.String, Data)]
-).pipe(Schema52.decodeTo(Params18));
+var ParamsFromQuery8 = Schema53.StructWithRest(
+  Schema53.Struct({ recipientDid: Schema53.String }),
+  [Schema53.Record(Schema53.String, Data)]
+).pipe(Schema53.decodeTo(Params19));
 var encodeParams15 = Effect32.fn("lexicon.encodeParams")(
   function* encodeParams16(params) {
     return entries(
-      yield* Schema52.decodeUnknownEffect(Params2)(
-        yield* Schema52.encodeEffect(ParamsFromQuery8)(params)
+      yield* Schema53.decodeUnknownEffect(Params2)(
+        yield* Schema53.encodeEffect(ParamsFromQuery8)(params)
       )
     );
   }
 );
 var decodeParams15 = Effect32.fn("lexicon.decodeParams")(
   function* decodeParams16(entries2) {
-    return yield* Schema52.decodeUnknownEffect(ParamsFromQuery8)(
+    return yield* Schema53.decodeUnknownEffect(ParamsFromQuery8)(
       parameters(entries2)
     );
   }
@@ -5449,56 +5495,56 @@ var ErrorBody16 = XrpcErrorBody;
 var Method17 = {
   defaults: {},
   error: ErrorBody16,
-  input: Input16,
+  input: Input17,
   inputEncoding: "",
   method: "GET",
   nsid: "sh.mschf.ratking.device.pendingPush",
   output: Output16,
   outputEncoding: "application/json",
-  params: Params18,
+  params: Params19,
   path: "/xrpc/sh.mschf.ratking.device.pendingPush"
 };
 
 // packages/lexicon/src/device.register.ts
-import { Schema as Schema53 } from "effect";
-var Params19 = Schema53.Undefined;
-var Input17 = Schema53.StructWithRest(
-  Schema53.Struct({
+import { Schema as Schema54 } from "effect";
+var Params20 = Schema54.Undefined;
+var Input18 = Schema54.StructWithRest(
+  Schema54.Struct({
     did: lexString({ format: "did", type: "string" }).pipe(
-      Schema53.brand("Lexicon:did")
+      Schema54.brand("Lexicon:did")
     ),
     environment: lexString({
       enum: ["sandbox", "production"],
       type: "string"
-    }).pipe(Schema53.decodeTo(Schema53.Literals(["sandbox", "production"]))),
+    }).pipe(Schema54.decodeTo(Schema54.Literals(["sandbox", "production"]))),
     token: lexString({ maxLength: 512, minLength: 2, type: "string" })
   }),
-  [Schema53.Record(Schema53.String, Data)]
+  [Schema54.Record(Schema54.String, Data)]
 );
-var Output17 = Schema53.StructWithRest(
-  Schema53.Struct({ registered: Schema53.Literal(true) }),
-  [Schema53.Record(Schema53.String, Data)]
+var Output17 = Schema54.StructWithRest(
+  Schema54.Struct({ registered: Schema54.Literal(true) }),
+  [Schema54.Record(Schema54.String, Data)]
 );
 var ErrorBody17 = XrpcErrorBody;
 var Method18 = {
   defaults: {},
   error: ErrorBody17,
-  input: Input17,
+  input: Input18,
   inputEncoding: "application/json",
   method: "POST",
   nsid: "sh.mschf.ratking.device.register",
   output: Output17,
   outputEncoding: "application/json",
-  params: Params19,
+  params: Params20,
   path: "/xrpc/sh.mschf.ratking.device.register"
 };
 
 // packages/mailbox-client/src/device.ts
-import { Effect as Effect33, Schema as Schema54 } from "effect";
+import { Effect as Effect33, Schema as Schema55 } from "effect";
 var registerDevice = Effect33.fn("Mailbox.registerDevice")(
   function* registerDevice2(transport, input) {
     const response = yield* transport.request({
-      input: yield* Schema54.encodeEffect(Input17)(input),
+      input: yield* Schema55.encodeEffect(Input18)(input),
       method: "POST",
       nsid: Method18.nsid,
       params: void 0
@@ -5509,20 +5555,20 @@ var registerDevice = Effect33.fn("Mailbox.registerDevice")(
         status: response.status
       });
     }
-    return yield* Schema54.decodeUnknownEffect(Output17)(response.body);
+    return yield* Schema55.decodeUnknownEffect(Output17)(response.body);
   },
   Effect33.mapError(clientError)
 );
 var readPendingPush = Effect33.fn("Mailbox.readPendingPush")(
   function* readPendingPush2(transport, recipientDid) {
-    const params = yield* Schema54.decodeUnknownEffect(
-      Schema54.toType(Params18)
+    const params = yield* Schema55.decodeUnknownEffect(
+      Schema55.toType(Params19)
     )({ recipientDid });
     const response = yield* transport.request({
       input: void 0,
       method: "GET",
       nsid: Method17.nsid,
-      params: yield* Schema54.encodeEffect(Params18)(params)
+      params: yield* Schema55.encodeEffect(Params19)(params)
     });
     if (response.status !== 200 || response.kind !== "json") {
       return yield* new MailboxClientError({
@@ -5530,7 +5576,7 @@ var readPendingPush = Effect33.fn("Mailbox.readPendingPush")(
         status: response.status
       });
     }
-    return yield* Schema54.decodeUnknownEffect(Output16)(response.body);
+    return yield* Schema55.decodeUnknownEffect(Output16)(response.body);
   },
   (effect) => effect.pipe(
     Effect33.mapError(
@@ -5540,111 +5586,111 @@ var readPendingPush = Effect33.fn("Mailbox.readPendingPush")(
 );
 
 // packages/lexicon/src/mailbox.nameHealth.ts
-import { Effect as Effect34, Schema as Schema55 } from "effect";
-var Lease = Schema55.StructWithRest(
-  Schema55.Struct({
+import { Effect as Effect34, Schema as Schema56 } from "effect";
+var Lease = Schema56.StructWithRest(
+  Schema56.Struct({
     expiresAt: lexString({ format: "datetime", type: "string" }).pipe(
-      Schema55.brand("Lexicon:datetime")
+      Schema56.brand("Lexicon:datetime")
     ),
-    generation: Schema55.Int.check(
-      Schema55.isGreaterThanOrEqualTo(1),
-      Schema55.isLessThanOrEqualTo(9007199254740991)
+    generation: Schema56.Int.check(
+      Schema56.isGreaterThanOrEqualTo(1),
+      Schema56.isLessThanOrEqualTo(9007199254740991)
     ),
     holder: lexString({ type: "string" }),
-    pane: Schema55.optionalKey(lexString({ type: "string" }))
+    pane: Schema56.optionalKey(lexString({ type: "string" }))
   }),
-  [Schema55.Record(Schema55.String, Data)]
+  [Schema56.Record(Schema56.String, Data)]
 );
-var Wake = Schema55.StructWithRest(
-  Schema55.Struct({
+var Wake = Schema56.StructWithRest(
+  Schema56.Struct({
     id: lexString({ format: "tid", type: "string" }).pipe(
-      Schema55.brand("Lexicon:tid")
+      Schema56.brand("Lexicon:tid")
     ),
     recordedAt: lexString({ format: "datetime", type: "string" }).pipe(
-      Schema55.brand("Lexicon:datetime")
+      Schema56.brand("Lexicon:datetime")
     ),
     sender: lexString({ format: "did", type: "string" }).pipe(
-      Schema55.brand("Lexicon:did")
+      Schema56.brand("Lexicon:did")
     ),
-    seq: Schema55.optionalKey(
-      Schema55.Int.check(
-        Schema55.isGreaterThanOrEqualTo(1),
-        Schema55.isLessThanOrEqualTo(9007199254740991)
+    seq: Schema56.optionalKey(
+      Schema56.Int.check(
+        Schema56.isGreaterThanOrEqualTo(1),
+        Schema56.isLessThanOrEqualTo(9007199254740991)
       )
     ),
-    woke: Schema55.Boolean
+    woke: Schema56.Boolean
   }),
-  [Schema55.Record(Schema55.String, Data)]
+  [Schema56.Record(Schema56.String, Data)]
 );
-var Params20 = Schema55.StructWithRest(
-  Schema55.Struct({
+var Params21 = Schema56.StructWithRest(
+  Schema56.Struct({
     name: lexString({ maxLength: 128, type: "string" }),
     recipientDid: lexString({ format: "did", type: "string" }).pipe(
-      Schema55.brand("Lexicon:did")
+      Schema56.brand("Lexicon:did")
     )
   }),
-  [Schema55.Record(Schema55.String, Data)]
+  [Schema56.Record(Schema56.String, Data)]
 );
-var Input18 = Schema55.Undefined;
-var Output18 = Schema55.StructWithRest(
-  Schema55.Struct({
-    complete: Schema55.Boolean,
-    lastAck: Schema55.optionalKey(
+var Input19 = Schema56.Undefined;
+var Output18 = Schema56.StructWithRest(
+  Schema56.Struct({
+    complete: Schema56.Boolean,
+    lastAck: Schema56.optionalKey(
       lexString({ format: "datetime", type: "string" }).pipe(
-        Schema55.brand("Lexicon:datetime")
+        Schema56.brand("Lexicon:datetime")
       )
     ),
-    lastTurnStartedAt: Schema55.optionalKey(
+    lastTurnStartedAt: Schema56.optionalKey(
       lexString({
         description: "Latest observed working record for the current lease holder.",
         format: "datetime",
         type: "string"
-      }).pipe(Schema55.brand("Lexicon:datetime"))
+      }).pipe(Schema56.brand("Lexicon:datetime"))
     ),
-    lease: Schema55.optionalKey(Lease),
-    oldestUndeliveredAt: Schema55.optionalKey(
+    lease: Schema56.optionalKey(Lease),
+    oldestUndeliveredAt: Schema56.optionalKey(
       lexString({ format: "datetime", type: "string" }).pipe(
-        Schema55.brand("Lexicon:datetime")
+        Schema56.brand("Lexicon:datetime")
       )
     ),
-    oldestWake: Schema55.optionalKey(Wake),
-    oldestWakeSinceAck: Schema55.optionalKey(Wake),
-    quietUnacked: Schema55.Int.check(
-      Schema55.isGreaterThanOrEqualTo(0),
-      Schema55.isLessThanOrEqualTo(9007199254740991)
+    oldestWake: Schema56.optionalKey(Wake),
+    oldestWakeSinceAck: Schema56.optionalKey(Wake),
+    quietUnacked: Schema56.Int.check(
+      Schema56.isGreaterThanOrEqualTo(0),
+      Schema56.isLessThanOrEqualTo(9007199254740991)
     ),
-    retired: Schema55.optionalKey(Schema55.Boolean),
-    undelivered: Schema55.optionalKey(
-      Schema55.Int.check(
-        Schema55.isGreaterThanOrEqualTo(0),
-        Schema55.isLessThanOrEqualTo(9007199254740991)
+    retired: Schema56.optionalKey(Schema56.Boolean),
+    undelivered: Schema56.optionalKey(
+      Schema56.Int.check(
+        Schema56.isGreaterThanOrEqualTo(0),
+        Schema56.isLessThanOrEqualTo(9007199254740991)
       )
     ),
-    wakesSinceAck: Schema55.optionalKey(
-      Schema55.Int.check(
-        Schema55.isGreaterThanOrEqualTo(0),
-        Schema55.isLessThanOrEqualTo(9007199254740991)
+    wakesSinceAck: Schema56.optionalKey(
+      Schema56.Int.check(
+        Schema56.isGreaterThanOrEqualTo(0),
+        Schema56.isLessThanOrEqualTo(9007199254740991)
       )
     )
   }),
-  [Schema55.Record(Schema55.String, Data)]
+  [Schema56.Record(Schema56.String, Data)]
 );
-var ParamsFromQuery9 = Schema55.StructWithRest(
-  Schema55.Struct({ name: Schema55.String, recipientDid: Schema55.String }),
-  [Schema55.Record(Schema55.String, Data)]
-).pipe(Schema55.decodeTo(Params20));
+var ParamsFromQuery9 = Schema56.StructWithRest(
+  Schema56.Struct({ name: Schema56.String, recipientDid: Schema56.String }),
+  [Schema56.Record(Schema56.String, Data)]
+).pipe(Schema56.decodeTo(Params21));
 var encodeParams17 = Effect34.fn("lexicon.encodeParams")(
   function* encodeParams18(params) {
     return entries(
-      yield* Schema55.decodeUnknownEffect(Params2)(
-        yield* Schema55.encodeEffect(ParamsFromQuery9)(params)
+      yield* Schema56.decodeUnknownEffect(Params2)(
+        yield* Schema56.encodeEffect(ParamsFromQuery9)(params)
       )
     );
   }
 );
 var decodeParams17 = Effect34.fn("lexicon.decodeParams")(
   function* decodeParams18(entries2) {
-    return yield* Schema55.decodeUnknownEffect(ParamsFromQuery9)(
+    return yield* Schema56.decodeUnknownEffect(ParamsFromQuery9)(
       parameters(entries2)
     );
   }
@@ -5653,67 +5699,67 @@ var ErrorBody18 = XrpcErrorBody;
 var Method19 = {
   defaults: {},
   error: ErrorBody18,
-  input: Input18,
+  input: Input19,
   inputEncoding: "",
   method: "GET",
   nsid: "sh.mschf.ratking.mailbox.nameHealth",
   output: Output18,
   outputEncoding: "application/json",
-  params: Params20,
+  params: Params21,
   path: "/xrpc/sh.mschf.ratking.mailbox.nameHealth"
 };
 
 // packages/mailbox-client/src/health.ts
-import { DateTime as DateTime3, Effect as Effect35, Schema as Schema56 } from "effect";
-var Wake2 = Schema56.Struct({
-  at: Schema56.Finite,
-  id: Schema56.String,
-  sender: Schema56.String,
+import { DateTime as DateTime3, Effect as Effect35, Schema as Schema57 } from "effect";
+var Wake2 = Schema57.Struct({
+  at: Schema57.Finite,
+  id: Schema57.String,
+  sender: Schema57.String,
   seq: Wake.schema.fields.seq
 });
-var MailboxHealth = Schema56.Struct({
-  complete: Schema56.Boolean,
-  lastAck: Schema56.NullOr(Schema56.Finite),
-  lastTurnStartedAt: Schema56.optionalKey(Schema56.Finite),
-  lease: Schema56.NullOr(
-    Schema56.Struct({
-      expiresAt: Schema56.Finite,
-      generation: Schema56.Int,
-      holder: Schema56.String,
-      pane: Schema56.NullOr(Schema56.String)
+var MailboxHealth = Schema57.Struct({
+  complete: Schema57.Boolean,
+  lastAck: Schema57.NullOr(Schema57.Finite),
+  lastTurnStartedAt: Schema57.optionalKey(Schema57.Finite),
+  lease: Schema57.NullOr(
+    Schema57.Struct({
+      expiresAt: Schema57.Finite,
+      generation: Schema57.Int,
+      holder: Schema57.String,
+      pane: Schema57.NullOr(Schema57.String)
     })
   ),
-  oldestUndeliveredAt: Schema56.optionalKey(Schema56.Finite),
-  oldestWake: Schema56.NullOr(Wake2),
-  oldestWakeSinceAck: Schema56.optionalKey(Schema56.NullOr(Wake2)),
-  quietUnacked: Schema56.Int.check(Schema56.isGreaterThanOrEqualTo(0)),
-  retired: Schema56.optionalKey(Schema56.Boolean),
+  oldestUndeliveredAt: Schema57.optionalKey(Schema57.Finite),
+  oldestWake: Schema57.NullOr(Wake2),
+  oldestWakeSinceAck: Schema57.optionalKey(Schema57.NullOr(Wake2)),
+  quietUnacked: Schema57.Int.check(Schema57.isGreaterThanOrEqualTo(0)),
+  retired: Schema57.optionalKey(Schema57.Boolean),
   undelivered: Output18.schema.fields.undelivered
 });
-var LeaseExpiryMillis = Schema56.Int.check(
-  Schema56.isGreaterThanOrEqualTo(Date.UTC(2e3, 0, 1))
+var LeaseExpiryMillis = Schema57.Int.check(
+  Schema57.isGreaterThanOrEqualTo(Date.UTC(2e3, 0, 1))
 );
-var decodeLeaseExpiry = (value) => Schema56.decodeEffect(Schema56.DateTimeUtcFromString)(value).pipe(
+var decodeLeaseExpiry = (value) => Schema57.decodeEffect(Schema57.DateTimeUtcFromString)(value).pipe(
   Effect35.map(DateTime3.toEpochMillis),
-  Effect35.flatMap(Schema56.decodeEffect(LeaseExpiryMillis))
+  Effect35.flatMap(Schema57.decodeEffect(LeaseExpiryMillis))
 );
 var readMailboxHealth = Effect35.fn("Mailbox.readHealth")(
   function* readMailboxHealth2(transport, did, name) {
-    const params = yield* Schema56.decodeUnknownEffect(
-      Schema56.toType(Params20)
+    const params = yield* Schema57.decodeUnknownEffect(
+      Schema57.toType(Params21)
     )({ name, recipientDid: did });
     const response = yield* transport.request({
       input: void 0,
       method: "GET",
       nsid: Method19.nsid,
-      params: yield* Schema56.encodeEffect(Params20)(params)
+      params: yield* Schema57.encodeEffect(Params21)(params)
     });
     if (response.status !== 200 || response.kind !== "json") {
       return yield* new MailboxClientError({
         reason: "Health projection unavailable (operator or health reader credentials required)"
       });
     }
-    const value = yield* Schema56.decodeUnknownEffect(Output18)(
+    const value = yield* Schema57.decodeUnknownEffect(Output18)(
       response.body
     );
     const facts = {
@@ -5737,10 +5783,10 @@ var readMailboxHealth = Effect35.fn("Mailbox.readHealth")(
       quietUnacked: value.quietUnacked
     };
     if (value.wakesSinceAck === void 0) {
-      return yield* Schema56.decodeEffect(MailboxHealth)(facts);
+      return yield* Schema57.decodeEffect(MailboxHealth)(facts);
     }
     const since = value.oldestWakeSinceAck;
-    return yield* Schema56.decodeEffect(MailboxHealth)({
+    return yield* Schema57.decodeEffect(MailboxHealth)({
       ...facts,
       oldestWakeSinceAck: since === void 0 ? null : {
         at: Date.parse(since.recordedAt),
@@ -5755,51 +5801,6 @@ var readMailboxHealth = Effect35.fn("Mailbox.readHealth")(
 
 // packages/lexicon/src/identity.listRetired.ts
 import { Effect as Effect36, Schema as Schema58 } from "effect";
-
-// packages/lexicon/src/identity.retireName.ts
-import { Schema as Schema57 } from "effect";
-var Retirement = Schema57.StructWithRest(
-  Schema57.Struct({
-    by: lexString({ format: "did", type: "string" }).pipe(
-      Schema57.brand("Lexicon:did")
-    ),
-    did: lexString({ format: "did", type: "string" }).pipe(
-      Schema57.brand("Lexicon:did")
-    ),
-    name: lexString({ maxLength: 128, type: "string" }),
-    observedAt: Schema57.optionalKey(
-      lexString({ format: "datetime", type: "string" }).pipe(
-        Schema57.brand("Lexicon:datetime")
-      )
-    ),
-    retiredAt: lexString({ format: "datetime", type: "string" }).pipe(
-      Schema57.brand("Lexicon:datetime")
-    ),
-    successor: Schema57.optionalKey(
-      lexString({ maxLength: 128, type: "string" })
-    ),
-    updatedAt: Schema57.optionalKey(
-      lexString({
-        description: "When identity.setSuccessor last re-pointed the retirement.",
-        format: "datetime",
-        type: "string"
-      }).pipe(Schema57.brand("Lexicon:datetime"))
-    )
-  }),
-  [Schema57.Record(Schema57.String, Data)]
-);
-var Params21 = Schema57.Undefined;
-var Input19 = Schema57.StructWithRest(
-  Schema57.Struct({
-    name: lexString({ maxLength: 128, type: "string" }),
-    successor: Schema57.optionalKey(
-      lexString({ maxLength: 128, type: "string" })
-    )
-  }),
-  [Schema57.Record(Schema57.String, Data)]
-);
-
-// packages/lexicon/src/identity.listRetired.ts
 var Params22 = Schema58.StructWithRest(
   Schema58.Struct({
     cursor: Schema58.optionalKey(
@@ -6479,15 +6480,15 @@ var prepare = Effect40.fn("Mailbox.prepare")(function* prepare2(options) {
     return { envelope, messageId: envelope.aad.messageId };
   });
   const refresh = Effect40.fn("Mailbox.refresh")(
-    function* refresh2(did) {
-      const params = yield* Schema64.decodeUnknownEffect(Params17)({
+    function* refresh2(did, purpose = "read") {
+      const params = yield* Schema64.decodeUnknownEffect(Params18)({
         did
       }).pipe(Effect40.mapError(clientError));
       const response = yield* transport.request({
         input: void 0,
         method: "GET",
         nsid: Method16.nsid,
-        params: yield* Schema64.encodeEffect(Params17)(params).pipe(
+        params: yield* Schema64.encodeEffect(Params18)(params).pipe(
           Effect40.mapError(clientError)
         )
       }).pipe(Effect40.mapError(clientError));
@@ -6512,6 +6513,14 @@ var prepare = Effect40.fn("Mailbox.prepare")(function* prepare2(options) {
           () => invalidPeer("Peer directory response has an invalid document")
         )
       );
+      if (purpose === "send" && output.retired !== void 0) {
+        const { name, retiredAt, successor } = output.retired;
+        return yield* new MailboxClientError({
+          error: "Retired",
+          reason: `${name} was retired at ${retiredAt}; ${successor === void 0 ? "no successor" : `current row is ${successor}`}`,
+          status: 410
+        });
+      }
       const peer = yield* Schema64.decodeUnknownEffect(Document)(
         output.document
       ).pipe(
