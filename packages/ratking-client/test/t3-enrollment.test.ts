@@ -172,28 +172,81 @@ it.effect.prop(
 );
 
 it.effect.prop(
-  "an unrecognised prefix refuses automatic enrolment without writing a seat",
+  "T3 forks, imports, app-owned delegated siblings and novel IDs have stable rows derived from the full ID",
   [Arbitrary.schema(Hex), Arbitrary.schema(Tail), Arbitrary.schema(Slug)],
   ([hex, tail, slug]) =>
-    Effect.gen(function* unknownPrefix() {
+    Effect.gen(function* hashedThreads() {
       const fs = yield* FileSystem.FileSystem;
 
       const home = yield* fs.makeTempDirectoryScoped();
 
       const where = yield* project("git", slug, slug);
 
-      for (const prefix of ["thread:", "mcp:other:", `${hex}:`]) {
-        const thread = `${prefix}${hex}${tail}`;
+      const uuid = `${hex}-0000-4000${tail}`;
 
-        const error = yield* enrolThread(thread, where.cwd).pipe(
-          withHome(home),
-          Effect.flip
+      const delegated = `thread:delegated-task:command%3Amcp%3A${uuid}%3Adelegate-task%3A`;
+
+      for (const thread of [
+        `mcp:${uuid}:fork`,
+        `thread:import:${hex.repeat(4)}`,
+        `thread:provider:acp:provider-instance:acp:native-thread:${uuid}`,
+        `thread:mcp:scope:request:0`,
+        `thread:project:demo:${uuid}`,
+        `${delegated}one`,
+        `${delegated}two`,
+        `future/shape:${uuid}`,
+      ]) {
+        const bytes = yield* Effect.promise(
+          crypto.subtle.digest.bind(
+            crypto.subtle,
+            "SHA-256",
+            new TextEncoder().encode(thread)
+          )
         );
 
-        expect(error.reason).toContain(
-          "expected an ID starting with 8 hex digits, optionally after mcp: or mcp:launch:"
+        const digest = yield* Schema.encodeEffect(Schema.Uint8ArrayFromHex)(
+          new Uint8Array(bytes)
+        );
+
+        const expected = `${where.slug}/t3-${digest.slice(0, 12)}`;
+
+        const record = yield* enrolThread(thread, where.cwd).pipe(
+          withHome(home)
+        );
+
+        expect(record.name).toBe(expected);
+
+        expect(yield* enrolledName(thread).pipe(withHome(home))).toEqual(
+          Option.some(expected)
+        );
+
+        expect(yield* standingOf(expected).pipe(withHome(home))).toEqual(
+          Standings.Active({ record, thread })
         );
       }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 8 } }
+);
+
+it.effect.prop(
+  "provider-native subagents cannot mint a Rat King identity or borrow their parent's signer",
+  [Arbitrary.schema(Hex), Arbitrary.schema(Slug)],
+  ([hex, slug]) =>
+    Effect.gen(function* nativeChild() {
+      const fs = yield* FileSystem.FileSystem;
+
+      const home = yield* fs.makeTempDirectoryScoped();
+
+      const where = yield* project("git", slug, slug);
+
+      const failure = yield* enrolThread(
+        `thread:subagent:${hex.repeat(2)}`,
+        where.cwd
+      ).pipe(withHome(home), Effect.flip);
+
+      expect(failure.reason).toContain(
+        "Have the parent thread send the message itself"
+      );
 
       expect(yield* fs.exists(seats(home))).toBe(false);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
@@ -387,6 +440,51 @@ it.live.prop(
       expect(refusals[0]).toContain("already belongs to another T3 thread");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 10 } }
+);
+
+it.effect.prop(
+  "a short-hash collision cannot adopt the key of a different thread",
+  [Arbitrary.schema(Hex), Arbitrary.schema(Slug)],
+  ([hex, slug]) =>
+    Effect.gen(function* shortHashCollision() {
+      const fs = yield* FileSystem.FileSystem;
+
+      const home = yield* fs.makeTempDirectoryScoped();
+
+      const where = yield* project("git", slug, slug);
+
+      const candidate = `future/${hex}`;
+
+      const other = `mcp:${hex}`;
+
+      const derived = yield* deriveRecord(candidate, where.cwd).pipe(
+        withHome(home)
+      );
+
+      yield* fs.makeDirectory(seats(home), { mode: 0o700, recursive: true });
+
+      yield* fs.writeFileString(
+        `${seats(home)}/${other}.json`,
+        JSON.stringify(derived.record),
+        { mode: 0o600 }
+      );
+
+      const failure = yield* enrolThread(candidate, where.cwd).pipe(
+        withHome(home),
+        Effect.flip
+      );
+
+      expect(failure.reason).toContain("already belongs to another T3 thread");
+
+      expect(yield* enrolledName(candidate).pipe(withHome(home))).toEqual(
+        Option.none()
+      );
+
+      expect(
+        yield* standingOf(derived.record.name).pipe(withHome(home))
+      ).toEqual(Standings.Active({ record: derived.record, thread: other }));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 8 } }
 );
 
 it.effect.prop(

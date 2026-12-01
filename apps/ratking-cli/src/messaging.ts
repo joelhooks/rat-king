@@ -6,6 +6,7 @@ import {
 import { sendingOptions } from "@rat-king/ratking-client/compose";
 import type {
   AskOptions,
+  Attached,
   Delivered,
   SendOptions,
 } from "@rat-king/ratking-client/ratking";
@@ -15,17 +16,27 @@ import {
   recipientWarningLines,
 } from "@rat-king/ratking-client/ratking";
 import { withSummaryLead } from "@rat-king/ratking-client/summary";
-import { Effect, FileSystem, Option, Schema, Stdio, Stream } from "effect";
+import {
+  Effect,
+  FileSystem,
+  Option,
+  Result,
+  Schema,
+  Stdio,
+  Stream,
+} from "effect";
 import { Argument, Command, Flag } from "effect/cli";
 
 import { threadOf } from "./entries.ts";
 import { Usage } from "./faults.ts";
 import { locate } from "./inbox.ts";
-import { withField } from "./output.ts";
+import { refuse, withField } from "./output.ts";
 import type { Report } from "./output.ts";
 import { pendingLines, recipientsOf, sentLine, short } from "./render.ts";
 import { recordSent } from "./sent.ts";
-import { commonFlags, peeking, sending, toggle } from "./session.ts";
+import { commonFlags, groundOf, peeking, sending, toggle } from "./session.ts";
+import { deadLetter } from "./t3-dead-letter.ts";
+import { t3Thread } from "./t3.ts";
 
 const ASK_WINDOW = "10 minutes";
 
@@ -177,6 +188,8 @@ const preflightSend = Effect.fn("RatkingCli.preflightSend")(
   }
 );
 
+type PreparedSend = Effect.Success<ReturnType<typeof preflightSend>>;
+
 export const sendCommand = Command.make(
   "send",
   {
@@ -192,8 +205,8 @@ export const sendCommand = Command.make(
     to: Flag.String("to"),
     type: Flag.String("type").pipe(Flag.optional),
   },
-  (args) =>
-    sending("send", args, preflightSend(args), (me, prepared) =>
+  (args) => {
+    const deliver = (me: Attached, prepared: PreparedSend) =>
       Effect.gen(function* send() {
         const ratking = yield* RatKing;
 
@@ -249,8 +262,56 @@ export const sendCommand = Command.make(
             ...(clamp === undefined ? [] : [clamp.note]),
           ],
         } satisfies Report;
-      })
-    )
+      });
+
+    return Effect.gen(function* sendFromThreadOrShell() {
+      const thread = yield* t3Thread;
+
+      if (Option.isNone(thread)) {
+        return yield* sending("send", args, preflightSend(args), deliver);
+      }
+
+      const prepared = yield* Effect.result(preflightSend(args));
+
+      if (Result.isFailure(prepared)) {
+        return yield* refuse(
+          args.json,
+          "send",
+          yield* groundOf(args),
+          prepared.failure
+        );
+      }
+
+      const payload = prepared.success;
+
+      return yield* sending(
+        "send",
+        args,
+        Effect.succeed(payload),
+        deliver,
+        undefined,
+        (fault) =>
+          deadLetter(
+            {
+              body:
+                payload.kind === "message"
+                  ? payload.text
+                  : JSON.stringify(payload.value),
+              cc: args.cc,
+              ccOnPurpose: args.ccOnPurpose,
+              encrypt: args.encrypt,
+              kind: payload.kind,
+              quiet: args.quiet,
+              secretOverride: args.allowSecret,
+              summary: Option.getOrUndefined(args.summary),
+              thread: thread.value,
+              to: args.to.trim(),
+            },
+            fault
+          )
+      );
+    });
+  }
 ).pipe(
   Command.withDescription(
     "Send a message or an agent-graph record. Signs with the name's key; never takes the lease."

@@ -37,10 +37,13 @@ export interface Faulted {
 export interface Ground {
   readonly action?: "ask" | "send";
   readonly as: string;
+  readonly recovery?: string | undefined;
+  readonly thread?: boolean | undefined;
   readonly to?: string | undefined;
 }
 
-const asFlag = (ground: Ground) => `--as ${ground.as}`;
+const asFlag = (ground: Ground) =>
+  ground.thread === true ? "" : ` --as ${ground.as}`;
 
 const cliCall =
   (ground: Ground) =>
@@ -50,12 +53,11 @@ const cliCall =
     readonly to?: string;
   }) => {
     if (params.action === "list") {
-      return `ratking doctor ${asFlag(ground)}`;
+      return `ratking doctor${asFlag(ground)}`;
     }
 
     return [
-      `ratking ${params.action}`,
-      asFlag(ground),
+      `ratking ${params.action}${asFlag(ground)}`,
       `--to ${params.to ?? "<name>"}`,
       ...(params.cc ?? []).map((name) => `--cc ${name}`),
       '--summary "..."',
@@ -65,30 +67,41 @@ const cliCall =
 
 const notDelivered = (failure: NotDelivered, ground: Ground): PromptInput =>
   Match.value(failure.code).pipe(
-    Match.when("NoIdentity", () => ({
-      accepted: "--as <name> naming a key this machine holds, or RATKING_NAME",
-      debug: `ratking doctor ${asFlag(ground)}`,
-      fix: `ratking whoami ${asFlag(ground)}`,
-      tag: "NoIdentity",
-      why: failure.reason,
-    })),
+    Match.when("NoIdentity", () =>
+      ground.thread === true
+        ? {
+            accepted: "the thread's own Rat King identity",
+            debug: "ratking doctor",
+            fix: "follow the reason above; if the seat or key cannot be recovered, ask the owning desk",
+            tag: "NoIdentity",
+            why: failure.reason,
+          }
+        : {
+            accepted:
+              "--as <name> naming a key this machine holds, or RATKING_NAME",
+            debug: `ratking doctor${asFlag(ground)}`,
+            fix: `ratking whoami${asFlag(ground)}`,
+            tag: "NoIdentity",
+            why: failure.reason,
+          }
+    ),
     Match.when("UnknownName", () => ({
       accepted: "a name as project/row that the directory or the issuer knows",
-      debug: `ratking doctor ${asFlag(ground)}`,
-      fix: `ratking send ${asFlag(ground)} --to <project/row> --summary "..." --body "..."`,
+      debug: `ratking doctor${asFlag(ground)}`,
+      fix: `ratking send${asFlag(ground)} --to <project/row> --summary "..." --body "..."`,
       tag: "UnknownName",
       why: failure.reason,
     })),
     Match.when("Self", () => ({
       accepted: "a recipient other than the sending name",
-      debug: `ratking whoami ${asFlag(ground)}`,
-      fix: `ratking send ${asFlag(ground)} --to <other-name> --summary "..." --body "..."`,
+      debug: `ratking whoami${asFlag(ground)}`,
+      fix: `ratking send${asFlag(ground)} --to <other-name> --summary "..." --body "..."`,
       tag: "Self",
       why: failure.reason,
     })),
     Match.when("Partial", () => ({
       accepted: "a resend only to the recipients that did not accept",
-      debug: `ratking pending ${asFlag(ground)}`,
+      debug: `ratking pending${asFlag(ground)}`,
       fix: "send again to the recipients not listed as accepted; do not resend to the accepted ones",
       tag: "Partial",
       why: failure.reason,
@@ -96,23 +109,23 @@ const notDelivered = (failure: NotDelivered, ground: Ground): PromptInput =>
     Match.when("Uncertain", () => ({
       accepted:
         "a resend only after you have checked that the first did not land; a resend can duplicate",
-      debug: `ratking doctor ${asFlag(ground)}`,
-      fix: `ratking pending ${asFlag(ground)}`,
+      debug: `ratking doctor${asFlag(ground)}`,
+      fix: `ratking pending${asFlag(ground)}`,
       tag: "Uncertain",
       why: failure.reason,
     })),
     Match.when("Retired", () => ({
       accepted: "the successor named in the reason",
-      debug: `ratking doctor ${asFlag(ground)}`,
-      fix: `ratking send ${asFlag(ground)} --to <successor> --summary "..." --body "..."`,
+      debug: `ratking doctor${asFlag(ground)}`,
+      fix: `ratking send${asFlag(ground)} --to <successor> --summary "..." --body "..."`,
       tag: "Retired",
       why: failure.reason,
     })),
     Match.when("RoleUnresolved", () => ({
       accepted:
         "a name whose role or successor chain ends at a live row within 3 hops",
-      debug: `ratking role list ${asFlag(ground)}`,
-      fix: `ratking send ${asFlag(ground)} --to <row> --summary "..." --body "..."`,
+      debug: `ratking role list${asFlag(ground)}`,
+      fix: `ratking send${asFlag(ground)} --to <row> --summary "..." --body "..."`,
       tag: "RoleUnresolved",
       why: failure.reason,
     })),
@@ -122,21 +135,21 @@ const notDelivered = (failure: NotDelivered, ground: Ground): PromptInput =>
       fix:
         failure.desk === undefined
           ? "none: nothing on record says who owns this thread"
-          : `ratking send ${asFlag(ground)} --to ${failure.desk} --summary "..." --body "..."`,
+          : `ratking send${asFlag(ground)} --to ${failure.desk} --summary "..." --body "..."`,
       tag: "T3Undeliverable",
       why: failure.reason.replace(/^T3Undeliverable: /u, ""),
     })),
     Match.when("T3LookupUnavailable", () => ({
       accepted: "a recipient lookup that reaches the mailbox",
-      debug: `ratking doctor ${asFlag(ground)}`,
+      debug: `ratking doctor${asFlag(ground)}`,
       fix: "rerun the same command; nothing was sent, so a retry is safe",
       tag: "T3LookupUnavailable",
       why: failure.reason,
     })),
     Match.when("T3LookupRefused", () => ({
       accepted: "a successful peer lookup with a valid identity document",
-      debug: `ratking doctor ${asFlag(ground)}`,
-      fix: `ratking doctor ${asFlag(ground)}; check the reported mailbox response before retrying`,
+      debug: `ratking doctor${asFlag(ground)}`,
+      fix: `ratking doctor${asFlag(ground)}; check the reported mailbox response before retrying`,
       tag: "T3LookupRefused",
       why: failure.reason,
     })),
@@ -150,14 +163,14 @@ const notDelivered = (failure: NotDelivered, ground: Ground): PromptInput =>
     Match.when("ReaderCannotRender", () => ({
       accepted:
         "a plain message, or a recipient whose reader renders this record type",
-      debug: `ratking doctor ${asFlag(ground)}`,
-      fix: `ratking send ${asFlag(ground)} --to ${ground.to ?? "<name>"} --summary "..." --body "..."`,
+      debug: `ratking doctor${asFlag(ground)}`,
+      fix: `ratking send${asFlag(ground)} --to ${ground.to ?? "<name>"} --summary "..." --body "..."`,
       tag: "ReaderCannotRender",
       why: failure.reason,
     })),
     Match.orElse((code) => ({
       accepted: "a complete request; nothing reached the mailbox",
-      debug: `ratking doctor ${asFlag(ground)}`,
+      debug: `ratking doctor${asFlag(ground)}`,
       fix: "rerun the same command once the reason above is fixed; a retry is safe",
       tag: code,
       why: failure.reason,
@@ -168,22 +181,22 @@ const askFailed = (failure: AskFailed, ground: Ground): PromptInput =>
   Match.value(failure.code).pipe(
     Match.when("NoReply", () => ({
       accepted: "a later reply; the ask stays open",
-      debug: `ratking inbox ${asFlag(ground)}`,
-      fix: `ratking pending ${asFlag(ground)}`,
+      debug: `ratking inbox${asFlag(ground)}`,
+      fix: `ratking pending${asFlag(ground)}`,
       tag: "NoReply",
       why: failure.reason,
     })),
     Match.when("NoSuchMessage", () => ({
       accepted: "an id shown by ratking inbox",
-      debug: `ratking inbox ${asFlag(ground)} --all`,
-      fix: `ratking reply <id> ${asFlag(ground)} --summary "..." --body "..."`,
+      debug: `ratking inbox${asFlag(ground)} --all`,
+      fix: `ratking reply <id>${asFlag(ground)} --summary "..." --body "..."`,
       tag: "NoSuchMessage",
       why: failure.reason,
     })),
     Match.orElse((code) => ({
       accepted: "a reader that holds the lease",
-      debug: `ratking whoami ${asFlag(ground)}`,
-      fix: `ratking send ${asFlag(ground)} --to <name> --summary "..." --body "..."`,
+      debug: `ratking whoami${asFlag(ground)}`,
+      fix: `ratking send${asFlag(ground)} --to <name> --summary "..." --body "..."`,
       tag: code,
       why: failure.reason,
     }))
@@ -229,8 +242,8 @@ const promptOf = (fault: Fault, ground: Ground): PromptInput =>
     Match.tag("LeaseHeld", (failure) => ({
       accepted:
         "ratking inbox without --hold, which peeks and never takes the lease",
-      debug: `ratking whoami ${asFlag(ground)}`,
-      fix: `ratking inbox ${asFlag(ground)}`,
+      debug: `ratking whoami${asFlag(ground)}`,
+      fix: `ratking inbox${asFlag(ground)}`,
       tag: "LeaseHeld",
       why: `${failure.name} is held by session ${failure.holder} (${failure.harness}) until ${failure.expiresAt}; nothing was taken`,
     })),
@@ -245,8 +258,8 @@ const promptOf = (fault: Fault, ground: Ground): PromptInput =>
     Match.tag("InvalidRecord", (failure) => ({
       accepted:
         "--type naming a supported agent-graph record and --record a JSON object file",
-      debug: `ratking send ${asFlag(ground)} --help`,
-      fix: `ratking send ${asFlag(ground)} --to ${ground.to ?? "<name>"} --record <file.json> --type <nsid>`,
+      debug: `ratking send${asFlag(ground)} --help`,
+      fix: `ratking send${asFlag(ground)} --to ${ground.to ?? "<name>"} --record <file.json> --type <nsid>`,
       tag: "InvalidRecord",
       why: failure.reason,
     })),

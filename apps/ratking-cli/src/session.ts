@@ -13,7 +13,7 @@ import {
 import type { Attached } from "@rat-king/ratking-client/ratking";
 import { secretStoreLayer } from "@rat-king/ratking-client/secrets";
 import { Context, Effect, Layer, Option } from "effect";
-import type { Duration } from "effect";
+import type { Duration, FileSystem, Path } from "effect";
 import { Flag } from "effect/cli";
 import { FetchHttpClient } from "effect/http";
 
@@ -110,15 +110,24 @@ export const resolveSigner = Effect.fn("RatkingCli.resolveSigner")(
   }
 );
 
-export const groundOf = (common: Common) => ({
-  as: Option.getOrElse(common.as, () => "<name>"),
-});
+export const groundOf = (common: Common) =>
+  t3Thread.pipe(
+    Effect.map((thread) => ({
+      as: Option.getOrElse(common.as, () => "<name>"),
+      thread: Option.isSome(thread),
+    }))
+  );
+
+type RecoverSend = (
+  fault: Fault
+) => Effect.Effect<string, never, FileSystem.FileSystem | Path.Path>;
 
 export const conclude = (
   command: string,
   common: Common,
   program: Effect.Effect<Report, Fault, ClientServices>,
-  duration: Duration.Input = Deadline.OPERATION_MS
+  duration: Duration.Input = Deadline.OPERATION_MS,
+  recover?: RecoverSend
 ) =>
   Effect.gen(function* wired() {
     return yield* program.pipe(
@@ -138,7 +147,14 @@ export const conclude = (
   }).pipe(
     Effect.matchEffect({
       onFailure: (fault) =>
-        refuse(common.json, command, groundOf(common), fault),
+        Effect.gen(function* failed() {
+          const ground = yield* groundOf(common);
+
+          const recovery =
+            recover === undefined ? undefined : yield* recover(fault);
+
+          yield* refuse(common.json, command, { ...ground, recovery }, fault);
+        }),
       onSuccess: (report) => emit(common.json, command, report),
     })
   );
@@ -152,7 +168,8 @@ const attachedAs = <A>(
   ) => Effect.Effect<Report, Fault, ClientServices>,
   duration: Duration.Input,
   before: Effect.Effect<A, Fault, ClientServices>,
-  use: NameUse
+  use: NameUse,
+  recover?: RecoverSend
 ) =>
   conclude(
     command,
@@ -179,7 +196,8 @@ const attachedAs = <A>(
         Effect.ensuring(pendingLine(me.name))
       );
     }),
-    duration
+    duration,
+    recover
   );
 
 export const named = (
@@ -204,5 +222,6 @@ export const sending = <A>(
     me: Attached,
     prepared: A
   ) => Effect.Effect<Report, Fault, ClientServices>,
-  duration: Duration.Input = Deadline.OPERATION_MS
-) => attachedAs(command, common, body, duration, before, "send");
+  duration: Duration.Input = Deadline.OPERATION_MS,
+  recover?: RecoverSend
+) => attachedAs(command, common, body, duration, before, "send", recover);

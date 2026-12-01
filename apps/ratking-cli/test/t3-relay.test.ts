@@ -77,6 +77,33 @@ const exitCode = Effect.sync(() => {
 
 const seats = (home: string) => `${home}/.local/state/rats-nest/t3-seats`;
 
+const letters = (home: string) =>
+  `${home}/.local/state/rats-nest/t3-dead-letters`;
+
+const readDeadLetter = Effect.fn("Test.readDeadLetter")(
+  function* readDeadLetter(home: string) {
+    const fs = yield* FileSystem.FileSystem;
+
+    const folder = letters(home);
+
+    const files = yield* fs.readDirectory(folder);
+
+    expect(files).toHaveLength(1);
+
+    expect((yield* fs.stat(folder)).mode % 0o1000).toBe(0o700);
+
+    const file = `${folder}/${files[0]}`;
+
+    expect((yield* fs.stat(file)).mode % 0o1000).toBe(0o600);
+
+    return yield* fs
+      .readFileString(file)
+      .pipe(
+        Effect.flatMap(Schema.decodeEffect(Schema.fromJsonString(Schema.Json)))
+      );
+  }
+);
+
 const checkout = Effect.fn("Test.checkout")(function* checkout(slug: string) {
   const fs = yield* FileSystem.FileSystem;
   const root = `${yield* fs.makeTempDirectoryScoped()}/${slug}`;
@@ -458,9 +485,14 @@ const failingStore = SecretStore.of({
 });
 
 it.effect.prop(
-  "a mint failure names its cause on both send and first identity use",
-  [Arbitrary.schema(Hex), Arbitrary.schema(Tail), Arbitrary.schema(Slug)],
-  ([hex, tail, slug]) =>
+  "a mint failure names its cause and preserves a dead letter, excluding payloads flagged as deliberate credential handoffs",
+  [
+    Arbitrary.schema(Hex),
+    Arbitrary.schema(Tail),
+    Arbitrary.schema(Slug),
+    Arbitrary.schema(Schema.Boolean),
+  ],
+  ([hex, tail, slug, sensitive]) =>
     Effect.gen(function* mintFailure() {
       const fs = yield* FileSystem.FileSystem;
       const home = yield* fs.makeTempDirectoryScoped();
@@ -482,11 +514,12 @@ it.effect.prop(
         "--to",
         "peer",
         "--body",
-        "x",
+        "keep me",
         "--json",
+        ...(sensitive ? ["--allow-secret", "--encrypt"] : []),
       ]);
 
-      expect(yield* exitCode).toBe(2);
+      expect(yield* exitCode).toBe(1);
 
       const document = yield* Schema.decodeEffect(Document)(
         sent.stdout.join("\n")
@@ -495,16 +528,104 @@ it.effect.prop(
       expect(document.error?.tag).toBe("NoIdentity");
       expect(document.error?.why).toContain(`Could not mint ${own}`);
       expect(document.error?.why).toContain("store is read-only");
+      expect(document.error?.fix).toContain("Do not replay it");
       expect(mailbox.sends).toHaveLength(0);
+      const letter = yield* readDeadLetter(home);
+
+      expect(letter).toMatchObject({
+        disposition: "review-only",
+        failure: "NoIdentity",
+      });
+
+      if (sensitive) {
+        expect(letter).toMatchObject({ redacted: true });
+
+        expect(letter).not.toHaveProperty("send");
+      } else {
+        expect(letter).toMatchObject({
+          send: { body: "keep me", thread: env.T3CODE_THREAD_ID, to: "peer" },
+        });
+      }
 
       const whoami = yield* invoke(wiring, env, root, ["whoami", "--json"]);
 
-      expect(yield* exitCode).toBe(2);
+      expect(yield* exitCode).toBe(1);
       expect(
         yield* Schema.decodeEffect(Document)(whoami.stdout.join("\n"))
       ).toMatchObject({ error: { tag: "NoIdentity" }, ok: false });
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 6 }, timeout: 60_000 }
+);
+
+it.live.prop(
+  "an unconfirmed send keeps one review-only dead letter and every transport retry uses the original message ID",
+  [Arbitrary.schema(Hex), Arbitrary.schema(Slug)],
+  ([hex, slug]) =>
+    Effect.gen(function* lostAdmissionReceipt() {
+      const fs = yield* FileSystem.FileSystem;
+
+      const home = yield* fs.makeTempDirectoryScoped();
+
+      const root = yield* checkout(slug);
+
+      const thread = `mcp:launch:${hex.repeat(8)}`;
+
+      const who = yield* people;
+
+      const mailbox = fakeMailbox([]);
+
+      const http = HttpClient.make((request) => {
+        const response = mailbox.http.execute(request);
+
+        return request.url.endsWith(".send")
+          ? response.pipe(
+              Effect.as(
+                HttpClientResponse.fromWeb(
+                  request,
+                  Response.json(
+                    { error: "MailboxUnavailable" },
+                    { status: 503 }
+                  )
+                )
+              )
+            )
+          : response;
+      });
+
+      const wiring = harness(yield* fs.makeTempDirectoryScoped(), http, [], {
+        secrets: new Map(),
+      });
+
+      yield* Directory.use((directory) =>
+        directory.record("peer", who.peerDocument)
+      ).pipe(Effect.provide(wiring));
+
+      const out = yield* invoke(
+        wiring,
+        { HOME: home, T3CODE_THREAD_ID: thread },
+        root,
+        ["send", "--to", "peer", "--body", "keep me", "--json"]
+      );
+
+      expect(yield* exitCode).toBe(3);
+
+      expect(
+        new Set(mailbox.sends.map((envelope) => envelope.aad.messageId)).size
+      ).toBe(1);
+
+      expect(yield* readDeadLetter(home)).toMatchObject({
+        disposition: "review-only",
+        failure: "Uncertain",
+        send: { body: "keep me", thread, to: "peer" },
+      });
+
+      const document = yield* Schema.decodeEffect(Document)(
+        out.stdout.join("\n")
+      );
+
+      expect(document.error?.fix).toContain("Do not replay it");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 3 }, timeout: 60_000 }
 );
 
 const State = Schema.Literals(["accepted", "delivered", "acked", "expired"]);
