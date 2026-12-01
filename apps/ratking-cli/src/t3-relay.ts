@@ -2,8 +2,16 @@ import { isOperator } from "@rat-king/ratking-client/attend";
 import { reasonOf } from "@rat-king/ratking-client/errors";
 import { AgentName } from "@rat-king/ratking-client/name";
 import { quoteMail } from "@rat-king/ratking-client/quoted-mail";
-import { Inbox, RatKing } from "@rat-king/ratking-client/ratking";
-import type { HeldDelivery, Peeked } from "@rat-king/ratking-client/ratking";
+import {
+  Inbox,
+  RatKing,
+  T3_PROBE_MARKER,
+} from "@rat-king/ratking-client/ratking";
+import type {
+  HeldDelivery,
+  Peeked,
+  T3ProbeReader,
+} from "@rat-king/ratking-client/ratking";
 import {
   locateIdentitySecret,
   SecretStore,
@@ -12,10 +20,15 @@ import {
   activeSeats,
   isThreadName,
   markThreadGone,
+  relayProbeEnrollment,
   ThreadId,
 } from "@rat-king/ratking-client/t3-enrollment";
 import type { EnrollmentValue } from "@rat-king/ratking-client/t3-enrollment";
-import { t3Base } from "@rat-king/ratking-client/t3-projection";
+import {
+  projectionFile,
+  readProbeProjection,
+  t3Base,
+} from "@rat-king/ratking-client/t3-projection";
 import {
   Clock,
   Config,
@@ -33,6 +46,12 @@ import {
 import { clientLayer } from "./session.ts";
 import { openJournal } from "./t3-journal.ts";
 import type { journal } from "./t3-journal.ts";
+import {
+  checkProbe,
+  ProbeSeat,
+  probeSocket,
+  probeUnavailable,
+} from "./t3-probe.ts";
 import { RelayFault, t3 } from "./t3-wake.ts";
 
 const PositiveInt = Schema.Int.check(Schema.isGreaterThan(0));
@@ -46,6 +65,8 @@ const Policy = Schema.Struct({
 const RelayConfig = Schema.fromJsonString(
   Schema.Struct({
     noticeDesk: Schema.optionalKey(AgentName),
+    probeSeat: Schema.optionalKey(ProbeSeat),
+    probeSocket: Schema.optionalKey(Schema.NonEmptyString),
     quietMinutes: Schema.optionalKey(PositiveInt),
     threadAllowlist: Schema.optionalKey(Schema.Array(AgentName)),
     threads: Schema.optionalKey(Schema.Record(AgentName, Policy)),
@@ -63,6 +84,61 @@ const day = (now: number) => Math.floor(now / 86_400_000);
 
 const inHostScope = (name: string, list: readonly string[] = []) =>
   list.length === 0 || list.includes(name);
+
+const wakeEnabled = (config: typeof RelayConfig.Type, name: string) =>
+  config.threads?.[name]?.wake !== "off" &&
+  inHostScope(name, config.threadAllowlist);
+
+const postable = (
+  mail: { readonly verified: boolean; readonly from: string },
+  block: readonly string[]
+) => mail.verified && !block.includes(mail.from);
+
+const wakeBlock = (
+  bar: Effect.Success<ReturnType<ReturnType<typeof journal>["state"]>>,
+  now: number,
+  cap: number
+) => {
+  if (bar.uncertain) {
+    return "uncertain";
+  }
+
+  if (bar.recent >= cap) {
+    return "cap";
+  }
+
+  return now < bar.deadline ? "backoff" : undefined;
+};
+
+export const probeAdmission =
+  (
+    name: string,
+    readConfig: Effect.Effect<typeof RelayConfig.Type, RelayFault>,
+    receipts: Pick<ReturnType<typeof journal>, "state">
+  ) =>
+  (mail: Effect.Success<T3ProbeReader["specimen"]>, now: number) =>
+    Effect.gen(function* admitProbe() {
+      const config = yield* readConfig;
+
+      if (
+        !wakeEnabled(config, name) ||
+        !postable(mail, config.threads?.[name]?.block ?? [])
+      ) {
+        return yield* new RelayFault({
+          reason: "Relay policy did not admit the signed probe",
+        });
+      }
+
+      const bar = yield* receipts.state(name, now);
+
+      if (wakeBlock(bar, now, config.wakesPerHour ?? 6) !== undefined) {
+        return yield* new RelayFault({
+          reason: "Relay journal did not permit a wake",
+        });
+      }
+
+      return (config.quietMinutes ?? 15) * 60_000;
+    });
 
 interface HeldMail {
   readonly ack: Parameters<HeldDelivery>[1];
@@ -154,10 +230,19 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
   const reader = follow(
     (mail, ack) =>
       Effect.sync(() => {
+        const { received } = mail;
+
+        if (
+          "body" in received &&
+          received.body === `${T3_PROBE_MARKER}${received.id}`
+        ) {
+          return;
+        }
+
         drained = false;
         inboxVersion += 1;
         highSeq = Math.max(highSeq, mail.seq ?? 0);
-        held.set(mail.received.id, { ack, mail });
+        held.set(received.id, { ack, mail });
       }),
     {
       afterSeq: cursor,
@@ -361,7 +446,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
         }
       } else if (!mail.received.verified) {
         heldCount += 1;
-      } else if (!block.includes(mail.received.from)) {
+      } else if (postable(mail.received, block)) {
         batch.push(entry);
       }
     }
@@ -431,24 +516,22 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
     yield* checkpoint;
 
-    if (
-      policy?.wake === "off" ||
-      !inHostScope(name, config.threadAllowlist) ||
-      batch.length === 0
-    ) {
+    if (!wakeEnabled(config, name) || batch.length === 0) {
       return true;
     }
 
     const bar = yield* receipts.state(name, now);
 
-    if (bar.uncertain) {
+    const blocked = wakeBlock(bar, now, config.wakesPerHour ?? 6);
+
+    if (blocked === "uncertain") {
       yield* alarm(
         `uncertain:${hour(now)}`,
         "T3 relay acceptance uncertain; wake held"
       );
-    } else if (bar.recent >= (config.wakesPerHour ?? 6)) {
+    } else if (blocked === "cap") {
       yield* alarm(`cap:${hour(now)}`, "T3 relay wake cap reached; mail held");
-    } else if (now >= bar.deadline) {
+    } else if (blocked === undefined) {
       yield* deliverBatch(
         batch,
         heldCount,
@@ -576,7 +659,7 @@ const settings = Effect.gen(function* settings() {
     Config.withDefault(`${home}/.local/bin/t3`)
   );
 
-  return { adapter: t3(executable, base), state };
+  return { adapter: t3(executable, base), base, state };
 });
 
 const configFailure = () =>
@@ -737,7 +820,7 @@ export const reconcile = (thread: string, notAccepted: boolean) =>
   }).pipe(Effect.scoped);
 
 export const relay = Effect.gen(function* relay() {
-  const { adapter, state } = yield* settings;
+  const { adapter, base, state } = yield* settings;
 
   const { read: readConfig } = yield* configuration;
 
@@ -746,6 +829,95 @@ export const relay = Effect.gen(function* relay() {
   yield* receipts.init;
 
   const fibers = yield* FiberMap.make<string>();
+
+  const startProbe = (dedicated: typeof ProbeSeat.Type, socket: string) =>
+    Effect.gen(function* runDedicated() {
+      let reader: T3ProbeReader | undefined;
+
+      yield* probeSocket(socket, (seat) =>
+        Effect.suspend(() => {
+          if (
+            seat.name !== dedicated.name ||
+            seat.thread !== dedicated.thread ||
+            reader === undefined
+          ) {
+            return Effect.succeed(
+              probeUnavailable(
+                seat,
+                "No running probe reader for the requested seat"
+              )
+            );
+          }
+
+          const { name, thread } = dedicated;
+
+          return checkProbe(
+            seat,
+            reader,
+            readProbeProjection(projectionFile(base), thread),
+            probeAdmission(name, readConfig, receipts)
+          );
+        })
+      );
+
+      const runProbeReader = Effect.gen(function* runProbeReader() {
+        const enrollment = yield* relayProbeEnrollment(dedicated.thread);
+
+        if (
+          Option.isNone(enrollment) ||
+          enrollment.value.name !== dedicated.name ||
+          !isThreadName(dedicated.name)
+        ) {
+          return yield* new RelayFault({
+            reason: "Probe seat does not match a local T3 enrollment",
+          });
+        }
+
+        const inbox = yield* Inbox;
+
+        yield* inbox.attach(dedicated.name);
+
+        const nonce = yield* Effect.forEach([0, 1, 2, 3], () =>
+          Random.nextIntBetween(0, 2 ** 32)
+        );
+
+        const session = `t3-relay-probe:${nonce.join("-")}`;
+
+        return yield* inbox.t3ProbeReader(session, (active) =>
+          Effect.sync(() => {
+            reader = active;
+          })
+        );
+      }).pipe(
+        Effect.provide(clientLayer),
+        Effect.ensuring(
+          Effect.sync(() => {
+            reader = undefined;
+          })
+        ),
+        Effect.matchEffect({
+          onFailure: () =>
+            Effect.logWarning("T3 relay probe reader unavailable; will retry"),
+          onSuccess: () => Effect.void,
+        }),
+        Effect.repeat(interval)
+      );
+
+      yield* Effect.forkScoped(runProbeReader);
+
+      return yield* Effect.never;
+    }).pipe(
+      Effect.scoped,
+      Effect.tapError((failure) =>
+        Effect.logWarning("T3 relay probe socket unavailable; will retry", {
+          reason: reasonOf(failure),
+        })
+      ),
+      Effect.retry(interval),
+      Effect.ignore
+    );
+
+  let boot: typeof RelayConfig.Type | undefined;
 
   let failures = 0;
 
@@ -799,12 +971,34 @@ export const relay = Effect.gen(function* relay() {
   yield* Effect.gen(function* scan() {
     const seats = yield* eligibleSeats;
 
-    yield* readConfig;
+    const config = yield* readConfig;
 
-    yield* discover({
+    if (boot === undefined) {
+      const { probeSeat, probeSocket: socket } = config;
+
+      if ((probeSeat === undefined) !== (socket === undefined)) {
+        return yield* new RelayFault({
+          reason: "Configure both probeSeat and probeSocket, or neither",
+        });
+      }
+
+      if (probeSeat !== undefined && socket !== undefined) {
+        yield* Effect.forkScoped(startProbe(probeSeat, socket));
+      }
+
+      boot = config;
+    }
+
+    const dedicated = boot.probeSeat;
+
+    return yield* discover({
       fibers,
       launch,
-      seats,
+      seats: seats.filter(
+        ({ record, thread }) =>
+          dedicated === undefined ||
+          (record.name !== dedicated.name && thread !== dedicated.thread)
+      ),
     });
   }).pipe(
     Effect.tap(() =>
@@ -813,12 +1007,13 @@ export const relay = Effect.gen(function* relay() {
       })
     ),
     Effect.matchEffect({
-      onFailure: () =>
+      onFailure: (failure) =>
         Effect.gen(function* alarmConfig() {
           failures += 1;
 
           yield* Effect.logWarning(
-            "T3 relay cannot read its configuration or enrollments"
+            "T3 relay could not discover seats or initialize the configured probe",
+            { reason: reasonOf(failure) }
           );
 
           if (failures < alarmAfter) {

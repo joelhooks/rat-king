@@ -116,6 +116,7 @@ export interface ConsumeOptions {
     receipt: AttentionReceipt.MainValue
   ) => Effect.Effect<void>;
   readonly ackOnReturn?: boolean;
+  readonly leaseOnly?: boolean;
   readonly idlePollInterval?: Duration.Input | undefined;
   readonly harness: Lease.MainValue["harness"];
   readonly renders?: readonly string[];
@@ -769,6 +770,8 @@ export const consume = <E, R>(
         })
       );
 
-      yield* Effect.raceFirst(intake, renew);
+      yield* options.leaseOnly === true
+        ? renew
+        : Effect.raceFirst(intake, renew);
     })
   );

@@ -164,6 +164,7 @@ export interface ConsumeOptions {
     readonly onRetryMetric?: RetryObserver;
     readonly onAttentionReceipt?: (receipt: AttentionReceipt.MainValue) => Effect.Effect<void>;
     readonly ackOnReturn?: boolean;
+    readonly leaseOnly?: boolean;
     readonly idlePollInterval?: Duration.Input | undefined;
     readonly harness: Lease.MainValue["harness"];
     readonly renders?: readonly string[];

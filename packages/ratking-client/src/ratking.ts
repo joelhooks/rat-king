@@ -785,6 +785,19 @@ interface FollowOptions {
   readonly retrying: Effect.Effect<void>;
 }
 
+export const T3_PROBE_MARKER = "ratking:t3-relay-probe:v1:";
+
+export interface T3ProbeReader {
+  readonly lease: Effect.Effect<
+    Pick<LeaseHolder, "generation" | "expiresAt">,
+    NotDelivered
+  >;
+  readonly specimen: Effect.Effect<
+    Pick<Inbound, "from" | "verified">,
+    NotDelivered
+  >;
+}
+
 export class Inbox extends Context.Service<
   Inbox,
   {
@@ -798,6 +811,10 @@ export class Inbox extends Context.Service<
       options: HoldOptions
     ) => Effect.Effect<void, NotDelivered | LeaseHeld>;
     readonly holder: Effect.Effect<Option.Option<LeaseHolder>, NotDelivered>;
+    readonly t3ProbeReader: (
+      session: string,
+      ready: (reader: T3ProbeReader) => Effect.Effect<void>
+    ) => Effect.Effect<void, NotDelivered>;
     readonly change: (
       change: AttentionChange
     ) => Effect.Effect<AttentionValue, NotDelivered>;
@@ -4813,6 +4830,123 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       )
   );
 
+  const t3ProbeReader = Effect.fn("RatKing.t3ProbeReader")(
+    function* t3ProbeReader(
+      probeSession: string,
+      ready: (reader: T3ProbeReader) => Effect.Effect<void>
+    ) {
+      const own = yield* awaitSelf;
+
+      if (
+        settings.refuse.includes(own.name) ||
+        settings.relays.some(
+          (relay) => relay.name === own.name || relay.to === own.name
+        )
+      ) {
+        return yield* refused("NotAttempted")(
+          "Name reserved for another reader"
+        );
+      }
+
+      const client = yield* prepare({
+        endpoint: settings.endpoint,
+        own: yield* ownIdentity(own.identity),
+        peers: peersOf(yield* directory.documents),
+        serviceDid: settings.serviceDid,
+      });
+
+      return yield* client.consume(
+        () => Effect.die("Probe reader cannot receive mail"),
+        {
+          failOnHeld: true,
+          harness: {
+            $type: "sh.mschf.ratking.runtime.lease#other",
+            kind: "ratking-t3-relay",
+            sessionId: probeSession,
+          },
+          leaseName: own.name,
+          leaseOnly: true,
+          onLease: (held) =>
+            ready({
+              lease: Effect.gen(function* probeLease() {
+                const actual = yield* client
+                  .resolveLease(own.did)
+                  .pipe(Effect.mapError(unreachable));
+
+                const now = yield* Clock.currentTimeMillis;
+
+                if (
+                  actual.leaseId !== held.leaseId ||
+                  actual.generation !== held.generation ||
+                  actual.harness.sessionId !== probeSession ||
+                  !(Date.parse(actual.expiresAt) > now)
+                ) {
+                  return yield* refused("NotAttempted")(
+                    "Probe reader no longer holds the lease"
+                  );
+                }
+
+                return {
+                  expiresAt: actual.expiresAt,
+                  generation: actual.generation,
+                };
+              }),
+              specimen: Effect.gen(function* probeSpecimen() {
+                const signed = yield* client.seal(
+                  own.did,
+                  (id) =>
+                    Schema.encodeSync(PayloadJson)({
+                      body: `${T3_PROBE_MARKER}${id}`,
+                      cc: [],
+                      from: own.name,
+                      kind: "message",
+                      thread: id,
+                      to: own.name,
+                    }),
+                  { encrypt: false }
+                );
+
+                const opened = yield* client.open(signed).pipe(
+                  Effect.catchIf(
+                    (error) => error.error === "UnknownSigningKey",
+                    () =>
+                      client
+                        .refresh(own.did)
+                        .pipe(Effect.andThen(client.open(signed)))
+                  )
+                );
+
+                const { inbound } = yield* inboundOf(own, opened);
+
+                if (
+                  inbound.body !==
+                    `${T3_PROBE_MARKER}${signed.aad.messageId}` ||
+                  inbound.from !== own.name
+                ) {
+                  return yield* refused("NotAttempted")(
+                    "Probe specimen binding was not preserved"
+                  );
+                }
+
+                return inbound;
+              }).pipe(
+                Effect.mapError((error) =>
+                  Schema.is(NotDelivered)(error) ? error : unreachable(error)
+                )
+              ),
+            }),
+          renders: ["ratking:t3-relay-probe"],
+        }
+      );
+    },
+    Effect.scoped,
+    (effect) =>
+      effect.pipe(
+        Effect.provideService(HttpClient.HttpClient, http),
+        Effect.catchTag("MailboxClientError", unreachable)
+      )
+  );
+
   const hold = Effect.fn("RatKing.hold")(function* hold(
     deliver: HeldDelivery,
     options: HoldOptions
@@ -5710,6 +5844,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           ),
         sentBySelf,
         statusOf,
+        t3ProbeReader,
       })
     )
   );

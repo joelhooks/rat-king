@@ -334,6 +334,33 @@ export const enrolledRecord = Effect.fn("T3.enrolledRecord")(
   Effect.orElseSucceed(() => Option.none<EnrollmentValue>())
 );
 
+export const relayProbeEnrollment = Effect.fn("T3.relayProbeEnrollment")(
+  function* relayProbeEnrollment(thread: string) {
+    const active = yield* enrolledRecord(thread);
+
+    if (Option.isSome(active)) {
+      return active;
+    }
+
+    const path = yield* Path.Path;
+
+    const folder = yield* seatsFolder;
+
+    const filename = `${yield* seatKey(thread)}.json`;
+
+    return yield* inspectRecord(
+      path.join(folder, "retired", "relay", filename)
+    ).pipe(
+      Effect.option,
+      Effect.map(
+        Option.flatMap((seat) =>
+          seat.thread === thread ? Option.some(seat.record) : Option.none()
+        )
+      )
+    );
+  }
+);
+
 export const enrolledName = (thread: string) =>
   enrolledRecord(thread).pipe(Effect.map(Option.map((record) => record.name)));
 

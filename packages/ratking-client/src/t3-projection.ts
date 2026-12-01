@@ -30,20 +30,34 @@ export const projectionFile = (base: string) =>
 const unavailable = () =>
   new T3ProjectionError({ reason: "T3 projection is unavailable" });
 
-export const readProjection = (file: string, thread: string) =>
+const projectionSql = (
+  extra = ""
+) => `SELECT t.archived_at, t.created_at, t.deleted_at, t.updated_at, r.completed_at, r.run_id ${extra}
+  FROM orchestration_v2_projection_threads t
+  LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = (
+    SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = t.thread_id ORDER BY ordinal DESC LIMIT 1
+  ) WHERE t.thread_id = ?`;
+
+const ProbeProjection = Schema.Struct({
+  ...Projection.fields,
+  activeRunId: Schema.NullOr(Schema.String),
+  pendingRequestCount: Schema.Int,
+  status: Schema.String,
+});
+
+const read = <S extends Schema.ConstraintDecoder<unknown>>(
+  file: string,
+  thread: string,
+  sql: string,
+  schema: S
+) =>
   Effect.try({
     catch: unavailable,
     try: () => {
       const db = new DatabaseSync(file, { readOnly: true });
 
       try {
-        return db
-          .prepare(`SELECT t.archived_at, t.created_at, t.deleted_at, t.updated_at, r.completed_at, r.run_id
-        FROM orchestration_v2_projection_threads t
-        LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = (
-          SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = t.thread_id ORDER BY ordinal DESC LIMIT 1
-        ) WHERE t.thread_id = ?`)
-          .get(thread);
+        return db.prepare(sql).get(thread);
       } finally {
         db.close();
       }
@@ -52,8 +66,24 @@ export const readProjection = (file: string, thread: string) =>
     Effect.flatMap((row) =>
       row === undefined
         ? Effect.succeed(row)
-        : Schema.decodeUnknownEffect(Projection)(row).pipe(
+        : Schema.decodeUnknownEffect(schema)(row).pipe(
             Effect.mapError(unavailable)
           )
     )
+  );
+
+export const readProjection = (file: string, thread: string) =>
+  read(file, thread, projectionSql(), Projection);
+
+export const readProbeProjection = (file: string, thread: string) =>
+  read(
+    file,
+    thread,
+    projectionSql(`,
+    COALESCE(r.status, 'idle') AS status,
+    (SELECT run_id FROM orchestration_v2_projection_runs
+      WHERE thread_id = t.thread_id AND status NOT IN ('completed', 'failed', 'cancelled', 'interrupted', 'rolled_back') LIMIT 1) AS activeRunId,
+    (SELECT COUNT(*) FROM orchestration_v2_projection_runtime_requests
+      WHERE thread_id = t.thread_id AND status = 'pending') AS pendingRequestCount`),
+    ProbeProjection
   );

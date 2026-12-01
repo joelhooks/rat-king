@@ -5433,7 +5433,7 @@ var consume = (mailbox, did, handler, options) => Effect31.scoped(
         return Effect31.fail(error);
       })
     );
-    yield* Effect31.raceFirst(intake, renew);
+    yield* options.leaseOnly === true ? renew : Effect31.raceFirst(intake, renew);
   })
 );
 

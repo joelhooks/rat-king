@@ -16,4 +16,30 @@ The hourly cap defaults to six attempts. An exit 2 counts against the cap and de
 
 A missing or unreadable projection is a failed pass, not proof of retirement. The relay retires a seat only after three consecutive passes with an archived or deleted row and a successful desk alarm. A later send from that exact thread can restore the same seat and key when its local T3 projection shows it live again. Older retirement records and explicit operator retirements are not automatically restored.
 
+## Turn-free probe
+
+Leave this off unless the host already has an enrolled, archived canary thread with its original signing identity. Set both keys in the relay config and restart **only the relay** to enable it:
+
+```json
+{
+  "probeSeat": {
+    "name": "example/t3-aaaaaaaa",
+    "thread": "aaaaaaaa-example-thread"
+  },
+  "probeSocket": "/private/owned/dir/probe.sock"
+}
+```
+
+Use an absolute socket path no longer than 103 bytes in a directory owned by the relay user with mode `0700`. The runner runs as the same user. An existing socket path is never unlinked to take over the listener. If a crash leaves a stale socket, confirm the relay is stopped before removing that exact socket. Keep the archived row and the local enrollment record (a relay-retired record under `retired/relay/` also works). A deleted, missing or unarchived row fails. Do not create or reopen a T3 thread for the probe. The configured seat is excluded from normal delivery for the full process lifetime. Remove both keys and restart the relay to disable it; don't unarchive the seat.
+
+```sh
+ratking-t3-relay probe --socket /private/owned/dir/probe.sock example/t3-aaaaaaaa aaaaaaaa-example-thread
+```
+
+The CLI prints one JSON line (`version: 1`, `ok`, `name`, `thread`, `stages`) and exits nonzero on failure. Evaluate `lease`, then `projection`, then `admission`. A failed stage includes `reason`; dependent stages are `skipped`. A pass reports the live `generation` and `expiresAt`, `archived: true`, and `verified: true` / `postable: true` respectively. The CLI times out after 15 seconds; allow 20 seconds in the runner.
+
+The relay owns a real, lease-only reader for the archived seat. It seals a marked, addressed Rat King message and opens it in memory using the real signature and sender checks. The probe checks live relay policy and the wake journal without recording an attempt. It reads the T3 projection directly in SQLite read-only mode, then runs the shared idle and quiet-time check against persisted run and request state, treating archive status as a probe-only exception. This does not check T3's live `thread show` view, the production mailbox send/intake path, or provider acceptance. It never starts T3, publishes or acknowledges mail, or puts the specimen in a T3 thread, mailbox or local conversation journal.
+
+## Recovery
+
 To recover an unresolved attempt, stop the relay so you aren't reconciling an in-flight dispatch. Run `"$RATKING_T3_RELAY_NODE" "$RATKING_T3_RELAY_ENTRY" reconcile <thread-id-or-rat-king-name>` with the same environment. It looks for the relay's unique marker on a T3 user message linked to a run, records that run if found, and leaves acknowledgement to replay on restart. An absent projection row is not proof of non-acceptance: a queued turn may not yet be visible. Use `--not-accepted` only after independently confirming T3 did not accept the turn. Then restart the relay; mail is still held for a fresh check. Never clear a journal row just because a command timed out.
