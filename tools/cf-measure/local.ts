@@ -116,7 +116,8 @@ const supervise = Effect.fn("Measure.supervise")(function* supervise(
 
 export const serveLocal = Effect.fn("Measure.serveLocal")(function* serveLocal(
   inputs: typeof Inputs.Type,
-  documents: string
+  documents: string,
+  views?: "names"
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -127,19 +128,25 @@ export const serveLocal = Effect.fn("Measure.serveLocal")(function* serveLocal(
     "../../apps/mailbox/src/hosted-worker.ts"
   );
 
+  const vars = hostedVars({
+    bundleDocuments: true,
+    documents,
+    gatewayModel: "",
+    gatewayUrl: "",
+    hostedDid: inputs.hosted.did,
+    model: "faux",
+    serviceDid: inputs.service.did,
+    sidecar: false,
+  });
+
+  if (views !== undefined) {
+    Object.assign(vars, { NAME_STATE_VIEWS: views });
+  }
+
   const prepared = yield* prepareDeployment(entrypoint, hostedBindings, {
     commit: "local",
     documents,
-    vars: hostedVars({
-      bundleDocuments: true,
-      documents,
-      gatewayModel: "",
-      gatewayUrl: "",
-      hostedDid: inputs.hosted.did,
-      model: "faux",
-      serviceDid: inputs.service.did,
-      sidecar: false,
-    }),
+    vars,
     version: "local",
   }).pipe(
     Effect.mapError(

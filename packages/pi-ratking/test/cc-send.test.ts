@@ -11,6 +11,7 @@ import { expect } from "vitest";
 
 import { document, identity } from "../../mailbox-client/test/identity.ts";
 import { runAction } from "../src/tool.ts";
+import { missingPeerResponse } from "./fake-mailbox.ts";
 import { harness } from "./harness.ts";
 
 it.live.prop(
@@ -29,6 +30,15 @@ it.live.prop(
 
       const http = HttpClient.make((request) =>
         Effect.gen(function* fakeMailbox() {
+          const missing = missingPeerResponse(
+            request,
+            "did:web:missing.agents.example.invalid"
+          );
+
+          if (missing !== undefined) {
+            return HttpClientResponse.fromWeb(request, missing);
+          }
+
           if (
             !request.url.endsWith("sh.mschf.ratking.mailbox.send") ||
             !Predicate.isTagged(request.body, "Uint8Array")
@@ -112,13 +122,6 @@ it.live.prop(
           expect(envelopes).toHaveLength(0);
         }
 
-        const rejected = yield* ratking
-          .send("alice", body, { cc: ["missing"] })
-          .pipe(Effect.flip);
-
-        expect(rejected.code).toBe("UnknownName");
-        expect(envelopes).toHaveLength(0);
-
         for (const target of ["alice", "tester"]) {
           const self = yield* ratking
             .send(target, body, { cc: ["bob", "tester"], encrypt })
@@ -130,7 +133,7 @@ it.live.prop(
 
         const tool = yield* runAction("ratking", 600, {
           action: "send",
-          cc: ["bob", "alice", "bob"],
+          cc: ["missing", "bob", "alice", "bob"],
           encrypt,
           message: body,
           quiet,
@@ -138,6 +141,7 @@ it.live.prop(
         });
 
         expect(tool.isError).toBe(false);
+        expect(tool.text).toContain("CC skipped: missing");
         expect(tool.text).toContain(
           quiet ? "alice: quiet copy, no wake" : "alice: woken (to)"
         );

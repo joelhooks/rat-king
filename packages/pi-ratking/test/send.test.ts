@@ -14,6 +14,7 @@ import { HttpClient, HttpClientResponse } from "effect/http";
 import { expect } from "vitest";
 
 import { document, identity } from "../../mailbox-client/test/identity.ts";
+import { missingPeerResponse } from "./fake-mailbox.ts";
 import { harness } from "./harness.ts";
 
 const Status = Schema.Literals([400, 403, 409, 500, 503]);
@@ -21,7 +22,7 @@ const Status = Schema.Literals([400, 403, 409, 500, 503]);
 const Reason = Schema.Literals(["Conflict", "LeaseMismatch"]);
 
 it.live.prop(
-  "a send the mailbox does not take is a typed NOT DELIVERED after retrying only uncertain admission or a lease that moved under it, and an unknown name never reaches the network",
+  "a send the mailbox does not take is a typed NOT DELIVERED after retrying only uncertain admission or a lease that moved under it, and an unknown name never reaches admission",
   [Arbitrary.schema(Status), Arbitrary.schema(Reason)],
   ([status, reason]) =>
     Effect.gen(function* loudFailure() {
@@ -31,6 +32,15 @@ it.live.prop(
 
       const http = HttpClient.make((request) =>
         Effect.sync(() => {
+          const missing = missingPeerResponse(
+            request,
+            "did:web:nobody.agents.example.invalid"
+          );
+
+          if (missing !== undefined) {
+            return HttpClientResponse.fromWeb(request, missing);
+          }
+
           const isSend = request.url.endsWith("sh.mschf.ratking.mailbox.send");
 
           if (isSend && Predicate.isTagged(request.body, "Uint8Array")) {

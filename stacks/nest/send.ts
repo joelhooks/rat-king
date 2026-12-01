@@ -617,10 +617,14 @@ export const sendCommand = Effect.fn("Nest.send")(function* sendCommand(
   yield* Console.error(DEPRECATION);
 
   const lines: string[] = [];
+  const output = yield* Console.Console;
 
   yield* runRatking(wrappedArgs(argv)).pipe(
     Effect.provideService(Console.Console, {
       ...console,
+      error: (...parts: readonly unknown[]) => {
+        output.error(...parts);
+      },
       log: (...parts: readonly unknown[]) => {
         lines.push(parts.join(" "));
       },

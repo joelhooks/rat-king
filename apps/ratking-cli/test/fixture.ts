@@ -157,6 +157,11 @@ export const quietAttention = (): FakeAttention => ({
 });
 
 export interface FakeIssuer {
+  readonly peers?: (
+    did: string
+  ) => Effect.Effect<{ readonly body: Schema.Json; readonly status: number }>;
+  readonly unregisteredAtAdmission?: ReadonlySet<string>;
+  readonly liveNames?: readonly Schema.Json[];
   readonly roles?: readonly Schema.Json[];
   readonly routes?: ReadonlyMap<
     string,
@@ -168,7 +173,18 @@ const ROLE_PAGE = 2;
 
 const unavailable = { body: { error: "MailboxUnavailable" }, status: 503 };
 
+const isDirectoryRequest = (nsid: string) =>
+  nsid.includes(".identity.") || nsid.endsWith(".getPeerDocument");
+
 const issuerAnswer = (issuer: FakeIssuer, nsid: string, url: URL) => {
+  if (
+    nsid.endsWith(".listNames") &&
+    url.searchParams.get("status") === "live" &&
+    issuer.liveNames !== undefined
+  ) {
+    return { body: { names: issuer.liveNames }, status: 200 };
+  }
+
   if (nsid.endsWith(".resolveRecipient")) {
     return (
       issuer.routes?.get(url.searchParams.get("name") ?? "") ?? unavailable
@@ -190,6 +206,42 @@ const issuerAnswer = (issuer: FakeIssuer, nsid: string, url: URL) => {
     status: 200,
   };
 };
+
+const directoryAnswer = Effect.fn("Fixture.directoryAnswer")(
+  function* directoryAnswer(
+    issuer: FakeIssuer,
+    nsid: string,
+    url: URL,
+    documents: Map<string, Schema.Json>
+  ) {
+    if (!nsid.endsWith(".getPeerDocument")) {
+      return issuerAnswer(issuer, nsid, url);
+    }
+
+    const did = url.searchParams.get("did") ?? "";
+
+    if (issuer.peers !== undefined) {
+      return yield* issuer.peers(did);
+    }
+
+    const existing = documents.get(did);
+
+    if (existing !== undefined) {
+      return { body: { document: existing }, status: 200 };
+    }
+
+    const peer = yield* identity(did);
+    const publicDocument = yield* document(peer);
+
+    const wire = yield* Schema.decodeEffect(Schema.fromJsonString(Schema.Json))(
+      JSON.stringify(publicDocument)
+    );
+
+    documents.set(did, wire);
+
+    return { body: { document: wire }, status: 200 };
+  }
+);
 
 export const fakeMailbox = (
   mails: readonly Mail[],
@@ -316,6 +368,13 @@ export const fakeMailbox = (
         };
       }
 
+      if (
+        issuer.unregisteredAtAdmission?.has(sent.envelope.aad.recipientDid) ===
+        true
+      ) {
+        return { body: { error: "NotRegistered" }, status: 404 };
+      }
+
       sends.push(sent.envelope);
 
       return {
@@ -333,6 +392,8 @@ export const fakeMailbox = (
         status: 200,
       };
     });
+
+  const documents = new Map<string, Schema.Json>();
 
   const answer = (nsid: string, url: URL, text: string) =>
     Effect.gen(function* route() {
@@ -403,8 +464,8 @@ export const fakeMailbox = (
         return yield* admission(text, now);
       }
 
-      if (nsid.includes(".identity.")) {
-        return issuerAnswer(issuer, nsid, url);
+      if (isDirectoryRequest(nsid)) {
+        return yield* directoryAnswer(issuer, nsid, url, documents);
       }
 
       if (nsid.endsWith("attention.getPreferences")) {

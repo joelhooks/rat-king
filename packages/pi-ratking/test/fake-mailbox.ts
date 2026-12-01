@@ -50,9 +50,25 @@ export interface FakeMailbox {
   readonly seen: Deferred.Deferred<boolean>;
 }
 
+export const missingPeerResponse = (
+  request: { readonly url: string },
+  did: string
+) => {
+  const url = new URL(request.url);
+
+  return url.pathname.endsWith(".getPeerDocument") &&
+    url.searchParams.get("did") === did
+    ? Response.json({ error: "NotRegistered" }, { status: 404 })
+    : undefined;
+};
+
 export const fakeMailbox = (
   mode: MailboxMode,
-  roles?: readonly Schema.Json[]
+  roles?: readonly Schema.Json[],
+  directory?: {
+    readonly missing: string;
+    readonly live?: readonly Schema.Json[];
+  }
 ): FakeMailbox => {
   const requests: Defs.EncryptedEnvelopeValue[] = [];
   const calls: string[] = [];
@@ -66,6 +82,21 @@ export const fakeMailbox = (
       const nsid = new URL(request.url).pathname.replace("/xrpc/", "");
 
       calls.push(nsid);
+
+      if (directory !== undefined) {
+        const missing = missingPeerResponse(request, directory.missing);
+
+        if (missing !== undefined) {
+          return HttpClientResponse.fromWeb(request, missing);
+        }
+
+        if (nsid.endsWith(".listNames")) {
+          return HttpClientResponse.fromWeb(
+            request,
+            Response.json({ names: directory.live ?? [] })
+          );
+        }
+      }
 
       if (
         nsid.endsWith(".acquireLease") &&

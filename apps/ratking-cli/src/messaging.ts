@@ -9,7 +9,11 @@ import type {
   Delivered,
   SendOptions,
 } from "@rat-king/ratking-client/ratking";
-import { Inbox, RatKing } from "@rat-king/ratking-client/ratking";
+import {
+  Inbox,
+  RatKing,
+  recipientWarningLines,
+} from "@rat-king/ratking-client/ratking";
 import { withSummaryLead } from "@rat-king/ratking-client/summary";
 import { Effect, FileSystem, Option, Schema, Stdio, Stream } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
@@ -61,8 +65,8 @@ const readBody = Effect.fn("RatkingCli.readBody")(function* readBody(
   );
 });
 
-const deliveredDocument = (delivered: Delivered) =>
-  withField(
+const deliveredDocument = (delivered: Delivered) => {
+  const receipt = withField(
     withField(
       {
         id: delivered.id,
@@ -77,8 +81,17 @@ const deliveredDocument = (delivered: Delivered) =>
     delivered.resolvedTo
   );
 
-const presenceLines = (delivered: Delivered) =>
-  delivered.presence === undefined ? [] : [delivered.presence];
+  return withField(
+    withField(receipt, "directoryUnchecked", delivered.directoryUnchecked),
+    "droppedCc",
+    delivered.droppedCc
+  );
+};
+
+const deliveryNotes = (delivered: Delivered) => [
+  ...recipientWarningLines(delivered),
+  ...(delivered.presence === undefined ? [] : [delivered.presence]),
+];
 
 const messageText = Effect.fn("RatkingCli.messageText")(function* messageText(
   body: Option.Option<string>
@@ -231,7 +244,7 @@ export const sendCommand = Command.make(
           ),
           lines: [
             sentLine("sent", delivered),
-            ...presenceLines(delivered),
+            ...deliveryNotes(delivered),
             ...(delivered.hint === undefined ? [] : [delivered.hint]),
             ...(clamp === undefined ? [] : [clamp.note]),
           ],
@@ -320,11 +333,12 @@ export const askCommand = Command.make(
               reply === undefined
                 ? [
                     sentLine("asked", delivered),
-                    ...presenceLines(delivered),
+                    ...deliveryNotes(delivered),
                     replyMailboxLine(me.name, args.as),
                   ]
                 : [
                     sentLine("asked", delivered),
+                    ...deliveryNotes(delivered),
                     replyMailboxLine(me.name, args.as),
                     `🐀 reply from ${reply.from} · ${short(reply.id)}`,
                     "",
@@ -403,7 +417,7 @@ export const replyCommand = Command.make(
             },
             lines: [
               `${sentLine("replied", delivered)} · to ${short(parent)}`,
-              ...presenceLines(delivered),
+              ...deliveryNotes(delivered),
               replyMailboxLine(me.name, args.as),
             ],
           } satisfies Report;

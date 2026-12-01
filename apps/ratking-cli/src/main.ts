@@ -1,5 +1,5 @@
 import { NodeServices, NodeCrypto } from "@effect/platform-node";
-import { Effect, Layer, Logger, Option, References } from "effect";
+import { Effect, Logger, Option, References } from "effect";
 import { Command } from "effect/cli";
 
 import { isUsageError, refuseUsage } from "../../mailbox/cli/usage.ts";
@@ -63,6 +63,10 @@ const runCommand = (args: readonly string[]) =>
     Effect.provide(NodeCrypto.layer)
   );
 
+export const cliLogger = Logger.layer([
+  Logger.withConsoleError(Logger.formatLogFmt),
+]);
+
 export const runRatking = (args: readonly string[]) =>
   t3Thread.pipe(
     Effect.flatMap((thread) =>
@@ -74,14 +78,9 @@ export const runRatking = (args: readonly string[]) =>
             operatorRefusal(thread.value)
           )
         : runCommand(args)
-    )
+    ),
+    Effect.provide(cliLogger)
   );
-
-export const cliLogger = Logger.layer([
-  Logger.withConsoleError(Logger.formatLogFmt),
-]);
 
 export const main = (args: readonly string[]) =>
-  runRatking(args).pipe(
-    Effect.provide(Layer.mergeAll(cliLogger, NodeServices.layer))
-  );
+  runRatking(args).pipe(Effect.provide(NodeServices.layer));

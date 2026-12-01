@@ -11,6 +11,7 @@ import { HttpClient, HttpClientResponse } from "effect/http";
 import { expect } from "vitest";
 
 import { document, identity } from "../../mailbox-client/test/identity.ts";
+import { missingPeerResponse } from "./fake-mailbox.ts";
 import { harness } from "./harness.ts";
 
 it.live.prop(
@@ -24,6 +25,15 @@ it.live.prop(
 
       const http = HttpClient.make((request) =>
         Effect.gen(function* fakeMailbox() {
+          const missing = missingPeerResponse(
+            request,
+            "did:web:missing.agents.example.invalid"
+          );
+
+          if (missing !== undefined) {
+            return HttpClientResponse.fromWeb(request, missing);
+          }
+
           if (
             !request.url.endsWith("sh.mschf.ratking.mailbox.send") ||
             !Predicate.isTagged(request.body, "Uint8Array")

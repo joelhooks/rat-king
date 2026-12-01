@@ -820,6 +820,126 @@ const expectRefusal = (seen: Refusal) => {
   expectUndeliverable(seen);
 };
 
+const checkStanding = (
+  hex: string,
+  tail: string,
+  slug: string,
+  standing: typeof Standing.Type,
+  notRegistered = false
+) =>
+  Effect.gen(function* refusal() {
+    const fs = yield* FileSystem.FileSystem;
+    const who = yield* people;
+    const home = yield* fs.makeTempDirectoryScoped();
+    const thread = `mcp:${hex}${tail}`;
+    const target = `${slug}/t3-${hex}`;
+    const desk = `${slug}/live-desk`;
+    const mailbox = fakeMailbox([]);
+
+    const now = yield* Clock.currentTimeMillis;
+
+    const bare: EnrollmentValue = {
+      enrolledAt: DateTime.formatIso(
+        DateTime.makeUnsafe(
+          standing === "active-minting" ? now - 30_000 : now - 600_000
+        )
+      ),
+      lane: "t3",
+      name: target,
+      project: slug,
+      row: `t3-${hex}`,
+    };
+
+    const record = standing === "gone-no-desk" ? bare : { ...bare, desk };
+
+    if (
+      standing === "gone" ||
+      standing === "gone-no-desk" ||
+      standing === "unreadable-retired"
+    ) {
+      yield* writeSeat(`${seats(home)}/retired`, thread, record);
+    }
+
+    if (standing === "unreadable-retired") {
+      yield* fs.chmod(`${seats(home)}/retired/${thread}.json`, 0o644);
+    }
+
+    if (standing.startsWith("active")) {
+      yield* writeSeat(seats(home), thread, record);
+    }
+
+    const [status, error] = peerStatus[standing];
+
+    const lookup = peerAnswers(
+      mailbox.http,
+      status,
+      notRegistered &&
+        (standing === "active-minting" || standing === "active-no-relay")
+        ? "NotRegistered"
+        : error
+    );
+
+    const http = HttpClient.make((request) =>
+      request.url.includes("getPresence")
+        ? Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              Response.json({
+                did: who.peerDocument.id,
+                held: standing !== "active-no-relay",
+                renders: standing === "active" ? [T3_RELAY_RENDER] : undefined,
+              })
+            )
+          )
+        : lookup.execute(request)
+    );
+
+    const wiring = harness(yield* fs.makeTempDirectoryScoped(), http, [], {
+      secrets: seeded(who),
+    });
+
+    if (
+      standing === "active" ||
+      standing === "active-legacy" ||
+      (standing === "active-no-relay" && !notRegistered)
+    ) {
+      yield* Directory.use((directory) =>
+        directory.record(target, who.peerDocument)
+      ).pipe(Effect.provide(wiring));
+    }
+
+    const out = yield* invoke(wiring, { HOME: home }, home, [
+      "send",
+      "--as",
+      "tester",
+      "--to",
+      target,
+      "--body",
+      "hello",
+      "--json",
+    ]);
+
+    yield* exitCode;
+
+    const document = yield* Schema.decodeEffect(Document)(
+      out.stdout.join("\n")
+    );
+
+    expectRefusal({
+      desk,
+      document,
+      file: `${seats(home)}/retired/${thread}.json`,
+      sends: mailbox.sends.length,
+      standing:
+        standing === "active-no-relay" && notRegistered
+          ? "active-unminted"
+          : standing,
+      status,
+      stderr: out.stderr.join("\n"),
+      target,
+    });
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
+
 it.effect.prop(
   "a send to a gone or never-minted T3 thread is refused naming its desk, with --to advice only when a desk is on record; a failed lookup is a retryable unavailable error; a live one sends",
   [
@@ -828,110 +948,20 @@ it.effect.prop(
     Arbitrary.schema(Slug),
     Arbitrary.schema(Standing),
   ],
-  ([hex, tail, slug, standing]) =>
-    Effect.gen(function* refusal() {
-      const fs = yield* FileSystem.FileSystem;
-      const who = yield* people;
-      const home = yield* fs.makeTempDirectoryScoped();
-      const thread = `mcp:${hex}${tail}`;
-      const target = `${slug}/t3-${hex}`;
-      const desk = `${slug}/live-desk`;
-      const mailbox = fakeMailbox([]);
-
-      const now = yield* Clock.currentTimeMillis;
-
-      const bare: EnrollmentValue = {
-        enrolledAt: DateTime.formatIso(
-          DateTime.makeUnsafe(
-            standing === "active-minting" ? now - 30_000 : now - 600_000
-          )
-        ),
-        lane: "t3",
-        name: target,
-        project: slug,
-        row: `t3-${hex}`,
-      };
-
-      const record = standing === "gone-no-desk" ? bare : { ...bare, desk };
-
-      if (
-        standing === "gone" ||
-        standing === "gone-no-desk" ||
-        standing === "unreadable-retired"
-      ) {
-        yield* writeSeat(`${seats(home)}/retired`, thread, record);
-      }
-
-      if (standing === "unreadable-retired") {
-        yield* fs.chmod(`${seats(home)}/retired/${thread}.json`, 0o644);
-      }
-
-      if (standing.startsWith("active")) {
-        yield* writeSeat(seats(home), thread, record);
-      }
-
-      const [status, error] = peerStatus[standing];
-      const lookup = peerAnswers(mailbox.http, status, error);
-
-      const http = HttpClient.make((request) =>
-        request.url.includes("getPresence")
-          ? Effect.succeed(
-              HttpClientResponse.fromWeb(
-                request,
-                Response.json({
-                  did: who.peerDocument.id,
-                  held: standing !== "active-no-relay",
-                  renders:
-                    standing === "active" ? [T3_RELAY_RENDER] : undefined,
-                })
-              )
-            )
-          : lookup.execute(request)
-      );
-
-      const wiring = harness(yield* fs.makeTempDirectoryScoped(), http, [], {
-        secrets: seeded(who),
-      });
-
-      if (
-        standing === "active" ||
-        standing === "active-legacy" ||
-        standing === "active-no-relay"
-      ) {
-        yield* Directory.use((directory) =>
-          directory.record(target, who.peerDocument)
-        ).pipe(Effect.provide(wiring));
-      }
-
-      const out = yield* invoke(wiring, { HOME: home }, home, [
-        "send",
-        "--as",
-        "tester",
-        "--to",
-        target,
-        "--body",
-        "hello",
-        "--json",
-      ]);
-
-      yield* exitCode;
-
-      const document = yield* Schema.decodeEffect(Document)(
-        out.stdout.join("\n")
-      );
-
-      expectRefusal({
-        desk,
-        document,
-        file: `${seats(home)}/retired/${thread}.json`,
-        sends: mailbox.sends.length,
-        standing,
-        status,
-        stderr: out.stderr.join("\n"),
-        target,
-      });
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  ([hex, tail, slug, standing]) => checkStanding(hex, tail, slug, standing),
   { arbitrary: { runs: 40 }, timeout: 60_000 }
+);
+
+it.effect.prop(
+  "404 NotRegistered preserves the T3 minting window and the desk advice once it has elapsed",
+  [Arbitrary.schema(Hex), Arbitrary.schema(Tail), Arbitrary.schema(Slug)],
+  ([hex, tail, slug]) =>
+    Effect.forEach(
+      ["active-minting", "active-no-relay"] as const,
+      (standing) => checkStanding(hex, tail, slug, standing, true),
+      { discard: true }
+    ),
+  { arbitrary: { runs: 8 }, timeout: 60_000 }
 );
 
 it.effect.prop(

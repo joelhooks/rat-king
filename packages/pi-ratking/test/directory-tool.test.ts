@@ -1,6 +1,7 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import { Directory } from "@rat-king/ratking-client/directory";
+import { didFor } from "@rat-king/ratking-client/name";
 import { RatKing, ReaderState } from "@rat-king/ratking-client/ratking";
 import {
   Arbitrary,
@@ -28,18 +29,36 @@ it.live.prop(
       const fs = yield* FileSystem.FileSystem;
       const state = yield* fs.makeTempDirectoryScoped();
 
-      const { http } = fakeMailbox("reject", [
-        { name: "proj", role: "Project desk", target: "project/desk" },
-      ]);
-
       const peer = yield* identity("did:web:peer.example.invalid");
+      const peerDoc = yield* document(peer);
+
+      const wireDoc = yield* Schema.decodeEffect(
+        Schema.fromJsonString(Schema.Json)
+      )(JSON.stringify(peerDoc));
+
+      const { http } = fakeMailbox(
+        "reject",
+        [{ name: "proj", role: "Project desk", target: "project/desk" }],
+        {
+          live: [
+            {
+              did: peer.did,
+              document: wireDoc,
+              name: "project/desk",
+              status: "live",
+            },
+          ],
+          missing: didFor("did:web:{agent}.agents.example.invalid", {}, typo),
+        }
+      );
+
       yield* Effect.gen(function* proof() {
         const directory = yield* Directory;
         const ratking = yield* RatKing;
         const absent = yield* directory.resolve("unrelated").pipe(Effect.flip);
 
         expect(absent.reason).not.toContain("did you mean");
-        yield* directory.record("project/desk", yield* document(peer));
+        yield* directory.record("project/desk", peerDoc);
         const live = yield* Deferred.make<boolean>();
 
         yield* ratking.run(

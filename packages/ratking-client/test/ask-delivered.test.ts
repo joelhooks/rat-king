@@ -126,7 +126,11 @@ it.live.prop(
     Effect.gen(function* dispatchHook() {
       const fs = yield* FileSystem.FileSystem;
       const state = yield* fs.makeTempDirectoryScoped();
-      const mailbox = fakeMailbox("accept");
+
+      const mailbox = fakeMailbox("accept", undefined, {
+        missing: "did:web:nobody.agents.example.invalid",
+      });
+
       const peer = yield* identity("did:web:peer.agents.example.invalid");
       const seenAtHook: number[] = [];
 

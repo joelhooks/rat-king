@@ -60,6 +60,7 @@ export type ErrorBodyValue = typeof ErrorBody.Type;
 
 export const KnownErrors = [
   "LeaseMismatch",
+  "NotRegistered",
   "Retired",
   "RoleUnresolved",
   "InvalidRequest",

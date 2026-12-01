@@ -5,7 +5,7 @@ import { Arbitrary, Effect, Layer, Option, Schema } from "effect";
 import { expect } from "vitest";
 
 import { Caller } from "../src/caller.ts";
-import { peerDocument } from "../src/documents.ts";
+import { checkRecipientRegistration, peerDocument } from "../src/documents.ts";
 import { errorResponse } from "../src/failure.ts";
 import { AgentName, fingerprint, nameDid } from "../src/issuer-policy.ts";
 import type { PublicDocument } from "../src/issuer-policy.ts";
@@ -258,6 +258,50 @@ it.effect(
       expect(refusal.error).toBe("MailboxUnavailable");
       expect(refusal.status).toBe(503);
       expect(calls.issuer).toHaveLength(1);
+      expect(calls.mailbox).toEqual([]);
+    }).pipe(Effect.scoped)
+);
+
+it.effect.prop(
+  "recipient checks cache only positive bindings, fail open on issuer errors, and never touch the recipient mailbox",
+  [
+    Arbitrary.schema(AgentName),
+    Arbitrary.schema(
+      Schema.Literals(["registered", "missing", "unbound", "unavailable"])
+    ),
+  ],
+  ([name, mode]) =>
+    Effect.gen(function* open() {
+      const did = nameDid(didTemplate, name);
+
+      const { bind, calls, env } = yield* world({
+        failIssuer: mode === "unavailable",
+        issuerBound: mode !== "unbound",
+        views: "names",
+      });
+
+      if (mode === "registered") {
+        yield* bind(name);
+      }
+
+      if (mode === "missing") {
+        const error = yield* checkRecipientRegistration(env, did).pipe(
+          Effect.flip
+        );
+
+        expect(error).toMatchObject({ error: "NotRegistered", status: 404 });
+        expect(calls.mailbox).toEqual([]);
+
+        yield* bind(name);
+      }
+
+      yield* checkRecipientRegistration(env, did);
+      yield* checkRecipientRegistration(env, did);
+
+      expect(calls.issuer).toHaveLength(
+        { missing: 2, registered: 1, unavailable: 2, unbound: 0 }[mode]
+      );
+      expect(calls.issuer.every((peer) => peer === did)).toBe(true);
       expect(calls.mailbox).toEqual([]);
     }).pipe(Effect.scoped)
 );

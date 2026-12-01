@@ -98,22 +98,6 @@ interface SignerDirectory extends DirectoryLookup {
   ) => Promise<string>;
 }
 
-const registeredIn = (
-  directory: DirectoryLookup,
-  did: string,
-  status: number
-) =>
-  Effect.tryPromise({
-    catch: () => failure("MailboxUnavailable", 503),
-    try: () => directory.directoryDocument(did),
-  }).pipe(
-    Effect.flatMap((known) =>
-      Option.isSome(Option.fromNullishOr(known))
-        ? Effect.void
-        : Effect.fail(failure("NotRegistered", status))
-    )
-  );
-
 export const BOOTSTRAP_TTL_MILLIS = 30_000;
 
 export const ISSUER_CALL_TIMEOUT_MILLIS = 2000;
@@ -152,7 +136,7 @@ interface SignerMemo {
   readonly views: BoundedMemo;
 }
 
-type IssuerNamespace = NonNullable<DocumentBindings["ISSUER"]>;
+type IssuerNamespace = NonNullable<PeerBindings["ISSUER"]>;
 
 const signerMemos = new WeakMap<IssuerNamespace, SignerMemo>();
 
@@ -226,8 +210,8 @@ const cachedBootstrap = Effect.fn("DidResolver.cachedBootstrap")(
   }
 );
 
-const registeredSigner = Effect.fn("DidResolver.registeredSigner")(
-  function* registeredSigner(
+const registeredDid = Effect.fn("Directory.registeredDid")(
+  function* registeredDid(
     memo: SignerMemo,
     directory: DirectoryLookup,
     signer: string
@@ -248,8 +232,22 @@ const registeredSigner = Effect.fn("DidResolver.registeredSigner")(
       return true;
     }
 
+    return false;
+  }
+);
+
+const registeredSigner = Effect.fn("DidResolver.registeredSigner")(
+  function* registeredSigner(
+    memo: SignerMemo,
+    directory: DirectoryLookup,
+    signer: string
+  ) {
+    if (yield* registeredDid(memo, directory, signer)) {
+      return true;
+    }
+
     if (memo.unregistered.get(signer) === undefined) {
-      memo.unregistered.set(signer, now);
+      memo.unregistered.set(signer, yield* Clock.currentTimeMillis);
       yield* Effect.logWarning("Directory unregistered signer").pipe(
         Effect.annotateLogs({ did: signer })
       );
@@ -358,23 +356,56 @@ const backfillSigner = Effect.fn("DidResolver.backfillSigner")(
   }
 );
 
-const requireRegistration = (
-  env: Pick<PeerBindings, "ISSUER" | "NAME_STATE_VIEWS">,
-  peer: string
-) =>
-  Effect.fromNullishOr(env.ISSUER?.getByName(issuerInstance)).pipe(
-    Effect.mapError(() => failure("MailboxUnavailable", 503)),
-    Effect.flatMap((directory) =>
-      Effect.tryPromise({
-        catch: () => failure("MailboxUnavailable", 503),
-        try: () => directory.directoryBootstrap(env.NAME_STATE_VIEWS),
-      }).pipe(
-        Effect.flatMap((bootstrap) =>
-          bootstrap ? Effect.void : registeredIn(directory, peer, 404)
-        )
-      )
+const requireRegistration = Effect.fn("Directory.requireRegistration")(
+  function* requireRegistration(
+    env: Pick<PeerBindings, "ISSUER" | "NAME_STATE_VIEWS">,
+    peer: string
+  ) {
+    const namespace = env.ISSUER;
+
+    if (namespace === undefined) {
+      return yield* failure("MailboxUnavailable", 503);
+    }
+
+    const directory = yield* Effect.try({
+      catch: () => failure("MailboxUnavailable", 503),
+      try: () => namespace.getByName(issuerInstance),
+    });
+
+    const memo = memoOf(namespace);
+
+    if (yield* cachedBootstrap(memo, directory, env.NAME_STATE_VIEWS)) {
+      return yield* Effect.void;
+    }
+
+    if (!(yield* registeredDid(memo, directory, peer))) {
+      return yield* failure("NotRegistered", 404);
+    }
+
+    return yield* Effect.void;
+  }
+);
+
+export const checkRecipientRegistration = Effect.fn(
+  "Directory.checkRecipientRegistration"
+)(function* checkRecipientRegistration(
+  env: Pick<PeerBindings, "DID_DOCUMENTS" | "ISSUER" | "NAME_STATE_VIEWS">,
+  did: string
+) {
+  if (configuredDocuments(env).some((document) => document.id === did)) {
+    return;
+  }
+
+  yield* requireRegistration(env, did).pipe(
+    Effect.catchIf(
+      (error) => error.error !== "NotRegistered",
+      () =>
+        Effect.logWarning(
+          "Recipient directory check unavailable; mailbox admission continues"
+        ).pipe(Effect.annotateLogs({ did }))
     )
   );
+});
 
 export const peerDocument = (
   env: PeerBindings,
