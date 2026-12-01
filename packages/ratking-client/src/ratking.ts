@@ -73,7 +73,7 @@ import { injects, recipientLevels } from "./delivery.ts";
 import type { RecipientLevelValue } from "./delivery.ts";
 import { digestFor } from "./digest.ts";
 import { projectLocalNames } from "./directory-list.ts";
-import { matchesName } from "./directory-view.ts";
+import { closestName, matchesName } from "./directory-view.ts";
 import { Directory, writePrivateJson } from "./directory.ts";
 import type { Listed, Resolved } from "./directory.ts";
 import { quietAsk, reasonOf } from "./errors.ts";
@@ -330,6 +330,27 @@ const SUCCESSION_WINDOW_MS = 900_000;
 
 const ROUTE_MS = "3 seconds";
 
+const PEER_TTL_MS = 60_000;
+
+const makePeerCache = () =>
+  recentMap<
+    string,
+    { readonly document: PeerDocument; readonly until: number }
+  >(10_000);
+
+const peerCaches = new WeakMap<
+  HttpClient.HttpClient,
+  ReturnType<typeof makePeerCache>
+>();
+
+const peerCache = (http: HttpClient.HttpClient) => {
+  const cache = peerCaches.get(http) ?? makePeerCache();
+
+  peerCaches.set(http, cache);
+
+  return cache;
+};
+
 export class LeaseHeld extends Schema.TaggedError<LeaseHeld>()("LeaseHeld", {
   expiresAt: Schema.String,
   harness: Schema.String,
@@ -479,9 +500,15 @@ interface Admitted {
   readonly resolvedTo?: string;
 }
 
-type Target = Resolved & { readonly resolvedTo?: string };
+type Target = Omit<Resolved, "document"> & {
+  readonly document?: PeerDocument;
+  readonly resolvedTo?: string;
+};
 
 const targetRow = (target: Target) => target.resolvedTo ?? target.name;
+
+const selfTarget = (target: Target, own: Self, allowSelfWake: boolean) =>
+  target.did === own.did && !(allowSelfWake && target.name === own.name);
 
 const routed = <I extends object>(intent: I, target: Target) =>
   target.resolvedTo === undefined
@@ -516,7 +543,24 @@ export interface HandledAck {
   readonly id: string;
 }
 
-export interface Delivered extends Admitted {
+interface RecipientWarnings {
+  readonly directoryUnchecked?: true;
+  readonly droppedCc?: readonly string[];
+}
+
+export const recipientWarningLines = ({
+  directoryUnchecked,
+  droppedCc = [],
+}: RecipientWarnings) => [
+  ...(droppedCc.length > 0 ? [`CC skipped: ${droppedCc.join(", ")}`] : []),
+  ...(directoryUnchecked === true
+    ? [
+        "Recipient directory check unavailable; continued with existing routing and keys where possible",
+      ]
+    : []),
+];
+
+export interface Delivered extends Admitted, RecipientWarnings {
   readonly hint?: string;
   readonly presence?: string;
   readonly recipients?: readonly RecipientLevelValue[];
@@ -529,7 +573,7 @@ interface FrontLoops {
   readonly handled: (id: string) => Effect.Effect<void, NotDelivered>;
 }
 
-interface Sent {
+interface Sent extends RecipientWarnings {
   readonly from: string;
   readonly to: string;
   readonly cc: readonly string[];
@@ -885,6 +929,9 @@ const threadIdentity = (
     Effect.map((minted) => minted.identity)
   );
 
+const notRegistered = (failure: MailboxClientError) =>
+  failure.status === 404 && failure.error === "NotRegistered";
+
 const absent = (failure: { readonly _tag: string }) =>
   Schema.is(MailboxClientError)(failure) && failure.status === 404;
 
@@ -910,6 +957,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const http = yield* HttpClient.HttpClient;
+  const peerDocuments = peerCache(http);
   const store = yield* SecretStore;
   const issuer = yield* Issuer;
 
@@ -2288,15 +2336,15 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
   const lookup = Effect.fn("RatKing.lookup")(function* lookup(
     identity: Parameters<typeof ownIdentity>[0],
-    requested: string
+    did: string
   ) {
-    const name = canonicalName(settings.reserved, requested);
+    const key = JSON.stringify([settings.endpoint, settings.serviceDid, did]);
+    const cached = peerDocuments.get(key);
+    const now = yield* Clock.currentTimeMillis;
 
-    if (!Schema.is(AgentName)(name)) {
-      return yield* refused("UnknownName")(name);
+    if (cached !== undefined && now < cached.until) {
+      return cached.document;
     }
-
-    const did = didFor(settings.didTemplate, settings.reserved, name);
 
     const document = yield* Effect.gen(function* fetchDocument() {
       const client = yield* prepare({
@@ -2307,12 +2355,81 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       });
 
       return yield* client.refresh(did);
-    }).pipe(Effect.scoped, Effect.provideService(HttpClient.HttpClient, http));
+    }).pipe(
+      Effect.scoped,
+      Effect.provideService(HttpClient.HttpClient, http),
+      Deadline.timeoutOrElse({
+        duration: ROUTE_MS,
+        orElse: () =>
+          Effect.fail(
+            new MailboxClientError({ reason: "Peer directory timed out" })
+          ),
+      })
+    );
 
-    yield* directory.record(name, document).pipe(Effect.ignore);
+    const at = yield* Clock.currentTimeMillis;
 
-    return { did, document, name };
+    peerDocuments.set(key, { document, until: at + PEER_TTL_MS });
+
+    return document;
   });
+
+  const unknownRecipient = Effect.fn("RatKing.unknownRecipient")(
+    function* unknownRecipient(identity: RuntimeIdentity, name: string) {
+      const retired = yield* directory.retired;
+      const successor = retired[name]?.successor;
+      const candidates: string[] = [];
+
+      if (successor === undefined) {
+        yield* Effect.gen(function* readLiveNames() {
+          let cursor: string | undefined;
+          const cursors = new Set<string>();
+
+          for (;;) {
+            const params = { limit: 100, status: "live" };
+
+            if (cursor !== undefined) {
+              Object.assign(params, { cursor });
+            }
+
+            const response = yield* issuerCall(identity)({
+              input: undefined,
+              method: "GET",
+              nsid: ListNames.Method.nsid,
+              params,
+            });
+
+            if (response.status !== 200) {
+              return;
+            }
+
+            const output = yield* Schema.decodeUnknownEffect(ListNames.Output)(
+              response.body
+            );
+
+            candidates.push(
+              ...output.names
+                .filter(
+                  (entry) => entry.status === "live" && entry.name !== name
+                )
+                .map((entry) => entry.name)
+            );
+
+            if (output.cursor === undefined || cursors.has(output.cursor)) {
+              return;
+            }
+
+            cursors.add(output.cursor);
+            ({ cursor } = output);
+          }
+        }).pipe(Deadline.timeout(ROUTE_MS), Effect.ignore);
+      }
+
+      const suggestion = successor ?? closestName(name, candidates);
+
+      return `${name} is not registered${suggestion === undefined ? "" : `; did you mean ${suggestion}?`}. Nothing was sent to it.`;
+    }
+  );
 
   const recalled = (id: string, asker: string): Received => {
     const from = canonicalName(settings.reserved, asker);
@@ -2365,9 +2482,16 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
   };
 
   const resolveRow = Effect.fn("RatKing.resolveRow")(function* resolveRow(
-    identity: Parameters<typeof ownIdentity>[0],
-    row: string
-  ) {
+    identity: RuntimeIdentity,
+    row: string,
+    requested: string,
+    routedDid: string | undefined,
+    copy: boolean,
+    gate: {
+      readonly unchecked: () => boolean;
+      readonly warn: Effect.Effect<void>;
+    }
+  ): Effect.fn.Return<Target, NotDelivered> {
     const standing = isThreadName(row)
       ? Option.some(
           yield* standingOf(row).pipe(
@@ -2389,21 +2513,52 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       return yield* t3Refusal(row, gone.value);
     }
 
-    const now = yield* Clock.currentTimeMillis;
+    if (!Schema.is(AgentName)(row)) {
+      return yield* refused("UnknownName")(
+        `${requested} is not a valid Rat King name`
+      );
+    }
 
-    return yield* directory.resolve(row).pipe(
-      Effect.catchTag("UnknownName", (error) =>
-        lookup(identity, row).pipe(
-          Effect.mapError((failure) =>
-            Option.match(standing, {
-              onNone: () =>
-                refused("UnknownName")(`${error.name}: ${error.reason}`),
-              onSome: (found) => lookupFault(row, found, failure, now),
-            })
-          )
-        )
-      )
-    );
+    const local = yield* directory.resolve(row).pipe(Effect.option);
+
+    if (Option.isSome(local)) {
+      return local.value;
+    }
+
+    const did =
+      routedDid ?? didFor(settings.didTemplate, settings.reserved, row);
+
+    if (gate.unchecked() && Option.isNone(standing)) {
+      return { did, name: row };
+    }
+
+    const document = yield* lookup(identity, did).pipe(Effect.result);
+
+    if (Result.isSuccess(document)) {
+      yield* directory.record(row, document.success).pipe(Effect.ignore);
+
+      return { did, document: document.success, name: row };
+    }
+
+    if (Option.isSome(standing)) {
+      const now = yield* Clock.currentTimeMillis;
+
+      return yield* lookupFault(row, standing.value, document.failure, now);
+    }
+
+    if (notRegistered(document.failure)) {
+      if (copy) {
+        return yield* refused("UnknownName")(`${requested} is not registered`);
+      }
+
+      return yield* refused("UnknownName")(
+        yield* unknownRecipient(identity, requested)
+      );
+    }
+
+    yield* gate.warn;
+
+    return { did, name: row };
   });
 
   const optionalCopy = (skip: boolean, name: string, failure: NotDelivered) =>
@@ -2417,7 +2572,8 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     function* resolveTarget(
       identity: Parameters<typeof ownIdentity>[0],
       name: string,
-      copy: boolean
+      copy: boolean,
+      gate: Parameters<typeof resolveRow>[5]
     ) {
       const route = yield* resolveRecipient(issuerCall(identity), name).pipe(
         Deadline.timeoutOrElse({
@@ -2445,9 +2601,26 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         onSome: (destination) => destination.name,
       });
 
-      const resolved = yield* resolveRow(identity, row).pipe(Effect.result);
+      const did = Option.getOrUndefined(
+        Option.flatMapNullishOr(route.success, (item) => item.did)
+      );
+
+      const resolved = yield* resolveRow(
+        identity,
+        row,
+        name,
+        did,
+        copy,
+        gate
+      ).pipe(Effect.result);
 
       if (Result.isFailure(resolved)) {
+        if (copy && resolved.failure.code === "UnknownName") {
+          yield* Effect.logWarning(`CC skipped: ${resolved.failure.reason}`);
+
+          return Option.none<Target>();
+        }
+
         return yield* optionalCopy(
           copy && isThreadName(row),
           name,
@@ -2460,6 +2633,52 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       return Option.some(
         Option.isSome(forwarded) ? { ...found, name, resolvedTo: row } : found
       );
+    }
+  );
+
+  const hasRecipientKey = Effect.fn("RatKing.hasRecipientKey")(
+    function* hasRecipientKey(target: Target, encrypt: boolean, copy: boolean) {
+      if (!encrypt || target.document !== undefined) {
+        return true;
+      }
+
+      const reason = `No trusted encryption key for ${target.name}; cannot send encrypted mail`;
+
+      if (!copy) {
+        return yield* refused("NotAttempted")(`${reason}. Nothing was sent.`);
+      }
+
+      yield* Effect.logWarning(`CC skipped: ${reason}`);
+
+      return false;
+    }
+  );
+
+  const checkAdmission = Effect.fn("RatKing.checkAdmission")(
+    function* checkAdmission(
+      identity: RuntimeIdentity,
+      target: Target,
+      primary: Target,
+      outcome: SendOutcome
+    ) {
+      if (
+        !SendOutcomes.$is("Rejected")(outcome) ||
+        !notRegistered(outcome.error)
+      ) {
+        return true;
+      }
+
+      if (target === primary) {
+        return yield* refused("UnknownName")(
+          yield* unknownRecipient(identity, target.name)
+        );
+      }
+
+      yield* Effect.logWarning(
+        `CC refused at admission: ${targetRow(target)} is not registered`
+      );
+
+      return false;
     }
   );
 
@@ -2495,30 +2714,51 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     ];
 
     const targets: Target[] = [];
+    const droppedCc: string[] = [];
+    const isText = Schema.is(Schema.String)(body);
+    const encrypt = options.encrypt ?? (isText ? settings.encrypt : true);
+    let warned = false;
+
+    const warn = Effect.gen(function* warnOnce() {
+      if (!warned) {
+        warned = true;
+
+        yield* Effect.logWarning(
+          "Recipient directory check unavailable; continuing where possible with existing routing and keys"
+        );
+      }
+    });
 
     const selfWake =
-      !Schema.is(Schema.String)(body) &&
-      Option.isSome(Schema.decodeUnknownOption(Wake.Main)(body));
+      !isText && Option.isSome(Schema.decodeUnknownOption(Wake.Main)(body));
 
-    for (const name of names) {
-      yield* reportPhase(options, SendPhase.Resolving({ name }));
+    const resolvedTargets = yield* Effect.forEach(
+      names,
+      (name, index) =>
+        reportPhase(options, SendPhase.Resolving({ name })).pipe(
+          Effect.andThen(
+            resolveTarget(own.identity, name, index !== 0, {
+              unchecked: () => warned,
+              warn,
+            })
+          ),
+          Effect.map((resolved) => ({ copy: index !== 0, name, resolved }))
+        ),
+      { concurrency: 4 }
+    );
 
-      const resolved = yield* resolveTarget(
-        own.identity,
-        name,
-        name !== names[0]
-      );
-
+    for (const { copy, name, resolved } of resolvedTargets) {
       if (Option.isNone(resolved)) {
+        if (copy) {
+          droppedCc.push(name);
+        }
+
         continue;
       }
 
       const target = resolved.value;
 
-      if (
-        target.did === own.did &&
-        !(selfWake && name === own.name && name === names[0])
-      ) {
+      if (selfTarget(target, own, selfWake && !copy)) {
         if (omitSelf) {
           continue;
         }
@@ -2526,6 +2766,12 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         return yield* refused("Self")(
           "Cannot message this Pi's own name, including cc"
         );
+      }
+
+      if (!(yield* hasRecipientKey(target, encrypt, copy))) {
+        droppedCc.push(name);
+
+        continue;
       }
 
       if (!targets.some((known) => known.did === target.did)) {
@@ -2607,6 +2853,8 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
                 { name }
               );
 
+              droppedCc.push(target.name);
+
               continue;
             }
 
@@ -2636,6 +2884,8 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
               yield* Effect.logWarning("T3 copy skipped: no live relay", {
                 name,
               });
+
+              droppedCc.push(target.name);
 
               continue;
             }
@@ -2670,11 +2920,27 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       }
     );
 
+    const warningsOf = (): RecipientWarnings => {
+      const warnings = {};
+
+      if (warned) {
+        Object.assign(warnings, { directoryUnchecked: true });
+      }
+
+      if (droppedCc.length > 0) {
+        Object.assign(warnings, { droppedCc });
+      }
+
+      return warnings;
+    };
+
     return yield* Effect.gen(function* sealAndSend() {
       const client = yield* prepare({
         endpoint: settings.endpoint,
         own: yield* ownIdentity(own.identity),
-        peers: targets.map((target) => target.document),
+        peers: targets.flatMap((target) =>
+          target.document === undefined ? [] : [target.document]
+        ),
         serviceDid: settings.serviceDid,
       });
 
@@ -2684,9 +2950,6 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         Match.when(Match.string, (text) => Option.some(text)),
         Match.orElse(() => Option.none<string>())
       );
-
-      const encrypt =
-        options.encrypt ?? (Option.isSome(textBody) ? settings.encrypt : true);
 
       yield* reportPhase(options, sealingPhase(encrypt));
 
@@ -2900,6 +3163,12 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
         const outcome = yield* attempt(1);
 
+        if (!(yield* checkAdmission(own.identity, target, primary, outcome))) {
+          droppedCc.push(target.name);
+
+          continue;
+        }
+
         const delivered = yield* SendOutcomes.$match(outcome, {
           Accepted: ({ receipt }) =>
             Effect.succeed(
@@ -2941,14 +3210,21 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
       const recipients = recipientLevels(
         primary.name,
-        deliverable.slice(1).map((target) => target.name),
+        accepted.slice(1).map((target) => target.to),
         options.kind ?? "message",
         options.quiet
       );
 
+      const warnings = warningsOf();
+
       const delivered: Delivered = Option.match(line, {
-        onNone: () => ({ ...admitted, recipients }),
-        onSome: (presence) => ({ ...admitted, presence, recipients }),
+        onNone: () => ({ ...admitted, ...warnings, recipients }),
+        onSome: (presence) => ({
+          ...admitted,
+          ...warnings,
+          presence,
+          recipients,
+        }),
       });
 
       const summary = oneLineSummary(options.summary ?? "");
@@ -2957,7 +3233,8 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         body: Option.getOrElse(textBody, () =>
           Option.getOrElse(json, () => "")
         ),
-        cc: deliverable.slice(1).map((target) => target.name),
+        cc: accepted.slice(1).map((target) => target.to),
+        ...warnings,
         encrypted: encrypt,
         from: own.name,
         kind: options.kind ?? "message",

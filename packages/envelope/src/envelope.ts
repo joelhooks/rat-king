@@ -34,7 +34,7 @@ export interface SealRequest {
   readonly signingKeyId: string;
   readonly signingKey: CryptoKey | Es256Signer;
   readonly recipientKeyId: string;
-  readonly recipientKey: CryptoKey;
+  readonly recipientKey?: CryptoKey;
 }
 
 export const seal = Effect.fn("Envelope.seal")(function* seal(
@@ -85,8 +85,16 @@ export const seal = Effect.fn("Envelope.seal")(function* seal(
     });
   }
 
+  const recipientPublicKey = request.recipientKey;
+
+  if (recipientPublicKey === undefined) {
+    return yield* new EnvelopeFailure({
+      reason: "Encryption requires a recipient key",
+    });
+  }
+
   const context = yield* cryptoOperation(() =>
-    hpke.createSenderContext({ info, recipientPublicKey: request.recipientKey })
+    hpke.createSenderContext({ info, recipientPublicKey })
   );
 
   const header = {

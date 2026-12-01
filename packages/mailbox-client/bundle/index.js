@@ -897,8 +897,14 @@ var seal = Effect5.fn("Envelope.seal")(function* seal2(request) {
       version: payload.version
     });
   }
+  const recipientPublicKey = request.recipientKey;
+  if (recipientPublicKey === void 0) {
+    return yield* new EnvelopeFailure({
+      reason: "Encryption requires a recipient key"
+    });
+  }
   const context = yield* cryptoOperation(
-    () => hpke.createSenderContext({ info, recipientPublicKey: request.recipientKey })
+    () => hpke.createSenderContext({ info, recipientPublicKey })
   );
   const header = {
     aad: payload.aad,
@@ -4768,6 +4774,7 @@ import {
   Effect as Effect40,
   Layer as Layer6,
   Match as Match4,
+  Option as Option7,
   Predicate as Predicate5,
   Result as Result4,
   Schema as Schema64
@@ -6295,13 +6302,16 @@ var prepare = Effect40.fn("Mailbox.prepare")(function* prepare2(options) {
       const payload = yield* Schema64.decodeUnknownEffect(
         Schema64.toType(SigningPayload)
       )(raw).pipe(Effect40.mapError(clientError));
-      const envelope = yield* seal({
-        payload,
+      const recipient = plaintext(payload) ? {} : {
         recipientKey: yield* resolver.resolve(
           to,
           `${to}#encryption`,
           "keyAgreement"
-        ),
+        )
+      };
+      const envelope = yield* seal({
+        ...recipient,
+        payload,
         recipientKeyId: `${to}#encryption`,
         signingKey,
         signingKeyId: `${identity.did}#atproto`
@@ -6370,7 +6380,7 @@ var prepare = Effect40.fn("Mailbox.prepare")(function* prepare2(options) {
   });
   const send = Effect40.fn("Mailbox.send")(
     function* send2(envelope, opts) {
-      if (!peers.has(envelope.aad.recipientDid)) {
+      if (!peers.has(envelope.aad.recipientDid) && !(plaintext(envelope) && payloads.has(envelope))) {
         return SendOutcomes.NotAttempted({ reason: "Unknown primary peer" });
       }
       const intent = {
@@ -6472,10 +6482,15 @@ var prepare = Effect40.fn("Mailbox.prepare")(function* prepare2(options) {
         )
       }).pipe(Effect40.mapError(clientError));
       if (response.status !== 200) {
-        return yield* new MailboxClientError({
+        const result = response.kind === "json" ? Schema64.decodeUnknownOption(XrpcErrorBody)(response.body) : Option7.none();
+        const refusal2 = {
           reason: "Peer directory request refused",
           status: response.status
-        });
+        };
+        if (Option7.isSome(result)) {
+          Object.assign(refusal2, { error: result.value.error });
+        }
+        return yield* new MailboxClientError(refusal2);
       }
       if (response.kind !== "json") {
         return yield* invalidPeer("Peer directory response is not JSON");
@@ -6761,12 +6776,12 @@ var Method23 = {
 };
 
 // packages/mailbox-client/src/inbox.ts
-import { Effect as Effect42, Option as Option7, Schema as Schema67 } from "effect";
+import { Effect as Effect42, Option as Option8, Schema as Schema67 } from "effect";
 var ErrorBody23 = Schema67.Struct({ error: Schema67.String });
 var phoneCall = Effect42.fn("Mailbox.phoneCall")(function* phoneCall2(transport, request, schema) {
   const response = yield* transport.request(request);
   if (response.kind !== "json" || response.status !== 200) {
-    const error = Option7.getOrUndefined(
+    const error = Option8.getOrUndefined(
       Schema67.decodeUnknownOption(ErrorBody23)(response.body)
     )?.error;
     return yield* new MailboxClientError({

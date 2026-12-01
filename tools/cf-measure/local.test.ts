@@ -8,6 +8,8 @@ import { Clock, DateTime, Effect, FileSystem, Path, Schema } from "effect";
 
 import {
   layer,
+  ownIdentity,
+  prepare,
   RatKingMailbox,
 } from "../../packages/mailbox-client/src/index.ts";
 import { drive, mailboxPort } from "./driver.ts";
@@ -43,7 +45,33 @@ it.live(
 
       expect(text.length).toBeGreaterThan(textBindingLimit);
 
-      const origin = yield* serveLocal(inputs, text);
+      const origin = yield* serveLocal(inputs, text, "names");
+      const [sender] = inputs.readers;
+
+      if (sender === undefined) {
+        throw new Error("Expected a sender identity");
+      }
+
+      const legacy = yield* prepare({
+        endpoint: origin,
+        own: yield* ownIdentity(sender),
+        peers: [],
+        serviceDid: inputs.service.did,
+      });
+
+      const missing = "did:web:missing.example.invalid";
+
+      const envelope = yield* legacy.seal(missing, "fixture mail", {
+        encrypt: false,
+      });
+
+      const rejected = yield* legacy.sendSealed(envelope);
+
+      expect(rejected._tag).toBe("Rejected");
+      expect(rejected).toMatchObject({
+        error: { error: "NotRegistered", status: 404 },
+      });
+
       const events: Event[] = [];
 
       const port = yield* mailboxPort(

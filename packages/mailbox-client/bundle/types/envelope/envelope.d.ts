@@ -12,7 +12,7 @@ export interface SealRequest {
     readonly signingKeyId: string;
     readonly signingKey: CryptoKey | Es256Signer;
     readonly recipientKeyId: string;
-    readonly recipientKey: CryptoKey;
+    readonly recipientKey?: CryptoKey;
 }
 export declare const seal: (request: SealRequest) => Effect.Effect<{
     readonly [x: string]: import("../lexicon/runtime.js").LexValue;

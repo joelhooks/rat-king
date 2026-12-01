@@ -57,6 +57,7 @@ import {
   SEND_RESULT_EVENT,
 } from "../src/extension.ts";
 import { shownIds } from "../src/pending.ts";
+import { missingPeerResponse } from "./fake-mailbox.ts";
 import { harness } from "./harness.ts";
 import { startSession } from "./start-session.ts";
 
@@ -349,6 +350,15 @@ it.live.prop(
 
       const http = HttpClient.make((request) =>
         Effect.gen(function* fakeMailbox() {
+          const missing = missingPeerResponse(
+            request,
+            "did:web:nobody.agents.example.invalid"
+          );
+
+          if (missing !== undefined) {
+            return HttpClientResponse.fromWeb(request, missing);
+          }
+
           const isSend = request.url.endsWith("sh.mschf.ratking.mailbox.send");
 
           if (!(isSend && Predicate.isTagged(request.body, "Uint8Array"))) {
@@ -966,6 +976,9 @@ it.live.prop(
 
               return Effect.succeed({ chain: [name], name });
             }),
+            Match.when("sh.mschf.ratking.mailbox.getPeerDocument", () =>
+              Effect.succeed({ document: peerDocument })
+            ),
             Match.when("sh.mschf.ratking.mailbox.send", () =>
               Effect.gen(function* sendStaffMail() {
                 if (!Predicate.isTagged(request.body, "Uint8Array")) {

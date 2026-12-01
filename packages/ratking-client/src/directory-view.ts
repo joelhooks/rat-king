@@ -144,6 +144,20 @@ const editDistance = (left: string, right: string): number => {
   return previous[right.length] ?? left.length;
 };
 
+const distanceLimit = (requested: string) =>
+  Math.max(2, Math.floor(requested.length / 3));
+
+export const closestName = (requested: string, names: readonly string[]) =>
+  names
+    .flatMap((name) => {
+      const distance = editDistance(requested, name);
+
+      return distance <= distanceLimit(requested) ? [{ distance, name }] : [];
+    })
+    .toSorted(
+      (a, b) => a.distance - b.distance || a.name.localeCompare(b.name)
+    )[0]?.name;
+
 interface RankedName {
   readonly distance: number;
   readonly name: string;
@@ -176,8 +190,7 @@ export const suggestNames = (
   const close = [...new Set(names)].flatMap((name) => {
     const rank = rankName(requested, name);
 
-    return rank.prefix ||
-      rank.distance <= Math.max(2, Math.floor(requested.length / 3))
+    return rank.prefix || rank.distance <= distanceLimit(requested)
       ? [rank]
       : [];
   });

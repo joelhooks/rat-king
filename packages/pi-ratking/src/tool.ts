@@ -27,6 +27,7 @@ import {
   Inbox,
   ReaderControl,
   ReaderState,
+  recipientWarningLines,
   SendPhase,
 } from "@rat-king/ratking-client/ratking";
 import type {
@@ -373,7 +374,7 @@ const presenceDetails = (delivered: Delivered) =>
 const recipientsOf = (delivered: Delivered) =>
   delivered.recipients ?? [{ level: "wake" as const, name: delivered.to }];
 
-export const receiptText = (lead: string, delivered: Delivered) => {
+const receiptLine = (lead: string, delivered: Delivered) => {
   if (delivered.delegated !== undefined) {
     return `Delivered to ${delivered.to}; delegated to ${delivered.delegated.to}${delivered.delegated.until === undefined ? "" : ` until ${delivered.delegated.until}`} (id ${delivered.id}, seq ${delivered.seq}).`;
   }
@@ -386,6 +387,11 @@ export const receiptText = (lead: string, delivered: Delivered) => {
       ].join("\n")
     : `${lead} ${delivered.to} over Rat King (id ${delivered.id}, seq ${delivered.seq}).`;
 };
+
+export const receiptText = (lead: string, delivered: Delivered) =>
+  [receiptLine(lead, delivered), ...recipientWarningLines(delivered)].join(
+    "\n"
+  );
 
 export const notDeliveredText = (error: NotDelivered | QuietAsk) =>
   Match.value(error.code).pipe(
@@ -1033,7 +1039,10 @@ export const runAction = Effect.fn("RatKing.runAction")(function* runAction(
         if (reply === undefined) {
           return ok(
             withPresence(
-              `✓ asked ${delivered.to} · ${delivered.id.slice(0, 8)}\nThe reply arrives as a message; your turn is not blocked.`,
+              [
+                `✓ asked ${delivered.to} · ${delivered.id.slice(0, 8)}\nThe reply arrives as a message; your turn is not blocked.`,
+                ...recipientWarningLines(delivered),
+              ].join("\n"),
               delivered
             ),
             {
@@ -1049,7 +1058,7 @@ export const runAction = Effect.fn("RatKing.runAction")(function* runAction(
           [
             ...(recipientsOf(delivered).length > 1
               ? [receiptText("Delivered to", delivered), ""]
-              : []),
+              : recipientWarningLines(delivered)),
             `**Reply from ${reply.from}** (id ${reply.id}):\n${reply.body}`,
           ].join("\n"),
           {

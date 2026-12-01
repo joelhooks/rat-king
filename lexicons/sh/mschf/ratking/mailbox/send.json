@@ -45,6 +45,7 @@
       },
       "errors": [
         { "name": "LeaseMismatch", "description": "Missing or stale sender lease fence." },
+        { "name": "NotRegistered", "description": "HTTP 404 means the authoritative directory does not know the recipient DID. Nothing was admitted." },
         { "name": "Retired", "description": "The recipient name is retired. The message reads '<name> was retired at <datetime>; current row is <successor>' or ends '; no successor'. Nothing was admitted." },
         { "name": "RoleUnresolved", "description": "resolvedFrom no longer resolves to the envelope's recipient, or its chain cycles or needs more than 3 hops. Resolve again and seal to the new recipient. Nothing was admitted." },
         {

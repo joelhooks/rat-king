@@ -59,6 +59,7 @@ import { seedFromMailbox } from "./directory-backfill.ts";
 import {
   documentsJson,
   documentsLayer,
+  checkRecipientRegistration,
   didAllowlist,
   peerDocument,
   configuredDocuments,
@@ -1457,6 +1458,18 @@ const issuerQuery = (
   }
 };
 
+const admitRecipient = Effect.fn("Worker.admitRecipient")(
+  function* admitRecipient(env: Bindings, nsid: string, recipient: string) {
+    if (recipient === trafficDid) {
+      return yield* failure("Forbidden", 403);
+    }
+
+    return yield* nsid === Send.Method.nsid
+      ? checkRecipientRegistration(env, recipient)
+      : Effect.void;
+  }
+);
+
 const confirmSend = (
   env: Bindings,
   sender: string,
@@ -2102,11 +2115,9 @@ const handleRequest = (
       };
     }
 
-    if (recipient === trafficDid) {
-      return yield* Effect.fail(failure("Forbidden", 403));
-    }
-
     scope.recipient = recipient;
+
+    yield* admitRecipient(env, nsid, recipient);
 
     const response = yield* Effect.tryPromise({
       catch: () => failure("MailboxUnavailable", 503),

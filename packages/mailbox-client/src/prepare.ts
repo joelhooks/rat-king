@@ -9,6 +9,7 @@ import * as Defs from "@rat-king/lexicon/defs";
 import { MailboxClient, clientLayer } from "@rat-king/lexicon/mailbox-client";
 import * as Peer from "@rat-king/lexicon/mailbox.getPeerDocument";
 import * as Send from "@rat-king/lexicon/mailbox.send";
+import { XrpcErrorBody } from "@rat-king/lexicon/runtime";
 import { Transport } from "@rat-king/lexicon/transport";
 import {
   Clock,
@@ -17,6 +18,7 @@ import {
   Effect,
   Layer,
   Match,
+  Option,
   Predicate,
   Result,
   Schema,
@@ -275,13 +277,19 @@ export const prepare = Effect.fn("Mailbox.prepare")(function* prepare(
         Schema.toType(Defs.SigningPayload)
       )(raw).pipe(Effect.mapError(clientError));
 
+      const recipient = plaintext(payload)
+        ? {}
+        : {
+            recipientKey: yield* resolver.resolve(
+              to,
+              `${to}#encryption`,
+              "keyAgreement"
+            ),
+          };
+
       const envelope = yield* sealEnvelope({
+        ...recipient,
         payload,
-        recipientKey: yield* resolver.resolve(
-          to,
-          `${to}#encryption`,
-          "keyAgreement"
-        ),
         recipientKeyId: `${to}#encryption`,
         signingKey,
         signingKeyId: `${identity.did}#atproto`,
@@ -408,7 +416,10 @@ export const prepare = Effect.fn("Mailbox.prepare")(function* prepare(
         readonly wakeReason?: Send.InputValue["wakeReason"];
       }
     ): Effect.fn.Return<SendResult> {
-      if (!peers.has(envelope.aad.recipientDid)) {
+      if (
+        !peers.has(envelope.aad.recipientDid) &&
+        !(plaintext(envelope) && payloads.has(envelope))
+      ) {
         return SendOutcomes.NotAttempted({ reason: "Unknown primary peer" });
       }
 
@@ -544,10 +555,21 @@ export const prepare = Effect.fn("Mailbox.prepare")(function* prepare(
         .pipe(Effect.mapError(clientError));
 
       if (response.status !== 200) {
-        return yield* new MailboxClientError({
+        const result =
+          response.kind === "json"
+            ? Schema.decodeUnknownOption(XrpcErrorBody)(response.body)
+            : Option.none();
+
+        const refusal = {
           reason: "Peer directory request refused",
           status: response.status,
-        });
+        };
+
+        if (Option.isSome(result)) {
+          Object.assign(refusal, { error: result.value.error });
+        }
+
+        return yield* new MailboxClientError(refusal);
       }
 
       if (response.kind !== "json") {
