@@ -19,6 +19,7 @@ import { ensureIdentity } from "./identity.ts";
 import { withLock } from "./lock.ts";
 import { AgentName } from "./name.ts";
 import { locateIdentitySecret } from "./secrets.ts";
+import { threadWorkspace } from "./t3-project.ts";
 
 export class T3EnrollmentError extends Schema.TaggedError<T3EnrollmentError>()(
   "T3EnrollmentError",
@@ -571,7 +572,25 @@ export const deriveRecord = Effect.fn("T3.deriveRecord")(
       return { enrolled: true, record: existing.value, thread };
     }
 
-    const project = yield* projectOf(cwd);
+    const workspace = yield* threadWorkspace(thread);
+
+    const project = yield* Option.match(workspace, {
+      onNone: () =>
+        projectOf(cwd).pipe(
+          Effect.mapError((error) =>
+            fail(
+              `T3's local database could not resolve a project workspace for this thread. Cwd fallback failed: ${reasonOf(error)}`
+            )
+          )
+        ),
+      onSome: (root) =>
+        projectOf(root).pipe(
+          Effect.mapError((error) =>
+            fail(`T3's project workspace could not be used: ${reasonOf(error)}`)
+          )
+        ),
+    });
+
     const name = `${project.slug}/${row.value}`;
 
     const unnamed = `${name} is not a valid Rat King name; run from the thread's project checkout`;

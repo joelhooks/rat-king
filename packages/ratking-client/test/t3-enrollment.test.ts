@@ -1,3 +1,5 @@
+import { DatabaseSync } from "node:sqlite";
+
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import {
@@ -125,6 +127,82 @@ const project = Effect.fn("Test.project")(function* project(
     slug: layout === "muster" ? slug : base,
   };
 });
+
+it.effect.prop(
+  "the local T3 workspace wins over cwd, with an actionable refusal if neither source resolves a project",
+  [
+    Arbitrary.schema(Hex),
+    Arbitrary.schema(Slug),
+    Arbitrary.schema(Schema.Boolean),
+  ],
+  ([hex, slug, v2]) =>
+    Effect.gen(function* projectFromThread() {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+
+      const workspace = yield* project(
+        "muster",
+        "different-checkout-name",
+        slug
+      );
+
+      const thread = `mcp:${hex}`;
+      const cwd = `${home}/.t3/userdata/attachments`;
+
+      yield* fs.makeDirectory(cwd, { recursive: true });
+
+      const expected = yield* deriveRecord(thread, workspace.cwd).pipe(
+        withHome(home)
+      );
+
+      yield* Effect.sync(() => {
+        const table = v2
+          ? "orchestration_v2_projection_threads"
+          : "projection_threads";
+
+        const db = new DatabaseSync(`${home}/.t3/userdata/statev2.sqlite`);
+
+        try {
+          db.exec(`CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, workspace_root TEXT, deleted_at TEXT);
+            CREATE TABLE ${table} (thread_id TEXT PRIMARY KEY, project_id TEXT, deleted_at TEXT)`);
+          db.prepare("INSERT INTO projection_projects VALUES (?, ?, NULL)").run(
+            "fixture",
+            workspace.cwd
+          );
+          db.prepare(`INSERT INTO ${table} VALUES (?, ?, NULL)`).run(
+            thread,
+            "fixture"
+          );
+        } finally {
+          db.close();
+        }
+      });
+
+      expect(
+        yield* enrolThread(thread, cwd).pipe(withHome(home))
+      ).toMatchObject({ name: expected.record.name, project: slug });
+
+      const unrelated = yield* project("git", "other-project", "other-project");
+
+      expect(
+        (yield* deriveRecord(thread, unrelated.cwd).pipe(withHome(home))).record
+          .name
+      ).toBe(expected.record.name);
+
+      const refusal = yield* enrolThread(`${thread}-unknown`, cwd).pipe(
+        withHome(home),
+        Effect.flip
+      );
+
+      expect(refusal.reason).toContain(
+        "T3's local database could not resolve a project workspace"
+      );
+      expect(refusal.reason).toContain(
+        `Cwd fallback failed: ${cwd} is not inside a git repo`
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 12 } }
+);
 
 it.effect.prop(
   "a bare, mcp: or mcp:launch: thread enrols as the project slug plus t3- and its first 8 hex, including from worktrees and with surrounding whitespace",
