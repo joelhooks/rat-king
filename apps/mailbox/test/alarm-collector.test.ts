@@ -319,7 +319,7 @@ it.effect.prop(
       expect(readings["ship.failed"].status).toBe(receipts ? "unknown" : "off");
       expect(readings["ship.churn"].status).toBe(receipts ? "unknown" : "off");
       expect(readings["digest.fail"].status).toBe(
-        quarantine || receipts ? "firing" : "unknown"
+        quarantine || receipts ? "firing" : "ok"
       );
 
       const incident = {

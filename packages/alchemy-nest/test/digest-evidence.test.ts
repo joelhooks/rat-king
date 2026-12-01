@@ -1,10 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { it } from "@effect/vitest";
+import { Effect, Schema } from "effect";
+import { describe, expect } from "vitest";
 
 import {
   emptySources,
   observeAlarms,
 } from "../../../stacks/nest/alarm-sources.ts";
 import type { AlarmFacts } from "../../../stacks/nest/alarm-sources.ts";
+import { alarmCycle, emptyJournal } from "../../../stacks/nest/alarm.ts";
+import { recorder, settings } from "./maintenance-fixtures.ts";
 
 const healthy: typeof AlarmFacts.Type = {
   cacheBreaches: [],
@@ -44,8 +48,13 @@ describe("digest.fail evidence", () => {
   });
 
   it("says the fleet digest failed when every measurement answered", () => {
-    expect(digestFor({ ...healthy, digest: "fail" })).toMatchObject({
+    expect(
+      observeAlarms(emptySources, { ...healthy, digest: "fail" }, 60_000)
+        .readings["digest.fail"]
+    ).toEqual({
       evidence: "Fleet digest failed",
+      severity: "warn",
+      status: "firing",
     });
   });
 
@@ -78,7 +87,66 @@ describe("digest.fail evidence", () => {
     expect(again.readings["digest.fail"]).toEqual({ status: "unknown" });
   });
 
-  it("stays ok when everything answered", () => {
-    expect(digestFor({ ...healthy, failed: [] })).toEqual({ status: "ok" });
-  });
+  it.effect.prop(
+    "without a digest, two missed cycles fire and the first clean cycle clears",
+    [Schema.Int.check(Schema.isBetween({ maximum: 86_400_000, minimum: 1 }))],
+    ([at]) =>
+      Effect.gen(function* proof() {
+        const clean = { ...healthy, digest: null };
+
+        const missed = {
+          ...clean,
+          failed: ["health"],
+          measurementFailed: true,
+        };
+
+        const output = recorder();
+
+        const first = yield* alarmCycle(
+          emptyJournal,
+          missed,
+          at,
+          settings,
+          output.ports
+        );
+
+        expect(first.alarms["digest.fail"]?.value ?? "ok").toBe("ok");
+
+        const firing = yield* alarmCycle(
+          first,
+          missed,
+          at + 60_000,
+          settings,
+          output.ports
+        );
+
+        expect(firing.alarms["digest.fail"]?.value).toBe("firing");
+
+        const recovered = yield* alarmCycle(
+          firing,
+          clean,
+          at + 120_000,
+          settings,
+          output.ports
+        );
+
+        expect(recovered.alarms["digest.fail"]?.value).toBe("recovered");
+
+        const settled = yield* alarmCycle(
+          recovered,
+          clean,
+          at + 2 * 60 * 60_000 + 120_000,
+          settings,
+          output.ports
+        );
+
+        expect(settled.alarms["digest.fail"]?.value ?? "ok").toBe("ok");
+
+        const notices = output.sent.filter(({ key }) => key === "digest.fail");
+
+        expect(notices).toHaveLength(2);
+
+        expect(notices[1]?.text).toContain("digest.fail cleared");
+      })
+  );
 });

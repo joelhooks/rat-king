@@ -812,7 +812,7 @@ const digestReading = (
     return unknown;
   }
 
-  return facts.digest === null ? unknown : ok;
+  return ok;
 };
 
 const trackStopMemory = (
