@@ -4,7 +4,12 @@ import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import { Directory } from "@rat-king/ratking-client/directory";
 import { didFor, secretName } from "@rat-king/ratking-client/name";
-import { Inbox, NotDelivered, RatKing } from "@rat-king/ratking-client/ratking";
+import {
+  Inbox,
+  NotDelivered,
+  RatKing,
+  T3_PROBE_MARKER,
+} from "@rat-king/ratking-client/ratking";
 import type { HeldDelivery, Peeked } from "@rat-king/ratking-client/ratking";
 import { Enrollment, ThreadId } from "@rat-king/ratking-client/t3-enrollment";
 import type { EnrollmentValue } from "@rat-king/ratking-client/t3-enrollment";
@@ -62,12 +67,16 @@ const mail = (
   id: number,
   from: string,
   trust: "verified" | "unknown" | "invalid",
-  refs: { readonly replyTo?: string; readonly thread?: string }
+  refs: {
+    readonly replyTo?: string;
+    readonly thread?: string;
+    readonly probe?: boolean;
+  }
 ): Peeked => {
   const item: Peeked = {
     encrypted: false,
     received: {
-      body: `body-${id}`,
+      body: refs.probe === true ? `${T3_PROBE_MARKER}mail-${id}` : `body-${id}`,
       cc: false,
       did: `did:example:${from}`,
       from,
@@ -590,6 +599,31 @@ it.effect(
       state.allowlist = [record.name];
       yield* tick;
       expect(actual.acked).toEqual([1]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "a marked specimen that reaches a normal reader never enters the T3 post or ack batch",
+  () =>
+    Effect.gen(function* noProbeTurn() {
+      const { actual, add, loop, state } = yield* modelRig();
+
+      state.wake = "on";
+      state.ready = true;
+
+      yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* add(1, "sender", "verified", { probe: true });
+      yield* tick;
+
+      expect(actual.attempts).toBe(0);
+      expect(actual.acked).toEqual([]);
+
+      yield* add(2);
+      yield* tick;
+
+      expect(actual.sent).toEqual([[2]]);
+      expect(actual.acked).toEqual([2]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 

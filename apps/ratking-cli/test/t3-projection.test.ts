@@ -107,7 +107,7 @@ it.effect("runs the relay help with Node's TypeScript loader", () =>
 );
 
 it.live(
-  "starts the service with no flags and stays up after opening the journal",
+  "starts the configured socket in the relay and reports a missing enrollment from the CLI",
   () =>
     Effect.gen(function* serviceEntryPoint() {
       const fs = yield* FileSystem.FileSystem;
@@ -118,17 +118,57 @@ it.live(
 
       const file = path.join(scope, "config.json");
 
+      const socket = path.join(scope, "relay.sock");
+
+      const seat = {
+        name: "example/t3-aaaaaaaa",
+        thread: "aaaaaaaa-example-thread",
+      };
+
+      const entry = new URL("../bin/ratking-t3-relay.ts", import.meta.url)
+        .pathname;
+
       yield* fs.writeFileString(
         file,
-        JSON.stringify({ threadAllowlist: [], threads: {} })
+        JSON.stringify({ probeSeat: seat, probeSocket: socket })
       );
 
-      const ready = fs.exists(path.join(scope, "wake.sqlite")).pipe(
+      const ready = fs.exists(socket).pipe(
         Effect.repeat({
           schedule: Schedule.spaced("25 millis"),
           until: (exists) => exists,
         }),
-        Effect.delay("200 millis"),
+        Effect.andThen(
+          runCommand([
+            process.execPath,
+            entry,
+            "probe",
+            "--socket",
+            socket,
+            seat.name,
+            seat.thread,
+          ])
+        ),
+        Effect.tap(({ code, stdout }) =>
+          Schema.decodeEffect(Schema.fromJsonString(Schema.Json))(stdout).pipe(
+            Effect.tap((decoded) =>
+              Effect.sync(() => {
+                expect(code).toBe(1);
+
+                expect(decoded).toMatchObject({
+                  ...seat,
+                  ok: false,
+                  stages: {
+                    admission: { status: "skipped" },
+                    lease: { status: "fail" },
+                    projection: { status: "skipped" },
+                  },
+                  version: 1,
+                });
+              })
+            )
+          )
+        ),
         Effect.as("running")
       );
 
@@ -138,7 +178,7 @@ it.live(
         `RATKING_T3_RELAY_CONFIG=${file}`,
         `STATE_DIRECTORY=${scope}`,
         process.execPath,
-        new URL("../bin/ratking-t3-relay.ts", import.meta.url).pathname,
+        entry,
       ]).pipe(Effect.map(({ code }) => `exited with code ${code}`));
 
       expect(
