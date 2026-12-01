@@ -300,6 +300,7 @@ export const stageProvider = Effect.fn("Nest.stageProvider")(
               ...config.restoreDrill.weekly,
               node: config.restoreDrill.node,
               receipts: config.restoreDrill.receipts,
+              scratchParent: config.restoreDrill.scratchParent,
             }),
       RAT_KING_SHIP_ATTEMPT:
         config.shipAttempt === undefined

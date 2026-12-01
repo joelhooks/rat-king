@@ -21,6 +21,11 @@ for code in [0,1]:
 config={} if scope=='system' else {'isolationScope':scope}
 command=m['worker_command'](config,'restore-drill-example.service',pathlib.Path('/scratch/example'))
 assert '-p' in command and 'PrivateNetwork=yes' in command and 'KillMode=control-group' in command
+io_properties=lambda argv: [val for key,val in zip(argv,argv[1:]) if key=='-p' and val.startswith('IO')]
+assert io_properties(command)==[], 'Manual drill limits changed'
+weekly={**config,'scratchParent':'/scratch dir'}
+assert io_properties(m['worker_command'](weekly,'restore-drill-example.service',pathlib.Path('/scratch/example'),weekly=True))==[
+ 'IOReadBandwidthMax="/scratch dir" 150M', 'IOWriteBandwidthMax="/scratch dir" 150M']
 control=m['unit_control'](config)
 if scope=='user':
  assert command[:2]==['systemd-run','--user'] and 'PrivateUsers=yes' in command

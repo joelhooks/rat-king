@@ -66,6 +66,7 @@ const did = "did:web:example.invalid";
 const weekly = {
   node: "/opt/example/bin/node",
   receipts: "/srv/example/receipts.jsonl",
+  scratchParent: "/srv/example/scratch",
   source: "/srv/example/source",
   stageFile: "/srv/example/fleet.json",
 };

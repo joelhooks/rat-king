@@ -135,7 +135,7 @@ with tempfile.TemporaryDirectory() as temp:
     os.environ['INVOCATION_ID'] = 'b' * 32
     unit = 'restore-drill-' + os.environ['INVOCATION_ID'] + '.service'
     work['backup_idle'] = lambda: None
-    work['restore_archive'] = lambda source, root: {'disk': {}}
+    work['restore_archive'] = lambda source, root, *, weekly=False: {'disk': {}}
     work['restored_volume_count'] = lambda target: 0
     work['unit_cgroup'] = lambda settings, name: home/'empty-cgroup'
     stopped = []

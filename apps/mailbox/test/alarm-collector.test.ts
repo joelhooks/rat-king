@@ -11,14 +11,18 @@ import {
   LaunchdAlarmSettings,
 } from "../../../stacks/nest/alarm-config.ts";
 import { advanceAlarm } from "../../../stacks/nest/alarm-machine.ts";
-import { collectRestoreDrill } from "../../../stacks/nest/alarm-restore-drill.ts";
+import {
+  collectRestoreDrill,
+  restoreDrillReading,
+} from "../../../stacks/nest/alarm-restore-drill.ts";
 import {
   emptySources,
   observeAlarms,
 } from "../../../stacks/nest/alarm-sources.ts";
-import { alarmRecipients } from "../../../stacks/nest/alarm.ts";
+import { alarmRecipients, pageDue } from "../../../stacks/nest/alarm.ts";
 import { Counts } from "../../../stacks/nest/comms.ts";
 import { Digest } from "../../../stacks/nest/health.ts";
+import { RestoreDrillFailure } from "../../../stacks/nest/restore-drill-receipts.ts";
 import { ShipSettings } from "../../../stacks/nest/ship-config.ts";
 import { FleetError, StageConfig } from "../../../stacks/nest/stage-config.ts";
 
@@ -81,6 +85,57 @@ it.effect.prop(
       Effect.provide([NodeServices.layer, FetchHttpClient.layer])
     ),
   { arbitrary: { runs: 5 } }
+);
+
+it.prop(
+  "restore-drill evidence can notify its owner but cannot trigger a phone page",
+  [LaunchdAlarmSettings, RestoreDrillFailure],
+  ([alarm, failureReason]) => {
+    const key = "backup.restore-drill";
+
+    const owner = "backup/restore-owner";
+
+    const settings = { ...alarm, owners: { ...alarm.owners, [key]: owner } };
+
+    const day = 86_400_000;
+
+    const now = 30 * day;
+
+    const incident = {
+      context: { lastSent: now - day, severity: "warn", since: now - day },
+      value: "firing",
+    } as const;
+
+    const facts = [
+      undefined,
+      "off",
+      "missing",
+      "invalid",
+      "unavailable",
+      "failed",
+      { failureReason },
+      { archiveAt: now - day, completedAt: now },
+      { archiveAt: now - 2 * day, completedAt: now - 10 * day },
+      { archiveAt: now - 4 * day, completedAt: now },
+      { archiveAt: now, completedAt: now + day },
+    ] as const;
+
+    for (const fact of facts) {
+      const reading = restoreDrillReading(fact, now);
+
+      const { state } = advanceAlarm(incident, reading, now, day);
+
+      expect(pageDue([], key, incident, state, reading, now)).toBe(false);
+
+      if (reading.status === "firing") {
+        expect(reading.severity).toBe("warn");
+
+        expect(alarmRecipients(settings, key, reading.severity)).toEqual([
+          owner,
+        ]);
+      }
+    }
+  }
 );
 
 it.effect.prop(

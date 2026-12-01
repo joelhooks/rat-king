@@ -110,7 +110,29 @@ with tempfile.TemporaryDirectory() as tmp:
                 'trees': {name: {'files': 1, 'directories': 0, 'bytes': size} for name in ['celld', 'seaweedfs']}}
     (snapshot/'manifest.json').write_text(json.dumps(manifest))
     restored, identity = m['create_root'](base, 'c'*32)
-    proof = m['restore_archive'](snapshot, restored)
+    import math, types
+    clock = [0.0]
+    globals_ = m['restore_archive'].__globals__
+    real_time = globals_['time']
+    def sleep(seconds):
+        clock[0] += seconds
+    globals_['time'] = types.SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep)
+    try:
+        proof = m['restore_archive'](snapshot, restored, weekly=True)
+        assert math.isclose(clock[0], manifest['bytes']['mailbox.tar.gz']/150_000_000)
+        for key, wrong in [('bytes', manifest['bytes']['mailbox.tar.gz']+1), ('sha256', '0'*64)]:
+            broken = {**manifest, key: {'mailbox.tar.gz': wrong}}
+            (snapshot/'manifest.json').write_text(json.dumps(broken))
+            with tempfile.TemporaryDirectory(dir=base) as bad_root:
+                try:
+                    m['restore_archive'](snapshot, pathlib.Path(bad_root), weekly=True)
+                except RuntimeError as error:
+                    assert str(error) == 'Archive checksum/size mismatch'
+                else:
+                    raise AssertionError('Paced copy accepted wrong '+key)
+        (snapshot/'manifest.json').write_text(json.dumps(manifest))
+    finally:
+        globals_['time'] = real_time
     assert proof['inventories'] == manifest['trees']
     assert all((restored/name/'payload').read_bytes() == payload for name in manifest['trees'])
     m['remove_root'](restored, 'c'*32, identity)
@@ -141,7 +163,7 @@ with tempfile.TemporaryDirectory() as tmp:
     proof_errors = [{'errorKind': 'Error', 'code': 'HTTP_FAILURE', 'phase': 'primary', 'status': 503, 'step': 'reload', 'lastOk': 'auth-fixture'},
                     {'code': 'ASSERTION_FAILED', 'assertionCode': 'MESSAGE_COUNT_MISMATCH', 'expected': 17, 'actual': 16, 'mailboxIndex': 0, 'phase': 'primary', 'step': 'compare-counts', 'lastOk': 'fetch-events'}]
     proof_progress = {'step': 'restore-auth', 'lastOk': 'restore-auth'}
-    def startup_failure(source, owned_root):
+    def startup_failure(source, owned_root, *, weekly=False):
         log = owned_root/'tail.log'
         log.write_text(('x'*400 + '\n')*400)
         tail = m['bounded_tail'](log)
@@ -160,10 +182,9 @@ with tempfile.TemporaryDirectory() as tmp:
     assert retained['teardown']['rootAbsent'] and not list(scratch.iterdir())
     assert target.stat().st_mode & 0o777 == 0o600
     # A real subprocess-boundary failure must preserve startup evidence and duration.
-    import types
     health={'version':{'commit':'test-version'},'celld':{'ok':True}}
     readiness={'status':'timeout','samples':[{'class':'weed-volume-readiness','elapsedSeconds':300,'collections':{'default':{'total':1,'writable':0}}}]}
-    def fake_restore(source,owned_root):
+    def fake_restore(source,owned_root,*,weekly=False):
         return {'sha256':'a'*64,'inventories':{},'disk':{}}
     def failed_worker(command,**kwargs):
         if 'systemd-run' in command:
