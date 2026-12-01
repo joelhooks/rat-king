@@ -613,7 +613,7 @@ it.effect.prop(
 const Sending = Schema.Literals(["send", "reply", "ask"]);
 
 it.effect.prop(
-  "send, reply and ask in a T3 thread each print the pending line, including under --json",
+  "first send enrols an MCP launch thread; send, reply and ask print the pending line, including under --json",
   [
     Arbitrary.schema(Hex),
     Arbitrary.schema(Tail),
@@ -646,7 +646,13 @@ it.effect.prop(
 
       const out = yield* invoke(
         wiring,
-        { HOME: home, T3CODE_THREAD_ID: `${hex}${tail}` },
+        {
+          HOME: home,
+          T3CODE_THREAD_ID:
+            command === "send"
+              ? `mcp:launch:${hex.repeat(8)}`
+              : `${hex}${tail}`,
+        },
         root,
         [
           ...argsFor(command, held.event.receipt.message.messageId),
