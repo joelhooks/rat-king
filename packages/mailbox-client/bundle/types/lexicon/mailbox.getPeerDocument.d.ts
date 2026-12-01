@@ -7,6 +7,7 @@ export type ParamsValue = typeof Params.Type;
 export declare const Input: Schema.Undefined;
 export type InputValue = typeof Input.Type;
 export declare const Output: Schema.StructWithRest<Schema.Struct<{
+    readonly directory: Schema.optionalKey<Schema.compose<Schema.Literals<readonly ["projected", "degraded", "bootstrap"]>, Schema.String>>;
     readonly document: Schema.StructWithRest<Schema.Struct<{
         readonly authentication: Schema.$Array<Schema.String>;
         readonly id: Schema.brand<Schema.String, "Lexicon:did">;
@@ -22,6 +23,15 @@ export declare const Output: Schema.StructWithRest<Schema.Struct<{
             }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>;
         }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>>;
     }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>;
+    readonly retired: Schema.optionalKey<Schema.StructWithRest<Schema.Struct<{
+        readonly by: Schema.brand<Schema.String, "Lexicon:did">;
+        readonly did: Schema.brand<Schema.String, "Lexicon:did">;
+        readonly name: Schema.String;
+        readonly observedAt: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:datetime">>;
+        readonly retiredAt: Schema.brand<Schema.String, "Lexicon:datetime">;
+        readonly successor: Schema.optionalKey<Schema.String>;
+        readonly updatedAt: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:datetime">>;
+    }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>>;
 }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>;
 export type OutputValue = typeof Output.Type;
 export declare const ParamsFromQuery: Schema.compose<Schema.StructWithRest<Schema.Struct<{
@@ -56,6 +66,7 @@ export declare const Method: {
     readonly method: "GET";
     readonly nsid: "sh.mschf.ratking.mailbox.getPeerDocument";
     readonly output: Schema.StructWithRest<Schema.Struct<{
+        readonly directory: Schema.optionalKey<Schema.compose<Schema.Literals<readonly ["projected", "degraded", "bootstrap"]>, Schema.String>>;
         readonly document: Schema.StructWithRest<Schema.Struct<{
             readonly authentication: Schema.$Array<Schema.String>;
             readonly id: Schema.brand<Schema.String, "Lexicon:did">;
@@ -71,6 +82,15 @@ export declare const Method: {
                 }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>;
             }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>>;
         }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>;
+        readonly retired: Schema.optionalKey<Schema.StructWithRest<Schema.Struct<{
+            readonly by: Schema.brand<Schema.String, "Lexicon:did">;
+            readonly did: Schema.brand<Schema.String, "Lexicon:did">;
+            readonly name: Schema.String;
+            readonly observedAt: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:datetime">>;
+            readonly retiredAt: Schema.brand<Schema.String, "Lexicon:datetime">;
+            readonly successor: Schema.optionalKey<Schema.String>;
+            readonly updatedAt: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:datetime">>;
+        }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>>;
     }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>;
     readonly outputEncoding: "application/json";
     readonly params: Schema.StructWithRest<Schema.Struct<{

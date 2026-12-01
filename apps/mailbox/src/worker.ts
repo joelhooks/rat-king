@@ -78,7 +78,11 @@ import { issuerInstance } from "./issuer-object.ts";
 import { issuerMethods } from "./issuer.ts";
 import { jsonResponse } from "./json-response.ts";
 import { validLease } from "./lease.ts";
-import { isDirectoryMethod } from "./list-names.ts";
+import {
+  directoryMode,
+  isDirectoryMethod,
+  retiredOutput,
+} from "./list-names.ts";
 import {
   Caller,
   mailboxHandlers,
@@ -91,6 +95,7 @@ import { nameHealthReaders, nameHealthRequest } from "./name-health-http.ts";
 import { nameHealth } from "./name-health.ts";
 import { seedNameStateNsid } from "./name-state-seed.ts";
 import { NameState, Ticket, TicketReply } from "./name-state.ts";
+import { mailboxCall } from "./name-tickets.ts";
 import { replayLayer } from "./replay.ts";
 import { confirmResolution } from "./resolution.ts";
 import {
@@ -1922,6 +1927,50 @@ const seedProcedure = (
     : undefined;
 };
 
+const peerResponse = Effect.fn("Mailbox.peerResponse")(function* peerResponse(
+  request: Request,
+  url: URL,
+  env: Bindings,
+  issuer: string
+) {
+  if (request.method !== "GET") {
+    return yield* Effect.fail(failure("InvalidRequest"));
+  }
+
+  const params = yield* Peer.decodeParams([...url.searchParams.entries()]).pipe(
+    Effect.mapError(() => failure("InvalidRequest"))
+  );
+
+  const directory = env.ISSUER;
+
+  const state =
+    directory === undefined
+      ? {
+          directory: directoryMode(env.NAME_STATE_VIEWS),
+          document: undefined,
+          retirement: undefined,
+        }
+      : yield* mailboxCall(() =>
+          directory
+            .getByName(issuerInstance)
+            .directoryPeerState(params.did, env.NAME_STATE_VIEWS)
+        );
+
+  const document = yield* peerDocument(env, issuer, params.did, state.document);
+
+  const value = { directory: state.directory, document };
+
+  if (state.retirement !== undefined) {
+    Object.assign(value, { retired: retiredOutput(state.retirement) });
+  }
+
+  const output = yield* Schema.decodeUnknownEffect(Peer.Output)(value).pipe(
+    Effect.mapError(() => failure("MailboxUnavailable", 503))
+  );
+
+  return Response.json(yield* Schema.encodeEffect(Peer.Output)(output));
+});
+
 const handleRequest = (
   request: Request,
   env: Bindings,
@@ -1977,21 +2026,7 @@ const handleRequest = (
     }
 
     if (nsid === Peer.Method.nsid) {
-      if (request.method !== "GET") {
-        return yield* Effect.fail(failure("InvalidRequest"));
-      }
-
-      const params = yield* Peer.decodeParams([
-        ...url.searchParams.entries(),
-      ]).pipe(Effect.mapError(() => failure("InvalidRequest")));
-
-      const document = yield* peerDocument(env, issuer, params.did);
-
-      const output = yield* Schema.decodeUnknownEffect(Peer.Output)({
-        document,
-      }).pipe(Effect.mapError(() => failure("MailboxUnavailable", 503)));
-
-      return Response.json(yield* Schema.encodeEffect(Peer.Output)(output));
+      return yield* peerResponse(request, url, env, issuer);
     }
 
     const trafficResponse = yield* serviceRequest(

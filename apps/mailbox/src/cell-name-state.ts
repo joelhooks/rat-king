@@ -150,7 +150,8 @@ export const applyNameTicket = (
           documents,
           command.retirement,
           command.holderMayRetire,
-          now
+          now,
+          command.directoryOnly === true
         );
       },
     });

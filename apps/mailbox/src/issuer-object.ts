@@ -1,11 +1,15 @@
 /* oxlint-disable promise/prefer-await-to-callbacks, typescript/promise-function-async -- Durable Object RPC methods return the Effect runtime promise directly. */
 import type { Request as XrpcRequest } from "@rat-king/lexicon/transport";
 import { DurableObject } from "cloudflare:workers";
-import { Effect, Option, Schema } from "effect";
+import { Clock, Effect, Option, Schema } from "effect";
 
 import type { Bindings } from "./bindings.ts";
 import { backfillDocumentJson } from "./directory-backfill.ts";
-import { configuredDocuments, didAllowlist } from "./documents.ts";
+import {
+  BOOTSTRAP_TTL_MILLIS,
+  configuredDocuments,
+  didAllowlist,
+} from "./documents.ts";
 import { nameDid, PreservedDocument } from "./issuer-policy.ts";
 import { routeIssuer } from "./issuer-runtime.ts";
 import { IssuerStore, issuerStore } from "./issuer-store.ts";
@@ -23,6 +27,7 @@ export { issuerInstance } from "./issuer-policy.ts";
 
 export class Issuer extends DurableObject<Bindings> {
   private readonly store;
+  private bootstrapFreshUntil = 0;
   constructor(ctx: DurableObjectState, env: Bindings) {
     super(ctx, env);
     this.store = issuerStore({
@@ -85,18 +90,66 @@ export class Issuer extends DurableObject<Bindings> {
     );
   }
 
-  private resolveDirectoryBootstrap(configured?: string) {
+  private configuredDirectoryMode(configured?: string) {
     const local = directoryMode(this.env.NAME_STATE_VIEWS);
     const request = directoryMode(configured);
 
+    if (local === "projected" || request === "projected") {
+      return "projected";
+    }
+
+    return local === "degraded" ? local : request;
+  }
+
+  private resolveDirectoryBootstrap(configured?: string) {
+    const mode = this.configuredDirectoryMode(configured);
+
     return IssuerStore.use((store) =>
-      store.transaction((tx) => {
-        if (local === "projected" || request === "projected") {
-          return tx.directoryBootstrap("projected");
+      store.transaction((tx) => tx.directoryBootstrap(mode))
+    ).pipe(
+      Effect.tap(() =>
+        Effect.sync(() => {
+          if (mode === "projected") {
+            this.bootstrapFreshUntil = Number.POSITIVE_INFINITY;
+          }
+        })
+      )
+    );
+  }
+
+  directoryPeerState(did: string, configured?: string) {
+    const mode = this.configuredDirectoryMode(configured);
+
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* peerState() {
+        const now = yield* Clock.currentTimeMillis;
+        const store = yield* IssuerStore;
+
+        const refreshCutover =
+          mode === "bootstrap" && now >= this.bootstrapFreshUntil;
+
+        const { cutover, document, retirement } = yield* store.readPeer(
+          did,
+          refreshCutover
+        );
+
+        if (
+          refreshCutover &&
+          this.bootstrapFreshUntil !== Number.POSITIVE_INFINITY
+        ) {
+          this.bootstrapFreshUntil = cutover
+            ? Number.POSITIVE_INFINITY
+            : now + BOOTSTRAP_TTL_MILLIS;
         }
 
-        return tx.directoryBootstrap(local === "degraded" ? local : request);
-      })
+        const directory =
+          mode === "bootstrap" &&
+          this.bootstrapFreshUntil === Number.POSITIVE_INFINITY
+            ? ("degraded" as const)
+            : mode;
+
+        return { directory, document, retirement };
+      }).pipe(Effect.provide(this.store))
     );
   }
 

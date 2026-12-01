@@ -58,7 +58,7 @@ export interface PreparedShipPorts<R = never> extends Omit<
   readonly select: (
     saved: typeof ShipCheckpoint.Type,
     now: number
-  ) => Effect.Effect<Option.Option<PreparedSelection>, never, R>;
+  ) => Effect.Effect<Option.Option<PreparedSelection>, FleetError, R>;
   readonly deployPrepared: (
     payload: PreparedFleetPayload
   ) => ReturnType<ShipPorts<R>["deploy"]>;
@@ -308,19 +308,31 @@ export const shipLoop = <R>(
   ports: CyclePorts<R>,
   saved: typeof ShipCheckpoint.Type,
   intervalSeconds: number | Effect.Effect<number>,
-  drifted: Effect.Effect<boolean, never, R>
+  drifted: Effect.Effect<boolean, never, R>,
+  stageDrift: Effect.Effect<Option.Option<string>> = Effect.succeed(
+    Option.none()
+  )
 ) =>
   Effect.gen(function* runShipLoop() {
     const state = yield* Ref.make(initialTransition(shipMachine, saved)[0]);
-    yield* Effect.gen(function* cycle() {
+
+    const reason = yield* Effect.gen(function* cycle() {
       const next = yield* shipCycle(yield* Ref.get(state), ports);
       yield* Ref.set(state, next);
       yield* Console.log(
         JSON.stringify({ sha: next.context.sha, state: next.value })
       );
 
+      const runtimeFailure = yield* stageDrift;
+
+      if (Option.isSome(runtimeFailure)) {
+        yield* Console.error(runtimeFailure.value);
+
+        return Option.some("stage runtime changed");
+      }
+
       if (yield* drifted) {
-        return true;
+        return Option.some("code changed");
       }
 
       const pause = Effect.isEffect(intervalSeconds)
@@ -329,9 +341,13 @@ export const shipLoop = <R>(
 
       yield* Effect.sleep(`${pause} seconds`);
 
-      return false;
-    }).pipe(Effect.repeat({ until: (stale) => stale }));
+      return Option.none();
+    }).pipe(
+      Effect.repeat({ until: Option.isSome }),
+      Effect.map(Option.getOrThrow)
+    );
+
     yield* Console.log(
-      JSON.stringify({ runner: "code changed; exiting for launchd restart" })
+      JSON.stringify({ runner: `${reason}; exiting for launchd restart` })
     );
   });

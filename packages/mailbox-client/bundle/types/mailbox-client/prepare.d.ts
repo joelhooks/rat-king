@@ -155,7 +155,7 @@ export declare const prepare: (options: PrepareOptions) => Effect.Effect<{
         readonly lastHeldAt?: string & import("effect/Brand").Brand<"Lexicon:datetime">;
         readonly renders?: readonly string[];
     }, MailboxClientError, never>;
-    refresh: (did: string) => Effect.Effect<{
+    refresh: (did: string, purpose?: "read" | "send" | undefined) => Effect.Effect<{
         readonly authentication: readonly string[];
         readonly id: string;
         readonly keyAgreement: readonly string[];

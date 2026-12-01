@@ -1,6 +1,7 @@
 import { Effect, Schema } from "effect";
 
 import * as Defs from "./defs.ts";
+import * as IdentityRetireName from "./identity.retireName.ts";
 import * as Query from "./query.ts";
 import * as Runtime from "./runtime.ts";
 
@@ -20,7 +21,18 @@ export const Input = Schema.Undefined;
 export type InputValue = typeof Input.Type;
 
 export const Output = Schema.StructWithRest(
-  Schema.Struct({ document: Defs.DidDocument }),
+  Schema.Struct({
+    directory: Schema.optionalKey(
+      Runtime.lexString({
+        enum: ["projected", "degraded", "bootstrap"],
+        type: "string",
+      }).pipe(
+        Schema.decodeTo(Schema.Literals(["projected", "degraded", "bootstrap"]))
+      )
+    ),
+    document: Defs.DidDocument,
+    retired: Schema.optionalKey(IdentityRetireName.Retirement),
+  }),
   [Schema.Record(Schema.String, Runtime.Data)]
 );
 

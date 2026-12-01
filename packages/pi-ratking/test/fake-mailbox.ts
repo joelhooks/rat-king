@@ -52,13 +52,16 @@ export interface FakeMailbox {
 
 export const missingPeerResponse = (
   request: { readonly url: string },
-  did: string
+  did: string,
+  response?: { readonly status: number; readonly body: Schema.Json }
 ) => {
   const url = new URL(request.url);
 
   return url.pathname.endsWith(".getPeerDocument") &&
     url.searchParams.get("did") === did
-    ? Response.json({ error: "NotRegistered" }, { status: 404 })
+    ? Response.json(response?.body ?? { error: "NotRegistered" }, {
+        status: response?.status ?? 404,
+      })
     : undefined;
 };
 
@@ -68,6 +71,8 @@ export const fakeMailbox = (
   directory?: {
     readonly missing: string;
     readonly live?: readonly Schema.Json[];
+    readonly lookup?: { readonly status: number; readonly body: Schema.Json };
+    readonly rejectAtAdmission?: boolean;
   }
 ): FakeMailbox => {
   const requests: Defs.EncryptedEnvelopeValue[] = [];
@@ -84,7 +89,11 @@ export const fakeMailbox = (
       calls.push(nsid);
 
       if (directory !== undefined) {
-        const missing = missingPeerResponse(request, directory.missing);
+        const missing = missingPeerResponse(
+          request,
+          directory.missing,
+          directory.lookup
+        );
 
         if (missing !== undefined) {
           return HttpClientResponse.fromWeb(request, missing);
@@ -162,6 +171,13 @@ export const fakeMailbox = (
 
       requests.push(input.envelope);
       Deferred.doneUnsafe(seen, Effect.succeed(true));
+
+      if (directory?.rejectAtAdmission === true) {
+        return HttpClientResponse.fromWeb(
+          request,
+          Response.json({ error: "NotRegistered" }, { status: 404 })
+        );
+      }
 
       if (mode === "flaky" && requests.length === 1) {
         return HttpClientResponse.fromWeb(

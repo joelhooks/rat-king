@@ -40,9 +40,10 @@ export const markRetired = (
   staticDocuments: readonly { readonly id: string }[],
   retirement: RetirementValue,
   holderMayRetire: boolean,
-  now = retirement.retiredAt
+  now = retirement.retiredAt,
+  directoryOnly = false
 ) => {
-  if (!standingOf(tx, staticDocuments).exists) {
+  if (!directoryOnly && !standingOf(tx, staticDocuments).exists) {
     throw failure("NameNotFound", 404);
   }
 
