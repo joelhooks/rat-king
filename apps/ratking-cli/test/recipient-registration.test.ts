@@ -118,13 +118,16 @@ it.live.prop(
       )(JSON.stringify(publicDocument));
 
       const calls: string[] = [];
+      const copyDid = "did:web:cc-missing.agents.example.invalid";
+      const acceptedDids: string[] = [];
+      let dropped = 0;
 
       const { mailbox, output, use } = yield* local({
         peers: (did) =>
           Effect.sync(() => {
             calls.push(did);
 
-            if (did.includes("cc-missing")) {
+            if (did === copyDid) {
               return unknown;
             }
 
@@ -139,12 +142,28 @@ it.live.prop(
           const ratking = yield* RatKing;
 
           for (let index = 0; index < sends; index += 1) {
+            const start = calls.length;
+
             const delivered = yield* ratking.send(primary, "fixture message", {
               cc: ["cc-missing"],
               encrypt: index !== 0,
             });
 
-            expect(delivered.droppedCc).toEqual(["cc-missing"]);
+            const checkedCopy = calls.slice(start).includes(copyDid);
+
+            acceptedDids.push(primaryDid);
+
+            if (checkedCopy) {
+              dropped += 1;
+
+              expect(delivered.droppedCc).toEqual(["cc-missing"]);
+            } else {
+              expect(index).toBe(0);
+              expect(delivered.droppedCc).toBeUndefined();
+
+              acceptedDids.push(copyDid);
+            }
+
             expect(delivered.directoryUnchecked).toBe(
               index === 0 ? true : undefined
             );
@@ -153,15 +172,12 @@ it.live.prop(
       );
 
       expect(calls.filter((did) => did === primaryDid)).toHaveLength(2);
-      expect(calls.filter((did) => did.includes("cc-missing"))).toHaveLength(
-        sends
-      );
       expect(
         mailbox.sends.map((envelope) => envelope.aad.recipientDid)
-      ).toEqual(Array.from({ length: sends }, () => primaryDid));
+      ).toEqual(acceptedDids);
       expect(
         output.stderr.filter((line) => line.includes("CC skipped"))
-      ).toHaveLength(sends);
+      ).toHaveLength(dropped);
       expect(
         output.stderr.filter((line) =>
           line.includes("directory check unavailable")
@@ -193,6 +209,7 @@ it.live(
       );
 
       expect(delivered.directoryUnchecked).toBe(true);
+      expect(delivered.droppedCc).toBeUndefined();
       expect(mailbox.sends).toHaveLength(10);
       expect(lookups).toHaveLength(4);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
