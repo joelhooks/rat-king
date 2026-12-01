@@ -77,11 +77,12 @@ export default {
         options: {
           readonly query?: URLSearchParams;
           readonly input?: Schema.Json;
-          readonly self?: boolean;
+          readonly caller?: typeof subject;
           readonly views?: "projected" | "names" | "names,retired,snapshot";
         } = {}
       ) {
-        const caller = options.self === true ? subject : operator;
+        const caller = options.caller ?? operator;
+
         const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
 
         const token = yield* serviceToken(
@@ -115,7 +116,7 @@ export default {
         const workerEnv = {
           ...env,
           DID_DOCUMENTS: JSON.stringify(
-            options.self === true
+            caller === subject
               ? [operatorDocument, subjectDocument]
               : [operatorDocument]
           ),
@@ -167,10 +168,16 @@ export default {
         )
       );
 
+      const otherDocument = yield* document(other);
+
+      yield* Effect.promise(
+        constant(issuer.cacheDirectoryDocument(JSON.stringify(otherDocument)))
+      );
+
       for (const target of [
         operatorDocument,
         successorDocument,
-        yield* document(other),
+        otherDocument,
       ]) {
         const mailbox = env.MAILBOX.getByName(target.id);
 
@@ -220,11 +227,24 @@ export default {
 
       const input = { name, successor: next };
 
-      const selfRetire = yield* call(Retire.Method.nsid, { input, self: true });
-      yield* requireEqual(selfRetire, {
+      const forbidden = {
         body: { error: "Forbidden", message: "Forbidden" },
         status: 403,
-      });
+      };
+
+      for (const method of [
+        Retire.Method,
+        Unretire.Method,
+        SetSuccessor.Method,
+      ]) {
+        yield* requireEqual(
+          yield* call(method.nsid, {
+            caller: subject,
+            input: method.nsid === Unretire.Method.nsid ? { name } : input,
+          }),
+          forbidden
+        );
+      }
 
       const cell = env.MAILBOX.getByName(subject.did);
 
@@ -440,6 +460,94 @@ export default {
           true
         );
       }
+
+      const canaryName = "client-proof/canary-test-f2aa3f0-bd31-a";
+
+      const canary = yield* identity(
+        `did:web:${canaryName.replace("/", ".")}.pi.ratking-fleet.invalid`
+      );
+
+      const canaryDocument = JSON.stringify(yield* document(canary));
+
+      yield* requireEqual(
+        yield* Effect.promise(
+          constant(
+            env.MAILBOX.getByName(canary.did).storeDocument(canaryDocument)
+          )
+        ),
+        "stored"
+      );
+
+      yield* Effect.promise(
+        constant(issuer.cacheDirectoryDocument(canaryDocument))
+      );
+
+      const retireCanary = { name: canaryName };
+
+      const repointCanary = { ...retireCanary, successor: next };
+
+      yield* requireEqual(
+        yield* call(Retire.Method.nsid, { caller: other, input: retireCanary }),
+        forbidden
+      );
+
+      const canaryRetired = yield* call(Retire.Method.nsid, {
+        caller: canary,
+        input: retireCanary,
+      });
+
+      yield* requireEqual(canaryRetired.status, 200);
+
+      yield* requireEqual(
+        (yield* Schema.decodeUnknownEffect(Retire.Output)(canaryRetired.body))
+          .did,
+        canary.did
+      );
+
+      yield* requireEqual(
+        yield* call(SetSuccessor.Method.nsid, {
+          caller: canary,
+          input: repointCanary,
+        }),
+        forbidden
+      );
+
+      const canaryRepointed = yield* call(SetSuccessor.Method.nsid, {
+        input: repointCanary,
+      });
+
+      yield* requireEqual(canaryRepointed.status, 200);
+
+      const routed = yield* call(Resolve.Method.nsid, {
+        query: new URLSearchParams(retireCanary),
+      });
+
+      yield* requireEqual(routed.status, 200);
+
+      yield* requireEqual(
+        (yield* Schema.decodeUnknownEffect(Resolve.Output)(routed.body)).did ??
+          null,
+        successor.did
+      );
+
+      yield* requireEqual(
+        yield* call(Unretire.Method.nsid, {
+          caller: other,
+          input: retireCanary,
+        }),
+        forbidden
+      );
+
+      yield* requireEqual(
+        yield* call(Unretire.Method.nsid, {
+          caller: canary,
+          input: retireCanary,
+        }),
+        {
+          body: { ...retireCanary, cleared: true, did: canary.did },
+          status: 200,
+        }
+      );
 
       return yield* Effect.void;
     }, Effect.scoped),
