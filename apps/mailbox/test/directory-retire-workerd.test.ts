@@ -21,7 +21,7 @@ const worker :Workerd.Worker = (
     (name = "ISSUER", durableObjectNamespace = (className = "Issuer")),
     (name = "MAILBOX", durableObjectNamespace = (className = "Mailbox")),
     (name = "DID_DOCUMENTS", text = "[]"),
-    (name = "ISSUER_DID_TEMPLATE", text = "did:web:{agent}.agents.example.invalid"),
+    (name = "ISSUER_DID_TEMPLATE", text = "did:web:{agent}.pi.ratking-fleet.invalid"),
     (name = "ISSUER_RESERVED", text = "[]"),
     (name = "OPERATOR_DIDS", text = "[\\"did:web:operator.example.invalid\\"]"),
     (name = "SERVICE_DID", text = "did:web:mail.example.invalid"),

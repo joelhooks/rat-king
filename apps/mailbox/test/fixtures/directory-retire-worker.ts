@@ -53,18 +53,18 @@ export default {
 
       const operator = yield* identity("did:web:operator.example.invalid");
 
-      const name = "proxy-owner.muster";
+      const name = "cliproxy-owner.muster";
       const next = "fitness-owner.muster";
       const alternate = "alternate-owner.muster";
 
-      const subject = yield* identity(`did:web:${name}.agents.example.invalid`);
+      const subject = yield* identity(`did:web:${name}.ratking-fleet.invalid`);
 
       const successor = yield* identity(
-        `did:web:${next}.agents.example.invalid`
+        `did:web:${next}.pi.ratking-fleet.invalid`
       );
 
       const other = yield* identity(
-        `did:web:${alternate}.agents.example.invalid`
+        `did:web:${alternate}.pi.ratking-fleet.invalid`
       );
 
       const subjectDocument = yield* document(subject);
@@ -135,6 +135,18 @@ export default {
 
         return { body, status: response.status };
       });
+
+      const unknown = yield* call(Retire.Method.nsid, {
+        input: { name: "missing-owner.muster" },
+      });
+
+      yield* requireEqual(unknown.status, 404);
+      yield* requireEqual(
+        (yield* Schema.decodeUnknownEffect(
+          Schema.Struct({ error: Schema.String })
+        )(unknown.body)).error,
+        "NameNotFound"
+      );
 
       yield* requireEqual(
         yield* Effect.promise(
@@ -380,6 +392,54 @@ export default {
           .retired === undefined,
         true
       );
+
+      const restoredName = yield* call(Resolve.Method.nsid, {
+        query: new URLSearchParams({ name }),
+      });
+
+      yield* requireEqual(restoredName.status, 200);
+      yield* requireEqual(
+        (yield* Schema.decodeUnknownEffect(Resolve.Output)(restoredName.body))
+          .did ?? null,
+        subject.did
+      );
+
+      const alternateDid = `did:web:${name}.pi.ratking-fleet.invalid`;
+      const matching = yield* document(yield* identity(alternateDid));
+
+      yield* requireEqual(
+        yield* Effect.promise(
+          constant(
+            issuer.backfillDirectoryDocument(
+              JSON.stringify(matching),
+              true,
+              alternateDid
+            )
+          )
+        ),
+        "backfilled"
+      );
+
+      for (const method of [
+        Retire.Method,
+        SetSuccessor.Method,
+        Unretire.Method,
+      ]) {
+        const ambiguous = yield* call(method.nsid, {
+          input: method.nsid === Unretire.Method.nsid ? { name } : input,
+        });
+
+        yield* requireEqual(ambiguous.status, 409);
+
+        const refused = yield* Schema.decodeUnknownEffect(Refusal)(
+          ambiguous.body
+        );
+
+        yield* requireEqual(
+          refused.message.includes("multiple public documents match"),
+          true
+        );
+      }
 
       return yield* Effect.void;
     }, Effect.scoped),

@@ -210,11 +210,56 @@ const isName = Schema.is(AgentName);
 const isDirectoryName = (name: string) =>
   (!name.includes("/") && isName(name.replace(".", "/"))) || isName(name);
 
+const directoryHostPrefix = (name: string) => {
+  const hostName = name.replace("/", ".");
+
+  return hostName.includes(".") ? `did:web:${hostName}.` : undefined;
+};
+
 const reservedIn = (policy: IssuerPolicy, name: string) =>
   Option.exists(policy.config, (config) => config.reserved.includes(name));
 
 const templateDidIn = (policy: IssuerPolicy, name: string) =>
   policy.config.pipe(Option.map((config) => nameDid(config.didTemplate, name)));
+
+const directoryDid = (
+  policy: IssuerPolicy,
+  tx: IssuerTransaction,
+  name: string
+) => {
+  const exact = Option.getOrUndefined(templateDidIn(policy, name));
+  const found = new Set<string>();
+  const prefix = directoryHostPrefix(name);
+
+  if (
+    exact !== undefined &&
+    (policy.staticDids.has(exact) || tx.authDocument(exact) !== undefined)
+  ) {
+    found.add(exact);
+  }
+
+  if (prefix !== undefined) {
+    for (const did of tx.directoryHosts(prefix)) {
+      found.add(did);
+    }
+
+    for (const did of policy.staticDids) {
+      if (did.startsWith(prefix) && !did.slice(prefix.length).includes(":")) {
+        found.add(did);
+      }
+    }
+  }
+
+  if (found.size > 1) {
+    throw failure(
+      "InvalidName",
+      409,
+      `Ambiguous directory name ${name}; multiple public documents match, and no DID was selected.`
+    );
+  }
+
+  return found.values().next().value;
+};
 
 export const issuerHandlers = (
   policy: IssuerPolicy,
@@ -250,50 +295,86 @@ export const issuerHandlers = (
         }
 
         if (
-          Option.exists(policy.config, (config) =>
-            config.reserved.includes(name)
-          )
+          reservedIn(policy, name) ||
+          reservedIn(policy, name.replace(".", "/"))
         ) {
-          return yield* Effect.fail(failure("NameReserved", 403));
+          return yield* failure("NameReserved", 403);
         }
 
-        const binding = yield* store.transaction((tx) => tx.binding(name));
+        const { did, host, onlyDirectory } = yield* store.transaction((tx) => {
+          if (tx.role(name) !== undefined) {
+            throw failure(
+              "NameReserved",
+              403,
+              `${name} is a role and is never retired; delete the role first.`
+            );
+          }
 
-        const found =
-          binding === undefined
-            ? policy.config.pipe(
-                Option.map((config) => ({
-                  did: nameDid(config.didTemplate, name),
-                  host: Option.none<string>(),
-                }))
-              )
-            : Option.some({
-                did: binding.did,
-                host: Option.some(binding.host),
-              });
+          const binding = tx.binding(name);
 
-        if (Option.isNone(found)) {
-          return yield* Effect.fail(
-            failure("MailboxUnavailable", 503, "Issuer is not configured")
-          );
-        }
+          if (binding !== undefined) {
+            return {
+              did: binding.did,
+              host: binding.host,
+              onlyDirectory: false,
+            };
+          }
 
-        const { did, host } = found.value;
+          const matched = directoryDid(policy, tx, name);
 
-        const onlyDirectory = yield* directoryOnly(name, did);
+          if (matched !== undefined) {
+            if (tx.issuedDid(matched)) {
+              throw failure(
+                "InvalidName",
+                400,
+                `${name} matches an issued DID; use its issued name.`
+              );
+            }
 
-        if (!isName(name) && !onlyDirectory) {
-          return yield* failure("InvalidName");
-        }
+            return { did: matched, host: undefined, onlyDirectory: true };
+          }
+
+          if (name.includes(".")) {
+            throw failure(
+              "NameNotFound",
+              404,
+              `No directory document matches ${name}.`
+            );
+          }
+
+          const templated = Option.getOrUndefined(templateDidIn(policy, name));
+
+          if (templated === undefined) {
+            throw failure(
+              "MailboxUnavailable",
+              503,
+              "Issuer is not configured"
+            );
+          }
+
+          return { did: templated, host: undefined, onlyDirectory: false };
+        });
 
         const hostMayManage =
-          !policy.staticDids.has(did) && Option.contains(host, caller.did);
+          !policy.staticDids.has(did) && host === caller.did;
 
         if (
           !policy.operators.includes(caller.did) &&
           (onlyDirectory || (caller.did !== did && !hostMayManage))
         ) {
           return yield* Effect.fail(failure("Forbidden", 403));
+        }
+
+        if (
+          host === undefined &&
+          !onlyDirectory &&
+          !(yield* retirements.presence(did)).exists
+        ) {
+          return yield* failure(
+            "NameNotFound",
+            404,
+            `No directory document matches ${name}.`
+          );
         }
 
         return { did, onlyDirectory };
@@ -404,15 +485,21 @@ export const issuerHandlers = (
           : false;
       });
 
-      const didOf = Effect.fn("Issuer.didOf")(function* didOf(name: string) {
-        const bound = yield* store.transaction((tx) => tx.binding(name)?.did);
+      const didOf = (name: string) =>
+        store.transaction((tx) => {
+          const bound = tx.binding(name)?.did;
 
-        if (bound !== undefined || reservedIn(policy, name)) {
-          return bound;
-        }
+          if (bound !== undefined || reservedIn(policy, name)) {
+            return bound;
+          }
 
-        return Option.getOrUndefined(templateDidIn(policy, name));
-      });
+          const matched =
+            directoryHostPrefix(name) === undefined
+              ? undefined
+              : directoryDid(policy, tx, name);
+
+          return matched ?? Option.getOrUndefined(templateDidIn(policy, name));
+        });
 
       const routeView: RouteView<XrpcFailure, never> = {
         retired: Effect.fn("Issuer.routeRetired")(function* routeRetired(
@@ -780,14 +867,6 @@ export const issuerHandlers = (
         retireName: Effect.fn("Issuer.retireName")(function* retireName(input) {
           const { did, onlyDirectory } = yield* subject(input.name);
 
-          if (yield* isRole(input.name)) {
-            return yield* failure(
-              "NameReserved",
-              403,
-              `${input.name} is a role and is never retired; delete the role first.`
-            );
-          }
-
           if (
             input.successor !== undefined &&
             (!isDirectoryName(input.successor) ||
@@ -934,14 +1013,6 @@ export const issuerHandlers = (
             yield* requireOperator();
 
             const { did } = yield* subject(input.name);
-
-            if (yield* isRole(input.name)) {
-              return yield* failure(
-                "NameReserved",
-                403,
-                `${input.name} is a role and is never retired.`
-              );
-            }
 
             if (
               !isDirectoryName(input.successor) ||

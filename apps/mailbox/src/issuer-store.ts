@@ -61,6 +61,7 @@ export interface IssuerTransaction {
   readonly enrolled: (host: string) => boolean;
   readonly enroll: (host: string, document?: PublicDocument) => void;
   readonly authDocument: (did: string) => PublicDocument | undefined;
+  readonly directoryHosts: (prefix: string) => readonly string[];
   readonly cacheAuthDocument: (document: PublicDocument) => void;
   readonly backfillAuthDocument: (
     document: PublicDocument,
@@ -370,6 +371,16 @@ export const issuerStore = (sql: Sql) => {
       [...sql.exec("DELETE FROM roles WHERE name=? RETURNING name", name)]
         .length > 0,
     directoryBootstrap: (mode) => directoryBootstrap(sql, mode),
+    directoryHosts: (prefix) =>
+      Array.from(
+        sql.exec(
+          "SELECT did FROM issuer_documents WHERE did GLOB ? AND did NOT GLOB 'did:web:*:*' LIMIT 2",
+          `${prefix}*`
+        ),
+        (row) =>
+          Schema.decodeUnknownSync(Schema.Struct({ did: Schema.String }))(row)
+            .did
+      ),
     documentBackfillCount: () =>
       Schema.decodeUnknownSync(CountRow)(
         [...sql.exec("SELECT COUNT(*) AS total FROM document_backfills")].at(0)
