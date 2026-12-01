@@ -898,6 +898,121 @@ it.live.prop(
   { arbitrary: { runs: 6 }, timeout: 60_000 }
 );
 
+it.effect.prop(
+  "a hashed relay retirement preserves the raw ID and original record without a checkout",
+  [Arbitrary.schema(Hex), Arbitrary.schema(Slug)],
+  ([hex, slug]) =>
+    Effect.gen(function* hashedRelayRetirement() {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const where = yield* project("git", slug, slug);
+      const thread = `thread:delegated-task:command%3Amcp%3A${hex}`;
+
+      const record = yield* enrolThread(thread, where.cwd).pipe(withHome(home));
+
+      yield* markThreadGone(thread, record.row).pipe(withHome(home));
+
+      const files = yield* fs.readDirectory(`${seats(home)}/retired/relay`);
+
+      expect(files).toHaveLength(1);
+      expect(files[0]).toMatch(/^~[0-9a-f]{64}\.json$/u);
+      expect(yield* standingOf(record.name).pipe(withHome(home))).toEqual(
+        Standings.Gone({ record, thread })
+      );
+      expect(yield* deriveRecord(thread, home).pipe(withHome(home))).toEqual({
+        enrolled: false,
+        record,
+        thread,
+      });
+      expect(
+        Result.isFailure(
+          yield* enrolThread(thread, home).pipe(withHome(home), Effect.result)
+        )
+      ).toBe(true);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 8 } }
+);
+
+it.effect.prop(
+  "only an exact live projection restores the relay-retired seat and its original key",
+  [Arbitrary.schema(Hex), Arbitrary.schema(Tail), Arbitrary.schema(Slug)],
+  ([hex, tail, slug]) =>
+    Effect.gen(function* restore() {
+      const fs = yield* FileSystem.FileSystem;
+
+      const home = yield* fs.makeTempDirectoryScoped();
+
+      const where = yield* project("git", slug, slug);
+
+      const state = yield* fs.makeTempDirectoryScoped();
+
+      const thread = `mcp:${hex}${tail}`;
+
+      const base = `${home}/.t3/userdata`;
+
+      const wiring = harness(state, unreachable);
+
+      const mint = enrolAndMint(thread, where.cwd).pipe(
+        Effect.provide(wiring),
+        withHome(home)
+      );
+
+      const before = yield* mint;
+
+      yield* markThreadGone(thread, before.record.row).pipe(withHome(home));
+      yield* fs.makeDirectory(base, { recursive: true });
+
+      const db = yield* Effect.acquireRelease(
+        Effect.sync(() => new DatabaseSync(`${base}/statev2.sqlite`)),
+        (handle) =>
+          Effect.sync(() => {
+            handle.close();
+          })
+      );
+
+      yield* Effect.sync(() => {
+        db.exec(`CREATE TABLE orchestration_v2_projection_threads (
+      thread_id TEXT PRIMARY KEY, archived_at TEXT, deleted_at TEXT, created_at TEXT, updated_at TEXT
+    ); CREATE TABLE orchestration_v2_projection_runs (
+      run_id TEXT PRIMARY KEY, thread_id TEXT, ordinal INTEGER, completed_at TEXT
+    );`);
+      });
+
+      expect(Result.isFailure(yield* mint.pipe(Effect.result))).toBe(true);
+
+      yield* Effect.sync(() =>
+        db
+          .prepare(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?, 'then', NULL, 'then', 'then')"
+          )
+          .run(thread)
+      );
+      expect(Result.isFailure(yield* mint.pipe(Effect.result))).toBe(true);
+
+      yield* Effect.sync(() =>
+        db
+          .prepare(
+            "UPDATE orchestration_v2_projection_threads SET archived_at = NULL WHERE thread_id = ?"
+          )
+          .run(thread)
+      );
+
+      const after = yield* mint;
+
+      expect(after).toEqual(before);
+      expect(
+        yield* standingOf(before.record.name).pipe(withHome(home))
+      ).toEqual(Standings.Active({ record: before.record, thread }));
+
+      yield* fs.rename(
+        `${seats(home)}/${thread}.json`,
+        `${seats(home)}/retired/${thread}.json`
+      );
+      expect(Result.isFailure(yield* mint.pipe(Effect.result))).toBe(true);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 8 } }
+);
+
 it.live.prop(
   "an enrolled thread whose key is held mints without waiting on its enrol lock",
   [Arbitrary.schema(Hex), Arbitrary.schema(Tail), Arbitrary.schema(Slug)],

@@ -1,3 +1,5 @@
+import { isOperator } from "@rat-king/ratking-client/attend";
+import { reasonOf } from "@rat-king/ratking-client/errors";
 import { AgentName } from "@rat-king/ratking-client/name";
 import { quoteMail } from "@rat-king/ratking-client/quoted-mail";
 import { Inbox, RatKing } from "@rat-king/ratking-client/ratking";
@@ -13,6 +15,7 @@ import {
   ThreadId,
 } from "@rat-king/ratking-client/t3-enrollment";
 import type { EnrollmentValue } from "@rat-king/ratking-client/t3-enrollment";
+import { t3Base } from "@rat-king/ratking-client/t3-projection";
 import {
   Clock,
   Config,
@@ -71,7 +74,6 @@ interface SeatOptions {
     ReturnType<typeof t3>,
     "check" | "projection" | "send"
   >;
-  readonly alarmDesk: (summary: string) => Effect.Effect<boolean>;
   readonly follow: (
     deliver: HeldDelivery,
     options: Parameters<Inbox["Service"]["follow"]>[1]
@@ -84,13 +86,14 @@ interface SeatOptions {
     desk: string,
     summary: string
   ) => Effect.Effect<boolean>;
+  readonly sentBySelf: (id: string) => Effect.Effect<boolean, RelayFault>;
   readonly thread: string;
 }
 
 const alarmOnce = (
   receipts: SeatOptions["receipts"],
   name: string,
-  alarmDesk: SeatOptions["alarmDesk"]
+  alarmDesk: (summary: string) => Effect.Effect<boolean>
 ) =>
   Effect.fn("T3Relay.alarmOnce")(function* notifyOnce(
     key: string,
@@ -113,18 +116,26 @@ const alarmOnce = (
 
 export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
   adapter,
-  alarmDesk,
   follow,
   gone,
   readConfig,
   receipts,
   record,
   sendNotice,
+  sentBySelf,
   thread,
 }: SeatOptions) {
   const { name } = record;
 
-  const alarm = alarmOnce(receipts, name, alarmDesk);
+  let fallbackDesk: string | undefined;
+
+  const alarm = alarmOnce(receipts, name, (summary) => {
+    const desk = record.desk ?? fallbackDesk;
+
+    return desk === undefined
+      ? Effect.succeed(false)
+      : sendNotice(desk, summary);
+  });
 
   const held = new Map<string, HeldMail>();
 
@@ -137,6 +148,8 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
   let drained = false;
 
   let failures = 0;
+
+  let terminalPasses = 0;
 
   const reader = follow(
     (mail, ack) =>
@@ -182,12 +195,80 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     }
   });
 
+  const priorityMail = Effect.fn("T3Relay.priorityMail")(function* priorityMail(
+    candidates: readonly HeldMail[]
+  ) {
+    const urgent = new Set<HeldMail>();
+
+    for (const entry of candidates) {
+      const { received } = entry.mail;
+
+      const ids = new Set([
+        Option.getOrUndefined(received.replyTo),
+        received.reply?.root,
+        received.thread,
+      ]);
+
+      if (
+        isOperator(received) ||
+        Option.isSome(
+          yield* Effect.findFirst(ids, (id) =>
+            id === undefined ? Effect.succeed(false) : sentBySelf(id)
+          )
+        )
+      ) {
+        urgent.add(entry);
+      }
+    }
+
+    return urgent;
+  });
+
   const deliverBatch = Effect.fn("T3Relay.deliverBatch")(function* deliverBatch(
-    batch: readonly HeldMail[],
+    candidates: readonly HeldMail[],
     heldCount: number,
     quietMs: number,
     version: number
   ) {
+    const urgent = yield* priorityMail(candidates);
+
+    const checks = yield* adapter.check(
+      thread,
+      urgent.size === 0 ? quietMs : 0
+    );
+
+    if (checks === null || !drained || inboxVersion !== version) {
+      return;
+    }
+
+    const quiet = checks.checkedAt - checks.quietSince >= quietMs;
+
+    const batch: HeldMail[] = [];
+
+    let bytes = 0;
+
+    const eligible = quiet
+      ? [...urgent, ...candidates.filter((entry) => !urgent.has(entry))]
+      : urgent;
+
+    for (const entry of eligible) {
+      const size = Buffer.byteLength(quoteMail(entry.mail));
+
+      if (
+        batch.length === 32 ||
+        (batch.length > 0 && bytes + size > 128 * 1024)
+      ) {
+        break;
+      }
+
+      batch.push(entry);
+      bytes += size;
+    }
+
+    if (batch.length === 0) {
+      return;
+    }
+
     const nonce = yield* Effect.forEach([0, 1, 2, 3], () =>
       Random.nextIntBetween(0, 2 ** 32)
     );
@@ -204,13 +285,15 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
     const ids = batch.map(({ mail }) => mail.received.id);
 
-    const checks = yield* adapter.check(thread, quietMs);
-
     if (
-      checks === null ||
       !drained ||
       inboxVersion !== version ||
-      !(yield* receipts.begin(name, checks, ids, marker))
+      !(yield* receipts.begin(
+        name,
+        { ...checks, quietMs: quiet ? quietMs : 0 },
+        ids,
+        marker
+      ))
     ) {
       return;
     }
@@ -255,8 +338,6 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
     let heldCount = 0;
 
-    let bytes = 0;
-
     for (const [id, entry] of held) {
       const { mail } = entry;
 
@@ -280,13 +361,8 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
         }
       } else if (!mail.received.verified) {
         heldCount += 1;
-      } else if (!block.includes(mail.received.from) && batch.length < 32) {
-        const size = Buffer.byteLength(quoteMail(mail));
-
-        if (batch.length === 0 || bytes + size <= 128 * 1024) {
-          bytes += size;
-          batch.push(entry);
-        }
+      } else if (!block.includes(mail.received.from)) {
+        batch.push(entry);
       }
     }
 
@@ -303,23 +379,43 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
   });
 
   const pass = Effect.gen(function* pass() {
+    const config = yield* readConfig;
+
+    ({ noticeDesk: fallbackDesk } = config);
+
     const current = yield* adapter.projection(thread);
 
-    if (
-      current === undefined ||
-      current.archived_at !== null ||
-      current.deleted_at !== null
-    ) {
+    if (current === undefined) {
+      return yield* new RelayFault({
+        reason: "T3 projection has no exact row for this seat",
+      });
+    }
+
+    const terminal = current.deleted_at ?? current.archived_at;
+
+    if (terminal !== null) {
+      terminalPasses += 1;
+
+      if (
+        terminalPasses < alarmAfter ||
+        !(yield* alarm(
+          `retiring:${terminal}`,
+          "T3 relay observed a terminal projection across consecutive passes; retiring seat"
+        ))
+      ) {
+        return true;
+      }
+
       yield* gone;
 
       return false;
     }
 
+    terminalPasses = 0;
+
     if (!drained) {
       return true;
     }
-
-    const config = yield* readConfig;
 
     const policy = config.threads?.[name];
 
@@ -370,13 +466,14 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       })
     ),
     Effect.matchEffect({
-      onFailure: () =>
+      onFailure: (failure) =>
         Effect.gen(function* failedPass() {
+          terminalPasses = 0;
           failures += 1;
 
           yield* Effect.logWarning(
             "T3 relay pass failed; unsettled mail stays held",
-            { name }
+            { name, reason: reasonOf(failure) }
           );
 
           if (failures >= alarmAfter) {
@@ -437,24 +534,18 @@ export const discover = Effect.fn("T3Relay.discover")(function* discover({
   fibers,
   launch,
   seats,
-  allowlist,
 }: {
-  readonly allowlist?: readonly string[] | undefined;
   readonly fibers: FiberMap.FiberMap<string>;
   readonly launch: (seat: Seat) => Effect.Effect<void>;
   readonly seats: readonly Seat[];
 }) {
-  const selected = seats.filter(({ record }) =>
-    inHostScope(record.name, allowlist)
-  );
-
   for (const [thread] of fibers) {
-    if (!selected.some((seat) => seat.thread === thread)) {
+    if (!seats.some((seat) => seat.thread === thread)) {
       yield* FiberMap.remove(fibers, thread);
     }
   }
 
-  for (const seat of selected) {
+  for (const seat of seats) {
     if (!(yield* FiberMap.has(fibers, seat.thread))) {
       yield* FiberMap.run(fibers, seat.thread, launch(seat));
     }
@@ -463,27 +554,23 @@ export const discover = Effect.fn("T3Relay.discover")(function* discover({
 
 const notifyDesk =
   (record: EnrollmentValue, ratking: typeof RatKing.Service) =>
-  (desk: string | undefined, summary: string) =>
-    desk === undefined
-      ? Effect.succeed(true)
-      : ratking.send(desk, `${summary} for ${record.name}.`, { summary }).pipe(
-          Effect.matchEffect({
-            onFailure: () =>
-              Effect.logWarning("Could not send T3 relay alarm", {
-                name: record.name,
-              }).pipe(Effect.as(false)),
-            onSuccess: () => Effect.succeed(true),
-          })
-        );
+  (desk: string, summary: string) =>
+    ratking.send(desk, `${summary} for ${record.name}.`, { summary }).pipe(
+      Effect.matchEffect({
+        onFailure: () =>
+          Effect.logWarning("Could not send T3 relay alarm", {
+            name: record.name,
+          }).pipe(Effect.as(false)),
+        onSuccess: () => Effect.succeed(true),
+      })
+    );
 
 const settings = Effect.gen(function* settings() {
   const state = yield* Config.NonEmptyString("STATE_DIRECTORY");
 
   const home = yield* Config.NonEmptyString("HOME");
 
-  const base = yield* Config.String("T3CODE_HOME").pipe(
-    Config.withDefault(`${home}/.t3`)
-  );
+  const base = yield* t3Base;
 
   const executable = yield* Config.String("RATKING_T3_BINARY").pipe(
     Config.withDefault(`${home}/.local/bin/t3`)
@@ -540,7 +627,7 @@ export const configuration = Effect.gen(function* configuration() {
           warnedDesk = true;
 
           yield* Effect.logWarning(
-            "T3 relay noticeDesk is missing; no held-mail desk notices will be sent"
+            "T3 relay noticeDesk is missing; seats without an enrollment desk cannot route alarms"
           );
         }
       })
@@ -672,8 +759,6 @@ export const relay = Effect.gen(function* relay() {
       yield* relaySeat({
         ...seat,
         adapter,
-        alarmDesk: (summary) =>
-          notifyDesk(seat.record, ratking)(seat.record.desk, summary),
         follow: (deliver, options) =>
           inbox
             .follow(deliver, options)
@@ -695,6 +780,10 @@ export const relay = Effect.gen(function* relay() {
         readConfig,
         receipts,
         sendNotice: notifyDesk(seat.record, ratking),
+        sentBySelf: (id) =>
+          inbox
+            .sentBySelf(id)
+            .pipe(Effect.mapError(({ reason }) => new RelayFault({ reason }))),
       });
     }).pipe(
       Effect.provide(clientLayer),
@@ -710,10 +799,9 @@ export const relay = Effect.gen(function* relay() {
   yield* Effect.gen(function* scan() {
     const seats = yield* eligibleSeats;
 
-    const config = yield* readConfig;
+    yield* readConfig;
 
     yield* discover({
-      allowlist: config.threadAllowlist,
       fibers,
       launch,
       seats,
@@ -744,11 +832,13 @@ export const relay = Effect.gen(function* relay() {
           const now = yield* Clock.currentTimeMillis;
 
           for (const { record } of seats) {
-            if (record.desk === undefined || seen.has(record.desk)) {
+            const { desk } = record;
+
+            if (desk === undefined || seen.has(desk)) {
               continue;
             }
 
-            seen.add(record.desk);
+            seen.add(desk);
 
             yield* Effect.gen(function* alarmEnrollmentDesk() {
               const inbox = yield* Inbox;
@@ -757,7 +847,7 @@ export const relay = Effect.gen(function* relay() {
 
               yield* inbox.attach(record.name);
               yield* alarmOnce(receipts, record.name, (summary) =>
-                notifyDesk(record, ratking)(record.desk, summary)
+                notifyDesk(record, ratking)(desk, summary)
               )(
                 `config:${hour(now)}`,
                 "T3 relay repeatedly failed to read config or enrollments"

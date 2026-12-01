@@ -2,9 +2,12 @@ import { DatabaseSync } from "node:sqlite";
 
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { NotDelivered } from "@rat-king/ratking-client/ratking";
+import { Directory } from "@rat-king/ratking-client/directory";
+import { didFor, secretName } from "@rat-king/ratking-client/name";
+import { Inbox, NotDelivered, RatKing } from "@rat-king/ratking-client/ratking";
 import type { HeldDelivery, Peeked } from "@rat-king/ratking-client/ratking";
 import { Enrollment, ThreadId } from "@rat-king/ratking-client/t3-enrollment";
+import type { EnrollmentValue } from "@rat-king/ratking-client/t3-enrollment";
 import {
   Arbitrary,
   Clock,
@@ -22,9 +25,12 @@ import {
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
+import { identity } from "../../../packages/mailbox-client/test/identity.ts";
+import { harness } from "../../../packages/pi-ratking/test/harness.ts";
 import { journal } from "../src/t3-journal.ts";
 import { configuration, discover, relaySeat } from "../src/t3-relay.ts";
 import { RelayFault } from "../src/t3-wake.ts";
+import { fakeMailbox, people } from "./fixture.ts";
 
 const record = Schema.decodeUnknownSync(Enrollment)({
   desk: "project/pi-desk",
@@ -55,7 +61,8 @@ type Follow = Parameters<typeof relaySeat>[0]["follow"];
 const mail = (
   id: number,
   from: string,
-  trust: "verified" | "unknown" | "invalid"
+  trust: "verified" | "unknown" | "invalid",
+  refs: { readonly replyTo?: string; readonly thread?: string }
 ): Peeked => {
   const item: Peeked = {
     encrypted: false,
@@ -67,7 +74,7 @@ const mail = (
       id: `mail-${id}`,
       kind: "message",
       label: Option.none(),
-      replyTo: Option.none(),
+      replyTo: Option.fromNullishOr(refs.replyTo),
       summary: Option.none(),
       verified: trust === "verified",
     },
@@ -75,6 +82,10 @@ const mail = (
     seq: id,
     state: "accepted",
   };
+
+  if (refs.thread !== undefined) {
+    Object.assign(item.received, { thread: refs.thread });
+  }
 
   if (trust === "invalid") {
     Object.assign(item, { invalidSignature: true });
@@ -105,6 +116,8 @@ const launchNever = () => Effect.never;
 interface State {
   failAck: boolean;
   gone: boolean;
+  quietSince: number;
+  allowlist?: readonly string[];
   ready: boolean;
   noticeDesk?: string;
   settle: string;
@@ -113,7 +126,11 @@ interface State {
   noPolicy?: boolean;
 }
 
-const modelRig = Effect.gen(function* modelRig() {
+const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
+  seat: EnrollmentValue = record,
+  sentBySelf: Parameters<typeof relaySeat>[0]["sentBySelf"] = () =>
+    Effect.succeed(false)
+) {
   const receipts = yield* modelStore;
 
   yield* receipts.init;
@@ -130,6 +147,7 @@ const modelRig = Effect.gen(function* modelRig() {
   const state: State = {
     failAck: false,
     gone: false,
+    quietSince: -900_000,
     ready: false,
     settle: "settled",
     status: "idle",
@@ -154,7 +172,8 @@ const modelRig = Effect.gen(function* modelRig() {
   const add = (
     id: number,
     from = "sender",
-    trust: "verified" | "unknown" | "invalid" = "verified"
+    trust: "verified" | "unknown" | "invalid" = "verified",
+    refs: Parameters<typeof mail>[3] = {}
   ) =>
     Effect.gen(function* addMail() {
       if (deliver === undefined) {
@@ -162,7 +181,7 @@ const modelRig = Effect.gen(function* modelRig() {
       }
 
       yield* deliver(
-        mail(id, from, trust),
+        mail(id, from, trust, refs),
         Effect.gen(function* ackMail() {
           const disposition = yield* receipts
             .seen(record.name, `mail-${id}`)
@@ -194,21 +213,32 @@ const modelRig = Effect.gen(function* modelRig() {
             return yield* thrown;
           }
 
-          return state.ready
+          const now = yield* Clock.currentTimeMillis;
+
+          return state.ready && now - state.quietSince >= quietMs
             ? {
                 activeRunId: null,
-                checkedAt: yield* Clock.currentTimeMillis,
+                checkedAt: now,
                 pendingRequestCount: 0,
                 projectionSchema: 120,
                 quietMs,
-                quietSince: 0,
+                quietSince: state.quietSince,
                 settledRun: state.settle,
                 status: "completed",
               }
             : null;
         }),
       projection: () =>
-        Effect.sync(() => (state.status === "gone" ? undefined : projection)),
+        Effect.sync(() => {
+          const projected =
+            state.status === "archived"
+              ? { ...projection, archived_at: date }
+              : projection;
+
+          return Option.getOrUndefined(
+            Option.liftPredicate(projected, () => state.status !== "missing")
+          );
+        }),
       send: (_thread, text) =>
         Effect.sync(() => {
           actual.attempts += 1;
@@ -231,12 +261,6 @@ const modelRig = Effect.gen(function* modelRig() {
           };
         }),
     },
-    alarmDesk: (notice) =>
-      Effect.sync(() => {
-        actual.notices.push(notice);
-
-        return true;
-      }),
     follow,
     gone: Effect.sync(() => {
       state.gone = true;
@@ -245,6 +269,10 @@ const modelRig = Effect.gen(function* modelRig() {
       const config: Effect.Success<
         Parameters<typeof relaySeat>[0]["readConfig"]
       > = { wakesPerHour: 3 };
+
+      if (state.allowlist !== undefined) {
+        Object.assign(config, { threadAllowlist: state.allowlist });
+      }
 
       if (state.noticeDesk !== undefined) {
         Object.assign(config, { noticeDesk: state.noticeDesk });
@@ -265,13 +293,18 @@ const modelRig = Effect.gen(function* modelRig() {
       return config;
     }),
     receipts,
-    record,
+    record: seat,
     sendNotice: (desk, summary) =>
       Effect.sync(() => {
+        if (!summary.startsWith("T3 relay is holding")) {
+          actual.notices.push(summary);
+        }
+
         actual.routed.push({ desk, summary });
 
         return true;
       }),
+    sentBySelf,
     thread,
   });
 
@@ -284,7 +317,7 @@ it.effect(
   "wakes without a thread policy and never sends held notices to the enrollment desk",
   () =>
     Effect.gen(function* defaults() {
-      const { actual, add, loop, state } = yield* modelRig;
+      const { actual, add, loop, state } = yield* modelRig();
 
       state.noPolicy = true;
       state.ready = true;
@@ -358,6 +391,208 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
+it.effect.prop(
+  "a missing projection only fails the pass; three consecutive terminal rows retire and notify",
+  [
+    Arbitrary.schema(
+      Schema.Int.check(Schema.isBetween({ maximum: 5, minimum: 1 }))
+    ),
+  ],
+  ([livePasses]) =>
+    Effect.gen(function* modelProjection() {
+      const { actual, loop, state } = yield* modelRig();
+
+      yield* Effect.forkScoped(loop);
+      yield* tick;
+
+      state.status = "archived";
+      yield* TestClock.adjust("30 seconds");
+      expect(state.gone).toBe(false);
+
+      state.status = "missing";
+      yield* tick;
+      expect(state.gone).toBe(false);
+
+      state.status = "idle";
+      yield* TestClock.adjust(livePasses * 15_000);
+      expect(state.gone).toBe(false);
+
+      state.status = "archived";
+      yield* TestClock.adjust("30 seconds");
+      expect(state.gone).toBe(false);
+      yield* tick;
+      expect(state.gone).toBe(true);
+      expect(actual.routed).toEqual([
+        {
+          desk: record.desk,
+          summary:
+            "T3 relay observed a terminal projection across consecutive passes; retiring seat",
+        },
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 6 } }
+);
+
+it.effect.prop(
+  "deskless quarantine stays unacked and unnoted until a fallback desk is configured",
+  [
+    Arbitrary.schema(
+      Schema.Int.check(Schema.isBetween({ maximum: 500, minimum: 1 }))
+    ),
+  ],
+  ([id]) =>
+    Effect.gen(function* quarantine() {
+      const { desk: _desk, ...deskless } = record;
+
+      const { actual, add, loop, receipts, state } = yield* modelRig(deskless);
+
+      yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* add(id, "forged", "invalid");
+      yield* TestClock.adjust("30 seconds");
+
+      const key = `quarantine:mail-${id}`;
+
+      expect(actual.acked).toEqual([]);
+      expect(actual.routed).toEqual([]);
+      expect(yield* receipts.notice(record.name, key)).toBe(false);
+
+      state.noticeDesk = "project/fallback";
+      yield* TestClock.adjust("30 seconds");
+      expect(actual.acked).toEqual([id]);
+      expect(actual.routed).toEqual([
+        {
+          desk: state.noticeDesk,
+          summary: "T3 relay quarantined mail with an unverified signature",
+        },
+      ]);
+      expect(yield* receipts.notice(record.name, key)).toBe(true);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 6 } }
+);
+
+it.effect.prop(
+  "posts only an ask reply or verified operator within one pass, with receipts and the shared cap",
+  [Arbitrary.schema(Schema.Literals(["parent", "root"]))],
+  ([relation]) =>
+    Effect.gen(function* urgent() {
+      const fs = yield* FileSystem.FileSystem;
+
+      const dir = yield* fs.makeTempDirectoryScoped();
+
+      const mailbox = fakeMailbox([]);
+
+      const who = yield* people;
+
+      const own = yield* identity(
+        didFor("did:web:{agent}.agents.example.invalid", {}, record.name)
+      );
+
+      const wiring = harness(dir, mailbox.http, [], {
+        secrets: new Map([[secretName(record.name), JSON.stringify(own)]]),
+      });
+
+      const ask = yield* Effect.gen(function* sendAsk() {
+        const inbox = yield* Inbox;
+
+        const ratking = yield* RatKing;
+
+        yield* Directory.use((directory) =>
+          directory.record("peer", who.peerDocument)
+        );
+        yield* inbox.attach(record.name);
+
+        return yield* ratking.ask("peer", "question", "1 second");
+      }).pipe(Effect.provide(wiring));
+
+      expect(mailbox.sends).toHaveLength(1);
+
+      yield* Effect.gen(function* relayReply() {
+        const inbox = yield* Inbox;
+
+        yield* inbox.attach(record.name);
+
+        const recorded = yield* inbox.sentBySelf(ask.delivered.id);
+
+        expect(recorded).toBe(true);
+
+        const { actual, add, loop, receipts, state } = yield* modelRig(
+          record,
+          (id) => Effect.succeed(recorded && id === ask.delivered.id)
+        );
+
+        state.ready = true;
+        state.wake = "on";
+        state.quietSince = yield* Clock.currentTimeMillis;
+
+        yield* Effect.forkScoped(loop);
+        yield* tick;
+        yield* add(1, "peer");
+        yield* add(2, "joel", "unknown");
+        yield* tick;
+        expect(actual.sent).toEqual([]);
+
+        yield* add(
+          3,
+          "peer",
+          "verified",
+          relation === "parent"
+            ? { replyTo: ask.delivered.id }
+            : { thread: ask.delivered.id }
+        );
+        yield* tick;
+        expect(actual.sent).toEqual([[3]]);
+        expect(yield* receipts.seen(record.name, "mail-3")).toBe("accepted");
+
+        yield* tick;
+        expect(actual.sent).toEqual([[3]]);
+
+        state.settle = "operator-turn";
+        yield* add(4, "operator");
+        yield* tick;
+        expect(actual.sent).toEqual([[3], [4]]);
+
+        state.settle = "operator-turn-2";
+        yield* add(5, "joel");
+        yield* tick;
+        expect(actual.sent).toEqual([[3], [4], [5]]);
+
+        state.settle = "capped";
+        yield* add(6, "joel");
+        yield* tick;
+        expect(actual.acked).toEqual([3, 4, 5]);
+        expect(actual.attempts).toBe(3);
+        expect(
+          yield* receipts.state(record.name, yield* Clock.currentTimeMillis)
+        ).toMatchObject({ recent: 3, uncertain: false });
+      }).pipe(Effect.provide(wiring));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 8 } }
+);
+
+it.effect(
+  "a wake allowlist never acknowledges held mail outside the list",
+  () =>
+    Effect.gen(function* excludedWake() {
+      const { actual, add, loop, state } = yield* modelRig();
+
+      state.ready = true;
+      state.wake = "on";
+      state.allowlist = ["project/t3-deadbeef"];
+
+      yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* add(1, "operator");
+      yield* tick;
+      expect(actual.acked).toEqual([]);
+      expect(actual.sent).toEqual([]);
+
+      state.allowlist = [record.name];
+      yield* tick;
+      expect(actual.acked).toEqual([1]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
 const count = Schema.Int.check(Schema.isBetween({ maximum: 6, minimum: 2 }));
 
 it.effect.prop(
@@ -365,7 +600,7 @@ it.effect.prop(
   [Arbitrary.schema(count)],
   ([size]) =>
     Effect.gen(function* heldModel() {
-      const { actual, add, cursors, loop, receipts, state } = yield* modelRig;
+      const { actual, add, cursors, loop, receipts, state } = yield* modelRig();
 
       state.noticeDesk = "example/fleet-desk";
 
@@ -385,6 +620,10 @@ it.effect.prop(
       expect(actual.acked).toEqual([size + 4]);
       expect(actual.attempts).toBe(0);
       expect(actual.routed).toEqual([
+        {
+          desk: record.desk,
+          summary: "T3 relay quarantined mail with an unverified signature",
+        },
         {
           desk: "example/fleet-desk",
           summary:
@@ -425,12 +664,7 @@ it.effect.prop(
       expect(actual.acked).toEqual([size + 4, ...ids, size + 4]);
       expect(yield* receipts.cursor(record.name)).toBe(size);
       expect(actual.notices).toHaveLength(1);
-      expect(actual.routed).toHaveLength(1);
-
-      state.status = "gone";
-      yield* tick;
-
-      expect(state.gone).toBe(true);
+      expect(actual.routed).toHaveLength(2);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 8 } }
 );
@@ -440,7 +674,7 @@ it.effect.prop(
   [Arbitrary.schema(count)],
   ([size]) =>
     Effect.gen(function* capModel() {
-      const { actual, add, loop, state } = yield* modelRig;
+      const { actual, add, loop, state } = yield* modelRig();
 
       state.wake = "on";
       state.ready = true;
@@ -479,26 +713,26 @@ it.effect.prop(
 );
 
 it.effect.prop(
-  "discovers only selected seats and stops readers when selection or enrollment changes",
-  [Arbitrary.schema(Schema.Boolean)],
-  ([useHostAllowlist]) =>
+  "starts a reader for every seat and stops it when enrollment disappears",
+  [Schema.Int.check(Schema.isBetween({ maximum: 9999, minimum: 1 }))],
+  ([suffix]) =>
     Effect.gen(function* discoveryModel() {
       const fibers = yield* FiberMap.make<string>();
 
-      const seats = [{ record, thread }];
+      const otherThread = `thread:delegated-task:command%3Amcp%3A${suffix}`;
+
+      const seats = [
+        { record, thread },
+        { record, thread: otherThread },
+      ];
 
       const launch = launchNever;
 
-      yield* discover({
-        allowlist: useHostAllowlist ? ["other/t3-01234567"] : [],
-        fibers,
-        launch,
-        seats,
-      });
-      expect(yield* FiberMap.has(fibers, thread)).toBe(!useHostAllowlist);
-      yield* discover({ allowlist: [record.name], fibers, launch, seats });
+      yield* discover({ fibers, launch, seats });
       expect(yield* FiberMap.has(fibers, thread)).toBe(true);
+      expect(yield* FiberMap.has(fibers, otherThread)).toBe(true);
       yield* discover({ fibers, launch, seats: [] });
       expect(yield* FiberMap.has(fibers, thread)).toBe(false);
+      expect(yield* FiberMap.has(fibers, otherThread)).toBe(false);
     }).pipe(Effect.scoped)
 );

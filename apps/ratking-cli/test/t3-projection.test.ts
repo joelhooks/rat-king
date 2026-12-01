@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import { runCommand } from "@rat-king/ratking-client/process";
+import { readProjection } from "@rat-king/ratking-client/t3-projection";
 import {
   Arbitrary,
   DateTime,
@@ -14,7 +15,7 @@ import {
 } from "effect";
 import { expect } from "vitest";
 
-import { readProjection, t3 } from "../src/t3-wake.ts";
+import { t3 } from "../src/t3-wake.ts";
 
 it.effect.prop(
   "reads migration-120 TEXT timestamps, latest ordinal and exact reconciliation marker",
