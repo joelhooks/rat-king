@@ -69,11 +69,14 @@ const privateMode = (mode: number) => mode % 0o100 === 0;
 const modeText = (mode: number) => `0${(mode % 0o1000).toString(8)}`;
 
 export const threadRow = (thread: string) => {
-  const hex = /^[0-9a-f]{8}/iu.exec(thread.trim().replace(/^mcp:/u, ""));
+  const hex =
+    /^(?:mcp:(?:launch:)?)?(?<head>[0-9a-fA-F]{8})[a-zA-Z0-9_-]*$/u.exec(
+      thread.trim()
+    )?.groups?.head;
 
-  return hex === null
+  return hex === undefined
     ? Option.none<string>()
-    : Option.some(`t3-${hex[0].toLowerCase()}`);
+    : Option.some(`t3-${hex.toLowerCase()}`);
 };
 
 const rowOf = (name: string) => name.slice(name.lastIndexOf("/") + 1);
@@ -497,7 +500,7 @@ export const deriveRecord = Effect.fn("T3.deriveRecord")(
 
     if (Option.isNone(row)) {
       return yield* fail(
-        `T3 thread ${thread} does not start with 8 hex digits; no name derived`
+        `T3 thread ${thread}: expected an ID starting with 8 hex digits, optionally after mcp: or mcp:launch:; no name derived`
       );
     }
 

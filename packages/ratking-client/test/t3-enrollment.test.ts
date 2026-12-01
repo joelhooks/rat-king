@@ -127,26 +127,33 @@ const project = Effect.fn("Test.project")(function* project(
 });
 
 it.effect.prop(
-  "a thread's name is the main repo's slug plus t3- and its first 8 hex, from a checkout, a linked worktree or a Muster slug, with or without mcp: and surrounding whitespace",
+  "a bare, mcp: or mcp:launch: thread enrols as the project slug plus t3- and its first 8 hex, including from worktrees and with surrounding whitespace",
   [
     Arbitrary.schema(Hex),
     Arbitrary.schema(Tail),
-    Arbitrary.schema(Schema.Boolean),
+    Arbitrary.schema(Schema.Literals(["", "mcp:", "mcp:launch:"])),
     Arbitrary.schema(Pad),
     Arbitrary.schema(Layout),
     Arbitrary.schema(Slug),
     Arbitrary.schema(Slug),
   ],
-  ([hex, tail, prefixed, pad, layout, base, slug]) =>
+  ([hex, tail, prefix, pad, layout, base, slug]) =>
     Effect.gen(function* derivation() {
       const fs = yield* FileSystem.FileSystem;
+
       const home = yield* fs.makeTempDirectoryScoped();
-      const bare = `${prefixed ? "mcp:" : ""}${hex}${tail}`;
+
+      const thread =
+        prefix === "mcp:launch:"
+          ? `${prefix}${hex.repeat(8)}`
+          : `${prefix}${hex}${tail}`;
+
       const where = yield* project(layout, base, slug);
 
-      const record = yield* enrolThread(`${pad}${bare}${pad}`, where.cwd).pipe(
-        withHome(home)
-      );
+      const record = yield* enrolThread(
+        `${pad}${thread}${pad}`,
+        where.cwd
+      ).pipe(withHome(home));
 
       const name = `${where.slug}/t3-${hex.toLowerCase()}`;
 
@@ -157,11 +164,40 @@ it.effect.prop(
         row: `t3-${hex.toLowerCase()}`,
       });
       expect(Option.fromNullishOr(record.desk)).toEqual(where.desk);
-      expect(yield* enrolledName(bare).pipe(withHome(home))).toEqual(
+      expect(yield* enrolledName(thread).pipe(withHome(home))).toEqual(
         Option.some(name)
       );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 30 } }
+);
+
+it.effect.prop(
+  "an unrecognised prefix refuses automatic enrolment without writing a seat",
+  [Arbitrary.schema(Hex), Arbitrary.schema(Tail), Arbitrary.schema(Slug)],
+  ([hex, tail, slug]) =>
+    Effect.gen(function* unknownPrefix() {
+      const fs = yield* FileSystem.FileSystem;
+
+      const home = yield* fs.makeTempDirectoryScoped();
+
+      const where = yield* project("git", slug, slug);
+
+      for (const prefix of ["thread:", "mcp:other:", `${hex}:`]) {
+        const thread = `${prefix}${hex}${tail}`;
+
+        const error = yield* enrolThread(thread, where.cwd).pipe(
+          withHome(home),
+          Effect.flip
+        );
+
+        expect(error.reason).toContain(
+          "expected an ID starting with 8 hex digits, optionally after mcp: or mcp:launch:"
+        );
+      }
+
+      expect(yield* fs.exists(seats(home))).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 8 } }
 );
 
 it.effect.prop(
@@ -557,7 +593,7 @@ it.effect.prop(
       const lower = hex.toLowerCase();
       const other = lower === "00000000" ? "11111111" : "00000000";
       const folder = retired ? `${seats(home)}/retired` : seats(home);
-      const thread = `mcp:${matching ? lower : other}${tail}`;
+      const thread = `mcp:launch:${matching ? lower : other}${tail}`;
 
       yield* fs.makeDirectory(folder, { mode: 0o700, recursive: true });
       yield* fs.chmod(seats(home), 0o700);
