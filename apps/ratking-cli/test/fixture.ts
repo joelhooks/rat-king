@@ -44,9 +44,13 @@ export interface Mail {
   state: string;
 }
 
-export const people = Effect.gen(function* people() {
-  const tester = yield* identity(TESTER);
+export const peopleFor = Effect.fn("Fixture.peopleFor")(function* peopleFor(
+  testerDid: string
+) {
+  const tester = yield* identity(testerDid);
+
   const peer = yield* identity(PEER);
+
   const other = yield* identity("did:web:other.agents.example.invalid");
 
   return {
@@ -58,6 +62,8 @@ export const people = Effect.gen(function* people() {
     testerDocument: yield* document(tester),
   };
 });
+
+export const people = peopleFor(TESTER);
 
 export type People = Effect.Success<typeof people>;
 
@@ -95,7 +101,7 @@ export const mail = Effect.fn("Fixture.mail")(
           messageId: envelope.aad.messageId,
           senderDid: envelope.aad.senderDid,
         },
-        recipientDid: TESTER,
+        recipientDid: who.tester.did,
         seq,
         state,
       },
