@@ -1,7 +1,7 @@
 /* oxlint-disable typescript/promise-function-async -- Durable Object RPC and lazy Promise adapters return runtime promises. */
 import { sign } from "@rat-king/envelope/envelope";
 import * as Peer from "@rat-king/lexicon/mailbox.getPeerDocument";
-import { Clock, Effect, Schema } from "effect";
+import { Clock, Effect, Latch, Schema } from "effect";
 import { uuidV4Unsafe } from "effect/crypto/SecureRandom";
 import { flow } from "effect/Function";
 
@@ -16,6 +16,7 @@ import { bundle } from "../../src/bundle.ts";
 import { Issuer as LiveIssuer } from "../../src/issuer-object.ts";
 import { issuerInstance } from "../../src/issuer-policy.ts";
 import {
+  armCheckMillis,
   armPeerLookupNsid,
   closePeerLookupNsid,
   discardPeerLookupNsid,
@@ -81,11 +82,61 @@ const lostWrite = "did:web:lost-write.example.invalid";
 const plcOperator = "did:plc:syntheticoperator";
 
 export class Issuer extends LiveIssuer {
+  private readonly reserveGate = Latch.makeUnsafe();
+  private readonly armGate = Latch.makeUnsafe();
+  private readonly stageGate = Latch.makeUnsafe();
+  private readonly staged = Latch.makeUnsafe();
+  private readonly armFailures = new Set<string>();
+
+  releaseLookupFixtures() {
+    this.reserveGate.openUnsafe();
+    this.armGate.openUnsafe();
+    this.stageGate.openUnsafe();
+  }
+
+  awaitStagedFixture() {
+    return Effect.runPromise(this.staged.await);
+  }
+
+  ageLookupReservation(correlationId: string, now: number) {
+    this.ctx.storage.sql.exec(
+      "UPDATE peer_lookup_slots SET reserved_at=? WHERE correlation_id=? AND sealed=0",
+      now - receiptAckMillis,
+      correlationId
+    );
+  }
+
+  override activePeerLookup(claim: PeerLookupClaimValue, workerCommit: string) {
+    if (this.armFailures.has(claim.correlationId)) {
+      return super.activePeerLookup(claim, workerCommit);
+    }
+
+    if (claim.correlationId.startsWith("arm-error-")) {
+      this.armFailures.add(claim.correlationId);
+
+      return Promise.reject(new TestFailure({ message: "Failed arm check" }));
+    }
+
+    if (claim.correlationId.startsWith("arm-timeout-")) {
+      this.armFailures.add(claim.correlationId);
+
+      return Effect.runPromise(
+        this.armGate.await.pipe(
+          Effect.andThen(
+            Effect.promise(() => super.activePeerLookup(claim, workerCommit))
+          )
+        )
+      );
+    }
+
+    return super.activePeerLookup(claim, workerCommit);
+  }
+
   override stagePeerLookupReceipt(permit: PeerLookupPermit, row: ReceiptDraft) {
     const stage = () => super.stagePeerLookupReceipt(permit, row);
 
     return Effect.runPromise(
-      Effect.gen(function* forceWrite() {
+      Effect.gen({ self: this }, function* forceWrite() {
         if (row.did === rejected || row.did === lostWrite) {
           return yield* new TestFailure({
             message: "Forced receipt write failure",
@@ -95,7 +146,8 @@ export class Issuer extends LiveIssuer {
         const staged = yield* Effect.promise(stage);
 
         if (row.did === delayed) {
-          yield* Effect.sleep(receiptAckMillis + 150);
+          yield* this.staged.open;
+          yield* this.stageGate.await;
         }
 
         return staged;
@@ -109,11 +161,13 @@ export class Issuer extends LiveIssuer {
   ) {
     const reserve = () => super.reservePeerLookup(claim, workerCommit);
 
+    if (claim.correlationId.startsWith("reserve-error-")) {
+      return Promise.resolve(null);
+    }
+
     return claim.correlationId.startsWith("slow-reservation-")
       ? Effect.runPromise(
-          Effect.sleep(receiptAckMillis + 150).pipe(
-            Effect.andThen(Effect.promise(reserve))
-          )
+          this.reserveGate.await.pipe(Effect.andThen(Effect.promise(reserve)))
         )
       : reserve();
   }
@@ -132,13 +186,6 @@ export class Issuer extends LiveIssuer {
           return yield* new TestFailure({
             message: "Confirm committed but acknowledgement was lost",
           });
-        }
-
-        if (
-          permit.kind === "freshProbe" &&
-          permit.correlationId.startsWith("confirm-slow-")
-        ) {
-          yield* Effect.sleep(receiptAckMillis + 150);
         }
 
         return confirmed;
@@ -164,6 +211,12 @@ export class Issuer extends LiveIssuer {
     return did === unavailable
       ? Promise.reject(new TestFailure({ message: "Directory unavailable" }))
       : super.directoryDocument(did);
+  }
+
+  override observeDirectoryBootstrap(candidate: string, configured?: string) {
+    return candidate === "did:web:missing-bootstrap-observer.example.invalid"
+      ? Promise.reject(new TestFailure({ message: "method not found" }))
+      : super.observeDirectoryBootstrap(candidate, configured);
   }
 
   override observeDirectoryPeerState(did: string, configured?: string) {
@@ -208,16 +261,28 @@ const check = (condition: boolean, message: string) =>
 const Body = Schema.Struct({
   dispatch: Schema.optionalKey(Schema.NullOr(Schema.String)),
   error: Schema.optionalKey(Schema.String),
+  ignoredAfterComplete: Schema.optionalKey(Schema.Int),
   outstanding: Schema.optionalKey(Schema.Array(Schema.String)),
   reason: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  rows: Schema.optionalKey(Schema.Array(PeerLookupReceipt)),
+  rows: Schema.optionalKey(
+    Schema.Array(
+      PeerLookupReceipt.mapFields((fields) => ({
+        ...fields,
+        confirmed: Schema.Boolean,
+      }))
+    )
+  ),
   state: Schema.optionalKey(Schema.String),
 });
 
 const wireResponse = (response: Response) =>
-  Effect.promise(() => response.bytes()).pipe(
+  Effect.promise(() => response.arrayBuffer()).pipe(
     Effect.map((bytes) =>
-      JSON.stringify([response.status, [...response.headers], [...bytes]])
+      JSON.stringify([
+        response.status,
+        [...response.headers],
+        [...new Uint8Array(bytes)],
+      ])
     )
   );
 
@@ -242,6 +307,12 @@ export default {
       const calls: string[] = [];
       const issuer = env.ISSUER.getByName(issuerInstance);
       let wakes = 0;
+
+      const hostedWake = () => {
+        wakes += 1;
+
+        return Promise.resolve();
+      };
 
       const mailboxes = new Proxy(env.MAILBOX, {
         get(target, field) {
@@ -335,13 +406,10 @@ export default {
         const workerEnv = {
           ...env,
           AGENT: {
-            getByName: () => ({
-              wake: () => {
-                wakes += 1;
-
-                return Promise.resolve();
-              },
-            }),
+            get: () => ({ wake: hostedWake }),
+            getByName: () => ({ wake: hostedWake }),
+            idFromName: (name: string) => env.MAILBOX.idFromName(name),
+            idFromString: (id: string) => env.MAILBOX.idFromString(id),
           },
           DID_DOCUMENTS: JSON.stringify(
             options.hideService === true
@@ -442,6 +510,7 @@ export default {
         options: {
           readonly caller?: typeof service;
           readonly kind?: string;
+          readonly isolatedIssuer?: boolean;
         } = {}
       ) {
         const result = yield* call(Peer.Method.nsid, {
@@ -452,13 +521,7 @@ export default {
         });
 
         const body = yield* responseBody(result.response.clone());
-        const bytes = yield* Effect.promise(() => result.response.bytes());
-
-        const wire = JSON.stringify([
-          result.response.status,
-          [...result.response.headers],
-          [...bytes],
-        ]);
+        const wire = yield* wireResponse(result.response);
 
         yield* check(
           result.response.status === 404 &&
@@ -522,6 +585,18 @@ export default {
             bypassRow.wake === "attempted",
           `Isolated bootstrap memo must take the live dispatch branch: ${JSON.stringify({ bypassRow, calls, freshRow, status: [prime.response.status, bypass.response.status] })}`
         );
+
+        const unarmed = yield* call(Peer.Method.nsid, {
+          bootstrap: true,
+          caller: service,
+          query: new URLSearchParams({ did: bootstrap }),
+        });
+
+        yield* check(
+          (yield* wireResponse(prime.response)) ===
+            (yield* wireResponse(unarmed.response)),
+          "Armed bootstrap 200 preserves status, headers and bytes"
+        );
         const alarm = yield* Effect.promise(() => target.lookupAlarm());
 
         yield* check(
@@ -555,20 +630,23 @@ export default {
           "Candidate auth fallback and backfill dispatch are evidence, even when the peer document is cached"
         );
 
-        const isolated = "did:web:backfill-reach.example.invalid";
-        const isolatedDoc = yield* candidateDocument(isolated);
-
-        const independent = yield* Effect.promise(() =>
-          issuer.observeSignerBackfill(JSON.stringify(isolatedDoc), isolated)
-        );
-
-        yield* check(
-          independent.reach.dispatch === "attempted" &&
-            independent.reach.wake === "attempted",
-          "Issuer backfill measures its own candidate reach and alarm, independently of the Worker's auth dispatch"
-        );
         calls.length = 0;
       });
+
+      const frozenControl = Effect.fn("Fixture.frozenControl")(
+        function* frozenControl(id: string, complete: typeof Body.Type) {
+          const third = yield* negative(absent, id);
+          yield* third.flush;
+          const frozen = yield* read(id);
+
+          yield* check(
+            frozen.state === "complete" &&
+              frozen.ignoredAfterComplete === 1 &&
+              JSON.stringify(frozen.rows) === JSON.stringify(complete.rows),
+            "A third lookup after completion increments the counter without changing the evidence"
+          );
+        }
+      );
 
       const signedControls = Effect.gen(function* signedControls() {
         const id = uuidV4Unsafe();
@@ -663,6 +741,8 @@ export default {
             ),
           "Both completed negative slots must explicitly deny dispatch and wake"
         );
+
+        yield* frozenControl(id, complete);
 
         const close = yield* call(closePeerLookupNsid, {
           input: { correlationId: id },
@@ -866,12 +946,21 @@ export default {
       );
 
       const failureControls = Effect.gen(function* failureControls() {
-        for (const did of [missingReach, unknownMailboxId]) {
+        for (const did of [
+          missingReach,
+          unknownMailboxId,
+          "did:web:missing-bootstrap-observer.example.invalid",
+        ]) {
           const missingId = uuidV4Unsafe();
           yield* arm(missingId);
 
-          const ordinary = yield* negative(did);
-          const missing = yield* negative(did, missingId);
+          const options = {
+            isolatedIssuer:
+              did === "did:web:missing-bootstrap-observer.example.invalid",
+          };
+
+          const ordinary = yield* negative(did, undefined, options);
+          const missing = yield* negative(did, missingId, options);
 
           yield* missing.flush;
           yield* check(
@@ -905,7 +994,8 @@ export default {
           "Concurrent requests for the same slot can issue only one permit and invalidate the window"
         );
 
-        for (const did of [rejected, delayed]) {
+        {
+          const did = rejected;
           const faultId = uuidV4Unsafe();
           yield* arm(faultId);
 
@@ -924,7 +1014,7 @@ export default {
           yield* check(
             fault.state === "inconclusive" &&
               fault.reason === "writeUnacknowledged" &&
-              fault.rows?.length === (did === delayed ? 2 : 1),
+              fault.rows?.length === 1,
             `Receipt fault for ${did} must prevent a pass`
           );
           const retry = yield* negative(did, faultId);
@@ -1057,6 +1147,12 @@ export default {
           [issuerDispatch, "issuerNegative", 404, "attempted"],
           [workerDispatch, "issuerNegative", 404, "attempted"],
           [
+            "did:web:transitive-dispatch.example.invalid",
+            "issuerNegative",
+            404,
+            "attempted",
+          ],
+          [
             "did:web:worker-id-dispatch.example.invalid",
             "issuerNegative",
             404,
@@ -1089,6 +1185,20 @@ export default {
 
           yield* result.flush;
           const row = (yield* read(id)).rows?.[0];
+
+          if (status === 200) {
+            const ordinary = yield* call(Peer.Method.nsid, {
+              caller: service,
+              query: new URLSearchParams({ did }),
+            });
+
+            yield* check(
+              (yield* wireResponse(result.response)) ===
+                (yield* wireResponse(ordinary.response)),
+              `Armed ${decision} 200 preserves status, headers and bytes`
+            );
+          }
+
           yield* check(
             result.response.status === status &&
               row?.decision === decision &&
@@ -1104,11 +1214,7 @@ export default {
 
       const acknowledgementControls = Effect.gen(
         function* acknowledgementControls() {
-          for (const prefix of [
-            "confirm-error-",
-            "confirm-slow-",
-            "lost-invalidation-",
-          ]) {
+          for (const prefix of ["confirm-error-", "lost-invalidation-"]) {
             const id = prefix + uuidV4Unsafe();
             yield* arm(id);
             const fixed = yield* negative(absent, id, { kind: "fixedFixture" });
@@ -1130,7 +1236,8 @@ export default {
             );
 
             if (prefix === "lost-invalidation-") {
-              yield* Effect.sleep(receiptAckMillis);
+              const now = yield* Clock.currentTimeMillis;
+              yield* Effect.promise(() => issuer.ageLookupReservation(id, now));
               const retry = yield* negative(absent, id);
               yield* retry.flush;
             }
@@ -1145,21 +1252,76 @@ export default {
         }
       );
 
+      const captureFailureControls = Effect.gen(
+        function* captureFailureControls() {
+          const baseline = yield* negative(absent);
+
+          for (const prefix of [
+            "arm-error-",
+            "arm-timeout-",
+            "reserve-error-",
+          ]) {
+            const id = prefix + uuidV4Unsafe();
+            yield* arm(id);
+            const failed = yield* negative(absent, id);
+            yield* failed.flush;
+
+            const expected =
+              prefix === "reserve-error-" ? "reserveFailed" : "armCheckFailed";
+
+            const retry = yield* negative(absent, id);
+            yield* retry.flush;
+            const state = yield* read(id);
+            yield* check(
+              failed.wire === baseline.wire &&
+                retry.wire === baseline.wire &&
+                failed.elapsed < armCheckMillis * 2 &&
+                state.state === "inconclusive" &&
+                state.reason === expected &&
+                state.rows?.length === 0,
+              `Failed admission must preserve the wire and prevent later clean evidence: ${prefix}`
+            );
+          }
+        }
+      );
+
       const permitControls = Effect.gen(function* permitControls() {
         const corruptId = uuidV4Unsafe();
         yield* arm(corruptId);
         yield* Effect.promise(() => issuer.corruptLookupWindow(corruptId));
         const corrupt = yield* negative(absent, corruptId);
         yield* corrupt.flush;
+        yield* check(
+          (yield* read(corruptId)).error === "PeerLookupCorrupt",
+          "Corrupt window reads have a named operator error"
+        );
 
         const slowId = `slow-reservation-${uuidV4Unsafe()}`;
         yield* arm(slowId);
         const slow = yield* negative(absent, slowId);
         yield* check(
-          slow.elapsed < receiptAckMillis,
-          "A permit delayed past the ten-second deadline does not hold the wire lookup open"
+          slow.response.status === 404 && slow.pending.length === 1,
+          "The wire lookup returns while the reservation is blocked on the Issuer latch"
         );
+
+        const stagedId = uuidV4Unsafe();
+        yield* arm(stagedId);
+        const stagedResult = yield* negative(delayed, stagedId);
+        yield* Effect.promise(() => issuer.awaitStagedFixture());
+        const duringStage = yield* read(stagedId);
+        yield* check(
+          duringStage.rows?.[0]?.confirmed === false &&
+            duringStage.state === "pending",
+          "An operator reading during a staged write sees an explicitly unconfirmed row"
+        );
+
+        yield* Effect.promise(() => issuer.releaseLookupFixtures());
         yield* slow.flush;
+        yield* stagedResult.flush;
+        yield* check(
+          (yield* read(stagedId)).rows?.[0]?.confirmed === true,
+          "The same staged row becomes confirmed once it is sealed"
+        );
 
         const mixedId = uuidV4Unsafe();
         yield* arm(mixedId);
@@ -1191,6 +1353,7 @@ export default {
       yield* branchControls;
       yield* failedDirectoryControl;
       yield* acknowledgementControls;
+      yield* captureFailureControls;
       yield* permitControls;
     }),
     Effect.runPromise

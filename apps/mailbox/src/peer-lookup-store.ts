@@ -7,6 +7,7 @@ import {
   WindowFault,
 } from "./peer-lookup-evidence.ts";
 import type {
+  LookupCaptureFault,
   LookupTrace,
   PeerLookupArmValue,
   PeerLookupClaimValue,
@@ -27,6 +28,7 @@ const WindowRow = Schema.Struct({
   expiresAt: Schema.Int,
   fault: Schema.NullOr(WindowFault),
   faultDispatch: Schema.NullOr(Schema.Literals(["none", "attempted"])),
+  ignoredAfterComplete: Schema.Int,
   issuerCommit: Schema.String,
   serviceDid: Schema.String,
 });
@@ -50,7 +52,7 @@ const Total = Schema.Struct({ total: Schema.Int });
 
 const windowAt = (sql: Sql, correlationId: string) => {
   const [row] = sql.exec(
-    "SELECT expires_at AS expiresAt, service_did AS serviceDid, issuer_commit AS issuerCommit, closed_at AS closedAt, fault, fault_dispatch AS faultDispatch FROM peer_lookup_windows WHERE correlation_id=?",
+    "SELECT expires_at AS expiresAt, service_did AS serviceDid, issuer_commit AS issuerCommit, closed_at AS closedAt, fault, fault_dispatch AS faultDispatch, ignored_after_complete AS ignoredAfterComplete FROM peer_lookup_windows WHERE correlation_id=?",
     correlationId
   );
 
@@ -91,6 +93,18 @@ const current = (sql: Sql, permit: PeerLookupPermit, now: number) => {
   );
 };
 
+const doneSlots =
+  "(SELECT COUNT(*) FROM peer_lookup_slots WHERE correlation_id=peer_lookup_windows.correlation_id AND sealed=1)";
+
+const countIgnored = (sql: Sql, correlationId: string) => {
+  const [updated] = sql.exec(
+    `UPDATE peer_lookup_windows SET ignored_after_complete=ignored_after_complete+1 WHERE correlation_id=? AND fault IS NULL AND ${doneSlots}=2 RETURNING ignored_after_complete`,
+    correlationId
+  );
+
+  return updated !== undefined;
+};
+
 const setFault = (
   sql: Sql,
   correlationId: string,
@@ -98,7 +112,7 @@ const setFault = (
   dispatch: LookupTrace["dispatch"] | null
 ) => {
   sql.exec(
-    "UPDATE peer_lookup_windows SET fault=?, fault_dispatch=NULLIF(?,'') WHERE correlation_id=? AND fault IS NULL",
+    `UPDATE peer_lookup_windows SET fault=?, fault_dispatch=NULLIF(?,'') WHERE correlation_id=? AND fault IS NULL AND ${doneSlots}<2`,
     reason,
     dispatch ?? "",
     correlationId
@@ -151,7 +165,9 @@ const windowState = (
     case "issuerPositive":
     case "writeUnacknowledged":
     case "unobservedBranch":
-    case "commitMismatch": {
+    case "commitMismatch":
+    case "armCheckFailed":
+    case "reserveFailed": {
       return "inconclusive";
     }
 
@@ -215,6 +231,10 @@ export const reservePeerLookup = (
   }
 
   return sql.transaction(() => {
+    if (countIgnored(sql, claim.correlationId)) {
+      return null;
+    }
+
     if (issuerCommit !== workerCommit || issuerCommit !== window.issuerCommit) {
       setFault(sql, claim.correlationId, "commitMismatch", null);
 
@@ -285,6 +305,14 @@ export const peerLookupTransactions = (sql: Sql) => ({
       return "capacity";
     }
 
+    const [receipts] = sql.exec(
+      "SELECT COUNT(*) AS total FROM peer_lookup_receipts"
+    );
+
+    if (Schema.decodeUnknownSync(Total)(receipts).total > tableCap - 2) {
+      return "receiptCapacity";
+    }
+
     sql.exec(
       "INSERT INTO peer_lookup_windows (correlation_id, service_did, expires_at, issuer_commit) VALUES (?,?,?,?)",
       arm.correlationId,
@@ -348,6 +376,20 @@ export const peerLookupTransactions = (sql: Sql) => ({
 
     return "discarded";
   },
+  faultCapture: (
+    claim: PeerLookupClaimValue,
+    workerCommit: string,
+    issuerCommit: string,
+    reason: LookupCaptureFault,
+    now: number
+  ) => {
+    if (
+      workerCommit === issuerCommit &&
+      activePeerLookup(sql, claim, issuerCommit, now)
+    ) {
+      setFault(sql, claim.correlationId, reason, null);
+    }
+  },
   invalidate: (
     permit: PeerLookupPermit,
     reason: WindowFaultValue,
@@ -376,7 +418,7 @@ export const peerLookupTransactions = (sql: Sql) => ({
         "SELECT receipt, acknowledged FROM peer_lookup_receipts WHERE correlation_id=? ORDER BY kind LIMIT 2",
         correlationId
       ),
-      (row) => Schema.decodeUnknownSync(ReceiptRow)(row).receipt
+      (row) => Schema.decodeUnknownSync(ReceiptRow)(row)
     );
 
     const slots = Array.from(
@@ -425,9 +467,17 @@ export const peerLookupTransactions = (sql: Sql) => ({
     return {
       correlationId,
       dispatch: window.faultDispatch,
+      ignoredAfterComplete: window.ignoredAfterComplete,
       outstanding: outstanding.map(({ kind }) => kind),
       reason: fault,
-      rows,
+      rows: rows.map(({ receipt, acknowledged }) => ({
+        ...receipt,
+        confirmed:
+          acknowledged === 1 &&
+          slots.some(
+            ({ kind, sealed }) => receipt.kind === kind && sealed === 1
+          ),
+      })),
       state: windowState(fault, bothSealed, ended),
     };
   },

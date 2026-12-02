@@ -120,6 +120,10 @@ const armLookup = Effect.fn("Issuer.armLookup")(function* armLookup(
       );
     }
 
+    case "receiptCapacity": {
+      return yield* failure("PeerLookupReceiptCapacity", 429);
+    }
+
     case "expiry": {
       return yield* failure("InvalidArmExpiry", 400);
     }
@@ -225,9 +229,13 @@ export const peerLookupAdmin = Effect.fn("Issuer.peerLookupAdmin")(
       Effect.mapError(() => failure("InvalidRequest"))
     );
 
-    const window = yield* mailboxCall(() =>
+    const window = yield* mailboxCall<PeerLookupWindow | "corrupt" | null>(() =>
       singleton().readPeerLookup(correlationId, !read, caller)
     );
+
+    if (window === "corrupt") {
+      return yield* failure("PeerLookupCorrupt", 500);
+    }
 
     return window === null
       ? yield* failure("NotFound", 404)

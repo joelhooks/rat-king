@@ -96,13 +96,32 @@ const reserveModel = (model: Model, kind: Kind) => {
   }
 };
 
+const progressModel = (
+  model: Model,
+  action: CommandValue,
+  step: keyof typeof transitions,
+  previous: ReturnType<Model["slots"]["get"]>
+) => {
+  const transition = transitions[step];
+
+  if (previous?.state === transition.from) {
+    previous.state = transition.to;
+  } else if (action.step === "stage" && previous !== undefined) {
+    model.fault = "duplicateSlot";
+  }
+};
+
 const stepModel = (model: Model, action: CommandValue) => {
   const previous = model.slots.get(action.kind);
   const live = !model.closed && !model.fault && model.now < lifetime;
 
+  const complete =
+    [...model.slots.values()].filter(({ state }) => state === "sealed")
+      .length === 2;
+
   switch (action.step) {
     case "reserve": {
-      if (live) {
+      if (live && !complete) {
         reserveModel(model, action.kind);
       }
 
@@ -112,12 +131,8 @@ const stepModel = (model: Model, action: CommandValue) => {
     case "stage":
     case "confirm":
     case "seal": {
-      const transition = transitions[action.step];
-
-      if (live && previous?.state === transition.from) {
-        previous.state = transition.to;
-      } else if (live && action.step === "stage" && previous !== undefined) {
-        model.fault = "duplicateSlot";
+      if (live && !complete) {
+        progressModel(model, action, action.step, previous);
       }
 
       break;
@@ -342,11 +357,11 @@ it.effect.prop(
         const id = idAt(index);
 
         expect(yield* arm(id, 0)).toBe("installed");
+      }
 
-        if (index < 128) {
-          for (const kind of kinds) {
-            expect(yield* write(id, kind, 0)).toBe(true);
-          }
+      for (let index = 0; index < 128; index += 1) {
+        for (const kind of kinds) {
+          expect(yield* write(idAt(index), kind, 0)).toBe(true);
         }
       }
 
@@ -371,20 +386,9 @@ it.effect.prop(
       }
 
       const openedAt = lifetime + retention - 1;
-      expect(yield* arm("correlation-stage-cap", openedAt)).toBe("installed");
-      expect(
-        yield* write("correlation-stage-cap", "freshProbe", openedAt)
-      ).toBe(false);
-
-      const full = yield* store.transaction(({ peerLookup }) =>
-        peerLookup.read("correlation-stage-cap", false, openedAt)
+      expect(yield* arm("correlation-stage-cap", openedAt)).toBe(
+        "receiptCapacity"
       );
-
-      expect(full).toMatchObject({
-        reason: "capacity",
-        rows: [],
-        state: "invalid",
-      });
 
       const retainedBefore = yield* store.transaction(({ peerLookup }) =>
         peerLookup.read(retainedId, false, openedAt)

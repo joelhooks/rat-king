@@ -55,8 +55,20 @@ it.effect(
       const probePoint =
         "return yield* peerResponse(request, url, peerEnv, issuer, scope, tagged);";
 
-      const faultedWorker = mutate(
+      const localDocumentPoint = "private readRegisteredDocument() {";
+
+      const localReachWorker = mutate(
         workerSource,
+        localDocumentPoint,
+        `${localDocumentPoint}
+        if (this.ctx.id.name === "did:web:transit.example.invalid") {
+          this.env.MAILBOX.getByName("did:web:transitive-dispatch.example.invalid");
+        }
+      `
+      );
+
+      const faultedWorker = mutate(
+        localReachWorker,
         probePoint,
         `
         if (tagged?.observation.candidate === "did:web:worker-dispatch.example.invalid") {
@@ -76,7 +88,9 @@ it.effect(
           peerEnv.MAILBOX.get(peerEnv.MAILBOX.newUniqueId());
         }
         if (tagged?.observation.candidate === "did:web:agent-dispatch.example.invalid") {
-          yield* Effect.promise(() => peerEnv.AGENT?.getByName("did:web:AGENT-DISPATCH.example.invalid").wake() ?? Promise.resolve());
+          const id = env.AGENT.idFromName(tagged.observation.candidate);
+          const fromId = env.AGENT.idFromString(id.toString());
+          yield* Effect.promise(() => peerEnv.AGENT.get(fromId).wake());
         }
         ${probePoint}
       `
@@ -107,15 +121,15 @@ it.effect(
       const readPoint =
         "IssuerStore.use((store) => store.readPeer(did, refreshCutover)).pipe(";
 
-      const backfillPoint =
-        "backfillDocumentJson(json, write, did).pipe(Effect.provide(this.store))";
-
       const faultedRead = mutate(
         issuerSource,
         readPoint,
         `${readPoint}
         Effect.tap(() => did === "did:web:issuer-dispatch.example.invalid"
           ? Effect.promise(() => this.env.MAILBOX.getByName(did).registeredDocument())
+          : Effect.void),
+        Effect.tap(() => did === "did:web:transitive-dispatch.example.invalid"
+          ? Effect.promise(() => this.env.MAILBOX.getByName("did:web:transit.example.invalid").registeredDocument())
           : Effect.void),
       `
       );
@@ -129,7 +143,7 @@ it.effect(
         `${bootstrapPoint}
           if (candidate === "did:web:issuer-bootstrap-dispatch.example.invalid") {
             return this.observeLookup(candidate, () => {
-              this.env.MAILBOX.idFromName(candidate);
+              this.mailboxCapturedBeforeScope.idFromName(candidate);
               return this.directoryBootstrap(configured);
             });
           }`
@@ -150,14 +164,12 @@ it.effect(
           }`
       );
 
+      const capturePoint = "this.lookupScope = scope;";
+
       const faultedIssuer = mutate(
         faultedDocument,
-        backfillPoint,
-        `${backfillPoint}.pipe(
-        Effect.tap(() => did === "did:web:backfill-reach.example.invalid"
-          ? Effect.promise(() => this.env.MAILBOX.getByName(did).registeredDocument())
-          : Effect.void)
-      )`
+        capturePoint,
+        `${capturePoint} this.mailboxCapturedBeforeScope = this.env.MAILBOX;`
       );
 
       const controls = new Map([

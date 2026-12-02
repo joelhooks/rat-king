@@ -150,6 +150,8 @@ export const WindowFault = Schema.Literals([
   "issuerPositive",
   "unobservedBranch",
   "commitMismatch",
+  "armCheckFailed",
+  "reserveFailed",
 ]);
 
 export type WindowFaultValue = typeof WindowFault.Type;
@@ -159,7 +161,10 @@ export interface PeerLookupWindow {
   readonly dispatch: LookupTrace["dispatch"] | null;
   readonly outstanding: readonly PeerLookupPermit["kind"][];
   readonly reason: WindowFaultValue | null;
-  readonly rows: readonly PeerLookupReceiptValue[];
+  readonly rows: readonly (PeerLookupReceiptValue & {
+    readonly confirmed: boolean;
+  })[];
+  readonly ignoredAfterComplete: number;
   readonly state: "pending" | "invalid" | "inconclusive" | "complete";
 }
 
@@ -172,7 +177,16 @@ export type ReceiptFault = Extract<
   "issuerPositive" | "writeUnacknowledged" | "unobservedBranch"
 >;
 
+export const armCheckMillis = 500;
+
+export type LookupCaptureFault = "armCheckFailed" | "reserveFailed";
+
 export interface LookupEvidenceWriter {
+  readonly faultPeerLookupCapture: (
+    claim: PeerLookupClaimValue,
+    workerCommit: string,
+    reason: LookupCaptureFault
+  ) => Promise<void>;
   readonly reservePeerLookup: (
     claim: PeerLookupClaimValue,
     workerCommit: string
@@ -200,6 +214,16 @@ const evidenceCall = <A>(run: () => Promise<A>) =>
     })
   );
 
+export const faultLookupCapture = (
+  writer: () => LookupEvidenceWriter,
+  claim: PeerLookupClaimValue,
+  workerCommit: string,
+  reason: LookupCaptureFault
+) =>
+  evidenceCall(() =>
+    writer().faultPeerLookupCapture(claim, workerCommit, reason)
+  ).pipe(Effect.ignoreCause);
+
 export const finishLookupEvidence = Effect.fn("Issuer.finishLookupEvidence")(
   function* finishLookupEvidence(
     writer: () => LookupEvidenceWriter,
@@ -215,6 +239,8 @@ export const finishLookupEvidence = Effect.fn("Issuer.finishLookupEvidence")(
     ).pipe(Effect.catchCause(() => Effect.succeed(null)));
 
     if (permit === null) {
+      yield* faultLookupCapture(writer, claim, workerCommit, "reserveFailed");
+
       return;
     }
 

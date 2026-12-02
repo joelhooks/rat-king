@@ -101,14 +101,17 @@ import { NameState, Ticket, TicketReply } from "./name-state.ts";
 import { mailboxCall } from "./name-tickets.ts";
 import {
   observeIssuerRead,
+  lookupReach,
+  sameLookupDid,
   withLookupBindings,
 } from "./peer-lookup-dispatch.ts";
 import type { LookupDispatchObservation } from "./peer-lookup-dispatch.ts";
 import {
+  armCheckMillis,
+  faultLookupCapture,
   finishLookupEvidence,
   lookupTag,
   newLookupTrace,
-  receiptAckMillis,
 } from "./peer-lookup-evidence.ts";
 import type {
   LookupEvidenceWriter,
@@ -259,9 +262,19 @@ export class Mailbox extends DurableObject<Bindings> {
   private readonly sql;
   private readonly feedSockets;
   private readonly lookupWake = new AsyncLocalStorage<() => void>();
+  private readonly lookupScope: AsyncLocalStorage<LookupDispatchObservation>;
 
-  constructor(ctx: DurableObjectState, env: Bindings) {
+  constructor(ctx: DurableObjectState, bindings: Bindings) {
+    const scope = new AsyncLocalStorage<LookupDispatchObservation>();
+
+    const env = withLookupBindings(
+      bindings,
+      () => scope.getStore(),
+      () => true
+    );
+
     super(ctx, env);
+    this.lookupScope = scope;
     const recipient = ctx.id.name;
 
     if (recipient?.startsWith("did:web:") !== true) {
@@ -1004,17 +1017,22 @@ export class Mailbox extends DurableObject<Bindings> {
     return Effect.runPromise(this.readRegisteredDocument());
   }
 
-  observedRegisteredDocument() {
-    let wake: LookupTrace["wake"] = "none";
+  observedRegisteredDocument(candidate: string) {
+    const trace = newLookupTrace();
+    const recipient = this.ctx.id.name;
 
     const observe = () => {
-      wake = "attempted";
+      if (recipient !== undefined && sameLookupDid(recipient, candidate)) {
+        trace.wake = "attempted";
+      }
     };
 
-    return this.lookupWake.run(observe, () =>
-      Effect.runPromise(
-        this.readRegisteredDocument().pipe(
-          Effect.map((document) => ({ document, wake }))
+    return this.lookupScope.run({ candidate, trace }, () =>
+      this.lookupWake.run(observe, () =>
+        Effect.runPromise(
+          this.readRegisteredDocument().pipe(
+            Effect.map((document) => ({ document, reach: lookupReach(trace) }))
+          )
         )
       )
     );
@@ -2106,28 +2124,45 @@ const matchedPeerLookup = Effect.fn("Mailbox.matchedPeerLookup")(
   function* matchedPeerLookup(
     env: Bindings,
     probe: PeerLookupProbe | undefined,
-    issuer: string
+    issuer: string,
+    context: Pick<ExecutionContext, "waitUntil"> | undefined
   ) {
     const directory = env.ISSUER;
 
-    if (probe === undefined || directory === undefined) {
+    if (
+      probe === undefined ||
+      directory === undefined ||
+      context === undefined
+    ) {
       return Option.none();
     }
 
+    const claim = { ...probe.tag, serviceDid: issuer };
+    const writer = () => directory.getByName(issuerInstance);
+
     const active = yield* mailboxCall(() =>
-      directory
-        .getByName(issuerInstance)
-        .activePeerLookup({ ...probe.tag, serviceDid: issuer }, bundle.commit)
+      writer().activePeerLookup(claim, bundle.commit)
     ).pipe(
       Effect.flatMap(Schema.decodeUnknownEffect(Schema.Boolean)),
       Effect.timeoutOrElse({
-        duration: Duration.millis(receiptAckMillis),
-        orElse: () => Effect.succeed(false),
+        duration: Duration.millis(armCheckMillis),
+        orElse: () => Effect.fail("armCheckFailed" as const),
       }),
-      Effect.orElseSucceed(() => false)
+      Effect.option
     );
 
-    if (!active) {
+    if (Option.isNone(active)) {
+      const services = yield* Effect.context();
+      yield* Effect.try(() => {
+        context.waitUntil(
+          Effect.runPromiseWith(services)(
+            faultLookupCapture(writer, claim, bundle.commit, "armCheckFailed")
+          )
+        );
+      }).pipe(Effect.ignore);
+    }
+
+    if (!Option.getOrElse(active, () => false)) {
       return Option.none();
     }
 
@@ -2234,7 +2269,7 @@ const handleRequest = (
 
     if (nsid === Peer.Method.nsid) {
       const tagged = Option.getOrUndefined(
-        yield* matchedPeerLookup(env, probe, issuer)
+        yield* matchedPeerLookup(env, probe, issuer, context)
       );
 
       const peerEnv = lookupEnvironment(env, tagged, true);

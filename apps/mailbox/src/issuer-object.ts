@@ -107,12 +107,6 @@ export class Issuer extends DurableObject<Bindings> {
     );
   }
 
-  observeSignerBackfill(json: string, did: string, candidate = did) {
-    return this.observeLookup(candidate, () =>
-      this.backfillDirectoryDocument(json, true, did)
-    );
-  }
-
   observeDirectoryBootstrap(candidate: string, configured?: string) {
     return this.observeLookup(candidate, () =>
       this.directoryBootstrap(configured)
@@ -218,7 +212,29 @@ export class Issuer extends DurableObject<Bindings> {
     }
 
     return Effect.runPromise(
-      this.peerLookupOperation((tx, now) => tx.read(correlationId, close, now))
+      this.peerLookupOperation((tx, now) => {
+        try {
+          return tx.read(correlationId, close, now);
+        } catch (error) {
+          if (Schema.isSchemaError(error)) {
+            return "corrupt" as const;
+          }
+
+          throw error;
+        }
+      })
+    );
+  }
+
+  faultPeerLookupCapture(
+    claim: PeerLookupClaimValue,
+    workerCommit: string,
+    reason: "armCheckFailed" | "reserveFailed"
+  ) {
+    return Effect.runPromise(
+      this.peerLookupOperation((tx, now) => {
+        tx.faultCapture(claim, workerCommit, bundle.commit, reason, now);
+      })
     );
   }
 
@@ -233,10 +249,7 @@ export class Issuer extends DurableObject<Bindings> {
         const store = yield* IssuerStore;
 
         return yield* store.activeLookup(claim, workerCommit, now);
-      }).pipe(
-        Effect.provide(this.store),
-        Effect.catchCause(() => Effect.succeed(false))
-      )
+      }).pipe(Effect.provide(this.store))
     );
   }
 

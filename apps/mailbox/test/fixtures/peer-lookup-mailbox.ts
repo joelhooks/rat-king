@@ -11,11 +11,11 @@ export const candidateDocument = (did: string) =>
   identity(did).pipe(Effect.flatMap(document));
 
 export class Mailbox extends LiveMailbox {
-  override observedRegisteredDocument() {
+  override observedRegisteredDocument(candidate: string) {
     return this.ctx.id.name ===
       "did:web:missing-mailbox-observer.example.invalid"
       ? Promise.reject(new Error("method not found"))
-      : super.observedRegisteredDocument();
+      : super.observedRegisteredDocument(candidate);
   }
 
   seedLookupDocument(json: string) {
