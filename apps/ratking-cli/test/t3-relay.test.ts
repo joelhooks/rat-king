@@ -2,7 +2,7 @@ import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import { MailboxClientError } from "@rat-king/mailbox-client";
 import { Directory } from "@rat-king/ratking-client/directory";
-import { secretName } from "@rat-king/ratking-client/name";
+import { didFor, secretName } from "@rat-king/ratking-client/name";
 import { transient } from "@rat-king/ratking-client/ratking";
 import { SecretError, SecretStore } from "@rat-king/ratking-client/secrets";
 import { T3_RELAY_RENDER } from "@rat-king/ratking-client/t3-enrollment";
@@ -26,7 +26,14 @@ import { harness } from "../../../packages/pi-ratking/test/harness.ts";
 import { cliLogger, command as registered, runRatking } from "../src/main.ts";
 import { Wiring } from "../src/session.ts";
 import { Cwd, operatorInThread, signsAs } from "../src/t3.ts";
-import { captured, fakeMailbox, mail, people, seeded } from "./fixture.ts";
+import {
+  captured,
+  fakeMailbox,
+  mail,
+  people,
+  peopleFor,
+  seeded,
+} from "./fixture.ts";
 
 const Hex = Schema.String.check(Schema.isPattern(/^[0-9a-f]{8}$/u));
 
@@ -69,6 +76,33 @@ const exitCode = Effect.sync(() => {
 });
 
 const seats = (home: string) => `${home}/.local/state/rats-nest/t3-seats`;
+
+const letters = (home: string) =>
+  `${home}/.local/state/rats-nest/t3-dead-letters`;
+
+const readDeadLetter = Effect.fn("Test.readDeadLetter")(
+  function* readDeadLetter(home: string) {
+    const fs = yield* FileSystem.FileSystem;
+
+    const folder = letters(home);
+
+    const files = yield* fs.readDirectory(folder);
+
+    expect(files).toHaveLength(1);
+
+    expect((yield* fs.stat(folder)).mode % 0o1000).toBe(0o700);
+
+    const file = `${folder}/${files[0]}`;
+
+    expect((yield* fs.stat(file)).mode % 0o1000).toBe(0o600);
+
+    return yield* fs
+      .readFileString(file)
+      .pipe(
+        Effect.flatMap(Schema.decodeEffect(Schema.fromJsonString(Schema.Json)))
+      );
+  }
+);
 
 const checkout = Effect.fn("Test.checkout")(function* checkout(slug: string) {
   const fs = yield* FileSystem.FileSystem;
@@ -160,18 +194,15 @@ it("fences every registered operator command in T3", () => {
   }
 });
 
-const Refused = Schema.Literals(["as-desk", "env-desk"]);
-
 it.effect.prop(
-  "every command in a T3 thread refuses --as or RATKING_NAME for a desk, writing and minting nothing",
+  "every command in a T3 thread refuses an explicit --as for a desk, writing and minting nothing",
   [
     Arbitrary.schema(Hex),
     Arbitrary.schema(Tail),
     Arbitrary.schema(Slug),
     Arbitrary.schema(Command),
-    Arbitrary.schema(Refused),
   ],
-  ([hex, tail, slug, command, mode]) =>
+  ([hex, tail, slug, command]) =>
     Effect.gen(function* guard() {
       const fs = yield* FileSystem.FileSystem;
       const home = yield* fs.makeTempDirectoryScoped();
@@ -189,17 +220,12 @@ it.effect.prop(
         { secrets }
       );
 
-      const base = { HOME: home, T3CODE_THREAD_ID: thread };
-
-      const env = mode === "env-desk" ? { ...base, RATKING_NAME: desk } : base;
-
-      const flags = mode === "as-desk" ? ["--as", desk] : [];
-
-      const out = yield* invoke(wiring, env, root, [
-        ...argsFor(command, "3n3k23fa"),
-        "--json",
-        ...flags,
-      ]);
+      const out = yield* invoke(
+        wiring,
+        { HOME: home, RATKING_NAME: desk, T3CODE_THREAD_ID: thread },
+        root,
+        [...argsFor(command, "3n3k23fa"), "--json", "--as", desk]
+      );
 
       const document = yield* Schema.decodeEffect(Document)(
         out.stdout.join("\n")
@@ -459,9 +485,14 @@ const failingStore = SecretStore.of({
 });
 
 it.effect.prop(
-  "a mint failure names its cause on both send and first identity use",
-  [Arbitrary.schema(Hex), Arbitrary.schema(Tail), Arbitrary.schema(Slug)],
-  ([hex, tail, slug]) =>
+  "a mint failure names its cause and preserves a dead letter, excluding payloads flagged as deliberate credential handoffs",
+  [
+    Arbitrary.schema(Hex),
+    Arbitrary.schema(Tail),
+    Arbitrary.schema(Slug),
+    Arbitrary.schema(Schema.Boolean),
+  ],
+  ([hex, tail, slug, sensitive]) =>
     Effect.gen(function* mintFailure() {
       const fs = yield* FileSystem.FileSystem;
       const home = yield* fs.makeTempDirectoryScoped();
@@ -483,11 +514,12 @@ it.effect.prop(
         "--to",
         "peer",
         "--body",
-        "x",
+        "keep me",
         "--json",
+        ...(sensitive ? ["--allow-secret", "--encrypt"] : []),
       ]);
 
-      expect(yield* exitCode).toBe(2);
+      expect(yield* exitCode).toBe(1);
 
       const document = yield* Schema.decodeEffect(Document)(
         sent.stdout.join("\n")
@@ -496,16 +528,104 @@ it.effect.prop(
       expect(document.error?.tag).toBe("NoIdentity");
       expect(document.error?.why).toContain(`Could not mint ${own}`);
       expect(document.error?.why).toContain("store is read-only");
+      expect(document.error?.fix).toContain("Do not replay it");
       expect(mailbox.sends).toHaveLength(0);
+      const letter = yield* readDeadLetter(home);
+
+      expect(letter).toMatchObject({
+        disposition: "review-only",
+        failure: "NoIdentity",
+      });
+
+      if (sensitive) {
+        expect(letter).toMatchObject({ redacted: true });
+
+        expect(letter).not.toHaveProperty("send");
+      } else {
+        expect(letter).toMatchObject({
+          send: { body: "keep me", thread: env.T3CODE_THREAD_ID, to: "peer" },
+        });
+      }
 
       const whoami = yield* invoke(wiring, env, root, ["whoami", "--json"]);
 
-      expect(yield* exitCode).toBe(2);
+      expect(yield* exitCode).toBe(1);
       expect(
         yield* Schema.decodeEffect(Document)(whoami.stdout.join("\n"))
       ).toMatchObject({ error: { tag: "NoIdentity" }, ok: false });
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 6 }, timeout: 60_000 }
+);
+
+it.live.prop(
+  "an unconfirmed send keeps one review-only dead letter and every transport retry uses the original message ID",
+  [Arbitrary.schema(Hex), Arbitrary.schema(Slug)],
+  ([hex, slug]) =>
+    Effect.gen(function* lostAdmissionReceipt() {
+      const fs = yield* FileSystem.FileSystem;
+
+      const home = yield* fs.makeTempDirectoryScoped();
+
+      const root = yield* checkout(slug);
+
+      const thread = `mcp:launch:${hex.repeat(8)}`;
+
+      const who = yield* people;
+
+      const mailbox = fakeMailbox([]);
+
+      const http = HttpClient.make((request) => {
+        const response = mailbox.http.execute(request);
+
+        return request.url.endsWith(".send")
+          ? response.pipe(
+              Effect.as(
+                HttpClientResponse.fromWeb(
+                  request,
+                  Response.json(
+                    { error: "MailboxUnavailable" },
+                    { status: 503 }
+                  )
+                )
+              )
+            )
+          : response;
+      });
+
+      const wiring = harness(yield* fs.makeTempDirectoryScoped(), http, [], {
+        secrets: new Map(),
+      });
+
+      yield* Directory.use((directory) =>
+        directory.record("peer", who.peerDocument)
+      ).pipe(Effect.provide(wiring));
+
+      const out = yield* invoke(
+        wiring,
+        { HOME: home, T3CODE_THREAD_ID: thread },
+        root,
+        ["send", "--to", "peer", "--body", "keep me", "--json"]
+      );
+
+      expect(yield* exitCode).toBe(3);
+
+      expect(
+        new Set(mailbox.sends.map((envelope) => envelope.aad.messageId)).size
+      ).toBe(1);
+
+      expect(yield* readDeadLetter(home)).toMatchObject({
+        disposition: "review-only",
+        failure: "Uncertain",
+        send: { body: "keep me", thread, to: "peer" },
+      });
+
+      const document = yield* Schema.decodeEffect(Document)(
+        out.stdout.join("\n")
+      );
+
+      expect(document.error?.fix).toContain("Do not replay it");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 3 }, timeout: 60_000 }
 );
 
 const State = Schema.Literals(["accepted", "delivered", "acked", "expired"]);
@@ -613,7 +733,7 @@ it.effect.prop(
 const Sending = Schema.Literals(["send", "reply", "ask"]);
 
 it.effect.prop(
-  "send, reply and ask in a T3 thread each print the pending line, including under --json",
+  "first send enrols an MCP launch thread; send, reply and ask ignore inherited names, sign as the thread and print the pending line",
   [
     Arbitrary.schema(Hex),
     Arbitrary.schema(Tail),
@@ -624,12 +744,19 @@ it.effect.prop(
   ([hex, tail, slug, command, json]) =>
     Effect.gen(function* sendingLine() {
       const fs = yield* FileSystem.FileSystem;
-      const who = yield* people;
+
       const home = yield* fs.makeTempDirectoryScoped();
+
       const root = yield* checkout(slug);
+
       const own = `${slug}/t3-${hex}`;
-      const tester = seeded(who).values().next().value ?? "";
-      const secrets = new Map([[secretName(own), tester]]);
+
+      const did = didFor("did:web:{agent}.agents.example.invalid", {}, own);
+
+      const who = yield* peopleFor(did);
+
+      const secrets = new Map([[secretName(own), JSON.stringify(who.tester)]]);
+
       const held = yield* mail(who, 1, "accepted", { body: "ask me" });
       const mailbox = fakeMailbox([held]);
 
@@ -646,7 +773,14 @@ it.effect.prop(
 
       const out = yield* invoke(
         wiring,
-        { HOME: home, T3CODE_THREAD_ID: `${hex}${tail}` },
+        {
+          HOME: home,
+          RATKING_NAME: `${slug}/desk`,
+          T3CODE_THREAD_ID:
+            command === "send"
+              ? `mcp:launch:${hex.repeat(8)}`
+              : `${hex}${tail}`,
+        },
         root,
         [
           ...argsFor(command, held.event.receipt.message.messageId),
@@ -656,6 +790,15 @@ it.effect.prop(
 
       expect(yield* exitCode).toBeUndefined();
       expect(mailbox.sends).toHaveLength(1);
+
+      expect(mailbox.sends[0]?.aad.senderDid).toBe(did);
+
+      expect(
+        out.stderr.filter((line) => line.includes("RATKING_NAME"))
+      ).toEqual([
+        `Warning: ignoring inherited RATKING_NAME; this T3 thread signs as ${own}`,
+      ]);
+
       expect(out.stderr.filter((line) => line.startsWith("🐀 T3"))).toEqual([
         pendingText(own, 1),
       ]);

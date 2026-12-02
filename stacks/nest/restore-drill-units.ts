@@ -21,6 +21,7 @@ export const WeeklyRestoreDrillLaunch = Schema.Struct({
   ...WeeklyRestoreDrill.fields,
   node: absolute,
   receipts: absolute,
+  scratchParent: absolute,
 });
 
 export const restoreDrillService = (
@@ -59,6 +60,8 @@ export const restoreDrillService = (
         ["Environment", "PATH=/usr/bin:/bin"],
         ["Environment", "LANG=C.UTF-8"],
         ["Nice", "10"],
+        ["IOReadBandwidthMax", `${quote(input.scratchParent)} 150M`],
+        ["IOWriteBandwidthMax", `${quote(input.scratchParent)} 150M`],
         ["UMask", "0077"],
         ["TimeoutStartSec", "4h"],
         ["TimeoutStopSec", "5min"],

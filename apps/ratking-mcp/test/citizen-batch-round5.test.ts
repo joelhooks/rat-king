@@ -87,7 +87,9 @@ const withCitizen = (options: {
       peek: unreachable,
       readPage: unreachable,
       readReceived: unreachable,
+      sentBySelf: unreachable,
       statusOf: unreachable,
+      t3ProbeReader: unreachable,
     });
 
     const citizen = yield* makeCitizen("fixture-reader").pipe(

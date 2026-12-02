@@ -22,6 +22,7 @@ it("renders an opt-in user timer for Pacific daylight hours without off-slot cat
     node: "/opt/example/bin/node",
     ready: "runner-ready",
     receipts: "/srv/example/receipts.jsonl",
+    scratchParent: "/srv/example/scratch",
     source: "/srv/example/source tree",
     stageFile: "/srv/example/fleet.json",
   });
@@ -51,6 +52,11 @@ it("renders an opt-in user timer for Pacific daylight hours without off-slot cat
   );
 
   expect(renderUnit(service)).toContain("KillMode=control-group\n");
+
+  expect(renderUnit(service)).toContain(
+    'IOReadBandwidthMax="/srv/example/scratch" 150M\n' +
+      'IOWriteBandwidthMax="/srv/example/scratch" 150M\n'
+  );
 
   expect(renderUnit(service)).toMatch(
     /ExecStopPost=.*\/usr\/bin\/python3.*"\/srv\/example\/receipts\.jsonl"/u

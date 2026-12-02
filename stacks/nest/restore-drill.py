@@ -122,10 +122,13 @@ def backup_idle():
             and state.get('ActiveState') in ('inactive', 'failed'), 'Mailbox backup running or state unknown')
 
 
-def restore_archive(source, root):
+def restore_archive(source, root, *, weekly=False):
     snapshot = snapshot_support()
+
     manifest = snapshot['snapshot_manifest'](source)
+
     required = sum(manifest['bytes'].values()) + sum(t['bytes'] for t in manifest['trees'].values())
+
     free_before = shutil.disk_usage(root).free
     floor = int(required * 1.2 + 1024**3)
     require(free_before >= floor, 'Insufficient scratch disk space')
@@ -145,10 +148,18 @@ def restore_archive(source, root):
     size = 0
     archive_path = root/'mailbox.tar.gz'
     with (source/'mailbox.tar.gz').open('rb') as src, archive_path.open('xb') as dst:
-        while chunk := src.read(8*1024*1024):
+        while True:
+            started = time.monotonic()
+            chunk = src.read(8*1024*1024)
+            if not chunk:
+                break
             h.update(chunk)
             size += len(chunk)
             dst.write(chunk)
+            if weekly:
+                delay = len(chunk) / 150_000_000 - (time.monotonic() - started)
+                if delay > 0:
+                    time.sleep(delay)
     require(size == expected_bytes and h.hexdigest() == expected_sha, 'Archive checksum/size mismatch')
     copy_seconds = time.monotonic() - copy_start
     extract_start = time.monotonic()
@@ -432,14 +443,21 @@ def unit_control(config):
     return ['systemctl', '--user'] if scope == 'user' else ['sudo', '-n', 'systemctl']
 
 
-def worker_command(config, unit, root):
+def worker_command(config, unit, root, *, weekly=False):
     control = unit_control(config)
     isolation = (['systemd-run', '--user', '-p', 'PrivateUsers=yes', '-p', 'ProtectControlGroups=private', '-p', 'Slice=app.slice'] if '--user' in control else
                  ['sudo', '-n', 'systemd-run', '--uid=' + str(os.getuid())])
+    bandwidth = []
+    if weekly:
+        path = config['scratchParent']
+        quoted = '"' + path.replace('\\', '\\\\').replace('"', '\\"') + '"'
+        for direction in ('Read', 'Write'):
+            bandwidth.extend(('-p', f'IO{direction}BandwidthMax={quoted} 150M'))
     return [*isolation, '--unit=' + unit, '--collect', '--wait',
             '-p', 'PrivateNetwork=yes', '-p', 'PrivateTmp=yes',
             '-p', 'RuntimeMaxSec=2400', '-p', 'TimeoutStopSec=45', '-p', 'KillMode=control-group',
             '-p', 'MemoryMax=6G', '-p', 'TasksMax=1024', '-p', 'Nice=10',
+            *bandwidth,
             sys.executable, '-u', str(pathlib.Path(__file__).resolve()), 'worker', str(root)]
 
 
@@ -734,7 +752,7 @@ def run_drill(config, receipt_path, backup_lock, owned, deadline, run_id):
         root, identity = create_root(parent, run_id)
         receipt['scratchRoot'] = str(root)
         receipt['disk'] = {'freeBeforeBytes': shutil.disk_usage(root).free}
-        restored = restore_archive(source, root)
+        restored = restore_archive(source, root, weekly=backup_lock is not None)
         receipt['disk'] = restored.pop('disk')
         receipt['timings'].update(restored.pop('timings', {}))
         receipt['proofs'].update(restored)
@@ -746,7 +764,7 @@ def run_drill(config, receipt_path, backup_lock, owned, deadline, run_id):
         (root/'config.json').write_text(json.dumps(config))
         receipt['unit'] = unit
         launched = True
-        command = worker_command(config, unit, root)
+        command = worker_command(config, unit, root, weekly=backup_lock is not None)
         proof_start = time.monotonic()
         try:
             outcome = subprocess.run(command, capture_output=True, text=True, timeout=2500)

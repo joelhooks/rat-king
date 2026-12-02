@@ -1,6 +1,11 @@
 import { DatabaseSync } from "node:sqlite";
 
 import { runCommand } from "@rat-king/ratking-client/process";
+import {
+  projectionFile,
+  readProjection,
+} from "@rat-king/ratking-client/t3-projection";
+import type { Projection } from "@rat-king/ratking-client/t3-projection";
 import { Clock, Effect, Schema } from "effect";
 
 export class RelayFault extends Schema.TaggedError<RelayFault>()("RelayFault", {
@@ -9,15 +14,6 @@ export class RelayFault extends Schema.TaggedError<RelayFault>()("RelayFault", {
 
 export const local = <A>(reason: string, tryRead: () => A) =>
   Effect.try({ catch: () => new RelayFault({ reason }), try: tryRead });
-
-const Projection = Schema.Struct({
-  archived_at: Schema.NullOr(Schema.String),
-  completed_at: Schema.NullOr(Schema.String),
-  created_at: Schema.String,
-  deleted_at: Schema.NullOr(Schema.String),
-  run_id: Schema.NullOr(Schema.String),
-  updated_at: Schema.String,
-});
 
 const ThreadView = Schema.Struct({
   activeRunId: Schema.NullOr(Schema.String),
@@ -91,33 +87,13 @@ export const wakeCheck = ({
     : undefined;
 };
 
-export const readProjection = (file: string, thread: string) =>
-  local("T3 projection is unavailable", () => {
-    const db = new DatabaseSync(file, {
-      readOnly: true,
-    });
-
-    try {
-      const row = db
-        .prepare(`SELECT t.archived_at, t.created_at, t.deleted_at, t.updated_at, r.completed_at, r.run_id
-        FROM orchestration_v2_projection_threads t
-        LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = (
-          SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = t.thread_id ORDER BY ordinal DESC LIMIT 1
-        ) WHERE t.thread_id = ?`)
-        .get(thread);
-
-      return row === undefined
-        ? undefined
-        : Schema.decodeUnknownSync(Projection)(row);
-    } finally {
-      db.close();
-    }
-  });
-
 export const t3 = (binary: string, base: string) => {
-  const file = `${base}/userdata/statev2.sqlite`;
+  const file = projectionFile(base);
 
-  const projection = (thread: string) => readProjection(file, thread);
+  const projection = (thread: string) =>
+    readProjection(file, thread).pipe(
+      Effect.mapError(({ reason }) => new RelayFault({ reason }))
+    );
 
   const acceptedRun = (thread: string, marker: string) =>
     local("Could not reconcile T3 delivery against projection", () => {
