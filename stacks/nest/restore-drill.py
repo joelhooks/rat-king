@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import re
+import runpy
 import shutil
 import signal
 import socket
@@ -25,6 +26,7 @@ import uuid
 BACKUP_NAME = re.compile(r'[0-9]{8}T[0-9]{6}\.[0-9]{6}Z-[0-9a-f]{32}')
 REQUIRED_PROOFS = ('sha256', 'inventories', 'health', 'message', 'lease', 'mailboxCounts', 'mailboxKeyProofs')
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+SNAPSHOT = runpy.run_path(pathlib.Path(__file__).with_name('backup-format.py').as_posix())
 
 
 def require(condition, reason):
@@ -47,8 +49,8 @@ def select_archive(share):
                          and (p/'manifest.json').is_file() and not (p/'manifest.json').is_symlink()), reverse=True)
     require(candidates, 'No published mailbox backup')
     newest = candidates[0]
-    require((newest/'mailbox.tar.gz').is_file() and not (newest/'mailbox.tar.gz').is_symlink(),
-            'Newest publication is incomplete; refusing fallback')
+    require(((newest/'mailbox.tar.gz').is_file() and not (newest/'mailbox.tar.gz').is_symlink())
+            or SNAPSHOT['tree_snapshot_shape'](newest), 'Newest publication is incomplete; refusing fallback')
     return newest
 
 
@@ -112,22 +114,23 @@ def backup_idle():
 
 
 def restore_archive(source, root):
-    manifest_path = source/'manifest.json'
-    require(manifest_path.stat().st_size <= 16384, 'Manifest too large')
-    manifest = json.loads(manifest_path.read_text())
-    require(manifest.get('format') == 4 and set(manifest.get('trees', {})) == {'celld', 'seaweedfs'}
-            and set(manifest.get('sha256', {})) == {'mailbox.tar.gz'}, 'Unsupported manifest')
-    expected_bytes = manifest['bytes']['mailbox.tar.gz']
-    require(type(expected_bytes) is int and expected_bytes > 0, 'Invalid archive bytes')
-    expected_sha = manifest['sha256']['mailbox.tar.gz']
-    require(re.fullmatch('[a-f0-9]{64}', expected_sha), 'Invalid archive digest')
-    for tree in manifest['trees'].values():
-        require(set(tree) == {'bytes', 'files', 'directories'} and all(type(v) is int and v >= 0 for v in tree.values()),
-                'Invalid inventory')
-    required = expected_bytes + sum(t['bytes'] for t in manifest['trees'].values())
+    manifest = SNAPSHOT['snapshot_manifest'](source)
+    required = sum(manifest['bytes'].values()) + sum(t['bytes'] for t in manifest['trees'].values())
     free_before = shutil.disk_usage(root).free
-    require(free_before >= required * 1.2 + 1024**3, 'Insufficient scratch disk space')
+    floor = int(required * 1.2 + 1024**3)
+    require(free_before >= floor, 'Insufficient scratch disk space')
     copy_start = time.monotonic()
+
+    if manifest['format'] == 5:
+        digest, actual = SNAPSHOT['copy_tree_snapshot'](source, root, manifest)
+        return {'sha256': digest, 'inventories': actual,
+                'timings': {'copyChecksumSeconds': round(time.monotonic() - copy_start, 3),
+                            'extractInventorySeconds': 0},
+                'disk': {'freeBeforeBytes': free_before, 'requiredBytes': floor}}
+
+    expected_bytes = manifest['bytes']['mailbox.tar.gz']
+    expected_sha = manifest['sha256']['mailbox.tar.gz']
+    require(SNAPSHOT['regular_snapshot_file'](source/'mailbox.tar.gz'), 'Unsafe archive file')
     h = hashlib.sha256()
     size = 0
     archive_path = root/'mailbox.tar.gz'

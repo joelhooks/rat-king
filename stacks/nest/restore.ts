@@ -3,7 +3,7 @@ import { Effect, Exit, Schema } from "effect";
 import { refuse } from "../../packages/alchemy-nest/src/files.ts";
 import { must } from "../../packages/alchemy-nest/src/host-shell.ts";
 import type { Interface } from "../../packages/alchemy-nest/src/host-shell.ts";
-import { backupScript } from "./backup-script.ts";
+import { backupScript, portableBackupScript } from "./backup-script.ts";
 import { nodeService, startMailbox, storeService } from "./backup.ts";
 
 export { restoreDrill } from "./restore-drill.ts";
@@ -56,11 +56,13 @@ export const restoreSnapshot = Effect.fn("MailboxRestore.snapshot")(
     backupRoot: string,
     selected?: string
   ) {
+    const sourceScript = yield* portableBackupScript;
+
     const script = (action: string, ...args: readonly string[]) =>
       must(shell, [
         "python3",
         "-c",
-        backupScript,
+        sourceScript,
         action,
         dataRoot,
         backupRoot,

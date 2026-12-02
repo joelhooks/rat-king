@@ -1,3 +1,4 @@
+import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import { Arbitrary, Effect, Exit, Schema } from "effect";
 import { expect } from "vitest";
@@ -80,5 +81,5 @@ it.effect.prop(
           ["is-active", nodeService],
         ]);
       }
-    })
+    }).pipe(Effect.provide(NodeServices.layer))
 );

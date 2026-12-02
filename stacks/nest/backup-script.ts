@@ -1,4 +1,4 @@
-import { Duration } from "effect";
+import { Duration, Effect, FileSystem } from "effect";
 
 import { backupRetentionScript } from "../../packages/alchemy-nest/src/backup-retention-script.ts";
 import { cacheIoScript } from "../../packages/alchemy-nest/src/cache-io-script.ts";
@@ -11,6 +11,10 @@ import {
 } from "./backup-limits.ts";
 import { unitMemoryScript } from "./memory-script.ts";
 
+const backupFormatPath = new URL("backup-format.py", import.meta.url).pathname;
+
+const localBackupFormat = `exec(compile(pathlib.Path(${JSON.stringify(backupFormatPath)}).read_bytes(), 'backup-format.py', 'exec'))`;
+
 export const backupScript = String.raw`
 import datetime, gzip, hashlib, json, os, pathlib, re, shutil, signal, sqlite3, stat, subprocess, sys, tarfile, tempfile, time, uuid
 operation, data_arg, backup_arg = sys.argv[1:4]
@@ -21,7 +25,7 @@ ${unitMemoryScript}
 ${backupRetentionScript}
 BACKUP_NAME = r'[0-9]{8}T[0-9]{6}\.[0-9]{6}Z-[0-9a-f]{32}'
 PUBLISH_PREFIX = '.mailbox-publish-'
-SNAPSHOT_ROOTS = ['seaweedfs', 'celld']
+SNAPSHOT_ROOTS = ('seaweedfs', 'celld')
 SNAPSHOT_ARCHIVE = 'mailbox.tar.gz'
 SNAPSHOT_BUDGET = ${snapshotBudgetSeconds}
 ARM_SLACK_US = ${Duration.toMillis(armSlack) * 1000}
@@ -38,7 +42,7 @@ def regular(path):
 def legacy_backup(path):
     return any(all(regular(path / name) for name in pair) for pair in [('objects.tar', 'celld.tar'), ('objects.tar.gz', 'celld.tar.gz')])
 def snapshot_backup(path):
-    return regular(path / SNAPSHOT_ARCHIVE)
+    return regular(path / SNAPSHOT_ARCHIVE) or regular(path / 'entries.json')
 def complete_backup(path, shape=None):
     if not re.fullmatch(BACKUP_NAME, path.name) or path.is_symlink() or not path.is_dir() or not regular(path / 'manifest.json'):
         return False
@@ -392,14 +396,17 @@ def archive_record(staging):
     if not re.fullmatch('[0-9a-f]{64}', record.get('sha256', '')) or not isinstance(record.get('bytes'), int):
         fail('Invalid local archive record')
     return record
-def snapshot_manifest(source):
+def archive_manifest(source):
     path = source / 'manifest.json'
     if path.is_symlink() or path.stat().st_size > 16384:
         fail('Invalid backup manifest')
+
     manifest = json.loads(path.read_text())
     if manifest.get('format') != 4 or set(manifest.get('sha256', {})) != {SNAPSHOT_ARCHIVE} or set(manifest.get('trees', {})) != set(SNAPSHOT_ROOTS):
         fail('Unsupported backup manifest')
+
     return manifest
+
 def removable(candidate, files, trees=()):
     if candidate.is_symlink() or not candidate.is_dir():
         return False
@@ -606,7 +613,7 @@ elif operation in ['share-verify', 'cleanup']:
     source = backup / sys.argv[5]
     if pathlib.PurePosixPath(sys.argv[5]).name != sys.argv[5] or not complete_backup(source, snapshot_backup):
         fail('Published backup is not complete')
-    record, manifest = archive_record(staging), snapshot_manifest(source)
+    record, manifest = archive_record(staging), archive_manifest(source)
     if manifest['sha256'][SNAPSHOT_ARCHIVE] != record['sha256'] or manifest['bytes'][SNAPSHOT_ARCHIVE] != record['bytes']:
         fail('Published manifest does not match the local archive')
     if operation == 'share-verify':
@@ -620,6 +627,8 @@ elif operation in ['share-verify', 'cleanup']:
 elif operation == 'retention':
     retention_run(backup, sys.argv[4])
 elif operation == 'snapshot-fetch':
+    ${localBackupFormat}
+
     # Copy and validate before anything stops, so the outage covers only the swap.
     candidates = sorted([path for path in backup.iterdir() if complete_backup(path, snapshot_backup)], reverse=True)
     if len(sys.argv) > 4:
@@ -631,16 +640,69 @@ elif operation == 'snapshot-fetch':
     manifest = snapshot_manifest(source)
     local = data / ('.mailbox-restore-' + uuid.uuid4().hex)
     local.mkdir(mode=0o700)
-    with (source / SNAPSHOT_ARCHIVE).open('rb') as src, (local / SNAPSHOT_ARCHIVE).open('xb') as dst:
-        if cache_copy(src, dst) != manifest['sha256'][SNAPSHOT_ARCHIVE]:
-            fail('Restore checksum mismatch')
-    snapshot_members(local / SNAPSHOT_ARCHIVE, manifest['trees'])
-    write_synced(local / 'manifest.json', manifest)
+    try:
+        if manifest['format'] == 5:
+            if shutil.disk_usage(data).free < sum(tree['bytes'] for tree in manifest['trees'].values()):
+                fail('Insufficient local restore space')
+
+            copy_tree_snapshot(source, local, manifest)
+            sync_staged(local)
+        else:
+            if not regular(source / SNAPSHOT_ARCHIVE) or (source / SNAPSHOT_ARCHIVE).stat().st_size != manifest['bytes'][SNAPSHOT_ARCHIVE]:
+                fail('Invalid restore archive')
+
+            with (source / SNAPSHOT_ARCHIVE).open('rb') as src, (local / SNAPSHOT_ARCHIVE).open('xb') as dst:
+                if cache_copy(src, dst) != manifest['sha256'][SNAPSHOT_ARCHIVE]:
+                    fail('Restore checksum mismatch')
+
+            snapshot_members(local / SNAPSHOT_ARCHIVE, manifest['trees'])
+
+        write_synced(local / 'manifest.json', manifest)
+    except BaseException:
+        shutil.rmtree(local)
+        raise
+
     print(str(local) + ' ' + source.name)
 elif operation == 'snapshot-restore':
+    ${localBackupFormat}
+
     inactive(restoring=True, store_stopped=True)
     local = staging_path(prefix='.mailbox-restore-')
-    manifest = json.loads((local / 'manifest.json').read_text())
+    manifest = snapshot_manifest(local)
+
+    if manifest['format'] == 5:
+        for name in SNAPSHOT_ROOTS:
+            if not stat.S_ISDIR((local / name).lstat().st_mode) or (data / name).is_symlink():
+                fail('Invalid restore data directory')
+
+        aside = data / ('.mailbox-restore-aside-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex)
+        aside.mkdir(mode=0o700)
+        moved = []
+        installed = []
+        try:
+            for name in SNAPSHOT_ROOTS:
+                if (data / name).exists():
+                    (data / name).rename(aside / name)
+                    moved.append(name)
+
+                (local / name).rename(data / name)
+                installed.append(name)
+
+            sync_directory(data)
+        except BaseException:
+            for name in reversed(installed):
+                (data / name).rename(local / name)
+
+            for name in reversed(moved):
+                (aside / name).rename(data / name)
+
+            raise
+
+        (local / 'manifest.json').unlink()
+        local.rmdir()
+        print('BACKUP_SNAPSHOT_RESTORED ' + aside.name)
+        sys.exit(0)
+
     if digest(local / SNAPSHOT_ARCHIVE) != manifest['sha256'][SNAPSHOT_ARCHIVE]:
         fail('Restore checksum mismatch')
     aside = data / ('.mailbox-restore-aside-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex)
@@ -739,3 +801,14 @@ elif operation in ['restore-preflight', 'restore']:
 else:
     fail('Unknown backup action')
 `;
+
+export const portableBackupScript = Effect.gen(function* loadPortableBackup() {
+  const fs = yield* FileSystem.FileSystem;
+
+  const source = yield* fs.readFileString(backupFormatPath);
+
+  return backupScript.replaceAll(
+    localBackupFormat,
+    () => `exec(${JSON.stringify(source)})`
+  );
+});
