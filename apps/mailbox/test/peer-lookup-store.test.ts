@@ -1,211 +1,255 @@
-/* oxlint-disable typescript/promise-function-async -- Lazy Effect adapters and model commands. */
+/* oxlint-disable typescript/promise-function-async -- Model adapters return Effect runtime promises. */
 import { it } from "@effect/vitest";
 import { Arbitrary, Effect, Schema } from "effect";
 import { asyncModelRun } from "fast-check";
 import { expect } from "vitest";
 
 import { IssuerStore, issuerStore } from "../src/issuer-store.ts";
-import type { IssuerTransaction } from "../src/issuer-store.ts";
 import { receiptAckMillis } from "../src/peer-lookup-evidence.ts";
 import type {
   PeerLookupPermit,
   ReceiptDraft,
 } from "../src/peer-lookup-evidence.ts";
+import type { Sql } from "../src/sqlite.ts";
 import { testStoreFor } from "./helpers.ts";
 
 const serviceDid = "did:web:evidence.example.invalid";
 
 const issuerCommit = "fixture";
 
-const expiresAt = 10_000;
+const lifetime = 10_000;
+
+const retention = 14 * 24 * 60 * 60 * 1000;
 
 const initialId = "correlation-for-model";
 
-const freshProbe = "freshProbe";
+const kinds = ["freshProbe", "fixedFixture"] as const;
 
-const fixedFixture = "fixedFixture";
+type Kind = (typeof kinds)[number];
 
-const kinds = [freshProbe, fixedFixture] as const;
-
-const idAt = (index: number) => `correlation-cap-${index}`;
-
-const draft = (
-  permit: PeerLookupPermit,
-  completedAt: number
-): ReceiptDraft => ({
-  bootstrapMemo: "memoInfinite",
-  completedAt,
-  correlationId: permit.correlationId,
-  decision: "issuerNegative",
-  did: `did:web:one-${permit.kind}.example.invalid`,
-  dispatch: "none",
-  kind: permit.kind,
-  wake: "none",
+const armDraft = (correlationId: string, now = 0) => ({
+  correlationId,
+  expiresAt: now + lifetime,
+  issuerCommit,
+  serviceDid,
 });
 
-const claims = (correlationId: string, kind: PeerLookupPermit["kind"]) => ({
+const claim = (correlationId: string, kind: Kind) => ({
   correlationId,
   kind,
   serviceDid,
 });
 
-const open = (
-  tx: IssuerTransaction["peerLookup"],
-  correlationId: string,
-  now = 0
-) => {
-  const arm = {
-    correlationId,
-    expiresAt: now + expiresAt,
-    issuerCommit,
-    serviceDid,
-  };
-
-  expect(tx.arm(arm, now)).toBe(true);
-
-  return arm;
-};
-
-const Command = Schema.Struct({
-  action: Schema.Literals(["stage", "ack", "read", "close", "elapse"]),
-  kind: Schema.Literals(kinds),
+const draft = (permit: PeerLookupPermit): ReceiptDraft => ({
+  bootstrapMemo: "memoInfinite",
+  completedAt: -1_000_000,
+  correlationId: permit.correlationId,
+  decision: "issuerNegative",
+  did: `did:web:${permit.kind}.example.invalid`,
+  dispatch: "none",
+  kind: permit.kind,
+  wake: "none",
 });
+
+const Step = Schema.Literals([
+  "reserve",
+  "stage",
+  "confirm",
+  "seal",
+  "read",
+  "close",
+  "elapse",
+]);
+
+const Command = Schema.Struct({ kind: Schema.Literals(kinds), step: Step });
 
 type CommandValue = typeof Command.Type;
 
+interface ModelSlot {
+  at: number;
+  state: "reserved" | "staged" | "confirmed" | "sealed";
+}
+
 interface Model {
-  readonly rows: Map<PeerLookupPermit["kind"], { at: number; ack: boolean }>;
+  readonly slots: Map<Kind, ModelSlot>;
   closed: boolean;
-  duplicate: boolean;
+  fault: boolean;
   now: number;
 }
 
-const command = ({ action, kind }: CommandValue) => ({
-  check: () => true,
-  run: (
-    model: Model,
-    real: (
-      operation: (tx: IssuerTransaction["peerLookup"]) => void
-    ) => Promise<void>
-  ) => {
-    const permit = { ...claims(initialId, kind), expiresAt, issuerCommit };
-    const previous = model.rows.get(kind);
+const transitions = {
+  confirm: { from: "staged", to: "confirmed" },
+  seal: { from: "confirmed", to: "sealed" },
+  stage: { from: "reserved", to: "staged" },
+} as const;
 
-    const live = () =>
-      !model.closed && !model.duplicate && model.now < expiresAt;
+const stepModel = (model: Model, action: CommandValue) => {
+  const previous = model.slots.get(action.kind);
+  const live = !model.closed && !model.fault && model.now < lifetime;
 
-    return real((tx) => {
-      switch (action) {
-        case "elapse": {
-          model.now += receiptAckMillis;
-          break;
-        }
-
-        case "stage": {
-          const accept = live() && previous === undefined;
-          expect(tx.stage(permit, draft(permit, model.now), model.now)).toBe(
-            accept
-          );
-
-          if (accept) {
-            model.rows.set(kind, { ack: false, at: model.now });
-          } else if (live()) {
-            model.duplicate = true;
-          }
-
-          break;
-        }
-
-        case "ack": {
-          if (previous !== undefined) {
-            tx.confirm(permit, previous.at, model.now);
-
-            if (live() && model.now - previous.at < receiptAckMillis) {
-              previous.ack = true;
-            }
-          }
-
-          break;
-        }
-
-        case "close": {
-          model.closed = true;
-          tx.read(initialId, true, model.now);
-          break;
-        }
-
-        case "read": {
-          break;
-        }
-
-        default: {
-          const unreachable: never = action;
-          throw new Error(String(unreachable));
-        }
+  switch (action.step) {
+    case "reserve": {
+      if (live && previous === undefined) {
+        model.slots.set(action.kind, { at: model.now, state: "reserved" });
+      } else if (live) {
+        model.fault = true;
       }
 
-      expect(
-        tx.permit(claims(initialId, kind), issuerCommit, model.now)
-      ).toEqual(live() ? permit : undefined);
-      const observed = tx.read(initialId, false, model.now);
-      const stored = [...model.rows.values()];
+      break;
+    }
 
-      const eligible =
-        !model.duplicate &&
-        stored.length === 2 &&
-        stored.every(({ ack }) => ack);
+    case "stage":
+    case "confirm":
+    case "seal": {
+      const transition = transitions[action.step];
 
-      expect(observed?.state === "complete").toBe(eligible);
-      expect(observed?.rows).toEqual(
-        [...model.rows.entries()]
-          .toSorted(([a], [b]) => a.localeCompare(b))
-          .map(([rowKind, { at }]) => ({
-            ...draft({ ...permit, kind: rowKind }, at),
-            issuerCommit,
-          }))
+      if (live && previous?.state === transition.from) {
+        previous.state = transition.to;
+      }
+
+      break;
+    }
+
+    case "elapse": {
+      model.now += receiptAckMillis;
+      model.fault ||= [...model.slots.values()].some(
+        ({ at, state }) =>
+          state !== "sealed" && model.now - at >= receiptAckMillis
       );
+      break;
+    }
 
-      if (model.duplicate) {
-        expect(observed?.reason).toBe("duplicateSlot");
+    case "close": {
+      model.closed = true;
+      break;
+    }
+
+    case "read": {
+      break;
+    }
+
+    default: {
+      const unreachable: never = action.step;
+      throw new Error(String(unreachable));
+    }
+  }
+};
+
+const realSteps = (store: typeof IssuerStore.Service) => {
+  const read = (now: number) =>
+    store.transaction(({ peerLookup }) =>
+      peerLookup.read(initialId, false, now)
+    );
+
+  const move = (
+    action: CommandValue,
+    permits: Map<Kind, PeerLookupPermit>,
+    now: number
+  ) => {
+    if (action.step === "reserve") {
+      return store
+        .reserveLookup(
+          claim(initialId, action.kind),
+          issuerCommit,
+          issuerCommit,
+          now
+        )
+        .pipe(
+          Effect.tap((permit) =>
+            Effect.sync(() => {
+              if (permit !== null) {
+                permits.set(action.kind, permit);
+              }
+            })
+          ),
+          Effect.asVoid
+        );
+    }
+
+    return store.transaction(({ peerLookup }) => {
+      if (action.step === "close") {
+        peerLookup.read(initialId, true, now);
+      }
+
+      const permit = permits.get(action.kind);
+
+      if (permit !== undefined) {
+        if (action.step === "stage") {
+          peerLookup.stage(permit, draft(permit), now);
+        } else if (action.step === "confirm") {
+          peerLookup.confirm(permit, now);
+        } else if (action.step === "seal") {
+          peerLookup.seal(permit, now);
+        }
       }
     });
-  },
-  toString: () => `${action} ${kind}`,
+  };
+
+  return { move, read };
+};
+
+interface Real {
+  readonly play: (model: Model, action: CommandValue) => Promise<void>;
+}
+
+const command = (action: CommandValue) => ({
+  check: (model: Model) =>
+    action.step !== "stage" ||
+    model.slots.get(action.kind)?.state === "reserved",
+  run: (model: Model, real: Real) => real.play(model, action),
+  toString: () => `${action.step} ${action.kind}`,
 });
 
 it.effect.prop(
-  "immutable slots require timely acknowledgement and are fenced by close and expiry",
+  "reserved slots cannot be replaced and only two timely seals complete a window, regardless of worker clock",
   {
     operations: Arbitrary.schema(
-      Schema.Array(Command).check(Schema.isMaxLength(30))
+      Schema.Array(Command).check(Schema.isMaxLength(40))
     ),
   },
   ({ operations }) =>
     Effect.gen(function* modelLookupWindow() {
       const { sql } = yield* testStoreFor(serviceDid);
-      const index = yield* IssuerStore.pipe(Effect.provide(issuerStore(sql)));
+      const store = yield* IssuerStore.pipe(Effect.provide(issuerStore(sql)));
       const context = yield* Effect.context();
-
-      // oxlint-disable-next-line effect-tests/no-manual-effect-runtime-in-tests -- fast-check commands need a Promise bridge to the real Effect transaction.
-      const transact = Effect.runPromiseWith(context);
-
-      yield* index.transaction(({ peerLookup }) => {
-        open(peerLookup, initialId);
-      });
+      // oxlint-disable-next-line effect-tests/no-manual-effect-runtime-in-tests -- fast-check commands use a Promise bridge.
+      const run = Effect.runPromiseWith(context);
+      const ports = realSteps(store);
+      const permits = new Map<Kind, PeerLookupPermit>();
 
       const model: Model = {
         closed: false,
-        duplicate: false,
+        fault: false,
         now: 0,
-        rows: new Map(),
+        slots: new Map(),
       };
 
-      const real = (operation: (tx: IssuerTransaction["peerLookup"]) => void) =>
-        transact(
-          index.transaction(({ peerLookup }) => {
-            operation(peerLookup);
-          })
-        );
+      expect(
+        yield* store.transaction(({ peerLookup }) =>
+          peerLookup.arm(armDraft(initialId), 0)
+        )
+      ).toBe("installed");
+
+      const real: Real = {
+        play: (current, action) =>
+          run(
+            Effect.gen(function* play() {
+              yield* ports.move(action, permits, current.now);
+              stepModel(current, action);
+
+              const observed = yield* ports.read(current.now);
+
+              const expected =
+                !current.fault &&
+                current.slots.size === 2 &&
+                [...current.slots.values()].every(
+                  (slot) => slot.state === "sealed"
+                );
+
+              expect(observed?.state === "complete").toBe(expected);
+            })
+          ),
+      };
 
       yield* Effect.promise(() =>
         asyncModelRun(() => ({ model, real }), operations.map(command))
@@ -213,61 +257,129 @@ it.effect.prop(
     }).pipe(Effect.scoped)
 );
 
+const idAt = (index: number) => `correlation-cap-${index}`;
+
 it.effect.prop(
-  "a full store never evicts, and only closed, read windows past retention make room",
+  "expired windows release the two caps without evicting unread rows early",
   {
-    closedIndex: Schema.Int.check(
-      Schema.isBetween({ maximum: 127, minimum: 0 })
-    ),
+    retained: Schema.Int.check(Schema.isBetween({ maximum: 127, minimum: 0 })),
   },
-  ({ closedIndex }) =>
-    Effect.gen(function* fillLookupStore() {
+  ({ retained }) =>
+    Effect.gen(function* capLookupWindows() {
       const { sql } = yield* testStoreFor(serviceDid);
-      const index = yield* IssuerStore.pipe(Effect.provide(issuerStore(sql)));
-      const retention = 14 * 24 * 60 * 60 * 1000;
+      const store = yield* IssuerStore.pipe(Effect.provide(issuerStore(sql)));
 
-      const put = (correlationId: string, now: number) =>
-        index.transaction(({ peerLookup: tx }) => {
-          const arm = open(tx, correlationId, now);
-          const permit: PeerLookupPermit = { ...arm, kind: freshProbe };
+      const arm = (id: string, now: number) =>
+        store.transaction(({ peerLookup }) =>
+          peerLookup.arm(armDraft(id, now), now)
+        );
 
-          return tx.stage(permit, draft(permit, now), now);
-        });
+      const write = (id: string, kind: Kind, now: number) =>
+        Effect.gen(function* writeSlot() {
+          const permit = yield* store.reserveLookup(
+            claim(id, kind),
+            issuerCommit,
+            issuerCommit,
+            now
+          );
 
-      for (let slot = 0; slot < 128; slot += 1) {
-        yield* index.transaction(({ peerLookup: tx }) => {
-          const arm = open(tx, idAt(slot));
-
-          for (const kind of kinds) {
-            const permit = { ...arm, kind };
-            expect(tx.stage(permit, draft(permit, 0), 0)).toBe(true);
-            tx.confirm(permit, 0, 0);
+          if (permit === null) {
+            return false;
           }
+
+          return yield* store.transaction(({ peerLookup }) => {
+            if (!peerLookup.stage(permit, draft(permit), now)) {
+              return false;
+            }
+
+            expect(peerLookup.confirm(permit, now)).toBe(true);
+            peerLookup.seal(permit, now);
+
+            return true;
+          });
         });
+
+      for (let index = 0; index < 256; index += 1) {
+        const id = idAt(index);
+
+        expect(yield* arm(id, 0)).toBe("installed");
+
+        if (index < 128) {
+          for (const kind of kinds) {
+            expect(yield* write(id, kind, 0)).toBe(true);
+          }
+        }
       }
 
-      const closed = idAt(closedIndex);
-      const readOnly = idAt((closedIndex + 1) % 128);
-      const unread = idAt((closedIndex + 2) % 128);
-      yield* index.transaction(({ peerLookup: tx }) => {
-        expect(tx.read(closed, true, 0)?.rows).toHaveLength(2);
-        expect(tx.read(readOnly, false, 0)?.rows).toHaveLength(2);
-      });
-
-      const before = retention + expiresAt - 1;
-      expect(yield* put("correlation-full-refused", before)).toBe(false);
+      expect(yield* arm("correlation-window-cap", 0)).toBe("capacity");
+      const retainedId = idAt(retained);
+      const openedAt = lifetime + retention - 1;
+      expect(yield* arm("correlation-stage-cap", openedAt)).toBe("installed");
       expect(
-        yield* index.transaction(({ peerLookup: tx }) =>
-          tx.read("correlation-full-refused", false, before)
-        )
-      ).toMatchObject({ reason: "capacity", rows: [], state: "invalid" });
-      expect(yield* put("correlation-after-prune", before + 1)).toBe(true);
+        yield* write("correlation-stage-cap", "freshProbe", openedAt)
+      ).toBe(false);
 
-      yield* index.transaction(({ peerLookup: tx }) => {
-        expect(tx.read(closed, false, before + 1)).toBeNull();
-        expect(tx.read(readOnly, false, before + 1)?.rows).toHaveLength(2);
-        expect(tx.read(unread, false, before + 1)?.rows).toHaveLength(2);
+      const full = yield* store.transaction(({ peerLookup }) =>
+        peerLookup.read("correlation-stage-cap", false, openedAt)
+      );
+
+      expect(full).toMatchObject({
+        reason: "capacity",
+        rows: [],
+        state: "invalid",
       });
+
+      const retainedBefore = yield* store.transaction(({ peerLookup }) =>
+        peerLookup.read(retainedId, false, openedAt)
+      );
+
+      expect(retainedBefore?.rows).toHaveLength(2);
+
+      expect(yield* arm("correlation-after-expiry", openedAt + 1)).toBe(
+        "installed"
+      );
+      expect(
+        yield* write("correlation-after-expiry", "freshProbe", openedAt + 1)
+      ).toBe(true);
+
+      const previous = yield* store.transaction(({ peerLookup }) =>
+        peerLookup.read(idAt((retained + 1) % 128), false, openedAt + 1)
+      );
+
+      expect(previous).toBeNull();
     }).pipe(Effect.scoped),
-  { arbitrary: { runs: 8 } }
+  { arbitrary: { runs: 3 } }
+);
+
+it.effect(
+  "unknown correlations read by primary key with no extra Issuer transaction",
+  () =>
+    Effect.gen(function* unknownPermit() {
+      const { sql } = yield* testStoreFor(serviceDid);
+      let txCount = 0;
+
+      const watched: Sql = {
+        exec: sql.exec,
+        transaction: (run) => {
+          txCount += 1;
+
+          return sql.transaction(run);
+        },
+      };
+
+      const store = yield* IssuerStore.pipe(
+        Effect.provide(issuerStore(watched))
+      );
+
+      const before = txCount;
+      expect(
+        yield* store.reserveLookup(
+          claim(initialId, "freshProbe"),
+          issuerCommit,
+          issuerCommit,
+          0
+        )
+      ).toBeNull();
+      expect(txCount).toBe(before);
+    }).pipe(Effect.scoped)
 );

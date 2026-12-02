@@ -20,7 +20,7 @@ const worker :Workerd.Worker = (
     (name = "AUTH_TOKENS", durableObjectNamespace = (className = "AuthTokens")),
     (name = "ISSUER", durableObjectNamespace = (className = "Issuer")),
     (name = "MAILBOX", durableObjectNamespace = (className = "Mailbox")),
-    (name = "OPERATOR_DIDS", text = "[\\"did:web:operator.example.invalid\\"]"),
+    (name = "OPERATOR_DIDS", text = "[\\"did:web:operator.example.invalid\\",\\"did:plc:syntheticoperator\\"]"),
     (name = "SERVICE_DID", text = "did:web:mail.example.invalid"),
   ],
   durableObjectNamespaces = [
@@ -44,7 +44,7 @@ it.effect(
           bundle: true,
           conditions: ["workerd", "worker", "browser"],
           define: {
-            __BUNDLE_COMMIT__: '"fixture"',
+            __BUNDLE_COMMIT__: '"0123456789abcdef0123456789abcdef01234567"',
             __BUNDLE_VERSION__: '"fixture"',
           },
           entryPoints: ["apps/mailbox/test/fixtures/peer-lookup-worker.ts"],

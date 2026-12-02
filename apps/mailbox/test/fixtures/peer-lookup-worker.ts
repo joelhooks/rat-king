@@ -12,7 +12,9 @@ import {
 } from "../../../../packages/mailbox-client/test/identity.ts";
 import { base64url, serviceToken } from "../../src/auth.ts";
 import type { Bindings } from "../../src/bindings.ts";
+import { bundle } from "../../src/bundle.ts";
 import { Issuer as LiveIssuer } from "../../src/issuer-object.ts";
+import { issuerInstance } from "../../src/issuer-policy.ts";
 import {
   armPeerLookupNsid,
   closePeerLookupNsid,
@@ -24,9 +26,12 @@ import type {
   PeerLookupClaimValue,
   PeerLookupPermit,
   ReceiptDraft,
+  ReceiptFault,
+  LookupTrace,
 } from "../../src/peer-lookup-evidence.ts";
-import { fetchRequest } from "../../src/worker.ts";
+import worker from "../../src/worker.ts";
 import { TestFailure } from "../celld.ts";
+import type { Mailbox } from "./peer-lookup-mailbox.ts";
 import { candidateDocument } from "./peer-lookup-mailbox.ts";
 
 export { AuthTokens } from "../../src/worker.ts";
@@ -47,7 +52,17 @@ const delayed = "did:web:delay.example.invalid";
 
 const bootstrap = "did:web:bootstrap.example.invalid";
 
+const memoCandidate = "did:web:bootstrap-memo.example.invalid";
+
 const raced = "did:web:race.example.invalid";
+
+const issuerDispatch = "did:web:issuer-dispatch.example.invalid";
+
+const unavailable = "did:web:unavailable.example.invalid";
+
+const lostWrite = "did:web:lost-write.example.invalid";
+
+const plcOperator = "did:plc:syntheticoperator";
 
 export class Issuer extends LiveIssuer {
   override stagePeerLookupReceipt(permit: PeerLookupPermit, row: ReceiptDraft) {
@@ -55,7 +70,7 @@ export class Issuer extends LiveIssuer {
 
     return Effect.runPromise(
       Effect.gen(function* forceWrite() {
-        if (row.did === rejected) {
+        if (row.did === rejected || row.did === lostWrite) {
           return yield* new TestFailure({
             message: "Forced receipt write failure",
           });
@@ -72,29 +87,115 @@ export class Issuer extends LiveIssuer {
     );
   }
 
-  override directoryPeerState(
-    did: string,
-    configured?: string,
-    claim?: PeerLookupClaimValue
+  override reservePeerLookup(
+    claim: PeerLookupClaimValue,
+    workerCommit: string
   ) {
-    const readPeerState = () =>
-      super.directoryPeerState(did, configured, claim);
+    const reserve = () => super.reservePeerLookup(claim, workerCommit);
+
+    return claim.correlationId.startsWith("slow-reservation-")
+      ? Effect.runPromise(
+          Effect.sleep(receiptAckMillis + 150).pipe(
+            Effect.andThen(Effect.promise(reserve))
+          )
+        )
+      : reserve();
+  }
+
+  override confirmPeerLookupReceipt(permit: PeerLookupPermit) {
+    const confirm = () => super.confirmPeerLookupReceipt(permit);
 
     return Effect.runPromise(
-      Effect.gen({ self: this }, function* raceRegistration() {
-        const state = yield* Effect.promise(readPeerState);
+      Effect.gen(function* confirmFixture() {
+        const confirmed = yield* Effect.promise(confirm);
 
-        if (did === raced) {
-          const next = yield* candidateDocument(did);
-          yield* Effect.promise(() =>
-            this.cacheDirectoryDocument(JSON.stringify(next))
-          );
+        if (
+          permit.kind === "freshProbe" &&
+          permit.correlationId.startsWith("confirm-error-")
+        ) {
+          return yield* new TestFailure({
+            message: "Confirm committed but acknowledgement was lost",
+          });
         }
 
-        return state;
+        if (
+          permit.kind === "freshProbe" &&
+          permit.correlationId.startsWith("confirm-slow-")
+        ) {
+          yield* Effect.sleep(receiptAckMillis + 150);
+        }
+
+        return confirmed;
       })
     );
   }
+
+  override invalidatePeerLookupWindow(
+    permit: PeerLookupPermit,
+    reason: ReceiptFault,
+    dispatch: LookupTrace["dispatch"]
+  ) {
+    if (permit.correlationId.startsWith("lost-invalidation-")) {
+      return Promise.reject(
+        new TestFailure({ message: "Forced invalidation failure" })
+      );
+    }
+
+    return super.invalidatePeerLookupWindow(permit, reason, dispatch);
+  }
+
+  override directoryDocument(did: string) {
+    return did === unavailable
+      ? Promise.reject(new TestFailure({ message: "Directory unavailable" }))
+      : super.directoryDocument(did);
+  }
+
+  corruptLookupWindow(correlationId: string) {
+    this.ctx.storage.sql.exec(
+      "UPDATE peer_lookup_windows SET fault='synthetic-corruption' WHERE correlation_id=?",
+      correlationId
+    );
+  }
+
+  protected override readPeerForLookup(
+    input: Parameters<LiveIssuer["readPeerForLookup"]>[0]
+  ) {
+    const read = super.readPeerForLookup(input);
+
+    return Effect.gen({ self: this }, function* readPeerFixture() {
+      if (input.did === issuerDispatch) {
+        yield* Effect.promise(() =>
+          input.mailbox.getByName(input.did).registeredDocument()
+        );
+      }
+
+      const state = yield* read;
+
+      if (input.did === raced) {
+        const next = yield* candidateDocument(input.did).pipe(Effect.orDie);
+        yield* Effect.promise(() =>
+          this.cacheDirectoryDocument(JSON.stringify(next))
+        );
+      }
+
+      return state;
+    });
+  }
+
+  protected override backfillSignerDocument(
+    input: Parameters<LiveIssuer["backfillSignerDocument"]>[0]
+  ) {
+    const backfill = super.backfillSignerDocument(input);
+
+    return Effect.promise(() =>
+      input.mailbox.getByName(input.did).registeredDocument()
+    ).pipe(Effect.andThen(backfill));
+  }
+}
+
+interface FixtureBindings extends Omit<Bindings, "ISSUER" | "MAILBOX"> {
+  readonly ISSUER: DurableObjectNamespace<Issuer>;
+  readonly MAILBOX: DurableObjectNamespace<Mailbox>;
 }
 
 const check = (condition: boolean, message: string) =>
@@ -103,6 +204,7 @@ const check = (condition: boolean, message: string) =>
 const Body = Schema.Struct({
   dispatch: Schema.optionalKey(Schema.NullOr(Schema.String)),
   error: Schema.optionalKey(Schema.String),
+  outstanding: Schema.optionalKey(Schema.Array(Schema.String)),
   reason: Schema.optionalKey(Schema.NullOr(Schema.String)),
   rows: Schema.optionalKey(
     Schema.Array(
@@ -127,16 +229,19 @@ const responseBody = (response: Response) =>
 export default {
   test: flow(
     Effect.fn("Fixture.peerLookupReceipts")(function* peerLookupReceipts(
-      ...[, env]: readonly [controller: unknown, env: Bindings]
+      ...[, env]: readonly [controller: unknown, env: FixtureBindings]
     ) {
       const operator = yield* identity(operatorDid);
       const operatorKey = yield* importSigning(operator);
       const service = yield* identity(serviceDid);
       const other = yield* identity(otherDid);
+      const unsupportedOperator = { ...operator, did: plcOperator };
       const operatorDoc = yield* document(operator);
       const serviceDoc = yield* document(service);
       const otherDoc = yield* document(other);
       const calls: string[] = [];
+      const issuer = env.ISSUER.getByName(issuerInstance);
+      let wakes = 0;
 
       const mailboxes = new Proxy(env.MAILBOX, {
         get(target, field) {
@@ -160,9 +265,11 @@ export default {
           readonly caller?: typeof operator;
           readonly input?: Schema.Json;
           readonly query?: URLSearchParams;
-          readonly correlation?: string;
-          readonly kind?: "fixedFixture" | "freshProbe";
+          readonly correlation?: string | undefined;
+          readonly kind?: string;
           readonly bootstrap?: boolean;
+          readonly noContext?: boolean;
+          readonly hideService?: boolean;
         } = {}
       ) {
         const caller = options.caller ?? operator;
@@ -210,22 +317,44 @@ export default {
 
         const workerEnv = {
           ...env,
-          DID_DOCUMENTS: JSON.stringify([operatorDoc, serviceDoc, otherDoc]),
+          AGENT: {
+            getByName: () => ({
+              wake: () => {
+                wakes += 1;
+
+                return Promise.resolve();
+              },
+            }),
+          },
+          DID_DOCUMENTS: JSON.stringify(
+            options.hideService === true
+              ? [operatorDoc, otherDoc]
+              : [operatorDoc, serviceDoc, otherDoc]
+          ),
+          HOSTED_AGENTS: JSON.stringify([
+            bootstrap,
+            serviceDid,
+            issuerDispatch,
+          ]),
           MAILBOX: mailboxes,
         };
 
         const startedAt = yield* Clock.currentTimeMillis;
 
-        const response = yield* fetchRequest(
-          request,
-          options.bootstrap === true
-            ? workerEnv
-            : { ...workerEnv, NAME_STATE_VIEWS: "names" },
-          {
-            waitUntil: (job) => {
-              pending.push(job);
-            },
-          }
+        const response = yield* Effect.promise(() =>
+          worker.fetch(
+            request,
+            options.bootstrap === true
+              ? workerEnv
+              : { ...workerEnv, NAME_STATE_VIEWS: "names" },
+            options.noContext === true
+              ? undefined
+              : {
+                  waitUntil: (job) => {
+                    pending.push(job);
+                  },
+                }
+          )
         );
 
         const elapsed = (yield* Clock.currentTimeMillis) - startedAt;
@@ -243,7 +372,7 @@ export default {
           grant: {
             correlationId,
             expiresAt: now + 60_000,
-            issuerCommit: "fixture",
+            issuerCommit: bundle.commit,
             serviceDid,
           },
           keyId: `${operatorDid}#atproto`,
@@ -278,10 +407,10 @@ export default {
 
       const negative = Effect.fn("Fixture.negative")(function* negative(
         did: string,
-        correlationId: string,
+        correlationId?: string,
         options: {
           readonly caller?: typeof service;
-          readonly kind?: "fixedFixture" | "freshProbe";
+          readonly kind?: string;
         } = {}
       ) {
         const result = yield* call(Peer.Method.nsid, {
@@ -291,7 +420,8 @@ export default {
           query: new URLSearchParams({ did }),
         });
 
-        const body = yield* responseBody(result.response);
+        const body = yield* responseBody(result.response.clone());
+        const wire = yield* Effect.promise(() => result.response.text());
         yield* check(
           result.response.status === 404 &&
             body.error === "NotRegistered" &&
@@ -299,11 +429,26 @@ export default {
           "Peer lookup must be the same typed 404, without evidence"
         );
 
-        return result;
+        return { ...result, wire };
       });
 
       const bootstrapControl = Effect.gen(function* bootstrapControl() {
         const bootstrapId = uuidV4Unsafe();
+        const target = env.MAILBOX.getByName(bootstrap);
+        const memoTarget = env.MAILBOX.getByName(memoCandidate);
+        const signers = env.MAILBOX.getByName(serviceDid);
+        const doc = yield* candidateDocument(bootstrap);
+        const memoDoc = yield* candidateDocument(memoCandidate);
+
+        yield* Effect.promise(() =>
+          memoTarget.seedLookupDocument(JSON.stringify(memoDoc))
+        );
+        yield* Effect.promise(() =>
+          target.seedLookupDocument(JSON.stringify(doc))
+        );
+        yield* Effect.promise(() =>
+          signers.seedLookupDocument(JSON.stringify(serviceDoc))
+        );
         yield* arm(bootstrapId);
 
         const prime = yield* call(Peer.Method.nsid, {
@@ -320,7 +465,7 @@ export default {
           caller: service,
           correlation: bootstrapId,
           kind: "fixedFixture",
-          query: new URLSearchParams({ did: bootstrap }),
+          query: new URLSearchParams({ did: memoCandidate }),
         });
 
         yield* bypass.flush;
@@ -329,12 +474,58 @@ export default {
           prime.response.status === 200 &&
             bypass.response.status === 200 &&
             freshRow?.bootstrapMemo === "freshFetch" &&
-            calls.join(",") === [bootstrap, bootstrap].join(",") &&
+            freshRow.wake === "attempted" &&
+            calls.join(",") === [bootstrap, memoCandidate].join(",") &&
             bypassRow?.decision === "bootstrapBypass" &&
             bypassRow.bootstrapMemo === "memoTrue" &&
             bypassRow.dispatch === "attempted" &&
-            bypassRow.wake === "none",
-          "Isolated bootstrap memo must take the live dispatch branch"
+            bypassRow.wake === "attempted",
+          `Isolated bootstrap memo must take the live dispatch branch: ${JSON.stringify({ bypassRow, calls, freshRow, status: [prime.response.status, bypass.response.status] })}`
+        );
+        const alarm = yield* Effect.promise(() => target.lookupAlarm());
+
+        yield* check(
+          alarm !== null && wakes === 0,
+          "The real registered-document path scheduled a mailbox alarm, not a hosted-agent wake"
+        );
+        calls.length = 0;
+      });
+
+      const backfillControl = Effect.gen(function* backfillControl() {
+        const id = uuidV4Unsafe();
+        yield* arm(id);
+
+        const result = yield* call(Peer.Method.nsid, {
+          bootstrap: true,
+          caller: service,
+          correlation: id,
+          hideService: true,
+          query: new URLSearchParams({ did: serviceDid }),
+        });
+
+        yield* result.flush;
+
+        const first = (yield* read(id)).rows?.[0];
+
+        yield* check(
+          result.response.status === 200 &&
+            calls.join(",") === serviceDid &&
+            first?.decision === "cachedDocument" &&
+            first.dispatch === "attempted",
+          "Candidate auth fallback and backfill dispatch are evidence, even when the peer document is cached"
+        );
+
+        const isolated = "did:web:backfill-reach.example.invalid";
+        const isolatedDoc = yield* candidateDocument(isolated);
+
+        const independent = yield* Effect.promise(() =>
+          issuer.observeSignerBackfill(JSON.stringify(isolatedDoc), isolated)
+        );
+
+        yield* check(
+          independent.reach.dispatch === "attempted" &&
+            independent.reach.wake === "attempted",
+          "Issuer backfill measures its own candidate reach and alarm, independently of the Worker's auth dispatch"
         );
         calls.length = 0;
       });
@@ -390,13 +581,19 @@ export default {
         });
 
         const wrongService = yield* negative(absent, id, { caller: other });
-        const noArm = yield* negative(absent, uuidV4Unsafe());
+        const unknown = yield* negative(absent, uuidV4Unsafe());
+        const baseline = yield* negative(absent);
+        const malformed = yield* negative(absent, id, { kind: "bad-kind" });
+        yield* unknown.flush;
+        yield* wrongService.flush;
         yield* check(
           wrongRead.response.status === 403 &&
-            wrongService.pending.length === 0 &&
-            noArm.pending.length === 0 &&
+            baseline.pending.length === 0 &&
+            malformed.pending.length === 0 &&
+            baseline.wire === malformed.wire &&
+            baseline.wire === unknown.wire &&
             (yield* read(id)).rows?.length === 0,
-          "Wrong operator, wrong service, and unknown arm cannot expose or create evidence"
+          "Unknown arm, wrong service, no header, and malformed kind preserve the typed 404 and create no slots"
         );
 
         const fresh = yield* negative(absent, id);
@@ -413,7 +610,7 @@ export default {
                 row.decision === "issuerNegative" &&
                 row.dispatch === "none" &&
                 row.wake === "none" &&
-                row.issuerCommit === "fixture" &&
+                row.issuerCommit === bundle.commit &&
                 row.bootstrapMemo === "memoInfinite"
             ),
           "Both completed negative slots must explicitly deny dispatch and wake"
@@ -423,9 +620,12 @@ export default {
           input: { correlationId: id },
         });
 
+        const afterClose = yield* negative(absent, id);
+        yield* afterClose.flush;
+
         yield* check(
           (yield* responseBody(close.response)).state === "complete" &&
-            (yield* negative(absent, id)).pending.length === 0,
+            (yield* read(id)).state === "complete",
           "Close returns completed evidence and no longer permits writes"
         );
       });
@@ -453,8 +653,10 @@ export default {
               fault.rows?.length === (did === delayed ? 2 : 1),
             `Receipt fault for ${did} must prevent a pass`
           );
+          const retry = yield* negative(did, faultId);
+          yield* retry.flush;
           yield* check(
-            (yield* negative(did, faultId)).pending.length === 0,
+            (yield* read(faultId)).rows?.length === fault.rows?.length,
             "A terminal fault does not issue another permit"
           );
         }
@@ -464,6 +666,12 @@ export default {
           "The negative and operator paths must not dispatch a candidate mailbox"
         );
         const raceId = uuidV4Unsafe();
+        const raceDoc = yield* candidateDocument(raced);
+        yield* Effect.promise(() =>
+          env.MAILBOX.getByName(raced).seedLookupDocument(
+            JSON.stringify(raceDoc)
+          )
+        );
         yield* arm(raceId);
 
         const race = yield* call(Peer.Method.nsid, {
@@ -485,9 +693,173 @@ export default {
         );
       });
 
+      const armControls = Effect.gen(function* armControls() {
+        const id = uuidV4Unsafe();
+        const signed = yield* grant(id);
+
+        const far = {
+          ...signed,
+          grant: {
+            ...signed.grant,
+            expiresAt: (yield* Clock.currentTimeMillis) + 31 * 60_000,
+          },
+        };
+
+        const farResponse = yield* call(armPeerLookupNsid, {
+          input: {
+            ...far,
+            signature: base64url(
+              yield* sign(operatorKey, peerLookupArmBytes(far))
+            ),
+          },
+        });
+
+        const noContext = yield* call(armPeerLookupNsid, {
+          input: signed,
+          noContext: true,
+        });
+
+        const unsupported = yield* call(armPeerLookupNsid, {
+          caller: unsupportedOperator,
+          input: signed,
+        });
+
+        yield* arm(id);
+        const duplicate = yield* call(armPeerLookupNsid, { input: signed });
+
+        yield* check(
+          (yield* responseBody(farResponse.response)).error ===
+            "InvalidArmExpiry" &&
+            (yield* responseBody(noContext.response)).error ===
+              "EvidenceContextMissing" &&
+            (yield* responseBody(unsupported.response)).error ===
+              "UnsupportedOperatorDid" &&
+            duplicate.response.status === 409,
+          "Operator wire refuses a far expiry, missing context, unsupported DID method, and duplicate arm"
+        );
+      });
+
+      const branchControls = Effect.gen(function* branchControls() {
+        const cached = "did:web:cached.example.invalid";
+        const cachedDoc = yield* candidateDocument(cached);
+        yield* Effect.promise(() =>
+          issuer.cacheDirectoryDocument(JSON.stringify(cachedDoc))
+        );
+
+        for (const [did, decision, status, dispatch] of [
+          [serviceDid, "configured", 200, "none"],
+          [cached, "cachedDocument", 200, "none"],
+          [unavailable, "unavailable", 503, "none"],
+          [issuerDispatch, "issuerNegative", 404, "attempted"],
+        ] as const) {
+          const id = uuidV4Unsafe();
+          yield* arm(id);
+
+          const result = yield* call(Peer.Method.nsid, {
+            caller: service,
+            correlation: id,
+            query: new URLSearchParams({ did }),
+          });
+
+          yield* result.flush;
+          const row = (yield* read(id)).rows?.[0];
+          yield* check(
+            result.response.status === status &&
+              row?.decision === decision &&
+              row.dispatch === dispatch &&
+              row.wake === (did === issuerDispatch ? "attempted" : "none"),
+            `Wire and branch evidence differ: ${JSON.stringify({ decision, did, row, status: result.response.status })}`
+          );
+        }
+      });
+
+      const acknowledgementControls = Effect.gen(
+        function* acknowledgementControls() {
+          for (const prefix of [
+            "confirm-error-",
+            "confirm-slow-",
+            "lost-invalidation-",
+          ]) {
+            const id = prefix + uuidV4Unsafe();
+            yield* arm(id);
+            const fixed = yield* negative(absent, id, { kind: "fixedFixture" });
+            yield* fixed.flush;
+
+            const fresh = yield* negative(
+              prefix === "lost-invalidation-" ? lostWrite : absent,
+              id
+            );
+
+            yield* fresh.flush;
+            const stale = yield* read(id);
+            yield* check(
+              stale.state !== "complete" &&
+                stale.outstanding?.includes("freshProbe") === true &&
+                stale.rows?.length ===
+                  (prefix === "lost-invalidation-" ? 1 : 2),
+              "A lost write or ambiguous confirm is not proof, even with a durable provisional row"
+            );
+
+            if (prefix === "lost-invalidation-") {
+              yield* Effect.sleep(receiptAckMillis);
+              const retry = yield* negative(absent, id);
+              yield* retry.flush;
+            }
+
+            const terminal = yield* read(id);
+            yield* check(
+              terminal.state === "inconclusive" &&
+                terminal.reason === "writeUnacknowledged",
+              "A clean retry or late confirmation cannot heal a reserved slot"
+            );
+          }
+        }
+      );
+
+      const permitControls = Effect.gen(function* permitControls() {
+        const corruptId = uuidV4Unsafe();
+        yield* arm(corruptId);
+        yield* Effect.promise(() => issuer.corruptLookupWindow(corruptId));
+        const corrupt = yield* negative(absent, corruptId);
+        yield* corrupt.flush;
+
+        const slowId = `slow-reservation-${uuidV4Unsafe()}`;
+        yield* arm(slowId);
+        const slow = yield* negative(absent, slowId);
+        yield* check(
+          slow.elapsed < receiptAckMillis,
+          "A permit delayed past 2 seconds does not extend the wire lookup to that deadline"
+        );
+        yield* slow.flush;
+
+        const mixedId = uuidV4Unsafe();
+        yield* arm(mixedId);
+
+        const mixed = yield* Effect.promise(() =>
+          issuer.reservePeerLookup(
+            { correlationId: mixedId, kind: "freshProbe", serviceDid },
+            "wrong-commit"
+          )
+        );
+
+        const state = yield* read(mixedId);
+
+        yield* check(
+          mixed === null &&
+            state.state === "inconclusive" &&
+            state.reason === "commitMismatch",
+          "Mixed worker and Issuer commits are visible and fail closed"
+        );
+      });
+
       yield* bootstrapControl;
+      yield* backfillControl;
       yield* signedControls;
+      yield* armControls;
       yield* failureControls;
+      yield* branchControls;
+      yield* acknowledgementControls;
+      yield* permitControls;
     }),
     Effect.runPromise
   ),

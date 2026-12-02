@@ -1,4 +1,4 @@
-/* oxlint-disable typescript/promise-function-async -- Durable Object returns the Effect runtime Promise. */
+/* oxlint-disable typescript/promise-function-async -- Workerd test RPC adapters. */
 import { Effect } from "effect";
 
 import {
@@ -11,11 +11,14 @@ export const candidateDocument = (did: string) =>
   identity(did).pipe(Effect.flatMap(document));
 
 export class Mailbox extends LiveMailbox {
-  override registeredDocument() {
-    return Effect.runPromise(
-      candidateDocument(
-        this.ctx.id.name ?? "did:web:missing.example.invalid"
-      ).pipe(Effect.map(JSON.stringify))
+  seedLookupDocument(json: string) {
+    this.ctx.storage.sql.exec(
+      "INSERT INTO metadata (key,value) VALUES ('didDocument',?)",
+      json
     );
+  }
+
+  lookupAlarm() {
+    return this.ctx.storage.getAlarm();
   }
 }

@@ -11,7 +11,7 @@ it.effect(
   () =>
     Effect.gen(function* deploymentBuild() {
       const input = {
-        commit: "1234567",
+        commit: "0123456789abcdef0123456789abcdef01234567",
         vars: { DID_DOCUMENTS: "[]", SERVICE_DID: "did:web:service.example" },
         version: "0.1.0-proof",
       };
@@ -35,7 +35,8 @@ it.effect(
       expect(prepared.bundle).not.toContain("toSorted(");
       expect(prepared.bundle).not.toContain("__BUNDLE_VERSION__");
       expect(prepared.bundle).toContain("0.1.0-proof");
-      expect(prepared.bundle).toContain("1234567");
+      expect(prepared.bundle).not.toContain("__BUNDLE_COMMIT__");
+      expect(prepared.bundle).toContain(input.commit);
       expect(prepared.bundle).toContain('from "cloudflare:workers"');
     })
 );

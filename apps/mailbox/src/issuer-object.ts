@@ -24,12 +24,18 @@ import {
 import { applySeedBatch } from "./name-state-seed.ts";
 import { NameState } from "./name-state.ts";
 import { drainTickets } from "./name-tickets.ts";
+import { observeCandidateMailbox } from "./peer-lookup-dispatch.ts";
+import type {
+  LookupDocumentMailbox,
+  LookupReach,
+} from "./peer-lookup-dispatch.ts";
 import type {
   LookupTrace,
   PeerLookupArmValue,
   PeerLookupClaimValue,
   PeerLookupPermit,
   ReceiptDraft,
+  ReceiptFault,
 } from "./peer-lookup-evidence.ts";
 
 export { issuerInstance } from "./issuer-policy.ts";
@@ -71,9 +77,42 @@ export class Issuer extends DurableObject<Bindings> {
     );
   }
 
+  protected backfillSignerDocument({
+    did,
+    json,
+    write,
+  }: {
+    did: string;
+    json: string;
+    write: boolean;
+    mailbox: LookupDocumentMailbox;
+  }) {
+    return backfillDocumentJson(json, write, did).pipe(
+      Effect.provide(this.store)
+    );
+  }
+
   backfillDirectoryDocument(json: string, write: boolean, did: string) {
     return Effect.runPromise(
-      backfillDocumentJson(json, write, did).pipe(Effect.provide(this.store))
+      this.backfillSignerDocument({
+        did,
+        json,
+        mailbox: this.env.MAILBOX,
+        write,
+      })
+    );
+  }
+
+  observeSignerBackfill(json: string, did: string) {
+    const observed = observeCandidateMailbox(this.env.MAILBOX, did);
+
+    return Effect.runPromise(
+      this.backfillSignerDocument({
+        did,
+        json,
+        mailbox: observed.port,
+        write: true,
+      }).pipe(Effect.map((outcome) => ({ outcome, reach: observed.reach() })))
     );
   }
 
@@ -142,7 +181,7 @@ export class Issuer extends DurableObject<Bindings> {
       !didAllowlist(this.env.OPERATOR_DIDS).includes(caller) ||
       arm.issuerCommit !== bundle.commit
     ) {
-      return Promise.resolve(false);
+      return Promise.resolve("forbidden" as const);
     }
 
     return Effect.runPromise(
@@ -160,52 +199,100 @@ export class Issuer extends DurableObject<Bindings> {
     );
   }
 
-  stagePeerLookupReceipt(permit: PeerLookupPermit, row: ReceiptDraft) {
-    if (permit.issuerCommit !== bundle.commit) {
-      return Promise.resolve(false);
-    }
-
+  reservePeerLookup(claim: PeerLookupClaimValue, workerCommit: string) {
     return Effect.runPromise(
-      this.peerLookupOperation((tx, now) => tx.stage(permit, row, now))
+      Effect.gen(function* reserveLookup() {
+        const now = yield* Clock.currentTimeMillis;
+        const store = yield* IssuerStore;
+
+        return yield* store.reserveLookup(
+          claim,
+          workerCommit,
+          bundle.commit,
+          now
+        );
+      }).pipe(
+        Effect.provide(this.store),
+        Effect.catchCause(() => Effect.succeed(null))
+      )
     );
   }
 
-  confirmPeerLookupReceipt(permit: PeerLookupPermit, completedAt: number) {
-    if (permit.issuerCommit !== bundle.commit) {
-      return Promise.resolve();
-    }
+  private withLookupCommit<A>(
+    permit: PeerLookupPermit,
+    fallback: A,
+    operation: (tx: IssuerTransaction["peerLookup"], now: number) => A
+  ) {
+    return this.peerLookupOperation((tx, now) => {
+      if (permit.issuerCommit !== bundle.commit) {
+        tx.invalidate(permit, "commitMismatch", null);
 
+        return fallback;
+      }
+
+      return operation(tx, now);
+    });
+  }
+
+  stagePeerLookupReceipt(permit: PeerLookupPermit, row: ReceiptDraft) {
     return Effect.runPromise(
-      this.peerLookupOperation((tx, now) => {
-        tx.confirm(permit, completedAt, now);
-      })
+      this.withLookupCommit(permit, false, (tx, now) =>
+        tx.stage(permit, row, now)
+      )
+    );
+  }
+
+  confirmPeerLookupReceipt(permit: PeerLookupPermit) {
+    return Effect.runPromise(
+      this.withLookupCommit(permit, false, (tx, now) => tx.confirm(permit, now))
+    );
+  }
+
+  sealPeerLookupReceipt(permit: PeerLookupPermit) {
+    return Effect.runPromise(
+      this.withLookupCommit(permit, null, (tx, now) => {
+        tx.seal(permit, now);
+
+        return null;
+      }).pipe(Effect.asVoid)
     );
   }
 
   invalidatePeerLookupWindow(
     permit: PeerLookupPermit,
-    reason: "issuerPositive" | "writeUnacknowledged",
+    reason: ReceiptFault,
     dispatch: LookupTrace["dispatch"]
   ) {
-    if (permit.issuerCommit !== bundle.commit) {
-      return Promise.resolve();
-    }
-
     return Effect.runPromise(
-      this.peerLookupOperation((tx) => {
+      this.withLookupCommit(permit, null, (tx) => {
         tx.invalidate(permit, reason, dispatch);
-      })
+
+        return null;
+      }).pipe(Effect.asVoid)
+    );
+  }
+
+  protected readPeerForLookup({
+    did,
+    refreshCutover,
+  }: {
+    did: string;
+    refreshCutover: boolean;
+    mailbox: LookupDocumentMailbox;
+  }) {
+    return IssuerStore.use((store) => store.readPeer(did, refreshCutover)).pipe(
+      Effect.provide(this.store)
     );
   }
 
   directoryPeerState(
     did: string,
     configured?: string,
-    claim?: PeerLookupClaimValue
+    observeDispatch = false
   ): Promise<{
     readonly directory: string;
+    readonly reach?: LookupReach;
     readonly document: string | undefined;
-    readonly permit?: PeerLookupPermit;
     readonly retirement: RetiredName | undefined;
   }> {
     const mode = this.configuredDirectoryMode(configured);
@@ -213,14 +300,20 @@ export class Issuer extends DurableObject<Bindings> {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* peerState() {
         const now = yield* Clock.currentTimeMillis;
-        const store = yield* IssuerStore;
 
         const refreshCutover =
           mode === "bootstrap" && now >= this.bootstrapFreshUntil;
 
-        const { cutover, document, retirement } = yield* store.readPeer(
-          did,
-          refreshCutover
+        const observed = observeDispatch
+          ? observeCandidateMailbox(this.env.MAILBOX, did)
+          : undefined;
+
+        const { cutover, document, retirement } = yield* this.readPeerForLookup(
+          {
+            did,
+            mailbox: observed?.port ?? this.env.MAILBOX,
+            refreshCutover,
+          }
         );
 
         if (
@@ -238,17 +331,9 @@ export class Issuer extends DurableObject<Bindings> {
             ? ("degraded" as const)
             : mode;
 
-        if (claim === undefined) {
-          return { directory, document, retirement };
-        }
-
-        const permit = yield* this.peerLookupOperation((tx, checkedAt) =>
-          tx.permit(claim, bundle.commit, checkedAt)
-        ).pipe(Effect.orElseSucceed(() => null));
-
-        return permit === undefined || permit === null
+        return observed === undefined
           ? { directory, document, retirement }
-          : { directory, document, permit, retirement };
+          : { directory, document, reach: observed.reach(), retirement };
       }).pipe(Effect.provide(this.store))
     );
   }

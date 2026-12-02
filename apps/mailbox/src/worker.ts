@@ -98,18 +98,25 @@ import { seedNameStateNsid } from "./name-state-seed.ts";
 import { NameState, Ticket, TicketReply } from "./name-state.ts";
 import { mailboxCall } from "./name-tickets.ts";
 import {
+  LookupWakeAttempt,
+  recordCandidateReach,
+} from "./peer-lookup-dispatch.ts";
+import type { LookupDispatchObservation } from "./peer-lookup-dispatch.ts";
+import {
   finishLookupEvidence,
+  lookupTag,
   newLookupTrace,
 } from "./peer-lookup-evidence.ts";
 import type {
   LookupEvidenceWriter,
   LookupTrace,
-  PeerLookupPermit,
+  PeerLookupClaimValue,
+  PeerLookupTag,
 } from "./peer-lookup-evidence.ts";
 import {
   isLookupEvidenceAdmin,
-  lookupClaim,
   peerLookupAdmin,
+  peerLookupOperatorDocuments,
 } from "./peer-lookup-http.ts";
 import { replayLayer } from "./replay.ts";
 import { confirmResolution } from "./resolution.ts";
@@ -211,6 +218,8 @@ const armTraffic = Effect.fn("Traffic.arm")(function* arm(
   const alarm = yield* Effect.promise(() => ctx.storage.getAlarm());
 
   if (alarm === null || alarm > now + 1000) {
+    const recordWakeAttempt = yield* LookupWakeAttempt;
+    yield* recordWakeAttempt;
     yield* Effect.promise(() => ctx.storage.setAlarm(now + 1000));
   }
 });
@@ -973,15 +982,32 @@ export class Mailbox extends DurableObject<Bindings> {
       ).pipe(Effect.provide(this.store))
     );
   }
-  registeredDocument() {
-    return Effect.runPromise(
-      MailboxStore.use((store) =>
-        store.transaction((tx) => {
-          const document = tx.document();
+  private readRegisteredDocument() {
+    return MailboxStore.use((store) =>
+      store.transaction((tx) => {
+        const document = tx.document();
 
-          return document === undefined ? undefined : JSON.stringify(document);
-        })
-      ).pipe(Effect.provide(this.store))
+        return document === undefined ? undefined : JSON.stringify(document);
+      })
+    ).pipe(Effect.provide(this.store));
+  }
+
+  registeredDocument() {
+    return Effect.runPromise(this.readRegisteredDocument());
+  }
+
+  observedRegisteredDocument() {
+    let wake: LookupTrace["wake"] = "none";
+
+    const observe = Effect.sync(() => {
+      wake = "attempted";
+    });
+
+    return Effect.runPromise(
+      this.readRegisteredDocument().pipe(
+        Effect.provideService(LookupWakeAttempt, observe),
+        Effect.map((document) => ({ document, wake }))
+      )
     );
   }
   settle(
@@ -1781,7 +1807,11 @@ const serviceRequest = (
   });
 };
 
-const requestDocuments = (env: Bindings, nsid: string) =>
+const requestDocuments = (
+  env: Bindings,
+  nsid: string,
+  observation?: LookupDispatchObservation
+) =>
   isDirectoryMethod(nsid)
     ? directoryDocuments(env)
     : Effect.succeed(
@@ -1790,7 +1820,8 @@ const requestDocuments = (env: Bindings, nsid: string) =>
           nsid === seedNameStateNsid ||
             nsid === DirectoryDocuments.Method.nsid ||
             nsid === DocumentBackfills.Method.nsid ||
-            nsid === SeedFromMailbox.Method.nsid
+            nsid === SeedFromMailbox.Method.nsid,
+          observation
         )
       );
 
@@ -1939,7 +1970,7 @@ const seedProcedure = (
 interface RequestScope extends FailureScope {
   lookupEvidence?: {
     readonly writer: () => LookupEvidenceWriter;
-    readonly permit: PeerLookupPermit;
+    readonly claim: PeerLookupClaimValue;
     readonly did: string;
     readonly trace: LookupTrace;
   };
@@ -1950,7 +1981,11 @@ const peerResponse = Effect.fn("Mailbox.peerResponse")(function* peerResponse(
   url: URL,
   env: Bindings,
   issuer: string,
-  scope: RequestScope
+  scope: RequestScope,
+  tagged?: {
+    readonly tag: typeof PeerLookupTag.Type;
+    readonly observation: LookupDispatchObservation;
+  }
 ) {
   if (request.method !== "GET") {
     return yield* Effect.fail(failure("InvalidRequest"));
@@ -1961,7 +1996,16 @@ const peerResponse = Effect.fn("Mailbox.peerResponse")(function* peerResponse(
   );
 
   const directory = env.ISSUER;
-  const claim = lookupClaim(request.headers, issuer);
+  const trace = tagged?.observation.trace;
+
+  if (directory !== undefined && tagged !== undefined) {
+    scope.lookupEvidence = {
+      claim: { ...tagged.tag, serviceDid: issuer },
+      did: params.did,
+      trace: tagged.observation.trace,
+      writer: () => directory.getByName(issuerInstance),
+    };
+  }
 
   const state =
     directory === undefined
@@ -1973,29 +2017,17 @@ const peerResponse = Effect.fn("Mailbox.peerResponse")(function* peerResponse(
       : yield* mailboxCall(() => {
           const singleton = directory.getByName(issuerInstance);
 
-          return claim === undefined || claim === null
+          return trace === undefined
             ? singleton.directoryPeerState(params.did, env.NAME_STATE_VIEWS)
             : singleton.directoryPeerState(
                 params.did,
                 env.NAME_STATE_VIEWS,
-                claim
+                true
               );
         });
 
-  const permit = "permit" in state ? state.permit : undefined;
-
-  const trace =
-    directory !== undefined && permit !== undefined
-      ? newLookupTrace()
-      : undefined;
-
-  if (directory !== undefined && permit !== undefined && trace !== undefined) {
-    scope.lookupEvidence = {
-      did: params.did,
-      permit,
-      trace,
-      writer: () => directory.getByName(issuerInstance),
-    };
+  if (trace !== undefined && "reach" in state && state.reach !== undefined) {
+    recordCandidateReach(trace, state.reach);
   }
 
   const document = yield* peerDocument(
@@ -2018,6 +2050,37 @@ const peerResponse = Effect.fn("Mailbox.peerResponse")(function* peerResponse(
 
   return Response.json(yield* Schema.encodeEffect(Peer.Output)(output));
 });
+
+const taggedPeerLookup = (
+  request: Request,
+  url: URL,
+  context?: Pick<ExecutionContext, "waitUntil">
+) => {
+  const tag =
+    context !== undefined &&
+    url.pathname === Peer.Method.path &&
+    request.method === "GET"
+      ? lookupTag(request.headers)
+      : null;
+
+  const candidate = url.searchParams.get("did");
+
+  return tag === null || candidate === null
+    ? undefined
+    : {
+        observation: { candidate, trace: newLookupTrace() },
+        tag,
+      };
+};
+
+const xrpcDocuments = (
+  env: Bindings,
+  nsid: string,
+  observation?: LookupDispatchObservation
+) =>
+  isLookupEvidenceAdmin(nsid)
+    ? Effect.succeed(peerLookupOperatorDocuments(env))
+    : requestDocuments(env, nsid, observation);
 
 const handleRequest = (
   request: Request,
@@ -2059,10 +2122,9 @@ const handleRequest = (
     }
 
     const evidenceAdmin = isLookupEvidenceAdmin(nsid);
+    const tagged = taggedPeerLookup(request, url, context);
 
-    const documents = evidenceAdmin
-      ? documentsLayer(env, true)
-      : yield* requestDocuments(env, nsid);
+    const documents = yield* xrpcDocuments(env, nsid, tagged?.observation);
 
     const issuer = yield* authenticate({
       audience: `${env.SERVICE_DID}#mailbox`,
@@ -2072,9 +2134,14 @@ const handleRequest = (
     }).pipe(Effect.provide(Layer.merge(documents, replayLayer(env))));
 
     if (evidenceAdmin) {
-      return yield* peerLookupAdmin(request, url, env, issuer, nsid).pipe(
-        Effect.provide(documents)
-      );
+      return yield* peerLookupAdmin(
+        request,
+        url,
+        env,
+        issuer,
+        nsid,
+        context !== undefined
+      ).pipe(Effect.provide(documents));
     }
 
     const seed = seedProcedure(nsid, request, env, issuer);
@@ -2084,7 +2151,7 @@ const handleRequest = (
     }
 
     if (nsid === Peer.Method.nsid) {
-      return yield* peerResponse(request, url, env, issuer, scope);
+      return yield* peerResponse(request, url, env, issuer, scope, tagged);
     }
 
     const trafficResponse = yield* serviceRequest(
@@ -2241,7 +2308,10 @@ export const fetchRequest = (
   context?: Pick<ExecutionContext, "waitUntil">
 ) => {
   const nsid = new URL(request.url).pathname.slice("/xrpc/".length);
-  const scope: RequestScope = { method: methods.has(nsid) ? nsid : "unknown" };
+
+  const scope: RequestScope = {
+    method: knownXrpc(new URL(request.url).pathname, nsid) ? nsid : "unknown",
+  };
 
   return handleRequest(request, env, scope, context).pipe(
     Effect.tap((response) => logFailure(scope, response)),
@@ -2253,11 +2323,13 @@ export const fetchRequest = (
         return Effect.void;
       }
 
-      const { writer, permit, did, trace } = evidence;
+      const { writer, claim, did, trace } = evidence;
 
       return Effect.try(() => {
         context.waitUntil(
-          Effect.runPromise(finishLookupEvidence(writer, permit, did, trace))
+          Effect.runPromise(
+            finishLookupEvidence(writer, claim, bundle.commit, did, trace)
+          )
         );
       }).pipe(Effect.ignore);
     })
@@ -2265,8 +2337,11 @@ export const fetchRequest = (
 };
 
 export default {
-  fetch: (request: Request, env: Bindings, context?: ExecutionContext) =>
-    Effect.runPromise(fetchRequest(request, env, context)),
+  fetch: (
+    request: Request,
+    env: Bindings,
+    context?: Pick<ExecutionContext, "waitUntil">
+  ) => Effect.runPromise(fetchRequest(request, env, context)),
   scheduled: (
     _controller: ScheduledController,
     env: Bindings,

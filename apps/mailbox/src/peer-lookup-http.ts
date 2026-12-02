@@ -1,11 +1,11 @@
 /* oxlint-disable typescript/promise-function-async -- Lazy Durable Object RPC and HTTP body adapters. */
 import { verify } from "@rat-king/envelope/envelope";
-import { Clock, Effect, Schema } from "effect";
+import { Clock, Effect, Layer, Schema } from "effect";
 
 import { DidResolver, unbase64url } from "./auth.ts";
 import type { Bindings } from "./bindings.ts";
 import { bundle } from "./bundle.ts";
-import { didAllowlist } from "./documents.ts";
+import { didAllowlist, documentsLayer } from "./documents.ts";
 import { failure } from "./failure.ts";
 import { issuerInstance } from "./issuer-policy.ts";
 import { mailboxCall } from "./name-tickets.ts";
@@ -13,8 +13,8 @@ import {
   armPeerLookupNsid,
   closePeerLookupNsid,
   CorrelationId,
+  maxArmMillis,
   peerLookupArmBytes,
-  PeerLookupClaim,
   readPeerLookupNsid,
   SignedPeerLookupArm,
 } from "./peer-lookup-evidence.ts";
@@ -25,19 +25,21 @@ export const isLookupEvidenceAdmin = (nsid: string) =>
   nsid === closePeerLookupNsid ||
   nsid === readPeerLookupNsid;
 
-export const lookupClaim = (headers: Headers, serviceDid: string) => {
-  const correlationId = headers.get("x-ratking-lookup-correlation");
+export const peerLookupOperatorDocuments = (env: Bindings) =>
+  Layer.effect(
+    DidResolver,
+    Effect.gen(function* operatorDocuments() {
+      const delegate = yield* DidResolver;
+      const operators = didAllowlist(env.OPERATOR_DIDS);
 
-  if (correlationId === null) {
-    return null;
-  }
-
-  return Schema.decodeUnknownOption(PeerLookupClaim)({
-    correlationId,
-    kind: headers.get("x-ratking-lookup-kind"),
-    serviceDid,
-  }).valueOrUndefined;
-};
+      return DidResolver.of({
+        resolve: (did, keyId, purpose) =>
+          !did.startsWith("did:web:") && operators.includes(did)
+            ? Effect.fail(failure("UnsupportedOperatorDid", 403))
+            : delegate.resolve(did, keyId, purpose),
+      });
+    })
+  ).pipe(Layer.provide(documentsLayer(env, true)));
 
 const jsonBody = (request: Request) =>
   Effect.tryPromise({
@@ -52,13 +54,92 @@ const privateJson = (
     headers: { "cache-control": "no-store" },
   });
 
+const armLookup = Effect.fn("Issuer.armLookup")(function* armLookup(
+  request: Request,
+  caller: string,
+  hasContext: boolean,
+  directory: NonNullable<Bindings["ISSUER"]>
+) {
+  if (!hasContext) {
+    return yield* failure("EvidenceContextMissing", 503);
+  }
+
+  const signed = yield* jsonBody(request).pipe(
+    Effect.flatMap(Schema.decodeUnknownEffect(SignedPeerLookupArm)),
+    Effect.mapError(() => failure("InvalidRequest"))
+  );
+
+  const { grant, keyId, operatorDid, signature } = signed;
+  const now = yield* Clock.currentTimeMillis;
+
+  if (operatorDid !== caller || keyId !== `${caller}#atproto`) {
+    return yield* failure("Forbidden", 403);
+  }
+
+  if (grant.issuerCommit !== bundle.commit) {
+    return yield* failure("InvalidRequest");
+  }
+
+  if (grant.expiresAt <= now || grant.expiresAt - now > maxArmMillis) {
+    return yield* failure("InvalidArmExpiry", 400);
+  }
+
+  const resolver = yield* DidResolver;
+  const key = yield* resolver.resolve(caller, keyId, "authentication");
+
+  const valid = yield* verify(
+    key,
+    peerLookupArmBytes(signed),
+    unbase64url(signature)
+  ).pipe(Effect.mapError(() => failure("Forbidden", 403)));
+
+  if (!valid) {
+    return yield* failure("Forbidden", 403);
+  }
+
+  const installed = yield* mailboxCall(() =>
+    directory.getByName(issuerInstance).armPeerLookup(grant, caller)
+  );
+
+  switch (installed) {
+    case "installed": {
+      return privateJson(signed);
+    }
+
+    case "conflict": {
+      return yield* failure("Conflict", 409);
+    }
+
+    case "capacity": {
+      return yield* failure(
+        "PeerLookupWindowCapacity",
+        429,
+        "Retained evidence windows fill the cap"
+      );
+    }
+
+    case "expiry": {
+      return yield* failure("InvalidArmExpiry", 400);
+    }
+
+    case "forbidden": {
+      return yield* failure("Forbidden", 403);
+    }
+
+    default: {
+      return installed satisfies never;
+    }
+  }
+});
+
 export const peerLookupAdmin = Effect.fn("Issuer.peerLookupAdmin")(
   function* peerLookupAdmin(
     request: Request,
     url: URL,
     env: Bindings,
     caller: string,
-    nsid: string
+    nsid: string,
+    hasContext: boolean
   ) {
     if (!didAllowlist(env.OPERATOR_DIDS).includes(caller)) {
       return yield* failure("Forbidden", 403);
@@ -79,44 +160,7 @@ export const peerLookupAdmin = Effect.fn("Issuer.peerLookupAdmin")(
     const singleton = () => directory.getByName(issuerInstance);
 
     if (nsid === armPeerLookupNsid) {
-      const signed = yield* jsonBody(request).pipe(
-        Effect.flatMap(Schema.decodeUnknownEffect(SignedPeerLookupArm)),
-        Effect.mapError(() => failure("InvalidRequest"))
-      );
-
-      const { grant, keyId, operatorDid, signature } = signed;
-      const now = yield* Clock.currentTimeMillis;
-
-      if (operatorDid !== caller || keyId !== `${caller}#atproto`) {
-        return yield* failure("Forbidden", 403);
-      }
-
-      if (grant.issuerCommit !== bundle.commit || grant.expiresAt <= now) {
-        return yield* failure("InvalidRequest");
-      }
-
-      const resolver = yield* DidResolver;
-      const key = yield* resolver.resolve(caller, keyId, "authentication");
-
-      const valid = yield* verify(
-        key,
-        peerLookupArmBytes(signed),
-        unbase64url(signature)
-      ).pipe(Effect.mapError(() => failure("Forbidden", 403)));
-
-      if (!valid) {
-        return yield* failure("Forbidden", 403);
-      }
-
-      const installed = yield* mailboxCall(() =>
-        singleton().armPeerLookup(grant, caller)
-      );
-
-      if (!installed) {
-        return yield* failure("Conflict", 409);
-      }
-
-      return privateJson(signed);
+      return yield* armLookup(request, caller, hasContext, directory);
     }
 
     const { correlationId } = yield* (

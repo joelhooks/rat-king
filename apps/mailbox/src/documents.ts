@@ -9,6 +9,15 @@ import { bundledDocuments } from "./bundled-documents.ts";
 import { failure } from "./failure.ts";
 import { issuerInstance } from "./issuer-policy.ts";
 import { directoryMode } from "./list-names.ts";
+import {
+  observeCandidateMailbox,
+  recordCandidateReach,
+} from "./peer-lookup-dispatch.ts";
+import type {
+  LookupDispatchObservation,
+  LookupDocumentMailbox,
+  LookupReach,
+} from "./peer-lookup-dispatch.ts";
 import type { LookupTrace } from "./peer-lookup-evidence.ts";
 
 export const didAllowlist = (value: string | undefined) =>
@@ -92,6 +101,13 @@ interface DirectoryLookup {
 }
 
 interface SignerDirectory extends DirectoryLookup {
+  readonly observeSignerBackfill?: (
+    json: string,
+    did: string
+  ) => Promise<{
+    readonly outcome: string;
+    readonly reach: LookupReach;
+  }>;
   readonly backfillDirectoryDocument: (
     json: string,
     write: boolean,
@@ -324,7 +340,8 @@ const backfillSigner = Effect.fn("DidResolver.backfillSigner")(
   function* backfillSigner(
     env: Pick<DocumentBindings, "ISSUER">,
     json: string,
-    did: string
+    did: string,
+    observation?: LookupDispatchObservation
   ) {
     const namespace = env.ISSUER;
 
@@ -344,11 +361,36 @@ const backfillSigner = Effect.fn("DidResolver.backfillSigner")(
         memo.backfillRetryAt.set(did, at);
       });
 
-    yield* issuerCall(() =>
-      namespace
-        .getByName(issuerInstance)
-        .backfillDirectoryDocument(json, true, did)
-    ).pipe(
+    const observed =
+      observation?.candidate === did ? observation.trace : undefined;
+
+    const backfill = Effect.gen(function* issueBackfill() {
+      const singleton = yield* Effect.try({
+        catch: () => failure("MailboxUnavailable", 503),
+        try: () => namespace.getByName(issuerInstance),
+      });
+
+      if (
+        observed === undefined ||
+        singleton.observeSignerBackfill === undefined
+      ) {
+        return yield* issuerCall(() =>
+          singleton.backfillDirectoryDocument(json, true, did)
+        );
+      }
+
+      const result = yield* issuerCall(
+        () =>
+          singleton.observeSignerBackfill?.(json, did) ??
+          Promise.reject(failure("MailboxUnavailable", 503))
+      );
+
+      recordCandidateReach(observed, result.reach);
+
+      return result.outcome;
+    });
+
+    yield* backfill.pipe(
       Effect.tap(() => retryAt(Number.POSITIVE_INFINITY)),
       Effect.flatMap(backfillWarning),
       Effect.tapError(() =>
@@ -398,7 +440,6 @@ const requireRegistration = Effect.fn("Directory.requireRegistration")(
       if (trace !== undefined) {
         trace.decision = "issuerNegative";
         trace.dispatch = "none";
-        trace.wake = "none";
       }
 
       return yield* failure("NotRegistered", 404);
@@ -443,11 +484,23 @@ export const peerDocument = (
   const configured = configuredDocuments(env);
   const isConfigured = configured.some((candidate) => candidate.id === did);
 
+  const mailbox =
+    trace === undefined
+      ? env.MAILBOX
+      : observeCandidateMailbox(env.MAILBOX, did, (reach) => {
+          recordCandidateReach(trace, reach);
+        }).port;
+
   return lookupPeerDocument(
     {
       configured,
       registered: Effect.fn("Directory.peerRegistration")(
         function* peerRegistration(peer) {
+          if (trace !== undefined) {
+            trace.registeredCalls += 1;
+            trace.dispatch = "none";
+          }
+
           if (isConfigured) {
             if (trace !== undefined) {
               trace.decision = "configured";
@@ -464,6 +517,10 @@ export const peerDocument = (
             return cached;
           }
 
+          if (trace !== undefined) {
+            trace.decision = "unavailable";
+          }
+
           yield* requireRegistration(env, peer, trace);
 
           return yield* Effect.tryPromise({
@@ -473,7 +530,7 @@ export const peerDocument = (
                 trace.dispatch = "attempted";
               }
 
-              return env.MAILBOX.getByName(peer).registeredDocument();
+              return mailbox.getByName(peer).registeredDocument();
             },
           });
         }
@@ -488,11 +545,7 @@ interface PeerBindings extends Pick<
   Bindings,
   "DID_DOCUMENTS" | "NAME_STATE_VIEWS"
 > {
-  readonly MAILBOX: {
-    readonly getByName: (did: string) => {
-      readonly registeredDocument: () => Promise<string | undefined>;
-    };
-  };
+  readonly MAILBOX: LookupDocumentMailbox;
   readonly ISSUER?: {
     readonly getByName: (name: string) => DirectoryLookup;
   };
@@ -506,9 +559,17 @@ interface DocumentBindings extends Omit<PeerBindings, "ISSUER"> {
 
 export const documentsLayer = (
   env: DocumentBindings,
-  directoryOnly = false
+  directoryOnly = false,
+  observation?: LookupDispatchObservation
 ) => {
   const documents = configuredDocuments(env);
+
+  const mailbox =
+    observation === undefined
+      ? env.MAILBOX
+      : observeCandidateMailbox(env.MAILBOX, observation.candidate, (reach) => {
+          recordCandidateReach(observation.trace, reach);
+        }).port;
 
   return documentResolver(
     Effect.fn("DidResolver.lookup")(function* lookup(did) {
@@ -531,7 +592,7 @@ export const documentsLayer = (
             ? Promise.resolve(
                 env.ISSUER?.getByName(issuerInstance).directoryDocument(did)
               )
-            : env.MAILBOX.getByName(did).registeredDocument(),
+            : mailbox.getByName(did).registeredDocument(),
       });
 
       if (registered === undefined) {
@@ -543,7 +604,7 @@ export const documentsLayer = (
       )(registered).pipe(Effect.mapError(() => failure("AuthRequired", 401)));
 
       if (gate === "backfill") {
-        yield* backfillSigner(env, registered, did);
+        yield* backfillSigner(env, registered, did, observation);
       }
 
       return document;

@@ -1,4 +1,9 @@
 {
+  "headers": {
+    "correlation": "x-ratking-lookup-correlation",
+    "kind": "x-ratking-lookup-kind"
+  },
+  "kinds": ["freshProbe", "fixedFixture"],
   "publicKey": {
     "kty": "EC",
     "crv": "P-256",

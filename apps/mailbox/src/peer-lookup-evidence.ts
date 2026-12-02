@@ -16,7 +16,7 @@ const ServiceDid = Schema.String.check(Schema.isPattern(/^did:web:\S+$/u));
 export const PeerLookupArm = Schema.Struct({
   correlationId: CorrelationId,
   expiresAt: Schema.Int,
-  issuerCommit: Schema.String,
+  issuerCommit: Schema.String.check(Schema.isPattern(/^[a-f0-9]{40}$/u)),
   serviceDid: ServiceDid,
 });
 
@@ -45,7 +45,12 @@ export const peerLookupArmBytes = ({
     ])}`
   );
 
-const Kind = Schema.Literals(["freshProbe", "fixedFixture"]);
+export const peerLookupHeaders = {
+  correlation: "x-ratking-lookup-correlation",
+  kind: "x-ratking-lookup-kind",
+} as const;
+
+export const PeerLookupKind = Schema.Literals(["freshProbe", "fixedFixture"]);
 
 const Attempt = Schema.Literals(["none", "attempted"]);
 
@@ -63,9 +68,28 @@ const BootstrapMemo = Schema.Literals([
   "memoInfinite",
 ]);
 
-export const PeerLookupClaim = Schema.Struct({
+export const PeerLookupTag = Schema.Struct({
   correlationId: CorrelationId,
-  kind: Kind,
+  kind: PeerLookupKind,
+});
+
+export const lookupTag = (headers: Headers) => {
+  const correlationId = headers.get(peerLookupHeaders.correlation);
+
+  if (correlationId === null) {
+    return null;
+  }
+
+  return (
+    Schema.decodeUnknownOption(PeerLookupTag)({
+      correlationId,
+      kind: headers.get(peerLookupHeaders.kind),
+    }).valueOrUndefined ?? null
+  );
+};
+
+export const PeerLookupClaim = Schema.Struct({
+  ...PeerLookupTag.fields,
   serviceDid: ServiceDid,
 });
 
@@ -74,6 +98,7 @@ export type PeerLookupClaimValue = typeof PeerLookupClaim.Type;
 export interface PeerLookupPermit extends PeerLookupClaimValue {
   readonly expiresAt: number;
   readonly issuerCommit: string;
+  readonly reservedAt: number;
 }
 
 export const PeerLookupReceipt = Schema.Struct({
@@ -84,7 +109,7 @@ export const PeerLookupReceipt = Schema.Struct({
   did: Schema.String,
   dispatch: Attempt,
   issuerCommit: Schema.String,
-  kind: Kind,
+  kind: PeerLookupKind,
   wake: Attempt,
 });
 
@@ -94,15 +119,22 @@ export type ReceiptDraft = Omit<PeerLookupReceiptValue, "issuerCommit">;
 
 export interface LookupTrace {
   bootstrapMemo: PeerLookupReceiptValue["bootstrapMemo"];
-  decision: PeerLookupReceiptValue["decision"] | "issuerPositive";
+  decision:
+    | PeerLookupReceiptValue["decision"]
+    | "issuerPositive"
+    | "unobserved";
   dispatch: PeerLookupReceiptValue["dispatch"];
+  otherDispatch: PeerLookupReceiptValue["dispatch"];
+  registeredCalls: number;
   wake: PeerLookupReceiptValue["wake"];
 }
 
 export const newLookupTrace = (): LookupTrace => ({
   bootstrapMemo: null,
-  decision: "unavailable",
+  decision: "unobserved",
   dispatch: "none",
+  otherDispatch: "none",
+  registeredCalls: 0,
   wake: "none",
 });
 
@@ -111,6 +143,8 @@ export const WindowFault = Schema.Literals([
   "capacity",
   "writeUnacknowledged",
   "issuerPositive",
+  "unobservedBranch",
+  "commitMismatch",
 ]);
 
 export type WindowFaultValue = typeof WindowFault.Type;
@@ -118,6 +152,7 @@ export type WindowFaultValue = typeof WindowFault.Type;
 export interface PeerLookupWindow {
   readonly correlationId: string;
   readonly dispatch: LookupTrace["dispatch"] | null;
+  readonly outstanding: readonly PeerLookupPermit["kind"][];
   readonly reason: WindowFaultValue | null;
   readonly rows: readonly PeerLookupReceiptValue[];
   readonly state: "pending" | "invalid" | "inconclusive" | "complete";
@@ -125,18 +160,29 @@ export interface PeerLookupWindow {
 
 export const receiptAckMillis = 2000;
 
+export const maxArmMillis = 30 * 60 * 1000;
+
+export type ReceiptFault = Extract<
+  WindowFaultValue,
+  "issuerPositive" | "writeUnacknowledged" | "unobservedBranch"
+>;
+
 export interface LookupEvidenceWriter {
+  readonly reservePeerLookup: (
+    claim: PeerLookupClaimValue,
+    workerCommit: string
+  ) => Promise<PeerLookupPermit | null>;
   readonly stagePeerLookupReceipt: (
     permit: PeerLookupPermit,
     row: ReceiptDraft
   ) => Promise<boolean>;
   readonly confirmPeerLookupReceipt: (
-    permit: PeerLookupPermit,
-    completedAt: number
-  ) => Promise<void>;
+    permit: PeerLookupPermit
+  ) => Promise<boolean>;
+  readonly sealPeerLookupReceipt: (permit: PeerLookupPermit) => Promise<void>;
   readonly invalidatePeerLookupWindow: (
     permit: PeerLookupPermit,
-    reason: "issuerPositive" | "writeUnacknowledged",
+    reason: ReceiptFault,
     dispatch: LookupTrace["dispatch"]
   ) => Promise<void>;
 }
@@ -152,44 +198,69 @@ const evidenceCall = <A>(run: () => Promise<A>) =>
 export const finishLookupEvidence = Effect.fn("Issuer.finishLookupEvidence")(
   function* finishLookupEvidence(
     writer: () => LookupEvidenceWriter,
-    permit: PeerLookupPermit,
+    claim: PeerLookupClaimValue,
+    workerCommit: string,
     did: string,
     trace: LookupTrace
   ) {
-    const invalidate = (reason: "issuerPositive" | "writeUnacknowledged") =>
-      evidenceCall(() =>
-        writer().invalidatePeerLookupWindow(permit, reason, trace.dispatch)
-      ).pipe(Effect.ignore);
+    const completedAt = yield* Clock.currentTimeMillis;
 
-    if (trace.decision === "issuerPositive") {
+    const permit = yield* evidenceCall(() =>
+      writer().reservePeerLookup(claim, workerCommit)
+    ).pipe(Effect.catchCause(() => Effect.succeed(null)));
+
+    if (permit === null) {
+      return;
+    }
+
+    const dispatch =
+      trace.otherDispatch === "attempted" ? "attempted" : trace.dispatch;
+
+    const invalidate = (reason: ReceiptFault) =>
+      evidenceCall(() =>
+        writer().invalidatePeerLookupWindow(permit, reason, dispatch)
+      ).pipe(Effect.ignoreCause);
+
+    const { bootstrapMemo, decision, registeredCalls, wake } = trace;
+
+    if (decision === "unobserved" || registeredCalls !== 1) {
+      yield* invalidate("unobservedBranch");
+
+      return;
+    }
+
+    if (decision === "issuerPositive") {
       yield* invalidate("issuerPositive");
 
       return;
     }
 
-    const completedAt = yield* Clock.currentTimeMillis;
-
     const row: ReceiptDraft = {
-      ...trace,
+      bootstrapMemo,
       completedAt,
       correlationId: permit.correlationId,
-      decision: trace.decision,
+      decision,
       did,
+      dispatch,
       kind: permit.kind,
+      wake,
     };
 
-    const staged = yield* evidenceCall(() =>
+    const confirmed = yield* evidenceCall(() =>
       writer().stagePeerLookupReceipt(permit, row)
     ).pipe(
-      Effect.catch(() =>
-        invalidate("writeUnacknowledged").pipe(Effect.as(false))
-      )
+      Effect.flatMap((staged) =>
+        staged
+          ? evidenceCall(() => writer().confirmPeerLookupReceipt(permit))
+          : Effect.succeed(false)
+      ),
+      Effect.catchCause(() => Effect.succeed(false))
     );
 
-    if (staged) {
-      yield* evidenceCall(() =>
-        writer().confirmPeerLookupReceipt(permit, completedAt)
-      ).pipe(Effect.ignore);
-    }
+    yield* confirmed
+      ? evidenceCall(() => writer().sealPeerLookupReceipt(permit)).pipe(
+          Effect.ignoreCause
+        )
+      : invalidate("writeUnacknowledged");
   }
 );

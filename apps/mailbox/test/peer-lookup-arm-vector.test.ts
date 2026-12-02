@@ -8,7 +8,10 @@ import { expect } from "vitest";
 import { base64url, unbase64url } from "../src/auth.ts";
 import {
   SignedPeerLookupArm,
+  lookupTag,
   peerLookupArmBytes,
+  peerLookupHeaders,
+  PeerLookupKind,
 } from "../src/peer-lookup-evidence.ts";
 import vector from "./fixtures/peer-lookup-arm-v1.json" with { type: "json" };
 
@@ -31,6 +34,20 @@ it.effect(
       );
 
       const bytes = peerLookupArmBytes(signed);
+
+      expect(peerLookupHeaders).toEqual(vector.headers);
+      expect(PeerLookupKind.literals).toEqual(vector.kinds);
+
+      for (const kind of vector.kinds) {
+        const { correlationId } = signed.grant;
+
+        const headers = new Headers({
+          [vector.headers.correlation]: correlationId,
+          [vector.headers.kind]: kind,
+        });
+
+        expect(lookupTag(headers)).toEqual({ correlationId, kind });
+      }
 
       expect(base64url(bytes)).toBe(vector.signingBytes);
       expect(yield* verify(key, bytes, unbase64url(signed.signature))).toBe(

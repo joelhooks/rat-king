@@ -27,7 +27,14 @@ import type {
   NameStateValue,
   TicketValue,
 } from "./name-state.ts";
-import { peerLookupTransactions } from "./peer-lookup-store.ts";
+import type {
+  PeerLookupClaimValue,
+  PeerLookupPermit,
+} from "./peer-lookup-evidence.ts";
+import {
+  peerLookupTransactions,
+  reservePeerLookup,
+} from "./peer-lookup-store.ts";
 import type { Sql } from "./sqlite.ts";
 import { storageOperation } from "./store.ts";
 import type { RetirementValue } from "./store.ts";
@@ -138,6 +145,12 @@ export class IssuerStore extends Context.Service<
       },
       XrpcFailure
     >;
+    readonly reserveLookup: (
+      claim: PeerLookupClaimValue,
+      workerCommit: string,
+      issuerCommit: string,
+      now: number
+    ) => Effect.Effect<PeerLookupPermit | null, XrpcFailure>;
     readonly transaction: <A>(
       operation: (tx: IssuerTransaction) => A
     ) => Effect.Effect<A, XrpcFailure>;
@@ -271,6 +284,9 @@ export const issuerStore = (sql: Sql) => {
   );
   sql.exec(
     "CREATE TABLE IF NOT EXISTS peer_lookup_receipts (correlation_id TEXT NOT NULL, kind TEXT NOT NULL, completed_at INTEGER NOT NULL, receipt TEXT NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0, read_at INTEGER, PRIMARY KEY(correlation_id, kind))"
+  );
+  sql.exec(
+    "CREATE TABLE IF NOT EXISTS peer_lookup_slots (correlation_id TEXT NOT NULL, kind TEXT NOT NULL, reserved_at INTEGER NOT NULL, sealed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(correlation_id,kind))"
   );
   sql.exec("CREATE INDEX IF NOT EXISTS scan_reads_expiry ON scan_reads (at)");
   sql.exec("CREATE INDEX IF NOT EXISTS retired_did ON retired (did)");
@@ -608,6 +624,10 @@ export const issuerStore = (sql: Sql) => {
             retirement: transaction.retiredDid(did),
           };
         }),
+      reserveLookup: (claim, workerCommit, issuerCommit, now) =>
+        storageOperation(() =>
+          reservePeerLookup(sql, claim, workerCommit, issuerCommit, now)
+        ),
       transaction: (operation) =>
         storageOperation(() => sql.transaction(() => operation(transaction))),
     })
