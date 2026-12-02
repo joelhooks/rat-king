@@ -40,6 +40,10 @@ it("renders an opt-in user timer for Pacific daylight hours without off-slot cat
   expect(service.started).toBe(false);
 
   expect(renderUnit(service)).toContain(
+    'ExecStartPre=":/usr/bin/test" -r "/srv/example/source tree/stacks/nest/backup-format.py"\n'
+  );
+
+  expect(renderUnit(service)).toContain(
     'ExecStart=":/opt/example/bin/node" "/srv/example/source tree/stacks/nest/cli.ts" restore-drill-weekly "/srv/example/receipts.jsonl"\n'
   );
 
@@ -103,15 +107,18 @@ it.effect.prop(
           return Effect.die("expected a standard command");
         }
 
-        const [script, settings, file, , lock] = Schema.decodeUnknownSync(
-          Schema.Tuple([
-            Schema.String,
-            Schema.String,
-            Schema.String,
-            Schema.Literal("--backup-lock"),
-            Schema.String,
-          ])
-        )(command.args);
+        const [script, settings, file, , snapshotSupport, , lock] =
+          Schema.decodeUnknownSync(
+            Schema.Tuple([
+              Schema.String,
+              Schema.String,
+              Schema.String,
+              Schema.Literal("--snapshot-format"),
+              Schema.String,
+              Schema.Literal("--backup-lock"),
+              Schema.String,
+            ])
+          )(command.args);
 
         expect(command.command).toBe("python3");
 
@@ -125,9 +132,40 @@ it.effect.prop(
           .spawn(
             ChildProcess.make("python3", [
               "-c",
-              "import json, pathlib, runpy, sys; m=runpy.run_path(sys.argv[1]); c=m['worker_command'](json.loads(sys.argv[2]),'example.service',pathlib.Path('/scratch/example')); assert c[:2]==['systemd-run','--user'] and all(f in c for f in ('PrivateNetwork=yes','PrivateUsers=yes','ProtectControlGroups=private')); sys.exit(42)",
+              String.raw`
+import json, pathlib, runpy, shutil, sys, tempfile
+source, settings, support = sys.argv[1:]
+with tempfile.TemporaryDirectory() as directory:
+    root = pathlib.Path(directory)
+    isolated = root/'restore-drill.py'
+    shutil.copyfile(source, isolated)
+    helper = root/'provided.py'
+    helper.write_text(pathlib.Path(support).read_text() + '\n\ndef snapshot_manifest(source):\n    raise RuntimeError("PROVIDED_HELPER_REACHED")\n')
+    main = runpy.run_path(str(isolated))['main']
+    drill = main.__globals__
+    command = drill['worker_command'](json.loads(settings), 'example.service', root)
+    assert command[:2] == ['systemd-run', '--user']
+    assert all(flag in command for flag in ('PrivateNetwork=yes','PrivateUsers=yes','ProtectControlGroups=private'))
+    assert command[-3:] == [str(isolated), 'worker', str(root)]
+    assert pathlib.Path(support) == pathlib.Path(source).with_name('backup-format.py')
+    drill['orchestrate'] = lambda config, receipt, backup_lock: drill['restore_archive'](root, root)
+    sys.argv = [str(isolated), settings, str(root/'receipt.jsonl'), '--snapshot-format', str(helper), '--backup-lock', str(root/'backup.lock')]
+    try:
+        main()
+    except RuntimeError as error:
+        assert str(error) == 'PROVIDED_HELPER_REACHED'
+    else:
+        raise AssertionError('restore did not use provided helper')
+    drill['SNAPSHOT'] = None
+    drill['worker'] = lambda config, worker_root: None
+    (root/'config.json').write_text(settings)
+    sys.argv = command[-3:]
+    assert main() == 0 and drill['SNAPSHOT'] is None
+sys.exit(42)
+`,
               script,
               settings,
+              snapshotSupport,
             ])
           )
           .pipe(

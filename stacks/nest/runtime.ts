@@ -109,7 +109,8 @@ const restoreBeforeGate = Effect.fn("Nest.restoreBeforeGate")(
     action: Action,
     stage: string,
     shell: Pick<typeof HostShell.Service, "exec">,
-    dataRoot: string
+    dataRoot: string,
+    home: string
   ) {
     if (action !== "restore-snapshot") {
       return yield* Effect.void;
@@ -124,7 +125,8 @@ const restoreBeforeGate = Effect.fn("Nest.restoreBeforeGate")(
     return yield* restoreSnapshot(
       shell,
       dataRoot,
-      yield* Config.String("RAT_KING_BACKUP_ROOT")
+      yield* Config.String("RAT_KING_BACKUP_ROOT"),
+      home
     );
   }
 );
@@ -457,7 +459,7 @@ export const run = (
         yield* Config.String("RAT_KING_LIVE_NODE")
       );
 
-      yield* restoreBeforeGate(action, stage, shell, host.dataRoot);
+      yield* restoreBeforeGate(action, stage, shell, host.dataRoot, host.home);
 
       const sidecar = yield* Config.Boolean("RAT_KING_CLAUDE_SIDECAR").pipe(
         Config.withDefault(false)
