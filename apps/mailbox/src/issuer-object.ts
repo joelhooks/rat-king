@@ -4,6 +4,7 @@ import { DurableObject } from "cloudflare:workers";
 import { Clock, Effect, Option, Schema } from "effect";
 
 import type { Bindings } from "./bindings.ts";
+import { bundle } from "./bundle.ts";
 import { backfillDocumentJson } from "./directory-backfill.ts";
 import {
   BOOTSTRAP_TTL_MILLIS,
@@ -13,6 +14,7 @@ import {
 import { nameDid, PreservedDocument } from "./issuer-policy.ts";
 import { routeIssuer } from "./issuer-runtime.ts";
 import { IssuerStore, issuerStore } from "./issuer-store.ts";
+import type { IssuerTransaction, RetiredName } from "./issuer-store.ts";
 import { issuerConfig } from "./issuer.ts";
 import {
   directoryMode,
@@ -22,6 +24,13 @@ import {
 import { applySeedBatch } from "./name-state-seed.ts";
 import { NameState } from "./name-state.ts";
 import { drainTickets } from "./name-tickets.ts";
+import type {
+  LookupTrace,
+  PeerLookupArmValue,
+  PeerLookupClaimValue,
+  PeerLookupPermit,
+  ReceiptDraft,
+} from "./peer-lookup-evidence.ts";
 
 export { issuerInstance } from "./issuer-policy.ts";
 
@@ -117,7 +126,88 @@ export class Issuer extends DurableObject<Bindings> {
     );
   }
 
-  directoryPeerState(did: string, configured?: string) {
+  private peerLookupOperation<A>(
+    operation: (tx: IssuerTransaction["peerLookup"], now: number) => A
+  ) {
+    return Effect.gen(function* peerLookupOperation() {
+      const now = yield* Clock.currentTimeMillis;
+      const store = yield* IssuerStore;
+
+      return yield* store.transaction((tx) => operation(tx.peerLookup, now));
+    }).pipe(Effect.provide(this.store));
+  }
+
+  armPeerLookup(arm: PeerLookupArmValue, caller: string) {
+    if (
+      !didAllowlist(this.env.OPERATOR_DIDS).includes(caller) ||
+      arm.issuerCommit !== bundle.commit
+    ) {
+      return Promise.resolve(false);
+    }
+
+    return Effect.runPromise(
+      this.peerLookupOperation((tx, now) => tx.arm(arm, now))
+    );
+  }
+
+  readPeerLookup(correlationId: string, close: boolean, caller: string) {
+    if (!didAllowlist(this.env.OPERATOR_DIDS).includes(caller)) {
+      return Promise.resolve(null);
+    }
+
+    return Effect.runPromise(
+      this.peerLookupOperation((tx, now) => tx.read(correlationId, close, now))
+    );
+  }
+
+  stagePeerLookupReceipt(permit: PeerLookupPermit, row: ReceiptDraft) {
+    if (permit.issuerCommit !== bundle.commit) {
+      return Promise.resolve(false);
+    }
+
+    return Effect.runPromise(
+      this.peerLookupOperation((tx, now) => tx.stage(permit, row, now))
+    );
+  }
+
+  confirmPeerLookupReceipt(permit: PeerLookupPermit, completedAt: number) {
+    if (permit.issuerCommit !== bundle.commit) {
+      return Promise.resolve();
+    }
+
+    return Effect.runPromise(
+      this.peerLookupOperation((tx, now) => {
+        tx.confirm(permit, completedAt, now);
+      })
+    );
+  }
+
+  invalidatePeerLookupWindow(
+    permit: PeerLookupPermit,
+    reason: "issuerPositive" | "writeUnacknowledged",
+    dispatch: LookupTrace["dispatch"]
+  ) {
+    if (permit.issuerCommit !== bundle.commit) {
+      return Promise.resolve();
+    }
+
+    return Effect.runPromise(
+      this.peerLookupOperation((tx) => {
+        tx.invalidate(permit, reason, dispatch);
+      })
+    );
+  }
+
+  directoryPeerState(
+    did: string,
+    configured?: string,
+    claim?: PeerLookupClaimValue
+  ): Promise<{
+    readonly directory: string;
+    readonly document: string | undefined;
+    readonly permit?: PeerLookupPermit;
+    readonly retirement: RetiredName | undefined;
+  }> {
     const mode = this.configuredDirectoryMode(configured);
 
     return Effect.runPromise(
@@ -148,7 +238,17 @@ export class Issuer extends DurableObject<Bindings> {
             ? ("degraded" as const)
             : mode;
 
-        return { directory, document, retirement };
+        if (claim === undefined) {
+          return { directory, document, retirement };
+        }
+
+        const permit = yield* this.peerLookupOperation((tx, checkedAt) =>
+          tx.permit(claim, bundle.commit, checkedAt)
+        ).pipe(Effect.orElseSucceed(() => null));
+
+        return permit === undefined || permit === null
+          ? { directory, document, retirement }
+          : { directory, document, permit, retirement };
       }).pipe(Effect.provide(this.store))
     );
   }

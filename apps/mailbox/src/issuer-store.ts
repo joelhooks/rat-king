@@ -27,6 +27,7 @@ import type {
   NameStateValue,
   TicketValue,
 } from "./name-state.ts";
+import { peerLookupTransactions } from "./peer-lookup-store.ts";
 import type { Sql } from "./sqlite.ts";
 import { storageOperation } from "./store.ts";
 import type { RetirementValue } from "./store.ts";
@@ -53,6 +54,7 @@ export interface RoleEntry {
 }
 
 export interface IssuerTransaction {
+  readonly peerLookup: ReturnType<typeof peerLookupTransactions>;
   readonly spendScanReads: (
     caller: string,
     now: number,
@@ -264,6 +266,12 @@ export const issuerStore = (sql: Sql) => {
   sql.exec(
     "CREATE TABLE IF NOT EXISTS scan_reads (caller TEXT NOT NULL, at INTEGER NOT NULL, reads INTEGER NOT NULL, PRIMARY KEY(caller, at))"
   );
+  sql.exec(
+    "CREATE TABLE IF NOT EXISTS peer_lookup_windows (correlation_id TEXT PRIMARY KEY, service_did TEXT NOT NULL, expires_at INTEGER NOT NULL, issuer_commit TEXT NOT NULL, closed_at INTEGER, fault TEXT, fault_dispatch TEXT)"
+  );
+  sql.exec(
+    "CREATE TABLE IF NOT EXISTS peer_lookup_receipts (correlation_id TEXT NOT NULL, kind TEXT NOT NULL, completed_at INTEGER NOT NULL, receipt TEXT NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0, read_at INTEGER, PRIMARY KEY(correlation_id, kind))"
+  );
   sql.exec("CREATE INDEX IF NOT EXISTS scan_reads_expiry ON scan_reads (at)");
   sql.exec("CREATE INDEX IF NOT EXISTS retired_did ON retired (did)");
 
@@ -464,6 +472,7 @@ export const issuerStore = (sql: Sql) => {
         ),
         (row) => Schema.decodeUnknownSync(ParentRow)(row).parent.name
       ).at(0),
+    peerLookup: peerLookupTransactions(sql),
     projectedRetirements: (after, limit) =>
       Array.from(
         sql.exec(

@@ -1,0 +1,40 @@
+import { it } from "@effect/vitest";
+/* oxlint-disable typescript/promise-function-async -- Lazy WebCrypto adapter for Effect. */
+import { verify } from "@rat-king/envelope/envelope";
+import { cryptoOperation } from "@rat-king/envelope/webcrypto";
+import { Effect, Schema } from "effect";
+import { expect } from "vitest";
+
+import { base64url, unbase64url } from "../src/auth.ts";
+import {
+  SignedPeerLookupArm,
+  peerLookupArmBytes,
+} from "../src/peer-lookup-evidence.ts";
+import vector from "./fixtures/peer-lookup-arm-v1.json" with { type: "json" };
+
+it.effect(
+  "the v1 arm serializer and verifier accept the pinned cross-language vector",
+  () =>
+    Effect.gen(function* armVector() {
+      const signed = yield* Schema.decodeEffect(SignedPeerLookupArm)(
+        vector.signed
+      );
+
+      const key = yield* cryptoOperation(() =>
+        crypto.subtle.importKey(
+          "jwk",
+          vector.publicKey,
+          { name: "ECDSA", namedCurve: "P-256" },
+          false,
+          ["verify"]
+        )
+      );
+
+      const bytes = peerLookupArmBytes(signed);
+
+      expect(base64url(bytes)).toBe(vector.signingBytes);
+      expect(yield* verify(key, bytes, unbase64url(signed.signature))).toBe(
+        true
+      );
+    })
+);
