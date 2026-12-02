@@ -313,6 +313,24 @@ it.effect.prop(
 
       expect(yield* arm("correlation-window-cap", 0)).toBe("capacity");
       const retainedId = idAt(retained);
+      const discardId = idAt((retained + 2) % 128);
+
+      expect(
+        yield* store.transaction(({ peerLookup }) =>
+          peerLookup.discard(discardId, false)
+        )
+      ).toBe("unread");
+      expect(
+        yield* store.transaction(({ peerLookup }) =>
+          peerLookup.discard(discardId, true)
+        )
+      ).toBe("discarded");
+      expect(yield* arm(discardId, 0)).toBe("installed");
+
+      for (const kind of kinds) {
+        expect(yield* write(discardId, kind, 0)).toBe(true);
+      }
+
       const openedAt = lifetime + retention - 1;
       expect(yield* arm("correlation-stage-cap", openedAt)).toBe("installed");
       expect(
@@ -348,7 +366,104 @@ it.effect.prop(
 
       expect(previous).toBeNull();
     }).pipe(Effect.scoped),
-  { arbitrary: { runs: 3 } }
+  { arbitrary: { runs: 100 }, timeout: 60_000 }
+);
+
+it.effect(
+  "a closed and read window prunes at the close cutoff before the conflict check",
+  () =>
+    Effect.gen(function* closedRetention() {
+      const { sql } = yield* testStoreFor(serviceDid);
+      const store = yield* IssuerStore.pipe(Effect.provide(issuerStore(sql)));
+
+      const arm = (now: number) =>
+        store.transaction(({ peerLookup }) =>
+          peerLookup.arm(armDraft(initialId, now), now)
+        );
+
+      expect(yield* arm(0)).toBe("installed");
+
+      const permit = yield* store.reserveLookup(
+        claim(initialId, "freshProbe"),
+        issuerCommit,
+        issuerCommit,
+        0
+      );
+
+      if (permit === null) {
+        return yield* Effect.die("Expected a live reservation");
+      }
+
+      const closed = yield* store.transaction(({ peerLookup }) => {
+        expect(peerLookup.stage(permit, draft(permit), 0)).toBe(true);
+
+        return peerLookup.read(initialId, true, 1);
+      });
+
+      expect(closed?.rows).toHaveLength(1);
+      expect(yield* arm(retention)).toBe("conflict");
+      expect(yield* arm(retention + 1)).toBe("installed");
+      expect(
+        yield* store.transaction(({ peerLookup }) =>
+          peerLookup.read(initialId, false, retention + 1)
+        )
+      ).toMatchObject({ outstanding: [], rows: [], state: "pending" });
+
+      return yield* Effect.void;
+    }).pipe(Effect.scoped)
+);
+
+it.effect(
+  "a discarded permit cannot stage or invalidate its replacement in the same Issuer tick",
+  () =>
+    Effect.gen(function* staleDiscardPermit() {
+      const { sql } = yield* testStoreFor(serviceDid);
+      const store = yield* IssuerStore.pipe(Effect.provide(issuerStore(sql)));
+
+      const reserve = () =>
+        store.reserveLookup(
+          claim(initialId, "freshProbe"),
+          issuerCommit,
+          issuerCommit,
+          0
+        );
+
+      const arm = () =>
+        store.transaction(({ peerLookup }) =>
+          peerLookup.arm(armDraft(initialId), 0)
+        );
+
+      expect(yield* arm()).toBe("installed");
+
+      const stale = yield* reserve();
+
+      if (stale === null) {
+        return yield* Effect.die("Expected a live stale reservation");
+      }
+
+      expect(
+        yield* store.transaction(({ peerLookup }) =>
+          peerLookup.discard(initialId, true)
+        )
+      ).toBe("discarded");
+      expect(yield* arm()).toBe("installed");
+      expect(yield* reserve()).not.toBeNull();
+
+      const window = yield* store.transaction(({ peerLookup }) => {
+        expect(peerLookup.stage(stale, draft(stale), 0)).toBe(false);
+        peerLookup.invalidate(stale, "writeUnacknowledged", null);
+
+        return peerLookup.read(initialId, false, 0);
+      });
+
+      expect(window).toMatchObject({
+        outstanding: ["freshProbe"],
+        rows: [],
+        state: "pending",
+      });
+
+      return yield* Effect.void;
+    }).pipe(Effect.scoped)
 );
 
 it.effect(

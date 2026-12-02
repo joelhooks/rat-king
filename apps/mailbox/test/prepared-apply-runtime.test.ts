@@ -577,6 +577,7 @@ it.effect.each(["set", "unset", "drift"] as const)(
         ...fixtureConfig,
         runtime: {
           ...fixtureConfig.runtime,
+          RAT_KING_COMMIT: "b".repeat(40),
           RAT_KING_NAME_STATE_VIEWS: "projected",
         },
       };
@@ -660,6 +661,10 @@ it.effect.each(["set", "unset", "drift"] as const)(
                 Schema.fromJsonString(StageConfig)
               )(yield* fs.readFileString(file));
 
+              expect(payload.runtime.RAT_KING_COMMIT).toMatch(
+                /^[a-f0-9]{40}$/u
+              );
+              expect(payload.runtime.RAT_KING_COMMIT).toBe(sha);
               expect(payload.runtime.RAT_KING_NAME_STATE_VIEWS).toBe(
                 "projected"
               );

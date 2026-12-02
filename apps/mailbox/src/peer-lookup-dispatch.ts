@@ -1,12 +1,7 @@
-/* oxlint-disable typescript/promise-function-async -- Candidate Durable Object RPC adapters. */
-import { Context, Effect } from "effect";
+/* oxlint-disable typescript/promise-function-async, anti-slop/no-reflect-get, anti-slop/no-runtime-typeof, anti-slop/no-object-parameters, anti-slop/no-unknown-returns -- A transparent Proxy must forward the runtime's native and dynamically exposed DO binding members with their original receiver. */
+import { Effect } from "effect";
 
 import type { LookupTrace } from "./peer-lookup-evidence.ts";
-
-export const LookupWakeAttempt = Context.Reference<Effect.Effect<void>>(
-  "Mailbox/LookupWakeAttempt",
-  { defaultValue: () => Effect.void }
-);
 
 export interface LookupDocumentCell {
   readonly registeredDocument: () => Promise<string | undefined>;
@@ -17,7 +12,10 @@ export interface LookupDocumentCell {
 }
 
 export interface LookupDocumentMailbox {
-  readonly getByName: (did: string) => LookupDocumentCell;
+  readonly getByName: (
+    did: string,
+    options?: DurableObjectNamespaceGetDurableObjectOptions
+  ) => LookupDocumentCell;
 }
 
 export interface LookupReach {
@@ -25,8 +23,31 @@ export interface LookupReach {
   readonly wake: LookupTrace["wake"];
 }
 
-export const observeCandidateMailbox = (
-  mailboxes: LookupDocumentMailbox,
+const bindingMember = (target: object, key: PropertyKey): unknown => {
+  const value: unknown = Reflect.get(target, key, target);
+
+  if (typeof value === "function") {
+    const bound: unknown = value.bind(target);
+
+    return bound;
+  }
+
+  return value;
+};
+
+export const withMailboxBinding = <
+  E extends { readonly MAILBOX: LookupDocumentMailbox },
+>(
+  env: E,
+  binding: () => E["MAILBOX"]
+): E =>
+  new Proxy(env, {
+    get: (target, key) =>
+      key === "MAILBOX" ? binding() : bindingMember(target, key),
+  });
+
+export const observeCandidateMailbox = <M extends LookupDocumentMailbox>(
+  mailboxes: M,
   candidate: string,
   onReach?: (reach: LookupReach) => void
 ) => {
@@ -41,40 +62,36 @@ export const observeCandidateMailbox = (
     }
   };
 
-  const port = {
-    getByName: (did: string) => {
-      if (did !== candidate) {
-        return mailboxes.getByName(did);
+  const port = new Proxy(mailboxes, {
+    get: (target, key) => {
+      if (key !== "getByName") {
+        return bindingMember(target, key);
       }
 
-      dispatch = "attempted";
-      onReach?.(reach());
-      const cell = mailboxes.getByName(did);
+      return (...args: Parameters<LookupDocumentMailbox["getByName"]>) => {
+        const [did] = args;
 
-      return {
-        registeredDocument: () =>
+        if (did !== candidate) {
+          return target.getByName(...args);
+        }
+
+        dispatch = "attempted";
+        onReach?.(reach());
+        const cell = target.getByName(...args);
+
+        const registeredDocument = () =>
           Effect.runPromise(
             Effect.gen(function* readCandidate() {
               if (cell.observedRegisteredDocument === undefined) {
-                attemptedWake("attempted");
-
                 return yield* Effect.promise(() => cell.registeredDocument());
               }
 
               const result = yield* Effect.promise(
                 () =>
                   cell.observedRegisteredDocument?.() ?? Promise.resolve(null)
-              ).pipe(
-                Effect.tapCause(() =>
-                  Effect.sync(() => {
-                    attemptedWake("attempted");
-                  })
-                )
               );
 
               if (result === null) {
-                attemptedWake("attempted");
-
                 return yield* Effect.promise(() => cell.registeredDocument());
               }
 
@@ -82,10 +99,20 @@ export const observeCandidateMailbox = (
 
               return result.document;
             })
-          ),
+          );
+
+        return new Proxy(cell, {
+          get: (stub, method) => {
+            if (method === "registeredDocument") {
+              return registeredDocument;
+            }
+
+            return bindingMember(stub, method);
+          },
+        });
       };
     },
-  };
+  });
 
   return { port, reach };
 };

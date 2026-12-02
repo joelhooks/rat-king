@@ -33,11 +33,12 @@ const WindowRow = Schema.Struct({
 
 type StoredWindow = typeof WindowRow.Type;
 
-const SlotRow = Schema.Struct({ reservedAt: Schema.Int, sealed: Schema.Int });
+const Reservation = Schema.Struct({ reservationId: Schema.Int });
 
 const SlotStatus = Schema.Struct({
-  ...SlotRow.fields,
   kind: PeerLookupReceipt.fields.kind,
+  reservedAt: Schema.Int,
+  sealed: Schema.Int,
 });
 
 const ReceiptRow = Schema.Struct({
@@ -60,12 +61,14 @@ const windowAt = (sql: Sql, correlationId: string) => {
 
 const slotAt = (sql: Sql, claim: PeerLookupClaimValue) => {
   const [row] = sql.exec(
-    "SELECT reserved_at AS reservedAt, sealed FROM peer_lookup_slots WHERE correlation_id=? AND kind=?",
+    "SELECT reservation_id AS reservationId FROM peer_lookup_slots WHERE correlation_id=? AND kind=?",
     claim.correlationId,
     claim.kind
   );
 
-  return row === undefined ? undefined : Schema.decodeUnknownSync(SlotRow)(row);
+  return row === undefined
+    ? undefined
+    : Schema.decodeUnknownSync(Reservation)(row);
 };
 
 const matchingArm = (
@@ -84,7 +87,7 @@ const current = (sql: Sql, permit: PeerLookupPermit, now: number) => {
     window.fault === null &&
     now < window.expiresAt &&
     matchingArm(window, permit) &&
-    slotAt(sql, permit)?.reservedAt === permit.reservedAt
+    slotAt(sql, permit)?.reservationId === permit.reservationId
   );
 };
 
@@ -209,8 +212,8 @@ export const reservePeerLookup = (
       return null;
     }
 
-    sql.exec(
-      "INSERT INTO peer_lookup_slots (correlation_id, kind, reserved_at) VALUES (?,?,?)",
+    const [reserved] = sql.exec(
+      "INSERT INTO peer_lookup_slots (correlation_id, kind, reserved_at) VALUES (?,?,?) RETURNING reservation_id AS reservationId",
       claim.correlationId,
       claim.kind,
       now
@@ -220,6 +223,8 @@ export const reservePeerLookup = (
       ...claim,
       expiresAt: window.expiresAt,
       issuerCommit,
+      reservationId:
+        Schema.decodeUnknownSync(Reservation)(reserved).reservationId,
       reservedAt: now,
     };
   });
@@ -245,11 +250,11 @@ export const peerLookupTransactions = (sql: Sql) => ({
       return "expiry";
     }
 
+    prune(sql, now);
+
     if (windowAt(sql, arm.correlationId) !== undefined) {
       return "conflict";
     }
-
-    prune(sql, now);
 
     const [count] = sql.exec(
       "SELECT COUNT(*) AS total FROM peer_lookup_windows"
@@ -282,12 +287,55 @@ export const peerLookupTransactions = (sql: Sql) => ({
 
     return row !== undefined;
   },
+  discard: (correlationId: string, force: boolean) => {
+    const [window] = sql.exec(
+      "SELECT read_at FROM peer_lookup_windows WHERE correlation_id=?",
+      correlationId
+    );
+
+    if (window === undefined) {
+      return "missing";
+    }
+
+    if (!force) {
+      const { read_at: readAt } = Schema.decodeUnknownSync(
+        Schema.Struct({ read_at: Schema.NullOr(Schema.Int) })
+      )(window);
+
+      const [unread] = sql.exec(
+        "SELECT 1 FROM peer_lookup_receipts WHERE correlation_id=? AND read_at IS NULL LIMIT 1",
+        correlationId
+      );
+
+      if (readAt === null || unread !== undefined) {
+        return "unread";
+      }
+    }
+
+    sql.exec(
+      "DELETE FROM peer_lookup_receipts WHERE correlation_id=?",
+      correlationId
+    );
+    sql.exec(
+      "DELETE FROM peer_lookup_slots WHERE correlation_id=?",
+      correlationId
+    );
+    sql.exec(
+      "DELETE FROM peer_lookup_windows WHERE correlation_id=?",
+      correlationId
+    );
+
+    return "discarded";
+  },
   invalidate: (
     permit: PeerLookupPermit,
     reason: WindowFaultValue,
     dispatch: LookupTrace["dispatch"] | null
   ) => {
-    if (matchingArm(windowAt(sql, permit.correlationId), permit)) {
+    if (
+      matchingArm(windowAt(sql, permit.correlationId), permit) &&
+      slotAt(sql, permit)?.reservationId === permit.reservationId
+    ) {
       setFault(sql, permit.correlationId, reason, dispatch);
     }
   },
@@ -334,6 +382,11 @@ export const peerLookupTransactions = (sql: Sql) => ({
       setFault(sql, correlationId, "writeUnacknowledged", null);
     }
 
+    sql.exec(
+      "UPDATE peer_lookup_windows SET read_at=? WHERE correlation_id=? AND read_at IS NULL",
+      now,
+      correlationId
+    );
     sql.exec(
       "UPDATE peer_lookup_receipts SET read_at=? WHERE correlation_id=? AND read_at IS NULL",
       now,

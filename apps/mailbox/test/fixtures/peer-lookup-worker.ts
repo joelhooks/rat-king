@@ -18,6 +18,8 @@ import { issuerInstance } from "../../src/issuer-policy.ts";
 import {
   armPeerLookupNsid,
   closePeerLookupNsid,
+  discardPeerLookupNsid,
+  PeerLookupReceipt,
   peerLookupArmBytes,
   readPeerLookupNsid,
   receiptAckMillis,
@@ -57,6 +59,10 @@ const memoCandidate = "did:web:bootstrap-memo.example.invalid";
 const raced = "did:web:race.example.invalid";
 
 const issuerDispatch = "did:web:issuer-dispatch.example.invalid";
+
+const workerDispatch = "did:web:worker-dispatch.example.invalid";
+
+const missingReach = "did:web:missing-reach.example.invalid";
 
 const unavailable = "did:web:unavailable.example.invalid";
 
@@ -150,6 +156,18 @@ export class Issuer extends LiveIssuer {
       : super.directoryDocument(did);
   }
 
+  override directoryPeerState(
+    did: string,
+    configured?: string,
+    observeDispatch = false
+  ) {
+    return super.directoryPeerState(
+      did,
+      configured,
+      did !== missingReach && observeDispatch
+    );
+  }
+
   corruptLookupWindow(correlationId: string) {
     this.ctx.storage.sql.exec(
       "UPDATE peer_lookup_windows SET fault='synthetic-corruption' WHERE correlation_id=?",
@@ -157,22 +175,14 @@ export class Issuer extends LiveIssuer {
     );
   }
 
-  protected override readPeerForLookup(
-    input: Parameters<LiveIssuer["readPeerForLookup"]>[0]
-  ) {
-    const read = super.readPeerForLookup(input);
+  protected override readPeerForLookup(did: string, refreshCutover: boolean) {
+    const read = super.readPeerForLookup(did, refreshCutover);
 
     return Effect.gen({ self: this }, function* readPeerFixture() {
-      if (input.did === issuerDispatch) {
-        yield* Effect.promise(() =>
-          input.mailbox.getByName(input.did).registeredDocument()
-        );
-      }
-
       const state = yield* read;
 
-      if (input.did === raced) {
-        const next = yield* candidateDocument(input.did).pipe(Effect.orDie);
+      if (did === raced) {
+        const next = yield* candidateDocument(did).pipe(Effect.orDie);
         yield* Effect.promise(() =>
           this.cacheDirectoryDocument(JSON.stringify(next))
         );
@@ -180,16 +190,6 @@ export class Issuer extends LiveIssuer {
 
       return state;
     });
-  }
-
-  protected override backfillSignerDocument(
-    input: Parameters<LiveIssuer["backfillSignerDocument"]>[0]
-  ) {
-    const backfill = super.backfillSignerDocument(input);
-
-    return Effect.promise(() =>
-      input.mailbox.getByName(input.did).registeredDocument()
-    ).pipe(Effect.andThen(backfill));
   }
 }
 
@@ -206,18 +206,7 @@ const Body = Schema.Struct({
   error: Schema.optionalKey(Schema.String),
   outstanding: Schema.optionalKey(Schema.Array(Schema.String)),
   reason: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  rows: Schema.optionalKey(
-    Schema.Array(
-      Schema.Struct({
-        bootstrapMemo: Schema.NullOr(Schema.String),
-        decision: Schema.String,
-        did: Schema.String,
-        dispatch: Schema.String,
-        issuerCommit: Schema.String,
-        wake: Schema.String,
-      })
-    )
-  ),
+  rows: Schema.optionalKey(Schema.Array(PeerLookupReceipt)),
   state: Schema.optionalKey(Schema.String),
 });
 
@@ -270,6 +259,7 @@ export default {
           readonly bootstrap?: boolean;
           readonly noContext?: boolean;
           readonly hideService?: boolean;
+          readonly isolatedIssuer?: boolean;
         } = {}
       ) {
         const caller = options.caller ?? operator;
@@ -336,6 +326,20 @@ export default {
             serviceDid,
             issuerDispatch,
           ]),
+          ISSUER:
+            options.isolatedIssuer === true
+              ? new Proxy(env.ISSUER, {
+                  get: (_target, field) => {
+                    if (field === "getByName") {
+                      return (name: string) => env.ISSUER.getByName(name);
+                    }
+
+                    throw new Error(
+                      `Unexpected Issuer namespace field: ${String(field)}`
+                    );
+                  },
+                })
+              : env.ISSUER,
           MAILBOX: mailboxes,
         };
 
@@ -421,7 +425,14 @@ export default {
         });
 
         const body = yield* responseBody(result.response.clone());
-        const wire = yield* Effect.promise(() => result.response.text());
+        const bytes = yield* Effect.promise(() => result.response.bytes());
+
+        const wire = JSON.stringify([
+          result.response.status,
+          [...result.response.headers],
+          [...bytes],
+        ]);
+
         yield* check(
           result.response.status === 404 &&
             body.error === "NotRegistered" &&
@@ -464,6 +475,7 @@ export default {
           bootstrap: true,
           caller: service,
           correlation: bootstrapId,
+          isolatedIssuer: true,
           kind: "fixedFixture",
           query: new URLSearchParams({ did: memoCandidate }),
         });
@@ -473,7 +485,8 @@ export default {
         yield* check(
           prime.response.status === 200 &&
             bypass.response.status === 200 &&
-            freshRow?.bootstrapMemo === "freshFetch" &&
+            freshRow?.decision === "bootstrapBypass" &&
+            freshRow.bootstrapMemo === "freshFetch" &&
             freshRow.wake === "attempted" &&
             calls.join(",") === [bootstrap, memoCandidate].join(",") &&
             bypassRow?.decision === "bootstrapBypass" &&
@@ -602,11 +615,19 @@ export default {
         yield* fixed.flush;
         const complete = yield* read(id);
         yield* check(
+          fresh.wire === baseline.wire && fixed.wire === baseline.wire,
+          "Armed status, headers and body bytes must match the unarmed response"
+        );
+        yield* check(
           complete.state === "complete" &&
             complete.rows?.length === 2 &&
+            complete.rows[0]?.kind === "fixedFixture" &&
+            complete.rows[1]?.kind === "freshProbe" &&
             complete.rows.every(
               (row) =>
                 row.did === absent &&
+                row.correlationId === id &&
+                row.completedAt > 0 &&
                 row.decision === "issuerNegative" &&
                 row.dispatch === "none" &&
                 row.wake === "none" &&
@@ -630,7 +651,77 @@ export default {
         );
       });
 
+      const discardControls = Effect.gen(function* discardControls() {
+        const id = uuidV4Unsafe();
+        yield* arm(id);
+
+        const duplicate = yield* call(Peer.Method.nsid, {
+          caller: service,
+          correlation: id,
+          query: new URLSearchParams([
+            ["did", absent],
+            ["did", workerDispatch],
+          ]),
+        });
+
+        yield* check(
+          (yield* responseBody(duplicate.response)).error ===
+            "DuplicatePeerLookupDid" && duplicate.pending.length === 0,
+          "Duplicate tagged DID parameters are a named refusal without a receipt"
+        );
+
+        const evidence = yield* negative(absent, id);
+        yield* evidence.flush;
+
+        const discard = (
+          correlationId: string,
+          force = false,
+          caller = operator
+        ) =>
+          call(discardPeerLookupNsid, {
+            caller,
+            input: { correlationId, force },
+          });
+
+        const unauthorized = yield* discard(id, true, service);
+        const unread = yield* discard(id);
+
+        yield* check(
+          unauthorized.response.status === 403 &&
+            unread.response.status === 409 &&
+            (yield* responseBody(unread.response)).error === "PeerLookupUnread",
+          "Discard refuses non-operators and unread evidence by default"
+        );
+
+        yield* check(
+          (yield* read(id)).rows?.length === 1,
+          "Refused discard preserved the receipt"
+        );
+
+        const afterRead = yield* discard(id);
+        const forceId = uuidV4Unsafe();
+        yield* arm(forceId);
+        const forced = yield* discard(forceId, true);
+
+        yield* check(
+          afterRead.response.status === 204 &&
+            forced.response.status === 204 &&
+            (yield* read(id)).error === "NotFound" &&
+            (yield* read(forceId)).error === "NotFound",
+          "Read evidence and explicitly forced unread windows both disappear"
+        );
+      });
+
       const failureControls = Effect.gen(function* failureControls() {
+        const missingId = uuidV4Unsafe();
+        yield* arm(missingId);
+        const missing = yield* negative(missingReach, missingId);
+        yield* missing.flush;
+        yield* check(
+          (yield* read(missingId)).reason === "unobservedBranch",
+          "A valid negative with missing Issuer binding observations cannot complete"
+        );
+
         for (const did of [rejected, delayed]) {
           const faultId = uuidV4Unsafe();
           yield* arm(faultId);
@@ -751,6 +842,7 @@ export default {
           [cached, "cachedDocument", 200, "none"],
           [unavailable, "unavailable", 503, "none"],
           [issuerDispatch, "issuerNegative", 404, "attempted"],
+          [workerDispatch, "issuerNegative", 404, "attempted"],
         ] as const) {
           const id = uuidV4Unsafe();
           yield* arm(id);
@@ -855,6 +947,7 @@ export default {
       yield* bootstrapControl;
       yield* backfillControl;
       yield* signedControls;
+      yield* discardControls;
       yield* armControls;
       yield* failureControls;
       yield* branchControls;

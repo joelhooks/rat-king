@@ -7,6 +7,8 @@ export const readPeerLookupNsid = "admin.getPeerLookupReceipts";
 
 export const closePeerLookupNsid = "admin.closePeerLookupReceipts";
 
+export const discardPeerLookupNsid = "admin.discardPeerLookupReceipts";
+
 export const CorrelationId = Schema.String.check(
   Schema.isPattern(/^[A-Za-z0-9_-]{16,128}$/u)
 );
@@ -98,6 +100,7 @@ export type PeerLookupClaimValue = typeof PeerLookupClaim.Type;
 export interface PeerLookupPermit extends PeerLookupClaimValue {
   readonly expiresAt: number;
   readonly issuerCommit: string;
+  readonly reservationId: number;
   readonly reservedAt: number;
 }
 
@@ -125,6 +128,7 @@ export interface LookupTrace {
     | "unobserved";
   dispatch: PeerLookupReceiptValue["dispatch"];
   otherDispatch: PeerLookupReceiptValue["dispatch"];
+  reachMissing: boolean;
   registeredCalls: number;
   wake: PeerLookupReceiptValue["wake"];
 }
@@ -134,6 +138,7 @@ export const newLookupTrace = (): LookupTrace => ({
   decision: "unobserved",
   dispatch: "none",
   otherDispatch: "none",
+  reachMissing: false,
   registeredCalls: 0,
   wake: "none",
 });
@@ -223,7 +228,11 @@ export const finishLookupEvidence = Effect.fn("Issuer.finishLookupEvidence")(
 
     const { bootstrapMemo, decision, registeredCalls, wake } = trace;
 
-    if (decision === "unobserved" || registeredCalls !== 1) {
+    if (
+      trace.reachMissing ||
+      decision === "unobserved" ||
+      registeredCalls !== 1
+    ) {
       yield* invalidate("unobservedBranch");
 
       return;

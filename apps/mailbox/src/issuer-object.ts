@@ -1,4 +1,6 @@
 /* oxlint-disable promise/prefer-await-to-callbacks, typescript/promise-function-async -- Durable Object RPC methods return the Effect runtime promise directly. */
+import { AsyncLocalStorage } from "node:async_hooks";
+
 import type { Request as XrpcRequest } from "@rat-king/lexicon/transport";
 import { DurableObject } from "cloudflare:workers";
 import { Clock, Effect, Option, Schema } from "effect";
@@ -24,11 +26,11 @@ import {
 import { applySeedBatch } from "./name-state-seed.ts";
 import { NameState } from "./name-state.ts";
 import { drainTickets } from "./name-tickets.ts";
-import { observeCandidateMailbox } from "./peer-lookup-dispatch.ts";
-import type {
-  LookupDocumentMailbox,
-  LookupReach,
+import {
+  observeCandidateMailbox,
+  withMailboxBinding,
 } from "./peer-lookup-dispatch.ts";
+import type { LookupReach } from "./peer-lookup-dispatch.ts";
 import type {
   LookupTrace,
   PeerLookupArmValue,
@@ -43,8 +45,16 @@ export { issuerInstance } from "./issuer-policy.ts";
 export class Issuer extends DurableObject<Bindings> {
   private readonly store;
   private bootstrapFreshUntil = 0;
+  private readonly lookupMailbox: AsyncLocalStorage<Bindings["MAILBOX"]>;
+
   constructor(ctx: DurableObjectState, env: Bindings) {
-    super(ctx, env);
+    const lookupMailbox = new AsyncLocalStorage<Bindings["MAILBOX"]>();
+
+    super(
+      ctx,
+      withMailboxBinding(env, () => lookupMailbox.getStore() ?? env.MAILBOX)
+    );
+    this.lookupMailbox = lookupMailbox;
     this.store = issuerStore({
       exec: (query: string, ...values: readonly (string | number)[]) =>
         ctx.storage.sql.exec(query, ...values),
@@ -77,42 +87,31 @@ export class Issuer extends DurableObject<Bindings> {
     );
   }
 
-  protected backfillSignerDocument({
-    did,
-    json,
-    write,
-  }: {
-    did: string;
-    json: string;
-    write: boolean;
-    mailbox: LookupDocumentMailbox;
-  }) {
-    return backfillDocumentJson(json, write, did).pipe(
-      Effect.provide(this.store)
-    );
-  }
-
   backfillDirectoryDocument(json: string, write: boolean, did: string) {
     return Effect.runPromise(
-      this.backfillSignerDocument({
-        did,
-        json,
-        mailbox: this.env.MAILBOX,
-        write,
-      })
+      backfillDocumentJson(json, write, did).pipe(Effect.provide(this.store))
     );
   }
 
-  observeSignerBackfill(json: string, did: string) {
+  protected observeLookup<A>(did: string, use: () => Promise<A>) {
     const observed = observeCandidateMailbox(this.env.MAILBOX, did);
 
+    return this.lookupMailbox.run(observed.port, () =>
+      Effect.runPromise(
+        Effect.promise(use).pipe(
+          Effect.map((value) => ({ reach: observed.reach(), value }))
+        )
+      )
+    );
+  }
+
+  observeSignerBackfill(json: string, did: string, candidate = did) {
     return Effect.runPromise(
-      this.backfillSignerDocument({
-        did,
-        json,
-        mailbox: observed.port,
-        write: true,
-      }).pipe(Effect.map((outcome) => ({ outcome, reach: observed.reach() })))
+      Effect.promise(() =>
+        this.observeLookup(candidate, () =>
+          this.backfillDirectoryDocument(json, true, did)
+        )
+      ).pipe(Effect.map(({ reach, value }) => ({ outcome: value, reach })))
     );
   }
 
@@ -186,6 +185,16 @@ export class Issuer extends DurableObject<Bindings> {
 
     return Effect.runPromise(
       this.peerLookupOperation((tx, now) => tx.arm(arm, now))
+    );
+  }
+
+  discardPeerLookup(correlationId: string, force: boolean, caller: string) {
+    if (!didAllowlist(this.env.OPERATOR_DIDS).includes(caller)) {
+      return Promise.resolve("forbidden" as const);
+    }
+
+    return Effect.runPromise(
+      this.peerLookupOperation((tx) => tx.discard(correlationId, force))
     );
   }
 
@@ -272,14 +281,7 @@ export class Issuer extends DurableObject<Bindings> {
     );
   }
 
-  protected readPeerForLookup({
-    did,
-    refreshCutover,
-  }: {
-    did: string;
-    refreshCutover: boolean;
-    mailbox: LookupDocumentMailbox;
-  }) {
+  protected readPeerForLookup(did: string, refreshCutover: boolean) {
     return IssuerStore.use((store) => store.readPeer(did, refreshCutover)).pipe(
       Effect.provide(this.store)
     );
@@ -295,6 +297,18 @@ export class Issuer extends DurableObject<Bindings> {
     readonly document: string | undefined;
     readonly retirement: RetiredName | undefined;
   }> {
+    const read = () => this.readDirectoryPeerState(did, configured);
+
+    return observeDispatch
+      ? Effect.runPromise(
+          Effect.promise(() => this.observeLookup(did, read)).pipe(
+            Effect.map(({ reach, value }) => ({ ...value, reach }))
+          )
+        )
+      : read();
+  }
+
+  private readDirectoryPeerState(did: string, configured?: string) {
     const mode = this.configuredDirectoryMode(configured);
 
     return Effect.runPromise(
@@ -304,16 +318,9 @@ export class Issuer extends DurableObject<Bindings> {
         const refreshCutover =
           mode === "bootstrap" && now >= this.bootstrapFreshUntil;
 
-        const observed = observeDispatch
-          ? observeCandidateMailbox(this.env.MAILBOX, did)
-          : undefined;
-
         const { cutover, document, retirement } = yield* this.readPeerForLookup(
-          {
-            did,
-            mailbox: observed?.port ?? this.env.MAILBOX,
-            refreshCutover,
-          }
+          did,
+          refreshCutover
         );
 
         if (
@@ -331,9 +338,7 @@ export class Issuer extends DurableObject<Bindings> {
             ? ("degraded" as const)
             : mode;
 
-        return observed === undefined
-          ? { directory, document, retirement }
-          : { directory, document, reach: observed.reach(), retirement };
+        return { directory, document, retirement };
       }).pipe(Effect.provide(this.store))
     );
   }

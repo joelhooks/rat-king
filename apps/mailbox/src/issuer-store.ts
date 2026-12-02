@@ -280,13 +280,13 @@ export const issuerStore = (sql: Sql) => {
     "CREATE TABLE IF NOT EXISTS scan_reads (caller TEXT NOT NULL, at INTEGER NOT NULL, reads INTEGER NOT NULL, PRIMARY KEY(caller, at))"
   );
   sql.exec(
-    "CREATE TABLE IF NOT EXISTS peer_lookup_windows (correlation_id TEXT PRIMARY KEY, service_did TEXT NOT NULL, expires_at INTEGER NOT NULL, issuer_commit TEXT NOT NULL, closed_at INTEGER, fault TEXT, fault_dispatch TEXT)"
+    "CREATE TABLE IF NOT EXISTS peer_lookup_windows (correlation_id TEXT PRIMARY KEY, service_did TEXT NOT NULL, expires_at INTEGER NOT NULL, issuer_commit TEXT NOT NULL, closed_at INTEGER, read_at INTEGER, fault TEXT, fault_dispatch TEXT)"
   );
   sql.exec(
     "CREATE TABLE IF NOT EXISTS peer_lookup_receipts (correlation_id TEXT NOT NULL, kind TEXT NOT NULL, completed_at INTEGER NOT NULL, receipt TEXT NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0, read_at INTEGER, PRIMARY KEY(correlation_id, kind))"
   );
   sql.exec(
-    "CREATE TABLE IF NOT EXISTS peer_lookup_slots (correlation_id TEXT NOT NULL, kind TEXT NOT NULL, reserved_at INTEGER NOT NULL, sealed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(correlation_id,kind))"
+    "CREATE TABLE IF NOT EXISTS peer_lookup_slots (reservation_id INTEGER PRIMARY KEY AUTOINCREMENT, correlation_id TEXT NOT NULL, kind TEXT NOT NULL, reserved_at INTEGER NOT NULL, sealed INTEGER NOT NULL DEFAULT 0, UNIQUE(correlation_id,kind))"
   );
   sql.exec("CREATE INDEX IF NOT EXISTS scan_reads_expiry ON scan_reads (at)");
   sql.exec("CREATE INDEX IF NOT EXISTS retired_did ON retired (did)");

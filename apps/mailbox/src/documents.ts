@@ -9,10 +9,7 @@ import { bundledDocuments } from "./bundled-documents.ts";
 import { failure } from "./failure.ts";
 import { issuerInstance } from "./issuer-policy.ts";
 import { directoryMode } from "./list-names.ts";
-import {
-  observeCandidateMailbox,
-  recordCandidateReach,
-} from "./peer-lookup-dispatch.ts";
+import { recordCandidateReach } from "./peer-lookup-dispatch.ts";
 import type {
   LookupDispatchObservation,
   LookupDocumentMailbox,
@@ -103,7 +100,8 @@ interface DirectoryLookup {
 interface SignerDirectory extends DirectoryLookup {
   readonly observeSignerBackfill?: (
     json: string,
-    did: string
+    did: string,
+    candidate: string
   ) => Promise<{
     readonly outcome: string;
     readonly reach: LookupReach;
@@ -361,34 +359,46 @@ const backfillSigner = Effect.fn("DidResolver.backfillSigner")(
         memo.backfillRetryAt.set(did, at);
       });
 
-    const observed =
-      observation?.candidate === did ? observation.trace : undefined;
+    const backfill =
+      observation === undefined
+        ? issuerCall(() =>
+            namespace
+              .getByName(issuerInstance)
+              .backfillDirectoryDocument(json, true, did)
+          )
+        : Effect.gen(function* observedBackfill() {
+            const singleton = yield* Effect.try({
+              catch: () => failure("MailboxUnavailable", 503),
+              try: () => namespace.getByName(issuerInstance),
+            });
 
-    const backfill = Effect.gen(function* issueBackfill() {
-      const singleton = yield* Effect.try({
-        catch: () => failure("MailboxUnavailable", 503),
-        try: () => namespace.getByName(issuerInstance),
-      });
+            if (singleton.observeSignerBackfill === undefined) {
+              observation.trace.reachMissing = true;
 
-      if (
-        observed === undefined ||
-        singleton.observeSignerBackfill === undefined
-      ) {
-        return yield* issuerCall(() =>
-          singleton.backfillDirectoryDocument(json, true, did)
-        );
-      }
+              return yield* issuerCall(() =>
+                singleton.backfillDirectoryDocument(json, true, did)
+              );
+            }
 
-      const result = yield* issuerCall(
-        () =>
-          singleton.observeSignerBackfill?.(json, did) ??
-          Promise.reject(failure("MailboxUnavailable", 503))
-      );
+            const result = yield* issuerCall(
+              () =>
+                singleton.observeSignerBackfill?.(
+                  json,
+                  did,
+                  observation.candidate
+                ) ?? Promise.reject(failure("MailboxUnavailable", 503))
+            );
 
-      recordCandidateReach(observed, result.reach);
+            recordCandidateReach(observation.trace, result.reach);
 
-      return result.outcome;
-    });
+            return result.outcome;
+          }).pipe(
+            Effect.tapError(() =>
+              Effect.sync(() => {
+                observation.trace.reachMissing = true;
+              })
+            )
+          );
 
     yield* backfill.pipe(
       Effect.tap(() => retryAt(Number.POSITIVE_INFINITY)),
@@ -429,27 +439,14 @@ const requireRegistration = Effect.fn("Directory.requireRegistration")(
     const memo = memoOf(namespace);
 
     if (yield* cachedBootstrap(memo, directory, env.NAME_STATE_VIEWS, trace)) {
-      if (trace !== undefined) {
-        trace.decision = "bootstrapBypass";
-      }
-
-      return yield* Effect.void;
+      return "bootstrapBypass" as const;
     }
 
     if (!(yield* registeredDid(memo, directory, peer))) {
-      if (trace !== undefined) {
-        trace.decision = "issuerNegative";
-        trace.dispatch = "none";
-      }
-
       return yield* failure("NotRegistered", 404);
     }
 
-    if (trace !== undefined) {
-      trace.decision = "issuerPositive";
-    }
-
-    return yield* Effect.void;
+    return "issuerPositive" as const;
   }
 );
 
@@ -484,13 +481,6 @@ export const peerDocument = (
   const configured = configuredDocuments(env);
   const isConfigured = configured.some((candidate) => candidate.id === did);
 
-  const mailbox =
-    trace === undefined
-      ? env.MAILBOX
-      : observeCandidateMailbox(env.MAILBOX, did, (reach) => {
-          recordCandidateReach(trace, reach);
-        }).port;
-
   return lookupPeerDocument(
     {
       configured,
@@ -517,11 +507,24 @@ export const peerDocument = (
             return cached;
           }
 
-          if (trace !== undefined) {
-            trace.decision = "unavailable";
-          }
+          const registration = requireRegistration(env, peer, trace);
 
-          yield* requireRegistration(env, peer, trace);
+          const decision = yield* trace === undefined
+            ? registration
+            : registration.pipe(
+                Effect.tapError((error) =>
+                  Effect.sync(() => {
+                    trace.decision =
+                      error.error === "NotRegistered"
+                        ? "issuerNegative"
+                        : "unavailable";
+                  })
+                )
+              );
+
+          if (trace !== undefined) {
+            trace.decision = decision;
+          }
 
           return yield* Effect.tryPromise({
             catch: () => failure("MailboxUnavailable", 503),
@@ -530,7 +533,7 @@ export const peerDocument = (
                 trace.dispatch = "attempted";
               }
 
-              return mailbox.getByName(peer).registeredDocument();
+              return env.MAILBOX.getByName(peer).registeredDocument();
             },
           });
         }
@@ -564,13 +567,6 @@ export const documentsLayer = (
 ) => {
   const documents = configuredDocuments(env);
 
-  const mailbox =
-    observation === undefined
-      ? env.MAILBOX
-      : observeCandidateMailbox(env.MAILBOX, observation.candidate, (reach) => {
-          recordCandidateReach(observation.trace, reach);
-        }).port;
-
   return documentResolver(
     Effect.fn("DidResolver.lookup")(function* lookup(did) {
       if (!did.startsWith("did:web:")) {
@@ -592,7 +588,7 @@ export const documentsLayer = (
             ? Promise.resolve(
                 env.ISSUER?.getByName(issuerInstance).directoryDocument(did)
               )
-            : mailbox.getByName(did).registeredDocument(),
+            : env.MAILBOX.getByName(did).registeredDocument(),
       });
 
       if (registered === undefined) {

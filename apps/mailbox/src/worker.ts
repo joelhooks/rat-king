@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+
 import { EnvelopeFailure } from "@rat-king/envelope/failure";
 import { openPlaintext } from "@rat-king/envelope/signed";
 import * as DirectoryDocuments from "@rat-king/lexicon/admin.getDirectoryDocuments";
@@ -98,8 +100,9 @@ import { seedNameStateNsid } from "./name-state-seed.ts";
 import { NameState, Ticket, TicketReply } from "./name-state.ts";
 import { mailboxCall } from "./name-tickets.ts";
 import {
-  LookupWakeAttempt,
+  observeCandidateMailbox,
   recordCandidateReach,
+  withMailboxBinding,
 } from "./peer-lookup-dispatch.ts";
 import type { LookupDispatchObservation } from "./peer-lookup-dispatch.ts";
 import {
@@ -212,15 +215,18 @@ const MessagePosition = Schema.Struct({
 });
 
 const armTraffic = Effect.fn("Traffic.arm")(function* arm(
-  ctx: DurableObjectState
+  ctx: DurableObjectState,
+  lookupWake: AsyncLocalStorage<() => void>
 ) {
   const now = yield* Clock.currentTimeMillis;
   const alarm = yield* Effect.promise(() => ctx.storage.getAlarm());
 
   if (alarm === null || alarm > now + 1000) {
-    const recordWakeAttempt = yield* LookupWakeAttempt;
-    yield* recordWakeAttempt;
-    yield* Effect.promise(() => ctx.storage.setAlarm(now + 1000));
+    yield* Effect.promise(() => {
+      lookupWake.getStore()?.();
+
+      return ctx.storage.setAlarm(now + 1000);
+    });
   }
 });
 
@@ -252,6 +258,8 @@ export class Mailbox extends DurableObject<Bindings> {
   private readonly store;
   private readonly sql;
   private readonly feedSockets;
+  private readonly lookupWake = new AsyncLocalStorage<() => void>();
+
   constructor(ctx: DurableObjectState, env: Bindings) {
     super(ctx, env);
     const recipient = ctx.id.name;
@@ -311,7 +319,7 @@ export class Mailbox extends DurableObject<Bindings> {
           ctx.waitUntil(Effect.runPromise(this.flushNameState()));
         }
       },
-      armTraffic(this.ctx),
+      armTraffic(this.ctx, this.lookupWake),
       env.DELEGATION === "true",
       {
         transaction: (operation, staged) =>
@@ -999,14 +1007,15 @@ export class Mailbox extends DurableObject<Bindings> {
   observedRegisteredDocument() {
     let wake: LookupTrace["wake"] = "none";
 
-    const observe = Effect.sync(() => {
+    const observe = () => {
       wake = "attempted";
-    });
+    };
 
-    return Effect.runPromise(
-      this.readRegisteredDocument().pipe(
-        Effect.provideService(LookupWakeAttempt, observe),
-        Effect.map((document) => ({ document, wake }))
+    return this.lookupWake.run(observe, () =>
+      Effect.runPromise(
+        this.readRegisteredDocument().pipe(
+          Effect.map((document) => ({ document, wake }))
+        )
       )
     );
   }
@@ -1976,6 +1985,11 @@ interface RequestScope extends FailureScope {
   };
 }
 
+const decodePeerParams = (url: URL) =>
+  Peer.decodeParams([...url.searchParams.entries()]).pipe(
+    Effect.mapError(() => failure("InvalidRequest"))
+  );
+
 const peerResponse = Effect.fn("Mailbox.peerResponse")(function* peerResponse(
   request: Request,
   url: URL,
@@ -1991,9 +2005,10 @@ const peerResponse = Effect.fn("Mailbox.peerResponse")(function* peerResponse(
     return yield* Effect.fail(failure("InvalidRequest"));
   }
 
-  const params = yield* Peer.decodeParams([...url.searchParams.entries()]).pipe(
-    Effect.mapError(() => failure("InvalidRequest"))
-  );
+  const params =
+    tagged === undefined
+      ? yield* decodePeerParams(url)
+      : { did: tagged.observation.candidate };
 
   const directory = env.ISSUER;
   const trace = tagged?.observation.trace;
@@ -2026,8 +2041,12 @@ const peerResponse = Effect.fn("Mailbox.peerResponse")(function* peerResponse(
               );
         });
 
-  if (trace !== undefined && "reach" in state && state.reach !== undefined) {
-    recordCandidateReach(trace, state.reach);
+  if (trace !== undefined) {
+    if ("reach" in state && state.reach !== undefined) {
+      recordCandidateReach(trace, state.reach);
+    } else {
+      trace.reachMissing = true;
+    }
   }
 
   const document = yield* peerDocument(
@@ -2051,26 +2070,61 @@ const peerResponse = Effect.fn("Mailbox.peerResponse")(function* peerResponse(
   return Response.json(yield* Schema.encodeEffect(Peer.Output)(output));
 });
 
-const taggedPeerLookup = (
-  request: Request,
-  url: URL,
-  context?: Pick<ExecutionContext, "waitUntil">
-) => {
-  const tag =
-    context !== undefined &&
-    url.pathname === Peer.Method.path &&
-    request.method === "GET"
-      ? lookupTag(request.headers)
-      : null;
+interface TaggedPeerLookup {
+  readonly observation: LookupDispatchObservation;
+  readonly tag: typeof PeerLookupTag.Type;
+}
 
-  const candidate = url.searchParams.get("did");
+const taggedPeerLookup = Effect.fn("Mailbox.taggedPeerLookup")(
+  function* taggedPeerLookup(
+    request: Request,
+    url: URL,
+    context?: Pick<ExecutionContext, "waitUntil">
+  ) {
+    if (
+      context === undefined ||
+      url.pathname !== Peer.Method.path ||
+      request.method !== "GET"
+    ) {
+      return Option.none<TaggedPeerLookup>();
+    }
 
-  return tag === null || candidate === null
-    ? undefined
-    : {
-        observation: { candidate, trace: newLookupTrace() },
+    const tag = lookupTag(request.headers);
+
+    if (tag === null) {
+      return Option.none<TaggedPeerLookup>();
+    }
+
+    if (url.searchParams.getAll("did").length > 1) {
+      return yield* failure("DuplicatePeerLookupDid", 400);
+    }
+
+    const decoded = yield* Effect.option(decodePeerParams(url));
+
+    return decoded.pipe(
+      Option.map(({ did }) => ({
+        observation: { candidate: did, trace: newLookupTrace() },
         tag,
-      };
+      }))
+    );
+  }
+);
+
+const lookupBindings = (
+  env: Bindings,
+  tagged: TaggedPeerLookup | undefined
+) => {
+  if (tagged === undefined) {
+    return env;
+  }
+
+  const { candidate, trace } = tagged.observation;
+
+  const observed = observeCandidateMailbox(env.MAILBOX, candidate, (reach) => {
+    recordCandidateReach(trace, reach);
+  });
+
+  return withMailboxBinding(env, () => observed.port);
 };
 
 const xrpcDocuments = (
@@ -2084,12 +2138,18 @@ const xrpcDocuments = (
 
 const handleRequest = (
   request: Request,
-  env: Bindings,
+  bindings: Bindings,
   scope: RequestScope,
   context?: Pick<ExecutionContext, "waitUntil">
 ) =>
   Effect.gen(function* handle() {
     const url = new URL(request.url);
+
+    const tagged = Option.getOrUndefined(
+      yield* taggedPeerLookup(request, url, context)
+    );
+
+    const env = lookupBindings(bindings, tagged);
 
     if (url.pathname === "/.well-known/rat-king/version") {
       return Response.json(bundle);
@@ -2122,7 +2182,6 @@ const handleRequest = (
     }
 
     const evidenceAdmin = isLookupEvidenceAdmin(nsid);
-    const tagged = taggedPeerLookup(request, url, context);
 
     const documents = yield* xrpcDocuments(env, nsid, tagged?.observation);
 
@@ -2310,7 +2369,7 @@ export const fetchRequest = (
   const nsid = new URL(request.url).pathname.slice("/xrpc/".length);
 
   const scope: RequestScope = {
-    method: knownXrpc(new URL(request.url).pathname, nsid) ? nsid : "unknown",
+    method: methods.has(nsid) || isLookupEvidenceAdmin(nsid) ? nsid : "unknown",
   };
 
   return handleRequest(request, env, scope, context).pipe(

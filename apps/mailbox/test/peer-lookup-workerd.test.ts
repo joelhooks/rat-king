@@ -6,6 +6,8 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { build } from "esbuild";
 import { expect } from "vitest";
 
+import { bindings } from "../src/mailbox-declaration.ts";
+
 const config = `using Workerd = import "/workerd/workerd.capnp";
 
 const config :Workerd.Config = (services = [
@@ -15,7 +17,8 @@ const config :Workerd.Config = (services = [
 
 const worker :Workerd.Worker = (
   modules = [(name = "worker.mjs", esModule = embed "worker.mjs")],
-  compatibilityDate = "2026-10-02",
+  compatibilityDate = ${JSON.stringify(bindings.compatibility_date)},
+  compatibilityFlags = ${JSON.stringify(bindings.compatibility_flags)},
   bindings = [
     (name = "AUTH_TOKENS", durableObjectNamespace = (className = "AuthTokens")),
     (name = "ISSUER", durableObjectNamespace = (className = "Issuer")),
@@ -31,6 +34,12 @@ const worker :Workerd.Worker = (
   durableObjectStorage = (localDisk = "storage"),
 );`;
 
+const mutate = (source: string, point: string, replacement: string) => {
+  expect(source.split(point)).toHaveLength(2);
+
+  return source.replace(point, replacement);
+};
+
 it.effect(
   "signed lookup evidence runs at the real wire and DO boundaries",
   () =>
@@ -38,6 +47,78 @@ it.effect(
       const fs = yield* FileSystem.FileSystem;
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const root = yield* fs.makeTempDirectoryScoped();
+
+      const workerSource = yield* fs.readFileString(
+        "apps/mailbox/src/worker.ts"
+      );
+
+      const probePoint =
+        "return yield* peerResponse(request, url, env, issuer, scope, tagged);";
+
+      const faultedWorker = mutate(
+        workerSource,
+        probePoint,
+        `
+        if (tagged?.observation.candidate === "did:web:worker-dispatch.example.invalid") {
+          env.MAILBOX.getByName(tagged.observation.candidate);
+        }
+        ${probePoint}
+      `
+      );
+
+      const documentsSource = yield* fs.readFileString(
+        "apps/mailbox/src/documents.ts"
+      );
+
+      const memoPoint =
+        "if (yield* cachedBootstrap(memo, directory, env.NAME_STATE_VIEWS, trace))";
+
+      const forcedMemo = mutate(
+        documentsSource,
+        memoPoint,
+        `
+        if (peer === "did:web:bootstrap-memo.example.invalid") {
+          memo.views.set(JSON.stringify(env.NAME_STATE_VIEWS ?? null), Number.MAX_SAFE_INTEGER);
+        }
+        ${memoPoint}
+      `
+      );
+
+      const issuerSource = yield* fs.readFileString(
+        "apps/mailbox/src/issuer-object.ts"
+      );
+
+      const readPoint =
+        "IssuerStore.use((store) => store.readPeer(did, refreshCutover)).pipe(";
+
+      const backfillPoint =
+        "backfillDocumentJson(json, write, did).pipe(Effect.provide(this.store))";
+
+      const faultedRead = mutate(
+        issuerSource,
+        readPoint,
+        `${readPoint}
+        Effect.tap(() => did === "did:web:issuer-dispatch.example.invalid"
+          ? Effect.promise(() => this.env.MAILBOX.getByName(did).registeredDocument())
+          : Effect.void),
+      `
+      );
+
+      const faultedIssuer = mutate(
+        faultedRead,
+        backfillPoint,
+        `${backfillPoint}.pipe(
+        Effect.tap(() => did === "did:web:backfill-reach.example.invalid"
+          ? Effect.promise(() => this.env.MAILBOX.getByName(did).registeredDocument())
+          : Effect.void)
+      )`
+      );
+
+      const controls = new Map([
+        ["/apps/mailbox/src/worker.ts", faultedWorker],
+        ["/apps/mailbox/src/documents.ts", forcedMemo],
+        ["/apps/mailbox/src/issuer-object.ts", faultedIssuer],
+      ]);
 
       yield* Effect.promise(() =>
         build({
@@ -52,6 +133,28 @@ it.effect(
           format: "esm",
           outfile: `${root}/worker.mjs`,
           platform: "browser",
+          plugins: [
+            {
+              name: "real-binding-reach-and-isolated-memo-controls",
+              setup: (builder) => {
+                builder.onLoad(
+                  {
+                    filter:
+                      // oxlint-disable-next-line eslint/require-unicode-regexp -- esbuild passes the filter to Go RE2, which rejects the JavaScript u flag.
+                      /\/apps\/mailbox\/src\/worker\.ts$|\/apps\/mailbox\/src\/documents\.ts$|\/apps\/mailbox\/src\/issuer-object\.ts$/,
+                  },
+                  (args) => ({
+                    contents:
+                      [...controls].find(([suffix]) =>
+                        args.path.endsWith(suffix)
+                      )?.[1] ?? "",
+                    loader: "ts",
+                    resolveDir: args.path.slice(0, args.path.lastIndexOf("/")),
+                  })
+                );
+              },
+            },
+          ],
         })
       );
 

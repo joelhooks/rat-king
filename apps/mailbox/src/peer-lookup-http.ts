@@ -12,6 +12,7 @@ import { mailboxCall } from "./name-tickets.ts";
 import {
   armPeerLookupNsid,
   closePeerLookupNsid,
+  discardPeerLookupNsid,
   CorrelationId,
   maxArmMillis,
   peerLookupArmBytes,
@@ -23,6 +24,7 @@ import type { PeerLookupWindow } from "./peer-lookup-evidence.ts";
 export const isLookupEvidenceAdmin = (nsid: string) =>
   nsid === armPeerLookupNsid ||
   nsid === closePeerLookupNsid ||
+  nsid === discardPeerLookupNsid ||
   nsid === readPeerLookupNsid;
 
 export const peerLookupOperatorDocuments = (env: Bindings) =>
@@ -161,6 +163,49 @@ export const peerLookupAdmin = Effect.fn("Issuer.peerLookupAdmin")(
 
     if (nsid === armPeerLookupNsid) {
       return yield* armLookup(request, caller, hasContext, directory);
+    }
+
+    if (nsid === discardPeerLookupNsid) {
+      const { correlationId, force } = yield* jsonBody(request).pipe(
+        Effect.flatMap(
+          Schema.decodeUnknownEffect(
+            Schema.Struct({
+              correlationId: CorrelationId,
+              force: Schema.optionalKey(Schema.Boolean),
+            })
+          )
+        ),
+        Effect.mapError(() => failure("InvalidRequest"))
+      );
+
+      const result = yield* mailboxCall(() =>
+        singleton().discardPeerLookup(correlationId, force === true, caller)
+      );
+
+      switch (result) {
+        case "discarded": {
+          return new Response(null, {
+            headers: { "cache-control": "no-store" },
+            status: 204,
+          });
+        }
+
+        case "missing": {
+          return yield* failure("NotFound", 404);
+        }
+
+        case "unread": {
+          return yield* failure("PeerLookupUnread", 409);
+        }
+
+        case "forbidden": {
+          return yield* failure("Forbidden", 403);
+        }
+
+        default: {
+          return result satisfies never;
+        }
+      }
     }
 
     const { correlationId } = yield* (
