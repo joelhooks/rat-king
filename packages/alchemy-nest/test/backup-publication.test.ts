@@ -153,6 +153,8 @@ with tempfile.TemporaryDirectory() as tmp:
             raise AssertionError('Failed extraction was swallowed')
         except RuntimeError: pass
         assert {name: tree(data/name) for name in ['celld', 'seaweedfs']} == replaced, 'Rollback lost data'
+        assert not pathlib.Path(local).exists()
+        local, selected = run('snapshot-fetch', program=reader).split()
     run('snapshot-verify', local, program=reader)
     aside = data/run('snapshot-restore', local, program=reader).split()[-1]
     assert {name: tree(data/name) for name in ['celld', 'seaweedfs']} == original, 'Restore differs from the snapshot'

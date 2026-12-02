@@ -122,7 +122,36 @@ it.effect.prop(
           .spawn(
             ChildProcess.make("python3", [
               "-c",
-              "import json, pathlib, runpy, shutil, subprocess, sys, tempfile; m=runpy.run_path(sys.argv[1]); c=m['worker_command'](json.loads(sys.argv[2]),'example.service',pathlib.Path('/scratch/example')); assert c[:2]==['systemd-run','--user'] and all(f in c for f in ('PrivateNetwork=yes','PrivateUsers=yes','ProtectControlGroups=private')); t=tempfile.TemporaryDirectory(); root=pathlib.Path(t.name); isolated=root/'restore-drill.py'; shutil.copyfile(sys.argv[1],isolated); receipt=root/'receipt.jsonl'; result=subprocess.run([sys.executable,str(isolated),'{}',str(receipt),'--snapshot-format',sys.argv[3],'--backup-lock',str(root/'backup.lock')],capture_output=True,text=True); assert result.returncode!=0 and json.loads(receipt.read_text())['status']=='fail', result.stderr; sys.exit(42)",
+              String.raw`
+import json, pathlib, runpy, shutil, sys, tempfile
+source, settings, support = sys.argv[1:]
+with tempfile.TemporaryDirectory() as directory:
+    root = pathlib.Path(directory)
+    isolated = root/'restore-drill.py'
+    shutil.copyfile(source, isolated)
+    helper = root/'provided.py'
+    helper.write_text(pathlib.Path(support).read_text() + '\n\ndef snapshot_manifest(source):\n    raise RuntimeError("PROVIDED_HELPER_REACHED")\n')
+    main = runpy.run_path(str(isolated))['main']
+    drill = main.__globals__
+    command = drill['worker_command'](json.loads(settings), 'example.service', root)
+    assert command[:2] == ['systemd-run', '--user']
+    assert all(flag in command for flag in ('PrivateNetwork=yes','PrivateUsers=yes','ProtectControlGroups=private'))
+    assert command[-3:] == [str(isolated), 'worker', str(root)]
+    drill['orchestrate'] = lambda config, receipt, backup_lock: drill['restore_archive'](root, root)
+    sys.argv = [str(isolated), settings, str(root/'receipt.jsonl'), '--snapshot-format', str(helper), '--backup-lock', str(root/'backup.lock')]
+    try:
+        main()
+    except RuntimeError as error:
+        assert str(error) == 'PROVIDED_HELPER_REACHED'
+    else:
+        raise AssertionError('restore did not use provided helper')
+    drill['SNAPSHOT'] = None
+    drill['worker'] = lambda config, worker_root: None
+    (root/'config.json').write_text(settings)
+    sys.argv = command[-3:]
+    assert main() == 0 and drill['SNAPSHOT'] is None
+sys.exit(42)
+`,
               script,
               settings,
               snapshotSupport,

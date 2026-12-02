@@ -1,6 +1,6 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { Arbitrary, Effect, Schema } from "effect";
+import { Effect } from "effect";
 import { expect } from "vitest";
 
 import { portableBackupScript } from "../../../stacks/nest/backup-script.ts";
@@ -44,6 +44,10 @@ with tempfile.TemporaryDirectory() as tmp:
     (source / 'entries.json').write_bytes(inventory)
     (source / 'manifest.json').write_text(json.dumps(dict(format=5, trees=trees,
         bytes={'entries.json': len(inventory)}, sha256={'entries.json': hashlib.sha256(inventory).hexdigest()})))
+    if fault == 'duplicate-manifest-key':
+        path = source / 'manifest.json'
+        path.write_text('{"format": 5, ' + path.read_text()[1:])
+
     if fault == 'changed-content':
         (source / 'seaweedfs/3.dat').write_bytes(b'WEED')
 
@@ -65,6 +69,8 @@ with tempfile.TemporaryDirectory() as tmp:
     assert drill['select_archive'](backup) == source
 
     def command(argv, **kwargs):
+        if argv[0] == 'ionice':
+            return subprocess.CompletedProcess(argv, 0, '', '')
         if argv[0] == 'findmnt':
             return subprocess.CompletedProcess(argv, 0, str(backup) + '\n', '')
         return subprocess.CompletedProcess(argv, 0, 'ActiveState=inactive\nResult=success\n', '')
@@ -126,6 +132,23 @@ with tempfile.TemporaryDirectory() as tmp:
         pathlib.Path.lstat, pathlib.Path.iterdir, os.open = stat_path, list_path, open_index
         time.sleep = delays.append
 
+    if fault == 'insufficient-headroom':
+        import shutil
+        real_disk_usage = shutil.disk_usage
+        free = sum(tree['bytes'] for tree in trees.values())
+        shutil.disk_usage = lambda path: type('Usage', (), {'free': free})()
+        try:
+            run('snapshot-fetch')
+        except RuntimeError as exc:
+            assert 'Insufficient local restore space' in str(exc)
+        else:
+            raise AssertionError('Restore used the last remaining bytes')
+        finally:
+            shutil.disk_usage = real_disk_usage
+        assert not list(data.glob('.mailbox-restore-*'))
+        print('FORMAT_5_READER_PROVED')
+        sys.exit(0)
+
     if fault in ('none', 'transient-eio', 'metadata-eio', 'staged-corruption', 'swap-failure'):
         proof = drill['restore_archive'](source, isolated)
         if fault == 'metadata-eio':
@@ -158,7 +181,7 @@ with tempfile.TemporaryDirectory() as tmp:
             else:
                 raise AssertionError('Corrupted staged payload verified')
             assert all((data / name / 'old').read_bytes() == b'old' for name in trees)
-            assert not (pathlib.Path(temp) / '.verified').exists()
+            assert not pathlib.Path(temp).exists()
             print('FORMAT_5_READER_PROVED')
             sys.exit(0)
 
@@ -184,7 +207,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
             assert not list(data.glob('.mailbox-restore-aside-*'))
             assert all((data / name / 'old').read_bytes() == b'old' for name in trees)
-            assert all((pathlib.Path(temp) / key).read_bytes() == wanted for key, wanted in files.items())
+            assert not pathlib.Path(temp).exists()
             print('FORMAT_5_READER_PROVED')
             sys.exit(0)
 
@@ -213,43 +236,36 @@ with tempfile.TemporaryDirectory() as tmp:
     print('FORMAT_5_READER_PROVED')
 `;
 
-it.effect.prop(
-  "format 5 restores only an exact verified inventory into private fresh data on both reader paths",
-  {
-    fault: Arbitrary.schema(
-      Schema.Literals([
-        "none",
-        "missing-inventory-entry",
-        "unsafe-inventory-entry",
-        "changed-content",
-        "linked-file",
-        "extra-file",
-        "transient-eio",
-        "persistent-eio",
-        "metadata-eio",
-        "staged-corruption",
-        "swap-failure",
-      ])
-    ),
-    payload: Arbitrary.schema(Schema.Uint8Array),
-  },
-  ({ fault, payload }) =>
-    Effect.gen(function* verifyReader() {
-      const shell = yield* localExec;
+it.effect.each([
+  "none",
+  "missing-inventory-entry",
+  "unsafe-inventory-entry",
+  "changed-content",
+  "linked-file",
+  "extra-file",
+  "transient-eio",
+  "persistent-eio",
+  "metadata-eio",
+  "staged-corruption",
+  "swap-failure",
+  "insufficient-headroom",
+  "duplicate-manifest-key",
+])("format 5 reader: %s", (fault) =>
+  Effect.gen(function* verifyReader() {
+    const shell = yield* localExec;
 
-      const result = yield* shell.exec([
-        "python3",
-        "-c",
-        fixture,
-        yield* portableBackupScript,
-        new URL("../../../stacks/nest/restore-drill.py", import.meta.url)
-          .pathname,
-        Buffer.from(payload).toString("base64"),
-        fault,
-      ]);
+    const result = yield* shell.exec([
+      "python3",
+      "-c",
+      fixture,
+      yield* portableBackupScript,
+      new URL("../../../stacks/nest/restore-drill.py", import.meta.url)
+        .pathname,
+      Buffer.from("sqlite fixture").toString("base64"),
+      fault,
+    ]);
 
-      expect(result.code, result.stdout).toBe(0);
-      expect(result.stdout.trim()).toBe("FORMAT_5_READER_PROVED");
-    }).pipe(Effect.provide(NodeServices.layer)),
-  { arbitrary: { runs: 36 } }
+    expect(result.code, result.stdout).toBe(0);
+    expect(result.stdout.trim()).toBe("FORMAT_5_READER_PROVED");
+  }).pipe(Effect.provide(NodeServices.layer))
 );

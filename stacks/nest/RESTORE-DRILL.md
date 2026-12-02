@@ -77,4 +77,25 @@ Set `alarm.restoreDrillReceipt` in the alarm worker's private stage file to the 
 
 Use `alarm.owners["backup.restore-drill"]` to route the warning to a desk. The latest nonblank JSONL record determines the reading. A verified pass clears the alarm only if it finished within eight days and the archive was no more than three days old at restore time. Missing, failed, invalid, unreadable, stale, or more than five minutes future-dated evidence warns. Alarm text gives the reason without copying private receipt details. The 11-29 decoder regression fixture preserves the observed receipt fields, times, counts and teardown values with identifiers replaced; it does not include private diagnostics.
 
+### Qualify a changed reader against the live format-4 backup
+
+The pre-landing timer receipt is a baseline for the old release. It cannot qualify new reader code. After landing, before running the candidate drill, do step 0 from the operator context: resolve `portableBackupScript` from the candidate checkout and call the same mailbox `HostShell.exec` used for restore with `['python3', '-c', sourceScript, 'snapshot-reader-probe', '/nonexistent', '/nonexistent']`. Record `Buffer.byteLength(sourceScript, 'utf8')` and require exit 0 and stdout `SNAPSHOT_READER_TRANSPORT_OK`. The probe exits before accessing either path. Stop qualification if it fails.
+
+After deploying the candidate and before the next timer fire, run the following on the mailbox host as the backup service account, outside the backup window. Keep format-5 publication off. Check that the newest completed publication is format 4 and that scratch has room for the drill's free-space floor. Do not proceed if a backup or another drill is running.
+
+```sh
+systemctl --user show rat-king-restore-drill.service -p ExecStart -p WorkingDirectory
+systemctl --user is-active rat-king-mailbox-backup.service rat-king-restore-drill.service
+systemctl --user list-timers rat-king-restore-drill.timer
+```
+
+Confirm the loaded service points to the candidate checkout, including `stacks/nest/restore-drill.py` and `stacks/nest/backup-format.py`, not the old checkout. Run the loaded oneshot, not the restore command that swaps production data. The oneshot selects the latest completed snapshot without fallback, holds the backup lock, restores into the configured scratch parent, and starts only its isolated scratch worker.
+
+```sh
+systemctl --user start rat-king-restore-drill.service
+journalctl --user -u rat-king-restore-drill.service -n 30 --no-pager
+```
+
+Match the fresh journal run ID to the private JSONL receipt configured in `restoreDrill.receipts`. Require `status=pass`, the new run's archive ID to identify the latest format-4 publication, successful API proofs, and all three teardown booleans (`rootAbsent`, `unitAbsent`, `processesAbsent`) to be true. On a failure, retain the receipt and have the deployment owner restore the prior reader release before the next timer fire. Do not run a production data restore as part of qualification.
+
 To roll back the schedule, disable and stop the timer, not the running drill or production services. Remove `restoreDrill.weekly` from the private deployment settings and `alarm.restoreDrillReceipt` from the alarm settings to retire the declarations and check. Preserve the receipt history.

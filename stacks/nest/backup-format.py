@@ -34,7 +34,7 @@ def snapshot_manifest(source):
 
     snapshot_require(len(raw) <= 16384, 'Invalid backup manifest')
 
-    manifest = json.loads(raw)
+    manifest = json.loads(raw, object_pairs_hook=unique_records)
     snapshot_require(isinstance(manifest, dict) and type(manifest.get('format')) is int, 'Unsupported backup manifest')
     payload = {4: SNAPSHOT_ARCHIVE, 5: SNAPSHOT_INVENTORY}.get(manifest['format'])
     snapshot_require(payload is not None, 'Unsupported backup manifest')
@@ -61,10 +61,10 @@ def tree_snapshot_shape(source):
     return retry_snapshot_read(shape)
 
 
-def inventory_records(pairs):
+def unique_records(pairs):
     result = {}
     for name, record in pairs:
-        snapshot_require(name not in result, 'Duplicate snapshot inventory entry')
+        snapshot_require(name not in result, 'Duplicate snapshot JSON key')
         result[name] = record
     return result
 
@@ -129,7 +129,7 @@ def copy_tree_snapshot(source, target, manifest):
 
     snapshot_require(len(inventory) == expected_size and hashlib.sha256(inventory).hexdigest() == expected,
                      'Snapshot inventory checksum/size mismatch')
-    entries = json.loads(inventory, object_pairs_hook=inventory_records)
+    entries = json.loads(inventory, object_pairs_hook=unique_records)
     snapshot_require(isinstance(entries, dict), 'Invalid snapshot inventory')
     counts = {name: dict(bytes=0, files=0, directories=0) for name in SNAPSHOT_ROOTS}
 

@@ -1,3 +1,5 @@
+import { fileURLToPath, URL } from "node:url";
+
 import { Duration, Effect, FileSystem } from "effect";
 
 import { backupRetentionScript } from "../../packages/alchemy-nest/src/backup-retention-script.ts";
@@ -11,13 +13,19 @@ import {
 } from "./backup-limits.ts";
 import { unitMemoryScript } from "./memory-script.ts";
 
-const backupFormatPath = new URL("backup-format.py", import.meta.url).pathname;
+const backupFormatPath = fileURLToPath(
+  new URL("backup-format.py", import.meta.url)
+);
 
 const readerSlot = "snapshot_reader = None";
 
 export const backupScript = String.raw`
 import datetime, gzip, hashlib, json, os, pathlib, re, shutil, signal, sqlite3, stat, subprocess, sys, tarfile, tempfile, time, uuid
 operation, data_arg, backup_arg = sys.argv[1:4]
+if operation == 'snapshot-reader-probe':
+    print('SNAPSHOT_READER_TRANSPORT_OK')
+    sys.exit(0)
+
 data, backup = pathlib.Path(data_arg), pathlib.Path(backup_arg)
 ${cacheIoScript}
 ${objectArchiveScript}
@@ -386,6 +394,25 @@ def staging_path(argument=4, prefix='.mailbox-backup-'):
     if staging.parent != data or not re.fullmatch(re.escape(prefix) + '[0-9a-f]{32}', staging.name):
         fail('Foreign staging path refused')
     return staging
+
+
+def private_restore_stage():
+    local = staging_path(prefix='.mailbox-restore-')
+    info = local.lstat()
+
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        fail('Restore staging must be owned and private')
+
+    return local
+
+
+def discard_restore_stage(local, original):
+    try:
+        shutil.rmtree(local)
+    except OSError as cleanup_error:
+        original.add_note('Could not remove private restore staging: ' + str(cleanup_error))
+
+
 def publication_path(name):
     pending = backup / name
     if pathlib.PurePosixPath(name).name != name or not re.fullmatch(re.escape(PUBLISH_PREFIX) + BACKUP_NAME, name) or pending.is_symlink() or not pending.is_dir():
@@ -470,7 +497,7 @@ def secured_member(member, destination):
     safe = tarfile.data_filter(member, destination)
     return safe.replace(mode=0o700 if safe.isdir() else 0o600)
 no_links(data)
-if operation in {'pack', 'share-copy', 'share-verify'}:
+if operation in {'pack', 'share-copy', 'share-verify', 'snapshot-verify'}:
     idle_priority()
 if operation not in {'snapshot', 'precopy', 'arm', 'disarm', 'pack', 'cgroup', 'snapshot-verify', 'snapshot-restore', 'prune-staging', 'cleanup-staging', 'stage'}:
     mounted_share()
@@ -647,7 +674,9 @@ elif operation == 'snapshot-fetch':
     local.mkdir(mode=0o700)
     try:
         if manifest['format'] == 5:
-            if shutil.disk_usage(data).free < sum(tree['bytes'] for tree in manifest['trees'].values()):
+            required = sum(tree['bytes'] for tree in manifest['trees'].values())
+
+            if shutil.disk_usage(data).free < int(required * 1.2 + 1024**3):
                 fail('Insufficient local restore space')
 
             snapshot_reader['copy_tree_snapshot'](source, local, manifest)
@@ -671,39 +700,50 @@ elif operation == 'snapshot-fetch':
 elif operation == 'snapshot-verify':
     ${readerSlot}
 
-    local = staging_path(prefix='.mailbox-restore-')
-    info = local.stat()
-    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
-        fail('Restore staging must be owned and private')
+    local = private_restore_stage()
 
-    manifest = (snapshot_reader['snapshot_manifest'] if snapshot_reader is not None else archive_manifest)(local)
-    if manifest['format'] == 5:
-        marker = local / '.verified'
-        marker.unlink(missing_ok=True)
-        snapshot_reader['copy_tree_snapshot'](local, None, manifest)
-        write_synced(marker, manifest['sha256']['entries.json'])
+    try:
+        manifest = (snapshot_reader['snapshot_manifest'] if snapshot_reader is not None else archive_manifest)(local)
+
+        if manifest['format'] == 5:
+            marker = local / '.verified'
+            marker.unlink(missing_ok=True)
+            snapshot_reader['copy_tree_snapshot'](local, None, manifest)
+            write_synced(marker, manifest['sha256']['entries.json'])
+    except BaseException as original:
+        discard_restore_stage(local, original)
+        raise
 
 elif operation == 'snapshot-restore':
     ${readerSlot}
 
-    inactive(restoring=True, store_stopped=True)
-    local = staging_path(prefix='.mailbox-restore-')
-    manifest = (snapshot_reader['snapshot_manifest'] if snapshot_reader is not None else archive_manifest)(local)
+    local = private_restore_stage()
+    aside = data / ('.mailbox-restore-aside-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex)
+
+    try:
+        inactive(restoring=True, store_stopped=True)
+        manifest = (snapshot_reader['snapshot_manifest'] if snapshot_reader is not None else archive_manifest)(local)
+
+        if manifest['format'] == 5:
+            marker = local / '.verified'
+
+            if not regular(marker) or json.loads(marker.read_text()) != manifest['sha256']['entries.json']:
+                fail('Missing private restore verification')
+
+            marker.unlink()
+
+            for name in SNAPSHOT_ROOTS:
+                if not stat.S_ISDIR((local / name).lstat().st_mode) or (data / name).is_symlink():
+                    fail('Invalid restore data directory')
+        elif digest(local / SNAPSHOT_ARCHIVE) != manifest['sha256'][SNAPSHOT_ARCHIVE]:
+            fail('Restore checksum mismatch')
+
+        aside.mkdir(mode=0o700)
+    except BaseException as original:
+        discard_restore_stage(local, original)
+        raise
 
     if manifest['format'] == 5:
-        marker = local / '.verified'
-        info = local.stat()
-        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700 or not regular(marker) or json.loads(marker.read_text()) != manifest['sha256']['entries.json']:
-            fail('Missing private restore verification')
-
-        marker.unlink()
-
-        for name in SNAPSHOT_ROOTS:
-            if not stat.S_ISDIR((local / name).lstat().st_mode) or (data / name).is_symlink():
-                fail('Invalid restore data directory')
-
-        aside = data / ('.mailbox-restore-aside-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex)
-        aside.mkdir(mode=0o700)
         moved = []
         installed = []
         try:
@@ -717,10 +757,13 @@ elif operation == 'snapshot-restore':
 
             sync_directory(data)
         except BaseException as original:
+            rollback_ok = True
+
             for source, target in [(data / name, local / name) for name in reversed(installed)] + [(aside / name, data / name) for name in reversed(moved)]:
                 try:
                     source.rename(target)
                 except OSError as rollback_error:
+                    rollback_ok = False
                     original.add_note('Snapshot rollback rename failed: ' + str(rollback_error))
 
             try:
@@ -728,6 +771,9 @@ elif operation == 'snapshot-restore':
                     aside.rmdir()
             except OSError as cleanup_error:
                 original.add_note('Snapshot rollback cleanup failed: ' + str(cleanup_error))
+
+            if rollback_ok:
+                discard_restore_stage(local, original)
 
             raise
 
@@ -737,11 +783,8 @@ elif operation == 'snapshot-restore':
         print('BACKUP_SNAPSHOT_RESTORED ' + aside.name)
         sys.exit(0)
 
-    if digest(local / SNAPSHOT_ARCHIVE) != manifest['sha256'][SNAPSHOT_ARCHIVE]:
-        fail('Restore checksum mismatch')
-    aside = data / ('.mailbox-restore-aside-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex)
-    aside.mkdir(mode=0o700)
     moved = []
+    extracting = False
     try:
         for name in SNAPSHOT_ROOTS:
             if (data / name).is_symlink():
@@ -749,6 +792,7 @@ elif operation == 'snapshot-restore':
             if (data / name).exists():
                 (data / name).rename(aside / name)
                 moved.append(name)
+        extracting = True
         with cache_tar(local / SNAPSHOT_ARCHIVE) as archive:
             for member in archive:
                 if pathlib.PurePosixPath(member.name).parts[0] not in SNAPSHOT_ROOTS:
@@ -760,13 +804,16 @@ elif operation == 'snapshot-restore':
             os.chmod(data / name, 0o700)
             if tree_stats(data / name) != manifest['trees'][name]:
                 fail('Restored data does not match the snapshot manifest')
-    except BaseException:
-        # Keep every byte: partial extraction goes aside, the previous data comes back.
-        for name in SNAPSHOT_ROOTS:
-            if (data / name).exists() and not (data / name).is_symlink():
-                (data / name).rename(aside / ('partial-' + name))
+    except BaseException as original:
+        if extracting:
+            for name in SNAPSHOT_ROOTS:
+                if (data / name).exists() and not (data / name).is_symlink():
+                    (data / name).rename(aside / ('partial-' + name))
+
         for name in moved:
             (aside / name).rename(data / name)
+
+        discard_restore_stage(local, original)
         raise
     (local / SNAPSHOT_ARCHIVE).unlink()
     (local / 'manifest.json').unlink()

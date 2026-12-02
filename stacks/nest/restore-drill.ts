@@ -1,4 +1,5 @@
 import { homedir } from "node:os";
+import { fileURLToPath, URL } from "node:url";
 
 import { Console, Effect, Result, Runtime, Schema } from "effect";
 import { createMachine, transition } from "xstate";
@@ -152,11 +153,11 @@ export const restoreDrill = Effect.fn("MailboxRestore.drill")(
 
     const result = yield* shell.exec([
       "python3",
-      new URL("restore-drill.py", import.meta.url).pathname,
+      fileURLToPath(new URL("restore-drill.py", import.meta.url)),
       JSON.stringify(workerSettings),
       settings.receipts,
       "--snapshot-format",
-      new URL("backup-format.py", import.meta.url).pathname,
+      fileURLToPath(new URL("backup-format.py", import.meta.url)),
       ...(mode === "weekly"
         ? ["--backup-lock", `${homedir()}/.config/rat-king/mailbox-backup.lock`]
         : []),
