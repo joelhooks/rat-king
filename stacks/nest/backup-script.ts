@@ -413,6 +413,71 @@ def discard_restore_stage(local, original):
         original.add_note('Could not remove private restore staging: ' + str(cleanup_error))
 
 
+def finish_restore(local, aside, payload):
+    print('BACKUP_SNAPSHOT_RESTORED ' + aside.name, flush=True)
+
+    try:
+        (local / payload).unlink()
+        (local / 'manifest.json').unlink()
+        local.rmdir()
+    except OSError as cleanup_error:
+        print('Snapshot restored; could not remove staging ' + str(local) + ': ' + str(cleanup_error), file=sys.stderr, flush=True)
+
+
+def restore_with_backup_lock(lock, selected):
+    import fcntl
+
+    def refuse_restore(reason):
+        print('BACKUP_SNAPSHOT_NOT_RUN ' + reason, flush=True)
+        return 1
+
+    try:
+        no_links(lock)
+        fd = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except (OSError, RuntimeError):
+        return refuse_restore('backup-lock-unavailable')
+
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return refuse_restore('backup-lock-unavailable')
+
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return refuse_restore('backup-lock-busy')
+        except OSError:
+            return refuse_restore('backup-lock-unavailable')
+
+        def step(action, *args, stdout=None):
+            return subprocess.run([sys.executable, '-c', sys.orig_argv[2], action, str(data), str(backup), *args],
+                                  stdout=stdout, text=True, pass_fds=(fd,))
+
+        fetched = step('snapshot-fetch', *selected, stdout=subprocess.PIPE)
+        parts = fetched.stdout.strip().split(' ')
+
+        if fetched.returncode != 0 or len(parts) != 2:
+            return refuse_restore('fetch-failed')
+
+        local, source = parts
+        staging = pathlib.Path(local)
+
+        if staging.parent != data or not re.fullmatch(r'\.mailbox-restore-[a-f0-9]{32}', staging.name) or not re.fullmatch(BACKUP_NAME, source):
+            return refuse_restore('invalid-fetch-receipt')
+
+        if step('snapshot-verify', local, stdout=sys.stderr).returncode != 0:
+            return refuse_restore('verification-failed')
+
+        print('BACKUP_SNAPSHOT_STAGE ' + local, file=sys.stderr, flush=True)
+
+        for unit in ('rat-king-celld.service', 'rat-king-seaweedfs.service'):
+            if subprocess.run(['systemctl', '--user', 'stop', unit], stdout=sys.stderr, pass_fds=(fd,)).returncode != 0:
+                return refuse_restore('stop-failed')
+
+        return step('snapshot-restore', local).returncode
+    finally:
+        os.close(fd)
+
+
 def publication_path(name):
     pending = backup / name
     if pathlib.PurePosixPath(name).name != name or not re.fullmatch(re.escape(PUBLISH_PREFIX) + BACKUP_NAME, name) or pending.is_symlink() or not pending.is_dir():
@@ -507,7 +572,7 @@ def secured_member(member, destination):
 no_links(data)
 if operation in {'pack', 'share-copy', 'share-verify', 'snapshot-fetch', 'snapshot-verify'}:
     idle_priority()
-if operation not in {'snapshot', 'precopy', 'arm', 'disarm', 'pack', 'cgroup', 'snapshot-verify', 'snapshot-restore', 'prune-staging', 'cleanup-staging', 'stage'}:
+if operation not in {'snapshot', 'precopy', 'arm', 'disarm', 'pack', 'cgroup', 'snapshot-verify', 'snapshot-restore', 'snapshot-restore-locked', 'prune-staging', 'cleanup-staging', 'stage'}:
     mounted_share()
 if operation == 'preflight':
     trees = {name: tree_stats(data / name, key_names=name == 'celld', live=True) for name in SNAPSHOT_ROOTS}
@@ -722,6 +787,8 @@ elif operation == 'snapshot-verify':
             discard_restore_stage(local, original)
             raise
 
+elif operation == 'snapshot-restore-locked':
+    sys.exit(restore_with_backup_lock(pathlib.Path(sys.argv[4]), sys.argv[5:]))
 elif operation == 'snapshot-restore':
     ${readerSlot}
 
@@ -794,10 +861,7 @@ elif operation == 'snapshot-restore':
 
             raise
 
-        (local / 'entries.json').unlink()
-        (local / 'manifest.json').unlink()
-        local.rmdir()
-        print('BACKUP_SNAPSHOT_RESTORED ' + aside.name)
+        finish_restore(local, aside, 'entries.json')
         sys.exit(0)
 
     moved = []
@@ -847,10 +911,7 @@ elif operation == 'snapshot-restore':
             print('BACKUP_SNAPSHOT_ROLLED_BACK', flush=True)
 
         raise
-    (local / SNAPSHOT_ARCHIVE).unlink()
-    (local / 'manifest.json').unlink()
-    local.rmdir()
-    print('BACKUP_SNAPSHOT_RESTORED ' + aside.name)
+    finish_restore(local, aside, SNAPSHOT_ARCHIVE)
 elif operation in ['restore-preflight', 'restore']:
     if operation == 'restore-preflight':
         inactive(restoring=True, store_stopped=True)

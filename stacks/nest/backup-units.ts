@@ -4,6 +4,9 @@ import { backupRecoveryScript } from "./backup-recovery.ts";
 const quote = (value: string): string =>
   `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("%", "%%").replaceAll("$", "$$")}"`;
 
+export const backupLockPath = (home: string) =>
+  `${home}/.config/rat-king/mailbox-backup.lock`;
+
 export const backupUnit = (input: {
   readonly home: string;
   readonly dataRoot: string;
@@ -33,7 +36,7 @@ export const backupUnit = (input: {
         ["Type", "oneshot"],
         [
           "ExecStart",
-          `/usr/bin/flock --nonblock ${quote(`${input.home}/.config/rat-king/mailbox-backup.lock`)} /usr/local/bin/node ${quote(`${input.home}/.local/share/rat-king/bin/mailbox-backup.mjs`)} ${[input.dataRoot, input.backupRoot, input.version, input.commit, input.home, ...(input.healthUrl === undefined ? [] : [input.healthUrl])].map(quote).join(" ")}`,
+          `/usr/bin/flock --nonblock ${quote(backupLockPath(input.home))} /usr/local/bin/node ${quote(`${input.home}/.local/share/rat-king/bin/mailbox-backup.mjs`)} ${[input.dataRoot, input.backupRoot, input.version, input.commit, input.home, ...(input.healthUrl === undefined ? [] : [input.healthUrl])].map(quote).join(" ")}`,
         ],
         [
           "ExecStopPost",

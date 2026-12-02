@@ -6,6 +6,7 @@ import { createMachine, transition } from "xstate";
 
 import { refuse } from "../../packages/alchemy-nest/src/files.ts";
 import { localExec } from "../../packages/alchemy-nest/src/local-exec.ts";
+import { backupLockPath } from "./backup-units.ts";
 import { MailboxKeyProof } from "./restore-drill-mailbox-projection.ts";
 import {
   RestoreDrillFailure,
@@ -159,7 +160,7 @@ export const restoreDrill = Effect.fn("MailboxRestore.drill")(
       "--snapshot-format",
       fileURLToPath(new URL("backup-format.py", import.meta.url)),
       ...(mode === "weekly"
-        ? ["--backup-lock", `${homedir()}/.config/rat-king/mailbox-backup.lock`]
+        ? ["--backup-lock", backupLockPath(homedir())]
         : []),
     ]);
 

@@ -39,7 +39,7 @@ it("renders an opt-in user timer for Pacific daylight hours without off-slot cat
   expect(service.started).toBe(false);
 
   expect(renderUnit(service)).toContain(
-    'ExecStartPre=/usr/bin/test -r "/srv/example/source tree/stacks/nest/backup-format.py"\n'
+    'ExecStartPre=":/usr/bin/test" -r "/srv/example/source tree/stacks/nest/backup-format.py"\n'
   );
 
   expect(renderUnit(service)).toContain(

@@ -1,148 +1,177 @@
+import { fileURLToPath, URL } from "node:url";
+
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { Arbitrary, Effect, Exit, Schema } from "effect";
+import { Effect, Exit, Schema } from "effect";
 import { expect } from "vitest";
 
 import { HostError } from "../../../packages/alchemy-nest/src/host-shell.ts";
 import type { Interface } from "../../../packages/alchemy-nest/src/host-shell.ts";
+import { localExec } from "../../../packages/alchemy-nest/src/local-exec.ts";
 import { nodeService, storeService } from "../../../stacks/nest/backup.ts";
 import { restoreSnapshot } from "../../../stacks/nest/restore.ts";
 
-const source = `20260101T000000Z-${"a".repeat(32)}`;
-
-const local = `/state/.mailbox-restore-${"b".repeat(32)}`;
-
-const aside = `.mailbox-restore-aside-20260101T000000Z-${"c".repeat(32)}`;
-
-it.effect.prop(
-  "restore validates the fetched location before stopping units and restarts storage before the node even when the swap fails",
-  [
-    Arbitrary.schema(
-      Schema.Struct({
-        malformed: Schema.Boolean,
-        selected: Schema.Boolean,
-        swapFails: Schema.Boolean,
-      })
-    ),
-  ],
-  ([input]) =>
-    Effect.gen(function* restore() {
-      const commands: (readonly string[])[] = [];
-
-      const shell: Pick<Interface, "exec"> = {
-        exec: (argv) =>
-          Effect.sync(() => {
-            commands.push(argv);
-
-            if (argv[3] === "snapshot-fetch") {
-              return {
-                code: 0,
-                stdout: input.malformed
-                  ? `/untrusted/path ${source}`
-                  : `${local} ${source}`,
-              };
-            }
-
-            if (argv[3] === "snapshot-restore") {
-              return input.swapFails
-                ? { code: 1, stdout: "BACKUP_SNAPSHOT_ROLLED_BACK" }
-                : { code: 0, stdout: `BACKUP_SNAPSHOT_RESTORED ${aside}` };
-            }
-
-            return { code: 0, stdout: "ok" };
-          }),
-      };
-
-      const result = yield* restoreSnapshot(
-        shell,
-        "/data/example",
-        "/backup/example",
-        input.selected ? source : undefined
-      ).pipe(Effect.exit);
-
-      expect(Exit.isSuccess(result)).toBe(!input.malformed && !input.swapFails);
-      expect(commands[0]?.slice(3)).toEqual([
-        "snapshot-fetch",
-        "/data/example",
-        "/backup/example",
-        ...(input.selected ? [source] : []),
-      ]);
-
-      if (input.malformed) {
-        expect(commands).toHaveLength(1);
-      } else {
-        expect(
-          commands
-            .slice(1)
-            .map((argv) =>
-              argv[0] === "systemctl" ? argv.slice(2) : argv.slice(3)
-            )
-        ).toEqual([
-          ["snapshot-verify", "/data/example", "/backup/example", local],
-          ["stop", nodeService],
-          ["stop", storeService],
-          ["snapshot-restore", "/data/example", "/backup/example", local],
-          ["start", storeService],
-          ["is-active", storeService],
-          ["start", nodeService],
-          ["is-active", nodeService],
-        ]);
-      }
-    }).pipe(Effect.provide(NodeServices.layer))
+const fixture = fileURLToPath(
+  new URL("restore-snapshot-fixture.py", import.meta.url)
 );
 
-it.effect.each(["rollback-failed", "unexpected-exit", "transport-lost"])(
-  "a %s outcome leaves both writers stopped",
-  (outcome) =>
-    Effect.gen(function* holdMailbox() {
-      const calls: string[] = [];
+const Restored = Schema.fromJsonString(
+  Schema.Struct({
+    code: Schema.Number,
+    stderr: Schema.String,
+    stdout: Schema.String,
+  })
+);
 
-      const shell: Pick<Interface, "exec"> = {
-        exec: (argv) => {
-          calls.push(
-            argv[0] === "systemctl" ? (argv[2] ?? "") : (argv[3] ?? "")
-          );
+const restartCommands = [
+  ["start", storeService],
+  ["is-active", storeService],
+  ["start", nodeService],
+  ["is-active", nodeService],
+];
 
-          if (argv[3] === "snapshot-fetch") {
-            return Effect.succeed({ code: 0, stdout: `${local} ${source}` });
-          }
+const home = "/fixture/home";
 
-          if (argv[3] === "snapshot-restore") {
-            if (outcome === "transport-lost") {
-              return Effect.fail(
-                new HostError({ operation: "exec", reason: "Connection lost" })
+const source = `20260101T000000.000000Z-${"a".repeat(32)}`;
+
+it.effect.each([
+  ["4", "success"],
+  ["5", "success"],
+  ["4", "extra-line"],
+  ["5", "extra-blank-line"],
+  ["4", "cleanup-failure"],
+  ["5", "cleanup-failure"],
+  ["4", "rollback-failure"],
+  ["4", "first-rename"],
+  ["4", "lock-busy"],
+] as const)("format %s locked restore: %s", ([format, fault]) =>
+  Effect.gen(function* lockedRestore() {
+    const local = yield* localExec;
+
+    const commands: string[][] = [];
+
+    const shell: Pick<Interface, "exec"> = {
+      exec: (argv) => {
+        if (argv[0] !== "python3") {
+          commands.push(argv.slice(2));
+
+          return Effect.succeed({ code: 0, stdout: "" });
+        }
+
+        expect(argv.slice(3)).toEqual([
+          "snapshot-restore-locked",
+          "/fixture/data",
+          "/fixture/backup",
+          `${home}/.config/rat-king/mailbox-backup.lock`,
+          source,
+        ]);
+
+        const program = argv[2] ?? "";
+
+        return local.exec(["python3", fixture, program, format, fault]).pipe(
+          Effect.map((child) => {
+            expect(child.code).toBe(0);
+
+            const result = Schema.decodeUnknownSync(Restored)(child.stdout);
+
+            if (fault === "cleanup-failure") {
+              expect(result.code).toBe(0);
+              expect(result.stderr).toContain(
+                "fixture post-swap cleanup failure"
               );
             }
 
-            return Effect.succeed({
-              code: 1,
-              stdout:
-                outcome === "rollback-failed"
-                  ? `BACKUP_SNAPSHOT_ROLLBACK_FAILED /data/example/${aside}`
-                  : "",
-            });
-          }
+            if (fault === "first-rename") {
+              expect(result.stdout).toBe("BACKUP_SNAPSHOT_UNCHANGED\n");
+            }
 
-          return Effect.succeed({ code: 0, stdout: "" });
-        },
-      };
+            if (fault === "rollback-failure") {
+              expect(result.stdout).toMatch(
+                /^BACKUP_SNAPSHOT_ROLLBACK_FAILED \/.+\n$/u
+              );
+            }
 
-      const failure = yield* restoreSnapshot(
-        shell,
-        "/data/example",
-        "/backup/example"
-      ).pipe(Effect.flip);
+            if (fault === "extra-line" || fault === "extra-blank-line") {
+              return {
+                ...result,
+                stdout:
+                  result.stdout + (fault === "extra-line" ? "extra\n" : "\n"),
+              };
+            }
 
-      expect(calls).toEqual([
-        "snapshot-fetch",
-        "snapshot-verify",
-        "stop",
-        "stop",
-        "snapshot-restore",
-      ]);
-      expect(failure.reason).toContain("mailbox left stopped");
-      expect(failure.reason).toContain(
-        outcome === "rollback-failed" ? `/data/example/${aside}` : local
-      );
-    }).pipe(Effect.provide(NodeServices.layer))
+            return result;
+          })
+        );
+      },
+    };
+
+    const result = yield* restoreSnapshot(
+      shell,
+      "/fixture/data",
+      "/fixture/backup",
+      home,
+      source
+    ).pipe(Effect.exit);
+
+    if (fault === "success" || fault === "cleanup-failure") {
+      expect(Exit.isSuccess(result)).toBe(true);
+      expect(commands).toEqual(restartCommands);
+    } else {
+      expect(Exit.isFailure(result)).toBe(true);
+
+      if (fault === "first-rename") {
+        expect(commands).toEqual(restartCommands);
+        expect(result).toHaveProperty(
+          "cause.reasons.0.error.reason",
+          expect.stringContaining(
+            "Snapshot swap did not begin. Staged backup retained at"
+          )
+        );
+      } else {
+        expect(commands).toEqual([]);
+      }
+
+      if (fault === "rollback-failure") {
+        expect(result).toHaveProperty(
+          "cause.reasons.0.error.reason",
+          expect.stringMatching(
+            /rollback failed; mailbox left stopped\. Inspect \/.*\.mailbox-restore-aside-/u
+          )
+        );
+      }
+
+      if (fault === "lock-busy") {
+        expect(result).toHaveProperty(
+          "cause.reasons.0.error.reason",
+          expect.stringContaining("backup-lock-busy")
+        );
+      }
+    }
+  }).pipe(Effect.provide(NodeServices.layer))
+);
+
+it.effect("transport loss does not restart the writers", () =>
+  Effect.gen(function* holdMailbox() {
+    const operations: string[] = [];
+
+    const shell: Pick<Interface, "exec"> = {
+      exec: (argv) => {
+        operations.push(argv[3] ?? "");
+
+        return Effect.fail(
+          new HostError({ operation: "exec", reason: "Connection lost" })
+        );
+      },
+    };
+
+    const failure = yield* restoreSnapshot(
+      shell,
+      "/fixture/data",
+      "/fixture/backup",
+      home
+    ).pipe(Effect.flip);
+
+    expect(operations).toEqual(["snapshot-restore-locked"]);
+    expect(failure.reason).toContain("mailbox not restarted");
+  }).pipe(Effect.provide(NodeServices.layer))
 );

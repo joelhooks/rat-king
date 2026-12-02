@@ -44,7 +44,7 @@ export const restoreDrillService = (
         ["Type", "oneshot"],
         [
           "ExecStartPre",
-          `/usr/bin/test -r ${quote(`${input.source}/stacks/nest/backup-format.py`)}`,
+          `${quote(":/usr/bin/test")} -r ${quote(`${input.source}/stacks/nest/backup-format.py`)}`,
         ],
         [
           "ExecStart",
