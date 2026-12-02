@@ -1,4 +1,4 @@
-import { Effect, Exit, Schema } from "effect";
+import { Effect, Schema } from "effect";
 
 import { refuse } from "../../packages/alchemy-nest/src/files.ts";
 import { must } from "../../packages/alchemy-nest/src/host-shell.ts";
@@ -58,16 +58,18 @@ export const restoreSnapshot = Effect.fn("MailboxRestore.snapshot")(
   ) {
     const sourceScript = yield* portableBackupScript;
 
+    const command = (action: string, ...args: readonly string[]) => [
+      "python3",
+      "-c",
+      sourceScript,
+      action,
+      dataRoot,
+      backupRoot,
+      ...args,
+    ];
+
     const script = (action: string, ...args: readonly string[]) =>
-      must(shell, [
-        "python3",
-        "-c",
-        sourceScript,
-        action,
-        dataRoot,
-        backupRoot,
-        ...args,
-      ]);
+      must(shell, command(action, ...args));
 
     const [local, source] = yield* Schema.decodeUnknownEffect(Fetched)(
       (yield* script(
@@ -82,18 +84,61 @@ export const restoreSnapshot = Effect.fn("MailboxRestore.snapshot")(
 
     yield* must(shell, ["systemctl", "--user", "stop", nodeService]);
     yield* must(shell, ["systemctl", "--user", "stop", storeService]);
-    const swapped = yield* Effect.exit(script("snapshot-restore", local));
-    yield* startMailbox(shell);
 
-    if (Exit.isFailure(swapped)) {
-      return yield* Effect.failCause(swapped.cause);
+    const swap = yield* shell
+      .exec(command("snapshot-restore", local))
+      .pipe(
+        Effect.mapError(() =>
+          refuse(
+            `Snapshot swap outcome unknown; mailbox left stopped. Inspect restore staging at ${local} and aside directories before starting services.`
+          )
+        )
+      );
+
+    const outcome = swap.stdout.trim();
+
+    if (swap.code !== 0) {
+      const aside = /^BACKUP_SNAPSHOT_ROLLBACK_FAILED (?<path>.+)$/u.exec(
+        outcome
+      )?.groups?.path;
+
+      if (aside !== undefined) {
+        return yield* refuse(
+          `Snapshot rollback failed; mailbox left stopped. Inspect ${aside} and ${local} before starting services.`
+        );
+      }
+
+      if (
+        outcome !== "BACKUP_SNAPSHOT_UNCHANGED" &&
+        outcome !== "BACKUP_SNAPSHOT_ROLLED_BACK"
+      ) {
+        return yield* refuse(
+          `Snapshot swap outcome unknown; mailbox left stopped. Inspect restore staging at ${local} and aside directories before starting services.`
+        );
+      }
+
+      yield* startMailbox(shell);
+
+      return yield* refuse(
+        outcome === "BACKUP_SNAPSHOT_UNCHANGED"
+          ? `Snapshot swap did not begin. Staged backup retained at ${local}.`
+          : "Snapshot swap failed; previous mailbox data restored."
+      );
     }
 
-    yield* Effect.log(
-      "MAILBOX_SNAPSHOT_RESTORED",
-      source,
-      swapped.value.trim()
-    );
+    if (
+      !/^BACKUP_SNAPSHOT_RESTORED \.mailbox-restore-aside-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{32}$/u.test(
+        outcome
+      )
+    ) {
+      return yield* refuse(
+        `Snapshot swap outcome unknown; mailbox left stopped. Inspect restore staging at ${local} and aside directories before starting services.`
+      );
+    }
+
+    yield* startMailbox(shell);
+
+    yield* Effect.log("MAILBOX_SNAPSHOT_RESTORED", source, outcome);
 
     return yield* Effect.void;
   }

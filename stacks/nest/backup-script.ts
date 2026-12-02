@@ -428,7 +428,15 @@ def archive_manifest(source):
     if path.is_symlink() or path.stat().st_size > 16384:
         fail('Invalid backup manifest')
 
-    manifest = json.loads(path.read_text())
+    def unique_records(pairs):
+        result = dict(pairs)
+
+        if len(result) != len(pairs):
+            fail('Duplicate snapshot JSON key')
+
+        return result
+
+    manifest = json.loads(path.read_text(), object_pairs_hook=unique_records)
     if manifest.get('format') != 4 or set(manifest.get('sha256', {})) != {SNAPSHOT_ARCHIVE} or set(manifest.get('trees', {})) != set(SNAPSHOT_ROOTS):
         fail('Unsupported backup manifest')
 
@@ -497,7 +505,7 @@ def secured_member(member, destination):
     safe = tarfile.data_filter(member, destination)
     return safe.replace(mode=0o700 if safe.isdir() else 0o600)
 no_links(data)
-if operation in {'pack', 'share-copy', 'share-verify', 'snapshot-verify'}:
+if operation in {'pack', 'share-copy', 'share-verify', 'snapshot-fetch', 'snapshot-verify'}:
     idle_priority()
 if operation not in {'snapshot', 'precopy', 'arm', 'disarm', 'pack', 'cgroup', 'snapshot-verify', 'snapshot-restore', 'prune-staging', 'cleanup-staging', 'stage'}:
     mounted_share()
@@ -692,8 +700,8 @@ elif operation == 'snapshot-fetch':
             snapshot_members(local / SNAPSHOT_ARCHIVE, manifest['trees'])
 
         write_synced(local / 'manifest.json', manifest)
-    except BaseException:
-        shutil.rmtree(local)
+    except BaseException as original:
+        discard_restore_stage(local, original)
         raise
 
     print(str(local) + ' ' + source.name)
@@ -702,25 +710,25 @@ elif operation == 'snapshot-verify':
 
     local = private_restore_stage()
 
-    try:
-        manifest = (snapshot_reader['snapshot_manifest'] if snapshot_reader is not None else archive_manifest)(local)
+    manifest = (snapshot_reader['snapshot_manifest'] if snapshot_reader is not None else archive_manifest)(local)
 
-        if manifest['format'] == 5:
+    if manifest['format'] == 5:
+        try:
             marker = local / '.verified'
             marker.unlink(missing_ok=True)
             snapshot_reader['copy_tree_snapshot'](local, None, manifest)
             write_synced(marker, manifest['sha256']['entries.json'])
-    except BaseException as original:
-        discard_restore_stage(local, original)
-        raise
+        except BaseException as original:
+            discard_restore_stage(local, original)
+            raise
 
 elif operation == 'snapshot-restore':
     ${readerSlot}
 
-    local = private_restore_stage()
     aside = data / ('.mailbox-restore-aside-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex)
 
     try:
+        local = private_restore_stage()
         inactive(restoring=True, store_stopped=True)
         manifest = (snapshot_reader['snapshot_manifest'] if snapshot_reader is not None else archive_manifest)(local)
 
@@ -739,8 +747,8 @@ elif operation == 'snapshot-restore':
             fail('Restore checksum mismatch')
 
         aside.mkdir(mode=0o700)
-    except BaseException as original:
-        discard_restore_stage(local, original)
+    except BaseException:
+        print('BACKUP_SNAPSHOT_UNCHANGED', flush=True)
         raise
 
     if manifest['format'] == 5:
@@ -754,6 +762,10 @@ elif operation == 'snapshot-restore':
 
                 (local / name).rename(data / name)
                 installed.append(name)
+
+            for name in SNAPSHOT_ROOTS:
+                if tree_stats(data / name) != manifest['trees'][name]:
+                    fail('Restored data does not match the snapshot manifest')
 
             sync_directory(data)
         except BaseException as original:
@@ -772,8 +784,13 @@ elif operation == 'snapshot-restore':
             except OSError as cleanup_error:
                 original.add_note('Snapshot rollback cleanup failed: ' + str(cleanup_error))
 
-            if rollback_ok:
-                discard_restore_stage(local, original)
+            if not rollback_ok:
+                print('BACKUP_SNAPSHOT_ROLLBACK_FAILED ' + str(aside), flush=True)
+            else:
+                if installed or moved:
+                    discard_restore_stage(local, original)
+
+                print('BACKUP_SNAPSHOT_ROLLED_BACK' if installed or moved else 'BACKUP_SNAPSHOT_UNCHANGED', flush=True)
 
             raise
 
@@ -805,15 +822,30 @@ elif operation == 'snapshot-restore':
             if tree_stats(data / name) != manifest['trees'][name]:
                 fail('Restored data does not match the snapshot manifest')
     except BaseException as original:
-        if extracting:
-            for name in SNAPSHOT_ROOTS:
-                if (data / name).exists() and not (data / name).is_symlink():
-                    (data / name).rename(aside / ('partial-' + name))
+        if not extracting and not moved:
+            try:
+                aside.rmdir()
+            except OSError as cleanup_error:
+                original.add_note('Snapshot aside cleanup failed: ' + str(cleanup_error))
 
-        for name in moved:
-            (aside / name).rename(data / name)
+            print('BACKUP_SNAPSHOT_UNCHANGED', flush=True)
+            raise
 
-        discard_restore_stage(local, original)
+        try:
+            if extracting:
+                for name in SNAPSHOT_ROOTS:
+                    if (data / name).exists() and not (data / name).is_symlink():
+                        (data / name).rename(aside / ('partial-' + name))
+
+            for name in moved:
+                (aside / name).rename(data / name)
+        except OSError as rollback_error:
+            original.add_note('Snapshot rollback rename failed: ' + str(rollback_error))
+            print('BACKUP_SNAPSHOT_ROLLBACK_FAILED ' + str(aside), flush=True)
+        else:
+            discard_restore_stage(local, original)
+            print('BACKUP_SNAPSHOT_ROLLED_BACK', flush=True)
+
         raise
     (local / SNAPSHOT_ARCHIVE).unlink()
     (local / 'manifest.json').unlink()

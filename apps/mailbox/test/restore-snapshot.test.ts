@@ -3,6 +3,7 @@ import { it } from "@effect/vitest";
 import { Arbitrary, Effect, Exit, Schema } from "effect";
 import { expect } from "vitest";
 
+import { HostError } from "../../../packages/alchemy-nest/src/host-shell.ts";
 import type { Interface } from "../../../packages/alchemy-nest/src/host-shell.ts";
 import { nodeService, storeService } from "../../../stacks/nest/backup.ts";
 import { restoreSnapshot } from "../../../stacks/nest/restore.ts";
@@ -10,6 +11,8 @@ import { restoreSnapshot } from "../../../stacks/nest/restore.ts";
 const source = `20260101T000000Z-${"a".repeat(32)}`;
 
 const local = `/state/.mailbox-restore-${"b".repeat(32)}`;
+
+const aside = `.mailbox-restore-aside-20260101T000000Z-${"c".repeat(32)}`;
 
 it.effect.prop(
   "restore validates the fetched location before stopping units and restarts storage before the node even when the swap fails",
@@ -40,10 +43,13 @@ it.effect.prop(
               };
             }
 
-            return {
-              code: argv[3] === "snapshot-restore" && input.swapFails ? 1 : 0,
-              stdout: "ok",
-            };
+            if (argv[3] === "snapshot-restore") {
+              return input.swapFails
+                ? { code: 1, stdout: "BACKUP_SNAPSHOT_ROLLED_BACK" }
+                : { code: 0, stdout: `BACKUP_SNAPSHOT_RESTORED ${aside}` };
+            }
+
+            return { code: 0, stdout: "ok" };
           }),
       };
 
@@ -82,5 +88,61 @@ it.effect.prop(
           ["is-active", nodeService],
         ]);
       }
+    }).pipe(Effect.provide(NodeServices.layer))
+);
+
+it.effect.each(["rollback-failed", "unexpected-exit", "transport-lost"])(
+  "a %s outcome leaves both writers stopped",
+  (outcome) =>
+    Effect.gen(function* holdMailbox() {
+      const calls: string[] = [];
+
+      const shell: Pick<Interface, "exec"> = {
+        exec: (argv) => {
+          calls.push(
+            argv[0] === "systemctl" ? (argv[2] ?? "") : (argv[3] ?? "")
+          );
+
+          if (argv[3] === "snapshot-fetch") {
+            return Effect.succeed({ code: 0, stdout: `${local} ${source}` });
+          }
+
+          if (argv[3] === "snapshot-restore") {
+            if (outcome === "transport-lost") {
+              return Effect.fail(
+                new HostError({ operation: "exec", reason: "Connection lost" })
+              );
+            }
+
+            return Effect.succeed({
+              code: 1,
+              stdout:
+                outcome === "rollback-failed"
+                  ? `BACKUP_SNAPSHOT_ROLLBACK_FAILED /data/example/${aside}`
+                  : "",
+            });
+          }
+
+          return Effect.succeed({ code: 0, stdout: "" });
+        },
+      };
+
+      const failure = yield* restoreSnapshot(
+        shell,
+        "/data/example",
+        "/backup/example"
+      ).pipe(Effect.flip);
+
+      expect(calls).toEqual([
+        "snapshot-fetch",
+        "snapshot-verify",
+        "stop",
+        "stop",
+        "snapshot-restore",
+      ]);
+      expect(failure.reason).toContain("mailbox left stopped");
+      expect(failure.reason).toContain(
+        outcome === "rollback-failed" ? `/data/example/${aside}` : local
+      );
     }).pipe(Effect.provide(NodeServices.layer))
 );

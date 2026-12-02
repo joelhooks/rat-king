@@ -29,6 +29,8 @@ with tempfile.TemporaryDirectory() as tmp:
     (data/'seaweedfs/volume.dat').write_bytes(b'invented volume')
     units = {'state': 'inactive'}
     def command(argv, **kwargs):
+        if argv[0] == 'ionice':
+            return subprocess.CompletedProcess(argv, 0, '', '')
         if argv[0] == 'findmnt':
             return subprocess.CompletedProcess(argv, 0, str(backup)+'\n', '')
         return subprocess.CompletedProcess(argv, 0, 'ActiveState=' + units['state'] + '\nResult=success\n', '')
@@ -144,6 +146,51 @@ with tempfile.TemporaryDirectory() as tmp:
     local, selected = run('snapshot-fetch', program=reader).split()
     assert selected == name
     if phase == 'commit':
+        units['state'] = 'active'
+        try:
+            run('snapshot-restore', local, program=reader)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError('Active mailbox was restored')
+        finally:
+            units['state'] = 'inactive'
+
+        archive = pathlib.Path(local)/'mailbox.tar.gz'
+        assert archive.is_file()
+        assert {name: tree(data/name) for name in ['celld', 'seaweedfs']} == replaced
+
+        manifest_path = pathlib.Path(local)/'manifest.json'
+        clean = manifest_path.read_text()
+        manifest_path.write_text('{"format": 4, ' + clean[1:])
+        try:
+            run('snapshot-restore', local)
+        except RuntimeError as error:
+            assert 'Duplicate snapshot JSON key' in str(error)
+        else:
+            raise AssertionError('Plain archive manifest accepted a duplicate key')
+        finally:
+            manifest_path.write_text(clean)
+        assert archive.is_file()
+
+        rename = pathlib.Path.rename
+        def refuse_first_rename(path, target):
+            if path == data/'seaweedfs':
+                raise OSError('first rename refused')
+            return rename(path, target)
+
+        pathlib.Path.rename = refuse_first_rename
+        try:
+            run('snapshot-restore', local, program=reader)
+        except OSError as error:
+            assert str(error) == 'first rename refused'
+        else:
+            raise AssertionError('Failed first rename reported success')
+        finally:
+            pathlib.Path.rename = rename
+
+        assert archive.is_file()
+        assert {name: tree(data/name) for name in ['celld', 'seaweedfs']} == replaced
         # Extraction failure rolls the previous directories back and keeps the partial copy aside.
         injected = script.replace("archive.extract(member, data, filter=secured_member)\n                archive.members.clear()", "raise RuntimeError('injected extraction failure')")
         assert injected != script

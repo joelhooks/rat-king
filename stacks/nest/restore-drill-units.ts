@@ -43,6 +43,10 @@ export const restoreDrillService = (
       lines: [
         ["Type", "oneshot"],
         [
+          "ExecStartPre",
+          `/usr/bin/test -r ${quote(`${input.source}/stacks/nest/backup-format.py`)}`,
+        ],
+        [
           "ExecStart",
           `${quote(`:${input.node}`)} ${quote(`${input.source}/stacks/nest/cli.ts`)} restore-drill-weekly ${quote(input.receipts)}`,
         ],

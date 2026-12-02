@@ -39,6 +39,10 @@ it("renders an opt-in user timer for Pacific daylight hours without off-slot cat
   expect(service.started).toBe(false);
 
   expect(renderUnit(service)).toContain(
+    'ExecStartPre=/usr/bin/test -r "/srv/example/source tree/stacks/nest/backup-format.py"\n'
+  );
+
+  expect(renderUnit(service)).toContain(
     'ExecStart=":/opt/example/bin/node" "/srv/example/source tree/stacks/nest/cli.ts" restore-drill-weekly "/srv/example/receipts.jsonl"\n'
   );
 
@@ -137,6 +141,7 @@ with tempfile.TemporaryDirectory() as directory:
     assert command[:2] == ['systemd-run', '--user']
     assert all(flag in command for flag in ('PrivateNetwork=yes','PrivateUsers=yes','ProtectControlGroups=private'))
     assert command[-3:] == [str(isolated), 'worker', str(root)]
+    assert pathlib.Path(support) == pathlib.Path(source).with_name('backup-format.py')
     drill['orchestrate'] = lambda config, receipt, backup_lock: drill['restore_archive'](root, root)
     sys.argv = [str(isolated), settings, str(root/'receipt.jsonl'), '--snapshot-format', str(helper), '--backup-lock', str(root/'backup.lock')]
     try:

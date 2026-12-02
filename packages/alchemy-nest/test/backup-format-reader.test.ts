@@ -77,6 +77,8 @@ with tempfile.TemporaryDirectory() as tmp:
 
     subprocess.run = command
 
+    statuses = []
+
     def run(action, *args):
         sys.argv = ['backup', action, str(data), str(backup), *args]
         out = io.StringIO()
@@ -86,6 +88,8 @@ with tempfile.TemporaryDirectory() as tmp:
             except SystemExit as stopped:
                 if stopped.code:
                     raise
+            finally:
+                statuses[:] = out.getvalue().splitlines()
         return out.getvalue().strip()
 
     original_open = os.open
@@ -149,7 +153,7 @@ with tempfile.TemporaryDirectory() as tmp:
         print('FORMAT_5_READER_PROVED')
         sys.exit(0)
 
-    if fault in ('none', 'transient-eio', 'metadata-eio', 'staged-corruption', 'swap-failure'):
+    if fault in ('none', 'transient-eio', 'metadata-eio', 'staged-corruption', 'swap-failure', 'rollback-failure', 'installed-counts-mismatch'):
         proof = drill['restore_archive'](source, isolated)
         if fault == 'metadata-eio':
             assert all(n >= 2 for n in errors.values()) and delays == [1] * 4
@@ -186,13 +190,29 @@ with tempfile.TemporaryDirectory() as tmp:
             sys.exit(0)
 
         run('snapshot-verify', temp)
-        if fault == 'swap-failure':
+        if fault == 'installed-counts-mismatch':
+            (pathlib.Path(temp) / 'seaweedfs/3.dat').write_bytes(b'changed size')
+            try:
+                run('snapshot-restore', temp)
+            except RuntimeError as exc:
+                assert 'does not match the snapshot manifest' in str(exc)
+            else:
+                raise AssertionError('Wrong installed counts were accepted')
+            assert statuses == ['BACKUP_SNAPSHOT_ROLLED_BACK']
+            assert all((data / name / 'old').read_bytes() == b'old' for name in trees)
+            assert not pathlib.Path(temp).exists()
+            print('FORMAT_5_READER_PROVED')
+            sys.exit(0)
+
+        if fault in ('swap-failure', 'rollback-failure'):
             rename = pathlib.Path.rename
             original = OSError(errno.EIO, 'injected second install failure')
 
             def refuse_second_install(path, target):
                 if path == pathlib.Path(temp) / 'celld':
                     raise original
+                if fault == 'rollback-failure' and path.parent.name.startswith('.mailbox-restore-aside-'):
+                    raise OSError(errno.EIO, 'injected rollback failure')
                 return rename(path, target)
 
             pathlib.Path.rename = refuse_second_install
@@ -205,9 +225,15 @@ with tempfile.TemporaryDirectory() as tmp:
             finally:
                 pathlib.Path.rename = rename
 
-            assert not list(data.glob('.mailbox-restore-aside-*'))
-            assert all((data / name / 'old').read_bytes() == b'old' for name in trees)
-            assert not pathlib.Path(temp).exists()
+            if fault == 'rollback-failure':
+                aside, = data.glob('.mailbox-restore-aside-*')
+                assert statuses == ['BACKUP_SNAPSHOT_ROLLBACK_FAILED ' + str(aside)]
+                assert pathlib.Path(temp).exists() and all((aside / name / 'old').read_bytes() == b'old' for name in trees)
+            else:
+                assert statuses == ['BACKUP_SNAPSHOT_ROLLED_BACK']
+                assert not list(data.glob('.mailbox-restore-aside-*'))
+                assert all((data / name / 'old').read_bytes() == b'old' for name in trees)
+                assert not pathlib.Path(temp).exists()
             print('FORMAT_5_READER_PROVED')
             sys.exit(0)
 
@@ -248,6 +274,8 @@ it.effect.each([
   "metadata-eio",
   "staged-corruption",
   "swap-failure",
+  "rollback-failure",
+  "installed-counts-mismatch",
   "insufficient-headroom",
   "duplicate-manifest-key",
 ])("format 5 reader: %s", (fault) =>
@@ -268,4 +296,24 @@ it.effect.each([
     expect(result.code, result.stdout).toBe(0);
     expect(result.stdout.trim()).toBe("FORMAT_5_READER_PROVED");
   }).pipe(Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "the portable reader transport probe exits without accessing the data or backup paths",
+  () =>
+    Effect.gen(function* probeReader() {
+      const shell = yield* localExec;
+
+      const result = yield* shell.exec([
+        "python3",
+        "-c",
+        yield* portableBackupScript,
+        "snapshot-reader-probe",
+        "/nonexistent/restore-data",
+        "/nonexistent/restore-backup",
+      ]);
+
+      expect(result.code).toBe(0);
+      expect(result.stdout.trim()).toBe("SNAPSHOT_READER_TRANSPORT_OK");
+    }).pipe(Effect.provide(NodeServices.layer))
 );
