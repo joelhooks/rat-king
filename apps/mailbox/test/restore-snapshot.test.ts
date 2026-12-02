@@ -72,6 +72,7 @@ it.effect.prop(
               argv[0] === "systemctl" ? argv.slice(2) : argv.slice(3)
             )
         ).toEqual([
+          ["snapshot-verify", "/data/example", "/backup/example", local],
           ["stop", nodeService],
           ["stop", storeService],
           ["snapshot-restore", "/data/example", "/backup/example", local],

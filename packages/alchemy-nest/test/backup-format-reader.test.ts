@@ -93,12 +93,47 @@ with tempfile.TemporaryDirectory() as tmp:
                 raise OSError(errno.EIO, 'fixture CIFS read error')
         return original_open(path, *args, **kwargs)
 
-    if fault.endswith('-eio'):
+    if fault in ('transient-eio', 'persistent-eio'):
         os.open = open_file
         time.sleep = delays.append
 
-    if fault in ('none', 'transient-eio'):
+    if fault == 'metadata-eio':
+        lstat, iterdir = pathlib.Path.lstat, pathlib.Path.iterdir
+        errors = {key: 0 for key in ('shape', 'listing', 'stat', 'inventory')}
+
+        def once(key):
+            errors[key] += 1
+            if errors[key] == 1:
+                raise OSError(errno.EIO, 'fixture metadata error')
+
+        def stat_path(path, *args, **kwargs):
+            if path == source / 'entries.json':
+                once('shape')
+            if path == source / 'seaweedfs/3.dat':
+                once('stat')
+            return lstat(path, *args, **kwargs)
+
+        def list_path(path):
+            if path == source / 'seaweedfs':
+                once('listing')
+            yield from iterdir(path)
+
+        def open_index(path, *args, **kwargs):
+            if path == source / 'entries.json':
+                once('inventory')
+            return original_open(path, *args, **kwargs)
+
+        pathlib.Path.lstat, pathlib.Path.iterdir, os.open = stat_path, list_path, open_index
+        time.sleep = delays.append
+
+    if fault in ('none', 'transient-eio', 'metadata-eio', 'staged-corruption', 'swap-failure'):
         proof = drill['restore_archive'](source, isolated)
+        if fault == 'metadata-eio':
+            assert all(n >= 2 for n in errors.values()) and delays == [1] * 4
+            for key in errors:
+                errors[key] = 0
+            delays.clear()
+
         if fault == 'transient-eio':
             assert len(attempts) == 3 and delays == [1, 4]
             attempts.clear()
@@ -106,10 +141,53 @@ with tempfile.TemporaryDirectory() as tmp:
 
         assert proof['inventories'] == trees and proof['sha256'] == hashlib.sha256(inventory).hexdigest()
         temp, selected = run('snapshot-fetch').split()
+        if fault == 'metadata-eio':
+            assert all(n >= 2 for n in errors.values()) and delays == [1] * 4
+
         if fault == 'transient-eio':
             assert len(attempts) == 3 and delays == [1, 4]
 
         assert selected == source.name
+
+        if fault == 'staged-corruption':
+            (pathlib.Path(temp) / 'seaweedfs/3.dat').write_bytes(b'WEED')
+            try:
+                run('snapshot-verify', temp)
+            except RuntimeError as exc:
+                assert 'checksum' in str(exc)
+            else:
+                raise AssertionError('Corrupted staged payload verified')
+            assert all((data / name / 'old').read_bytes() == b'old' for name in trees)
+            assert not (pathlib.Path(temp) / '.verified').exists()
+            print('FORMAT_5_READER_PROVED')
+            sys.exit(0)
+
+        run('snapshot-verify', temp)
+        if fault == 'swap-failure':
+            rename = pathlib.Path.rename
+            original = OSError(errno.EIO, 'injected second install failure')
+
+            def refuse_second_install(path, target):
+                if path == pathlib.Path(temp) / 'celld':
+                    raise original
+                return rename(path, target)
+
+            pathlib.Path.rename = refuse_second_install
+            try:
+                run('snapshot-restore', temp)
+            except OSError as exc:
+                assert exc is original
+            else:
+                raise AssertionError('Failed rename reported success')
+            finally:
+                pathlib.Path.rename = rename
+
+            assert not list(data.glob('.mailbox-restore-aside-*'))
+            assert all((data / name / 'old').read_bytes() == b'old' for name in trees)
+            assert all((pathlib.Path(temp) / key).read_bytes() == wanted for key, wanted in files.items())
+            print('FORMAT_5_READER_PROVED')
+            sys.exit(0)
+
         aside = data / run('snapshot-restore', temp).split()[-1]
         for key, wanted in files.items():
             for target in (data, isolated):
@@ -148,6 +226,9 @@ it.effect.prop(
         "extra-file",
         "transient-eio",
         "persistent-eio",
+        "metadata-eio",
+        "staged-corruption",
+        "swap-failure",
       ])
     ),
     payload: Arbitrary.schema(Schema.Uint8Array),

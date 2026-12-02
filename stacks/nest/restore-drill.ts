@@ -155,6 +155,8 @@ export const restoreDrill = Effect.fn("MailboxRestore.drill")(
       new URL("restore-drill.py", import.meta.url).pathname,
       JSON.stringify(workerSettings),
       settings.receipts,
+      "--snapshot-format",
+      new URL("backup-format.py", import.meta.url).pathname,
       ...(mode === "weekly"
         ? ["--backup-lock", `${homedir()}/.config/rat-king/mailbox-backup.lock`]
         : []),

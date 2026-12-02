@@ -1,3 +1,4 @@
+import contextlib
 import errno
 import hashlib
 import json
@@ -23,8 +24,17 @@ def regular_snapshot_file(path):
 
 def snapshot_manifest(source):
     path = source / 'manifest.json'
-    snapshot_require(regular_snapshot_file(path) and path.stat().st_size <= 16384, 'Invalid backup manifest')
-    manifest = json.loads(path.read_bytes())
+    def read():
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            snapshot_require(stat.S_ISREG(info.st_mode) and info.st_size <= 16384, 'Invalid backup manifest')
+            return stream.read(16385)
+
+    raw = retry_snapshot_read(read)
+
+    snapshot_require(len(raw) <= 16384, 'Invalid backup manifest')
+
+    manifest = json.loads(raw)
     snapshot_require(isinstance(manifest, dict) and type(manifest.get('format')) is int, 'Unsupported backup manifest')
     payload = {4: SNAPSHOT_ARCHIVE, 5: SNAPSHOT_INVENTORY}.get(manifest['format'])
     snapshot_require(payload is not None, 'Unsupported backup manifest')
@@ -41,11 +51,14 @@ def snapshot_manifest(source):
 
 
 def tree_snapshot_shape(source):
-    try:
-        return (regular_snapshot_file(source / SNAPSHOT_INVENTORY)
-                and all(stat.S_ISDIR((source / name).lstat().st_mode) for name in SNAPSHOT_ROOTS))
-    except FileNotFoundError:
-        return False
+    def shape():
+        try:
+            return (regular_snapshot_file(source / SNAPSHOT_INVENTORY)
+                    and all(stat.S_ISDIR((source / name).lstat().st_mode) for name in SNAPSHOT_ROOTS))
+        except FileNotFoundError:
+            return False
+
+    return retry_snapshot_read(shape)
 
 
 def inventory_records(pairs):
@@ -69,10 +82,14 @@ def retry_snapshot_read(read):
 
 
 def copy_snapshot_file(src, dst, size, digest):
-    with os.fdopen(os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as writer:
+    writer_context = (os.fdopen(os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb')
+                      if dst is not None else contextlib.nullcontext())
+
+    with writer_context as writer:
         def read():
-            writer.seek(0)
-            writer.truncate(0)
+            if writer is not None:
+                writer.seek(0)
+                writer.truncate(0)
             h = hashlib.sha256()
             copied = 0
             with os.fdopen(os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as reader:
@@ -82,12 +99,14 @@ def copy_snapshot_file(src, dst, size, digest):
                     copied += len(chunk)
                     snapshot_require(copied <= size, 'Snapshot file exceeds inventory')
                     h.update(chunk)
-                    if chunk.strip(b'\0'):
-                        writer.write(chunk)
-                    else:
-                        writer.seek(len(chunk), os.SEEK_CUR)
+                    if writer is not None:
+                        if chunk.strip(b'\0'):
+                            writer.write(chunk)
+                        else:
+                            writer.seek(len(chunk), os.SEEK_CUR)
 
-            writer.truncate()
+            if writer is not None:
+                writer.truncate()
             snapshot_require(copied == size and h.hexdigest() == digest, 'Snapshot file checksum/size mismatch')
 
         retry_snapshot_read(read)
@@ -95,15 +114,18 @@ def copy_snapshot_file(src, dst, size, digest):
 
 def copy_tree_snapshot(source, target, manifest):
     snapshot_require(tree_snapshot_shape(source), 'Incomplete tree snapshot')
-    snapshot_require({p.name for p in source.iterdir()} == {'manifest.json', SNAPSHOT_INVENTORY, *SNAPSHOT_ROOTS},
+    snapshot_require(retry_snapshot_read(lambda: {p.name for p in source.iterdir()}) == {'manifest.json', SNAPSHOT_INVENTORY, *SNAPSHOT_ROOTS},
                      'Unexpected snapshot publication entry')
     inventory_path = source / SNAPSHOT_INVENTORY
     expected_size = manifest['bytes'][SNAPSHOT_INVENTORY]
     expected = manifest['sha256'][SNAPSHOT_INVENTORY]
-    with os.fdopen(os.open(inventory_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as index:
-        info = os.fstat(index.fileno())
-        snapshot_require(stat.S_ISREG(info.st_mode) and info.st_size == expected_size, 'Invalid snapshot inventory file')
-        inventory = index.read(expected_size + 1)
+    def read_inventory():
+        with os.fdopen(os.open(inventory_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as index:
+            info = os.fstat(index.fileno())
+            snapshot_require(stat.S_ISREG(info.st_mode) and info.st_size == expected_size, 'Invalid snapshot inventory file')
+            return index.read(expected_size + 1)
+
+    inventory = retry_snapshot_read(read_inventory)
 
     snapshot_require(len(inventory) == expected_size and hashlib.sha256(inventory).hexdigest() == expected,
                      'Snapshot inventory checksum/size mismatch')
@@ -114,14 +136,15 @@ def copy_tree_snapshot(source, target, manifest):
     def copy_entry(src, dst, key, tree, root=False):
         snapshot_require(key in entries, 'Unexpected snapshot entry')
         record = entries.pop(key)
-        mode = src.lstat().st_mode
+        mode = retry_snapshot_read(src.lstat).st_mode
         if record is None:
             snapshot_require(stat.S_ISDIR(mode), 'Unsafe or mismatched snapshot directory')
-            dst.mkdir(mode=0o700)
+            if dst is not None:
+                dst.mkdir(mode=0o700)
             if not root:
                 tree['directories'] += 1
-            for child in src.iterdir():
-                copy_entry(child, dst / child.name, key + '/' + child.name, tree)
+            for child in retry_snapshot_read(lambda: list(src.iterdir())):
+                copy_entry(child, dst / child.name if dst is not None else None, key + '/' + child.name, tree)
             return
         snapshot_require(not root and stat.S_ISREG(mode) and isinstance(record, list) and len(record) == 2
                          and type(record[0]) is int and record[0] >= 0 and isinstance(record[1], str)
@@ -132,6 +155,12 @@ def copy_tree_snapshot(source, target, manifest):
         tree['files'] += 1
 
     for name in SNAPSHOT_ROOTS:
-        copy_entry(source / name, target / name, name, counts[name], root=True)
+        copy_entry(source / name, target / name if target is not None else None, name, counts[name], root=True)
+
     snapshot_require(not entries and counts == manifest['trees'], 'Snapshot inventories mismatch')
+
+    if target is not None:
+        with (target / SNAPSHOT_INVENTORY).open('xb') as index:
+            index.write(inventory)
+
     return expected, counts

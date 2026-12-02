@@ -3,13 +3,16 @@ import { it } from "@effect/vitest";
 import { Arbitrary, Effect, Schema } from "effect";
 import { expect } from "vitest";
 
-import { backupScript } from "../../../stacks/nest/backup-script.ts";
+import {
+  backupScript,
+  portableBackupScript,
+} from "../../../stacks/nest/backup-script.ts";
 import { localExec } from "../src/local-exec.ts";
 
 const snapshotFixture = String.raw`
-import base64, contextlib, hashlib, io, json, os, pathlib, subprocess, sys, tempfile
-script, phase = sys.argv[1], sys.argv[2]
-payloads = [base64.b64decode(value) for value in json.loads(sys.argv[3])]
+import base64, contextlib, hashlib, io, json, os, pathlib, runpy, subprocess, sys, tempfile
+script, reader, drill_path, phase, encoded = sys.argv[1:]
+payloads = [base64.b64decode(value) for value in json.loads(encoded)]
 with tempfile.TemporaryDirectory() as tmp:
     root = pathlib.Path(tmp).resolve()
     data, backup = root/'data', root/'backup'
@@ -30,11 +33,11 @@ with tempfile.TemporaryDirectory() as tmp:
             return subprocess.CompletedProcess(argv, 0, str(backup)+'\n', '')
         return subprocess.CompletedProcess(argv, 0, 'ActiveState=' + units['state'] + '\nResult=success\n', '')
     subprocess.run = command
-    def run(action, *args):
+    def run(action, *args, program=None):
         sys.argv = ['backup', action, str(data), str(backup), *args]
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            try: exec(script, {})
+            try: exec(program or script, {})
             except SystemExit as stopped:
                 if stopped.code: raise
         return out.getvalue().strip()
@@ -122,6 +125,13 @@ with tempfile.TemporaryDirectory() as tmp:
     assert (backup/old_name/'manifest.json').exists() and (backup/name/'manifest.json').exists(), 'Cleanup deleted a good backup'
     manifest = json.loads((backup/name/'manifest.json').read_text())
     assert manifest['format'] == 4 and set(path.name for path in (backup/name).iterdir()) == {'manifest.json', 'mailbox.tar.gz'}
+    assert set(manifest) == {'bytes', 'commit', 'createdAt', 'format', 'sha256', 'trees', 'version'}
+    assert set(manifest['bytes']) == set(manifest['sha256']) == {'mailbox.tar.gz'}
+    assert all(set(tree) == {'bytes', 'directories', 'files'} for tree in manifest['trees'].values())
+    isolated = root/'drill'
+    isolated.mkdir()
+    assert runpy.run_path(drill_path)['restore_archive'](backup/name, isolated)['inventories'] == manifest['trees']
+    assert {name: tree(isolated/name) for name in ['celld', 'seaweedfs']} == original
     # Legacy fresh-target restore refuses to pick an older format while a snapshot is newest.
     try:
         sys.argv = ['backup', 'restore-preflight', str(root/'fresh'), str(backup)]
@@ -131,7 +141,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # In-place restore: fetch while serving, swap with both stopped, keep the replaced data aside.
     (data/'celld/written-after-backup').write_bytes(b'newer')
     replaced = {name: tree(data/name) for name in ['celld', 'seaweedfs']}
-    local, selected = run('snapshot-fetch').split()
+    local, selected = run('snapshot-fetch', program=reader).split()
     assert selected == name
     if phase == 'commit':
         # Extraction failure rolls the previous directories back and keeps the partial copy aside.
@@ -143,7 +153,8 @@ with tempfile.TemporaryDirectory() as tmp:
             raise AssertionError('Failed extraction was swallowed')
         except RuntimeError: pass
         assert {name: tree(data/name) for name in ['celld', 'seaweedfs']} == replaced, 'Rollback lost data'
-    aside = data/run('snapshot-restore', local).split()[-1]
+    run('snapshot-verify', local, program=reader)
+    aside = data/run('snapshot-restore', local, program=reader).split()[-1]
     assert {name: tree(data/name) for name in ['celld', 'seaweedfs']} == original, 'Restore differs from the snapshot'
     assert {name: tree(aside/name) for name in ['celld', 'seaweedfs']} == replaced, 'Restore lost the replaced data'
     assert not pathlib.Path(local).exists()
@@ -170,6 +181,9 @@ it.effect.prop(
         "-c",
         snapshotFixture,
         backupScript,
+        yield* portableBackupScript,
+        new URL("../../../stacks/nest/restore-drill.py", import.meta.url)
+          .pathname,
         phase,
         JSON.stringify(
           payloads.map((payload) => Buffer.from(payload).toString("base64"))

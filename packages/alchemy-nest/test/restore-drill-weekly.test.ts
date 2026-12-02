@@ -97,15 +97,18 @@ it.effect.prop(
           return Effect.die("expected a standard command");
         }
 
-        const [script, settings, file, , lock] = Schema.decodeUnknownSync(
-          Schema.Tuple([
-            Schema.String,
-            Schema.String,
-            Schema.String,
-            Schema.Literal("--backup-lock"),
-            Schema.String,
-          ])
-        )(command.args);
+        const [script, settings, file, , snapshotSupport, , lock] =
+          Schema.decodeUnknownSync(
+            Schema.Tuple([
+              Schema.String,
+              Schema.String,
+              Schema.String,
+              Schema.Literal("--snapshot-format"),
+              Schema.String,
+              Schema.Literal("--backup-lock"),
+              Schema.String,
+            ])
+          )(command.args);
 
         expect(command.command).toBe("python3");
 
@@ -119,9 +122,10 @@ it.effect.prop(
           .spawn(
             ChildProcess.make("python3", [
               "-c",
-              "import json, pathlib, runpy, sys; m=runpy.run_path(sys.argv[1]); c=m['worker_command'](json.loads(sys.argv[2]),'example.service',pathlib.Path('/scratch/example')); assert c[:2]==['systemd-run','--user'] and all(f in c for f in ('PrivateNetwork=yes','PrivateUsers=yes','ProtectControlGroups=private')); sys.exit(42)",
+              "import json, pathlib, runpy, shutil, subprocess, sys, tempfile; m=runpy.run_path(sys.argv[1]); c=m['worker_command'](json.loads(sys.argv[2]),'example.service',pathlib.Path('/scratch/example')); assert c[:2]==['systemd-run','--user'] and all(f in c for f in ('PrivateNetwork=yes','PrivateUsers=yes','ProtectControlGroups=private')); t=tempfile.TemporaryDirectory(); root=pathlib.Path(t.name); isolated=root/'restore-drill.py'; shutil.copyfile(sys.argv[1],isolated); receipt=root/'receipt.jsonl'; result=subprocess.run([sys.executable,str(isolated),'{}',str(receipt),'--snapshot-format',sys.argv[3],'--backup-lock',str(root/'backup.lock')],capture_output=True,text=True); assert result.returncode!=0 and json.loads(receipt.read_text())['status']=='fail', result.stderr; sys.exit(42)",
               script,
               settings,
+              snapshotSupport,
             ])
           )
           .pipe(

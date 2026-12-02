@@ -78,6 +78,8 @@ export const restoreSnapshot = Effect.fn("MailboxRestore.snapshot")(
         .split(" ")
     ).pipe(Effect.mapError(() => refuse("Malformed restore snapshot fetch")));
 
+    yield* script("snapshot-verify", local);
+
     yield* must(shell, ["systemctl", "--user", "stop", nodeService]);
     yield* must(shell, ["systemctl", "--user", "stop", storeService]);
     const swapped = yield* Effect.exit(script("snapshot-restore", local));

@@ -13,7 +13,7 @@ import { unitMemoryScript } from "./memory-script.ts";
 
 const backupFormatPath = new URL("backup-format.py", import.meta.url).pathname;
 
-const localBackupFormat = `exec(compile(pathlib.Path(${JSON.stringify(backupFormatPath)}).read_bytes(), 'backup-format.py', 'exec'))`;
+const readerSlot = "snapshot_reader = None";
 
 export const backupScript = String.raw`
 import datetime, gzip, hashlib, json, os, pathlib, re, shutil, signal, sqlite3, stat, subprocess, sys, tarfile, tempfile, time, uuid
@@ -42,7 +42,7 @@ def regular(path):
 def legacy_backup(path):
     return any(all(regular(path / name) for name in pair) for pair in [('objects.tar', 'celld.tar'), ('objects.tar.gz', 'celld.tar.gz')])
 def snapshot_backup(path):
-    return regular(path / SNAPSHOT_ARCHIVE) or regular(path / 'entries.json')
+    return regular(path / SNAPSHOT_ARCHIVE)
 def complete_backup(path, shape=None):
     if not re.fullmatch(BACKUP_NAME, path.name) or path.is_symlink() or not path.is_dir() or not regular(path / 'manifest.json'):
         return False
@@ -472,7 +472,7 @@ def secured_member(member, destination):
 no_links(data)
 if operation in {'pack', 'share-copy', 'share-verify'}:
     idle_priority()
-if operation not in {'snapshot', 'precopy', 'arm', 'disarm', 'pack', 'cgroup', 'snapshot-restore', 'prune-staging', 'cleanup-staging', 'stage'}:
+if operation not in {'snapshot', 'precopy', 'arm', 'disarm', 'pack', 'cgroup', 'snapshot-verify', 'snapshot-restore', 'prune-staging', 'cleanup-staging', 'stage'}:
     mounted_share()
 if operation == 'preflight':
     trees = {name: tree_stats(data / name, key_names=name == 'celld', live=True) for name in SNAPSHOT_ROOTS}
@@ -627,17 +627,22 @@ elif operation in ['share-verify', 'cleanup']:
 elif operation == 'retention':
     retention_run(backup, sys.argv[4])
 elif operation == 'snapshot-fetch':
-    ${localBackupFormat}
+    ${readerSlot}
 
-    # Copy and validate before anything stops, so the outage covers only the swap.
-    candidates = sorted([path for path in backup.iterdir() if complete_backup(path, snapshot_backup)], reverse=True)
+    def reader_shape(path):
+        return snapshot_backup(path) or (snapshot_reader is not None and snapshot_reader['tree_snapshot_shape'](path))
+
+    def list_candidates():
+        return sorted([path for path in backup.iterdir() if complete_backup(path, reader_shape)], reverse=True)
+
+    candidates = snapshot_reader['retry_snapshot_read'](list_candidates) if snapshot_reader is not None else list_candidates()
     if len(sys.argv) > 4:
         candidates = [path for path in candidates if path.name == sys.argv[4]]
     if not candidates:
         fail('No complete snapshot backup')
     source = candidates[0]
     no_links(source)
-    manifest = snapshot_manifest(source)
+    manifest = (snapshot_reader['snapshot_manifest'] if snapshot_reader is not None else archive_manifest)(source)
     local = data / ('.mailbox-restore-' + uuid.uuid4().hex)
     local.mkdir(mode=0o700)
     try:
@@ -645,7 +650,7 @@ elif operation == 'snapshot-fetch':
             if shutil.disk_usage(data).free < sum(tree['bytes'] for tree in manifest['trees'].values()):
                 fail('Insufficient local restore space')
 
-            copy_tree_snapshot(source, local, manifest)
+            snapshot_reader['copy_tree_snapshot'](source, local, manifest)
             sync_staged(local)
         else:
             if not regular(source / SNAPSHOT_ARCHIVE) or (source / SNAPSHOT_ARCHIVE).stat().st_size != manifest['bytes'][SNAPSHOT_ARCHIVE]:
@@ -663,14 +668,36 @@ elif operation == 'snapshot-fetch':
         raise
 
     print(str(local) + ' ' + source.name)
+elif operation == 'snapshot-verify':
+    ${readerSlot}
+
+    local = staging_path(prefix='.mailbox-restore-')
+    info = local.stat()
+    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        fail('Restore staging must be owned and private')
+
+    manifest = (snapshot_reader['snapshot_manifest'] if snapshot_reader is not None else archive_manifest)(local)
+    if manifest['format'] == 5:
+        marker = local / '.verified'
+        marker.unlink(missing_ok=True)
+        snapshot_reader['copy_tree_snapshot'](local, None, manifest)
+        write_synced(marker, manifest['sha256']['entries.json'])
+
 elif operation == 'snapshot-restore':
-    ${localBackupFormat}
+    ${readerSlot}
 
     inactive(restoring=True, store_stopped=True)
     local = staging_path(prefix='.mailbox-restore-')
-    manifest = snapshot_manifest(local)
+    manifest = (snapshot_reader['snapshot_manifest'] if snapshot_reader is not None else archive_manifest)(local)
 
     if manifest['format'] == 5:
+        marker = local / '.verified'
+        info = local.stat()
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700 or not regular(marker) or json.loads(marker.read_text()) != manifest['sha256']['entries.json']:
+            fail('Missing private restore verification')
+
+        marker.unlink()
+
         for name in SNAPSHOT_ROOTS:
             if not stat.S_ISDIR((local / name).lstat().st_mode) or (data / name).is_symlink():
                 fail('Invalid restore data directory')
@@ -689,15 +716,22 @@ elif operation == 'snapshot-restore':
                 installed.append(name)
 
             sync_directory(data)
-        except BaseException:
-            for name in reversed(installed):
-                (data / name).rename(local / name)
+        except BaseException as original:
+            for source, target in [(data / name, local / name) for name in reversed(installed)] + [(aside / name, data / name) for name in reversed(moved)]:
+                try:
+                    source.rename(target)
+                except OSError as rollback_error:
+                    original.add_note('Snapshot rollback rename failed: ' + str(rollback_error))
 
-            for name in reversed(moved):
-                (aside / name).rename(data / name)
+            try:
+                if not any(aside.iterdir()):
+                    aside.rmdir()
+            except OSError as cleanup_error:
+                original.add_note('Snapshot rollback cleanup failed: ' + str(cleanup_error))
 
             raise
 
+        (local / 'entries.json').unlink()
         (local / 'manifest.json').unlink()
         local.rmdir()
         print('BACKUP_SNAPSHOT_RESTORED ' + aside.name)
@@ -808,7 +842,8 @@ export const portableBackupScript = Effect.gen(function* loadPortableBackup() {
   const source = yield* fs.readFileString(backupFormatPath);
 
   return backupScript.replaceAll(
-    localBackupFormat,
-    () => `exec(${JSON.stringify(source)})`
+    readerSlot,
+    () =>
+      `snapshot_reader = {}; exec(${JSON.stringify(source)}, snapshot_reader)`
   );
 });

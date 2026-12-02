@@ -26,7 +26,16 @@ import uuid
 BACKUP_NAME = re.compile(r'[0-9]{8}T[0-9]{6}\.[0-9]{6}Z-[0-9a-f]{32}')
 REQUIRED_PROOFS = ('sha256', 'inventories', 'health', 'message', 'lease', 'mailboxCounts', 'mailboxKeyProofs')
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-SNAPSHOT = runpy.run_path(pathlib.Path(__file__).with_name('backup-format.py').as_posix())
+SNAPSHOT = None
+
+
+def snapshot_support():
+    global SNAPSHOT
+
+    if SNAPSHOT is None:
+        SNAPSHOT = runpy.run_path(pathlib.Path(__file__).with_name('backup-format.py').as_posix())
+
+    return SNAPSHOT
 
 
 def require(condition, reason):
@@ -50,7 +59,7 @@ def select_archive(share):
     require(candidates, 'No published mailbox backup')
     newest = candidates[0]
     require(((newest/'mailbox.tar.gz').is_file() and not (newest/'mailbox.tar.gz').is_symlink())
-            or SNAPSHOT['tree_snapshot_shape'](newest), 'Newest publication is incomplete; refusing fallback')
+            or snapshot_support()['tree_snapshot_shape'](newest), 'Newest publication is incomplete; refusing fallback')
     return newest
 
 
@@ -114,7 +123,8 @@ def backup_idle():
 
 
 def restore_archive(source, root):
-    manifest = SNAPSHOT['snapshot_manifest'](source)
+    snapshot = snapshot_support()
+    manifest = snapshot['snapshot_manifest'](source)
     required = sum(manifest['bytes'].values()) + sum(t['bytes'] for t in manifest['trees'].values())
     free_before = shutil.disk_usage(root).free
     floor = int(required * 1.2 + 1024**3)
@@ -122,7 +132,7 @@ def restore_archive(source, root):
     copy_start = time.monotonic()
 
     if manifest['format'] == 5:
-        digest, actual = SNAPSHOT['copy_tree_snapshot'](source, root, manifest)
+        digest, actual = snapshot['copy_tree_snapshot'](source, root, manifest)
         return {'sha256': digest, 'inventories': actual,
                 'timings': {'copyChecksumSeconds': round(time.monotonic() - copy_start, 3),
                             'extractInventorySeconds': 0},
@@ -130,7 +140,7 @@ def restore_archive(source, root):
 
     expected_bytes = manifest['bytes']['mailbox.tar.gz']
     expected_sha = manifest['sha256']['mailbox.tar.gz']
-    require(SNAPSHOT['regular_snapshot_file'](source/'mailbox.tar.gz'), 'Unsafe archive file')
+    require(snapshot['regular_snapshot_file'](source/'mailbox.tar.gz'), 'Unsafe archive file')
     h = hashlib.sha256()
     size = 0
     archive_path = root/'mailbox.tar.gz'
@@ -824,6 +834,8 @@ def run_drill(config, receipt_path, backup_lock, owned, deadline, run_id):
 
 
 def main():
+    global SNAPSHOT
+
     os.umask(0o077)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit('Drill terminated'))
     if sys.argv[1] == 'worker':
@@ -841,7 +853,12 @@ def main():
     parser.add_argument('config')
     parser.add_argument('receipt')
     parser.add_argument('--backup-lock')
+    parser.add_argument('--snapshot-format')
     args = parser.parse_args()
+
+    if args.snapshot_format:
+        SNAPSHOT = runpy.run_path(args.snapshot_format)
+
     config = json.loads(args.config)
     receipt_path = canonical(args.receipt)
     # Serialize drills without touching the backup's lock or any production file.
