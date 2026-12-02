@@ -64,6 +64,16 @@ const workerDispatch = "did:web:worker-dispatch.example.invalid";
 
 const missingReach = "did:web:missing-reach.example.invalid";
 
+const missingMailboxObserver =
+  "did:web:missing-mailbox-observer.example.invalid";
+
+const agentDispatch = "did:web:agent-dispatch.example.invalid";
+
+const issuerBootstrapDispatch =
+  "did:web:issuer-bootstrap-dispatch.example.invalid";
+
+const unknownMailboxId = "did:web:unknown-mailbox-id.example.invalid";
+
 const unavailable = "did:web:unavailable.example.invalid";
 
 const lostWrite = "did:web:lost-write.example.invalid";
@@ -156,16 +166,10 @@ export class Issuer extends LiveIssuer {
       : super.directoryDocument(did);
   }
 
-  override directoryPeerState(
-    did: string,
-    configured?: string,
-    observeDispatch = false
-  ) {
-    return super.directoryPeerState(
-      did,
-      configured,
-      did !== missingReach && observeDispatch
-    );
+  override observeDirectoryPeerState(did: string, configured?: string) {
+    return did === missingReach
+      ? Promise.reject(new TestFailure({ message: "method not found" }))
+      : super.observeDirectoryPeerState(did, configured);
   }
 
   corruptLookupWindow(correlationId: string) {
@@ -210,6 +214,13 @@ const Body = Schema.Struct({
   state: Schema.optionalKey(Schema.String),
 });
 
+const wireResponse = (response: Response) =>
+  Effect.promise(() => response.bytes()).pipe(
+    Effect.map((bytes) =>
+      JSON.stringify([response.status, [...response.headers], [...bytes]])
+    )
+  );
+
 const responseBody = (response: Response) =>
   Effect.promise(() => response.json()).pipe(
     Effect.flatMap(Schema.decodeUnknownEffect(Body))
@@ -240,6 +251,22 @@ export default {
 
               return target.getByName(did);
             };
+          }
+
+          if (field === "idFromName") {
+            return (did: string) => target.idFromName(did);
+          }
+
+          if (field === "idFromString") {
+            return (id: string) => target.idFromString(id);
+          }
+
+          if (field === "get") {
+            return (id: DurableObjectId) => target.get(id);
+          }
+
+          if (field === "newUniqueId") {
+            return () => target.newUniqueId();
           }
 
           throw new Error(
@@ -712,14 +739,170 @@ export default {
         );
       });
 
+      const compatibilityControls = Effect.gen(
+        function* compatibilityControls() {
+          const cached = "did:web:bare-cached.example.invalid";
+          const cachedDoc = yield* candidateDocument(cached);
+
+          yield* Effect.promise(() =>
+            issuer.cacheDirectoryDocument(JSON.stringify(cachedDoc))
+          );
+          yield* Effect.promise(() =>
+            env.MAILBOX.getByName(serviceDid).seedLookupDocument(
+              JSON.stringify(serviceDoc)
+            )
+          );
+
+          const missingDoc = yield* candidateDocument(missingMailboxObserver);
+          yield* Effect.promise(() =>
+            env.MAILBOX.getByName(missingMailboxObserver).seedLookupDocument(
+              JSON.stringify(missingDoc)
+            )
+          );
+
+          for (const [query, bootstrapMode, status] of [
+            [new URLSearchParams({ did: absent }), false, 404],
+            [new URLSearchParams({ did: unavailable }), false, 503],
+            [new URLSearchParams({ did: serviceDid }), false, 200],
+            [new URLSearchParams({ did: cached }), false, 200],
+            [new URLSearchParams({ did: missingMailboxObserver }), true, 200],
+            [
+              new URLSearchParams([
+                ["did", absent],
+                ["did", workerDispatch],
+              ]),
+              false,
+              null,
+            ],
+          ] as const) {
+            const options = {
+              bootstrap: bootstrapMode,
+              caller: service,
+              query,
+            };
+
+            const ordinary = yield* call(Peer.Method.nsid, options);
+
+            const tagged = yield* call(Peer.Method.nsid, {
+              ...options,
+              correlation: uuidV4Unsafe(),
+            });
+
+            const wire = yield* wireResponse(ordinary.response);
+            const observedWire = yield* wireResponse(tagged.response);
+
+            yield* check(
+              (status === null || ordinary.response.status === status) &&
+                wire === observedWire &&
+                tagged.pending.length === 0,
+              `An unmatched tag must preserve the exact ordinary response for ${query.toString()}`
+            );
+          }
+
+          const missingId = uuidV4Unsafe();
+          yield* arm(missingId);
+
+          const options = {
+            bootstrap: true,
+            caller: service,
+            query: new URLSearchParams({ did: missingMailboxObserver }),
+          };
+
+          const plain = yield* call(Peer.Method.nsid, options);
+
+          const degraded = yield* call(Peer.Method.nsid, {
+            ...options,
+            correlation: missingId,
+          });
+
+          const wire = yield* wireResponse(plain.response);
+          const degradedWire = yield* wireResponse(degraded.response);
+
+          yield* degraded.flush;
+          yield* check(
+            wire === degradedWire &&
+              degraded.response.status === 200 &&
+              (yield* read(missingId)).reason === "unobservedBranch",
+            "Missing Mailbox observation RPC falls back to the ordinary successful lookup without evidence"
+          );
+
+          yield* Effect.promise(() =>
+            issuer.cacheDirectoryDocument(JSON.stringify(serviceDoc))
+          );
+          calls.length = 0;
+
+          const signerId = uuidV4Unsafe();
+          yield* arm(signerId);
+
+          for (const kind of ["freshProbe", "fixedFixture"] as const) {
+            const response = yield* call(Peer.Method.nsid, {
+              caller: service,
+              correlation: signerId,
+              hideService: true,
+              kind,
+              query: new URLSearchParams({ did: absent }),
+            });
+
+            yield* response.flush;
+            yield* check(
+              response.response.status === 404,
+              "Nonconfigured signer should still receive the ordinary typed miss"
+            );
+          }
+
+          const observedSigner = yield* read(signerId);
+
+          yield* check(
+            calls.length === 2 &&
+              calls.every((did) => did === serviceDid) &&
+              observedSigner.state === "complete" &&
+              observedSigner.rows?.every(
+                ({ dispatch, wake }) => dispatch === "none" && wake === "none"
+              ) === true,
+            "Both authenticated requests read their own signer mailbox but do not touch the candidate"
+          );
+          calls.length = 0;
+        }
+      );
+
       const failureControls = Effect.gen(function* failureControls() {
-        const missingId = uuidV4Unsafe();
-        yield* arm(missingId);
-        const missing = yield* negative(missingReach, missingId);
-        yield* missing.flush;
+        for (const did of [missingReach, unknownMailboxId]) {
+          const missingId = uuidV4Unsafe();
+          yield* arm(missingId);
+
+          const ordinary = yield* negative(did);
+          const missing = yield* negative(did, missingId);
+
+          yield* missing.flush;
+          yield* check(
+            ordinary.wire === missing.wire &&
+              (yield* read(missingId)).reason === "unobservedBranch",
+            "A missing Issuer method or unattributed Mailbox ID cannot change the wire or complete evidence"
+          );
+        }
+
+        const concurrentId = uuidV4Unsafe();
+        yield* arm(concurrentId);
+
+        const reserve = () =>
+          Effect.promise(() =>
+            issuer.reservePeerLookup(
+              { correlationId: concurrentId, kind: "freshProbe", serviceDid },
+              bundle.commit
+            )
+          );
+
+        const permits = yield* Effect.all([reserve(), reserve()], {
+          concurrency: "unbounded",
+        });
+
+        const concurrent = yield* read(concurrentId);
+
         yield* check(
-          (yield* read(missingId)).reason === "unobservedBranch",
-          "A valid negative with missing Issuer binding observations cannot complete"
+          permits.filter((permit) => permit !== null).length === 1 &&
+            concurrent.state === "invalid" &&
+            concurrent.reason === "duplicateSlot",
+          "Concurrent requests for the same slot can issue only one permit and invalidate the window"
         );
 
         for (const did of [rejected, delayed]) {
@@ -784,6 +967,36 @@ export default {
         );
       });
 
+      const failedDirectoryControl = Effect.gen(
+        function* failedDirectoryControl() {
+          const id = uuidV4Unsafe();
+          yield* arm(id);
+          const query = new URLSearchParams({ did: unavailable });
+
+          const plain = yield* call(Peer.Method.nsid, {
+            caller: service,
+            query,
+          });
+
+          const observed = yield* call(Peer.Method.nsid, {
+            caller: service,
+            correlation: id,
+            query,
+          });
+
+          const plainWire = yield* wireResponse(plain.response);
+          const observedWire = yield* wireResponse(observed.response);
+          yield* observed.flush;
+
+          yield* check(
+            plain.response.status === 503 &&
+              plainWire === observedWire &&
+              (yield* read(id)).reason === "unobservedBranch",
+            "A directory failure stays the ordinary 503 and cannot produce a negative receipt"
+          );
+        }
+      );
+
       const armControls = Effect.gen(function* armControls() {
         const id = uuidV4Unsafe();
         const signed = yield* grant(id);
@@ -840,9 +1053,29 @@ export default {
         for (const [did, decision, status, dispatch] of [
           [serviceDid, "configured", 200, "none"],
           [cached, "cachedDocument", 200, "none"],
-          [unavailable, "unavailable", 503, "none"],
+
           [issuerDispatch, "issuerNegative", 404, "attempted"],
           [workerDispatch, "issuerNegative", 404, "attempted"],
+          [
+            "did:web:worker-id-dispatch.example.invalid",
+            "issuerNegative",
+            404,
+            "attempted",
+          ],
+          [
+            "did:web:worker-string-id-dispatch.example.invalid",
+            "issuerNegative",
+            404,
+            "attempted",
+          ],
+          [agentDispatch, "issuerNegative", 404, "none"],
+          [issuerBootstrapDispatch, "issuerNegative", 404, "attempted"],
+          [
+            "did:web:issuer-document-dispatch.example.invalid",
+            "issuerNegative",
+            404,
+            "attempted",
+          ],
         ] as const) {
           const id = uuidV4Unsafe();
           yield* arm(id);
@@ -850,6 +1083,7 @@ export default {
           const result = yield* call(Peer.Method.nsid, {
             caller: service,
             correlation: id,
+            isolatedIssuer: did === issuerBootstrapDispatch,
             query: new URLSearchParams({ did }),
           });
 
@@ -859,7 +1093,10 @@ export default {
             result.response.status === status &&
               row?.decision === decision &&
               row.dispatch === dispatch &&
-              row.wake === (did === issuerDispatch ? "attempted" : "none"),
+              row.wake ===
+                (did === issuerDispatch || did === agentDispatch
+                  ? "attempted"
+                  : "none"),
             `Wire and branch evidence differ: ${JSON.stringify({ decision, did, row, status: result.response.status })}`
           );
         }
@@ -920,7 +1157,7 @@ export default {
         const slow = yield* negative(absent, slowId);
         yield* check(
           slow.elapsed < receiptAckMillis,
-          "A permit delayed past 2 seconds does not extend the wire lookup to that deadline"
+          "A permit delayed past the ten-second deadline does not hold the wire lookup open"
         );
         yield* slow.flush;
 
@@ -948,9 +1185,11 @@ export default {
       yield* backfillControl;
       yield* signedControls;
       yield* discardControls;
+      yield* compatibilityControls;
       yield* armControls;
       yield* failureControls;
       yield* branchControls;
+      yield* failedDirectoryControl;
       yield* acknowledgementControls;
       yield* permitControls;
     }),

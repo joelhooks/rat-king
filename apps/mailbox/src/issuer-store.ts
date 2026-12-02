@@ -33,6 +33,7 @@ import type {
 } from "./peer-lookup-evidence.ts";
 import {
   peerLookupTransactions,
+  activePeerLookup,
   reservePeerLookup,
 } from "./peer-lookup-store.ts";
 import type { Sql } from "./sqlite.ts";
@@ -145,6 +146,11 @@ export class IssuerStore extends Context.Service<
       },
       XrpcFailure
     >;
+    readonly activeLookup: (
+      claim: PeerLookupClaimValue,
+      commit: string,
+      now: number
+    ) => Effect.Effect<boolean, XrpcFailure>;
     readonly reserveLookup: (
       claim: PeerLookupClaimValue,
       workerCommit: string,
@@ -614,6 +620,8 @@ export const issuerStore = (sql: Sql) => {
   return Layer.succeed(
     IssuerStore,
     IssuerStore.of({
+      activeLookup: (claim, commit, now) =>
+        storageOperation(() => activePeerLookup(sql, claim, commit, now)),
       readPeer: (did, readCutover) =>
         storageOperation(() => {
           const doc = transaction.authDocument(did);

@@ -17,7 +17,7 @@ const serviceDid = "did:web:evidence.example.invalid";
 
 const issuerCommit = "fixture";
 
-const lifetime = 10_000;
+const lifetime = 25_000;
 
 const retention = 14 * 24 * 60 * 60 * 1000;
 
@@ -73,7 +73,7 @@ interface ModelSlot {
 interface Model {
   readonly slots: Map<Kind, ModelSlot>;
   closed: boolean;
-  fault: boolean;
+  fault: "duplicateSlot" | "writeUnacknowledged" | null;
   now: number;
 }
 
@@ -83,16 +83,27 @@ const transitions = {
   stage: { from: "reserved", to: "staged" },
 } as const;
 
+const expiredReservation = (model: Model) =>
+  [...model.slots.values()].some(
+    ({ at, state }) => state !== "sealed" && model.now - at >= receiptAckMillis
+  );
+
+const reserveModel = (model: Model, kind: Kind) => {
+  if (model.slots.has(kind)) {
+    model.fault = "duplicateSlot";
+  } else {
+    model.slots.set(kind, { at: model.now, state: "reserved" });
+  }
+};
+
 const stepModel = (model: Model, action: CommandValue) => {
   const previous = model.slots.get(action.kind);
   const live = !model.closed && !model.fault && model.now < lifetime;
 
   switch (action.step) {
     case "reserve": {
-      if (live && previous === undefined) {
-        model.slots.set(action.kind, { at: model.now, state: "reserved" });
-      } else if (live) {
-        model.fault = true;
+      if (live) {
+        reserveModel(model, action.kind);
       }
 
       break;
@@ -105,6 +116,8 @@ const stepModel = (model: Model, action: CommandValue) => {
 
       if (live && previous?.state === transition.from) {
         previous.state = transition.to;
+      } else if (live && action.step === "stage" && previous !== undefined) {
+        model.fault = "duplicateSlot";
       }
 
       break;
@@ -112,10 +125,11 @@ const stepModel = (model: Model, action: CommandValue) => {
 
     case "elapse": {
       model.now += receiptAckMillis;
-      model.fault ||= [...model.slots.values()].some(
-        ({ at, state }) =>
-          state !== "sealed" && model.now - at >= receiptAckMillis
-      );
+
+      if (model.fault === null && expiredReservation(model)) {
+        model.fault = "writeUnacknowledged";
+      }
+
       break;
     }
 
@@ -133,6 +147,30 @@ const stepModel = (model: Model, action: CommandValue) => {
       throw new Error(String(unreachable));
     }
   }
+};
+
+const modelEvidence = (model: Model) => {
+  const settled = [...model.slots].filter(
+    ([, slot]) => slot.state === "sealed"
+  ).length;
+
+  const state = () => {
+    if (model.fault === "duplicateSlot") {
+      return "invalid";
+    }
+
+    if (model.fault === "writeUnacknowledged") {
+      return "inconclusive";
+    }
+
+    if (settled === 2) {
+      return "complete";
+    }
+
+    return model.closed || model.now >= lifetime ? "inconclusive" : "pending";
+  };
+
+  return { reason: model.fault, state: state() };
 };
 
 const realSteps = (store: typeof IssuerStore.Service) => {
@@ -171,16 +209,20 @@ const realSteps = (store: typeof IssuerStore.Service) => {
         peerLookup.read(initialId, true, now);
       }
 
-      const permit = permits.get(action.kind);
+      const permit = permits.get(action.kind) ?? {
+        ...claim(initialId, action.kind),
+        expiresAt: lifetime,
+        issuerCommit,
+        reservationId: 0,
+        reservedAt: 0,
+      };
 
-      if (permit !== undefined) {
-        if (action.step === "stage") {
-          peerLookup.stage(permit, draft(permit), now);
-        } else if (action.step === "confirm") {
-          peerLookup.confirm(permit, now);
-        } else if (action.step === "seal") {
-          peerLookup.seal(permit, now);
-        }
+      if (action.step === "stage") {
+        peerLookup.stage(permit, draft(permit), now);
+      } else if (action.step === "confirm") {
+        peerLookup.confirm(permit, now);
+      } else if (action.step === "seal") {
+        peerLookup.seal(permit, now);
       }
     });
   };
@@ -193,9 +235,7 @@ interface Real {
 }
 
 const command = (action: CommandValue) => ({
-  check: (model: Model) =>
-    action.step !== "stage" ||
-    model.slots.get(action.kind)?.state === "reserved",
+  check: () => true,
   run: (model: Model, real: Real) => real.play(model, action),
   toString: () => `${action.step} ${action.kind}`,
 });
@@ -219,7 +259,7 @@ it.effect.prop(
 
       const model: Model = {
         closed: false,
-        fault: false,
+        fault: null,
         now: 0,
         slots: new Map(),
       };
@@ -239,20 +279,19 @@ it.effect.prop(
 
               const observed = yield* ports.read(current.now);
 
-              const expected =
-                !current.fault &&
-                current.slots.size === 2 &&
-                [...current.slots.values()].every(
-                  (slot) => slot.state === "sealed"
-                );
-
-              expect(observed?.state === "complete").toBe(expected);
+              expect(observed).toMatchObject(modelEvidence(current));
             })
           ),
       };
 
       yield* Effect.promise(() =>
-        asyncModelRun(() => ({ model, real }), operations.map(command))
+        asyncModelRun(
+          () => ({ model, real }),
+          [
+            command({ kind: "freshProbe", step: "stage" }),
+            ...operations.map(command),
+          ]
+        )
       );
     }).pipe(Effect.scoped)
 );
@@ -396,6 +435,8 @@ it.effect(
 
       const closed = yield* store.transaction(({ peerLookup }) => {
         expect(peerLookup.stage(permit, draft(permit), 0)).toBe(true);
+        expect(peerLookup.confirm(permit, 0)).toBe(true);
+        peerLookup.seal(permit, 0);
 
         return peerLookup.read(initialId, true, 1);
       });
@@ -467,14 +508,79 @@ it.effect(
 );
 
 it.effect(
+  "an empty faulted window retains its diagnostic until expiry plus retention",
+  () =>
+    Effect.gen(function* retainedFault() {
+      const { sql } = yield* testStoreFor(serviceDid);
+      const store = yield* IssuerStore.pipe(Effect.provide(issuerStore(sql)));
+
+      const withReceipts = <A>(
+        run: Parameters<typeof store.transaction<A>>[0]
+      ) => store.transaction(run);
+
+      expect(
+        yield* withReceipts(({ peerLookup }) =>
+          peerLookup.arm(armDraft(initialId), 0)
+        )
+      ).toBe("installed");
+
+      const permit = yield* store.reserveLookup(
+        claim(initialId, "freshProbe"),
+        issuerCommit,
+        issuerCommit,
+        0
+      );
+
+      if (permit === null) {
+        return yield* Effect.die("Expected a live permit");
+      }
+
+      yield* withReceipts(({ peerLookup }) => {
+        peerLookup.invalidate(permit, "unobservedBranch", null);
+      });
+      yield* withReceipts(({ peerLookup }) =>
+        peerLookup.read(initialId, true, 1)
+      );
+
+      const advance = (now: number) =>
+        withReceipts(({ peerLookup }) => {
+          expect(
+            peerLookup.arm(armDraft(`trigger-prune-${now}`, now), now)
+          ).toBe("installed");
+
+          return peerLookup.read(initialId, false, now);
+        });
+
+      expect(yield* advance(retention + 1)).toMatchObject({
+        reason: "unobservedBranch",
+        rows: [],
+        state: "inconclusive",
+      });
+      expect(yield* advance(lifetime + retention - 1)).toMatchObject({
+        reason: "unobservedBranch",
+        rows: [],
+        state: "inconclusive",
+      });
+      expect(yield* advance(lifetime + retention)).toBeNull();
+
+      return yield* Effect.void;
+    }).pipe(Effect.scoped)
+);
+
+it.effect(
   "unknown correlations read by primary key with no extra Issuer transaction",
   () =>
     Effect.gen(function* unknownPermit() {
       const { sql } = yield* testStoreFor(serviceDid);
       let txCount = 0;
+      const reads: string[] = [];
 
       const watched: Sql = {
-        exec: sql.exec,
+        exec: (query, ...args) => {
+          reads.push(query);
+
+          return sql.exec(query, ...args);
+        },
         transaction: (run) => {
           txCount += 1;
 
@@ -487,13 +593,19 @@ it.effect(
       );
 
       const before = txCount;
+      reads.length = 0;
+
+      const unknown = claim(initialId, "freshProbe");
+
+      expect(yield* store.activeLookup(unknown, issuerCommit, 0)).toBe(false);
+      expect(reads).toHaveLength(1);
+      expect(reads[0]).toContain(
+        "FROM peer_lookup_windows WHERE correlation_id=?"
+      );
+      expect(txCount).toBe(before);
+
       expect(
-        yield* store.reserveLookup(
-          claim(initialId, "freshProbe"),
-          issuerCommit,
-          issuerCommit,
-          0
-        )
+        yield* store.reserveLookup(unknown, issuerCommit, issuerCommit, 0)
       ).toBeNull();
       expect(txCount).toBe(before);
     }).pipe(Effect.scoped)

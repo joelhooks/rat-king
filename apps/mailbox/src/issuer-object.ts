@@ -16,7 +16,7 @@ import {
 import { nameDid, PreservedDocument } from "./issuer-policy.ts";
 import { routeIssuer } from "./issuer-runtime.ts";
 import { IssuerStore, issuerStore } from "./issuer-store.ts";
-import type { IssuerTransaction, RetiredName } from "./issuer-store.ts";
+import type { IssuerTransaction } from "./issuer-store.ts";
 import { issuerConfig } from "./issuer.ts";
 import {
   directoryMode,
@@ -26,11 +26,9 @@ import {
 import { applySeedBatch } from "./name-state-seed.ts";
 import { NameState } from "./name-state.ts";
 import { drainTickets } from "./name-tickets.ts";
-import {
-  observeCandidateMailbox,
-  withMailboxBinding,
-} from "./peer-lookup-dispatch.ts";
-import type { LookupReach } from "./peer-lookup-dispatch.ts";
+import { lookupReach, withLookupBindings } from "./peer-lookup-dispatch.ts";
+import type { LookupDispatchObservation } from "./peer-lookup-dispatch.ts";
+import { newLookupTrace } from "./peer-lookup-evidence.ts";
 import type {
   LookupTrace,
   PeerLookupArmValue,
@@ -45,16 +43,20 @@ export { issuerInstance } from "./issuer-policy.ts";
 export class Issuer extends DurableObject<Bindings> {
   private readonly store;
   private bootstrapFreshUntil = 0;
-  private readonly lookupMailbox: AsyncLocalStorage<Bindings["MAILBOX"]>;
+  private readonly lookupScope: AsyncLocalStorage<LookupDispatchObservation>;
 
   constructor(ctx: DurableObjectState, env: Bindings) {
-    const lookupMailbox = new AsyncLocalStorage<Bindings["MAILBOX"]>();
+    const scope = new AsyncLocalStorage<LookupDispatchObservation>();
 
     super(
       ctx,
-      withMailboxBinding(env, () => lookupMailbox.getStore() ?? env.MAILBOX)
+      withLookupBindings(
+        env,
+        () => scope.getStore(),
+        () => true
+      )
     );
-    this.lookupMailbox = lookupMailbox;
+    this.lookupScope = scope;
     this.store = issuerStore({
       exec: (query: string, ...values: readonly (string | number)[]) =>
         ctx.storage.sql.exec(query, ...values),
@@ -93,25 +95,37 @@ export class Issuer extends DurableObject<Bindings> {
     );
   }
 
-  protected observeLookup<A>(did: string, use: () => Promise<A>) {
-    const observed = observeCandidateMailbox(this.env.MAILBOX, did);
+  private observeLookup<A>(candidate: string, use: () => Promise<A>) {
+    const trace = newLookupTrace();
 
-    return this.lookupMailbox.run(observed.port, () =>
+    return this.lookupScope.run({ candidate, trace }, () =>
       Effect.runPromise(
         Effect.promise(use).pipe(
-          Effect.map((value) => ({ reach: observed.reach(), value }))
+          Effect.map((value) => ({ reach: lookupReach(trace), value }))
         )
       )
     );
   }
 
   observeSignerBackfill(json: string, did: string, candidate = did) {
-    return Effect.runPromise(
-      Effect.promise(() =>
-        this.observeLookup(candidate, () =>
-          this.backfillDirectoryDocument(json, true, did)
-        )
-      ).pipe(Effect.map(({ reach, value }) => ({ outcome: value, reach })))
+    return this.observeLookup(candidate, () =>
+      this.backfillDirectoryDocument(json, true, did)
+    );
+  }
+
+  observeDirectoryBootstrap(candidate: string, configured?: string) {
+    return this.observeLookup(candidate, () =>
+      this.directoryBootstrap(configured)
+    );
+  }
+
+  observeDirectoryDocument(candidate: string, did: string) {
+    return this.observeLookup(candidate, () => this.directoryDocument(did));
+  }
+
+  observeDirectoryPeerState(did: string, configured?: string) {
+    return this.observeLookup(did, () =>
+      this.directoryPeerState(did, configured)
     );
   }
 
@@ -208,6 +222,24 @@ export class Issuer extends DurableObject<Bindings> {
     );
   }
 
+  activePeerLookup(claim: PeerLookupClaimValue, workerCommit: string) {
+    if (workerCommit !== bundle.commit) {
+      return Promise.resolve(false);
+    }
+
+    return Effect.runPromise(
+      Effect.gen(function* activeLookup() {
+        const now = yield* Clock.currentTimeMillis;
+        const store = yield* IssuerStore;
+
+        return yield* store.activeLookup(claim, workerCommit, now);
+      }).pipe(
+        Effect.provide(this.store),
+        Effect.catchCause(() => Effect.succeed(false))
+      )
+    );
+  }
+
   reservePeerLookup(claim: PeerLookupClaimValue, workerCommit: string) {
     return Effect.runPromise(
       Effect.gen(function* reserveLookup() {
@@ -287,28 +319,7 @@ export class Issuer extends DurableObject<Bindings> {
     );
   }
 
-  directoryPeerState(
-    did: string,
-    configured?: string,
-    observeDispatch = false
-  ): Promise<{
-    readonly directory: string;
-    readonly reach?: LookupReach;
-    readonly document: string | undefined;
-    readonly retirement: RetiredName | undefined;
-  }> {
-    const read = () => this.readDirectoryPeerState(did, configured);
-
-    return observeDispatch
-      ? Effect.runPromise(
-          Effect.promise(() => this.observeLookup(did, read)).pipe(
-            Effect.map(({ reach, value }) => ({ ...value, reach }))
-          )
-        )
-      : read();
-  }
-
-  private readDirectoryPeerState(did: string, configured?: string) {
+  directoryPeerState(did: string, configured?: string) {
     const mode = this.configuredDirectoryMode(configured);
 
     return Effect.runPromise(

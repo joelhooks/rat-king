@@ -53,14 +53,30 @@ it.effect(
       );
 
       const probePoint =
-        "return yield* peerResponse(request, url, env, issuer, scope, tagged);";
+        "return yield* peerResponse(request, url, peerEnv, issuer, scope, tagged);";
 
       const faultedWorker = mutate(
         workerSource,
         probePoint,
         `
         if (tagged?.observation.candidate === "did:web:worker-dispatch.example.invalid") {
-          env.MAILBOX.getByName(tagged.observation.candidate);
+          const mixedCase = "did:web:WORKER-DISPATCH.example.invalid";
+          const id = peerEnv.MAILBOX.idFromName(mixedCase);
+          peerEnv.MAILBOX.get(peerEnv.MAILBOX.idFromString(id.toString()));
+        }
+        if (tagged?.observation.candidate === "did:web:worker-id-dispatch.example.invalid") {
+          const id = env.MAILBOX.idFromName(tagged.observation.candidate);
+          peerEnv.MAILBOX.get(id);
+        }
+        if (tagged?.observation.candidate === "did:web:worker-string-id-dispatch.example.invalid") {
+          const id = env.MAILBOX.idFromName(tagged.observation.candidate);
+          peerEnv.MAILBOX.idFromString(id.toString());
+        }
+        if (tagged?.observation.candidate === "did:web:unknown-mailbox-id.example.invalid") {
+          peerEnv.MAILBOX.get(peerEnv.MAILBOX.newUniqueId());
+        }
+        if (tagged?.observation.candidate === "did:web:agent-dispatch.example.invalid") {
+          yield* Effect.promise(() => peerEnv.AGENT?.getByName("did:web:AGENT-DISPATCH.example.invalid").wake() ?? Promise.resolve());
         }
         ${probePoint}
       `
@@ -104,8 +120,38 @@ it.effect(
       `
       );
 
-      const faultedIssuer = mutate(
+      const bootstrapPoint =
+        "  observeDirectoryBootstrap(candidate: string, configured?: string) {";
+
+      const faultedBootstrap = mutate(
         faultedRead,
+        bootstrapPoint,
+        `${bootstrapPoint}
+          if (candidate === "did:web:issuer-bootstrap-dispatch.example.invalid") {
+            return this.observeLookup(candidate, () => {
+              this.env.MAILBOX.idFromName(candidate);
+              return this.directoryBootstrap(configured);
+            });
+          }`
+      );
+
+      const documentPoint =
+        "  observeDirectoryDocument(candidate: string, did: string) {";
+
+      const faultedDocument = mutate(
+        faultedBootstrap,
+        documentPoint,
+        `${documentPoint}
+          if (candidate === "did:web:issuer-document-dispatch.example.invalid") {
+            return this.observeLookup(candidate, () => {
+              this.env.MAILBOX.idFromName(did);
+              return this.directoryDocument(did);
+            });
+          }`
+      );
+
+      const faultedIssuer = mutate(
+        faultedDocument,
         backfillPoint,
         `${backfillPoint}.pipe(
         Effect.tap(() => did === "did:web:backfill-reach.example.invalid"
@@ -169,5 +215,6 @@ it.effect(
       );
 
       expect(Number(code)).toBe(0);
-    }).pipe(Effect.provide(NodeServices.layer))
+    }).pipe(Effect.provide(NodeServices.layer)),
+  75_000
 );

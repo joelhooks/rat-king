@@ -163,7 +163,7 @@ export interface PeerLookupWindow {
   readonly state: "pending" | "invalid" | "inconclusive" | "complete";
 }
 
-export const receiptAckMillis = 2000;
+export const receiptAckMillis = 10_000;
 
 export const maxArmMillis = 30 * 60 * 1000;
 

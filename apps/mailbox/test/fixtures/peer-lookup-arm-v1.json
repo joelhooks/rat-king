@@ -4,6 +4,7 @@
     "kind": "x-ratking-lookup-kind"
   },
   "kinds": ["freshProbe", "fixedFixture"],
+  "highSSignature": "fPJ7GI0DT36KUjgDBLUaw8CJaeJ38hs1pgtI_EdmmXiQ6Hj52Kl3G21XSwfNNAneEBnA5C1igS5J4iQSaOANnA",
   "publicKey": {
     "kty": "EC",
     "crv": "P-256",

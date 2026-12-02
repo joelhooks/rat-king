@@ -53,5 +53,19 @@ it.effect(
       expect(yield* verify(key, bytes, unbase64url(signed.signature))).toBe(
         true
       );
+
+      const high = unbase64url(vector.highSSignature);
+
+      const mathematicallyValid = yield* cryptoOperation(() =>
+        crypto.subtle.verify(
+          { hash: "SHA-256", name: "ECDSA" },
+          key,
+          new Uint8Array(high),
+          new Uint8Array(bytes)
+        )
+      );
+
+      expect(mathematicallyValid).toBe(true);
+      expect(yield* verify(key, bytes, high)).toBe(false);
     })
 );

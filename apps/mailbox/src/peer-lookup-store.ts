@@ -106,9 +106,13 @@ const setFault = (
 };
 
 const discardable = `SELECT w.correlation_id FROM peer_lookup_windows AS w WHERE
-  (w.expires_at<=? AND NOT EXISTS (SELECT 1 FROM peer_lookup_receipts r WHERE r.correlation_id=w.correlation_id))
+  (w.expires_at<=? AND w.fault IS NULL
+    AND NOT EXISTS (SELECT 1 FROM peer_lookup_receipts r WHERE r.correlation_id=w.correlation_id)
+    AND NOT EXISTS (SELECT 1 FROM peer_lookup_slots s WHERE s.correlation_id=w.correlation_id))
   OR w.expires_at<=?
-  OR (w.closed_at<=? AND NOT EXISTS (SELECT 1 FROM peer_lookup_receipts r WHERE r.correlation_id=w.correlation_id AND r.read_at IS NULL))`;
+  OR (w.closed_at<=? AND w.fault IS NULL
+    AND NOT EXISTS (SELECT 1 FROM peer_lookup_receipts r WHERE r.correlation_id=w.correlation_id AND r.read_at IS NULL)
+    AND NOT EXISTS (SELECT 1 FROM peer_lookup_slots s WHERE s.correlation_id=w.correlation_id AND s.sealed=0))`;
 
 const prune = (sql: Sql, now: number) => {
   const cutoff = now - retentionMillis;
@@ -173,6 +177,23 @@ const overdueSlot = (sql: Sql, correlationId: string, now: number) => {
   );
 
   return row !== undefined;
+};
+
+export const activePeerLookup = (
+  sql: Sql,
+  claim: PeerLookupClaimValue,
+  commit: string,
+  now: number
+) => {
+  const window = windowAt(sql, claim.correlationId);
+
+  return (
+    window?.closedAt === null &&
+    window.fault === null &&
+    window.expiresAt > now &&
+    window.serviceDid === claim.serviceDid &&
+    window.issuerCommit === commit
+  );
 };
 
 export const reservePeerLookup = (
