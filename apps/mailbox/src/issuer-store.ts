@@ -27,6 +27,15 @@ import type {
   NameStateValue,
   TicketValue,
 } from "./name-state.ts";
+import type {
+  PeerLookupClaimValue,
+  PeerLookupPermit,
+} from "./peer-lookup-evidence.ts";
+import {
+  peerLookupTransactions,
+  activePeerLookup,
+  reservePeerLookup,
+} from "./peer-lookup-store.ts";
 import type { Sql } from "./sqlite.ts";
 import { storageOperation } from "./store.ts";
 import type { RetirementValue } from "./store.ts";
@@ -53,6 +62,7 @@ export interface RoleEntry {
 }
 
 export interface IssuerTransaction {
+  readonly peerLookup: ReturnType<typeof peerLookupTransactions>;
   readonly spendScanReads: (
     caller: string,
     now: number,
@@ -136,6 +146,17 @@ export class IssuerStore extends Context.Service<
       },
       XrpcFailure
     >;
+    readonly activeLookup: (
+      claim: PeerLookupClaimValue,
+      commit: string,
+      now: number
+    ) => Effect.Effect<boolean, XrpcFailure>;
+    readonly reserveLookup: (
+      claim: PeerLookupClaimValue,
+      workerCommit: string,
+      issuerCommit: string,
+      now: number
+    ) => Effect.Effect<PeerLookupPermit | null, XrpcFailure>;
     readonly transaction: <A>(
       operation: (tx: IssuerTransaction) => A
     ) => Effect.Effect<A, XrpcFailure>;
@@ -263,6 +284,26 @@ export const issuerStore = (sql: Sql) => {
   );
   sql.exec(
     "CREATE TABLE IF NOT EXISTS scan_reads (caller TEXT NOT NULL, at INTEGER NOT NULL, reads INTEGER NOT NULL, PRIMARY KEY(caller, at))"
+  );
+  sql.exec(
+    "CREATE TABLE IF NOT EXISTS peer_lookup_windows (correlation_id TEXT PRIMARY KEY, service_did TEXT NOT NULL, expires_at INTEGER NOT NULL, issuer_commit TEXT NOT NULL, closed_at INTEGER, read_at INTEGER, fault TEXT, fault_dispatch TEXT, ignored_after_complete INTEGER NOT NULL DEFAULT 0)"
+  );
+
+  const [ignoredCounter] = sql.exec(
+    "SELECT name FROM pragma_table_info('peer_lookup_windows') WHERE name='ignored_after_complete'"
+  );
+
+  if (ignoredCounter === undefined) {
+    sql.exec(
+      "ALTER TABLE peer_lookup_windows ADD COLUMN ignored_after_complete INTEGER NOT NULL DEFAULT 0"
+    );
+  }
+
+  sql.exec(
+    "CREATE TABLE IF NOT EXISTS peer_lookup_receipts (correlation_id TEXT NOT NULL, kind TEXT NOT NULL, completed_at INTEGER NOT NULL, receipt TEXT NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0, read_at INTEGER, PRIMARY KEY(correlation_id, kind))"
+  );
+  sql.exec(
+    "CREATE TABLE IF NOT EXISTS peer_lookup_slots (reservation_id INTEGER PRIMARY KEY AUTOINCREMENT, correlation_id TEXT NOT NULL, kind TEXT NOT NULL, reserved_at INTEGER NOT NULL, sealed INTEGER NOT NULL DEFAULT 0, UNIQUE(correlation_id,kind))"
   );
   sql.exec("CREATE INDEX IF NOT EXISTS scan_reads_expiry ON scan_reads (at)");
   sql.exec("CREATE INDEX IF NOT EXISTS retired_did ON retired (did)");
@@ -464,6 +505,7 @@ export const issuerStore = (sql: Sql) => {
         ),
         (row) => Schema.decodeUnknownSync(ParentRow)(row).parent.name
       ).at(0),
+    peerLookup: peerLookupTransactions(sql),
     projectedRetirements: (after, limit) =>
       Array.from(
         sql.exec(
@@ -589,6 +631,8 @@ export const issuerStore = (sql: Sql) => {
   return Layer.succeed(
     IssuerStore,
     IssuerStore.of({
+      activeLookup: (claim, commit, now) =>
+        storageOperation(() => activePeerLookup(sql, claim, commit, now)),
       readPeer: (did, readCutover) =>
         storageOperation(() => {
           const doc = transaction.authDocument(did);
@@ -599,6 +643,10 @@ export const issuerStore = (sql: Sql) => {
             retirement: transaction.retiredDid(did),
           };
         }),
+      reserveLookup: (claim, workerCommit, issuerCommit, now) =>
+        storageOperation(() =>
+          reservePeerLookup(sql, claim, workerCommit, issuerCommit, now)
+        ),
       transaction: (operation) =>
         storageOperation(() => sql.transaction(() => operation(transaction))),
     })

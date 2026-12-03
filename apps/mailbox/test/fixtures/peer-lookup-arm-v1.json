@@ -1,0 +1,26 @@
+{
+  "headers": {
+    "correlation": "x-ratking-lookup-correlation",
+    "kind": "x-ratking-lookup-kind"
+  },
+  "kinds": ["freshProbe", "fixedFixture"],
+  "highSSignature": "fPJ7GI0DT36KUjgDBLUaw8CJaeJ38hs1pgtI_EdmmXiQ6Hj52Kl3G21XSwfNNAneEBnA5C1igS5J4iQSaOANnA",
+  "publicKey": {
+    "kty": "EC",
+    "crv": "P-256",
+    "x": "axfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY",
+    "y": "T-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU"
+  },
+  "signed": {
+    "grant": {
+      "correlationId": "00000000-0000-4000-8000-000000000001",
+      "serviceDid": "did:web:service.example.invalid",
+      "expiresAt": 1800000000000,
+      "issuerCommit": "0123456789abcdef0123456789abcdef01234567"
+    },
+    "keyId": "did:web:operator.example.invalid#atproto",
+    "operatorDid": "did:web:operator.example.invalid",
+    "signature": "fPJ7GI0DT36KUjgDBLUaw8CJaeJ38hs1pgtI_EdmmXhvF4cFJ1aI5ZKotPgyy_YhrM05yXm1HVap16awk4MXtQ"
+  },
+  "signingBytes": "cmF0a2luZy5wZWVyLWxvb2t1cC1hcm0udjEKWyJkaWQ6d2ViOm9wZXJhdG9yLmV4YW1wbGUuaW52YWxpZCIsImRpZDp3ZWI6b3BlcmF0b3IuZXhhbXBsZS5pbnZhbGlkI2F0cHJvdG8iLCIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJkaWQ6d2ViOnNlcnZpY2UuZXhhbXBsZS5pbnZhbGlkIiwxODAwMDAwMDAwMDAwLCIwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3Il0"
+}

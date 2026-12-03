@@ -27,6 +27,11 @@ export interface Bindings {
   readonly HOSTED_AGENTS?: string;
   readonly AGENT?: {
     readonly getByName: (did: string) => { readonly wake: () => Promise<void> };
+    readonly get?: (id: DurableObjectId) => {
+      readonly wake: () => Promise<void>;
+    };
+    readonly idFromName?: (did: string) => DurableObjectId;
+    readonly idFromString?: (id: string) => DurableObjectId;
   };
   readonly AGENT_IDENTITIES_CREDENTIAL?: HostedBindings["AGENT_IDENTITIES_CREDENTIAL"];
   readonly AGENT_MODEL?: HostedBindings["AGENT_MODEL"];

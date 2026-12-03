@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+
 import { EnvelopeFailure } from "@rat-king/envelope/failure";
 import { openPlaintext } from "@rat-king/envelope/signed";
 import * as DirectoryDocuments from "@rat-king/lexicon/admin.getDirectoryDocuments";
@@ -33,7 +35,7 @@ import * as Resolve from "@rat-king/lexicon/runtime.resolveLease";
 import type { Request as XrpcRequest } from "@rat-king/lexicon/transport";
 import { XrpcFailure } from "@rat-king/lexicon/xrpc-failure";
 import { DurableObject } from "cloudflare:workers";
-import { Cause, Clock, Effect, Layer, Option, Schema } from "effect";
+import { Cause, Clock, Duration, Effect, Layer, Option, Schema } from "effect";
 
 import { defaultStatus } from "../../../packages/mailbox-client/src/attention.ts";
 import { PayloadJson } from "../../../packages/mailbox-client/src/payload.ts";
@@ -41,6 +43,7 @@ import { AttentionDirectory } from "./attention-directory.ts";
 import { attentionMethods, attentionRequest } from "./attention-http.ts";
 import { authenticate, authenticateClaims, DidResolver } from "./auth.ts";
 import type { Bindings } from "./bindings.ts";
+import { bundle } from "./bundle.ts";
 import {
   ackNameState,
   applyNameTicket,
@@ -96,6 +99,31 @@ import { nameHealth } from "./name-health.ts";
 import { seedNameStateNsid } from "./name-state-seed.ts";
 import { NameState, Ticket, TicketReply } from "./name-state.ts";
 import { mailboxCall } from "./name-tickets.ts";
+import {
+  observeIssuerRead,
+  lookupReach,
+  sameLookupDid,
+  withLookupBindings,
+} from "./peer-lookup-dispatch.ts";
+import type { LookupDispatchObservation } from "./peer-lookup-dispatch.ts";
+import {
+  armCheckMillis,
+  faultLookupCapture,
+  finishLookupEvidence,
+  lookupTag,
+  newLookupTrace,
+} from "./peer-lookup-evidence.ts";
+import type {
+  LookupEvidenceWriter,
+  LookupTrace,
+  PeerLookupClaimValue,
+  PeerLookupTag,
+} from "./peer-lookup-evidence.ts";
+import {
+  isLookupEvidenceAdmin,
+  peerLookupAdmin,
+  peerLookupOperatorDocuments,
+} from "./peer-lookup-http.ts";
 import { replayLayer } from "./replay.ts";
 import { confirmResolution } from "./resolution.ts";
 import {
@@ -170,14 +198,7 @@ const withTurnStart = Effect.fn("Mailbox.withTurnStart")(
   }
 );
 
-declare const __BUNDLE_VERSION__: string;
-
-declare const __BUNDLE_COMMIT__: string;
-
-export const bundle = {
-  commit: __BUNDLE_COMMIT__,
-  version: __BUNDLE_VERSION__,
-};
+export { bundle } from "./bundle.ts";
 
 const unknownPosition = () => ({});
 
@@ -197,13 +218,18 @@ const MessagePosition = Schema.Struct({
 });
 
 const armTraffic = Effect.fn("Traffic.arm")(function* arm(
-  ctx: DurableObjectState
+  ctx: DurableObjectState,
+  lookupWake: AsyncLocalStorage<() => void>
 ) {
   const now = yield* Clock.currentTimeMillis;
   const alarm = yield* Effect.promise(() => ctx.storage.getAlarm());
 
   if (alarm === null || alarm > now + 1000) {
-    yield* Effect.promise(() => ctx.storage.setAlarm(now + 1000));
+    yield* Effect.promise(() => {
+      lookupWake.getStore()?.();
+
+      return ctx.storage.setAlarm(now + 1000);
+    });
   }
 });
 
@@ -235,8 +261,20 @@ export class Mailbox extends DurableObject<Bindings> {
   private readonly store;
   private readonly sql;
   private readonly feedSockets;
-  constructor(ctx: DurableObjectState, env: Bindings) {
+  private readonly lookupWake = new AsyncLocalStorage<() => void>();
+  private readonly lookupScope: AsyncLocalStorage<LookupDispatchObservation>;
+
+  constructor(ctx: DurableObjectState, bindings: Bindings) {
+    const scope = new AsyncLocalStorage<LookupDispatchObservation>();
+
+    const env = withLookupBindings(
+      bindings,
+      () => scope.getStore(),
+      () => true
+    );
+
     super(ctx, env);
+    this.lookupScope = scope;
     const recipient = ctx.id.name;
 
     if (recipient?.startsWith("did:web:") !== true) {
@@ -294,7 +332,7 @@ export class Mailbox extends DurableObject<Bindings> {
           ctx.waitUntil(Effect.runPromise(this.flushNameState()));
         }
       },
-      armTraffic(this.ctx),
+      armTraffic(this.ctx, this.lookupWake),
       env.DELEGATION === "true",
       {
         transaction: (operation, staged) =>
@@ -965,15 +1003,38 @@ export class Mailbox extends DurableObject<Bindings> {
       ).pipe(Effect.provide(this.store))
     );
   }
-  registeredDocument() {
-    return Effect.runPromise(
-      MailboxStore.use((store) =>
-        store.transaction((tx) => {
-          const document = tx.document();
+  private readRegisteredDocument() {
+    return MailboxStore.use((store) =>
+      store.transaction((tx) => {
+        const document = tx.document();
 
-          return document === undefined ? undefined : JSON.stringify(document);
-        })
-      ).pipe(Effect.provide(this.store))
+        return document === undefined ? undefined : JSON.stringify(document);
+      })
+    ).pipe(Effect.provide(this.store));
+  }
+
+  registeredDocument() {
+    return Effect.runPromise(this.readRegisteredDocument());
+  }
+
+  observedRegisteredDocument(candidate: string) {
+    const trace = newLookupTrace();
+    const recipient = this.ctx.id.name;
+
+    const observe = () => {
+      if (recipient !== undefined && sameLookupDid(recipient, candidate)) {
+        trace.wake = "attempted";
+      }
+    };
+
+    return this.lookupScope.run({ candidate, trace }, () =>
+      this.lookupWake.run(observe, () =>
+        Effect.runPromise(
+          this.readRegisteredDocument().pipe(
+            Effect.map((document) => ({ document, reach: lookupReach(trace) }))
+          )
+        )
+      )
     );
   }
   settle(
@@ -1910,7 +1971,8 @@ const cacheDirectoryDocument = Effect.fn("Issuer.cacheDirectoryDocument")(
 );
 
 const knownXrpc = (path: string, nsid: string) =>
-  path.startsWith("/xrpc/") && methods.has(nsid);
+  path.startsWith("/xrpc/") &&
+  (methods.has(nsid) || isLookupEvidenceAdmin(nsid));
 
 const seedProcedure = (
   nsid: string,
@@ -1927,21 +1989,51 @@ const seedProcedure = (
     : undefined;
 };
 
+interface RequestScope extends FailureScope {
+  lookupEvidence?: {
+    readonly writer: () => LookupEvidenceWriter;
+    readonly claim: PeerLookupClaimValue;
+    readonly did: string;
+    readonly trace: LookupTrace;
+  };
+}
+
+const decodePeerParams = (url: URL) =>
+  Peer.decodeParams([...url.searchParams.entries()]).pipe(
+    Effect.mapError(() => failure("InvalidRequest"))
+  );
+
 const peerResponse = Effect.fn("Mailbox.peerResponse")(function* peerResponse(
   request: Request,
   url: URL,
   env: Bindings,
-  issuer: string
+  issuer: string,
+  scope: RequestScope,
+  tagged?: {
+    readonly tag: typeof PeerLookupTag.Type;
+    readonly observation: LookupDispatchObservation;
+  }
 ) {
   if (request.method !== "GET") {
     return yield* Effect.fail(failure("InvalidRequest"));
   }
 
-  const params = yield* Peer.decodeParams([...url.searchParams.entries()]).pipe(
-    Effect.mapError(() => failure("InvalidRequest"))
-  );
+  const params =
+    tagged === undefined
+      ? yield* decodePeerParams(url)
+      : { did: tagged.observation.candidate };
 
   const directory = env.ISSUER;
+  const trace = tagged?.observation.trace;
+
+  if (directory !== undefined && tagged !== undefined) {
+    scope.lookupEvidence = {
+      claim: { ...tagged.tag, serviceDid: issuer },
+      did: params.did,
+      trace: tagged.observation.trace,
+      writer: () => directory.getByName(issuerInstance),
+    };
+  }
 
   const state =
     directory === undefined
@@ -1950,13 +2042,32 @@ const peerResponse = Effect.fn("Mailbox.peerResponse")(function* peerResponse(
           document: undefined,
           retirement: undefined,
         }
-      : yield* mailboxCall(() =>
-          directory
-            .getByName(issuerInstance)
-            .directoryPeerState(params.did, env.NAME_STATE_VIEWS)
-        );
+      : yield* mailboxCall(() => {
+          const singleton = directory.getByName(issuerInstance);
 
-  const document = yield* peerDocument(env, issuer, params.did, state.document);
+          const ordinary = () =>
+            singleton.directoryPeerState(params.did, env.NAME_STATE_VIEWS);
+
+          return trace === undefined
+            ? ordinary()
+            : observeIssuerRead(
+                trace,
+                () =>
+                  singleton.observeDirectoryPeerState(
+                    params.did,
+                    env.NAME_STATE_VIEWS
+                  ),
+                ordinary
+              );
+        });
+
+  const document = yield* peerDocument(
+    env,
+    issuer,
+    params.did,
+    state.document,
+    trace
+  );
 
   const value = { directory: state.directory, document };
 
@@ -1971,14 +2082,130 @@ const peerResponse = Effect.fn("Mailbox.peerResponse")(function* peerResponse(
   return Response.json(yield* Schema.encodeEffect(Peer.Output)(output));
 });
 
+interface PeerLookupProbe {
+  readonly duplicate: boolean;
+  readonly observation: LookupDispatchObservation | undefined;
+  readonly tag: typeof PeerLookupTag.Type;
+}
+
+const peerLookupProbe = Effect.fn("Mailbox.peerLookupProbe")(
+  function* peerLookupProbe(
+    request: Request,
+    url: URL,
+    context?: Pick<ExecutionContext, "waitUntil">
+  ) {
+    if (
+      context === undefined ||
+      url.pathname !== Peer.Method.path ||
+      request.method !== "GET"
+    ) {
+      return Option.none<PeerLookupProbe>();
+    }
+
+    const tag = lookupTag(request.headers);
+
+    if (tag === null) {
+      return Option.none<PeerLookupProbe>();
+    }
+
+    const duplicate = url.searchParams.getAll("did").length > 1;
+    const decoded = yield* Effect.option(decodePeerParams(url));
+
+    const observation = decoded.pipe(
+      Option.map(({ did }) => ({ candidate: did, trace: newLookupTrace() })),
+      Option.getOrUndefined
+    );
+
+    return Option.some({ duplicate, observation, tag });
+  }
+);
+
+const matchedPeerLookup = Effect.fn("Mailbox.matchedPeerLookup")(
+  function* matchedPeerLookup(
+    env: Bindings,
+    probe: PeerLookupProbe | undefined,
+    issuer: string,
+    context: Pick<ExecutionContext, "waitUntil"> | undefined
+  ) {
+    const directory = env.ISSUER;
+
+    if (
+      probe === undefined ||
+      directory === undefined ||
+      context === undefined
+    ) {
+      return Option.none();
+    }
+
+    const claim = { ...probe.tag, serviceDid: issuer };
+    const writer = () => directory.getByName(issuerInstance);
+
+    const active = yield* mailboxCall(() =>
+      writer().activePeerLookup(claim, bundle.commit)
+    ).pipe(
+      Effect.flatMap(Schema.decodeUnknownEffect(Schema.Boolean)),
+      Effect.timeoutOrElse({
+        duration: Duration.millis(armCheckMillis),
+        orElse: () => Effect.fail("armCheckFailed" as const),
+      }),
+      Effect.option
+    );
+
+    if (Option.isNone(active)) {
+      const services = yield* Effect.context();
+      yield* Effect.try(() => {
+        context.waitUntil(
+          Effect.runPromiseWith(services)(
+            faultLookupCapture(writer, claim, bundle.commit, "armCheckFailed")
+          )
+        );
+      }).pipe(Effect.ignore);
+    }
+
+    if (!Option.getOrElse(active, () => false)) {
+      return Option.none();
+    }
+
+    if (probe.duplicate) {
+      return yield* failure("DuplicatePeerLookupDid", 400);
+    }
+
+    return Option.fromNullishOr(probe.observation).pipe(
+      Option.map((observation) => ({ observation, tag: probe.tag }))
+    );
+  }
+);
+
+const xrpcDocuments = (env: Bindings, nsid: string) =>
+  isLookupEvidenceAdmin(nsid)
+    ? Effect.succeed(peerLookupOperatorDocuments(env))
+    : requestDocuments(env, nsid);
+
+const lookupEnvironment = (
+  env: Bindings,
+  probe: Pick<PeerLookupProbe, "observation"> | undefined,
+  active: boolean
+) =>
+  probe?.observation === undefined
+    ? env
+    : withLookupBindings(
+        env,
+        () => probe.observation,
+        () => active
+      );
+
 const handleRequest = (
   request: Request,
   env: Bindings,
-  scope: FailureScope,
+  scope: RequestScope,
   context?: Pick<ExecutionContext, "waitUntil">
 ) =>
   Effect.gen(function* handle() {
     const url = new URL(request.url);
+
+    const probe = Option.getOrUndefined(
+      yield* peerLookupProbe(request, url, context)
+    );
 
     if (url.pathname === "/.well-known/rat-king/version") {
       return Response.json(bundle);
@@ -2010,7 +2237,11 @@ const handleRequest = (
       return Response.json({ error: "InvalidRequest" }, { status: 404 });
     }
 
-    const documents = yield* requestDocuments(env, nsid);
+    const evidenceAdmin = isLookupEvidenceAdmin(nsid);
+
+    const authEnv = lookupEnvironment(env, probe, false);
+
+    const documents = yield* xrpcDocuments(authEnv, nsid);
 
     const issuer = yield* authenticate({
       audience: `${env.SERVICE_DID}#mailbox`,
@@ -2019,6 +2250,17 @@ const handleRequest = (
       nsid,
     }).pipe(Effect.provide(Layer.merge(documents, replayLayer(env))));
 
+    if (evidenceAdmin) {
+      return yield* peerLookupAdmin(
+        request,
+        url,
+        env,
+        issuer,
+        nsid,
+        context !== undefined
+      ).pipe(Effect.provide(documents));
+    }
+
     const seed = seedProcedure(nsid, request, env, issuer);
 
     if (seed !== undefined) {
@@ -2026,7 +2268,13 @@ const handleRequest = (
     }
 
     if (nsid === Peer.Method.nsid) {
-      return yield* peerResponse(request, url, env, issuer);
+      const tagged = Option.getOrUndefined(
+        yield* matchedPeerLookup(env, probe, issuer, context)
+      );
+
+      const peerEnv = lookupEnvironment(env, tagged, true);
+
+      return yield* peerResponse(request, url, peerEnv, issuer, scope, tagged);
     }
 
     const trafficResponse = yield* serviceRequest(
@@ -2183,17 +2431,40 @@ export const fetchRequest = (
   context?: Pick<ExecutionContext, "waitUntil">
 ) => {
   const nsid = new URL(request.url).pathname.slice("/xrpc/".length);
-  const scope: FailureScope = { method: methods.has(nsid) ? nsid : "unknown" };
+
+  const scope: RequestScope = {
+    method: methods.has(nsid) || isLookupEvidenceAdmin(nsid) ? nsid : "unknown",
+  };
 
   return handleRequest(request, env, scope, context).pipe(
     Effect.tap((response) => logFailure(scope, response)),
-    Effect.catchTag("XrpcFailure", (error) => respondToFailure(scope, error))
+    Effect.catchTag("XrpcFailure", (error) => respondToFailure(scope, error)),
+    Effect.tap(() => {
+      const evidence = scope.lookupEvidence;
+
+      if (evidence === undefined || context === undefined) {
+        return Effect.void;
+      }
+
+      const { writer, claim, did, trace } = evidence;
+
+      return Effect.try(() => {
+        context.waitUntil(
+          Effect.runPromise(
+            finishLookupEvidence(writer, claim, bundle.commit, did, trace)
+          )
+        );
+      }).pipe(Effect.ignore);
+    })
   );
 };
 
 export default {
-  fetch: (request: Request, env: Bindings, context?: ExecutionContext) =>
-    Effect.runPromise(fetchRequest(request, env, context)),
+  fetch: (
+    request: Request,
+    env: Bindings,
+    context?: Pick<ExecutionContext, "waitUntil">
+  ) => Effect.runPromise(fetchRequest(request, env, context)),
   scheduled: (
     _controller: ScheduledController,
     env: Bindings,
