@@ -34,8 +34,8 @@ minimumReleaseAgeExclude:
   - "@alchemy.run/test@2.0.0-beta.87"
   - "@alchemy.run/domain@2.0.0-beta.87"
   - foldkit@0.170.0
-  - xstate@6.0.0-beta.1
-  - "@xstate/effect@1.0.0-beta.0"
+  - xstate@6.0.0-beta.10
+  - "@xstate/effect@1.0.0-beta.4"
   - "@distilled.cloud/acme@1.0.0-rc.20"
   - "@distilled.cloud/aws@1.0.0-rc.20"
   - "@distilled.cloud/axiom@1.0.0-rc.20"

@@ -24,9 +24,9 @@
     "@effect/platform-node": "4.1.4",
     "@mischief/worker": "github:joelhooks/mischief#cccf018bf19f11438309fd0b09a768a7bff347be&path:/apps/worker/bundle",
     "@rat-king/capability": "workspace:*",
-    "@xstate/effect": "1.0.0-beta.0",
+    "@xstate/effect": "1.0.0-beta.4",
     "effect": "4.1.4",
-    "xstate": "6.0.0-beta.1"
+    "xstate": "6.0.0-beta.10"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "5.20261019.1",

@@ -13,7 +13,7 @@
     "@rat-king/lexicon": "workspace:*",
     "@rat-king/mailbox-client": "workspace:*",
     "effect": "4.1.4",
-    "xstate": "6.0.0-beta.1"
+    "xstate": "6.0.0-beta.10"
   },
   "devDependencies": {
     "@effect/vitest": "4.1.4",

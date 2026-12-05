@@ -74,6 +74,10 @@ export declare const consumerMachine: import("xstate").StateMachine<{}, {
             };
         };
     };
+} & {
+    schemas: {
+        rejections: Record<string, import("xstate").StandardSchemaV1<unknown, unknown>>;
+    };
 }, Record<string, (...args: any[]) => void | {
     context?: any;
     children?: any;
