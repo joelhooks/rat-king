@@ -13,6 +13,11 @@ overrides:
   vite: "8.3.4"
   yaml: "2.9.1"
 
+# Only the runner-neutral /paths entry point is used; the Vitest adapter is not.
+peerDependencyRules:
+  allowedVersions:
+    "@xstate/test@2.0.0-beta.6>vitest": "5.1.2"
+
 allowBuilds:
   "@google/genai": true
   esbuild: true
@@ -36,6 +41,7 @@ minimumReleaseAgeExclude:
   - foldkit@0.170.0
   - xstate@6.0.0-beta.10
   - "@xstate/effect@1.0.0-beta.4"
+  - "@xstate/test@2.0.0-beta.6"
   - "@distilled.cloud/acme@1.0.0-rc.20"
   - "@distilled.cloud/aws@1.0.0-rc.20"
   - "@distilled.cloud/axiom@1.0.0-rc.20"
