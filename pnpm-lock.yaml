@@ -237,6 +237,9 @@ importers:
       '@xstate/effect':
         specifier: 1.0.0-beta.4
         version: 1.0.0-beta.4(@oxlint/plugins@1.88.0)(effect@4.1.4)(xstate@6.0.0-beta.10)
+      '@xstate/test':
+        specifier: 2.0.0-beta.6
+        version: 2.0.0-beta.6(effect@4.1.4)(fast-check@4.10.2)(vitest@5.1.2(@types/node@24.19.2)(vite@8.3.4(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))(xstate@6.0.0-beta.10)(zod@4.6.5)
       alchemy:
         specifier: 2.0.0-beta.87
         version: 2.0.0-beta.87(@effect/platform-bun@4.1.4(effect@4.1.4))(@effect/platform-node@4.1.4(effect@4.1.4)(redis@6.3.0))(effect@4.1.4)(vite@8.3.4(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(ws@8.23.0)
@@ -2549,6 +2552,24 @@ packages:
       xstate: ^6.0.0-beta.6
     peerDependenciesMeta:
       '@oxlint/plugins':
+        optional: true
+
+  '@xstate/test@2.0.0-beta.6':
+    resolution: {integrity: sha512-sFAnFtPKuYy8SqVnwAvQd0Y1E8sSvDBYdIPpOtoMQAtUfWNIaD0LzxZ6QsazoPDdm3fhuUK+0+XkWdgDGCznGA==}
+    peerDependencies:
+      effect: ^4.0.0
+      fast-check: ^4.9.0
+      vitest: ^3.0.0 || ^4.0.0
+      xstate: ^6.0.0-beta.9
+      zod: ^3.25.0 || ^4.0.0
+    peerDependenciesMeta:
+      effect:
+        optional: true
+      fast-check:
+        optional: true
+      vitest:
+        optional: true
+      zod:
         optional: true
 
   accepts@2.0.0:
@@ -5484,6 +5505,15 @@ snapshots:
       xstate: 6.0.0-beta.10
     optionalDependencies:
       '@oxlint/plugins': 1.88.0
+
+  '@xstate/test@2.0.0-beta.6(effect@4.1.4)(fast-check@4.10.2)(vitest@5.1.2(@types/node@24.19.2)(vite@8.3.4(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))(xstate@6.0.0-beta.10)(zod@4.6.5)':
+    dependencies:
+      xstate: 6.0.0-beta.10
+    optionalDependencies:
+      effect: 4.1.4
+      fast-check: 4.10.2
+      vitest: 5.1.2(@types/node@24.19.2)(vite@8.3.4(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))
+      zod: 4.6.5
 
   accepts@2.0.0:
     dependencies:

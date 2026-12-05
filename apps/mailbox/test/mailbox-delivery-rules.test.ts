@@ -2,13 +2,16 @@ import { it } from "@effect/vitest";
 import * as Defs from "@rat-king/lexicon/defs";
 import { MailboxHandlers } from "@rat-king/lexicon/mailbox-handlers";
 import * as Page from "@rat-king/lexicon/mailbox.listPage";
-import { Effect, Layer, Schema } from "effect";
+import { assertTestCoverage, testPaths } from "@xstate/test/paths";
+import { Effect, FiberSet, Layer, Result, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
 import { staticResolver } from "../src/auth.ts";
 import { pendingPush, registerDevice } from "../src/device.ts";
 import { listPage } from "../src/inbox-page.ts";
+import { delivery } from "../src/lifecycle.ts";
+import type { DeliveryCommand } from "../src/lifecycle.ts";
 import {
   Caller,
   deliverMessage,
@@ -101,6 +104,186 @@ const install = (
 
     return yield* service.transaction(action);
   }).pipe(Effect.scoped);
+
+const deliveryEdges: Record<
+  Defs.DeliveryStateKnown,
+  Partial<Record<DeliveryCommand, Defs.DeliveryStateKnown>>
+> = {
+  accepted: {
+    expire: "expired",
+    fail: "failed",
+    operatorRead: "acked",
+    queue: "queued",
+  },
+  acked: {},
+  delivered: {
+    ack: "acked",
+    expire: "expired",
+    fail: "failed",
+    inject: "delivered",
+    operatorRead: "acked",
+  },
+  expired: {},
+  failed: {},
+  queued: {
+    expire: "expired",
+    fail: "failed",
+    inject: "delivered",
+    operatorRead: "acked",
+  },
+};
+
+const probeCommands: Record<DeliveryCommand, true> = {
+  ack: true,
+  expire: true,
+  fail: true,
+  inject: true,
+  operatorRead: true,
+  queue: true,
+};
+
+const isCommand = (type: string): type is DeliveryCommand =>
+  Object.hasOwn(probeCommands, type);
+
+it.effect(
+  "walks every delivery edge and observes a typed refusal for every disallowed command",
+  () =>
+    Effect.gen(function* deliveryPaths() {
+      const runPromise = yield* FiberSet.makeRuntimePromise();
+
+      const states = [
+        "accepted",
+        "acked",
+        "delivered",
+        "expired",
+        "failed",
+        "queued",
+      ] as const;
+
+      const commands = Object.keys(probeCommands).filter(isCommand);
+      expect(Object.keys(delivery.states).toSorted()).toEqual(states);
+
+      const observed = new Set<string>();
+      const at = 1000;
+
+      const step = Effect.fnUntraced(function* applyCommand(
+        message: Message,
+        type: string
+      ) {
+        const { current } = message;
+
+        if (!Defs.isDeliveryStateKnown(current.state) || !isCommand(type)) {
+          throw new Error(
+            `Unexpected delivery observation: ${current.state}:${type}`
+          );
+        }
+
+        const expected = deliveryEdges[current.state][type];
+        const label = `${current.state}:${type}`;
+
+        expect(
+          delivery
+            .resolveState({ context: {}, value: current.state })
+            .can({ type }),
+          label
+        ).toBe(expected !== undefined);
+
+        const result = yield* install(message, (tx) =>
+          transitionMessage(tx, message, type, at + current.seq)
+        ).pipe(Effect.result);
+
+        observed.add(label);
+
+        if (expected === undefined) {
+          if (Result.isSuccess(result)) {
+            throw new Error(`Expected a typed refusal: ${label}`);
+          }
+
+          expect(result.failure._tag, label).toBe("XrpcFailure");
+          expect(result.failure, label).toMatchObject({
+            error: "InvalidTransition",
+            status: 400,
+          });
+
+          return message;
+        }
+
+        if (Result.isFailure(result)) {
+          throw result.failure;
+        }
+
+        const expectedReceipt =
+          current.state === expected
+            ? current
+            : {
+                ...current,
+                recordedAt: iso(at + current.seq),
+                seq: current.seq + 1,
+                state: expected,
+              };
+
+        expect(result.success, label).toEqual(expectedReceipt);
+
+        return { ...message, current: result.success };
+      });
+
+      const walkDelivery = testPaths<typeof delivery>;
+
+      const { coverage } = yield* Effect.promise(
+        walkDelivery.bind(undefined, delivery, {
+          checkUnhandled: probeCommands,
+          limit: 64,
+          pathGenerator: "edges",
+          reachable: states,
+          serializeState: ({ value }) => value,
+          sut: {
+            create() {
+              let message = fixture("accepted", at, 1);
+
+              return {
+                read: () => message.current.state,
+                // @effect-diagnostics-next-line asyncFunction:off -- XState awaits this adapter into the Effect test scope.
+                async send({ type }) {
+                  message = await runPromise(step(message, type));
+                },
+              };
+            },
+            projectModel: ({ value }) => value,
+          },
+        })
+      );
+
+      assertTestCoverage(coverage, {
+        stateNodes: 1,
+        sutComparisons: 14,
+        transitions: 1,
+        unknown: "fail",
+      });
+      expect(coverage.transitions.covered).toHaveLength(13);
+
+      const terminalStates = ["acked", "expired", "failed"] as const;
+
+      for (const value of terminalStates) {
+        expect(delivery.resolveState({ context: {}, value }).status).toBe(
+          "done"
+        );
+      }
+
+      yield* Effect.forEach(
+        terminalStates.flatMap((state) =>
+          commands.map((command) => ({ command, state }))
+        ),
+        ({ state, command }) => step(fixture(state, at, 1), command),
+        { discard: true }
+      );
+
+      expect([...observed].toSorted()).toEqual(
+        states
+          .flatMap((state) => commands.map((command) => `${state}:${command}`))
+          .toSorted()
+      );
+    })
+);
 
 const deliver = (message: Message, at: number) =>
   install(message, (tx) =>
