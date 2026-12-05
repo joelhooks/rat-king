@@ -30,7 +30,7 @@
     "@effect/vitest": "4.1.4",
     "@oxlint/plugins": "1.88.0",
     "@types/node": "24.19.2",
-    "@xstate/effect": "1.0.0-beta.0",
+    "@xstate/effect": "1.0.0-beta.4",
     "alchemy": "2.0.0-beta.87",
     "effect": "4.1.4",
     "lefthook": "2.2.2",
@@ -43,7 +43,7 @@
     "ultracite": "8.0.1",
     "vitest": "5.1.2",
     "workerd": "1.20261002.1",
-    "xstate": "6.0.0-beta.1"
+    "xstate": "6.0.0-beta.10"
   },
   "devEngines": {
     "packageManager": {
