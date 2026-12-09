@@ -1,6 +1,28 @@
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+
+class Item extends Schema.Class<Item, { readonly brand: unique symbol }>(
+  "Item"
+)({ name: Schema.String }) {}
+
+class LookupFailed extends Schema.TaggedError<
+  LookupFailed,
+  { readonly brand: unique symbol }
+>()("LookupFailed", { cause: Schema.Defect() }) {}
+
+class Lookup extends Context.Service<Lookup, { item: Item }>()("Lookup") {}
+
+const lookup = Layer.effect(Lookup)(
+  Effect.try({
+    catch: (cause) => LookupFailed.make({ cause }),
+    try: () => ({ item: Item.make({ name: "remembered" }) }),
+  })
+);
 
 export const clean = Effect.gen(function* () {
-  yield* Effect.log("remembered");
-  return 1;
-});
+  const { item } = yield* Lookup;
+  yield* Effect.log(item.name);
+  return item;
+}).pipe(Effect.provide(lookup));
