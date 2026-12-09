@@ -14,7 +14,9 @@ import {
   precopyLimit,
   precopyMaxLimit,
   precopyRequestedMinutes,
+  snapshotBudgetSeconds,
   snapshotLimit,
+  snapshotWarningMs,
 } from "./backup-limits.ts";
 import { backupScript } from "./backup-script.ts";
 
@@ -94,9 +96,22 @@ export const phase = <A, E, R>(name: string, effect: Effect.Effect<A, E, R>) =>
       effect.pipe(
         Effect.ensuring(
           Clock.currentTimeMillis.pipe(
-            Effect.flatMap((ended) =>
-              Effect.log("BACKUP_PHASE", name, ended - began)
-            )
+            Effect.flatMap((ended) => {
+              const elapsedMs = ended - began;
+              const recorded = Effect.log("BACKUP_PHASE", name, elapsedMs);
+
+              return name === "snapshot" && elapsedMs > snapshotWarningMs
+                ? recorded.pipe(
+                    Effect.andThen(
+                      Effect.logWarning(
+                        "BACKUP_SNAPSHOT_CAPACITY",
+                        `elapsedMs=${elapsedMs}`,
+                        `budgetMs=${snapshotBudgetSeconds * 1000}`
+                      )
+                    )
+                  )
+                : recorded;
+            })
           )
         )
       )

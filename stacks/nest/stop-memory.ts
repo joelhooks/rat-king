@@ -17,6 +17,9 @@ export const fleetMemoryLimits = {
   slice: "14G",
 } as const;
 
+export const seaweedfsMemoryHigh = (fleet: boolean) =>
+  fleet ? "4G" : undefined;
+
 const Bytes = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 
 export const MemoryCharge = Schema.Struct({

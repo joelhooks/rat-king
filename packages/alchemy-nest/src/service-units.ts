@@ -9,6 +9,7 @@ const quote = (value: string): string =>
 
 export interface ServiceLimits {
   readonly cpuQuota?: string | undefined;
+  readonly memoryHigh?: string | undefined;
   readonly memoryMax?: string | undefined;
   readonly oomPolicy?: "continue" | "stop" | "kill" | undefined;
 }
@@ -23,6 +24,9 @@ const limitLines = (
   memoryMax: string,
   cpuQuota: string
 ): readonly (readonly [string, string])[] => [
+  ...(input.memoryHigh === undefined
+    ? []
+    : [["MemoryHigh", input.memoryHigh] satisfies readonly [string, string]]),
   ["MemoryMax", input.memoryMax ?? memoryMax],
   ["MemorySwapMax", "0"],
   ["CPUQuota", input.cpuQuota ?? cpuQuota],

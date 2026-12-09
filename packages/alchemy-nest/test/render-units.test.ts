@@ -3,6 +3,7 @@ import { it } from "@effect/vitest";
 import { Arbitrary, Effect, FileSystem, Schema } from "effect";
 import { expect } from "vitest";
 
+import { seaweedfsMemoryHigh } from "../../../stacks/nest/stop-memory.ts";
 import { renderUnits } from "../src/index.ts";
 import { probeUnitLimits } from "../src/instance-probe-stack.ts";
 import { instanceLayout } from "../src/instance.ts";
@@ -93,6 +94,21 @@ it.prop(
     expect(renderUnits(host)).toHaveLength(7);
   }
 );
+
+it("the non-fleet throttling opt-out leaves MemoryHigh out of the store unit", () => {
+  const memoryHigh = seaweedfsMemoryHigh(false);
+
+  expect(memoryHigh).toBeUndefined();
+
+  const units = renderUnits(host, {}, { seaweed: { memoryHigh } });
+
+  const store = units.find(({ path }) =>
+    path.endsWith("/rat-king-seaweedfs.service")
+  );
+
+  expect(store?.text).toContain("MemoryMax=");
+  expect(store?.text).not.toContain("MemoryHigh=");
+});
 
 it.effect(
   "render-units launcher is offline and needs no state directory, baseline or approval",

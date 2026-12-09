@@ -1,6 +1,8 @@
 import { Duration } from "effect";
 
-export const snapshotBudgetSeconds = 90;
+export const snapshotBudgetSeconds = 150;
+
+export const snapshotWarningMs = snapshotBudgetSeconds * 1000 * 0.75;
 
 const snapshotFailureReportingSeconds = 5;
 
@@ -12,7 +14,12 @@ export const precopyMaxLimit = Duration.minutes(90);
 
 export const armSlack = Duration.minutes(20);
 
-export const stopRestartLimit = Duration.minutes(10);
+const serviceStopRestartReserve = Duration.seconds(505);
+
+export const stopRestartLimit = Duration.sum(
+  serviceStopRestartReserve,
+  snapshotLimit
+);
 
 export const backupStopBudgetMs =
   Duration.toMillis(precopyMaxLimit) +
