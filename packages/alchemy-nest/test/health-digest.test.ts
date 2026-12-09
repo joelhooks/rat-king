@@ -538,10 +538,10 @@ it.effect.prop(
 );
 
 it.effect.prop(
-  "a precopy capacity alarm reaches the health digest even when the backup succeeds",
-  [Schema.Boolean],
-  ([capacity]) =>
-    Effect.gen(function* precopyCapacityWarning() {
+  "precopy and snapshot capacity alarms independently reach the health digest even when the backup succeeds",
+  { precopy: Schema.Boolean, snapshot: Schema.Boolean },
+  ({ precopy, snapshot }) =>
+    Effect.gen(function* capacityWarnings() {
       yield* TestClock.setTime(DateTime.toEpochMillis(at(observedAt)));
 
       const shell = {
@@ -552,7 +552,17 @@ it.effect.prop(
             code: 0,
             stdout:
               command[0] === "journalctl"
-                ? `${capacity ? "BACKUP_PRECOPY_CAPACITY bytes=322122547200\n" : ""}BACKUP_PUBLISHED example`
+                ? [
+                    ...(precopy
+                      ? ["BACKUP_PRECOPY_CAPACITY bytes=322122547200"]
+                      : []),
+                    ...(snapshot
+                      ? [
+                          "BACKUP_SNAPSHOT_CAPACITY elapsedMs=112501 budgetMs=150000",
+                        ]
+                      : []),
+                    "BACKUP_PUBLISHED example",
+                  ].join("\n")
                 : reply(command),
           });
         },
@@ -573,12 +583,19 @@ it.effect.prop(
       }).pipe(Effect.provideService(HttpClient.HttpClient, client));
 
       expect(facts.backup.lastRun?.result).toBe("success");
-      expect(facts.backup.lastRun?.precopyCapacity).toBe(capacity);
+      expect(facts.backup.lastRun?.precopyCapacity).toBe(precopy);
+      expect(facts.backup.lastRun?.snapshotCapacity).toBe(snapshot);
+
+      const digest = assess(facts);
+
       expect(
-        assess(facts).reasons.includes(
+        digest.reasons.includes(
           "backup precopy capacity exceeded; inspect storage throughput"
         )
-      ).toBe(capacity);
+      ).toBe(precopy);
+      expect(
+        digest.reasons.includes("backup snapshot used >75% of its stop budget")
+      ).toBe(snapshot);
     })
 );
 

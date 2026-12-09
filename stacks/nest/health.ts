@@ -85,6 +85,7 @@ export const Facts = Schema.Struct({
         memoryPeak: Schema.NullOr(Count),
         precopyCapacity: Schema.optionalKey(Schema.Boolean),
         retentionRefused: Schema.optionalKey(Schema.Boolean),
+        snapshotCapacity: Schema.optionalKey(Schema.Boolean),
         stopMs: Schema.NullOr(Count),
       })
     ),
@@ -289,6 +290,10 @@ const backupFindings = (facts: HealthFacts): Findings => {
     warnings.push(
       "backup precopy capacity exceeded; inspect storage throughput"
     );
+  }
+
+  if (lastRun?.snapshotCapacity === true) {
+    warnings.push("backup snapshot used >75% of its stop budget");
   }
 
   if (lastRun?.retentionRefused === true) {
@@ -755,6 +760,7 @@ export const collectHealth = Effect.fn("Nest.health")(function* collectHealth(
         memoryPeak: count(props.get("MemoryPeak")),
         precopyCapacity: /\bBACKUP_PRECOPY_CAPACITY\b/u.test(journal),
         retentionRefused: retentionRefusedFrom(journal),
+        snapshotCapacity: /\bBACKUP_SNAPSHOT_CAPACITY\b/u.test(journal),
         stopMs: stopMsFrom(journal),
       },
     };
