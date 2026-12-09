@@ -1,0 +1,4 @@
+import * as Effect from "effect/Effect";
+import { it } from "vitest";
+
+it("does not execute the Effect", () => Effect.void);

@@ -1,0 +1,6 @@
+import * as Effect from "effect/Effect";
+
+export const planted = Effect.gen(function* () {
+  yield* Effect.void;
+  return Effect.runSync(Effect.succeed(1));
+});

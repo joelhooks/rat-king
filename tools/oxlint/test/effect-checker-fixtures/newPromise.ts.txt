@@ -1,0 +1,1 @@
+export const planted = new Promise<number>((resolve) => resolve(1));

@@ -1,0 +1,10 @@
+import * as Effect from "effect/Effect";
+
+export const planted = Effect.gen(function* () {
+  yield* Effect.void;
+  try {
+    return yield* Effect.succeed(1);
+  } catch {
+    return 0;
+  }
+});

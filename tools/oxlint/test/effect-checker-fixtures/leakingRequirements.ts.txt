@@ -1,0 +1,12 @@
+import * as Context from "effect/Context";
+import type * as Effect from "effect/Effect";
+
+class Store extends Context.Service<Store, { read: Effect.Effect<string> }>()("Store") {}
+
+export class Cache extends Context.Service<
+  Cache,
+  {
+    read: Effect.Effect<string, never, Store>;
+    save: () => Effect.Effect<void, never, Store>;
+  }
+>()("Cache") {}

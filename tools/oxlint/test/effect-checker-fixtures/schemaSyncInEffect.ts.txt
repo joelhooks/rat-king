@@ -1,0 +1,7 @@
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+
+export const planted = Effect.gen(function* () {
+  yield* Effect.void;
+  return Schema.decodeSync(Schema.String)("value");
+});
