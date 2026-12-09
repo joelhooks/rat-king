@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     ".": "./src/mailbox-client.ts",
+    "./env-report": "./env-report.ts",
     "./passes": "./passes.ts",
     "./pass-request": "./pass-request.ts",
     "./pass-webcrypto": "./adapters/pass-webcrypto.ts",

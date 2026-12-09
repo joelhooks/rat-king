@@ -1,9 +1,10 @@
 {
   "effect": "4.1.4",
   "generatorVersion": "0.1.0",
-  "sourceDigest": "e5d2b2ee8623f5954f32578d70f54270e94299b41ddb7015947320acf883badd",
+  "sourceDigest": "d2fb2f6e43489dd041f00c1ad5d4e120b4b84381e464a226502d5bc13b6213db",
   "sources": [
     "lexicons/sh/mschf/agentgraph/checkin.json",
+    "lexicons/sh/mschf/agentgraph/envReport.json",
     "lexicons/sh/mschf/agentgraph/friction.json",
     "lexicons/sh/mschf/agentgraph/outcome.json",
     "lexicons/sh/mschf/agentgraph/plan.json",
