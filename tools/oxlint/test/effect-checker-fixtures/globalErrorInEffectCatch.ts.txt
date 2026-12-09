@@ -1,0 +1,8 @@
+import * as Effect from "effect/Effect";
+
+const toError = (error: unknown) => new Error(String(error));
+
+export const planted = Effect.try({
+  catch: toError,
+  try: () => 1,
+});

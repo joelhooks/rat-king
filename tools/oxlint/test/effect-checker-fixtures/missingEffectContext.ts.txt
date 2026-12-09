@@ -1,0 +1,4 @@
+import type * as Effect from "effect/Effect";
+
+declare const dependency: Effect.Effect<number, never, "Cache">;
+export const planted: Effect.Effect<number> = dependency;

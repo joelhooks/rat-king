@@ -1,0 +1,4 @@
+import type * as Effect from "effect/Effect";
+
+declare const failure: Effect.Effect<number, "boom">;
+export const planted: Effect.Effect<number> = failure;

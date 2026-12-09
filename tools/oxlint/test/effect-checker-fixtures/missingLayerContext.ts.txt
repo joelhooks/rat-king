@@ -1,0 +1,4 @@
+import type * as Layer from "effect/Layer";
+
+declare const dependency: Layer.Layer<"Cache", never, "Store">;
+export const planted: Layer.Layer<"Cache"> = dependency;

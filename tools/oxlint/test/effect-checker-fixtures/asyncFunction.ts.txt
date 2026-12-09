@@ -1,0 +1,1 @@
+export const planted = async () => await Promise.resolve(1);

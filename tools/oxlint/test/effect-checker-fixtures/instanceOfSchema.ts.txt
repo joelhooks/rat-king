@@ -1,0 +1,7 @@
+import * as Schema from "effect/Schema";
+
+class User extends Schema.Class<User, { readonly brand: unique symbol }>(
+  "User"
+)({ name: Schema.String }) {}
+declare const value: unknown;
+export const planted = value instanceof User;
