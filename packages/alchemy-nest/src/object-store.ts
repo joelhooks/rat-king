@@ -153,6 +153,7 @@ export const Bucket = (id: string, props: StoreProps) =>
 
     const declaration = instanceStoreUnit(host, layout, {
       cpuQuota: props.cpuQuota,
+      memoryHigh: props.memoryHigh,
       memoryMax: props.memoryMax,
       oomPolicy: props.oomPolicy,
       restartGate: gate !== undefined,

@@ -71,6 +71,7 @@ export const instanceStoreUnit = (
     data: `${layout.dataRoot}/seaweedfs`,
     home: host.home,
     layout,
+    memoryHigh: limits.memoryHigh,
     memoryMax: limits.memoryMax,
     oomPolicy: limits.oomPolicy,
     restartGate:

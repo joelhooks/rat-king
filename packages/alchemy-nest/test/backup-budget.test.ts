@@ -5,13 +5,19 @@ import {
   ConfigProvider,
   Duration,
   Effect,
-  FileSystem,
+  Logger,
   Schema,
 } from "effect";
+import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
+import {
+  backupStopBudgetMs,
+  snapshotLimit,
+  stopRestartLimit,
+} from "../../../stacks/nest/backup-limits.ts";
 import { backupScript } from "../../../stacks/nest/backup-script.ts";
-import { snapshotLimit } from "../../../stacks/nest/backup.ts";
+import { phase } from "../../../stacks/nest/backup.ts";
 import { configuration } from "../../../stacks/nest/config.ts";
 import { sliceUnit } from "../src/service-units.ts";
 import { renderUnit } from "../src/systemd.ts";
@@ -53,29 +59,60 @@ it.effect.prop(
     }).pipe(Effect.provide(NodeServices.layer))
 );
 
-it.effect(
-  "snapshot budgets preserve a named Python failure before the JS timeout and fit the restart allowance",
-  () =>
-    Effect.gen(function* budgetContract() {
-      const pythonSeconds = Number(
-        /SNAPSHOT_BUDGET = (?<seconds>\d+)/u.exec(backupScript)?.groups?.seconds
+it.each([
+  [
+    "Python snapshot timeout (s)",
+    150,
+    () =>
+      Number(
+        /^SNAPSHOT_BUDGET = (?<seconds>\d+)$/mu.exec(backupScript)?.groups
+          ?.seconds
+      ),
+  ],
+  ["runner timeout (s)", 155, () => Duration.toSeconds(snapshotLimit)],
+  [
+    "stop/restart allowance (s)",
+    660,
+    () => Duration.toSeconds(stopRestartLimit),
+  ],
+  ["maximum maintenance cover (s)", 7260, () => backupStopBudgetMs / 1000],
+] as const)("%s is %i", (_name, expected, actual) => {
+  expect(actual()).toBe(expected);
+});
+
+it.effect.each([
+  { elapsedMs: 112_499, name: "snapshot", warns: false },
+  { elapsedMs: 112_500, name: "snapshot", warns: false },
+  { elapsedMs: 112_501, name: "snapshot", warns: true },
+  { elapsedMs: 112_501, name: "precopy", warns: false },
+])(
+  "$name at $elapsedMs ms: capacity warning = $warns",
+  ({ elapsedMs, name, warns }) =>
+    Effect.gen(function* snapshotCapacity() {
+      const warnings: unknown[] = [];
+
+      const capture = Logger.layer([
+        Logger.make(({ logLevel, message }) => {
+          if (logLevel === "Warn") {
+            warnings.push(message);
+          }
+        }),
+      ]);
+
+      yield* phase(name, TestClock.adjust(elapsedMs)).pipe(
+        Effect.provide(capture)
       );
 
-      const jsSeconds = Duration.toSeconds(snapshotLimit);
-      const fs = yield* FileSystem.FileSystem;
-      const alarms = yield* fs.readFileString("stacks/nest/alarm-sources.ts");
-
-      const allowanceMs = Number(
-        /now - deploy.started \* 1000 < (?<milliseconds>[\d_]+)/u
-          .exec(alarms)
-          ?.groups?.milliseconds?.replaceAll("_", "")
+      expect(warnings).toEqual(
+        warns
+          ? [
+              [
+                "BACKUP_SNAPSHOT_CAPACITY",
+                "elapsedMs=112501",
+                "budgetMs=150000",
+              ],
+            ]
+          : []
       );
-
-      expect(pythonSeconds).toBe(90);
-      expect(jsSeconds - pythonSeconds).toBe(5);
-      const roundedFleetStopAndStartSeconds = 70;
-      expect((roundedFleetStopAndStartSeconds + jsSeconds) * 1000).toBeLessThan(
-        allowanceMs
-      );
-    }).pipe(Effect.provide(NodeServices.layer))
+    })
 );
