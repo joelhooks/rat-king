@@ -1,0 +1,38 @@
+{
+  "defs": {
+    "main": {
+      "key": "tid",
+      "record": {
+        "properties": {
+          "at": { "format": "datetime", "type": "string" },
+          "error": { "type": "string", "x-maxCodeUnits": 1024 },
+          "fingerprint": { "type": "string", "x-maxCodeUnits": 128 },
+          "id": { "type": "string", "x-maxCodeUnits": 64 },
+          "lane": { "type": "string", "x-maxCodeUnits": 64 },
+          "ownerHint": { "type": "string", "x-maxCodeUnits": 128 },
+          "project": { "type": "string", "x-maxCodeUnits": 128 },
+          "reporter": { "type": "string", "x-maxCodeUnits": 128 },
+          "run": { "type": "string", "x-maxCodeUnits": 128 },
+          "thing": { "ref": "#thing", "type": "ref" },
+          "version": { "enum": ["0.1"], "type": "string" }
+        },
+        "required": ["at", "error", "reporter", "thing", "version"],
+        "type": "object",
+        "x-strict": true
+      },
+      "type": "record"
+    },
+    "thing": {
+      "properties": {
+        "host": { "type": "string", "x-maxCodeUnits": 64 },
+        "kind": { "enum": ["tool", "credential", "host", "service", "model", "other"], "type": "string" },
+        "name": { "type": "string", "x-maxCodeUnits": 128 }
+      },
+      "required": ["kind", "name"],
+      "type": "object",
+      "x-strict": true
+    }
+  },
+  "id": "sh.mschf.agentgraph.envReport",
+  "lexicon": 1
+}
