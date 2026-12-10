@@ -114,60 +114,72 @@ const scratchBase = Effect.fn("Bench.scratchBase")(function* scratchBase() {
   return base;
 });
 
-const runSendCli = Effect.fn("Bench.runSendCli")(function* runSendCli(
-  cliPath: string,
-  repoRoot: string,
-  env: Readonly<Record<string, string>>,
-  body: string
-) {
-  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+const runSendCli = Effect.fn("Bench.runSendCli")(
+  function* runSendCli(
+    cliPath: string,
+    repoRoot: string,
+    env: Readonly<Record<string, string>>,
+    body: string
+  ) {
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
-  const child = yield* spawner.spawn(
-    ChildProcess.make(
-      process.execPath,
-      [
-        cliPath,
-        "send",
-        "--as",
-        "reader-1",
-        "--to",
-        "reader-0",
-        "--body",
-        body,
-        "--json",
-      ],
+    const child = yield* spawner.spawn(
+      ChildProcess.make(
+        process.execPath,
+        [
+          cliPath,
+          "send",
+          "--as",
+          "reader-1",
+          "--to",
+          "reader-0",
+          "--body",
+          body,
+          "--json",
+        ],
+        {
+          cwd: repoRoot,
+          env,
+          extendEnv: false,
+          stdin: "ignore",
+        }
+      )
+    );
+
+    const output = yield* Effect.all(
       {
-        cwd: repoRoot,
-        env,
-        extendEnv: false,
-        stdin: "ignore",
-      }
-    )
-  );
+        status: child.exitCode,
+        stderr: child.stderr.pipe(Stream.decodeText(), Stream.mkString),
+        stdout: child.stdout.pipe(Stream.decodeText(), Stream.mkString),
+      },
+      { concurrency: "unbounded" }
+    );
 
-  const output = yield* Effect.all(
-    {
-      status: child.exitCode,
-      stderr: child.stderr.pipe(Stream.decodeText(), Stream.mkString),
-      stdout: child.stdout.pipe(Stream.decodeText(), Stream.mkString),
-    },
-    { concurrency: "unbounded" }
-  );
+    const finishedAt = performance.now();
 
-  const finishedAt = performance.now();
+    const status = Number(output.status);
 
-  const status = Number(output.status);
+    if (status !== 0) {
+      const detail = output.stderr === "" ? output.stdout : output.stderr;
 
-  if (status !== 0) {
-    const detail = output.stderr === "" ? output.stdout : output.stderr;
+      return yield* new BenchmarkError({
+        reason: `ratking send exited with ${status}: ${detail}`,
+      });
+    }
 
-    return yield* new BenchmarkError({
-      reason: `ratking send exited with ${status}: ${detail}`,
-    });
-  }
-
-  return finishedAt;
-});
+    return finishedAt;
+  },
+  Effect.scoped,
+  Effect.timeoutOrElse({
+    duration: WAIT_TIMEOUT,
+    orElse: () =>
+      Effect.fail(
+        new BenchmarkError({
+          reason: `Timed out waiting for ratking send subprocess after ${WAIT_TIMEOUT}`,
+        })
+      ),
+  })
+);
 
 const runBenchmark = Effect.fn("Bench.sendToWake")(function* runBenchmark(
   runs: number,
@@ -375,32 +387,38 @@ const runBenchmark = Effect.fn("Bench.sendToWake")(function* runBenchmark(
             yield* Deferred.succeed(pending.value.woke, wokeAt);
           }
 
-          const settle =
-            ack === undefined
-              ? Effect.void
-              : ack.pipe(
-                  Effect.matchEffect({
-                    onFailure: (error) =>
-                      matched && Option.isSome(pending)
-                        ? Deferred.fail(
-                            pending.value.acked,
-                            new BenchmarkError({
-                              reason: `Ack failed for ${pending.value.tag}: ${String(error)}`,
-                            })
-                          )
-                        : Effect.void,
-                    onSuccess: () =>
-                      matched && Option.isSome(pending)
-                        ? Deferred.succeed(pending.value.acked, true)
-                        : Effect.void,
-                  })
-                );
+          if (ack === undefined) {
+            if (matched && Option.isSome(pending)) {
+              yield* Deferred.fail(
+                pending.value.acked,
+                new BenchmarkError({
+                  reason: `Reader did not provide an ack handle for ${pending.value.tag}`,
+                })
+              );
+            }
+
+            return;
+          }
+
+          const settle = ack.pipe(
+            Effect.matchEffect({
+              onFailure: (error) =>
+                matched && Option.isSome(pending)
+                  ? Deferred.fail(
+                      pending.value.acked,
+                      new BenchmarkError({
+                        reason: `Ack failed for ${pending.value.tag}: ${String(error)}`,
+                      })
+                    )
+                  : Effect.void,
+              onSuccess: () =>
+                matched && Option.isSome(pending)
+                  ? Deferred.succeed(pending.value.acked, true)
+                  : Effect.void,
+            })
+          );
 
           yield* Effect.forkDetach(settle);
-
-          if (ack === undefined && matched && Option.isSome(pending)) {
-            yield* Deferred.succeed(pending.value.acked, true);
-          }
         }),
       (drained) => {
         if (drained) {

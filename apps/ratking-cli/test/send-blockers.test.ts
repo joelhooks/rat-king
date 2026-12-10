@@ -19,6 +19,7 @@ import {
   Arbitrary,
   Deferred,
   Effect,
+  Fiber,
   FileSystem,
   Path,
   Predicate,
@@ -37,6 +38,7 @@ import {
   identity,
 } from "../../../packages/mailbox-client/test/identity.ts";
 import { harness } from "../../../packages/pi-ratking/test/harness.ts";
+import { withLock } from "../../../packages/ratking-client/src/lock.ts";
 import { fakeMailbox, SERVICE } from "./fixture.ts";
 
 const REPO_ROOT = new URL("../../../", import.meta.url).pathname;
@@ -988,4 +990,176 @@ it.live.prop(
       expect(indexed).toBe(true);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 4 }, timeout: 60_000 }
+);
+
+it.live.prop(
+  "a held reserved signer with a malformed directory is refused through ensureIdentity with zero admissions",
+  [Arbitrary.schema(Schema.Literals(["broken-json", "invalid-entry"]))],
+  ([corruption]) =>
+    Effect.gen(function* malformedDirectoryRefusal() {
+      const fs = yield* FileSystem.FileSystem;
+
+      const path = yield* Path.Path;
+
+      const workspace = yield* fs.makeTempDirectoryScoped({
+        prefix: "ratking-lock-dir-",
+      });
+
+      const sender = yield* identity(didFor(DID_TEMPLATE, {}, "tester"));
+
+      const peer = yield* identity(didFor(DID_TEMPLATE, {}, "peer"));
+
+      const senderDoc = yield* document(sender);
+
+      const peerDoc = yield* document(peer);
+
+      const mailbox = yield* startLocalMailbox();
+
+      const stateDir = path.join(workspace, "state");
+
+      const credsDir = path.join(workspace, "creds");
+
+      yield* fs.makeDirectory(stateDir, { mode: 0o700, recursive: true });
+
+      yield* fs.makeDirectory(credsDir, { mode: 0o700, recursive: true });
+
+      yield* fs.writeFileString(
+        path.join(credsDir, secretName("tester")),
+        JSON.stringify(sender),
+        { mode: 0o600 }
+      );
+
+      const documentsPath = path.join(workspace, "documents.json");
+
+      yield* fs.writeFileString(
+        documentsPath,
+        JSON.stringify([senderDoc, peerDoc]),
+        { mode: 0o600 }
+      );
+
+      const directoryPath = path.join(stateDir, "directory.json");
+
+      yield* fs.writeFileString(
+        directoryPath,
+        corruption === "broken-json"
+          ? "{not valid json"
+          : JSON.stringify({
+              tester: { did: "not-a-did", document: senderDoc },
+            }),
+        { mode: 0o600 }
+      );
+
+      const configPath = path.join(workspace, "config.json");
+
+      yield* fs.writeFileString(
+        configPath,
+        JSON.stringify({
+          didTemplate: DID_TEMPLATE,
+          directory: directoryPath,
+          documents: [documentsPath],
+          encrypt: false,
+          endpoint: mailbox.origin,
+          reserved: {
+            peer: { did: peer.did },
+            tester: { did: sender.did },
+          },
+          serviceDid: SERVICE,
+          state: stateDir,
+        }),
+        { mode: 0o600 }
+      );
+
+      const result = yield* spawnRatking(
+        [
+          "send",
+          "--as",
+          "tester",
+          "--to",
+          "peer",
+          "--body",
+          "must not bypass provision lock",
+          "--json",
+        ],
+        {
+          CREDENTIALS_DIRECTORY: credsDir,
+          RATKING_CONFIG: configPath,
+          RAT_KING_SECRET_SOURCE: "systemd",
+        }
+      );
+
+      expect(result.status).not.toBe(0);
+
+      expect(mailbox.sends).toHaveLength(0);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 4 }, timeout: 60_000 }
+);
+
+it.live(
+  "attaching a held registered reserved signer waits for the provision lock before proceeding",
+  () =>
+    Effect.gen(function* provisionLockSerialization() {
+      const fs = yield* FileSystem.FileSystem;
+
+      const path = yield* Path.Path;
+
+      const stateDir = yield* fs.makeTempDirectoryScoped({
+        prefix: "ratking-lock-serial-",
+      });
+
+      const sender = yield* identity(didFor(DID_TEMPLATE, {}, "tester"));
+
+      const senderDoc = yield* document(sender);
+
+      const dummy = fakeMailbox([]);
+
+      const wiring = harness(stateDir, dummy.http, [], {
+        reserved: { tester: { did: sender.did } },
+        secrets: new Map([[secretName("tester"), JSON.stringify(sender)]]),
+      });
+
+      yield* Directory.use((directory) =>
+        directory.record("tester", senderDoc)
+      ).pipe(Effect.provide(wiring));
+
+      const lockHeld = yield* Deferred.make<boolean>();
+
+      const releaseLock = yield* Deferred.make<boolean>();
+
+      const holder = yield* withLock(
+        path.join(stateDir, "locks"),
+        "provision",
+        Effect.gen(function* holdLock() {
+          yield* Deferred.succeed(lockHeld, true);
+
+          yield* Deferred.await(releaseLock);
+        })
+      ).pipe(Effect.forkChild);
+
+      yield* Deferred.await(lockHeld);
+
+      const attachDone = yield* Deferred.make<string>();
+
+      const attachFiber = yield* Inbox.use((inbox) =>
+        inbox.attach("tester")
+      ).pipe(
+        Effect.tap((result) => Deferred.succeed(attachDone, result.did)),
+        Effect.provide(wiring),
+        Effect.forkChild
+      );
+
+      yield* Effect.sleep("150 millis");
+
+      expect(yield* Deferred.isDone(attachDone)).toBe(false);
+
+      yield* Deferred.succeed(releaseLock, true);
+
+      yield* Fiber.join(holder);
+
+      const attached = yield* Fiber.join(attachFiber);
+
+      expect(attached.did).toBe(sender.did);
+
+      expect(yield* Deferred.await(attachDone)).toBe(sender.did);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  30_000
 );
