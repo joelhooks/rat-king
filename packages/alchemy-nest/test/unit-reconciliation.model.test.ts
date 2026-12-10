@@ -455,8 +455,12 @@ const ControlCycle = Schema.Struct({
 
 it.effect.prop(
   "declared resource control drop-ins block plan and apply without mutation, while reviewed cleanup and reload leave matching services running",
-  [Schema.Boolean, Schema.Array(ControlCycle).check(Schema.isMaxLength(6))],
-  ([slice, cycles]) =>
+  [
+    Schema.Boolean,
+    Schema.Boolean,
+    Schema.Array(ControlCycle).check(Schema.isMaxLength(6)),
+  ],
+  ([slice, declareHigh, cycles]) =>
     Effect.gen(function* controlCustodyModel() {
       const context = yield* Effect.context();
       const fake = yield* makeFakeShell();
@@ -470,6 +474,9 @@ it.effect.prop(
         scope: "user",
         sections: [
           { lines: [["MemoryMax", cap]], name: section },
+          ...(declareHigh
+            ? [{ lines: [["MemoryHigh", "6G"]] as const, name: section }]
+            : []),
           {
             lines: [
               ["MemorySwapMax", "0"],
@@ -543,6 +550,13 @@ it.effect.prop(
         {
           cap: initialCap,
           correctSection: true,
+          key: "MemoryHigh",
+          kind: "persistent",
+          matching: true,
+        },
+        {
+          cap: initialCap,
+          correctSection: true,
           key: "MemoryMax",
           kind: "none",
           matching: true,
@@ -606,6 +620,7 @@ it.effect.prop(
                       "MemorySwapMax",
                       "CPUQuota",
                       "TasksMax",
+                      ...(declareHigh ? ["MemoryHigh"] : []),
                     ].includes(cycle.key));
 
                 const before = (yield* fake.calls()).length;
