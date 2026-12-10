@@ -147,6 +147,8 @@ it.effect.prop(
       expect(renderUnit(node)).toContain(
         "Environment=CELLD_SHUTDOWN_TOTAL_MS=8000"
       );
+
+      expect(renderUnit(node)).toContain("Environment=CELLD_TTL_MS=30000");
     }).pipe(Effect.provide(NodeServices.layer))
 );
 

@@ -47,8 +47,15 @@ const harness = Effect.gen(function* cliHarness() {
       text += chunk;
     });
     request.on("end", () => {
-      expect(request.method).toBe("POST");
-      expect(request.url).toBe(`/xrpc/${Send.Method.nsid}`);
+      if (
+        request.method !== "POST" ||
+        request.url !== `/xrpc/${Send.Method.nsid}`
+      ) {
+        response.statusCode = 404;
+        response.end();
+
+        return;
+      }
 
       const { envelope } = Schema.decodeUnknownSync(
         Schema.fromJsonString(Send.Input)
@@ -256,6 +263,7 @@ it.live(
       );
 
       expect(wrapped.code).toBe(2);
+      expect(wrapped.stderr).toContain("Invalid sealed envelope JSON");
       expect(posted).toHaveLength(0);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { timeout: 30_000 }
