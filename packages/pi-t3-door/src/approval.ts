@@ -8,6 +8,7 @@ import {
   // oxlint-disable-next-line anti-slop-effect/no-service-constructor-imports -- Pure challenge construction, not a service constructor.
   makeChallenge,
   pairedAuthority,
+  phoneAgreementKey,
   verifyCountersign,
 } from "./countersign.ts";
 import type {
@@ -241,6 +242,8 @@ export const approval = (
 
       if (stored === undefined) {
         yield* ledger.reserve(candidate);
+      } else if (customer) {
+        yield* phoneAgreementKey(authority, envelope.aad.recipientKeyId);
       }
 
       yield* mail.send(envelope);

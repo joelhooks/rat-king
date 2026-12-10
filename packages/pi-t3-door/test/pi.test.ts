@@ -22,6 +22,7 @@ import {
   unverified,
 } from "../src/contract.ts";
 import type { Inbound } from "../src/contract.ts";
+import { hashMessage } from "../src/host.ts";
 import { installDoor } from "../src/index.ts";
 import { openLedger } from "../src/ledger.ts";
 import { callDoor } from "../src/socket.ts";
@@ -364,6 +365,23 @@ it.live(
           },
         })
       );
+
+      expect(
+        session.extensionRunner.getToolDefinition("t3_door_countersign")
+      ).toBeUndefined();
+      expect(
+        (yield* callDoor(
+          stateDir,
+          Request.cases.CountersignUse.make({
+            action: "synthetic approval",
+            entryId: "entry",
+            id: recovered.id,
+            sessionId: config.piSessionId,
+            sha256: hashMessage(recovered.text),
+            threadId,
+          })
+        ))._tag
+      ).toBe("Unavailable");
 
       const model = session.modelRuntime.getModel(provider, modelId);
 

@@ -4,6 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { base64url } from "@rat-king/mailbox-client/auth";
 import { Effect, Result, Schema } from "effect";
 
+import { encodeAdmittedEnvelope } from "./admission-client.ts";
 import { Id } from "./contract.ts";
 import type { Inbound } from "./contract.ts";
 import {
@@ -166,6 +167,26 @@ export const countersignLedger = (
             !bindsMessage(verified.evidence.challenge, current)
           ) {
             return Result.fail("message" as const);
+          }
+
+          const { witness } = verified.evidence;
+
+          if (witness !== undefined) {
+            const pending = pendingBy("message", messageId);
+
+            if (
+              pending === undefined ||
+              encodeAsk(pending) !==
+                encodeAsk({
+                  challenge: verified.evidence.challenge,
+                  envelope: pending.envelope,
+                  witness,
+                }) ||
+              encodeAdmittedEnvelope(pending.envelope) !==
+                verified.evidence.ask.envelopeJson
+            ) {
+              return Result.fail("ask" as const);
+            }
           }
 
           const result = db
