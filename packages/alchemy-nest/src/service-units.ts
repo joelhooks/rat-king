@@ -229,6 +229,7 @@ export const nodeUnit = (
         ["Environment", "CELLD_OTEL=0"],
         ["Environment", "CELLD_LTX_RETENTION_SECS=86400"],
         ["Environment", "CELLD_SHUTDOWN_TOTAL_MS=8000"],
+        ["Environment", "CELLD_TTL_MS=30000"],
         ["Environment", quote(`CELLD_TEST_DATA_DIR=${input.data}`)],
         ["Slice", input.layout?.slice ?? "rat-king.slice"],
         ...nodeLimitLines(input.host, input),

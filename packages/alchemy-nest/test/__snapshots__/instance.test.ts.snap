@@ -52,7 +52,7 @@ exports[`default plan preserves baseline with structural storage alarms 1`] = `
       "rotationOwner": {
         "home": "/home/example",
         "name": "rat-king-celld.service",
-        "sha256": "78ec7dc0c57db4461344bf715150e464fe6523ddb09fccd2c5594dc6b8afcb08",
+        "sha256": "8fd891d0920582becd671223107026c22f2fb9af055cd20bdfe2e04b835eee01",
       },
     },
     "provider": {},
@@ -133,6 +133,10 @@ exports[`default plan preserves baseline with structural storage alarms 1`] = `
             [
               "Environment",
               "CELLD_SHUTDOWN_TOTAL_MS=8000",
+            ],
+            [
+              "Environment",
+              "CELLD_TTL_MS=30000",
             ],
             [
               "Environment",
@@ -805,6 +809,7 @@ WorkingDirectory=/srv/example/mailbox/celld
 Environment=CELLD_OTEL=0
 Environment=CELLD_LTX_RETENTION_SECS=86400
 Environment=CELLD_SHUTDOWN_TOTAL_MS=8000
+Environment=CELLD_TTL_MS=30000
 Environment="CELLD_TEST_DATA_DIR=/srv/example/mailbox/celld"
 Slice=rat-king.slice
 MemoryMax=3G
