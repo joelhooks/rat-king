@@ -5,10 +5,7 @@ import { Effect, Layer, Schema } from "effect";
 import { expect } from "vitest";
 
 import { celldMemoryMax } from "../../../stacks/nest/config.ts";
-import {
-  fleetMemoryLimits,
-  seaweedfsMemoryHigh,
-} from "../../../stacks/nest/stop-memory.ts";
+import { fleetMemoryLimits } from "../../../stacks/nest/stop-memory.ts";
 import { Celld, ObjectStore } from "../src/index.ts";
 import { NodeSchema } from "../src/inventory-schema.ts";
 import type { Node } from "../src/inventory-schema.ts";
@@ -39,7 +36,6 @@ const mailboxServices = (node: Node) =>
     const bucket = yield* ObjectStore.Bucket("store", {
       host: node,
       legacyRandomCredentials: true,
-      memoryHigh: seaweedfsMemoryHigh(true),
       memoryMax: fleetMemoryLimits.seaweedfs,
       name: "example-cells",
       slice: slice.sha256,
@@ -99,14 +95,6 @@ for (const privateView of [false, true]) {
         expect(unit).not.toContain("PrivateNetwork=");
         expect(unit).not.toContain("MemoryHigh=");
         expect(unit).toMatchSnapshot();
-
-        const store = yield* Schema.decodeUnknownEffect(plannedUnit)(
-          resources["store/server"]
-        );
-
-        expect(renderUnit(store.props)).toContain(
-          "MemoryHigh=6G\nMemoryMax=6656M\n"
-        );
       })
   );
 }

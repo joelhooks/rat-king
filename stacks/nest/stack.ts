@@ -36,7 +36,7 @@ import {
   WeeklyRestoreDrillLaunch,
 } from "./restore-drill-units.ts";
 import type { RestoreRequest } from "./restore.ts";
-import { fleetMemoryLimits, seaweedfsMemoryHigh } from "./stop-memory.ts";
+import { fleetMemoryLimits } from "./stop-memory.ts";
 
 export { connection } from "./nest-providers.ts";
 
@@ -250,7 +250,6 @@ export const nestStack = (
       const bucket = yield* ObjectStore.Bucket("store", {
         ...(yield* fleetStoreCredentials()),
         host: node,
-        memoryHigh: seaweedfsMemoryHigh(fleet),
         memoryMax: fleetMemoryLimits.seaweedfs,
         name: yield* Config.String("RAT_KING_BUCKET").pipe(
           Config.withDefault("rat-king-cells")

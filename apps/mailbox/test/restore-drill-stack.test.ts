@@ -72,7 +72,7 @@ const weekly = {
 };
 
 it.effect(
-  "nestStack declares only the opted-in timer, and deploy never starts its drill even on changed readiness",
+  "nestStack applies fleet memory limits and only declares the opted-in restore timer without starting the drill",
   () =>
     Effect.gen(function* deployDrill() {
       const fs = yield* FileSystem.FileSystem;
@@ -161,6 +161,35 @@ it.effect(
         );
 
       yield* run(false);
+
+      const unitText = (name: string) =>
+        host.shell
+          .read(`${unitDirectory}/${name}`)
+          .pipe(Effect.map((bytes) => new TextDecoder().decode(bytes)));
+
+      const weed = yield* unitText("rat-king-seaweedfs.service");
+
+      const slice = yield* unitText("rat-king.slice");
+
+      expect(weed).not.toContain("MemoryHigh=");
+
+      expect(weed).toContain("MemoryMax=6656M\n");
+
+      expect(slice).toContain("MemoryMax=11G\n");
+
+      const weedMiB = Number(
+        /^MemoryMax=(?<mib>\d+)M$/mu.exec(weed)?.groups?.mib
+      );
+
+      const sliceGiB = Number(
+        /^MemoryMax=(?<gib>\d+)G$/mu.exec(slice)?.groups?.gib
+      );
+
+      const liveCelldGiB = 6;
+
+      const excessMiB = weedMiB + (liveCelldGiB - sliceGiB) * 1024;
+
+      expect(excessMiB).toBe(1536);
 
       expect(
         yield* host.shell.stat(`${unitDirectory}/${service}`)
