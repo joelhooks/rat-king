@@ -7,7 +7,7 @@ import { DoorFailure } from "./adapter.ts";
 import { Request, SocketReply } from "./contract.ts";
 import { allocateEndpoint, readEndpoint } from "./host.ts";
 
-const limit = 1024 * 1024;
+const limit = 1024;
 
 const decodeRequest = Schema.decodeUnknownSync(Schema.fromJsonString(Request));
 
@@ -48,7 +48,23 @@ export const serveDoor = (
   handle: (request: typeof Request.Type) => typeof SocketReply.Type | undefined
 ): Effect.Effect<() => void, DoorFailure> =>
   Effect.callback((resume) => {
-    const endpoint = allocateEndpoint(dir);
+    const failure = Effect.fail(
+      new DoorFailure({
+        reason:
+          "Could not bind the Switchboard Unix socket; check stateDir ownership, mode and path length",
+      })
+    );
+
+    let endpoint;
+
+    try {
+      endpoint = allocateEndpoint(dir);
+    } catch {
+      resume(failure);
+
+      return Effect.void;
+    }
+
     const sockets = new Set<Socket>();
 
     const server = createServer((socket) => {
@@ -93,13 +109,7 @@ export const serveDoor = (
     });
 
     const fail = () => {
-      resume(
-        Effect.fail(
-          new DoorFailure({
-            reason: "Could not bind the Switchboard Unix socket",
-          })
-        )
-      );
+      resume(failure);
     };
 
     const close = () => {
@@ -108,21 +118,20 @@ export const serveDoor = (
       }
 
       server.close();
+      endpoint.cleanup();
     };
 
     server.once("error", fail);
     server.listen(endpoint.path, () => {
       try {
         endpoint.publish();
-        resume(
-          Effect.succeed(() => {
-            close();
-            endpoint.cleanup();
-          })
-        );
+        resume(Effect.succeed(close));
       } catch {
-        close();
-        fail();
+        try {
+          close();
+        } finally {
+          fail();
+        }
       }
     });
 
@@ -158,7 +167,13 @@ export const callDoor = (
           try {
             resume(Effect.succeed(decodeReply(line)));
           } catch {
-            fail();
+            resume(
+              Effect.fail(
+                new DoorFailure({
+                  reason: "Switchboard socket returned an invalid receipt",
+                })
+              )
+            );
           } finally {
             socket.destroy();
           }

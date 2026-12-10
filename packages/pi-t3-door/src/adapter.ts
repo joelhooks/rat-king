@@ -12,9 +12,11 @@ const MessageSchema = Schema.Struct({
   createdAt: Schema.String,
   createdBy: Schema.String,
   creationSource: Schema.String,
+  delegatedCompletion: Schema.optionalKey(Schema.Unknown),
   id: Schema.String,
   idleCompaction: Schema.optionalKey(Schema.Unknown),
   linkedSender: Schema.optionalKey(Schema.Unknown),
+  notification: Schema.optionalKey(Schema.Unknown),
   role: Schema.String,
   runId: Schema.NullOr(Schema.String),
   scheduledTaskId: Schema.optionalKey(Schema.String),
@@ -42,6 +44,12 @@ const Projection = Schema.Struct({
       Schema.Struct({
         inputIntent: Schema.optionalKey(Schema.String),
         messageId: Schema.optionalKey(Schema.String),
+        nativeItemRef: Schema.optionalKey(
+          Schema.NullOr(
+            Schema.Struct({ nativeId: Schema.NullOr(Schema.String) })
+          )
+        ),
+        providerTurnId: Schema.optionalKey(Schema.NullOr(Schema.String)),
         runId: Schema.NullOr(Schema.String),
         type: Schema.String,
       })
@@ -169,6 +177,8 @@ export const normalClient = (message: Message): boolean =>
   message.idleCompaction === undefined &&
   message.scheduledTaskId === undefined &&
   message.context?.guest === undefined &&
+  message.notification === undefined &&
+  message.delegatedCompletion === undefined &&
   message.workflowScript !== true;
 
 export const runFinal = (status: string): boolean =>
@@ -185,6 +195,27 @@ export const outputs = (snapshot: Snapshot, runId: string) =>
       message.role === "assistant" &&
       !message.streaming
   );
+
+export const replyAt = (
+  snapshot: Snapshot,
+  runId: string,
+  slot: number
+): Message | undefined => {
+  const items = snapshot.turnItems.filter(
+    (item) =>
+      item.type === "assistant_message" &&
+      item.runId === runId &&
+      item.providerTurnId !== undefined &&
+      item.providerTurnId !== null &&
+      item.nativeItemRef?.nativeId === `${item.providerTurnId}:m${slot}:c0`
+  );
+
+  return items.length === 1
+    ? outputs(snapshot, runId).find(
+        (message) => message.id === items[0]?.messageId
+      )
+    : undefined;
+};
 
 export const matchDispatch = (
   view: AppView,

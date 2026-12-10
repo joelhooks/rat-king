@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { Schema } from "effect";
 import { createMachine, transition } from "xstate";
 
-import { outputs, runFinal } from "./adapter.ts";
+import { outputs, replyAt, runFinal } from "./adapter.ts";
 import type { OutboxItem, Snapshot } from "./adapter.ts";
 import { DoorConfigSchema, InboundSchema, ReplySchema } from "./contract.ts";
 import type { DoorConfig, Inbound, Reply } from "./contract.ts";
@@ -37,19 +37,7 @@ export const loadConfig = (path: string): DoorConfig => {
 
 const textOf = Schema.decodeUnknownSync(Schema.String);
 
-const processAlive = (pid: number): boolean => {
-  try {
-    process.kill(pid, 0);
-
-    return true;
-  } catch (error) {
-    return !(
-      error instanceof Error &&
-      "code" in error &&
-      error.code === "ESRCH"
-    );
-  }
-};
+const interrupted = JSON.stringify(ReplySchema.cases.Interrupted.make({}));
 
 const healthMachine = createMachine({
   initial: "healthy",
@@ -62,7 +50,16 @@ const healthMachine = createMachine({
 export const openLedger = (
   config: Pick<DoorConfig, "stateDir" | "threadId" | "piSessionId">
 ) => {
-  const db = new DatabaseSync(ledgerPath(config.stateDir), { timeout: 3000 });
+  const db = new DatabaseSync(ledgerPath(config.stateDir, "ledger.sqlite"), {
+    timeout: 3000,
+  });
+
+  let owner: DatabaseSync | undefined;
+
+  const release = (): void => {
+    owner?.close();
+    owner = undefined;
+  };
 
   db.exec(`
     PRAGMA journal_mode = WAL;
@@ -71,7 +68,6 @@ export const openLedger = (
       singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
       thread TEXT NOT NULL,
       session TEXT NOT NULL,
-      owner INTEGER,
       generation INTEGER NOT NULL DEFAULT 0,
       down INTEGER NOT NULL DEFAULT 0
     );
@@ -91,6 +87,13 @@ export const openLedger = (
       run TEXT,
       sent INTEGER NOT NULL DEFAULT 0
     );
+    CREATE TABLE IF NOT EXISTS reply_offer (
+      id TEXT PRIMARY KEY,
+      run TEXT NOT NULL,
+      slot INTEGER NOT NULL,
+      UNIQUE(run, slot)
+    );
+    CREATE TABLE IF NOT EXISTS reply_reconciled (id TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS anomaly (id TEXT PRIMARY KEY);
   `);
   db.prepare(
@@ -146,12 +149,6 @@ export const openLedger = (
       Number(
         db.prepare("INSERT OR IGNORE INTO anomaly VALUES (?)").run(id).changes
       ) > 0,
-    cancelQueued: (id: string) =>
-      db
-        .prepare(
-          "UPDATE inbox SET reply = ? WHERE id = ? AND claimed = 0 AND ack IS NULL AND reply IS NULL"
-        )
-        .run(JSON.stringify(ReplySchema.cases.Interrupted.make({})), id),
     claim: (): Inbound | undefined =>
       transaction(() => {
         const row = db
@@ -171,7 +168,11 @@ export const openLedger = (
           : decodeInbound(textOf(row.payload));
       }),
     close: () => {
-      db.close();
+      try {
+        release();
+      } finally {
+        db.close();
+      }
     },
     finish: (id: string, result: Reply) =>
       db
@@ -179,6 +180,12 @@ export const openLedger = (
           "UPDATE inbox SET reply = ? WHERE id = ? AND ack IS NOT NULL AND reply IS NULL"
         )
         .run(JSON.stringify(result), id),
+    hasOffer: (runId: string): boolean =>
+      db
+        .prepare("SELECT 1 FROM reply_offer WHERE run = ? LIMIT 1")
+        .get(runId) !== undefined ||
+      db.prepare("SELECT 1 FROM outbox WHERE run = ? LIMIT 1").get(runId) !==
+        undefined,
     health: (now: number): void => {
       transaction(() => {
         const state = db.prepare("SELECT down, generation FROM door").get();
@@ -218,29 +225,57 @@ export const openLedger = (
           db.prepare("UPDATE door SET down = 0").run();
           putNotice(
             `health:${generation}:up`,
-            "Switchboard bridge recovered: queued messages delivered"
+            "Switchboard bridge recovered: the local queue is clear"
           );
         }
       });
     },
+    interrupt: (ids: readonly string[]): void => {
+      transaction(() => {
+        const cancel = db.prepare(
+          "UPDATE inbox SET reply = ? WHERE id = ? AND reply IS NULL"
+        );
+
+        for (const id of ids) {
+          cancel.run(interrupted, id);
+        }
+      });
+    },
+    isSettled: (id: string): boolean =>
+      db
+        .prepare("SELECT 1 FROM inbox WHERE id = ? AND reply IS NOT NULL")
+        .get(id) !== undefined,
     needsAck: (id: string): boolean =>
       db.prepare("SELECT 1 FROM inbox WHERE id = ? AND ack IS NULL").get(id) !==
       undefined,
+    offerReply: (id: string, runId: string, slot: number): void => {
+      db.prepare("INSERT INTO reply_offer(id, run, slot) VALUES (?, ?, ?)").run(
+        id,
+        runId,
+        slot
+      );
+    },
     original: (id: string): Inbound | undefined => {
       const row = db.prepare("SELECT payload FROM inbox WHERE id = ?").get(id);
 
       return row === undefined ? undefined : decodeInbound(textOf(row.payload));
     },
-    own: () => {
-      transaction(() => {
-        const owner = db.prepare("SELECT owner FROM door").get()?.owner;
+    own: (): void => {
+      const lock = new DatabaseSync(
+        ledgerPath(config.stateDir, "owner.sqlite"),
+        { timeout: 0 }
+      );
 
-        if (Schema.is(Schema.Int)(owner) && processAlive(owner)) {
-          throw new Error("A Pi extension already owns this T3 door");
-        }
-
-        db.prepare("UPDATE door SET owner = ?").run(process.pid);
-      });
+      try {
+        lock.exec("BEGIN IMMEDIATE");
+        owner = lock;
+      } catch (error) {
+        lock.close();
+        throw new Error(
+          "Could not acquire exclusive ownership of the T3 door",
+          { cause: error }
+        );
+      }
     },
     prepareOutbox: (snapshot: Snapshot, runId: string): readonly OutboxItem[] =>
       transaction(() => {
@@ -276,7 +311,9 @@ export const openLedger = (
 
         const answered = db
           .prepare(
-            "SELECT id, payload, reply FROM inbox WHERE reply IS NOT NULL ORDER BY seq"
+            `SELECT inbox.id, inbox.payload, inbox.reply, reply_offer.slot FROM inbox
+              LEFT JOIN reply_offer USING(id) LEFT JOIN reply_reconciled USING(id)
+              WHERE inbox.reply IS NOT NULL AND reply_reconciled.id IS NULL ORDER BY inbox.seq`
           )
           .all();
 
@@ -288,20 +325,31 @@ export const openLedger = (
             (candidate) => candidate.id === original.runId
           );
 
-          if (
-            original.kind === "root" &&
+          const complete =
             Schema.is(ReplySchema.cases.Complete)(result) &&
-            run !== undefined &&
-            runFinal(run.status) &&
-            !outputs(snapshot, run.id).some(
-              (message) => message.text === result.text
-            )
-          ) {
-            putNotice(
-              `delayed:${original.id}`,
-              `[T3 Code: delayed Switchboard reply · msg ${original.id}]\n\n${result.text}`
-            );
+            result.text.length > 0;
+
+          if (complete) {
+            if (run === undefined || !runFinal(run.status)) {
+              continue;
+            }
+
+            if (
+              !(
+                Schema.is(Schema.Int)(row.slot) &&
+                replyAt(snapshot, run.id, row.slot)?.text === result.text
+              )
+            ) {
+              putNotice(
+                `delayed:${original.id}`,
+                `[T3 Code: delayed Switchboard reply · msg ${original.id}]\n\n${result.text}`
+              );
+            }
           }
+
+          db.prepare("INSERT INTO reply_reconciled(id) VALUES (?)").run(
+            original.id
+          );
         }
 
         const queued = db
@@ -344,7 +392,9 @@ export const openLedger = (
         if (
           recorded.text !== message.text ||
           recorded.createdAt !== message.createdAt ||
-          recorded.threadId !== message.threadId
+          recorded.threadId !== message.threadId ||
+          recorded.runId !== message.runId ||
+          recorded.kind !== message.kind
         ) {
           throw new Error(
             "T3 message identity was reused for different content"
@@ -356,16 +406,13 @@ export const openLedger = (
       transaction(() => {
         db.prepare(
           "UPDATE inbox SET reply = ? WHERE ack IS NOT NULL AND reply IS NULL"
-        ).run(JSON.stringify(ReplySchema.cases.Interrupted.make({})));
+        ).run(interrupted);
         db.prepare(
           "UPDATE inbox SET claimed = 0 WHERE ack IS NULL AND reply IS NULL"
         ).run();
       });
     },
-    release: () =>
-      db
-        .prepare("UPDATE door SET owner = NULL WHERE owner = ?")
-        .run(process.pid),
+    release,
     reply,
     seen: (id: string): boolean =>
       db.prepare("SELECT 1 FROM inbox WHERE id = ?").get(id) !== undefined,

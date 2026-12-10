@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 import { createInterface } from "node:readline";
 
-import { Clock, Effect, Schema } from "effect";
+import { Clock, Effect, Fiber, Schema } from "effect";
 
-import { DoorFailure, localView, matchDispatch, outputs } from "./adapter.ts";
+import { DoorFailure, localView, matchDispatch } from "./adapter.ts";
 import type { T3Adapter } from "./adapter.ts";
 import { ReplySchema, Request, SocketReply } from "./contract.ts";
 import type { DoorConfig, Inbound } from "./contract.ts";
@@ -75,6 +75,8 @@ interface ActiveRun {
   readonly id: string;
   readonly jobs: Inbound[];
   aborted: boolean;
+  delivery?: Fiber.Fiber<void>;
+  slot: number;
 }
 
 const checked = <A>(work: () => A) =>
@@ -149,42 +151,59 @@ const rpcSession = (
     return transport;
   };
 
+  const getReply = (link: Transport, id: string) =>
+    Effect.gen(function* readReply() {
+      const saved = yield* checked(() => link.ledger.reply(id));
+
+      if (saved !== undefined) {
+        return saved;
+      }
+
+      const response = yield* callDoor(
+        link.config.stateDir,
+        Request.cases.Result.make({ id })
+      );
+
+      const settled = yield* checked(() => link.ledger.reply(id));
+
+      if (
+        !Schema.is(SocketReply.cases.Ready)(response) ||
+        settled === undefined
+      ) {
+        return yield* new DoorFailure({
+          reason: "Switchboard socket did not confirm a durable reply",
+        });
+      }
+
+      return settled;
+    });
+
   const runBridge = (link: Transport, run: ActiveRun) =>
     Effect.gen(function* deliverReplies() {
       for (const job of run.jobs) {
-        if (run.aborted) {
-          return yield* Effect.void;
-        }
+        const reply = yield* getReply(link, job.id);
 
-        const response = yield* callDoor(
-          link.config.stateDir,
-          Request.cases.Result.make({ id: job.id })
-        );
-
-        if (!Schema.is(SocketReply.cases.Result)(response)) {
-          return yield* new DoorFailure({
-            reason:
-              "Switchboard bridge unavailable; the message is queued locally",
-          });
-        }
-
-        if (!Schema.is(ReplySchema.cases.Complete)(response.reply)) {
+        if (!Schema.is(ReplySchema.cases.Complete)(reply)) {
           return yield* new DoorFailure({
             reason:
               "Switchboard delivery was interrupted; check the Pi session before retrying",
           });
         }
 
-        if (response.reply.text.length === 0) {
+        if (reply.text.length === 0) {
           return yield* new DoorFailure({
             reason:
               "Switchboard completed the turn without an assistant text reply",
           });
         }
 
-        if (!run.aborted) {
-          link.adapter.postAssistantText(response.reply.text);
-        }
+        yield* checked(() => {
+          if (!run.aborted) {
+            run.slot += 1;
+            link.ledger.offerReply(job.id, run.id, run.slot);
+            link.adapter.postAssistantText(reply.text);
+          }
+        });
       }
 
       return yield* Effect.void;
@@ -209,7 +228,10 @@ const rpcSession = (
         Effect.sync(() => {
           active = undefined;
           emit({ messages: [], type: "agent_end" });
-          emit({ aborted: run.aborted, type: "agent_settled" });
+          emit({
+            aborted: run.aborted,
+            type: "agent_settled",
+          });
         })
       )
     );
@@ -251,8 +273,7 @@ const rpcSession = (
         });
       }
 
-      const original = link.ledger.original(inbound.id);
-      const prior = link.ledger.reply(inbound.id);
+      const original = yield* checked(() => link.ledger.original(inbound.id));
 
       if (original !== undefined && original.runId !== inbound.runId) {
         return yield* new DoorFailure({
@@ -262,16 +283,12 @@ const rpcSession = (
       }
 
       if (
-        Schema.is(ReplySchema.cases.Complete)(prior) &&
-        original !== undefined &&
-        [original.runId, inbound.runId].some((runId) =>
-          outputs(snapshot, runId).some(
-            (message) => message.text === prior.text
-          )
-        )
+        active === undefined &&
+        (yield* checked(() => link.ledger.hasOffer(inbound.runId)))
       ) {
         return yield* new DoorFailure({
-          reason: "Switchboard already answered this message in T3",
+          reason:
+            "This run already offered output to T3; queue a new run to reconcile its delivery",
         });
       }
 
@@ -287,7 +304,12 @@ const rpcSession = (
         return yield* Effect.void;
       }
 
-      const run = { aborted: false, id: inbound.runId, jobs: [inbound] };
+      const run: ActiveRun = {
+        aborted: false,
+        id: inbound.runId,
+        jobs: [inbound],
+        slot: 0,
+      };
 
       const notes = yield* checked(() =>
         link.ledger.prepareOutbox(snapshot, inbound.runId)
@@ -298,10 +320,11 @@ const rpcSession = (
       emit({ type: "agent_start" });
 
       for (const item of notes) {
+        run.slot += 1;
         link.adapter.postNotice(item);
       }
 
-      yield* Effect.forkDetach(runBridge(link, run));
+      run.delivery = yield* Effect.forkDetach(runBridge(link, run));
 
       return yield* Effect.void;
     });
@@ -342,9 +365,13 @@ const rpcSession = (
 
         if (run !== undefined && link !== undefined) {
           run.aborted = true;
+          link.ledger.interrupt(run.jobs.map((job) => job.id));
+
+          if (run.delivery !== undefined) {
+            Effect.runFork(Fiber.interrupt(run.delivery));
+          }
 
           for (const job of run.jobs) {
-            link.ledger.cancelQueued(job.id);
             Effect.runFork(
               callDoor(
                 link.config.stateDir,

@@ -122,6 +122,29 @@ it.effect.prop(
         kind: "follow-up",
       });
 
+      expect(
+        yield* Effect.flip(
+          matchDispatch(adapter, snapshot, { ...input, activeRunId: undefined })
+        )
+      ).toBeInstanceOf(DoorFailure);
+
+      const promoted = {
+        ...snapshot,
+        turnItems: [{ ...steer, inputIntent: "promoted_queued_to_steer" }],
+      };
+
+      expect(yield* matchDispatch(adapter, promoted, input)).toMatchObject({
+        id: "steer-1",
+      });
+      expect(
+        yield* Effect.flip(
+          matchDispatch(adapter, promoted, {
+            ...input,
+            consumed: (id) => id === "steer-1",
+          })
+        )
+      ).toBeInstanceOf(DoorFailure);
+
       const ambiguous = {
         ...snapshot,
         turnItems: [...snapshot.turnItems, { ...steer, messageId: "steer-2" }],
@@ -165,6 +188,64 @@ it.prop(
       source === "interactive" ? { kind: "terminal", text } : undefined
     );
   }
+);
+
+it.effect.prop(
+  "wrong identities, timestamps, attachments and synthetic sources are ineligible even at the correct message ID",
+  [Arbitrary.schema(Schema.String)],
+  ([text]) =>
+    Effect.gen(function* rejectIneligible() {
+      const original = message("user-2", "run-2", text);
+      const base = fixture(text);
+
+      const input = {
+        activeRunId: undefined,
+        consumed: () => false,
+        notBefore: createdAt,
+        rpcText: text,
+        threadId: thread.id,
+      };
+
+      const guards = {
+        attachments: ["file"],
+        context: { guest: {} },
+        createdAt: "2025-12-31T23:59:59.999Z",
+        createdBy: "agent",
+        creationSource: "mcp",
+        delegatedCompletion: {},
+        idleCompaction: {},
+        linkedSender: {},
+        notification: {},
+        role: "assistant",
+        runId: "run-1",
+        scheduledTaskId: "scheduled",
+        senderThreadId: "linked",
+        threadId: "another",
+        workflowScript: true,
+      };
+
+      for (const [key, value] of Object.entries(guards)) {
+        const snapshot = { ...base, messages: [{ ...original, [key]: value }] };
+
+        expect(
+          yield* Effect.flip(
+            matchDispatch(fakeView(snapshot), snapshot, input)
+          ),
+          key
+        ).toBeInstanceOf(DoorFailure);
+      }
+
+      for (const runs of [
+        [],
+        base.runs.map((run) => ({ ...run, status: "running" })),
+      ]) {
+        const snapshot = { ...base, runs };
+
+        expect(
+          yield* Effect.flip(matchDispatch(fakeView(snapshot), snapshot, input))
+        ).toBeInstanceOf(DoorFailure);
+      }
+    })
 );
 
 const actions = Schema.Array(

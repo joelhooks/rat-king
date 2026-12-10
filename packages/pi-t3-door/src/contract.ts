@@ -51,7 +51,7 @@ export const Request = Schema.TaggedUnion({
 
 export const SocketReply = Schema.TaggedUnion({
   Accepted: {},
-  Result: { reply: ReplySchema },
+  Ready: {},
   Unavailable: {},
 });
 
