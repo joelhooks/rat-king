@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- The door stores the decision and replay fence in its native SQLite ledger.
 import type { DatabaseSync } from "node:sqlite";
 
+import { base64url } from "@rat-king/mailbox-client/auth";
 import { Effect, Result, Schema } from "effect";
 
 import { Id } from "./contract.ts";
@@ -16,10 +17,21 @@ import type {
   CountersignEvidence,
   ReadAdmission,
 } from "./countersign.ts";
+import { hashMessage } from "./host.ts";
+import { PendingAsk } from "./pending-ask.ts";
+import type { PendingAskValue } from "./pending-ask.ts";
 
-const decodeEvidence = Schema.decodeUnknownSync(
-  Schema.fromJsonString(CountersignEvidenceSchema)
-);
+const askJson = Schema.fromJsonString(PendingAsk);
+
+const decodeAsk = Schema.decodeUnknownSync(askJson);
+
+const encodeAsk = Schema.encodeSync(askJson);
+
+const evidenceJson = Schema.fromJsonString(CountersignEvidenceSchema);
+
+const decodeEvidence = Schema.decodeUnknownSync(evidenceJson);
+
+const encodeEvidence = Schema.encodeSync(evidenceJson);
 
 const persist = <A>(work: () => A) =>
   Effect.try({
@@ -40,11 +52,83 @@ export const countersignLedger = (
       evidence TEXT NOT NULL,
       UNIQUE(signer_did, reply_id)
     );
+    CREATE TABLE IF NOT EXISTS countersign_ask (
+      message_id TEXT PRIMARY KEY,
+      ask_id TEXT NOT NULL UNIQUE,
+      seed_hash TEXT UNIQUE,
+      pending TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS countersign_use (message_id TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS countersign_refusal (
       message_id TEXT PRIMARY KEY,
       reason TEXT NOT NULL
     );
   `);
+
+  const target = (id: string) => {
+    const message = original(id);
+
+    const entryId = db
+      .prepare("SELECT ack FROM inbox WHERE id = ?")
+      .get(id)?.ack;
+
+    return message === undefined || !Schema.is(Id)(entryId)
+      ? undefined
+      : { entryId, message };
+  };
+
+  const pendingBy = (key: "ask" | "message", id: string) => {
+    const statement =
+      key === "ask"
+        ? "SELECT pending FROM countersign_ask WHERE ask_id = ?"
+        : "SELECT pending FROM countersign_ask WHERE message_id = ?";
+
+    const row = db.prepare(statement).get(id);
+
+    return row === undefined ? undefined : decodeAsk(row.pending);
+  };
+
+  const reserve = (pending: PendingAskValue) =>
+    persist(() =>
+      transaction(() => {
+        const id = pending.challenge.messageId;
+        const stored = target(id);
+
+        if (
+          stored === undefined ||
+          !bindsMessage(pending.challenge, stored.message)
+        ) {
+          return Result.fail("message" as const);
+        }
+
+        const seedHash =
+          pending.witness === undefined
+            ? null
+            : hashMessage(base64url(pending.witness.seed));
+
+        const result = db
+          .prepare(`
+      INSERT INTO countersign_ask (message_id, ask_id, seed_hash, pending)
+      VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING
+    `)
+          .run(
+            id,
+            pending.envelope.aad.messageId,
+            seedHash,
+            encodeAsk(pending)
+          );
+
+        return result.changes === 0 || result.changes === 0n
+          ? Result.fail("replayed" as const)
+          : Result.succeed(pending);
+      })
+    ).pipe(
+      Effect.flatMap((result) =>
+        Result.isFailure(result)
+          ? new CountersignRefusal({ reason: result.failure })
+          : Effect.succeed(result.success)
+      )
+    );
 
   const accept = Effect.fn("T3Door.acceptCountersign")(
     function* accept(
@@ -93,7 +177,7 @@ export const countersignLedger = (
               messageId,
               countersign.did,
               countersign.replyId,
-              JSON.stringify(verified.evidence)
+              encodeEvidence(verified.evidence)
             );
 
           return result.changes === 0 || result.changes === 0n
@@ -134,5 +218,40 @@ export const countersignLedger = (
     return row === undefined ? undefined : decodeEvidence(row.evidence);
   };
 
-  return { accept, evidenceFor };
+  const accepted = () =>
+    db
+      .prepare("SELECT message_id FROM countersign ORDER BY message_id")
+      .all()
+      .map((row) => Schema.decodeUnknownSync(Id)(row.message_id));
+
+  const claimUse = (id: string, evidence: CountersignEvidence) =>
+    persist(() =>
+      transaction(() => {
+        const row = db
+          .prepare("SELECT evidence FROM countersign WHERE message_id = ?")
+          .get(id);
+
+        if (row?.evidence !== encodeEvidence(evidence)) {
+          return false;
+        }
+
+        return (
+          Number(
+            db
+              .prepare("INSERT OR IGNORE INTO countersign_use VALUES (?)")
+              .run(id).changes
+          ) === 1
+        );
+      })
+    );
+
+  return {
+    accept,
+    accepted,
+    claimUse,
+    evidenceFor,
+    pendingBy,
+    reserve,
+    target,
+  };
 };

@@ -39,48 +39,85 @@ export interface SealRequest {
   readonly recipientKey?: CryptoKey;
 }
 
+export const signEnvelopeInner = Effect.fn("Envelope.signInner")(
+  function* signEnvelopeInner(request: SealRequest) {
+    const { payload } = request;
+
+    if (
+      !supported(payload) ||
+      request.recipientKeyId !== payload.aad.recipientKeyId ||
+      !request.recipientKeyId.startsWith(`${payload.aad.recipientDid}#`) ||
+      !request.signingKeyId.startsWith(`${payload.aad.senderDid}#`)
+    ) {
+      return yield* Effect.fail(
+        new EnvelopeFailure({
+          reason: "Unsupported envelope or unauthorized key id",
+        })
+      );
+    }
+
+    const validated = yield* Schema.decodeUnknownEffect(
+      Schema.toType(Defs.SigningPayload)
+    )(payload);
+
+    const bytes = signingBytes(validated);
+    const signature = yield* sign(request.signingKey, bytes);
+
+    const signed = yield* Schema.decodeUnknownEffect(
+      Schema.toType(Defs.SignedMessage)
+    )({
+      appSignature: {
+        algorithm: "ES256",
+        keyId: request.signingKeyId,
+        signature,
+      },
+      canonicalSigningBytes: bytes,
+    });
+
+    return canonical(signed);
+  }
+);
+
+export const sealEnvelopeInner = Effect.fn("Envelope.sealInner")(
+  function* sealEnvelopeInner(
+    payload: Pick<Defs.EncryptedEnvelopeValue, "aad" | "suite" | "version">,
+    inner: Uint8Array,
+    recipientPublicKey: CryptoKey,
+    cipher: CipherSuite = hpke
+  ) {
+    const context = yield* cryptoOperation(() =>
+      cipher.createSenderContext({ info, recipientPublicKey })
+    );
+
+    const header = {
+      aad: payload.aad,
+      enc: new Uint8Array(context.enc),
+      suite: payload.suite,
+      version: payload.version,
+    };
+
+    const ciphertext = yield* cryptoOperation(() =>
+      context.seal(inner, aadBytes(header))
+    );
+
+    return yield* Schema.decodeUnknownEffect(
+      Schema.toType(Defs.EncryptedEnvelope)
+    )({ ...header, ciphertext: new Uint8Array(ciphertext) });
+  }
+);
+
 export const seal = Effect.fn("Envelope.seal")(function* seal(
   request: SealRequest
 ) {
   const { payload } = request;
-
-  if (
-    !supported(payload) ||
-    request.recipientKeyId !== payload.aad.recipientKeyId ||
-    !request.recipientKeyId.startsWith(`${payload.aad.recipientDid}#`) ||
-    !request.signingKeyId.startsWith(`${payload.aad.senderDid}#`)
-  ) {
-    return yield* Effect.fail(
-      new EnvelopeFailure({
-        reason: "Unsupported envelope or unauthorized key id",
-      })
-    );
-  }
-
-  const validated = yield* Schema.decodeUnknownEffect(
-    Schema.toType(Defs.SigningPayload)
-  )(payload);
-
-  const bytes = signingBytes(validated);
-  const signature = yield* sign(request.signingKey, bytes);
-
-  const signed = yield* Schema.decodeUnknownEffect(
-    Schema.toType(Defs.SignedMessage)
-  )({
-    appSignature: {
-      algorithm: "ES256",
-      keyId: request.signingKeyId,
-      signature,
-    },
-    canonicalSigningBytes: bytes,
-  });
+  const inner = yield* signEnvelopeInner(request);
 
   if (plaintext(payload)) {
     return yield* Schema.decodeUnknownEffect(
       Schema.toType(Defs.EncryptedEnvelope)
     )({
       aad: payload.aad,
-      ciphertext: canonical(signed),
+      ciphertext: inner,
       enc: plaintextEnc(),
       suite: payload.suite,
       version: payload.version,
@@ -95,24 +132,7 @@ export const seal = Effect.fn("Envelope.seal")(function* seal(
     });
   }
 
-  const context = yield* cryptoOperation(() =>
-    hpke.createSenderContext({ info, recipientPublicKey })
-  );
-
-  const header = {
-    aad: payload.aad,
-    enc: new Uint8Array(context.enc),
-    suite: payload.suite,
-    version: payload.version,
-  };
-
-  const ciphertext = yield* cryptoOperation(() =>
-    context.seal(canonical(signed), aadBytes(header))
-  );
-
-  return yield* Schema.decodeUnknownEffect(
-    Schema.toType(Defs.EncryptedEnvelope)
-  )({ ...header, ciphertext: new Uint8Array(ciphertext) });
+  return yield* sealEnvelopeInner(payload, inner, recipientPublicKey);
 });
 
 export type RecipientOpener = (

@@ -24,7 +24,7 @@ const decodeReply = Schema.decodeOption(ReplyJson, {
   onExcessProperty: "error",
 });
 
-const encodeAsk = Schema.encodeSync(AskJson);
+export const encodeAsk = Schema.encodeSync(AskJson);
 
 const encodeReply = Schema.encodeSync(ReplyJson);
 

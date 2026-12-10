@@ -1,4 +1,11 @@
-import { EnvelopeFailure, openPlaintext } from "@rat-king/envelope";
+import {
+  EnvelopeFailure,
+  openPlaintext,
+  plaintext,
+  verifySigned,
+} from "@rat-king/envelope";
+import { AskWitness, witnessedInner } from "@rat-king/envelope/ask-witness";
+import type { AskWitnessValue } from "@rat-king/envelope/ask-witness";
 import * as Defs from "@rat-king/lexicon/defs";
 import {
   DidResolver,
@@ -33,7 +40,7 @@ export const ApprovalAction = Schema.String.check(
   )
 );
 
-const ChallengeSchema = Schema.Struct({
+export const ChallengeSchema = Schema.Struct({
   action: ApprovalAction,
   issuedAt: Timestamp,
   messageId: Id,
@@ -60,6 +67,7 @@ export const CountersignEvidenceSchema = Schema.Struct({
   ask: AdmissionSchema,
   challenge: ChallengeSchema,
   reply: AdmissionSchema,
+  witness: Schema.optionalKey(AskWitness),
 });
 
 export type CountersignEvidence = typeof CountersignEvidenceSchema.Type;
@@ -143,18 +151,24 @@ export const askText = (challenge: Challenge): string =>
 const envelopeFromJson = Schema.fromJsonString(Defs.EncryptedEnvelope);
 
 const signedBody = Effect.fn("T3Door.signedBody")(function* signedBody(
-  envelope: Defs.EncryptedEnvelopeValue
+  envelope: Defs.EncryptedEnvelopeValue,
+  inner?: Uint8Array
 ) {
   const resolver = yield* DidResolver;
 
-  const payload = yield* openPlaintext(envelope, (did, keyId) =>
+  const signingKey = (did: string, keyId: string) =>
     resolver
       .resolve(did, keyId, "authentication")
       .pipe(
         Effect.mapError(
           () => new EnvelopeFailure({ reason: "Unauthorized signing key" })
         )
-      )
+      );
+
+  const payload = yield* (
+    inner === undefined
+      ? openPlaintext(envelope, signingKey)
+      : verifySigned(envelope, inner, signingKey)
   ).pipe(Effect.mapError(() => refused("signature")));
 
   const text = yield* Effect.try({
@@ -202,6 +216,54 @@ const sameSigningKey = (
   );
 };
 
+export const phoneAgreementKey = Effect.fn("T3Door.phoneAgreementKey")(
+  function* phoneAgreementKey(authority: CountersignAuthority, id: string) {
+    const { phone, phonePin, phoneDid } = authority;
+
+    const method = (document: typeof Document.Type) => {
+      const methods = document.verificationMethod.filter(
+        (entry) => entry.id === id
+      );
+
+      return document.id === phoneDid &&
+        document.keyAgreement.length === 1 &&
+        document.keyAgreement[0] === id &&
+        methods.length === 1
+        ? methods[0]
+        : undefined;
+    };
+
+    const live = method(phone);
+    const pinned = method(phonePin);
+
+    if (
+      !id.startsWith(`${phoneDid}#`) ||
+      live?.controller !== phoneDid ||
+      pinned?.controller !== phoneDid ||
+      live.publicKeyJwk.x !== pinned.publicKeyJwk.x ||
+      live.publicKeyJwk.y !== pinned.publicKeyJwk.y
+    ) {
+      return yield* refused("authority");
+    }
+
+    const resolver = yield* DidResolver;
+
+    return yield* resolver
+      .resolve(phoneDid, id, "keyAgreement")
+      .pipe(Effect.mapError(() => refused("authority")));
+  },
+  (effect, authority) =>
+    effect.pipe(Effect.provide(staticResolver([authority.phone])))
+);
+
+export const pairedAuthority = ({
+  desk,
+  phone,
+  phoneDid,
+  phonePin,
+}: CountersignAuthority): boolean =>
+  desk.id !== phoneDid && sameSigningKey(phone, phonePin, phoneDid);
+
 const liveWindow = (evidence: CountersignEvidence): boolean => {
   const { ask, challenge, reply } = evidence;
 
@@ -215,9 +277,24 @@ const liveWindow = (evidence: CountersignEvidence): boolean => {
 
 const verifyAsk = Effect.fn("T3Door.verifyAsk")(function* verifyAsk(
   ask: Defs.EncryptedEnvelopeValue,
-  challenge: Challenge
+  challenge: Challenge,
+  authority: CountersignAuthority,
+  witness: AskWitnessValue | undefined
 ) {
-  const { text, replyTo } = yield* signedBody(ask);
+  if (plaintext(ask) !== (witness === undefined)) {
+    return yield* refused("ask");
+  }
+
+  const inner =
+    witness === undefined
+      ? undefined
+      : yield* witnessedInner(
+          ask,
+          yield* phoneAgreementKey(authority, ask.aad.recipientKeyId),
+          witness
+        ).pipe(Effect.mapError(() => refused("ask")));
+
+  const { text, replyTo } = yield* signedBody(ask, inner);
 
   const matches =
     replyTo === undefined &&
@@ -248,15 +325,17 @@ export const verifyCountersign = Effect.fn("T3Door.verifyCountersign")(
     authority: CountersignAuthority,
     readAdmission: ReadAdmission
   ) {
-    const evidence = yield* Schema.decodeEffect(CountersignEvidenceSchema)(
-      raw
-    ).pipe(Effect.mapError(() => refused("malformed")));
+    const evidence = yield* Schema.decodeEffect(
+      Schema.toType(CountersignEvidenceSchema)
+    )(raw).pipe(Effect.mapError(() => refused("malformed")));
 
-    const { desk, phone, phoneDid, phonePin } = yield* Schema.decodeEffect(
-      CountersignAuthoritySchema
-    )(authority).pipe(Effect.mapError(() => refused("authority")));
+    const checked = yield* Schema.decodeEffect(CountersignAuthoritySchema)(
+      authority
+    ).pipe(Effect.mapError(() => refused("authority")));
 
-    if (desk.id === phoneDid || !sameSigningKey(phone, phonePin, phoneDid)) {
+    const { desk, phone, phoneDid } = checked;
+
+    if (!pairedAuthority(checked)) {
       return yield* refused("authority");
     }
 
@@ -290,7 +369,7 @@ export const verifyCountersign = Effect.fn("T3Door.verifyCountersign")(
 
     yield* readback(readAdmission, ask, evidence.ask);
     yield* readback(readAdmission, reply, evidence.reply);
-    yield* verifyAsk(ask, evidence.challenge).pipe(
+    yield* verifyAsk(ask, evidence.challenge, checked, evidence.witness).pipe(
       Effect.provide(staticResolver([desk]))
     );
 

@@ -7,7 +7,7 @@ import { DoorFailure } from "./adapter.ts";
 import { Request, SocketReply } from "./contract.ts";
 import { allocateEndpoint, readEndpoint } from "./host.ts";
 
-const limit = 1024;
+const limit = 4096;
 
 const decodeRequest = Schema.decodeUnknownSync(Schema.fromJsonString(Request));
 
@@ -45,7 +45,10 @@ const unavailable = SocketReply.cases.Unavailable.make({});
 
 export const serveDoor = (
   dir: string,
-  handle: (request: typeof Request.Type) => typeof SocketReply.Type | undefined
+  handle: (request: typeof Request.Type) => typeof SocketReply.Type | undefined,
+  grant?: (
+    request: typeof Request.cases.CountersignUse.Type
+  ) => Effect.Effect<boolean>
 ): Effect.Effect<() => void, DoorFailure> =>
   Effect.callback((resume) => {
     const failure = Effect.fail(
@@ -81,6 +84,35 @@ export const serveDoor = (
       readLine(socket, (line) => {
         try {
           const request = decodeRequest(line);
+
+          if (Schema.is(Request.cases.CountersignUse)(request)) {
+            if (grant === undefined) {
+              socket.end(encode(unavailable));
+
+              return;
+            }
+
+            Effect.runFork(
+              grant(request).pipe(
+                Effect.timeout("30 seconds"),
+                Effect.matchCause({
+                  onFailure: () => unavailable,
+                  onSuccess: (allowed) =>
+                    allowed
+                      ? SocketReply.cases.CountersignAccepted.make({})
+                      : unavailable,
+                }),
+                Effect.tap((response) =>
+                  Effect.sync(() => {
+                    socket.end(encode(response));
+                  })
+                )
+              ),
+              { signal: controller.signal }
+            );
+
+            return;
+          }
 
           const run = Effect.gen(function* run() {
             for (;;) {
