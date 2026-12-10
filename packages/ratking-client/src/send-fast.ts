@@ -4,6 +4,7 @@ import { Transport } from "@rat-king/lexicon/transport";
 import type { Request as XrpcRequest } from "@rat-king/lexicon/transport";
 import * as Deadline from "@rat-king/mailbox-client/deadline";
 import { MailboxClientError } from "@rat-king/mailbox-client/error";
+import { Identity } from "@rat-king/mailbox-client/identity";
 import type { RuntimeIdentity } from "@rat-king/mailbox-client/identity";
 import {
   PayloadJson,
@@ -31,6 +32,7 @@ import * as HttpClientError from "effect/http/HttpClientError";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
+import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
@@ -42,7 +44,13 @@ import type { Resolved } from "./directory.ts";
 import { quietAsk, reasonOf } from "./errors.ts";
 import { ensureIdentity, signerSelection } from "./identity.ts";
 import { Issuer } from "./issuer.ts";
-import { AgentName, canonicalName, didFor } from "./name.ts";
+import {
+  AgentName,
+  canonicalName,
+  didFor,
+  isReserved,
+  scriptSecretName,
+} from "./name.ts";
 import { presenceLine, PresenceTimeout } from "./presence.ts";
 import type { PresenceValue } from "./presence.ts";
 import { listRoles, resolveRecipient } from "./roles.ts";
@@ -199,17 +207,40 @@ export const attachSender = Effect.fn("RatKingFast.attach")(
   function* attachSender(requested: string) {
     const settings = yield* Settings;
 
+    const directory = yield* Directory;
+
+    const store = yield* SecretStore;
+
     const name = canonicalName(settings.reserved, requested);
 
     const selection = yield* signerSelection(name).pipe(
       Effect.mapError((error) => refused("NoIdentity")(reasonOf(error)))
     );
 
-    const { held, secret } = selection.required
-      ? { held: Option.isSome(selection.fd), secret: "desk-signer" }
-      : yield* locateIdentitySecret(name).pipe(
-          Effect.mapError((error) => refused("NoIdentity")(reasonOf(error)))
+    if (selection.required) {
+      if (Option.isNone(selection.fd)) {
+        return yield* refused("NoIdentity")(
+          `This machine holds no key for ${name} (secret desk-signer)`
         );
+      }
+
+      const identity = yield* ensureIdentity(name, undefined, true).pipe(
+        Effect.mapError((error) => refused("NoIdentity")(reasonOf(error)))
+      );
+
+      return {
+        attached: {
+          did: identity.did,
+          name,
+          secret: "desk-signer",
+        } satisfies Attached,
+        own: { did: identity.did, identity, name } satisfies OwnSender,
+      };
+    }
+
+    const { held, secret } = yield* locateIdentitySecret(name).pipe(
+      Effect.mapError((error) => refused("NoIdentity")(reasonOf(error)))
+    );
 
     if (!held) {
       return yield* refused("NoIdentity")(
@@ -217,9 +248,51 @@ export const attachSender = Effect.fn("RatKingFast.attach")(
       );
     }
 
-    const identity = yield* ensureIdentity(name, undefined, true).pipe(
-      Effect.mapError((error) => refused("NoIdentity")(reasonOf(error)))
+    const [rawSecret, known] = yield* Effect.all(
+      [
+        store
+          .lease(secret)
+          .pipe(
+            Effect.mapError((error) => refused("NoIdentity")(reasonOf(error)))
+          ),
+        directory.resolve(name).pipe(Effect.option),
+      ],
+      { concurrency: "unbounded" }
     );
+
+    const decoded = yield* Schema.decodeEffect(Schema.fromJsonString(Identity))(
+      Redacted.value(rawSecret)
+    ).pipe(
+      Effect.mapError(() =>
+        refused("NoIdentity")("Identity secret is malformed")
+      )
+    );
+
+    if (
+      secret === scriptSecretName(name) &&
+      decoded.did !== didFor(settings.didTemplate, settings.reserved, name)
+    ) {
+      return yield* refused("NoIdentity")(
+        `Script identity does not belong to ${name}; keys not used`
+      );
+    }
+
+    const boundDid =
+      settings.reserved[name]?.did ??
+      Option.getOrUndefined(known.pipe(Option.map((entry) => entry.did)));
+
+    if (boundDid !== undefined && boundDid !== decoded.did) {
+      return yield* refused("NoIdentity")(
+        `Name ${name} is bound to another identity; keys not used`
+      );
+    }
+
+    const identity =
+      boundDid === decoded.did || isReserved(settings.reserved, name)
+        ? decoded
+        : yield* ensureIdentity(name, undefined, true).pipe(
+            Effect.mapError((error) => refused("NoIdentity")(reasonOf(error)))
+          );
 
     return {
       attached: { did: identity.did, name, secret } satisfies Attached,
@@ -593,17 +666,186 @@ export const sendTextFast = Effect.fn("RatKingFast.send")(
       }
     });
 
-    const resolvedTargets = yield* forEach(
-      names,
-      (name, index) =>
-        resolveTarget(own.identity, name, index !== 0, {
-          unchecked: () => warned,
-          warn,
+    const makeEncoder = (
+      primaryTarget: Target,
+      deliverable: readonly Target[]
+    ) => {
+      let json = Option.none<string>();
+
+      return (id: string) => {
+        if (Option.isSome(json)) {
+          return json.value;
+        }
+
+        const payload: PayloadValue = {
+          body,
+          cc: deliverable.slice(1).map(targetRow),
+          from: own.name,
+          thread: options.thread ?? id,
+          to: targetRow(primaryTarget),
+        };
+
+        if (options.quiet === true) {
+          Object.assign(payload, { quiet: true });
+        }
+
+        if (options.kind !== undefined) {
+          Object.assign(payload, { kind: options.kind });
+        }
+
+        const summary = oneLineSummary(options.summary ?? "");
+
+        if (summary !== "") {
+          Object.assign(payload, { summary });
+        }
+
+        const text = Schema.encodeSync(PayloadJson)(payload);
+
+        json = Option.some(text);
+
+        return text;
+      };
+    };
+
+    interface Presealed {
+      readonly client: Effect.Success<ReturnType<typeof prepareSender>>;
+      readonly envelope: Defs.EncryptedEnvelopeValue;
+      readonly target: Resolved;
+    }
+
+    const resolveSingleDirect = Effect.fn("RatKingFast.resolveSingleDirect")(
+      function* resolveSingleDirect(singleName: string) {
+        const routeEffect = resolveRecipient(
+          issuerCall(own.identity),
+          singleName
+        ).pipe(
+          Deadline.timeoutOrElse({
+            duration: ROUTE_MS,
+            orElse: () => Effect.succeed(Option.none<Route>()),
+          }),
+          Effect.mapError((refusal) => refused(refusal.code)(refusal.reason)),
+          Effect.result
+        );
+
+        const presealEffect = Effect.gen(function* presealLocal() {
+          const local = yield* directory
+            .resolve(singleName)
+            .pipe(Effect.option);
+
+          if (Option.isNone(local) || local.value.did === own.did) {
+            return null;
+          }
+
+          const ownHandle = yield* ownIdentity(own.identity);
+
+          const client = yield* prepareSender({
+            endpoint: settings.endpoint,
+            own: ownHandle,
+            peers: [local.value.document],
+            serviceDid: settings.serviceDid,
+          });
+
+          const envelope = yield* client.seal(
+            local.value.did,
+            makeEncoder(local.value, [local.value]),
+            { encrypt }
+          );
+
+          return {
+            client,
+            envelope,
+            target: local.value,
+          } satisfies Presealed;
         }).pipe(
-          Effect.map((resolved) => ({ copy: index !== 0, name, resolved }))
-        ),
-      { concurrency: 4 }
+          Effect.provideService(HttpClient.HttpClient, http),
+          Effect.orElseSucceed((): Presealed | null => null)
+        );
+
+        const [route, pre] = yield* Effect.all([routeEffect, presealEffect], {
+          concurrency: "unbounded",
+        });
+
+        if (Result.isFailure(route)) {
+          return yield* route.failure;
+        }
+
+        const forwarded = route.success.pipe(
+          Option.filter((item) => item.chain.length > 1)
+        );
+
+        if (Option.isNone(forwarded) && pre !== null) {
+          return {
+            presealed: pre,
+            resolvedTargets: [
+              {
+                copy: false,
+                name: singleName,
+                resolved: Option.some<Target>(pre.target),
+              },
+            ],
+          };
+        }
+
+        const row = Option.match(forwarded, {
+          onNone: () => singleName,
+          onSome: (destination) => destination.name,
+        });
+
+        const did = Option.getOrUndefined(
+          Option.flatMapNullishOr(route.success, (item) => item.did)
+        );
+
+        const found = yield* resolveRow(
+          own.identity,
+          row,
+          singleName,
+          did,
+          false,
+          { unchecked: () => warned, warn }
+        );
+
+        return {
+          presealed: null,
+          resolvedTargets: [
+            {
+              copy: false,
+              name: singleName,
+              resolved: Option.some<Target>(
+                Option.isSome(forwarded)
+                  ? { ...found, name: singleName, resolvedTo: row }
+                  : found
+              ),
+            },
+          ],
+        };
+      }
     );
+
+    const singleName = names.length === 1 ? names[0] : undefined;
+
+    const { presealed, resolvedTargets } =
+      singleName !== undefined &&
+      !isThreadName(singleName) &&
+      Schema.is(AgentName)(singleName)
+        ? yield* resolveSingleDirect(singleName)
+        : {
+            presealed: null,
+            resolvedTargets: yield* forEach(
+              names,
+              (name, index) =>
+                resolveTarget(own.identity, name, index !== 0, {
+                  unchecked: () => warned,
+                  warn,
+                }).pipe(
+                  Effect.map((resolved) => ({
+                    copy: index !== 0,
+                    name,
+                    resolved,
+                  }))
+                ),
+              { concurrency: 4 }
+            ),
+          };
 
     for (const { copy, name, resolved } of resolvedTargets) {
       if (Option.isNone(resolved)) {
@@ -772,61 +1014,45 @@ export const sendTextFast = Effect.fn("RatKingFast.send")(
       }
     );
 
-    return yield* Effect.gen(function* sealAndSend() {
-      const client = yield* prepareSender({
-        endpoint: settings.endpoint,
-        own: yield* ownIdentity(own.identity),
-        peers: targets.flatMap((target) =>
-          target.document === undefined ? [] : [target.document]
-        ),
-        serviceDid: settings.serviceDid,
+    const sealAll = (
+      client: Effect.Success<ReturnType<typeof prepareSender>>,
+      deliverable: readonly Target[]
+    ) =>
+      Effect.gen(function* sealDeliverable() {
+        if (presealed !== null) {
+          return [presealed.envelope];
+        }
+
+        const encodeForId = makeEncoder(primary, deliverable);
+
+        const envelopes: Defs.EncryptedEnvelopeValue[] = [];
+
+        for (const target of deliverable) {
+          envelopes.push(
+            yield* client.seal(target.did, encodeForId, { encrypt })
+          );
+        }
+
+        return envelopes;
       });
 
-      const deliverable = yield* checkT3Relays(client.presence);
+    return yield* Effect.gen(function* sealAndSend() {
+      const client =
+        presealed === null
+          ? yield* prepareSender({
+              endpoint: settings.endpoint,
+              own: yield* ownIdentity(own.identity),
+              peers: targets.flatMap((target) =>
+                target.document === undefined ? [] : [target.document]
+              ),
+              serviceDid: settings.serviceDid,
+            })
+          : presealed.client;
 
-      let json = Option.none<string>();
+      const deliverable =
+        presealed === null ? yield* checkT3Relays(client.presence) : targets;
 
-      const encodeForId = (id: string) => {
-        if (Option.isSome(json)) {
-          return json.value;
-        }
-
-        const payload: PayloadValue = {
-          body,
-          cc: deliverable.slice(1).map(targetRow),
-          from: own.name,
-          thread: options.thread ?? id,
-          to: targetRow(primary),
-        };
-
-        if (options.quiet === true) {
-          Object.assign(payload, { quiet: true });
-        }
-
-        if (options.kind !== undefined) {
-          Object.assign(payload, { kind: options.kind });
-        }
-
-        const summary = oneLineSummary(options.summary ?? "");
-
-        if (summary !== "") {
-          Object.assign(payload, { summary });
-        }
-
-        const text = Schema.encodeSync(PayloadJson)(payload);
-
-        json = Option.some(text);
-
-        return text;
-      };
-
-      const envelopes: Defs.EncryptedEnvelopeValue[] = [];
-
-      for (const target of deliverable) {
-        envelopes.push(
-          yield* client.seal(target.did, encodeForId, { encrypt })
-        );
-      }
+      const envelopes = yield* sealAll(client, deliverable);
 
       for (const envelope of envelopes) {
         const target = deliverable.find(
@@ -1036,5 +1262,6 @@ export const sendTextFast = Effect.fn("RatKingFast.send")(
           : refused("NotAttempted")(reasonOf(error));
       })
     );
-  }
+  },
+  Effect.scoped
 );

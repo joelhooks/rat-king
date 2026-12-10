@@ -64,11 +64,21 @@ export const issuerLayer = Layer.effect(
     const store = yield* SecretStore;
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+
+    const spawner = yield* Effect.serviceOption(
+      ChildProcessSpawner.ChildProcessSpawner
+    );
+
     const http = yield* HttpClient.HttpClient;
 
     const viaCommand = Effect.fn("Issuer.command")(
       function* viaCommand(command: readonly string[], document: PeerDocument) {
+        if (Option.isNone(spawner)) {
+          return yield* new IssuerError({
+            reason: "Issuer command could not run",
+          });
+        }
+
         const [program, ...args] = command;
 
         if (program === undefined) {
@@ -94,7 +104,13 @@ export const issuerLayer = Layer.effect(
           document.id,
           "--document",
           file,
-        ]).pipe(Effect.mapError(fail("Issuer command could not run")));
+        ]).pipe(
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            spawner.value
+          ),
+          Effect.mapError(fail("Issuer command could not run"))
+        );
 
         if (result.code !== 0) {
           return yield* new IssuerError({
@@ -109,8 +125,7 @@ export const issuerLayer = Layer.effect(
         Schema.is(IssuerError)(error)
           ? error
           : new IssuerError({ reason: "Issuer document could not be written" })
-      ),
-      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner)
+      )
     );
 
     const call = Effect.fn("Issuer.call")(function* call(

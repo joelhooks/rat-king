@@ -233,7 +233,6 @@ export const directoryLayer = Layer.effect(
     ) {
       const name = canonicalName(settings.reserved, requested);
       const known = yield* entries;
-      const documents = yield* configured;
 
       const did = Option.orElse(reservedDid(name), () =>
         Option.fromNullishOr(known[name]?.did)
@@ -255,7 +254,7 @@ export const directoryLayer = Layer.effect(
       const document =
         known[name]?.did === did.value
           ? known[name]?.document
-          : documents.find((candidate) => candidate.id === did.value);
+          : (yield* configured).find((candidate) => candidate.id === did.value);
 
       if (document === undefined) {
         return yield* new UnknownName({

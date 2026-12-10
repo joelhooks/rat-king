@@ -1,14 +1,17 @@
-import * as NodeChildProcessSpawner from "@effect/platform-node/NodeChildProcessSpawner";
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import * as NodePath from "@effect/platform-node/NodePath";
-import * as NodeStdio from "@effect/platform-node/NodeStdio";
 import * as Deadline from "@rat-king/mailbox-client/deadline";
 import { sendingOptions } from "@rat-king/ratking-client/compose";
 import { settingsLayer } from "@rat-king/ratking-client/config";
+import type { NotConfigured, Settings } from "@rat-king/ratking-client/config";
 import { directoryLayer } from "@rat-king/ratking-client/directory";
 import { ensureIdentity } from "@rat-king/ratking-client/identity";
 import { issuerLayer } from "@rat-king/ratking-client/issuer";
-import { secretStoreLayer } from "@rat-king/ratking-client/secrets";
+import {
+  secretStoreLayer,
+  systemdSecretStoreLayer,
+} from "@rat-king/ratking-client/secrets";
+import type { SecretStore } from "@rat-king/ratking-client/secrets";
 import { attachSender, sendTextFast } from "@rat-king/ratking-client/send-fast";
 import type { FastSendOptions } from "@rat-king/ratking-client/send-fast";
 import {
@@ -18,10 +21,13 @@ import {
 import type { Delivered } from "@rat-king/ratking-client/send-types";
 import { withSummaryLead } from "@rat-king/ratking-client/summary";
 import * as Effect from "effect/Effect";
+import type * as FileSystem from "effect/FileSystem";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
+import type * as Path from "effect/Path";
+import type { ChildProcessSpawner } from "effect/process";
 import * as References from "effect/References";
 import * as Stdio from "effect/Stdio";
 import * as Stream from "effect/Stream";
@@ -48,19 +54,10 @@ export interface FastSendArgs {
 
 const cliLogger = Logger.layer([Logger.withConsoleError(Logger.formatLogFmt)]);
 
-const fastBaseLayer = Layer.mergeAll(
-  NodeChildProcessSpawner.layer.pipe(
-    Layer.provideMerge(Layer.merge(NodeFileSystem.layer, NodePath.layer))
-  ),
-  NodeStdio.layer,
+const fastCoreLayer = Layer.mergeAll(
+  NodeFileSystem.layer,
+  NodePath.layer,
   FetchHttpClient.layer
-);
-
-const fastSenderLayer = issuerLayer.pipe(
-  Layer.provideMerge(secretStoreLayer),
-  Layer.provideMerge(directoryLayer),
-  Layer.provideMerge(settingsLayer),
-  Layer.provideMerge(fastBaseLayer)
 );
 
 const usage = (reason: string, fix: string) =>
@@ -71,13 +68,14 @@ const usage = (reason: string, fix: string) =>
   });
 
 const readBody = Effect.fn("RatkingCli.fastReadBody")(function* readBody(
-  body: string
+  body: string,
+  stdioLayer?: Layer.Layer<Stdio.Stdio>
 ) {
   if (body !== "-") {
     return body;
   }
 
-  return yield* Stdio.Stdio.use((stdio) =>
+  const read = Stdio.Stdio.use((stdio) =>
     stdio.stdin.pipe(Stream.decodeText(), Stream.mkString)
   ).pipe(
     Effect.mapError(() =>
@@ -87,6 +85,13 @@ const readBody = Effect.fn("RatkingCli.fastReadBody")(function* readBody(
       )
     )
   );
+
+  return stdioLayer === undefined
+    ? yield* usage(
+        "Could not read the body from stdin",
+        'echo "text" | ratking send --to <name> --body -'
+      )
+    : yield* read.pipe(Effect.provide(stdioLayer));
 });
 
 const deliveredDocument = (delivered: Delivered) => {
@@ -169,7 +174,46 @@ export interface RawFastSendArgs {
   readonly to: string;
 }
 
-export const runFastSend = (raw: RawFastSendArgs) => {
+export interface FastSendRuntime {
+  readonly spawnerLayer?: Layer.Layer<
+    ChildProcessSpawner.ChildProcessSpawner,
+    never,
+    FileSystem.FileSystem | Path.Path
+  >;
+  readonly stdioLayer?: Layer.Layer<Stdio.Stdio>;
+}
+
+const makeSenderLayer = (
+  spawnerLayer?: FastSendRuntime["spawnerLayer"]
+): Layer.Layer<
+  | SecretStore
+  | Settings
+  | Layer.Success<typeof issuerLayer>
+  | Layer.Success<typeof directoryLayer>
+  | Layer.Success<typeof fastCoreLayer>,
+  NotConfigured
+> => {
+  const secrets: Layer.Layer<
+    SecretStore,
+    never,
+    Settings | FileSystem.FileSystem | Path.Path
+  > =
+    spawnerLayer === undefined
+      ? systemdSecretStoreLayer
+      : secretStoreLayer.pipe(Layer.provide(spawnerLayer));
+
+  return issuerLayer.pipe(
+    Layer.provideMerge(secrets),
+    Layer.provideMerge(directoryLayer),
+    Layer.provideMerge(settingsLayer),
+    Layer.provideMerge(fastCoreLayer)
+  );
+};
+
+export const runFastSend = (
+  raw: RawFastSendArgs,
+  runtime: FastSendRuntime = {}
+) => {
   const args: FastSendArgs = {
     allowSecret: raw.allowSecret,
     as: Option.fromNullishOr(raw.as),
@@ -191,7 +235,7 @@ export const runFastSend = (raw: RawFastSendArgs) => {
       );
     }
 
-    const rawBody = yield* readBody(args.body);
+    const rawBody = yield* readBody(args.body, runtime.stdioLayer);
 
     const signer = yield* resolveFastSigner(args.as);
 
@@ -239,7 +283,7 @@ export const runFastSend = (raw: RawFastSendArgs) => {
       ],
     } satisfies Report;
   }).pipe(
-    Effect.provide(fastSenderLayer),
+    Effect.provide(makeSenderLayer(runtime.spawnerLayer)),
     Deadline.timeoutOrElse({
       duration: Deadline.OPERATION_MS,
       orElse: () =>

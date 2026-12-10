@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 
-import type { RawFastSendArgs } from "../src/send-fast.ts";
+import type { FastSendRuntime, RawFastSendArgs } from "../src/send-fast.ts";
 
 const BOOL_FLAGS = new Set([
   "--allow-secret",
@@ -157,5 +157,21 @@ if (fastSend === null) {
 } else {
   const { runFastSend } = await import("../src/send-fast.ts");
 
-  NodeRuntime.runMain(runFastSend(fastSend));
+  const runtime: FastSendRuntime = {};
+
+  if (process.env.RAT_KING_SECRET_SOURCE !== "systemd") {
+    const { layer: spawnerLayer } =
+      await import("@effect/platform-node/NodeChildProcessSpawner");
+
+    Object.assign(runtime, { spawnerLayer });
+  }
+
+  if (fastSend.body === "-") {
+    const { layer: stdioLayer } =
+      await import("@effect/platform-node/NodeStdio");
+
+    Object.assign(runtime, { stdioLayer });
+  }
+
+  NodeRuntime.runMain(runFastSend(fastSend, runtime));
 }
