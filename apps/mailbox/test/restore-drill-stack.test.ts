@@ -173,7 +173,7 @@ it.effect(
 
       expect(weed).not.toContain("MemoryHigh=");
 
-      expect(weed).toContain("MemoryMax=6656M\n");
+      expect(weed).toContain("MemoryMax=7680M\n");
 
       expect(slice).toContain("MemoryMax=11G\n");
 
@@ -189,7 +189,7 @@ it.effect(
 
       const excessMiB = weedMiB + (liveCelldGiB - sliceGiB) * 1024;
 
-      expect(excessMiB).toBe(1536);
+      expect(excessMiB).toBe(2560);
 
       expect(
         yield* host.shell.stat(`${unitDirectory}/${service}`)
