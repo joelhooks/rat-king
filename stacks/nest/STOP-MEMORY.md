@@ -21,8 +21,8 @@ Existing `BACKUP_MEMORY` lines describe the backup worker's cgroup, not celld. T
 `fleetMemoryLimits` in `stop-memory.ts` supplies the fleet declarations:
 
 - Celld: `8G`, or 8 GiB. The 4.62 GB anonymous kill sample is about 4.30 GiB. The new cap leaves about 3.70 GiB above that sample. A cgroup cap also covers file and kernel memory, so that is not all free application headroom.
-- Storage: `4608M`, or 4.5 GiB, unchanged. Its 3.91 GB charged peak is about 3.64 GiB, leaving about 0.86 GiB below its cap.
-- Shared slice: `14G`, or 14 GiB. Both service caps total 12.5 GiB. The slice leaves another 1.5 GiB for the backup worker and other members. This is margin, not a guarantee that every member can reach its individual cap simultaneously.
+- Storage: `MemoryMax=6656M` (6.5 GiB) with `MemoryHigh=6G` reclaim. On 2026-12-09 a 4608M cap OOM-killed it after the backup restart; on 2026-12-10 a 4G high mark under that cap made it reclaim-thrash for twelve minutes after the restart (4.4M high events, ports timing out, celld self-fenced). Its working set while reloading after a restart exceeds 4.5 GiB, so the high mark must sit well above it. The cap stays as the hard guard.
+- Shared slice: `14G`, or 14 GiB. Both service caps total 14.5 GiB at the declared celld cap. The slice leaves another 1.5 GiB for the backup worker and other members. This is margin, not a guarantee that every member can reach its individual cap simultaneously.
 
 `config.ts` now defaults the fleet slice to `14G`. `RAT_KING_SLICE_MEMORY_MAX` remains an explicit override, but the normal fleet deployment needs no new environment setting. Pilot and proof defaults stay unchanged. The host owner's available-memory measurement supports increasing these bounded caps; host protection remains in place.
 

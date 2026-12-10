@@ -105,7 +105,7 @@ for (const privateView of [false, true]) {
         );
 
         expect(renderUnit(store.props)).toContain(
-          "MemoryHigh=4G\nMemoryMax=4608M\n"
+          "MemoryHigh=6G\nMemoryMax=6656M\n"
         );
       })
   );
