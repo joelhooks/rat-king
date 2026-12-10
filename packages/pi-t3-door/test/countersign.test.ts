@@ -34,7 +34,7 @@ import { openLedger } from "../src/ledger.ts";
 
 const now = 1_800_000_000_000;
 
-const action = "Send the sample newsletter to 10 test subscribers";
+const action = "Send the sample newsletter to 10 test readers";
 
 const askId = "3aaaaaaaaaaaa";
 
@@ -597,12 +597,7 @@ it.effect.prop(
     Effect.gen(function* exactPhoneConsent() {
       const message = messageOf(text);
 
-      const yes = [
-        "yes",
-        '{"body":"yes","from":"phone","summary":"yes"}',
-        '{"body":"yes","from":"phone","kind":"reply"}',
-        '{"body":"yes","from":"phone","kind":"message"}',
-      ];
+      const yes = ["yes", '{"body":"yes","from":"phone","summary":"yes"}'];
 
       for (const body of yes) {
         const { authority, evidence, readAdmission } = yield* specimen(

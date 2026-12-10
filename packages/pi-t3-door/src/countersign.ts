@@ -25,8 +25,12 @@ const Timestamp = Schema.Int.check(
 
 export const ApprovalAction = Schema.String.check(
   Schema.isMinLength(1),
-  Schema.isMaxLength(280),
-  Schema.isPattern(/^(?!\s)(?!.*[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]).*\S$/u)
+  Schema.isMaxLength(48),
+  Schema.isPattern(/^(?! )(?!.* {2})(?!.* $)/u),
+  Schema.isPattern(/^(?!.*(?! )\p{Z})/su),
+  Schema.isPattern(
+    /^[^\p{Cc}\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}\u2800\uFFFC]+$/u
+  )
 );
 
 const ChallengeSchema = Schema.Struct({

@@ -28,10 +28,14 @@ export { randomUUID as dispatchTicket } from "node:crypto";
 export const hashMessage = (text: string): string => hash("sha256", text);
 
 export const matchesMessageHash = (text: string, sha256: string): boolean => {
+  if (!/^[0-9a-f]{64}$/u.test(sha256)) {
+    return false;
+  }
+
   const actual = hash("sha256", text, "buffer");
   const expected = Buffer.from(sha256, "hex");
 
-  return actual.length === expected.length && timingSafeEqual(actual, expected);
+  return timingSafeEqual(actual, expected);
 };
 
 const privateFile = (filename: string, flags: number): number => {

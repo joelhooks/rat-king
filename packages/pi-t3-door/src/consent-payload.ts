@@ -14,8 +14,7 @@ const ReplyJson = Schema.fromJsonString(
   Schema.Struct({
     body: Schema.Literal("yes"),
     from: AgentName,
-    kind: Schema.optionalKey(Schema.Literals(["reply", "message"])),
-    summary: Schema.optionalKey(Schema.Literal("yes")),
+    summary: Schema.Literal("yes"),
   })
 );
 
