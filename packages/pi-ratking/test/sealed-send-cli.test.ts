@@ -263,6 +263,7 @@ it.live(
       );
 
       expect(wrapped.code).toBe(2);
+      expect(wrapped.stderr).toContain("Invalid sealed envelope JSON");
       expect(posted).toHaveLength(0);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { timeout: 30_000 }
