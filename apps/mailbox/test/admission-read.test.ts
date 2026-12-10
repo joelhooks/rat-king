@@ -19,6 +19,118 @@ import { testStore } from "./helpers.ts";
 
 const other = "did:web:other.example.invalid";
 
+const corruptFields = [
+  ["$.admission.state", "acked"],
+  ["$.admission.recipientDid", other],
+  ["$.admission.message.senderDid", other],
+  ["$.admission.message.messageId", "3aaaaaaaaaaac"],
+  ["$.canonicalBytes", "AA"],
+] as const;
+
+const corruptAad = [
+  ["senderDid", other],
+  ["recipientDid", other],
+  ["messageId", "3aaaaaaaaaaac"],
+] as const;
+
+it.effect.prop(
+  "every mismatched field in a stored admission refuses readback independently",
+  [Schema.Int.check(Schema.isBetween({ maximum: 1000, minimum: 1 }))],
+  ([offset]) =>
+    Effect.gen(function* checkAdmissionIntegrity() {
+      const storage = yield* testStore;
+      const { envelope } = yield* sealed();
+
+      const {
+        messageId,
+        recipientDid: recipient,
+        senderDid: sender,
+      } = envelope.aad;
+
+      const ref = yield* Schema.decodeEffect(Admission.Params)({
+        messageId,
+        recipientDid: recipient,
+        senderDid: sender,
+      });
+
+      const admission = yield* Schema.decodeEffect(Defs.Receipt)({
+        message: { messageId, senderDid: sender },
+        recipientDid: recipient,
+        recordedAt: DateTime.formatIso(
+          DateTime.makeUnsafe(1_800_000_000_000 + offset)
+        ),
+        seq: 1,
+        state: "accepted",
+      });
+
+      const original = JSON.stringify({
+        admission,
+        canonicalBytes: base64url(canonical(envelope)),
+        current: admission,
+        envelope: yield* Schema.encodeEffect(Defs.EncryptedEnvelope)(envelope),
+      });
+
+      yield* Effect.sync(() =>
+        storage.sql.exec(
+          "INSERT INTO messages (sender,tid,value) VALUES (?,?,?)",
+          sender,
+          messageId,
+          original
+        )
+      );
+
+      const read = getAdmission(ref, recipient).pipe(
+        Effect.provide(storage.layer)
+      );
+
+      expect((yield* read).admittedAt).toBe(admission.recordedAt);
+
+      for (const [path, value] of corruptFields) {
+        yield* Effect.sync(() =>
+          storage.sql.exec(
+            "UPDATE messages SET value=json_set(?, ?, ?) WHERE sender=? AND tid=?",
+            original,
+            path,
+            value,
+            sender,
+            messageId
+          )
+        );
+
+        expect(yield* Effect.flip(read), path).toMatchObject({
+          error: "MailboxUnavailable",
+          status: 503,
+        });
+      }
+
+      for (const [field, value] of corruptAad) {
+        const changed = {
+          ...envelope,
+          aad: { ...envelope.aad, [field]: value },
+        };
+
+        const encoded = base64url(canonical(changed));
+
+        yield* Effect.sync(() =>
+          storage.sql.exec(
+            "UPDATE messages SET value=json_set(?, ?, ?, '$.canonicalBytes', ?) WHERE sender=? AND tid=?",
+            original,
+            `$.envelope.aad.${field}`,
+            value,
+            encoded,
+            sender,
+            messageId
+          )
+        );
+        expect(yield* Effect.flip(read), field).toMatchObject({
+          error: "MailboxUnavailable",
+          status: 503,
+        });
+      }
+    }).pipe(Effect.scoped),
+  { arbitrary: { runs: 6 } }
+);
+
 it.effect.prop(
   "the recipient cell checks ownership and looks up the full tuple, not a DID or TID alone",
   [Schema.Int.check(Schema.isBetween({ maximum: 1000, minimum: 1 }))],

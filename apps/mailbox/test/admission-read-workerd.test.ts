@@ -18,12 +18,14 @@ const worker :Workerd.Worker = (
   compatibilityDate = "2026-10-02",
   bindings = [
     (name = "AUTH_TOKENS", durableObjectNamespace = (className = "AuthTokens")),
+    (name = "ISSUER", durableObjectNamespace = (className = "Issuer")),
     (name = "MAILBOX", durableObjectNamespace = (className = "Mailbox")),
     (name = "DID_DOCUMENTS", text = "[]"),
     (name = "SERVICE_DID", text = "did:web:mail.example.invalid"),
   ],
   durableObjectNamespaces = [
     (className = "AuthTokens", enableSql = true, uniqueKey = "auth"),
+    (className = "Issuer", enableSql = true, uniqueKey = "issuer"),
     (className = "Mailbox", enableSql = true, uniqueKey = "mailbox"),
   ],
   durableObjectStorage = (localDisk = "storage"),

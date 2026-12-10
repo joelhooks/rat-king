@@ -1,5 +1,6 @@
 /* oxlint-disable typescript/promise-function-async -- The runtime owns the Promise returned by Worker fetch and Effect adapters. */
 import { canonical } from "@rat-king/envelope/canonical";
+import * as Defs from "@rat-king/lexicon/defs";
 import * as Ack from "@rat-king/lexicon/mailbox.ack";
 import * as Deliver from "@rat-king/lexicon/mailbox.deliver";
 import * as Admission from "@rat-king/lexicon/mailbox.getAdmission";
@@ -22,10 +23,37 @@ import {
 import { base64url, serviceToken } from "../../src/auth.ts";
 import type { Bindings } from "../../src/bindings.ts";
 import { tid } from "../../src/tid.ts";
-import worker from "../../src/worker.ts";
+import worker, { Mailbox as ProductionMailbox } from "../../src/worker.ts";
 import { TestFailure } from "../celld.ts";
 
-export { AuthTokens, Mailbox } from "../../src/worker.ts";
+export { AuthTokens, Issuer } from "../../src/worker.ts";
+
+const unregisteredDid = "did:web:unregistered.example.invalid";
+
+export class Mailbox extends ProductionMailbox {
+  override inbox(nsid: string, input: string, issuer: string) {
+    if (this.ctx.id.name === unregisteredDid) {
+      throw new TestFailure({
+        message: "An outgoing read reached an unregistered recipient's cell",
+      });
+    }
+
+    return super.inbox(nsid, input, issuer);
+  }
+
+  seedDelegatedCopy(senderDid: string, messageId: string, row: string) {
+    this.ctx.storage.sql.exec(
+      "INSERT INTO messages (sender,tid,value) VALUES (?,?,?)",
+      senderDid,
+      messageId,
+      row
+    );
+  }
+}
+
+interface FixtureBindings extends Omit<Bindings, "MAILBOX"> {
+  readonly MAILBOX: DurableObjectNamespace<Mailbox>;
+}
 
 const assert = (condition: boolean, message: string) =>
   condition ? Effect.void : Effect.fail(new TestFailure({ message }));
@@ -89,6 +117,9 @@ const calls = (env: Bindings) =>
 
     return {
       body,
+      headers: [...response.headers.entries()].toSorted((a, b) =>
+        a[0].localeCompare(b[0])
+      ),
       noStore: response.headers.get("cache-control") === "no-store",
       status: response.status,
     };
@@ -97,11 +128,12 @@ const calls = (env: Bindings) =>
 export default {
   test: flow(
     Effect.fn("Test.admissionReadHttp")(function* admissionReadHttp(
-      ...[, bindings]: readonly [controller: unknown, env: Bindings]
+      ...[, bindings]: readonly [controller: unknown, env: FixtureBindings]
     ) {
       const sender = yield* identity("did:web:sender.example.invalid");
       const recipient = yield* identity("did:web:recipient.example.invalid");
       const operator = yield* identity("did:web:operator.example.invalid");
+      const delegate = yield* identity("did:web:delegate.example.invalid");
       const recipientDoc = yield* document(recipient);
 
       yield* Effect.promise(() =>
@@ -116,6 +148,7 @@ export default {
           yield* document(sender),
           recipientDoc,
           yield* document(operator),
+          yield* document(delegate),
         ]),
         OPERATOR_DIDS: JSON.stringify([operator.did]),
       };
@@ -199,6 +232,8 @@ export default {
         denied.status === 403 &&
           deniedMissing.status === 403 &&
           forbidden.error === "Forbidden" &&
+          JSON.stringify(denied.headers) ===
+            JSON.stringify(deniedMissing.headers) &&
           JSON.stringify(denied.body) === JSON.stringify(deniedMissing.body),
         "Operator learned whether another party's admission exists"
       );
@@ -224,6 +259,68 @@ export default {
       yield* assert(
         missing.status === 404 && absentBody.error === "AdmissionNotFound",
         "Participant read did not distinguish absence"
+      );
+
+      const unregistered = yield* Schema.decodeEffect(Admission.Params)({
+        ...ref,
+        recipientDid: unregisteredDid,
+      });
+
+      const projected = calls({ ...env, NAME_STATE_VIEWS: "projected" });
+
+      const rejected = yield* projected(sender, Admission.Method.nsid, {
+        query: unregistered,
+      });
+
+      const rejection = yield* Schema.decodeUnknownEffect(Admission.ErrorBody)(
+        rejected.body
+      );
+
+      yield* assert(
+        rejected.status === 404 && rejection.error === "AdmissionNotFound",
+        "The outgoing read did not reject before contacting an unregistered recipient"
+      );
+
+      const copyRef = yield* Schema.decodeEffect(Admission.Params)({
+        ...ref,
+        messageId: tid(1_800_000_000_000, 1),
+        recipientDid: delegate.did,
+      });
+
+      const copyAdmission = {
+        ...first.receipt,
+        delegatedFor: recipient.did,
+        message: { messageId: copyRef.messageId, senderDid: sender.did },
+        originalId: ref.messageId,
+        recipientDid: delegate.did,
+      };
+
+      const stored = JSON.stringify({
+        admission: copyAdmission,
+        canonicalBytes: expected,
+        current: copyAdmission,
+        envelope: yield* Schema.encodeEffect(Defs.EncryptedEnvelope)(envelope),
+      });
+
+      yield* Effect.promise(() =>
+        bindings.MAILBOX.getByName(delegate.did).seedDelegatedCopy(
+          sender.did,
+          copyRef.messageId,
+          stored
+        )
+      );
+
+      const copy = yield* call(delegate, Admission.Method.nsid, {
+        query: copyRef,
+      });
+
+      const copyError = yield* Schema.decodeUnknownEffect(Admission.ErrorBody)(
+        copy.body
+      );
+
+      yield* assert(
+        copy.status === 404 && copyError.error === "AdmissionNotFound",
+        "A delegated copy was not refused as a non-original admission"
       );
 
       const now = yield* Clock.currentTimeMillis;

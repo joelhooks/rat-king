@@ -175,6 +175,41 @@ it.effect.prop(
 );
 
 it.effect.prop(
+  "a sender cannot route a participant admission read to the traffic cell",
+  [n],
+  ([i]) =>
+    Effect.gen(function* rejectTrafficAdmission() {
+      const senderDid = did(i);
+      const requested: string[] = [];
+
+      const bindings = env(senderDid, {
+        ...namespace,
+        getByName: (name) => {
+          requested.push(name);
+
+          return stop();
+        },
+      });
+
+      const request = get({
+        messageId: "3m7x2ka4xv22a",
+        recipientDid: trafficDid,
+        senderDid,
+      });
+
+      const denied = yield* inboxRequest(
+        request,
+        bindings,
+        Admission.Method.nsid,
+        senderDid
+      ).pipe(Effect.flip);
+
+      expect(denied).toMatchObject({ error: "Forbidden", status: 403 });
+      expect(requested).toEqual([]);
+    })
+);
+
+it.effect.prop(
   "mark-read requires the operator even if the caller owns the addressed inbox",
   [n],
   ([i]) =>
