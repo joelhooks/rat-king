@@ -1,17 +1,15 @@
 /* oxlint-disable eslint/max-classes-per-file -- Effect service and Schema contracts share their owning port. */
 import { Document, Documents } from "@rat-king/mailbox-client/auth";
 import type { PeerDocument } from "@rat-king/mailbox-client/sender";
-import {
-  Clock,
-  Context,
-  Effect,
-  FileSystem,
-  Layer,
-  Option,
-  Path,
-  Record,
-  Schema,
-} from "effect";
+import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as Record from "effect/Record";
+import * as Schema from "effect/Schema";
 
 import { Settings } from "./config.ts";
 import { suggestNames } from "./directory-view.ts";

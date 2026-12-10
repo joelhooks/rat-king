@@ -1,6 +1,7 @@
 import type { EnvelopeFailure, RecipientOpener } from "../envelope/envelope.js";
 import type { Es256Signer } from "../envelope/es256.js";
-import { Effect, Schema } from "effect";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 export declare const PublicJwk: Schema.Struct<{
     readonly crv: Schema.Literal<"P-256">;
     readonly kty: Schema.Literal<"EC">;

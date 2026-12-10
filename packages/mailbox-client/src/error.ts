@@ -1,7 +1,8 @@
 import { TransportFailure } from "@rat-king/lexicon/transport-failure";
 import { XrpcFailure } from "@rat-king/lexicon/xrpc-failure";
-import { Predicate, Schema } from "effect";
-import { HttpClientError } from "effect/http";
+import * as HttpClientError from "effect/http/HttpClientError";
+import * as Predicate from "effect/Predicate";
+import * as Schema from "effect/Schema";
 
 export class MailboxClientError extends Schema.TaggedError<MailboxClientError>()(
   "MailboxClientError",

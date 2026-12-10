@@ -12,7 +12,8 @@ import {
   importSigning,
   PublicJwk,
 } from "@rat-king/mailbox-client/identity";
-import { Effect, Schema } from "effect";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 
 import { AgentName, Did } from "./name.ts";
 

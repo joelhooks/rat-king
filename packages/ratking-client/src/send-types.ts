@@ -1,7 +1,11 @@
 import type * as Defs from "@rat-king/lexicon/defs";
 import type { KindValue } from "@rat-king/mailbox-client/payload";
-import { Duration, Effect, Match, Option, Schema } from "effect";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Match from "effect/Match";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 
 import { AskAimedAtCc as AskAimedAtCcSchema } from "./cc-lint.ts";
 import type { LexiconRecordValue } from "./payload.ts";

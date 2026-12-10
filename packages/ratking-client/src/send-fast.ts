@@ -21,18 +21,18 @@ import type {
   SendOutcome,
 } from "@rat-king/mailbox-client/sender";
 import { transportLayer } from "@rat-king/mailbox-client/transport";
-import {
-  Clock,
-  Duration,
-  Effect,
-  FileSystem,
-  Option,
-  Path,
-  Predicate,
-  Result,
-  Schema,
-} from "effect";
-import { HttpClient, HttpClientError } from "effect/http";
+import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import { forEach } from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientError from "effect/http/HttpClientError";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as Predicate from "effect/Predicate";
+import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 
 import { ccLint, ccRefusal, fyiHint } from "./cc-lint.ts";
 import { Settings } from "./config.ts";
@@ -593,7 +593,7 @@ export const sendTextFast = Effect.fn("RatKingFast.send")(
       }
     });
 
-    const resolvedTargets = yield* Effect.forEach(
+    const resolvedTargets = yield* forEach(
       names,
       (name, index) =>
         resolveTarget(own.identity, name, index !== 0, {

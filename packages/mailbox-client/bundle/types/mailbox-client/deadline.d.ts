@@ -1,4 +1,9 @@
-import { Cause, Context, Duration, Effect, Option, Schedule } from "effect";
+import * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schedule from "effect/Schedule";
 export declare const Deadline: Context.Reference<number>;
 export declare const REQUEST_MS = 10000;
 export declare const OPERATION_MS = 90000;

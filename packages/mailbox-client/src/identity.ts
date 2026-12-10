@@ -2,7 +2,8 @@
 import type { EnvelopeFailure, RecipientOpener } from "@rat-king/envelope";
 import type { Es256Signer } from "@rat-king/envelope/es256";
 import { cryptoOperation } from "@rat-king/envelope/webcrypto";
-import { Effect, Schema } from "effect";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 
 export const PublicJwk = Schema.Struct({
   crv: Schema.Literal("P-256"),

@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import * as Schema from "effect/Schema";
 
 import * as IdentityRetireName from "./identity.retireName.ts";
 import * as Runtime from "./runtime.ts";

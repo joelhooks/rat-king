@@ -1,6 +1,6 @@
 import type { Cid as CidValue } from "@atproto/lex-data";
 import type { LexString } from "@atproto/lexicon";
-import { Schema } from "effect";
+import * as Schema from "effect/Schema";
 export type LexValue = null | boolean | number | string | Uint8Array | CidValue | readonly LexValue[] | LexMap;
 export interface LexMap {
     readonly [key: string]: LexValue;

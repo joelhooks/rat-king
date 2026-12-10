@@ -2,7 +2,8 @@ import { isCid, parseCid, parseCidSafe } from "@atproto/lex-data";
 import type { Cid as CidValue } from "@atproto/lex-data";
 import { Lexicons } from "@atproto/lexicon";
 import type { LexString } from "@atproto/lexicon";
-import { Schema, SchemaGetter } from "effect";
+import * as Schema from "effect/Schema";
+import * as SchemaGetter from "effect/SchemaGetter";
 
 export type LexValue =
   | null

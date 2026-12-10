@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import * as Schema from "effect/Schema";
 export declare const BooleanFromQuery: Schema.decodeTo<Schema.Boolean, Schema.Literals<readonly ["true", "false"]>, never, never>;
 export declare const Value: Schema.Union<readonly [Schema.String, Schema.$Array<Schema.String>]>;
 export declare const Params: Schema.$Record<Schema.String, Schema.Union<readonly [Schema.String, Schema.$Array<Schema.String>]>>;

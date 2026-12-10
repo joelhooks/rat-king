@@ -4,8 +4,11 @@ import { Socket } from "node:net";
 
 import { lowS } from "@rat-king/envelope";
 import type { ManagedIdentity } from "@rat-king/mailbox-client/identity";
-import { Config, Effect, Schema, Semaphore } from "effect";
+import * as Config from "effect/Config";
+import * as Effect from "effect/Effect";
 import { constVoid } from "effect/Function";
+import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 
 import {
   frameLimit,

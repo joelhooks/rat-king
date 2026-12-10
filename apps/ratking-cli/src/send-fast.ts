@@ -17,16 +17,14 @@ import {
 } from "@rat-king/ratking-client/send-types";
 import type { Delivered } from "@rat-king/ratking-client/send-types";
 import { withSummaryLead } from "@rat-king/ratking-client/summary";
-import {
-  Effect,
-  Layer,
-  Logger,
-  Option,
-  References,
-  Stdio,
-  Stream,
-} from "effect";
-import { FetchHttpClient } from "effect/http";
+import * as Effect from "effect/Effect";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
+import * as Option from "effect/Option";
+import * as References from "effect/References";
+import * as Stdio from "effect/Stdio";
+import * as Stream from "effect/Stream";
 
 import { Usage } from "./faults.ts";
 import { harnessSelection, inheritedName } from "./harness.ts";

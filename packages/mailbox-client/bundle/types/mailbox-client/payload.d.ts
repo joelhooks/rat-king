@@ -1,4 +1,5 @@
-import { Effect, Schema } from "effect";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 export declare const AgentName: Schema.String;
 export declare const SUMMARY_MAX = 280;
 export declare const SUMMARY_HARD_MAX = 400;

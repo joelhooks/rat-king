@@ -1,5 +1,6 @@
 // packages/envelope/src/es256.ts
-import { Effect as Effect2, Predicate } from "effect";
+import * as Effect2 from "effect/Effect";
+import * as Predicate from "effect/Predicate";
 
 // packages/envelope/src/bytes.ts
 var concatenate = (...parts) => {
@@ -15,7 +16,7 @@ var concatenate = (...parts) => {
 };
 
 // packages/envelope/src/failure.ts
-import { Schema } from "effect";
+import * as Schema from "effect/Schema";
 var EnvelopeFailure = class extends Schema.TaggedError()(
   "EnvelopeFailure",
   { reason: Schema.String }
@@ -23,7 +24,7 @@ var EnvelopeFailure = class extends Schema.TaggedError()(
 };
 
 // packages/envelope/src/webcrypto.ts
-import { Effect } from "effect";
+import * as Effect from "effect/Effect";
 var cryptoOperation = (operation) => Effect.tryPromise({
   catch: () => new EnvelopeFailure({ reason: "Cryptographic operation rejected" }),
   try: operation
@@ -83,10 +84,13 @@ var verify = Effect2.fn("Envelope.verify")(function* verify2(key, bytes, signatu
 });
 
 // packages/mailbox-client/src/auth.ts
-import { Context as Context2, Effect as Effect3, Layer, Schema as Schema3 } from "effect";
+import * as Context2 from "effect/Context";
+import * as Effect3 from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schema3 from "effect/Schema";
 
 // packages/mailbox-client/src/auth-failure.ts
-import { Schema as Schema2 } from "effect";
+import * as Schema2 from "effect/Schema";
 var ServiceAuthFailure = class extends Schema2.TaggedError()(
   "XrpcFailure",
   {
@@ -99,7 +103,7 @@ var ServiceAuthFailure = class extends Schema2.TaggedError()(
 };
 
 // packages/mailbox-client/src/replay.ts
-import { Context } from "effect";
+import * as Context from "effect/Context";
 var ReplayAuthority = class extends Context.Service()("mailbox/ReplayAuthority") {
 };
 

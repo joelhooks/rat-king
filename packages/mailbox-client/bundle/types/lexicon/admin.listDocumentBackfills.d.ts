@@ -1,4 +1,5 @@
-import { Effect, Schema } from "effect";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import * as Runtime from "./runtime.js";
 export declare const Backfill: Schema.StructWithRest<Schema.Struct<{
     readonly backfilledAt: Schema.brand<Schema.String, "Lexicon:datetime">;

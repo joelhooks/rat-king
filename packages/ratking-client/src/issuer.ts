@@ -8,18 +8,16 @@ import * as Deadline from "@rat-king/mailbox-client/deadline";
 import { Identity } from "@rat-king/mailbox-client/identity";
 import type { PeerDocument } from "@rat-king/mailbox-client/sender";
 import { transportLayer } from "@rat-king/mailbox-client/transport";
-import {
-  Context,
-  Effect,
-  FileSystem,
-  Layer,
-  Option,
-  Path,
-  Redacted,
-  Schema,
-} from "effect";
-import { HttpClient } from "effect/http";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as HttpClient from "effect/http/HttpClient";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import { ChildProcessSpawner } from "effect/process";
+import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
 
 import { CommandIssuer, Settings } from "./config.ts";
 import type { IssuerSettingValue } from "./config.ts";

@@ -1,4 +1,6 @@
-import { Context, Duration, Option } from "effect";
+import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
+import * as Option from "effect/Option";
 
 export const PRESENCE_TTL_MS = 30_000;
 

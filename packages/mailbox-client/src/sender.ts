@@ -13,18 +13,16 @@ import * as Resolve from "@rat-king/lexicon/runtime.resolveLease";
 import { Transport } from "@rat-king/lexicon/transport";
 import type { Response as XrpcResponse } from "@rat-king/lexicon/transport";
 import { XrpcFailure } from "@rat-king/lexicon/xrpc-failure";
-import {
-  Clock,
-  Context,
-  Data,
-  Effect,
-  Layer,
-  Match,
-  Option,
-  Predicate,
-  Result,
-  Schema,
-} from "effect";
+import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
+import * as Data from "effect/Data";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Match from "effect/Match";
+import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
+import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 
 import { base64url, Document, DidResolver, documentResolver } from "./auth.ts";
 import * as Deadline from "./deadline.ts";

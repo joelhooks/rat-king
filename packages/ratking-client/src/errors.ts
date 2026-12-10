@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import * as Schema from "effect/Schema";
 
 export class QuietAsk extends Schema.TaggedError<QuietAsk>()("QuietAsk", {
   code: Schema.Literal("QuietAsk"),

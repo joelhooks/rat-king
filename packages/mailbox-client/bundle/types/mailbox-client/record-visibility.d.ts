@@ -1,5 +1,5 @@
 import { Transport } from "../lexicon/transport.js";
-import { Effect } from "effect";
+import * as Effect from "effect/Effect";
 import { MailboxClientError } from "./error.js";
 export interface ReaderPresence {
     readonly held: boolean;

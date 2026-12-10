@@ -11,7 +11,9 @@ import type {
 } from "@rat-king/ratking-client/ratking";
 import type { SelfRetireError } from "@rat-king/ratking-client/retirement";
 import { secretRefusalFields } from "@rat-king/ratking-client/secret-guard";
-import { Match, Predicate, Schema } from "effect";
+import * as Match from "effect/Match";
+import * as Predicate from "effect/Predicate";
+import * as Schema from "effect/Schema";
 
 export class Usage extends Schema.TaggedError<Usage>()("Usage", {
   accepted: Schema.String,

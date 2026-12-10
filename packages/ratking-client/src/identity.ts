@@ -3,15 +3,13 @@ import { cryptoOperation } from "@rat-king/envelope/webcrypto";
 import { Identity, PrivateJwk } from "@rat-king/mailbox-client/identity";
 import type { RuntimeIdentity } from "@rat-king/mailbox-client/identity";
 import type { PeerDocument } from "@rat-king/mailbox-client/sender";
-import {
-  Effect,
-  FileSystem,
-  Option,
-  Path,
-  Redacted,
-  Result,
-  Schema,
-} from "effect";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as Redacted from "effect/Redacted";
+import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 
 import { Settings } from "./config.ts";
 import { bindDeskSigner, signerFd } from "./desk-signer-client.ts";

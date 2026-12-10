@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import * as Schema from "effect/Schema";
 
 import * as Defs from "./defs.ts";
 import * as IdentityListNames from "./identity.listNames.ts";
