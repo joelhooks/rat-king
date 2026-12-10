@@ -93,7 +93,7 @@ for name, slots, maximum, count, writable, layout, alarm in cases:
                     code = result.code
             records = [json.loads(line) for line in out.getvalue().splitlines()]
             signal = records[-1]
-            assert code == int(alarm), (name, action, is_named, out.getvalue(), err.getvalue())
+            assert code == int(alarm and (action == 'diagnose' or current.get('failure') is not None)), (name, action, is_named, out.getvalue(), err.getvalue())
             assert signal['alarm'] is alarm, (name, signal)
             if current.get('failure'):
                 assert signal['diagnosticUnavailable'] is True, signal
@@ -101,6 +101,8 @@ for name, slots, maximum, count, writable, layout, alarm in cases:
                 assert list(signal) == fields, signal
                 assert signal['freeVolumeSlots'] == slots and signal['maxVolumeSlots'] == maximum
                 assert signal['defaultCollectionWritableVolumes'] == writable, (name, signal)
+                if action == 'retain' and name in ('cliff', 'low-free-writable'):
+                    assert err.getvalue().strip() == f'WARNING: storage free-volume slots {slots} of {maximum} at or below 16; shortfall {17 - slots}'
                 if name in ('fresh', 'empty-layout', 'foreign-only', 'threshold'):
                     assert 'no writable default-collection volume yet; will grow on first write' in err.getvalue()
                 if name == 'mailbox':
