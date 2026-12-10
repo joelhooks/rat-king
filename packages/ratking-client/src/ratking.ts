@@ -2435,7 +2435,10 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
     const local = yield* directory.resolve(row).pipe(Effect.option);
 
-    if (Option.isSome(local)) {
+    if (
+      Option.isSome(local) &&
+      (routedDid === undefined || local.value.did === routedDid)
+    ) {
       return local.value;
     }
 
@@ -5080,7 +5083,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       to: sent.to,
     };
 
-    return transmit(
+    const copy = transmit(
       config.to,
       record,
       { encrypt: sent.encrypted, kind: "data" },
@@ -5089,9 +5092,15 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       Effect.tapError((failure) =>
         Effect.logWarning("Rat King outbound copy failed", failure.code)
       ),
-      Effect.ignore,
-      Effect.forkIn(lifetime),
-      Effect.asVoid
+      Effect.ignore
+    );
+
+    return Ref.get(attached).pipe(
+      Effect.flatMap((detached) =>
+        detached
+          ? copy.pipe(Deadline.timeout(Deadline.REQUEST_MS), Effect.ignore)
+          : copy.pipe(Effect.forkIn(lifetime), Effect.asVoid)
+      )
     );
   };
 

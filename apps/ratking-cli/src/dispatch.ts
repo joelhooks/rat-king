@@ -1,7 +1,9 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { Effect, Logger, References } from "effect";
 import { Command } from "effect/cli";
+import * as Effect from "effect/Effect";
+import * as Logger from "effect/Logger";
+import * as References from "effect/References";
 
 import { isUsageError, refuseUsage } from "../../mailbox/cli/usage.ts";
 
@@ -37,6 +39,14 @@ const isFastSubcommand = (value: string): value is FastSubcommand =>
 export const fastSubcommand = (
   args: readonly string[]
 ): FastSubcommand | undefined => {
+  if (
+    args.some(
+      (arg) => arg === "--completions" || arg.startsWith("--completions=")
+    )
+  ) {
+    return undefined;
+  }
+
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index] ?? "";
 

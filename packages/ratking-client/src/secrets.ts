@@ -76,8 +76,6 @@ const systemdStore = SecretStore.of({
   lease: systemdLease,
 });
 
-export const systemdSecretStoreLayer = Layer.succeed(SecretStore, systemdStore);
-
 export const secretStoreLayer = Layer.effect(
   SecretStore,
   Effect.gen(function* makeSecretStore() {
