@@ -43,10 +43,35 @@ class BenchmarkError extends Schema.TaggedError<BenchmarkError>()(
 ) {}
 
 interface PendingWake {
-  readonly acked: Deferred.Deferred<boolean>;
+  readonly acked: Deferred.Deferred<boolean, BenchmarkError>;
   readonly tag: string;
-  readonly woke: Deferred.Deferred<number>;
+  readonly woke: Deferred.Deferred<number, BenchmarkError>;
 }
+
+interface PairedSample {
+  readonly cliExitMs: number;
+  readonly run: number;
+  readonly sendToWakeMs: number;
+  readonly wakeMinusCliMs: number;
+}
+
+const WAIT_TIMEOUT = "30 seconds";
+
+const awaitBounded = <A>(
+  deferred: Deferred.Deferred<A, BenchmarkError>,
+  label: string
+) =>
+  Deferred.await(deferred).pipe(
+    Effect.timeoutOrElse({
+      duration: WAIT_TIMEOUT,
+      orElse: () =>
+        Effect.fail(
+          new BenchmarkError({
+            reason: `Timed out waiting for ${label} after ${WAIT_TIMEOUT}`,
+          })
+        ),
+    })
+  );
 
 const percentile = (sorted: readonly number[], fraction: number) =>
   sorted[
@@ -306,7 +331,7 @@ const runBenchmark = Effect.fn("Bench.sendToWake")(function* runBenchmark(
 
   const liveReady = yield* Deferred.make<boolean, BenchmarkError>();
 
-  const drainedReady = yield* Deferred.make<boolean>();
+  const drainedReady = yield* Deferred.make<boolean, BenchmarkError>();
 
   return yield* Effect.gen(function* measure() {
     const ratking = yield* RatKing;
@@ -354,12 +379,21 @@ const runBenchmark = Effect.fn("Bench.sendToWake")(function* runBenchmark(
             ack === undefined
               ? Effect.void
               : ack.pipe(
-                  Effect.ignore,
-                  Effect.ensuring(
-                    matched && Option.isSome(pending)
-                      ? Deferred.succeed(pending.value.acked, true)
-                      : Effect.void
-                  )
+                  Effect.matchEffect({
+                    onFailure: (error) =>
+                      matched && Option.isSome(pending)
+                        ? Deferred.fail(
+                            pending.value.acked,
+                            new BenchmarkError({
+                              reason: `Ack failed for ${pending.value.tag}: ${String(error)}`,
+                            })
+                          )
+                        : Effect.void,
+                    onSuccess: () =>
+                      matched && Option.isSome(pending)
+                        ? Deferred.succeed(pending.value.acked, true)
+                        : Effect.void,
+                  })
                 );
 
           yield* Effect.forkDetach(settle);
@@ -375,22 +409,24 @@ const runBenchmark = Effect.fn("Bench.sendToWake")(function* runBenchmark(
       }
     );
 
-    yield* Deferred.await(liveReady);
+    yield* awaitBounded(liveReady, "reader live");
 
-    yield* Deferred.await(drainedReady);
+    yield* awaitBounded(drainedReady, "initial drain");
 
     const wakeSamples: number[] = [];
 
     const cliExitSamples: number[] = [];
+
+    const samples: PairedSample[] = [];
 
     const total = warmup + runs;
 
     for (let index = 0; index < total; index += 1) {
       const tag = `bench-send-to-wake-${index + 1}`;
 
-      const woke = yield* Deferred.make<number>();
+      const woke = yield* Deferred.make<number, BenchmarkError>();
 
-      const acked = yield* Deferred.make<boolean>();
+      const acked = yield* Deferred.make<boolean, BenchmarkError>();
 
       yield* Ref.set(pendingRef, Option.some({ acked, tag, woke }));
 
@@ -398,23 +434,40 @@ const runBenchmark = Effect.fn("Bench.sendToWake")(function* runBenchmark(
 
       const finishedAt = yield* runSendCli(cliPath, repoRoot, cliEnv, tag);
 
-      const wokeAt = yield* Deferred.await(woke);
+      const wokeAt = yield* awaitBounded(woke, `wake for ${tag}`);
 
-      yield* Deferred.await(acked);
+      yield* awaitBounded(acked, `ack for ${tag}`);
 
       yield* Ref.set(pendingRef, Option.none());
 
       if (index >= warmup) {
-        wakeSamples.push(wokeAt - startedAt);
+        const sendToWakeMs = wokeAt - startedAt;
 
-        cliExitSamples.push(finishedAt - startedAt);
+        const cliExitMs = finishedAt - startedAt;
+
+        wakeSamples.push(sendToWakeMs);
+
+        cliExitSamples.push(cliExitMs);
+
+        samples.push({
+          cliExitMs: round(cliExitMs),
+          run: index - warmup + 1,
+          sendToWakeMs: round(sendToWakeMs),
+          wakeMinusCliMs: round(sendToWakeMs - cliExitMs),
+        });
       }
     }
+
+    const slowestThree = [...samples]
+      .toSorted((left, right) => right.sendToWakeMs - left.sendToWakeMs)
+      .slice(0, 3);
 
     const report = {
       cliExit: summarize(cliExitSamples),
       path: "send-to-wake",
+      samples,
       sendToWake: summarize(wakeSamples),
+      slowestThree,
       warmup,
     };
 
