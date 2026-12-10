@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import * as Schema from "effect/Schema";
 
 export class ServiceAuthFailure extends Schema.TaggedError<ServiceAuthFailure>()(
   "XrpcFailure",

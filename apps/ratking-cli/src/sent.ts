@@ -2,7 +2,13 @@ import { Settings } from "@rat-king/ratking-client/config";
 import { withLock } from "@rat-king/ratking-client/lock";
 import { appendLog, LOG_ARCHIVES } from "@rat-king/ratking-client/log";
 import { provisionLabel } from "@rat-king/ratking-client/name";
-import { Effect, FileSystem, Option, Path, Predicate, Schema } from "effect";
+import * as Effect from "effect/Effect";
+import { forEach } from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as Predicate from "effect/Predicate";
+import * as Schema from "effect/Schema";
 
 export const SentRecord = Schema.Struct({
   body: Schema.String,
@@ -60,7 +66,7 @@ const readSent = Effect.fn("RatkingCli.sentBy")(function* readSent(
     path.join(path.dirname(file), "locks"),
     "client-log",
     Effect.gen(function* read() {
-      const text = (yield* Effect.forEach(
+      const text = (yield* forEach(
         Array.from({ length: LOG_ARCHIVES + 1 }, (_, index) => {
           const archive = LOG_ARCHIVES - index;
 

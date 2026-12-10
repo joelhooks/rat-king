@@ -1,4 +1,6 @@
-import { Option, Result, Schema } from "effect";
+import * as Option from "effect/Option";
+import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 
 import { AgentName } from "../../mailbox-client/src/payload.ts";
 

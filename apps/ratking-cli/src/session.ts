@@ -1,4 +1,4 @@
-import { NodeServices } from "@effect/platform-node";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Deadline from "@rat-king/mailbox-client/deadline";
 import { settingsLayer } from "@rat-king/ratking-client/config";
 import type { NotConfigured } from "@rat-king/ratking-client/config";

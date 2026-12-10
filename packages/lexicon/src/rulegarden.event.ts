@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import * as Schema from "effect/Schema";
 
 import * as RulegardenFinding from "./rulegarden.finding.ts";
 import * as Runtime from "./runtime.ts";

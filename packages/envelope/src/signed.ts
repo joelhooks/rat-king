@@ -1,5 +1,6 @@
 import * as Defs from "@rat-king/lexicon/defs";
-import { Effect, Schema } from "effect";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 
 import {
   canonical,

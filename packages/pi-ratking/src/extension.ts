@@ -4,7 +4,7 @@ import type {
   ExtensionAPI,
   ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
-import { NodeServices } from "@effect/platform-node";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as PassIngest from "@rat-king/lexicon/desk.ingest";
 import { PassRun } from "@rat-king/lexicon/pass-request";
 import { Transport } from "@rat-king/lexicon/transport";

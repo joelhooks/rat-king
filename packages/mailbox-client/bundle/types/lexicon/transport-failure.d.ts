@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import * as Schema from "effect/Schema";
 declare const TransportFailure_base: Schema.Class<TransportFailure, Schema.TaggedStruct<"TransportFailure", {
     readonly cause: Schema.Defect;
     readonly reason: Schema.String;

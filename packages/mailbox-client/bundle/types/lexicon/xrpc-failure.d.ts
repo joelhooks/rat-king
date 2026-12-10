@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import * as Schema from "effect/Schema";
 import * as Runtime from "./runtime.js";
 declare const XrpcFailure_base: Schema.Class<XrpcFailure, Schema.TaggedStruct<"XrpcFailure", {
     readonly error: Schema.String;

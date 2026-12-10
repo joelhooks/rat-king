@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import * as Schema from "effect/Schema";
 
 import * as AttentionStatus from "./attention.status.ts";
 import * as Runtime from "./runtime.ts";

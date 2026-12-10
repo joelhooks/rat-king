@@ -1,4 +1,8 @@
-import { Array as Arr, Data, Option, Predicate, Schema } from "effect";
+import * as Arr from "effect/Array";
+import * as Data from "effect/Data";
+import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
+import * as Schema from "effect/Schema";
 
 import { literalPrompt } from "./prompt.ts";
 import type { PromptInput } from "./prompt.ts";

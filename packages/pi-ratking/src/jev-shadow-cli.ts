@@ -1,4 +1,4 @@
-import { NodeServices } from "@effect/platform-node";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Clock, Effect, FileSystem, Option, Schema, Stream } from "effect";
 
 import { shadowReport } from "./jev-shadow-report.ts";

@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import * as Schema from "effect/Schema";
 declare const MailboxClientError_base: Schema.Class<MailboxClientError, Schema.TaggedStruct<"MailboxClientError", {
     readonly error: Schema.optionalKey<Schema.String>;
     readonly reason: Schema.String;

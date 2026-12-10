@@ -1,9 +1,11 @@
-import { NodeServices, NodeCrypto } from "@effect/platform-node";
-import { Effect, Logger, Option, References } from "effect";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { Effect, Option, References } from "effect";
 import { Command } from "effect/cli";
 
 import { isUsageError, refuseUsage } from "../../mailbox/cli/usage.ts";
 import { attentionCommand } from "./attention.ts";
+import { cliLogger, ROOT_DESCRIPTION } from "./dispatch.ts";
 import { filterCommand } from "./filter.ts";
 import { healthCommand } from "./health.ts";
 import { doctorCommand, whoamiCommand } from "./identity.ts";
@@ -29,9 +31,7 @@ import {
 } from "./t3.ts";
 
 export const command = Command.make("ratking").pipe(
-  Command.withDescription(
-    "Rat King client: signed mail between named agents. send, ask and reply sign with the name's key and never take its lease; inbox, read and thread peek and never ack; only inbox --hold consumes."
-  ),
+  Command.withDescription(ROOT_DESCRIPTION),
   Command.withSubcommands([
     sendCommand,
     askCommand,
@@ -63,9 +63,7 @@ const runCommand = (args: readonly string[]) =>
     Effect.provide(NodeCrypto.layer)
   );
 
-export const cliLogger = Logger.layer([
-  Logger.withConsoleError(Logger.formatLogFmt),
-]);
+export { cliLogger } from "./dispatch.ts";
 
 export const runRatking = (args: readonly string[]) =>
   t3Thread.pipe(

@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import * as Schema from "effect/Schema";
 
 import * as DeskDefs from "./desk.defs.ts";
 import * as Runtime from "./runtime.ts";

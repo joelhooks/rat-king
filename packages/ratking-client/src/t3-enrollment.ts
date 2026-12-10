@@ -1,17 +1,15 @@
-import {
-  Config,
-  Data,
-  DateTime,
-  Effect,
-  FileSystem,
-  Option,
-  Path,
-  Predicate,
-  Random,
-  Result,
-  Schema,
-} from "effect";
+import * as Config from "effect/Config";
 import { Digest } from "effect/crypto";
+import * as Data from "effect/Data";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as Predicate from "effect/Predicate";
+import * as Random from "effect/Random";
+import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 
 import { reasonOf } from "./errors.ts";
 import type { ForkParent } from "./fork.ts";

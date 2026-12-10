@@ -1,6 +1,10 @@
 /* oxlint-disable eslint/max-classes-per-file -- Effect service and Schema contracts share their owning port. */
-import { Context, Effect, Layer, Redacted, Schema } from "effect";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import { ChildProcessSpawner } from "effect/process";
+import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
 
 import { Settings } from "./config.ts";
 import { scriptSecretName, secretName } from "./name.ts";

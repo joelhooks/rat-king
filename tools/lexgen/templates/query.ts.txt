@@ -1,5 +1,6 @@
 /* oxlint-disable unicorn/no-array-sort, unicorn/no-useless-spread -- Generated clients target ES2022; sort only a copied array. */
-import { Schema, SchemaGetter } from "effect";
+import * as Schema from "effect/Schema";
+import * as SchemaGetter from "effect/SchemaGetter";
 
 export const BooleanFromQuery = Schema.Literals(["true", "false"]).pipe(
   Schema.decodeTo(Schema.Boolean, {

@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import * as Schema from "effect/Schema";
 import * as Runtime from "./runtime.js";
 export declare const Quote: Schema.StructWithRest<Schema.Struct<{
     readonly source: Schema.String;

@@ -1,14 +1,13 @@
-import { NodeFileSystem, NodePath } from "@effect/platform-node";
-import {
-  Config,
-  ConfigProvider,
-  Effect,
-  FileSystem,
-  Option,
-  Path,
-  Redacted,
-  Schema,
-} from "effect";
+import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
+import * as NodePath from "@effect/platform-node/NodePath";
+import * as Config from "effect/Config";
+import * as ConfigProvider from "effect/ConfigProvider";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
 
 export class CredentialError extends Schema.TaggedError<CredentialError>()(
   "CredentialError",

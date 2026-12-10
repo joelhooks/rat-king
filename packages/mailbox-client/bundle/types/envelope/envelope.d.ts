@@ -1,6 +1,7 @@
 import { CipherSuite } from "@hpke/core";
 import * as Defs from "../lexicon/defs.js";
-import { Effect, Schema } from "effect";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import type { Es256Signer } from "./es256.js";
 import { EnvelopeFailure } from "./failure.js";
 import type { ResolveSigningKey } from "./signed.js";
