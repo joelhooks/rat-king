@@ -359,6 +359,61 @@ for (const privacy of ["customer-data", "no-customer-data"] as const) {
               )
             )).reason
           ).toBe("ask");
+
+          const differentSeed = new Uint8Array(witness.seed);
+          differentSeed[0] = ((differentSeed[0] ?? 0) + 1) % 256;
+
+          const differentCiphertext = new Uint8Array(
+            pending.envelope.ciphertext
+          );
+
+          differentCiphertext[0] = ((differentCiphertext[0] ?? 0) + 1) % 256;
+
+          for (const [component, stored] of [
+            [
+              "witness",
+              { ...pending, witness: { ...witness, seed: differentSeed } },
+            ],
+            [
+              "envelope",
+              {
+                ...pending,
+                envelope: {
+                  ...pending.envelope,
+                  ciphertext: differentCiphertext,
+                },
+              },
+            ],
+          ] as const) {
+            const competing = openLedger({
+              piSessionId: "pi",
+              stateDir: yield* fs.makeTempDirectoryScoped({
+                prefix: "approval-competing-",
+              }),
+              threadId: inbound.threadId,
+            });
+
+            yield* Effect.addFinalizer(() => Effect.sync(competing.close));
+            competing.queue(inbound);
+            competing.acknowledge(inbound.id, "pi-entry");
+            yield* competing.countersign.reserve(stored);
+
+            const reason = yield* competing.countersign
+              .accept(
+                inbound.id,
+                { ...evidence, witness },
+                authority,
+                approvals.read
+              )
+              .pipe(
+                Effect.match({
+                  onFailure: (failure) => failure.reason,
+                  onSuccess: () => "accepted",
+                })
+              );
+
+            expect(reason, `mismatched ${component}`).toBe("ask");
+          }
         }
 
         expect(
