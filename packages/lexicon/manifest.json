@@ -1,7 +1,7 @@
 {
   "effect": "4.1.4",
   "generatorVersion": "0.1.0",
-  "sourceDigest": "d2fb2f6e43489dd041f00c1ad5d4e120b4b84381e464a226502d5bc13b6213db",
+  "sourceDigest": "e04270543f23e42b03e7a08a3bc59840b8590bb8f8a77f765544d7066fe9e64a",
   "sources": [
     "lexicons/sh/mschf/agentgraph/checkin.json",
     "lexicons/sh/mschf/agentgraph/envReport.json",
@@ -53,6 +53,7 @@
     "lexicons/sh/mschf/ratking/identity/unretireName.json",
     "lexicons/sh/mschf/ratking/mailbox/ack.json",
     "lexicons/sh/mschf/ratking/mailbox/deliver.json",
+    "lexicons/sh/mschf/ratking/mailbox/getAdmission.json",
     "lexicons/sh/mschf/ratking/mailbox/getPeerDocument.json",
     "lexicons/sh/mschf/ratking/mailbox/getPresence.json",
     "lexicons/sh/mschf/ratking/mailbox/list.json",

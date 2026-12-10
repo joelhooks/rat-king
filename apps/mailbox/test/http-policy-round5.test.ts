@@ -4,6 +4,7 @@ import * as GetStatus from "@rat-king/lexicon/attention.getStatus";
 import * as PutStatus from "@rat-king/lexicon/attention.putStatus";
 import * as Pending from "@rat-king/lexicon/device.pendingPush";
 import * as Register from "@rat-king/lexicon/device.register";
+import * as Admission from "@rat-king/lexicon/mailbox.getAdmission";
 import * as Page from "@rat-king/lexicon/mailbox.listPage";
 import * as Mark from "@rat-king/lexicon/mailbox.markRead";
 import { Effect, Schema } from "effect";
@@ -136,6 +137,40 @@ it.effect.prop(
 
       expect(seen).toEqual([recipient]);
       expect(fault).toMatchObject({ error: "MailboxUnavailable", status: 503 });
+    })
+);
+
+it.effect.prop(
+  "a nonparticipant is denied admission read before the edge contacts any mailbox",
+  [n],
+  ([i]) =>
+    Effect.gen(function* participantEdge() {
+      const contacted: string[] = [];
+      const operator = did(i + 2);
+      const recipientDid = did(i + 1);
+
+      const bindings = env(operator, {
+        ...namespace,
+        getByName: (name) => {
+          contacted.push(name);
+
+          return stop();
+        },
+      });
+
+      const denied = yield* inboxRequest(
+        get({
+          messageId: "3m7x2ka4xv22a",
+          recipientDid,
+          senderDid: did(i),
+        }),
+        bindings,
+        Admission.Method.nsid,
+        operator
+      ).pipe(Effect.flip);
+
+      expect(denied).toMatchObject({ error: "Forbidden", status: 403 });
+      expect(contacted).toEqual([]);
     })
 );
 

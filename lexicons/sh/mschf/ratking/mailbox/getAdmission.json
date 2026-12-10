@@ -1,0 +1,44 @@
+{
+  "lexicon": 1,
+  "id": "sh.mschf.ratking.mailbox.getAdmission",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "Read one original admission as its sender or recipient. Does not deliver or acknowledge mail.",
+      "parameters": {
+        "type": "params",
+        "required": ["senderDid", "recipientDid", "messageId"],
+        "properties": {
+          "senderDid": { "type": "string", "format": "did" },
+          "recipientDid": { "type": "string", "format": "did" },
+          "messageId": { "type": "string", "format": "tid" }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["admittedAt", "envelopeBytes"],
+          "properties": {
+            "admittedAt": {
+              "type": "string",
+              "format": "datetime",
+              "description": "Server timestamp of the original accepted receipt, not a later delivery transition."
+            },
+            "envelopeBytes": {
+              "type": "bytes",
+              "description": "The canonical DAG-CBOR bytes stored at admission. Encrypted mail remains encrypted."
+            }
+          }
+        }
+      },
+      "errors": [
+        { "name": "InvalidRequest" },
+        { "name": "AuthRequired" },
+        { "name": "Forbidden" },
+        { "name": "AdmissionNotFound" },
+        { "name": "MailboxUnavailable" }
+      ]
+    }
+  }
+}

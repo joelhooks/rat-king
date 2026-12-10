@@ -14,6 +14,14 @@ A sender with a live lease must supply its exact `leaseId` and `generation` to `
 
 Canonical envelope bytes identify a sender-DID/TID admission forever in this proof: records and terminal receipts are not pruned. There are therefore no retention gaps or CursorExpired cases yet. SenderReservation is a typed seam only. A recipient DO cannot reserve the same sender/TID across different recipients; the sender outbox/handoff belongs to later work.
 
+## Read one admission
+
+`GET /xrpc/sh.mschf.ratking.mailbox.getAdmission` takes `senderDid`, `recipientDid` and `messageId`. A fresh service-auth token for this method must identify the exact sender or recipient. The reply contains the stored canonical DAG-CBOR `envelopeBytes` and `admittedAt` from the original accepted receipt. Delivery, ack and retry do not change either field. Delegated copies are not original admissions. An unrelated caller gets `403` without a mailbox lookup; a participant gets `404 AdmissionNotFound` for a missing admission. Reads neither move custody nor require a reader lease.
+
+There is no delivered or acked message TTL. Envelope expiry can change delivery state but does not delete evidence. A future retention change must not treat a missing admission as proof. Until there is an independently verifiable admission archive, an approval consumer must refuse when it cannot read back either admission. It can still report a verified signature and a recorded decision-time admission check as historical diagnostics, not as fresh verification or authorization.
+
+The route adds no database migration or send-path work. Rolling back the Worker bundle removes the route without changing stored mail; consumers that require it must stay disabled or fail closed.
+
 ## Push socket
 
 Upgrade `/xrpc/sh.mschf.ratking.mailbox.subscribe` with only `recipientDid`, `leaseId` and `generation` in the query. The first JSON frame is `{ "$type": "sh.mschf.ratking.mailbox.subscribe#auth", "token": "<fresh service-auth JWT>" }`. Its issuer must be the recipient and its `lxm` must be the subscribe NSID. The normal signature, audience, expiry and replay checks apply. Successful authentication emits exactly one notice with the current watermark, atomically with marking the socket authenticated. This first notice is the ready and catch-up barrier: clients wait for it before listing. Every later committed append emits its own notice, so appends racing authentication are either included in the barrier or announced after it. Tokens never belong in URLs or persisted socket attachments.
