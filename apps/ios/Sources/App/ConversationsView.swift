@@ -31,6 +31,8 @@ struct ConversationsView: View {
                             Spacer()
                             if let id = store.pendingAnswerThread {
                                 Button("[REVIEW ANSWER]") { path.append(.desk(id)) }.foregroundStyle(TUITheme.accent)
+                            } else if store.hasPendingApproval {
+                                Text("Open the original ask to retry.").foregroundStyle(TUITheme.warn)
                             } else {
                                 Button("[RETRY PENDING SEND]") { Task { await store.retryPendingSend() } }.disabled(store.state != .live || store.sending).foregroundStyle(TUITheme.accent)
                             }
@@ -241,8 +243,18 @@ struct ConversationView: View {
         }
         .onChange(of: autofocus) { _, focus in if focus, timelineAnchor != nil { chosen = nil; fresh = true } }
         .safeAreaInset(edge: .bottom) {
-            ConversationComposer(store: store, peer: peer, name: agent.headline, target: target, autofocus: autofocus, visible: composerVisible) { chosen = nil; fresh = true }
-                .readingColumn().background(TUITheme.bg)
+            Group {
+                if let target, let approval = ApprovalReplyTarget(target) {
+                    HStack {
+                        ApprovalReplyButton(store: store, target: approval).id(approval.id)
+                        Spacer()
+                        Button("[x new]") { chosen = nil; fresh = true }.foregroundStyle(TUITheme.accent)
+                    }.padding(8)
+                } else {
+                    ConversationComposer(store: store, peer: peer, name: agent.headline, target: target, autofocus: autofocus, visible: composerVisible) { chosen = nil; fresh = true }
+                        .id(target?.id)
+                }
+            }.readingColumn().background(TUITheme.bg)
         }
         .background(TUITheme.bg).toolbar(.visible, for: .navigationBar).toolbarBackground(TUITheme.bg, for: .navigationBar)
     }
@@ -323,20 +335,10 @@ struct ConversationComposer: View {
             ThinDivider()
             if let target {
                 let message = MessageText(target.text)
-                if let action = message.approvalAction {
-                    HStack {
-                        Text("Approval action").font(TUITheme.microFont).foregroundStyle(TUITheme.dim)
-                        Spacer()
-                        clearReplyButton
-                    }
-                    Text(verbatim: action).font(.body).foregroundStyle(TUITheme.fg)
-                        .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
-                } else {
-                    HStack {
-                        Text("↳ replying to: " + InboxThread.firstLine(message.text)).font(TUITheme.microFont).foregroundStyle(TUITheme.dim).lineLimit(1)
-                        Spacer()
-                        clearReplyButton
-                    }
+                HStack {
+                    Text("↳ replying to: " + InboxThread.firstLine(message.text)).font(TUITheme.microFont).foregroundStyle(TUITheme.dim).lineLimit(1)
+                    Spacer()
+                    clearReplyButton
                 }
             }
             SummaryField(summary: $summary, message: text)
@@ -352,7 +354,7 @@ struct ConversationComposer: View {
                         else { await store.send(to: peer, text: text, summary: summary) }
                         if !store.hasPendingSend, store.lastError == nil { text = ""; summary = "" }
                     }
-                }.disabled(store.state != .live || store.sending || store.pendingAnswerThread != nil || (!store.hasPendingSend && text.isEmpty)).foregroundStyle(TUITheme.accent).padding(.vertical, 8)
+                }.disabled(store.state != .live || store.sending || store.pendingAnswerThread != nil || store.hasPendingApproval || (!store.hasPendingSend && text.isEmpty)).foregroundStyle(TUITheme.accent).padding(.vertical, 8)
             }
             Text(store.composeNotice)
                 .font(TUITheme.microFont).foregroundStyle(TUITheme.warn)

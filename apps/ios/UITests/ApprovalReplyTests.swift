@@ -1,0 +1,155 @@
+import XCTest
+
+final class ApprovalReplyTests: XCTestCase {
+    private let action = "Refund **A_B** $49 https://example.invalid/proof"
+    private let digestLine = "SHA-256: " + String(repeating: "a", count: 64)
+
+    @MainActor func testAnIncomingApprovalCannotInheritATypedYes() {
+        let app = launch(["--approval-conversation-test"])
+        let composer = app.descendants(matching: .any).matching(identifier: "conversation-composer").firstMatch
+        let ordinarySend = app.buttons["[SEND]"]
+        XCTAssertTrue(composer.waitForExistence(timeout: 5))
+        composer.tap(); composer.typeText("yes")
+        XCTAssertTrue(ordinarySend.isEnabled)
+
+        // First prove a normal auto-target change clears the ordinary draft.
+        app.buttons["deliver-ordinary-followup"].tap()
+        XCTAssertNotEqual(composer.value as? String, "yes")
+        XCTAssertFalse(ordinarySend.isEnabled)
+        composer.tap(); composer.typeText("yes")
+        XCTAssertTrue(ordinarySend.isEnabled)
+
+        // The real ConversationView recomputes its target while the draft contains yes.
+        app.buttons["deliver-approval-ask"].tap()
+        let open = app.buttons["review-approval-ask"]
+        XCTAssertTrue(open.waitForExistence(timeout: 5))
+        XCTAssertFalse(ordinarySend.exists)
+        XCTAssertFalse(app.buttons["send-approval-yes"].exists)
+        assertUnfolded(app)
+        open.tap()
+        let input = app.textFields["approval-reply-input"]
+        XCTAssertTrue(input.waitForExistence(timeout: 5))
+        XCTAssertNotEqual(input.value as? String, "yes")
+        XCTAssertFalse(app.buttons["review-approval-reply"].isEnabled)
+        XCTAssertFalse(app.buttons["send-approval-yes"].exists)
+    }
+
+    @MainActor func testMailAndOpenedTrafficShowTheUnfoldedAskAndShareTheExactReview() {
+        for (args, name) in [
+            (["--approval-conversation-test", "--approval-mail-test"], "mail-approval"),
+            (["--traffic-preview-test", "--traffic-approval-test", "--traffic-approval-opened"], "opened-traffic-approval"),
+        ] {
+            let app = launch(args)
+            if args.contains("--traffic-preview-test") {
+                openTraffic(app)
+                XCTAssertFalse(app.staticTexts["content not copied to this phone"].exists)
+            }
+            assertUnfolded(app)
+            let open = app.buttons["review-approval-ask"]
+            scrollUntilHittable(open, in: app)
+            open.tap()
+            typeYesAndReview(app)
+            assertSendAndActionFit(app)
+            capture(app, name)
+            app.terminate()
+        }
+    }
+
+    @MainActor func testUnopenedSealedTrafficHasNoReplyControls() {
+        let app = launch(["--traffic-preview-test", "--traffic-approval-test"])
+        openTraffic(app)
+        XCTAssertTrue(app.staticTexts["Open the message in Mail to reply."].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["review-approval-ask"].exists)
+        XCTAssertFalse(app.buttons["[SIGN + SEND REPLY]"].exists)
+        capture(app, "unopened-traffic-no-reply")
+    }
+
+    @MainActor func testReviewWithAnOversizeActionHasNoSend() {
+        let app = launch(["--approval-conversation-test", "--approval-ax5", "--approval-oversize"])
+        let open = app.buttons["review-approval-ask"]
+        XCTAssertTrue(open.waitForExistence(timeout: 5)); open.tap()
+        typeYesAndReview(app)
+        XCTAssertTrue(app.staticTexts["approval-layout-blocked"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["send-approval-yes"].exists)
+        capture(app, "oversize-approval-no-send")
+    }
+
+    @MainActor func testAX5LandscapeKeyboardCannotExposeSendAndPortraitReviewFits() async throws {
+        let app = launch(["--approval-conversation-test", "--approval-ready", "--approval-ax5", "--approval-landscape"])
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let open = app.buttons["review-approval-ask"]
+        XCTAssertTrue(open.waitForExistence(timeout: 5)); open.tap()
+        let input = app.textFields["approval-reply-input"]
+        scrollUntilHittable(input, in: app)
+        input.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        XCUIDevice.shared.orientation = .landscapeLeft
+        try await waitForOrientation(app, landscape: true)
+        XCTAssertTrue(app.keyboards.firstMatch.exists)
+        XCTAssertFalse(app.buttons["send-approval-yes"].exists)
+        capture(app, "ax5-landscape-keyboard-no-send")
+
+        XCUIDevice.shared.orientation = .portrait
+        try await waitForOrientation(app, landscape: false)
+        scrollUntilHittable(input, in: app)
+        if !app.keyboards.firstMatch.exists { input.tap() }
+        input.typeText("yes\n")
+        assertSendAndActionFit(app, wrapped: true)
+        capture(app, "ax5-portrait-full-action-and-send")
+    }
+
+    @MainActor private func launch(_ arguments: [String]) -> XCUIApplication {
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication(); app.launchArguments = arguments; app.launch(); return app
+    }
+
+    @MainActor private func openTraffic(_ app: XCUIApplication) {
+        let row = app.buttons["traffic-row-4"]
+        XCTAssertTrue(row.waitForExistence(timeout: 5)); row.tap()
+        app.swipeUp()
+    }
+
+    @MainActor private func assertUnfolded(_ app: XCUIApplication) {
+        let fullBody = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", digestLine)).firstMatch
+        XCTAssertTrue(fullBody.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["[− fold]"].exists)
+        XCTAssertFalse(app.buttons["[+ full message]"].exists)
+    }
+
+    @MainActor private func typeYesAndReview(_ app: XCUIApplication) {
+        let input = app.textFields["approval-reply-input"]
+        scrollUntilHittable(input, in: app)
+        input.tap(); input.typeText("yes\n")
+    }
+
+    @MainActor private func assertSendAndActionFit(_ app: XCUIApplication, wrapped: Bool = false) {
+        let send = app.buttons["send-approval-yes"]
+        let exact = app.staticTexts["exact-approval-action"]
+        XCTAssertTrue(send.waitForExistence(timeout: 5)); XCTAssertTrue(send.isHittable); XCTAssertTrue(send.isEnabled)
+        XCTAssertTrue(exact.exists); XCTAssertEqual(exact.label, action)
+        let window = app.windows.firstMatch.frame
+        XCTAssertTrue(window.contains(exact.frame)); XCTAssertTrue(window.contains(send.frame))
+        XCTAssertLessThan(exact.frame.maxY, send.frame.minY)
+        if wrapped { XCTAssertGreaterThan(exact.frame.height, 80) }
+    }
+
+    @MainActor private func scrollUntilHittable(_ element: XCUIElement, in app: XCUIApplication) {
+        XCTAssertTrue(element.waitForExistence(timeout: 5))
+        for _ in 0..<12 where !element.isHittable { app.swipeUp() }
+        XCTAssertTrue(element.isHittable)
+    }
+
+    @MainActor private func waitForOrientation(_ app: XCUIApplication, landscape: Bool) async throws {
+        for _ in 0..<30 {
+            let frame = app.windows.firstMatch.frame
+            if frame.width > 0, (frame.width > frame.height) == landscape { return }
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        XCTFail("approval fixture did not rotate to expected orientation")
+    }
+
+    @MainActor private func capture(_ app: XCUIApplication, _ name: String) {
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = name; attachment.lifetime = .keepAlways; add(attachment)
+    }
+}

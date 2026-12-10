@@ -84,6 +84,32 @@ private struct TrafficRow: View {
     }
 }
 
+// A sealed row is replyable only after this phone has the message or a linked copy.
+enum TrafficReplyTarget {
+    case opened(MailItem)
+    case visible(MailItem)
+    case unopened
+    case none
+
+    static func select(_ detail: TrafficDetail, phone: String?, messages: [MailItem], copies: [CarbonCopy]) -> Self {
+        let row = detail.selected
+        guard let phone, row.senderDid != phone else { return .none }
+        let id = row.senderDid + "/" + row.messageId
+        let ref: Value = .map(["senderDid": .string(row.senderDid), "messageId": .string(row.messageId)])
+        if row.recipientDid == phone, let message = messages.first(where: { $0.id == id && $0.message == ref && $0.sender == row.senderDid && $0.outgoingTo == nil }) {
+            return .opened(message)
+        }
+        let copy = row.recipientDid == phone ? nil : copies.first(where: { $0.matches(row) })
+        guard let text = detail.latest.body ?? copy?.text else { return row.recipientDid == phone ? .unopened : .none }
+        return .visible(MailItem(id: id, message: ref, sender: row.senderDid, text: text, receipt: detail.latest.state))
+    }
+
+    var openedMessage: MessageText? {
+        guard case let .opened(item) = self else { return nil }
+        return MessageText(item.text)
+    }
+}
+
 struct TrafficDetailView: View {
     let detail: TrafficDetail
     var inbox: InboxStore?
@@ -92,6 +118,9 @@ struct TrafficDetailView: View {
     @Environment(\.dismiss) private var dismiss
     private func timestamp(_ date: Date) -> String { ISO8601DateFormatter.fractional.string(from: date) }
     var body: some View {
+        let reply = TrafficReplyTarget.select(detail, phone: inbox?.phoneDid, messages: inbox?.messages ?? [], copies: copies)
+        let plaintext = detail.latest.message
+        let opened = reply.openedMessage
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 Button("[← back]") { dismiss() }.keyboardShortcut(.escape, modifiers: []).foregroundStyle(TUITheme.accent)
@@ -116,12 +145,12 @@ struct TrafficDetailView: View {
                         }
                     }
                 }
-                TerminalPanel(title: detail.latest.message != nil ? "MESSAGE TEXT / SIGNED PLAINTEXT" : copies.isEmpty ? "MESSAGE TEXT / NOT COPIED" : "MESSAGE TEXT / CC COPY") {
-                    if let message = detail.latest.message {
+                TerminalPanel(title: opened != nil ? "MESSAGE TEXT / OPENED IN MAIL" : plaintext != nil ? "MESSAGE TEXT / SIGNED PLAINTEXT" : copies.isEmpty ? "MESSAGE TEXT / NOT COPIED" : "MESSAGE TEXT / CC COPY") {
+                    if let message = opened ?? plaintext {
                         MessageFoldView(sender: message.label ?? detail.selected.route,
                             markers: [message.replyTo != nil ? "↩" : nil, detail.latest.state.uppercased()].compactMap { $0 },
                             summary: message.summary, text: message.text, alwaysExpanded: message.approvalAction != nil)
-                        Text("Signature verified by the mailbox at admission.").foregroundStyle(TUITheme.dim)
+                        if opened == nil { Text("Signature verified by the mailbox at admission.").foregroundStyle(TUITheme.dim) }
                     } else if copies.isEmpty {
                         Text("content not copied to this phone").foregroundStyle(TUITheme.dim)
                     } else {
@@ -129,19 +158,18 @@ struct TrafficDetailView: View {
                         Text("Copy received by this phone. Primary delivery is shown only in the journal above.").foregroundStyle(TUITheme.dim)
                     }
                 }.accessibilityIdentifier("traffic-content-placeholder")
-                if let inbox, detail.selected.senderDid != inbox.identity?.did {
+                if let inbox, detail.selected.senderDid != inbox.phoneDid {
                     let ref: Value = .map(["senderDid": .string(detail.selected.senderDid), "messageId": .string(detail.selected.messageId)])
                     ForEach(inbox.messages.filter { $0.outgoingTo == detail.selected.senderDid && $0.replyTo == ref }) { reply in
                         TerminalPanel(title: "YOU / " + reply.receipt.uppercased()) { TerminalMessage(text: MessageText(reply.text).text) }
                     }
-                    let id = detail.selected.senderDid + "/" + detail.selected.messageId
-                    let addressedToPhone = detail.selected.recipientDid == inbox.identity?.did
-                    if addressedToPhone, let target = inbox.messages.first(where: { $0.id == id && $0.outgoingTo == nil }) {
-                        ReplyComposer(store: inbox, target: target).id(detail.selected.messageKey)
-                    } else if detail.latest.body != nil || !addressedToPhone {
-                        ReplyComposer(store: inbox, target: MailItem(id: id, message: ref, sender: detail.selected.senderDid, text: detail.latest.body ?? "", receipt: detail.latest.state)).id(detail.selected.messageKey)
-                    } else {
+                    switch reply {
+                    case let .opened(target), let .visible(target):
+                        ReplyComposer(store: inbox, target: target).id(target.id)
+                    case .unopened:
                         Text("Open the message in Mail to reply.").foregroundStyle(TUITheme.dim)
+                    case .none:
+                        EmptyView()
                     }
                 }
             }.padding(12).readingColumn()

@@ -39,4 +39,40 @@ struct ConversationHarness: View {
             }
     }
 }
+
+struct ApprovalConversationHarness: View {
+    private static let ordinary = ApprovalPreviewFixture.mail(id: "3m5abcde23454", text: "Is this test running?")
+    private static let followUp = ApprovalPreviewFixture.mail(id: "3m5abcde23455", text: "Ordinary follow-up")
+    @State private var store = InboxStore(preview: ApprovalPreviewFixture.phone, peers: [ApprovalPreviewFixture.sender], messages: [ApprovalConversationHarness.ordinary], live: true)
+
+    var body: some View {
+        let arguments = ProcessInfo.processInfo.arguments
+        NavigationStack {
+            VStack(spacing: 0) {
+                if arguments.contains("--approval-mail-test"), let thread = store.threads.first {
+                    DeskThreadView(store: store, threadId: thread.id, archiveNext: {})
+                } else {
+                    ConversationView(store: store, peer: ApprovalPreviewFixture.sender, autofocus: false, openDesk: { _ in })
+                        .toolbar {
+                            ToolbarItemGroup(placement: .topBarTrailing) {
+                                Button("Follow-up") { store.replaceBenchmarkMessages([Self.ordinary, Self.followUp]) }
+                                    .accessibilityIdentifier("deliver-ordinary-followup")
+                                Button("Approval") { store.replaceBenchmarkMessages([Self.ordinary, Self.followUp, ApprovalPreviewFixture.mail()]) }
+                                    .accessibilityIdentifier("deliver-approval-ask")
+                            }
+                        }
+                }
+            }
+        }.tint(TUITheme.accent).background(TUITheme.bg)
+            .environment(\.dynamicTypeSize, arguments.contains("--approval-ax5") ? .accessibility5 : .large)
+            .onAppear {
+                if arguments.contains("--approval-oversize") {
+                    let action = String(repeating: "Invented no-send layout fixture. ", count: 16) + "End."
+                    store.replaceBenchmarkMessages([ApprovalPreviewFixture.mail(text: ApprovalPreviewFixture.makeWire(action: action))])
+                } else if arguments.contains("--approval-mail-test") || arguments.contains("--approval-ready") {
+                    store.replaceBenchmarkMessages([ApprovalPreviewFixture.mail()])
+                }
+            }
+    }
+}
 #endif
