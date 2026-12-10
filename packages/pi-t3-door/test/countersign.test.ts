@@ -19,6 +19,7 @@ import type { Inbound } from "../src/contract.ts";
 import {
   CountersignRefusal,
   approvalMillis,
+  askClockSkewMillis,
   askText,
   makeChallenge,
   verifyCountersign,
@@ -152,16 +153,262 @@ const faults = Schema.Literals([
   "action",
   "admission",
   "rotated-key",
+  "pin-key-id",
+  "pin-key-x",
+  "pin-key-y",
   "message-id",
   "ask-window",
   "substitute-ask",
+  "ask-signature",
+  "ask-reply-to",
+  "ask-kind",
+  "ask-summary",
+  "ask-extra",
+  "ask-sender",
+  "ask-recipient",
+  "reply-recipient",
+  "reply-to-sender",
+  "reply-to-missing",
+  "thread",
+  "surrogate",
+  "invalid-inbound",
+  "reply-before-ask",
+  "expired-from-admission",
+  "ask-duplicate-key",
+  "reply-duplicate-key",
+  "reply-kind-ask",
+  "reply-kind-data",
+  "reply-summary",
+  "reply-extra",
+  "wrong-phone-document",
+  "wrong-pin-document",
+  "shared-did",
+  "multiple-authentication",
+  "duplicate-method",
+  "wrong-controller",
+  "key-id-namespace",
 ]);
 
 type Fault = typeof faults.Type;
 
+type DocumentValue = typeof Document.Type;
+
+const badDocument = (
+  doc: DocumentValue,
+  fault: Fault | undefined
+): DocumentValue => {
+  if (fault === "multiple-authentication") {
+    return {
+      ...doc,
+      authentication: [...doc.authentication, `${doc.id}#second`],
+    };
+  }
+
+  if (fault === "duplicate-method") {
+    return {
+      ...doc,
+      verificationMethod: [
+        ...doc.verificationMethod,
+        ...doc.verificationMethod,
+      ],
+    };
+  }
+
+  if (fault === "wrong-controller") {
+    return {
+      ...doc,
+      verificationMethod: doc.verificationMethod.map((method) => ({
+        ...method,
+        controller: otherDid,
+      })),
+    };
+  }
+
+  if (fault === "key-id-namespace") {
+    const id = `${otherDid}#atproto`;
+
+    return {
+      ...doc,
+      authentication: [id],
+      verificationMethod: doc.verificationMethod.map((method) => ({
+        ...method,
+        id,
+      })),
+    };
+  }
+
+  return doc;
+};
+
+const admittedUnder = (input: EnvelopeInput) => ({
+  messageId: input.id,
+  recipientDid: input.recipient,
+  senderDid: input.sender,
+});
+
+const fixtureReply = (fault: Fault | undefined) => {
+  const body = fault === "not-yes" ? "yes, but wait" : "yes";
+  const summary = fault === "reply-summary" ? "No" : "yes";
+
+  if (fault === "reply-kind-ask") {
+    return JSON.stringify({ body, from: "phone", kind: "ask", summary });
+  }
+
+  if (fault === "reply-kind-data") {
+    return JSON.stringify({ body, from: "phone", kind: "data", summary });
+  }
+
+  if (fault === "reply-duplicate-key") {
+    return '{"body":"yes","body":"yes","from":"phone","summary":"yes"}';
+  }
+
+  if (fault === "reply-extra") {
+    return JSON.stringify({
+      annotation: "unrelated fixture data",
+      body,
+      from: "phone",
+      summary,
+    });
+  }
+
+  return JSON.stringify({ body, from: "phone", summary });
+};
+
+const pinDocument = (
+  doc: DocumentValue,
+  other: DocumentValue,
+  fault: Fault | undefined
+): DocumentValue => {
+  if (fault === "pin-key-id") {
+    const id = `${doc.id}#second`;
+
+    return {
+      ...doc,
+      authentication: [id],
+      verificationMethod: doc.verificationMethod.map((method) => ({
+        ...method,
+        id,
+      })),
+    };
+  }
+
+  if (fault === "pin-key-x" || fault === "pin-key-y") {
+    const axis = fault === "pin-key-x" ? "x" : "y";
+    const [key] = other.verificationMethod;
+
+    if (key === undefined) {
+      throw new Error("No synthetic signing key");
+    }
+
+    return {
+      ...doc,
+      verificationMethod: doc.verificationMethod.map((method) => ({
+        ...method,
+        publicKeyJwk: {
+          ...method.publicKeyJwk,
+          [axis]: key.publicKeyJwk[axis],
+        },
+      })),
+    };
+  }
+
+  return doc;
+};
+
+type Signer = Effect.Success<ReturnType<typeof generate>>;
+
+const askFixture = (
+  body: string,
+  desk: Signer,
+  other: Signer,
+  skew: number,
+  fault?: Fault
+): EnvelopeInput => {
+  const draft = {
+    body,
+    from: "desk",
+    kind: fault === "ask-kind" ? "message" : "ask",
+    summary: fault === "ask-summary" ? "Review a draft" : action,
+  };
+
+  if (fault === "ask-extra") {
+    Object.assign(draft, { annotation: "unrelated fixture data" });
+  }
+
+  let receivedAt = now + 1 - skew;
+
+  if (fault === "ask-window") {
+    receivedAt = now - askClockSkewMillis - 1;
+  } else if (fault === "expired-from-admission") {
+    receivedAt = now - 1;
+  }
+
+  const encoded = JSON.stringify(draft);
+
+  const input = {
+    body:
+      fault === "ask-duplicate-key"
+        ? encoded.replace('"from":"desk"', '"from":"desk","from":"desk"')
+        : encoded,
+    id: askId,
+    receivedAt,
+    recipient: fault === "ask-recipient" ? otherDid : phoneDid,
+    sender: fault === "ask-sender" ? otherDid : desk.document.id,
+    signer: fault === "ask-signature" ? other.key : desk.key,
+  };
+
+  if (fault === "ask-reply-to") {
+    Object.assign(input, {
+      replyTo: { id: "3aaaaaaaaaaac", sender: phoneDid },
+    });
+  }
+
+  return input;
+};
+
+const replyFixture = (
+  body: string,
+  desk: Signer,
+  phone: Signer,
+  other: Signer,
+  fault?: Fault
+): EnvelopeInput => {
+  let receivedAt = now + 2;
+
+  if (fault === "expired") {
+    receivedAt = now + approvalMillis;
+  } else if (fault === "reply-before-ask") {
+    receivedAt = now;
+  } else if (fault === "expired-from-admission") {
+    receivedAt = now + approvalMillis - 1;
+  }
+
+  const input = {
+    body,
+    id: replyId,
+    receivedAt,
+    recipient: fault === "reply-recipient" ? otherDid : desk.document.id,
+    sender: fault === "sender" ? otherDid : phoneDid,
+    signer: fault === "sender" || fault === "signature" ? other.key : phone.key,
+  };
+
+  if (fault !== "reply-to-missing") {
+    Object.assign(input, {
+      replyTo: {
+        id: fault === "reply-to" ? "3aaaaaaaaaaac" : askId,
+        sender: fault === "reply-to-sender" ? otherDid : desk.document.id,
+      },
+    });
+  }
+
+  return input;
+};
+
 const specimen = Effect.fn("Test.syntheticCountersign")(function* specimen(
   message: Inbound,
-  fault?: Fault
+  fault?: Fault,
+  rawReply?: string,
+  skew?: number
 ) {
   const [desk, phone, other] = yield* Effect.all([
     generate(deskDid),
@@ -170,57 +417,53 @@ const specimen = Effect.fn("Test.syntheticCountersign")(function* specimen(
   ]);
 
   const challenge = yield* makeChallenge(message, action, now);
+  const deskFixture = fault === "shared-did" ? phone : desk;
 
-  const ask = yield* mail({
-    body: JSON.stringify({
-      body: askText(challenge),
-      from: "desk",
-      kind: "ask",
-      summary: action,
-    }),
-    id: askId,
-    receivedAt: fault === "ask-window" ? now - 1 : now + 1,
-    recipient: phoneDid,
-    sender: deskDid,
-    signer: desk.key,
-  });
+  const askInput = askFixture(
+    askText(challenge),
+    deskFixture,
+    other,
+    skew ?? 0,
+    fault
+  );
 
-  const reply = yield* mail({
-    body: JSON.stringify({
-      body: fault === "not-yes" ? "yes, but wait" : "yes",
-      from: "phone",
-      summary: "yes",
-    }),
-    id: replyId,
-    receivedAt: fault === "expired" ? now + approvalMillis : now + 2,
-    recipient: deskDid,
-    replyTo: {
-      id: fault === "reply-to" ? "3aaaaaaaaaaac" : askId,
-      sender: deskDid,
-    },
-    sender: fault === "sender" ? otherDid : phoneDid,
-    signer: fault === "sender" || fault === "signature" ? other.key : phone.key,
-  });
+  const replyInput = replyFixture(
+    rawReply ?? fixtureReply(fault),
+    deskFixture,
+    phone,
+    other,
+    fault
+  );
+
+  const [ask, reply] = yield* Effect.all([mail(askInput), mail(replyInput)]);
+
+  let registered = badDocument(phone.document, fault);
+  let pinned = pinDocument(registered, other.document, fault);
+
+  if (fault === "rotated-key") {
+    registered = {
+      ...phone.document,
+      verificationMethod: other.document.verificationMethod.map(
+        ({ publicKeyJwk }) => ({
+          controller: phoneDid,
+          id: `${phoneDid}#atproto`,
+          publicKeyJwk,
+        })
+      ),
+    };
+  } else if (fault === "wrong-phone-document") {
+    registered = { ...registered, id: otherDid };
+  } else if (fault === "wrong-pin-document") {
+    pinned = { ...pinned, id: otherDid };
+  }
 
   const authority: CountersignAuthority = {
-    desk: desk.document,
-    phone:
-      fault === "rotated-key"
-        ? {
-            ...phone.document,
-            verificationMethod: other.document.verificationMethod.map(
-              ({ publicKeyJwk }) => ({
-                controller: phoneDid,
-                id: `${phoneDid}#atproto`,
-                publicKeyJwk,
-              })
-            ),
-          }
-        : phone.document,
+    desk: deskFixture.document,
+    phone: registered,
     phoneDid: yield* Schema.decodeEffect(Defs.Aad.schema.fields.senderDid)(
       phoneDid
     ),
-    phonePin: phone.document,
+    phonePin: pinned,
   };
 
   const substitute = { ...challenge, action: "Send a different newsletter" };
@@ -247,16 +490,21 @@ const specimen = Effect.fn("Test.syntheticCountersign")(function* specimen(
     reply: fault === "admission" ? { ...reply, receivedAt: now + 3 } : reply,
   };
 
-  const readAdmission: ReadAdmission = ({ messageId }) => {
-    if (messageId === askId) {
-      return Effect.succeed(ask);
+  const admitted = new Map([
+    [askId, { admission: ask, ref: admittedUnder(askInput) }],
+    [replyId, { admission: reply, ref: admittedUnder(replyInput) }],
+  ]);
+
+  const readAdmission: ReadAdmission = (ref) => {
+    const entry = admitted.get(ref.messageId);
+
+    if (entry === undefined) {
+      return Effect.fail(new CountersignRefusal({ reason: "admission" }));
     }
 
-    if (messageId === replyId) {
-      return Effect.succeed(reply);
-    }
+    expect(ref).toEqual(entry.ref);
 
-    return Effect.fail(new CountersignRefusal({ reason: "admission" }));
+    return Effect.succeed(entry.admission);
   };
 
   return { authority, evidence, readAdmission };
@@ -271,7 +519,7 @@ it.effect.prop(
   [Arbitrary.schema(utf8Text)],
   ([text]) =>
     Effect.gen(function* rejectSpecimen() {
-      const message = messageOf(text);
+      const message = messageOf(`${text}\uFFFD`);
 
       for (const fault of faults.literals) {
         const { authority, evidence, readAdmission } = yield* specimen(
@@ -285,6 +533,12 @@ it.effect.prop(
           current = { ...message, text: `${message.text}\n` };
         } else if (fault === "message-id") {
           current = { ...message, id: "another-message" };
+        } else if (fault === "thread") {
+          current = { ...message, threadId: "another-thread" };
+        } else if (fault === "surrogate") {
+          current = messageOf(`${text}\uD800`);
+        } else if (fault === "invalid-inbound") {
+          current = { ...message, runId: "invalid run id" };
         }
 
         const refused = yield* Effect.flip(
@@ -293,16 +547,82 @@ it.effect.prop(
 
         const reason: Partial<Record<Fault, string>> = {
           action: "ask",
+          "ask-duplicate-key": "ask",
+          "ask-extra": "ask",
+          "ask-kind": "ask",
+          "ask-recipient": "ask",
+          "ask-reply-to": "ask",
+          "ask-sender": "ask",
+          "ask-signature": "signature",
+          "ask-summary": "ask",
           "ask-window": "expired",
+          "duplicate-method": "authority",
+          "expired-from-admission": "expired",
+          "invalid-inbound": "message",
+          "key-id-namespace": "authority",
           "message-id": "message",
+          "multiple-authentication": "authority",
+          "pin-key-id": "authority",
+          "pin-key-x": "authority",
+          "pin-key-y": "authority",
+          "reply-before-ask": "expired",
+          "reply-duplicate-key": "not-yes",
+          "reply-extra": "not-yes",
+          "reply-kind-ask": "not-yes",
+          "reply-kind-data": "not-yes",
+          "reply-recipient": "sender",
+          "reply-summary": "not-yes",
+          "reply-to-missing": "reply-to",
+          "reply-to-sender": "reply-to",
           "rotated-key": "authority",
+          "shared-did": "authority",
           "substitute-ask": "admission",
+          surrogate: "message",
+          thread: "message",
+          "wrong-controller": "authority",
+          "wrong-phone-document": "authority",
+          "wrong-pin-document": "authority",
         };
 
         expect(refused.reason, fault).toBe(reason[fault] ?? fault);
       }
     }),
-  { arbitrary: { runs: 10 } }
+  { arbitrary: { runs: 6 } }
+);
+
+it.effect.prop(
+  "explicit yes includes the unmodified phone's text and canonical JSON within bounded ask skew",
+  [Arbitrary.schema(utf8Text)],
+  ([text]) =>
+    Effect.gen(function* exactPhoneConsent() {
+      const message = messageOf(text);
+
+      const yes = [
+        "yes",
+        '{"body":"yes","from":"phone","summary":"yes"}',
+        '{"body":"yes","from":"phone","kind":"reply"}',
+        '{"body":"yes","from":"phone","kind":"message"}',
+      ];
+
+      for (const body of yes) {
+        const { authority, evidence, readAdmission } = yield* specimen(
+          message,
+          undefined,
+          body,
+          askClockSkewMillis + 1
+        );
+
+        const verified = yield* verifyCountersign(
+          message,
+          evidence,
+          authority,
+          readAdmission
+        );
+
+        expect(verified.countersign.replyId).toBe(replyId);
+      }
+    }),
+  { arbitrary: { runs: 6 } }
 );
 
 it.effect.prop(

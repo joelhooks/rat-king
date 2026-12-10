@@ -9,6 +9,14 @@ A T3 `user` label proves nothing about the sender. A holder of a T3 operate toke
 - Verify both envelope signatures, the exact reply reference and recipient, and the explicit `yes` in the signed reply body. The ask shows the action first, with the T3 message and thread IDs, hash of the exact UTF-8 text and a 15-minute deadline. The mailbox must have admitted the reply before that deadline. Approval covers only the displayed action, not any other statement in the T3 turn.
 - The ledger binds the result to the acknowledged Pi entry and consumes the reply once in the same transaction. Its stored evidence is not approval on its own. A consumer must re-verify the evidence and honor the original one-use fence. It must never trust a bare `verified` flag.
 
+## What the phone shows and signs
+
+The ask has exactly `body`, `from`, `kind: "ask"` and `summary` in canonical JSON. `summary` is the action; the first line of `body` repeats it. Unknown fields and noncanonical JSON, including repeated keys, refuse. This keeps the ask on the plain message path: `apps/ios/Sources/App/InboxStore.swift:37–39` and `apps/ios/Sources/Protocol/DeskRecord.swift:17–19` select a record only with its discriminator. Without one, `apps/ios/Sources/App/Conversations.swift:76–86` and `apps/ios/Sources/App/InboxThreads.swift:121–136` use `MessageText` for the body and summary (`apps/ios/Sources/Protocol/Traffic.swift:9–17`). The folded preview may truncate; `apps/ios/Sources/App/MessageFold.swift:22–33,101–117` renders the full body when expanded. Read the full action before replying. The signature does not prove someone expanded or read the message.
+
+For a typed `yes` with no custom summary, the app emits sorted `{"body":"yes","from":"<name>","summary":"yes"}`, or raw `yes` if no name can be rendered (`apps/ios/Sources/Protocol/Traffic.swift:23–47`). `apps/ios/Sources/App/InboxStore.swift:570–576,598–603` puts `replyTo` in the signed payload. The verifier accepts those forms and canonical JSON with a missing summary or an explicit `reply` or `message` kind. Any summary present must be exactly `yes`. Neither a summary alone nor other text or fields can approve.
+
+The server admission clock may precede the desk clock by up to five seconds. The reply must still arrive no earlier than the admitted ask and strictly before 15 minutes from the earlier of ask admission and desk issuance. The tolerance never extends the deadline.
+
 ## What this does not cover
 
 An unlocked or compromised phone, a compromised mailbox or operator allowed to register a new phone document, and a party who can replace the trusted verifier, its configuration or its replay ledger. If the threat includes arbitrary code execution as the OS user who owns those files, move verification and replay state out of that user's custody. File permissions and in-process crypto do not defend against the owning user.

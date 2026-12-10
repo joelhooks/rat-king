@@ -5,14 +5,16 @@ import {
   Document,
   staticResolver,
 } from "@rat-king/mailbox-client/auth";
-import { PayloadJson } from "@rat-king/mailbox-client/payload";
-import { DateTime, Effect, Option, Schema } from "effect";
+import { DateTime, Effect, Schema } from "effect";
 
-import { Id } from "./contract.ts";
+import { explicitYes, matchesAsk } from "./consent-payload.ts";
+import { Id, InboundSchema } from "./contract.ts";
 import type { Inbound } from "./contract.ts";
-import { hashMessage } from "./host.ts";
+import { hashMessage, matchesMessageHash } from "./host.ts";
 
 export const approvalMillis = 15 * 60 * 1000;
+
+export const askClockSkewMillis = 5000;
 
 const Timestamp = Schema.Int.check(
   Schema.isBetween({
@@ -24,7 +26,7 @@ const Timestamp = Schema.Int.check(
 export const ApprovalAction = Schema.String.check(
   Schema.isMinLength(1),
   Schema.isMaxLength(280),
-  Schema.isPattern(/^(?!\s)(?!.*[\p{Cc}\p{Cf}\u2028\u2029]).*\S$/u)
+  Schema.isPattern(/^(?!\s)(?!.*[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]).*\S$/u)
 );
 
 const ChallengeSchema = Schema.Struct({
@@ -101,10 +103,14 @@ export const bindsMessage = (challenge: Challenge, message: Inbound): boolean =>
   challenge.messageId === message.id &&
   challenge.threadId === message.threadId &&
   validUtf8(message.text) &&
-  challenge.sha256 === hashMessage(message.text);
+  matchesMessageHash(message.text, challenge.sha256);
 
 export const makeChallenge = Effect.fn("T3Door.makeChallenge")(
-  function* makeChallenge(message: Inbound, action: string, issuedAt: number) {
+  function* makeChallenge(input: Inbound, action: string, issuedAt: number) {
+    const message = yield* Schema.decodeEffect(InboundSchema)(input).pipe(
+      Effect.mapError(() => refused("message"))
+    );
+
     if (!validUtf8(message.text)) {
       return yield* refused("message");
     }
@@ -158,7 +164,7 @@ const signedBody = Effect.fn("T3Door.signedBody")(function* signedBody(
   return { replyTo: payload.replyTo, text };
 });
 
-const pinnedSigningKey = (document: typeof Document.Type) => {
+const pinnedSigningKey = (document: typeof Document.Type, phoneDid: string) => {
   const [id] = document.authentication;
 
   const methods = document.verificationMethod.filter(
@@ -167,31 +173,39 @@ const pinnedSigningKey = (document: typeof Document.Type) => {
 
   const method = methods.length === 1 ? methods[0] : undefined;
 
-  return document.authentication.length === 1 &&
-    id?.startsWith(`${document.id}#`) === true &&
-    method?.controller === document.id
-    ? JSON.stringify(method)
+  return document.id === phoneDid &&
+    document.authentication.length === 1 &&
+    id?.startsWith(`${phoneDid}#`) === true &&
+    method?.controller === phoneDid
+    ? method
     : undefined;
 };
 
-const decodeMail = Schema.decodeUnknownOption(PayloadJson);
+const sameSigningKey = (
+  registered: typeof Document.Type,
+  pinned: typeof Document.Type,
+  phoneDid: string
+): boolean => {
+  const a = pinnedSigningKey(registered, phoneDid);
+  const b = pinnedSigningKey(pinned, phoneDid);
 
-const explicitYes = (text: string): boolean =>
-  text === "yes" ||
-  Option.exists(
-    decodeMail(text),
-    ({ body, kind }) =>
-      body === "yes" &&
-      (kind === undefined || kind === "reply" || kind === "message")
+  return (
+    a !== undefined &&
+    b !== undefined &&
+    a.id === b.id &&
+    a.publicKeyJwk.x === b.publicKeyJwk.x &&
+    a.publicKeyJwk.y === b.publicKeyJwk.y
   );
+};
 
 const liveWindow = (evidence: CountersignEvidence): boolean => {
   const { ask, challenge, reply } = evidence;
 
   return (
-    challenge.issuedAt <= ask.receivedAt &&
+    challenge.issuedAt - askClockSkewMillis <= ask.receivedAt &&
     ask.receivedAt <= reply.receivedAt &&
-    reply.receivedAt < challenge.issuedAt + approvalMillis
+    reply.receivedAt <
+      Math.min(challenge.issuedAt, ask.receivedAt) + approvalMillis
   );
 };
 
@@ -203,13 +217,7 @@ const verifyAsk = Effect.fn("T3Door.verifyAsk")(function* verifyAsk(
 
   const matches =
     replyTo === undefined &&
-    Option.exists(
-      decodeMail(text),
-      (mail) =>
-        mail.kind === "ask" &&
-        mail.summary === challenge.action &&
-        mail.body === askText(challenge)
-    );
+    matchesAsk(text, askText(challenge), challenge.action);
 
   return yield* matches ? Effect.void : refused("ask");
 });
@@ -231,7 +239,7 @@ const readback = Effect.fn("T3Door.verifyAdmission")(function* readback(
 
 export const verifyCountersign = Effect.fn("T3Door.verifyCountersign")(
   function* verifyCountersign(
-    message: Inbound,
+    input: Inbound,
     raw: CountersignEvidence,
     authority: CountersignAuthority,
     readAdmission: ReadAdmission
@@ -244,17 +252,13 @@ export const verifyCountersign = Effect.fn("T3Door.verifyCountersign")(
       CountersignAuthoritySchema
     )(authority).pipe(Effect.mapError(() => refused("authority")));
 
-    const key = pinnedSigningKey(phone);
-
-    if (
-      phone.id !== phoneDid ||
-      phonePin.id !== phoneDid ||
-      desk.id === phoneDid ||
-      key === undefined ||
-      key !== pinnedSigningKey(phonePin)
-    ) {
+    if (desk.id === phoneDid || !sameSigningKey(phone, phonePin, phoneDid)) {
       return yield* refused("authority");
     }
+
+    const message = yield* Schema.decodeEffect(InboundSchema)(input).pipe(
+      Effect.mapError(() => refused("message"))
+    );
 
     if (!bindsMessage(evidence.challenge, message)) {
       return yield* refused("message");
