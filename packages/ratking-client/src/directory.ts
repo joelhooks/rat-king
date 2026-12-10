@@ -1,6 +1,6 @@
 /* oxlint-disable eslint/max-classes-per-file -- Effect service and Schema contracts share their owning port. */
-import { Document, Documents } from "@rat-king/mailbox-client";
-import type { PeerDocument } from "@rat-king/mailbox-client";
+import { Document, Documents } from "@rat-king/mailbox-client/auth";
+import type { PeerDocument } from "@rat-king/mailbox-client/sender";
 import {
   Clock,
   Context,

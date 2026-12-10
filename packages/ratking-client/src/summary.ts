@@ -1,4 +1,7 @@
-import { SUMMARY_MAX, SUMMARY_WIRE_MAX } from "./payload.ts";
+import {
+  SUMMARY_MAX,
+  SUMMARY_WIRE_MAX,
+} from "@rat-king/mailbox-client/payload";
 
 const WORD_WINDOW = 40;
 

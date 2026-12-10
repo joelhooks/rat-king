@@ -1,8 +1,8 @@
 /* oxlint-disable typescript/promise-function-async -- Private WebCrypto generation stays on this host. */
 import { cryptoOperation } from "@rat-king/envelope/webcrypto";
-import { Identity, PrivateJwk } from "@rat-king/mailbox-client";
-import type { PeerDocument } from "@rat-king/mailbox-client";
+import { Identity, PrivateJwk } from "@rat-king/mailbox-client/identity";
 import type { RuntimeIdentity } from "@rat-king/mailbox-client/identity";
+import type { PeerDocument } from "@rat-king/mailbox-client/sender";
 import {
   Effect,
   FileSystem,

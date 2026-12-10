@@ -1,9 +1,18 @@
 import { Match, Option, Schema } from "effect";
 
-import type { KindValue } from "../../mailbox-client/src/payload.ts";
 import { decodeAgentGraphBody } from "./agentgraph.ts";
 import { attend, Reasons } from "./attend.ts";
 import type { Arrival, Reason } from "./attend.ts";
+import type { RecipientLevelValue } from "./send-types.ts";
+
+export {
+  RecipientLevel,
+  recipientLevels,
+  Recipients,
+  WakeLevel,
+} from "./send-types.ts";
+
+export type { RecipientLevelValue, WakeLevelValue } from "./send-types.ts";
 
 export interface AttentionTarget {
   readonly body?: string;
@@ -15,19 +24,6 @@ export const injects = (inbound: AttentionTarget, settled: boolean) =>
   (inbound.kind !== "data" ||
     (inbound.body !== undefined &&
       Option.isSome(decodeAgentGraphBody(inbound.body))));
-
-export const WakeLevel = Schema.Literals(["wake", "quiet"]);
-
-export type WakeLevelValue = typeof WakeLevel.Type;
-
-export const RecipientLevel = Schema.Struct({
-  level: WakeLevel,
-  name: Schema.String,
-});
-
-export type RecipientLevelValue = typeof RecipientLevel.Type;
-
-export const Recipients = Schema.Array(RecipientLevel);
 
 export const DeliveryReason = Schema.Struct({
   _tag: Schema.Literals(["intent", "lever", "judge", "joel", "delegated"]),
@@ -71,19 +67,6 @@ export const storedReason = (
     Match.when(Match.string, (): Reason | undefined => undefined),
     Match.orElse((value) => value)
   );
-
-export const recipientLevels = (
-  to: string,
-  cc: readonly string[],
-  kind: KindValue,
-  quiet?: boolean
-): readonly RecipientLevelValue[] => [
-  { level: quiet === true && kind !== "ask" ? "quiet" : "wake", name: to },
-  ...cc.map((name): RecipientLevelValue => ({
-    level: kind === "ask" ? "wake" : "quiet",
-    name,
-  })),
-];
 
 const levelText = (recipient: RecipientLevelValue, index: number) => {
   if (index === 0) {

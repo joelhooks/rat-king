@@ -44,6 +44,7 @@ import type { RuntimeIdentity } from "./identity.ts";
 import { PayloadJson } from "./payload.ts";
 import { lookupPresence, readerCannotRender } from "./record-visibility.ts";
 import type { RetryObserver } from "./retry-metrics.ts";
+import type { LeaseFence, SendOptions } from "./sender.ts";
 import { randomTid } from "./tid.ts";
 import { transportLayer } from "./transport.ts";
 import { watch } from "./watch.ts";
@@ -117,11 +118,7 @@ export interface ClientConfig {
   readonly documents: readonly Defs.DidDocumentValue[];
 }
 
-export interface LeaseFence {
-  readonly did: string;
-  readonly leaseId: string;
-  readonly generation: number;
-}
+export type { LeaseFence, SendOptions } from "./sender.ts";
 
 export const POLL_MAX_PAGES = 10;
 
@@ -149,18 +146,6 @@ export interface OpenedMessage {
     readonly messageId: string;
     readonly recipientDid: string;
   };
-}
-
-export interface SendOptions {
-  readonly critical?: boolean;
-  readonly woke?: boolean;
-  readonly wakeReason?: Send.InputValue["wakeReason"];
-  readonly recordType?: string;
-  readonly replyTo?: Defs.MessageRefValue;
-  readonly expiresAt?: string;
-  readonly fence?: LeaseFence;
-  readonly urgent?: true;
-  readonly encrypt?: boolean;
 }
 
 const decodeBody = (body: Uint8Array) =>

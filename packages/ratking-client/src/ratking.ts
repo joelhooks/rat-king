@@ -31,6 +31,7 @@ import type {
 } from "@rat-king/mailbox-client";
 import * as Deadline from "@rat-king/mailbox-client/deadline";
 import type { RuntimeIdentity } from "@rat-king/mailbox-client/identity";
+import { prepareSender } from "@rat-king/mailbox-client/sender";
 import {
   Cause,
   Clock,
@@ -66,11 +67,10 @@ import type {
   AttentionChange,
   AttentionValue,
 } from "./attention.ts";
-import { AskAimedAtCc, ccLint, ccRefusal, fyiHint } from "./cc-lint.ts";
+import { ccLint, ccRefusal, fyiHint } from "./cc-lint.ts";
 import { CommandIssuer, ServiceIssuer, Settings } from "./config.ts";
 import type { ThreadRoutingValue } from "./config.ts";
 import { injects, recipientLevels } from "./delivery.ts";
-import type { RecipientLevelValue } from "./delivery.ts";
 import { digestFor } from "./digest.ts";
 import { projectLocalNames } from "./directory-list.ts";
 import { closestName, matchesName } from "./directory-view.ts";
@@ -167,13 +167,21 @@ import { awaitRestartGate } from "./restart-gate.ts";
 import { countRetry, emptyRetries } from "./retry-counters.ts";
 import { listRoles, resolveRecipient } from "./roles.ts";
 import type { RoleEntry, Route } from "./roles.ts";
-import {
-  guardOutbound,
-  OVERRIDE_NEEDS_ENCRYPT,
-  secretRefusal,
-  SecretFound,
-} from "./secret-guard.ts";
 import { locateIdentitySecret, SecretStore } from "./secrets.ts";
+import {
+  ADMISSION_TRIES,
+  AdmissionBackoff,
+  guardSecret,
+  NotDelivered,
+} from "./send-types.ts";
+import type {
+  Admitted,
+  Attached,
+  Delivered,
+  Located,
+  NotDeliveredCode,
+  RecipientWarnings,
+} from "./send-types.ts";
 import {
   deskOnRecord,
   enrolAndMint,
@@ -198,122 +206,24 @@ import {
 } from "./threads.ts";
 import type { Received, Reply } from "./threads.ts";
 
-export const NotDeliveredCode = Schema.Literals([
-  "NotConfigured",
-  "NoIdentity",
-  "UnknownName",
-  "Self",
-  "NotAttempted",
-  "Rejected",
-  "Uncertain",
-  "Refused",
-  "Partial",
-  "Retired",
-  "RoleUnresolved",
-  "ReaderCannotRender",
-  "AskAimedAtCc",
-  "SecretInMessage",
-  "SecretOverrideUnsealed",
-  "T3Undeliverable",
-  "T3LookupUnavailable",
-  "T3LookupRefused",
-  "T3SeatUnreadable",
-]);
+export {
+  ADMISSION_TRIES,
+  AdmissionBackoff,
+  admissionBackoff,
+  guardSecret,
+  NotDelivered,
+  NotDeliveredCode,
+  RECORD_UNSCANNABLE,
+  recipientWarningLines,
+  recordJson,
+} from "./send-types.ts";
 
-export class NotDelivered extends Schema.TaggedError<NotDelivered>()(
-  "NotDelivered",
-  {
-    addressed: Schema.optionalKey(AskAimedAtCc),
-    code: NotDeliveredCode,
-    desk: Schema.optionalKey(Schema.String),
-    reason: Schema.String,
-    secret: Schema.optionalKey(SecretFound),
-  }
-) {}
-
-export interface SecretGuarded {
-  readonly allowSecret?: boolean | undefined;
-  readonly encrypt?: boolean | undefined;
-  readonly summary?: string | undefined;
-}
-
-export const RECORD_UNSCANNABLE =
-  "The record does not convert to JSON, so it cannot be checked for credentials; nothing was sent";
-
-export const recordJson = (record: LexiconRecordValue) =>
-  Effect.try({
-    catch: () =>
-      new NotDelivered({ code: "NotAttempted", reason: RECORD_UNSCANNABLE }),
-    try: () => JSON.stringify(record),
-  }).pipe(
-    Effect.flatMap((text) =>
-      Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Json))(
-        text ?? ""
-      ).pipe(
-        Effect.mapError(
-          () =>
-            new NotDelivered({
-              code: "NotAttempted",
-              reason: RECORD_UNSCANNABLE,
-            })
-        )
-      )
-    )
-  );
-
-export const guardSecret = Effect.fn("RatKing.guardSecret")(
-  function* guardSecret(
-    action: "ask" | "reply" | "send",
-    to: string,
-    body: string | LexiconRecordValue,
-    options: SecretGuarded | undefined
-  ) {
-    const text = Option.liftPredicate(body, Schema.is(Schema.String));
-
-    const outcome = guardOutbound({
-      allowSecret: options?.allowSecret,
-      body: Option.getOrUndefined(text),
-      encrypt: options?.encrypt,
-      record: Schema.is(Schema.String)(body)
-        ? undefined
-        : yield* recordJson(body),
-      summary: options?.summary,
-    });
-
-    return yield* Match.value(outcome).pipe(
-      Match.tag("Clean", () => Effect.void),
-      Match.tag("OverrideNeedsEncrypt", () =>
-        Effect.fail(
-          new NotDelivered({
-            code: "SecretOverrideUnsealed",
-            reason: OVERRIDE_NEEDS_ENCRYPT,
-          })
-        )
-      ),
-      Match.tag("Refused", ({ found }) =>
-        Effect.fail(
-          new NotDelivered({
-            code: "SecretInMessage",
-            reason: secretRefusal(found),
-            secret: found,
-          })
-        )
-      ),
-      Match.tag("Overridden", ({ found }) =>
-        Effect.logWarning("Rat King secret override used").pipe(
-          Effect.annotateLogs({
-            action,
-            attachment: found.attachment ?? "",
-            field: found.field,
-            kind: found.kind,
-            to,
-          })
-        )
-      ),
-      Match.exhaustive
-    );
-  }
-);
+export type {
+  Attached,
+  Delivered,
+  Located,
+  SecretGuarded,
+} from "./send-types.ts";
 
 export class AskFailed extends Schema.TaggedError<AskFailed>()("AskFailed", {
   code: Schema.Literals([
@@ -358,16 +268,6 @@ export class LeaseHeld extends Schema.TaggedError<LeaseHeld>()("LeaseHeld", {
   name: Schema.String,
   reason: Schema.String,
 }) {}
-
-export interface Attached {
-  readonly did: string;
-  readonly name: string;
-  readonly secret: string;
-}
-
-export interface Located extends Attached {
-  readonly held: boolean;
-}
 
 export interface LeaseHolder {
   readonly expiresAt: string;
@@ -473,31 +373,11 @@ export class ReaderControl extends Context.Service<
   { readonly claim: Effect.Effect<ClaimOutcome> }
 >()("ratking/ReaderControl") {}
 
-export const ADMISSION_TRIES = 10;
-
-export const admissionBackoff = (count: number) =>
-  Duration.seconds(Math.min(2 ** (count - 1), 15));
-
-export const AdmissionBackoff = Context.Reference<
-  (count: number) => Duration.Duration
->("RatKing.AdmissionBackoff", {
-  defaultValue: () => admissionBackoff,
-});
-
 export interface Self {
   readonly name: string;
   readonly did: string;
   readonly identity: RuntimeIdentity;
   readonly label?: () => Option.Option<string>;
-}
-
-interface Admitted {
-  readonly delegated?: Defs.DelegationReceiptValue;
-  readonly id: string;
-  readonly seq: number;
-  readonly to: string;
-  readonly did: string;
-  readonly resolvedTo?: string;
 }
 
 type Target = Omit<Resolved, "document"> & {
@@ -541,29 +421,6 @@ const admissionOf = (
 export interface HandledAck {
   readonly acked: true;
   readonly id: string;
-}
-
-interface RecipientWarnings {
-  readonly directoryUnchecked?: true;
-  readonly droppedCc?: readonly string[];
-}
-
-export const recipientWarningLines = ({
-  directoryUnchecked,
-  droppedCc = [],
-}: RecipientWarnings) => [
-  ...(droppedCc.length > 0 ? [`CC skipped: ${droppedCc.join(", ")}`] : []),
-  ...(directoryUnchecked === true
-    ? [
-        "Recipient directory check unavailable; continued with existing routing and keys where possible",
-      ]
-    : []),
-];
-
-export interface Delivered extends Admitted, RecipientWarnings {
-  readonly hint?: string;
-  readonly presence?: string;
-  readonly recipients?: readonly RecipientLevelValue[];
 }
 
 interface FrontLoops {
@@ -968,6 +825,56 @@ const lookupCause = (failure: { readonly _tag: string }) =>
     ? `${reasonOf(failure)} (HTTP ${failure.status})`
     : reasonOf(failure);
 
+const refused = (code: typeof NotDeliveredCode.Type) => (reason: string) =>
+  new NotDelivered({ code, reason });
+
+const t3Refusal = (row: string, standing: Standing) => {
+  const failure = refused("T3Undeliverable")(
+    undeliverableReason(row, standing)
+  );
+
+  return Option.match(deskOnRecord(standing), {
+    onNone: () => failure,
+    onSome: (desk) =>
+      new NotDelivered({ code: failure.code, desk, reason: failure.reason }),
+  });
+};
+
+const lookupFault = (
+  row: string,
+  found: Standing,
+  failure: { readonly _tag: string },
+  now: number
+) => {
+  if (absent(failure) && stillMinting(found, now)) {
+    return refused("T3LookupUnavailable")(
+      `${row} was enrolled under 2 minutes ago and is still minting; nothing was sent`
+    );
+  }
+
+  if (absent(failure)) {
+    return t3Refusal(row, found);
+  }
+
+  return transient(failure)
+    ? refused("T3LookupUnavailable")(
+        `Could not check whether ${row} exists: ${lookupCause(failure)}; nothing was sent`
+      )
+    : refused("T3LookupRefused")(
+        `The lookup of ${row} failed: ${lookupCause(failure)}; nothing was sent`
+      );
+};
+
+const unreachable = (error: { readonly _tag: string }) =>
+  refused("Uncertain")(`Mailbox unreachable: ${reasonOf(error)}`);
+
+const optionalCopy = (skip: boolean, name: string, failure: NotDelivered) =>
+  skip
+    ? Effect.logWarning("T3 copy skipped: recipient could not be resolved", {
+        name,
+      }).pipe(Effect.as(Option.none<Target>()))
+    : Effect.fail(failure);
+
 export const makeRatKing = Effect.gen(function* makeRatKing() {
   const settings = yield* Settings;
   const lifetime = yield* Effect.scope;
@@ -978,9 +885,6 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
   const peerDocuments = peerCache(http);
   const store = yield* SecretStore;
   const issuer = yield* Issuer;
-
-  const refused = (code: typeof NotDeliveredCode.Type) => (reason: string) =>
-    new NotDelivered({ code, reason });
 
   const threadMemory = yield* Threads;
 
@@ -2368,7 +2272,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     }
 
     const document = yield* Effect.gen(function* fetchDocument() {
-      const client = yield* prepare({
+      const client = yield* prepareSender({
         endpoint: settings.endpoint,
         own: yield* ownIdentity(identity),
         peers: [],
@@ -2491,43 +2395,6 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     };
   };
 
-  const t3Refusal = (row: string, standing: Standing) => {
-    const failure = refused("T3Undeliverable")(
-      undeliverableReason(row, standing)
-    );
-
-    return Option.match(deskOnRecord(standing), {
-      onNone: () => failure,
-      onSome: (desk) =>
-        new NotDelivered({ code: failure.code, desk, reason: failure.reason }),
-    });
-  };
-
-  const lookupFault = (
-    row: string,
-    found: Standing,
-    failure: { readonly _tag: string },
-    now: number
-  ) => {
-    if (absent(failure) && stillMinting(found, now)) {
-      return refused("T3LookupUnavailable")(
-        `${row} was enrolled under 2 minutes ago and is still minting; nothing was sent`
-      );
-    }
-
-    if (absent(failure)) {
-      return t3Refusal(row, found);
-    }
-
-    return transient(failure)
-      ? refused("T3LookupUnavailable")(
-          `Could not check whether ${row} exists: ${lookupCause(failure)}; nothing was sent`
-        )
-      : refused("T3LookupRefused")(
-          `The lookup of ${row} failed: ${lookupCause(failure)}; nothing was sent`
-        );
-  };
-
   const resolveRow = Effect.fn("RatKing.resolveRow")(function* resolveRow(
     identity: RuntimeIdentity,
     row: string,
@@ -2611,13 +2478,6 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
     return { did, name: row };
   });
-
-  const optionalCopy = (skip: boolean, name: string, failure: NotDelivered) =>
-    skip
-      ? Effect.logWarning("T3 copy skipped: recipient could not be resolved", {
-          name,
-        }).pipe(Effect.as(Option.none<Target>()))
-      : Effect.fail(failure);
 
   const resolveTarget = Effect.fn("RatKing.resolveTarget")(
     function* resolveTarget(
@@ -2889,7 +2749,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     );
 
     const checkT3Relays = Effect.fn("RatKing.checkT3Relays")(
-      function* checkT3Relays(client: Prepared) {
+      function* checkT3Relays(client: Pick<Prepared, "presence">) {
         const deliverable: Target[] = [];
 
         for (const target of targets) {
@@ -2994,7 +2854,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     };
 
     return yield* Effect.gen(function* sealAndSend() {
-      const client = yield* prepare({
+      const client = yield* prepareSender({
         endpoint: settings.endpoint,
         own: yield* ownIdentity(own.identity),
         peers: targets.flatMap((target) =>
@@ -3837,9 +3697,6 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
   };
 
   type Prepared = Effect.Success<ReturnType<typeof prepare>>;
-
-  const unreachable = (error: { readonly _tag: string }) =>
-    refused("Uncertain")(`Mailbox unreachable: ${reasonOf(error)}`);
 
   const withClient = <A, E>(
     own: Self,
