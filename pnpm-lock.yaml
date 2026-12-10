@@ -664,6 +664,15 @@ importers:
 
   packages/pi-t3-door:
     dependencies:
+      '@rat-king/envelope':
+        specifier: workspace:*
+        version: link:../envelope
+      '@rat-king/lexicon':
+        specifier: workspace:*
+        version: link:../lexicon
+      '@rat-king/mailbox-client':
+        specifier: workspace:*
+        version: link:../mailbox-client
       effect:
         specifier: 4.1.4
         version: 4.1.4

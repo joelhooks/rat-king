@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Pi dispatch identity and Unix descriptor operations need their native adapters.
 import { AsyncLocalStorage } from "node:async_hooks";
-import { randomUUID } from "node:crypto";
+import { hash, randomUUID } from "node:crypto";
 import {
   chmodSync,
   closeSync,
@@ -23,6 +23,8 @@ import { DateTime, Effect } from "effect";
 export const invocationScope = <A>() => new AsyncLocalStorage<A>();
 
 export { randomUUID as dispatchTicket } from "node:crypto";
+
+export const hashMessage = (text: string): string => hash("sha256", text);
 
 const privateFile = (filename: string, flags: number): number => {
   if (!path.isAbsolute(filename)) {

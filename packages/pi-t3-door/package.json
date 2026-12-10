@@ -11,6 +11,9 @@
     "./watchdog": "./src/watchdog.ts"
   },
   "dependencies": {
+    "@rat-king/envelope": "workspace:*",
+    "@rat-king/lexicon": "workspace:*",
+    "@rat-king/mailbox-client": "workspace:*",
     "effect": "4.1.4",
     "xstate": "6.0.0-beta.10"
   },
