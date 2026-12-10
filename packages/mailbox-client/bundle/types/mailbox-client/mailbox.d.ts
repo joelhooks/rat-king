@@ -13,7 +13,6 @@ import { DidResolver } from "./auth.js";
 import { MailboxClientError } from "./error.js";
 import type { RuntimeIdentity } from "./identity.js";
 import type { RetryObserver } from "./retry-metrics.js";
-import type { LeaseFence, SendOptions } from "./sender.js";
 export { Identity, PrivateJwk, importSigning, importAgreement, } from "./identity.js";
 export type { IdentityValue } from "./identity.js";
 export { MailboxClientError } from "./error.js";
@@ -29,7 +28,11 @@ export interface ClientConfig {
     readonly identity: RuntimeIdentity;
     readonly documents: readonly Defs.DidDocumentValue[];
 }
-export type { LeaseFence, SendOptions } from "./sender.js";
+export interface LeaseFence {
+    readonly did: string;
+    readonly leaseId: string;
+    readonly generation: number;
+}
 export declare const POLL_MAX_PAGES = 10;
 export interface Batch {
     readonly hasMore?: boolean;
@@ -54,6 +57,17 @@ export interface OpenedMessage {
         readonly messageId: string;
         readonly recipientDid: string;
     };
+}
+export interface SendOptions {
+    readonly critical?: boolean;
+    readonly woke?: boolean;
+    readonly wakeReason?: Send.InputValue["wakeReason"];
+    readonly recordType?: string;
+    readonly replyTo?: Defs.MessageRefValue;
+    readonly expiresAt?: string;
+    readonly fence?: LeaseFence;
+    readonly urgent?: true;
+    readonly encrypt?: boolean;
 }
 export interface FencedMessage {
     readonly message: Defs.MessageRefValue;

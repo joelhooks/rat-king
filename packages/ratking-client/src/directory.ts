@@ -1,6 +1,6 @@
 /* oxlint-disable eslint/max-classes-per-file -- Effect service and Schema contracts share their owning port. */
+import type { PeerDocument } from "@rat-king/mailbox-client";
 import { Document, Documents } from "@rat-king/mailbox-client/auth";
-import type { PeerDocument } from "@rat-king/mailbox-client/sender";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -233,6 +233,7 @@ export const directoryLayer = Layer.effect(
     ) {
       const name = canonicalName(settings.reserved, requested);
       const known = yield* entries;
+      const documents = yield* configured;
 
       const did = Option.orElse(reservedDid(name), () =>
         Option.fromNullishOr(known[name]?.did)
@@ -254,7 +255,7 @@ export const directoryLayer = Layer.effect(
       const document =
         known[name]?.did === did.value
           ? known[name]?.document
-          : (yield* configured).find((candidate) => candidate.id === did.value);
+          : documents.find((candidate) => candidate.id === did.value);
 
       if (document === undefined) {
         return yield* new UnknownName({

@@ -7,12 +7,10 @@
     ".": "./src/index.ts",
     "./auth": "./src/auth.ts",
     "./deadline": "./src/deadline.ts",
-    "./error": "./src/error.ts",
     "./health": "./src/health.ts",
     "./identity": "./src/identity.ts",
     "./owner-queue": "./src/owner-queue.ts",
     "./payload": "./src/payload.ts",
-    "./sender": "./src/sender.ts",
     "./transport": "./src/transport.ts"
   },
   "dependencies": {

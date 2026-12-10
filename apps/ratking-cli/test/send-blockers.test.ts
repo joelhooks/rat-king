@@ -7,15 +7,17 @@ import { it } from "@effect/vitest";
 import type * as Defs from "@rat-king/lexicon/defs";
 import * as Send from "@rat-king/lexicon/mailbox.send";
 import { importAgreement } from "@rat-king/mailbox-client";
+import { Directory } from "@rat-king/ratking-client/directory";
 import {
   didFor,
   provisionLabel,
   secretName,
 } from "@rat-king/ratking-client/name";
 import { PayloadJson } from "@rat-king/ratking-client/payload";
-import { Inbox } from "@rat-king/ratking-client/ratking";
+import { Inbox, RatKing } from "@rat-king/ratking-client/ratking";
 import {
   Arbitrary,
+  Deferred,
   Effect,
   FileSystem,
   Path,
@@ -24,6 +26,7 @@ import {
   Schema,
   Stream,
 } from "effect";
+import { HttpClient, HttpClientResponse } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { expect } from "vitest";
 
@@ -519,19 +522,17 @@ it.live.prop(
 );
 
 it.live.prop(
-  "ratking send admits the relay copy before exit and never fails primary delivery when relay rejects",
+  "attached send forks relay copy without blocking on a stalled relay and still admits the copy while alive",
   [
     Arbitrary.schema(Schema.Boolean),
-    Arbitrary.schema(Schema.Literals(["accept", "reject"])),
+    Arbitrary.schema(Schema.Literals(["accept", "stall"])),
   ],
   ([encrypt, relayOutcome]) =>
-    Effect.gen(function* relayCopyCli() {
+    Effect.gen(function* relayCopyBase() {
       const fs = yield* FileSystem.FileSystem;
 
-      const path = yield* Path.Path;
-
       const workspace = yield* fs.makeTempDirectoryScoped({
-        prefix: "ratking-relay-cli-",
+        prefix: "ratking-relay-base-",
       });
 
       const sender = yield* identity(didFor(DID_TEMPLATE, {}, "tester"));
@@ -546,139 +547,165 @@ it.live.prop(
 
       const relayDoc = yield* document(relayPeer);
 
-      const mailbox = yield* startLocalMailbox(
-        relayOutcome === "reject" ? { rejectRecipient: relayPeer.did } : {}
+      const relayArrived = yield* Deferred.make<Defs.EncryptedEnvelopeValue>();
+
+      const releaseStall = yield* Deferred.make<boolean>();
+
+      const sends: Defs.EncryptedEnvelopeValue[] = [];
+
+      const fakeHttp = HttpClient.make((request) =>
+        Effect.gen(function* respond() {
+          const url = new URL(request.url);
+
+          const nsid = url.pathname.slice("/xrpc/".length);
+
+          if (nsid === "sh.mschf.ratking.runtime.resolveLease") {
+            return HttpClientResponse.fromWeb(
+              request,
+              Response.json({ error: "LeaseNotFound" }, { status: 404 })
+            );
+          }
+
+          if (nsid === "sh.mschf.ratking.mailbox.send") {
+            const raw = Predicate.isTagged(request.body, "Uint8Array")
+              ? new TextDecoder().decode(request.body.body)
+              : "{}";
+
+            const input = yield* Schema.decodeUnknownEffect(
+              Schema.fromJsonString(Send.Input)
+            )(raw).pipe(Effect.orDie);
+
+            const isRelay = input.envelope.aad.recipientDid === relayPeer.did;
+
+            if (isRelay && relayOutcome === "stall") {
+              yield* Deferred.succeed(relayArrived, input.envelope);
+
+              yield* Deferred.await(releaseStall);
+            }
+
+            sends.push(input.envelope);
+
+            if (isRelay && relayOutcome === "accept") {
+              yield* Deferred.succeed(relayArrived, input.envelope);
+            }
+
+            return HttpClientResponse.fromWeb(
+              request,
+              Response.json({
+                receipt: {
+                  message: {
+                    messageId: input.envelope.aad.messageId,
+                    senderDid: input.envelope.aad.senderDid,
+                  },
+                  recipientDid: input.envelope.aad.recipientDid,
+                  seq: sends.length,
+                  state: "accepted",
+                },
+              })
+            );
+          }
+
+          return HttpClientResponse.fromWeb(
+            request,
+            Response.json({ error: "MailboxUnavailable" }, { status: 503 })
+          );
+        })
       );
 
-      const stateDir = path.join(workspace, "state");
-
-      const credsDir = path.join(workspace, "creds");
-
-      yield* fs.makeDirectory(stateDir, { mode: 0o700, recursive: true });
-
-      yield* fs.makeDirectory(credsDir, { mode: 0o700, recursive: true });
-
-      yield* fs.writeFileString(
-        path.join(credsDir, secretName("tester")),
-        JSON.stringify(sender),
-        { mode: 0o600 }
-      );
-
-      const directoryPath = path.join(stateDir, "directory.json");
-
-      yield* fs.writeFileString(
-        directoryPath,
-        JSON.stringify({
-          other: { did: relayPeer.did, document: relayDoc },
-          peer: { did: peer.did, document: peerDoc },
-          tester: { did: sender.did, document: senderDoc },
-        }),
-        { mode: 0o600 }
-      );
-
-      const configPath = path.join(workspace, "config.json");
-
-      yield* fs.writeFileString(
-        configPath,
-        JSON.stringify({
-          didTemplate: DID_TEMPLATE,
-          directory: directoryPath,
-          encrypt,
-          endpoint: mailbox.origin,
-          relay: {
+      const wiring = harness(workspace, fakeHttp, [], {
+        encrypt,
+        relays: [
+          {
             copyOutbound: true,
             fallbackMinutes: 5,
             mode: "front",
             name: "tester",
             to: "other",
           },
-          serviceDid: SERVICE,
-          state: stateDir,
-        }),
-        { mode: 0o600 }
-      );
-
-      const result = yield* spawnRatking(
-        [
-          "send",
-          "--as",
-          "tester",
-          "--to",
-          "peer",
-          "--body",
-          "cli relay message",
-          ...(encrypt ? ["--encrypt"] : []),
-          "--json",
         ],
-        {
-          CREDENTIALS_DIRECTORY: credsDir,
-          RATKING_CONFIG: configPath,
-          RAT_KING_SECRET_SOURCE: "systemd",
-        }
-      );
+        secrets: new Map([[secretName("tester"), JSON.stringify(sender)]]),
+      });
 
-      expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+      yield* Effect.gen(function* sendAndVerify() {
+        yield* Directory.use((directory) =>
+          Effect.all([
+            directory.record("tester", senderDoc),
+            directory.record("peer", peerDoc),
+            directory.record("other", relayDoc),
+          ])
+        );
 
-      const report = yield* Schema.decodeUnknownEffect(
-        Schema.fromJsonString(SentReport)
-      )(result.stdout.trim());
+        yield* Inbox.use((inbox) => inbox.attach("tester"));
 
-      expect(mailbox.attemptedRecipients).toContain(peer.did);
-
-      expect(mailbox.attemptedRecipients).toContain(relayPeer.did);
-
-      if (relayOutcome === "reject") {
-        expect(mailbox.sends).toHaveLength(1);
-
-        return;
-      }
-
-      expect(mailbox.sends).toHaveLength(2);
-
-      const relayEnvelope = mailbox.sends.find(
-        (candidate) => candidate.aad.recipientDid === relayPeer.did
-      );
-
-      expect(relayEnvelope).toBeDefined();
-
-      if (relayEnvelope === undefined) {
-        return;
-      }
-
-      const rawRelayText = encrypt
-        ? new TextDecoder().decode(
-            (yield* open({
-              envelope: relayEnvelope,
-              recipientDid: relayPeer.did,
-              recipientKey: yield* importAgreement(relayPeer),
-              recipientKeyId: `${relayPeer.did}#encryption`,
-              resolveSigningKey: () => importSigningKey(senderDoc),
-            })).body
-          )
-        : yield* plaintextBody(relayEnvelope);
-
-      const record = yield* Schema.decodeUnknownEffect(
-        Schema.fromJsonString(
-          Schema.Struct({
-            $type: Schema.Literal("sh.mschf.ratking.relay#outbound"),
-            body: Schema.String,
-            id: Schema.String,
-            to: Schema.String,
+        const delivered = yield* RatKing.use((ratking) =>
+          ratking.send("peer", "attached relay message", { encrypt })
+        ).pipe(
+          Effect.timeoutOrElse({
+            duration: "2 seconds",
+            orElse: () =>
+              Effect.fail(
+                new LocalMailboxError({
+                  reason: "Primary send blocked on relay copy",
+                })
+              ),
           })
-        )
-      )(rawRelayText);
+        );
 
-      expect(record.id).toBe(report.delivered.id);
+        const relayEnvelope = yield* Deferred.await(relayArrived).pipe(
+          Effect.timeoutOrElse({
+            duration: "5 seconds",
+            orElse: () =>
+              Effect.fail(
+                new LocalMailboxError({
+                  reason: "Relay copy was never dispatched",
+                })
+              ),
+          })
+        );
 
-      expect(record.to).toBe("peer");
+        if (relayOutcome === "stall") {
+          expect(sends).toHaveLength(1);
 
-      expect(record.body).toBe("cli relay message");
+          yield* Deferred.succeed(releaseStall, true);
+
+          return;
+        }
+
+        const rawRelayText = encrypt
+          ? new TextDecoder().decode(
+              (yield* open({
+                envelope: relayEnvelope,
+                recipientDid: relayPeer.did,
+                recipientKey: yield* importAgreement(relayPeer),
+                recipientKeyId: `${relayPeer.did}#encryption`,
+                resolveSigningKey: () => importSigningKey(senderDoc),
+              })).body
+            )
+          : yield* plaintextBody(relayEnvelope);
+
+        const record = yield* Schema.decodeUnknownEffect(
+          Schema.fromJsonString(
+            Schema.Struct({
+              $type: Schema.Literal("sh.mschf.ratking.relay#outbound"),
+              body: Schema.String,
+              id: Schema.String,
+              to: Schema.String,
+            })
+          )
+        )(rawRelayText);
+
+        expect(record.id).toBe(delivered.id);
+
+        expect(record.to).toBe("peer");
+
+        expect(record.body).toBe("attached relay message");
+      }).pipe(Effect.provide(wiring));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 6 }, timeout: 60_000 }
 );
 
 it.live.prop(
-  "recipient DID mismatch from resolveRecipient seals to the resolved DID instead of a stale directory entry",
+  "routing a recipient through resolveRecipient seals to the resolved target instead of a stale local entry",
   [Arbitrary.schema(Schema.Literals(["peer", "ops-role"]))],
   ([target]) =>
     Effect.gen(function* resolvedDidSealing() {
@@ -713,9 +740,9 @@ it.live.prop(
           target,
           {
             body: {
-              chain: target === "peer" ? ["peer"] : [target, "peer"],
+              chain: [target, "resolved-peer"],
               did: resolvedPeer.did,
-              name: "peer",
+              name: "resolved-peer",
             },
             status: 200,
           },
@@ -746,7 +773,7 @@ it.live.prop(
       yield* fs.writeFileString(
         directoryPath,
         JSON.stringify({
-          peer: { did: stalePeer.did, document: staleDoc },
+          [target]: { did: stalePeer.did, document: staleDoc },
           tester: { did: sender.did, document: senderDoc },
         }),
         { mode: 0o600 }
