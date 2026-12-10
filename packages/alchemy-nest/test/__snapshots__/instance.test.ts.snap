@@ -688,23 +688,30 @@ def grow(call=request):
         raise RuntimeError('unexpected volume grow response')
     return {'grew': count, 'before': before, 'after': diagnostic(call)}
 
+def warn_slot_floor(free, maximum, floor, suffix=''):
+    print(f'WARNING: storage free-volume slots {free} of {maximum} at or below {floor}; shortfall {floor + 1 - free}{suffix}', file=sys.stderr, flush=True)
+
 def main():
     if sys.argv[1:] not in (['retain'], ['diagnose'], ['grow']):
         raise RuntimeError('expected retain, diagnose or grow')
     if sys.argv[1] == 'grow':
         receipt = grow()
         print(json.dumps(receipt), flush=True)
-        free, floor = receipt['before']['freeVolumeSlots'], slot_floor(receipt['before']['maxVolumeSlots'])
+        free, maximum = receipt['before']['freeVolumeSlots'], receipt['before']['maxVolumeSlots']
+        floor = slot_floor(maximum)
         if free <= floor:
-            print('storage free-volume slots ' + str(free) + ' at or below ' + str(floor) + '; refusing to grow, shortfall ' + str(floor + 1 - free), file=sys.stderr, flush=True)
-            return 1
+            warn_slot_floor(free, maximum, floor, '; skipping growth')
         return 0
     if sys.argv[1] == 'retain':
         print(json.dumps({'deletedLogDays': retention(), 'retentionDays': DAYS}), flush=True)
     signal = diagnostic()
     print(json.dumps(signal), flush=True)
-    floor = slot_floor(signal['maxVolumeSlots'])
-    if signal['freeVolumeSlots'] <= floor:
+    free, maximum = signal['freeVolumeSlots'], signal['maxVolumeSlots']
+    floor = slot_floor(maximum)
+    if free <= floor:
+        if sys.argv[1] == 'retain':
+            warn_slot_floor(free, maximum, floor)
+            return 0
         print('storage free-volume slots at or below threshold ' + str(floor), file=sys.stderr, flush=True)
     elif not signal['defaultCollectionWritableVolumes']:
         print('no writable default-collection volume yet; will grow on first write', file=sys.stderr, flush=True)
@@ -1055,23 +1062,30 @@ def grow(call=request):
         raise RuntimeError('unexpected volume grow response')
     return {'grew': count, 'before': before, 'after': diagnostic(call)}
 
+def warn_slot_floor(free, maximum, floor, suffix=''):
+    print(f'WARNING: storage free-volume slots {free} of {maximum} at or below {floor}; shortfall {floor + 1 - free}{suffix}', file=sys.stderr, flush=True)
+
 def main():
     if sys.argv[1:] not in (['retain'], ['diagnose'], ['grow']):
         raise RuntimeError('expected retain, diagnose or grow')
     if sys.argv[1] == 'grow':
         receipt = grow()
         print(json.dumps(receipt), flush=True)
-        free, floor = receipt['before']['freeVolumeSlots'], slot_floor(receipt['before']['maxVolumeSlots'])
+        free, maximum = receipt['before']['freeVolumeSlots'], receipt['before']['maxVolumeSlots']
+        floor = slot_floor(maximum)
         if free <= floor:
-            print('storage free-volume slots ' + str(free) + ' at or below ' + str(floor) + '; refusing to grow, shortfall ' + str(floor + 1 - free), file=sys.stderr, flush=True)
-            return 1
+            warn_slot_floor(free, maximum, floor, '; skipping growth')
         return 0
     if sys.argv[1] == 'retain':
         print(json.dumps({'deletedLogDays': retention(), 'retentionDays': DAYS}), flush=True)
     signal = diagnostic()
     print(json.dumps(signal), flush=True)
-    floor = slot_floor(signal['maxVolumeSlots'])
-    if signal['freeVolumeSlots'] <= floor:
+    free, maximum = signal['freeVolumeSlots'], signal['maxVolumeSlots']
+    floor = slot_floor(maximum)
+    if free <= floor:
+        if sys.argv[1] == 'retain':
+            warn_slot_floor(free, maximum, floor)
+            return 0
         print('storage free-volume slots at or below threshold ' + str(floor), file=sys.stderr, flush=True)
     elif not signal['defaultCollectionWritableVolumes']:
         print('no writable default-collection volume yet; will grow on first write', file=sys.stderr, flush=True)

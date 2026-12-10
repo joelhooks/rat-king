@@ -268,8 +268,12 @@ it.effect(
         const { after, before, grew } = result.first;
 
         expect(grew).toBe(grows ? wanted : 0);
-        expect(result.code).toBe(!grows && free <= 64 ? 1 : 0);
-        expect(result.err.includes("shortfall")).toBe(!grows && free <= 64);
+        expect(result.code).toBe(0);
+        expect(result.err.trim()).toBe(
+          free <= 64
+            ? `WARNING: storage free-volume slots ${free} of 2048 at or below 64; shortfall ${65 - free}; skipping growth`
+            : ""
+        );
         expect(before?.defaultCollectionWritableVolumes).toBe(writable);
 
         if (grows) {
