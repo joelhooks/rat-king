@@ -1,0 +1,423 @@
+#!/usr/bin/env node
+import { createInterface } from "node:readline";
+
+import { Clock, Effect, Schema } from "effect";
+
+import { DoorFailure, localView, matchDispatch, outputs } from "./adapter.ts";
+import type { T3Adapter } from "./adapter.ts";
+import { ReplySchema, Request, SocketReply } from "./contract.ts";
+import type { DoorConfig, Inbound } from "./contract.ts";
+import { nativeSessionFile, readPrivate } from "./host.ts";
+import { loadConfig, openLedger } from "./ledger.ts";
+import type { Ledger } from "./ledger.ts";
+import { callDoor } from "./socket.ts";
+
+const model = {
+  contextWindow: 32_000,
+  id: "switchboard",
+  maxTokens: 4096,
+  name: "Switchboard",
+  provider: "t3-door",
+};
+
+const Command = Schema.Struct({
+  id: Schema.optionalKey(Schema.String),
+  images: Schema.optionalKey(Schema.Array(Schema.Unknown)),
+  message: Schema.optionalKey(Schema.String),
+  streamingBehavior: Schema.optionalKey(Schema.String),
+  type: Schema.String,
+});
+
+const decode = Schema.decodeUnknownSync(Schema.fromJsonString(Command));
+
+type RpcData = Schema.Json;
+
+type RpcFrame = { readonly type: string } & Readonly<
+  Record<string, RpcData | undefined>
+>;
+
+const emit = (message: RpcFrame): void => {
+  process.stdout.write(`${JSON.stringify(message)}\n`);
+};
+
+const assistant = (text: string): void => {
+  const message = {
+    content: [{ text, type: "text" }],
+    model: model.id,
+    provider: model.provider,
+    role: "assistant",
+    stopReason: "stop",
+    timestamp: Effect.runSync(Clock.currentTimeMillis),
+  };
+
+  emit({ message, type: "message_start" });
+  emit({
+    assistantMessageEvent: {
+      content: text,
+      contentIndex: 0,
+      partial: message,
+      type: "text_end",
+    },
+    message,
+    type: "message_update",
+  });
+  emit({ message, type: "message_end" });
+};
+
+interface Transport {
+  readonly config: DoorConfig;
+  readonly ledger: Ledger;
+  readonly adapter: T3Adapter;
+  readonly nativeFile: string;
+}
+
+interface ActiveRun {
+  readonly id: string;
+  readonly jobs: Inbound[];
+  aborted: boolean;
+}
+
+const checked = <A>(work: () => A) =>
+  Effect.try({
+    catch: (error) =>
+      Schema.is(DoorFailure)(error)
+        ? error
+        : new DoorFailure({
+            reason: "Switchboard bridge cannot read or update its local state",
+          }),
+    try: work,
+  });
+
+const inventory: ReadonlyMap<string, RpcData> = new Map<string, RpcData>([
+  ["get_available_models", { models: [model] }],
+  ["get_commands", { commands: [] }],
+  ["get_entries", { entries: [], leafId: null }],
+  ["get_messages", { messages: [] }],
+  ["get_session_stats", { tokens: { total: 0 } }],
+  ["set_session_name", {}],
+  ["set_thinking_level", {}],
+  ["set_model", model],
+]);
+
+const rpcSession = (
+  threadId: string | undefined,
+  configPath: string | undefined
+) => {
+  let transport: Transport | undefined;
+  let active: ActiveRun | undefined;
+
+  const pairedTransport = (): Transport => {
+    if (transport !== undefined) {
+      return transport;
+    }
+
+    if (configPath === undefined || threadId === undefined) {
+      throw new DoorFailure({
+        reason: "Switchboard Pi provider is not paired with a T3 thread",
+      });
+    }
+
+    const config = loadConfig(configPath);
+
+    if (threadId !== config.threadId) {
+      throw new DoorFailure({
+        reason: "Switchboard Pi provider refuses this thread",
+      });
+    }
+
+    const nativeFile = nativeSessionFile(config.stateDir);
+
+    const view = localView(config, () =>
+      readPrivate(config.readTokenFile).trim()
+    );
+
+    const ledger = openLedger(config);
+
+    transport = {
+      adapter: {
+        ...view,
+        postAssistantText: assistant,
+        postNotice: (item) => {
+          assistant(item.text);
+        },
+      },
+      config,
+      ledger,
+      nativeFile,
+    };
+
+    return transport;
+  };
+
+  const runBridge = (link: Transport, run: ActiveRun) =>
+    Effect.gen(function* deliverReplies() {
+      for (const job of run.jobs) {
+        if (run.aborted) {
+          return yield* Effect.void;
+        }
+
+        const response = yield* callDoor(
+          link.config.stateDir,
+          Request.cases.Result.make({ id: job.id })
+        );
+
+        if (!Schema.is(SocketReply.cases.Result)(response)) {
+          return yield* new DoorFailure({
+            reason:
+              "Switchboard bridge unavailable; the message is queued locally",
+          });
+        }
+
+        if (!Schema.is(ReplySchema.cases.Complete)(response.reply)) {
+          return yield* new DoorFailure({
+            reason:
+              "Switchboard delivery was interrupted; check the Pi session before retrying",
+          });
+        }
+
+        if (response.reply.text.length === 0) {
+          return yield* new DoorFailure({
+            reason:
+              "Switchboard completed the turn without an assistant text reply",
+          });
+        }
+
+        if (!run.aborted) {
+          link.adapter.postAssistantText(response.reply.text);
+        }
+      }
+
+      return yield* Effect.void;
+    }).pipe(
+      Effect.match({
+        onFailure: (error) => {
+          if (!run.aborted) {
+            emit({
+              message: {
+                content: [],
+                errorMessage: error.reason,
+                role: "assistant",
+                stopReason: "error",
+              },
+              type: "message_end",
+            });
+          }
+        },
+        onSuccess: (value) => value,
+      }),
+      Effect.ensuring(
+        Effect.sync(() => {
+          active = undefined;
+          emit({ messages: [], type: "agent_end" });
+          emit({ aborted: run.aborted, type: "agent_settled" });
+        })
+      )
+    );
+
+  const prompt = (command: typeof Command.Type, ok: (data: RpcData) => void) =>
+    Effect.gen(function* deliverPrompt() {
+      if (
+        command.message === undefined ||
+        (command.images?.length ?? 0) !== 0
+      ) {
+        return yield* new DoorFailure({
+          reason: "Switchboard accepts text prompts only",
+        });
+      }
+
+      if (
+        command.streamingBehavior === undefined &&
+        /^\/t3-service-tier(?:\s|$)/u.test(command.message)
+      ) {
+        ok({ disposition: "handled" });
+
+        return yield* Effect.void;
+      }
+
+      const link = yield* checked(pairedTransport);
+      const snapshot = yield* link.adapter.followMessages();
+
+      const inbound = yield* matchDispatch(link.adapter, snapshot, {
+        activeRunId: active?.id,
+        consumed: link.ledger.seen,
+        notBefore: link.config.notBefore,
+        rpcText: command.message,
+        threadId: link.config.threadId,
+      });
+
+      if (active !== undefined && inbound.kind === "root") {
+        return yield* new DoorFailure({
+          reason: "Another Switchboard run is still active",
+        });
+      }
+
+      const original = link.ledger.original(inbound.id);
+      const prior = link.ledger.reply(inbound.id);
+
+      if (original !== undefined && original.runId !== inbound.runId) {
+        return yield* new DoorFailure({
+          reason:
+            "This T3 message is already bound to its original run; continue with a new message",
+        });
+      }
+
+      if (
+        Schema.is(ReplySchema.cases.Complete)(prior) &&
+        original !== undefined &&
+        [original.runId, inbound.runId].some((runId) =>
+          outputs(snapshot, runId).some(
+            (message) => message.text === prior.text
+          )
+        )
+      ) {
+        return yield* new DoorFailure({
+          reason: "Switchboard already answered this message in T3",
+        });
+      }
+
+      yield* checked(() => {
+        link.ledger.queue(inbound);
+      });
+
+      if (active !== undefined) {
+        active.jobs.push(inbound);
+        ok({ disposition: "queued" });
+        emit({ message: { role: "user" }, type: "message_start" });
+
+        return yield* Effect.void;
+      }
+
+      const run = { aborted: false, id: inbound.runId, jobs: [inbound] };
+
+      const notes = yield* checked(() =>
+        link.ledger.prepareOutbox(snapshot, inbound.runId)
+      );
+
+      active = run;
+      ok({ disposition: "started" });
+      emit({ type: "agent_start" });
+
+      for (const item of notes) {
+        link.adapter.postNotice(item);
+      }
+
+      yield* Effect.forkDetach(runBridge(link, run));
+
+      return yield* Effect.void;
+    });
+
+  const commandResult = (command: typeof Command.Type) => {
+    const staticResponse = inventory.get(command.type);
+
+    if (staticResponse !== undefined) {
+      return staticResponse;
+    }
+
+    switch (command.type) {
+      case "get_state": {
+        const file =
+          threadId === undefined ? "/dev/null" : pairedTransport().nativeFile;
+
+        return {
+          isCompacting: false,
+          isStreaming: active !== undefined,
+          model,
+          pendingMessageCount: 0,
+          sessionFile: file,
+          sessionId: "t3-door",
+          thinkingLevel: "off",
+        };
+      }
+
+      case "new_session":
+      case "switch_session": {
+        pairedTransport();
+
+        return { cancelled: false };
+      }
+
+      case "abort": {
+        const run = active;
+        const link = transport;
+
+        if (run !== undefined && link !== undefined) {
+          run.aborted = true;
+
+          for (const job of run.jobs) {
+            link.ledger.cancelQueued(job.id);
+            Effect.runFork(
+              callDoor(
+                link.config.stateDir,
+                Request.cases.Abort.make({ id: job.id })
+              ).pipe(Effect.ignore)
+            );
+          }
+        }
+
+        return {};
+      }
+
+      default: {
+        throw new DoorFailure({
+          reason: `Switchboard text bridge does not support Pi RPC command ${command.type}`,
+        });
+      }
+    }
+  };
+
+  return (command: typeof Command.Type): Effect.Effect<void> => {
+    const { id, type } = command;
+
+    const ok = (data: RpcData): void => {
+      emit({ command: type, data, id, success: true, type: "response" });
+    };
+
+    const operation =
+      type === "prompt"
+        ? prompt(command, ok)
+        : checked(() => commandResult(command)).pipe(Effect.map(ok));
+
+    return operation.pipe(
+      Effect.match({
+        onFailure: (error) => {
+          emit({
+            command: type,
+            error: error.reason,
+            id,
+            success: false,
+            type: "response",
+          });
+        },
+        onSuccess: (value) => value,
+      })
+    );
+  };
+};
+
+if (process.argv.includes("--version")) {
+  process.stdout.write("1.8.0\n");
+} else {
+  const input = createInterface({ crlfDelay: Infinity, input: process.stdin });
+
+  const handle = rpcSession(
+    process.env.T3CODE_THREAD_ID,
+    process.env.T3_DOOR_CONFIG
+  );
+
+  for await (const line of input) {
+    let command;
+
+    try {
+      command = decode(line);
+    } catch {
+      emit({
+        error: "Malformed Pi RPC command",
+        success: false,
+        type: "response",
+      });
+      continue;
+    }
+
+    await Effect.runPromise(handle(command));
+  }
+}

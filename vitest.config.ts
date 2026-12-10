@@ -82,6 +82,16 @@ export default defineConfig({
         test: { name: "pi-ratking" },
       },
       {
+        extends: false,
+        test: {
+          include: [
+            "packages/pi-t3-door/test/**/*.test.ts",
+            "apps/t3-door-watchdog/test/**/*.test.ts",
+          ],
+          name: "t3-door",
+        },
+      },
+      {
         extends: "packages/envelope/vitest.config.ts",
         test: { name: "envelope" },
       },

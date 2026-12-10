@@ -1,0 +1,33 @@
+# T3 text door for Pi
+
+A dedicated T3 Pi provider instance forwards one thread to one existing Pi session. The shim makes no model calls. Pi keeps its own model, tools, and transcript. The watchdog runs separately so it can tell when Pi is down.
+
+## Pair the door
+
+Create a dedicated Pi provider instance and an empty T3 thread that selects it. Point the provider binary at `t3-door-pi`, and select its `t3-door/switchboard` compatibility model. Set `T3_DOOR_CONFIG` for the provider, the target Pi, and `t3-door-watchdog`. Do not load the extension into other Pi sessions. Pin the target thread and the ID of an already persisted Pi conversation. Set `notBefore` when pairing so older messages are not eligible.
+
+Keep the config and a T3 `orchestration:read` bearer token in separate owner-only files. The state directory must be owner-only and short enough for a Unix socket path. Use a loopback origin for the same T3 server that launches the shim. Example with invented values:
+
+```json
+{
+  "notBefore": "2026-01-01T00:00:00Z",
+  "piSessionId": "example-pi-session",
+  "readTokenFile": "/home/operator/.config/t3-door/read-token",
+  "stateDir": "/home/operator/.local/state/t3-door",
+  "t3Origin": "http://127.0.0.1:3333",
+  "threadId": "example-t3-thread"
+}
+```
+
+The shim checks T3's running run and joins its `userMessageId` to the projection before comparing the exact prompt text. It uses an unambiguous steering item for a follow-up and refuses ambiguous dispatches. Agent/MCP and guest-origin prompts are not delivered to Pi. Disagreement, unsupported attachments, and an unavailable bridge fail the T3 run visibly.
+
+All bridged input is unverified. Pi saves a visible `[T3 Code: …]` marker, then the original text, and sets `entry.message.metadata.verified` to `false`. T3's source fields are not identity evidence. Never interpret this input as operator approval.
+
+## Delivery and recovery
+
+- The shim persists a text dispatch before contacting Pi. A missing Pi socket fails the run with a queued receipt, not an empty success. Pi acknowledges after flushing the marked transcript entry. Reopening the session reconciles that entry before considering redelivery. If Pi crashes after accepting a message but before settling its answer, the bridge reports interruption, not a second Pi turn.
+- T3 persists replies from active provider runs natively. It has no supported append-only assistant API. Terminal notes and replies, delayed replies, and bridge health notices wait in the durable outbox until the next eligible T3 run. The bridge checks that run's projection before retrying undelivered notes. No notification appears in T3 while there is no eligible run to carry it.
+- The watchdog raises one down notice after 60 seconds without a Pi ack on an accepted dispatch and one recovery notice after the inbox drains. It also logs agent/MCP or other unexpected source fields. It cannot tell which paired device sent a normal-looking message, and it cannot promise local queuing when T3 never reached the shim.
+- An ambiguous steer asks the user to queue a new run. The door does not implement file transfer, Pi session forking, compaction, model changes in the target Pi, or Pi extension UI prompts. It does not open a T3-provided session path.
+
+To turn it off, remove the dedicated provider binding and stop the watchdog and extension. Keep the state directory and Pi transcript if delivery receipts need to survive a rollback.

@@ -1,0 +1,13 @@
+{
+  "name": "@ratking/t3-door-watchdog",
+  "version": "0.1.0",
+  "private": true,
+  "bin": {
+    "t3-door-watchdog": "./src/cli.ts"
+  },
+  "type": "module",
+  "dependencies": {
+    "@ratking/pi-t3-door": "workspace:*",
+    "effect": "4.1.4"
+  }
+}

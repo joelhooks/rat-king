@@ -1,0 +1,380 @@
+import { NodeFileSystem } from "@effect/platform-node";
+import { it } from "@effect/vitest";
+import { Arbitrary, Effect, FileSystem, Schema } from "effect";
+import { asyncModelRun } from "fast-check";
+import type { AsyncCommand } from "fast-check";
+import { expect } from "vitest";
+
+import { DoorFailure, matchDispatch } from "../src/adapter.ts";
+import type { AppView, Snapshot } from "../src/adapter.ts";
+import { ReplySchema, label, unverified } from "../src/contract.ts";
+import type { Inbound } from "../src/contract.ts";
+import { matchOrigin, mirrorOrigin } from "../src/index.ts";
+import { openLedger } from "../src/ledger.ts";
+import type { Ledger } from "../src/ledger.ts";
+import { asyncStep } from "./model-step.ts";
+
+const createdAt = "2026-01-01T00:00:00.000Z";
+
+const thread = { id: "thread-1" };
+
+const originalTime = Date.parse(createdAt);
+
+const message = (id: string, runId: string, text: string, role = "user") => ({
+  attachments: [],
+  createdAt,
+  createdBy: role === "user" ? "user" : "agent",
+  creationSource: role === "user" ? "web" : "provider",
+  id,
+  role,
+  runId,
+  streaming: false,
+  text,
+  threadId: thread.id,
+});
+
+const fixture = (text: string): Snapshot => ({
+  messages: [
+    message("user-1", "run-1", text),
+    message("user-2", "run-2", text),
+  ],
+  runs: [
+    { id: "run-1", status: "completed", userMessageId: "user-1" },
+    { id: "run-2", status: "running", userMessageId: "user-2" },
+  ],
+  thread,
+  turnItems: [],
+});
+
+const fakeView = (snapshot: Snapshot): AppView => ({
+  followMessages: () => Effect.succeed(snapshot),
+  readMessage: (view, id) => view.messages.find((entry) => entry.id === id),
+});
+
+it.effect.prop(
+  "binds only the running message ID, then preserves the text and records unverified provenance",
+  [Arbitrary.schema(Schema.String)],
+  ([raw]) =>
+    Effect.gen(function* correlateRoot() {
+      const text = ` ${raw}\r\n\n\`\`\`text\n${raw}\n\`\`\`\n[link](https://example.com) 🐀  \n`;
+      const view = fakeView(fixture(text));
+      const snapshot = yield* view.followMessages();
+
+      const input = {
+        activeRunId: undefined,
+        consumed: () => false,
+        notBefore: createdAt,
+        rpcText: text,
+        threadId: thread.id,
+      };
+
+      const matched = yield* matchDispatch(view, snapshot, input);
+
+      expect(unverified(matched)).toEqual({
+        createdAt,
+        source: "t3",
+        t3MessageId: "user-2",
+        t3ThreadId: thread.id,
+        verified: false,
+      });
+      expect(label(matched)).toBe(
+        `[T3 Code: Switchboard thread · unverified · msg user-2]\n\n${text}`
+      );
+      expect(
+        yield* Effect.flip(
+          matchDispatch(view, snapshot, { ...input, rpcText: text.trim() })
+        )
+      ).toBeInstanceOf(DoorFailure);
+    })
+);
+
+it.effect.prop(
+  "a steer uses its own ID; coincident or non-client candidates cannot borrow the root ID",
+  [Arbitrary.schema(Schema.String)],
+  ([text]) =>
+    Effect.gen(function* correlateSteer() {
+      const base = fixture(text);
+
+      const steer = {
+        inputIntent: "steer",
+        messageId: "steer-1",
+        runId: "run-2",
+        type: "user_message",
+      };
+
+      const snapshot = {
+        ...base,
+        messages: [...base.messages, message("steer-1", "run-2", text)],
+        turnItems: [steer],
+      };
+
+      const input = {
+        activeRunId: "run-2",
+        consumed: () => false,
+        notBefore: createdAt,
+        rpcText: text,
+        threadId: thread.id,
+      };
+
+      const adapter = fakeView(snapshot);
+      expect(yield* matchDispatch(adapter, snapshot, input)).toMatchObject({
+        id: "steer-1",
+        kind: "follow-up",
+      });
+
+      const ambiguous = {
+        ...snapshot,
+        turnItems: [...snapshot.turnItems, { ...steer, messageId: "steer-2" }],
+      };
+
+      expect(
+        yield* Effect.flip(matchDispatch(adapter, ambiguous, input))
+      ).toBeInstanceOf(DoorFailure);
+
+      const agent = {
+        ...snapshot,
+        messages: [
+          ...base.messages,
+          {
+            ...message("steer-1", "run-2", text),
+            createdBy: "agent",
+            creationSource: "mcp",
+          },
+        ],
+      };
+
+      expect(
+        yield* Effect.flip(matchDispatch(adapter, agent, input))
+      ).toBeInstanceOf(DoorFailure);
+    })
+);
+
+it.prop(
+  "mail, wakes and unrelated programmatic input do not acquire an outbound trigger",
+  [Schema.String, Schema.Literals(["interactive", "rpc", "extension"])],
+  ([text, source]) => {
+    const candidate = mirrorOrigin({ source, text });
+
+    const picked = matchOrigin(candidate, {
+      messageType: "user",
+      prompt: text,
+    });
+
+    expect(matchOrigin(candidate, { messageType: "custom" })).toBeUndefined();
+    expect(picked).toEqual(
+      source === "interactive" ? { kind: "terminal", text } : undefined
+    );
+  }
+);
+
+const actions = Schema.Array(
+  Schema.Literals([
+    "submit",
+    "deliver",
+    "restart",
+    "overdue",
+    "readback",
+    "disconnect",
+  ])
+).check(Schema.isMaxLength(24));
+
+type Action = (typeof actions.Type)[number];
+
+interface Model {
+  queued: boolean;
+  delivered: boolean;
+  expected: string[];
+  received: string[];
+}
+
+interface Driver {
+  ledger: Ledger;
+  runs: Snapshot["runs"][number][];
+  messages: Snapshot["messages"][number][];
+}
+
+it.effect.prop(
+  "restart and disconnect do not duplicate delivered input, reply, down, or recovery",
+  [Arbitrary.schema(actions), Arbitrary.schema(Schema.String)],
+  ([generated, text]) =>
+    Effect.gen(function* modelLedger() {
+      const fs = yield* FileSystem.FileSystem;
+
+      const stateDir = yield* fs.makeTempDirectoryScoped({
+        prefix: "t3-door-test-",
+      });
+
+      const settings = { piSessionId: "pi", stateDir, threadId: thread.id };
+
+      const driver: Driver = {
+        ledger: openLedger(settings),
+        messages: [],
+        runs: [],
+      };
+
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          driver.ledger.close();
+        })
+      );
+
+      const inbound: Inbound = {
+        createdAt,
+        id: "input-1",
+        kind: "root",
+        runId: "origin",
+        text,
+        threadId: thread.id,
+      };
+
+      const step = (action: Action): AsyncCommand<Model, Driver> => ({
+        check: () => true,
+        run: asyncStep((model: Model, real: Driver) => {
+          const { ledger } = real;
+
+          switch (action) {
+            case "submit": {
+              ledger.queue(inbound);
+              model.queued = true;
+              break;
+            }
+
+            case "deliver": {
+              const claimed = ledger.claim();
+
+              if (model.queued && !model.delivered) {
+                expect(claimed).toEqual(inbound);
+                model.delivered = true;
+                ledger.acknowledge(inbound.id, "user-entry");
+                ledger.finish(
+                  inbound.id,
+                  ReplySchema.cases.Complete.make({
+                    entryId: "assistant-entry",
+                    text,
+                  })
+                );
+                ledger.putNotice("reply:terminal-entry", text);
+                model.expected.push("reply:terminal-entry");
+              } else {
+                expect(claimed).toBeUndefined();
+              }
+
+              break;
+            }
+
+            case "restart": {
+              ledger.close();
+              real.ledger = openLedger(settings);
+              real.ledger.recover();
+              break;
+            }
+
+            case "overdue": {
+              ledger.health(originalTime + 60_000);
+
+              if (
+                model.queued &&
+                !model.delivered &&
+                !model.expected.includes("health:1:down")
+              ) {
+                model.expected.push("health:1:down");
+              }
+
+              if (
+                model.delivered &&
+                model.expected.includes("health:1:down") &&
+                !model.expected.includes("health:1:up")
+              ) {
+                model.expected.push("health:1:up");
+              }
+
+              break;
+            }
+
+            case "disconnect":
+            case "readback": {
+              const next = `run-${real.runs.length + 1}`;
+
+              const pending = ledger.prepareOutbox(
+                {
+                  messages: real.messages,
+                  runs: real.runs,
+                  thread,
+                  turnItems: [],
+                },
+                next
+              );
+
+              expect(pending.map((item) => item.id)).toEqual(
+                model.expected.filter((id) => !model.received.includes(id))
+              );
+              real.runs.push({
+                id: next,
+                status: action === "readback" ? "completed" : "failed",
+                userMessageId: `id-${next}`,
+              });
+
+              if (action === "readback") {
+                for (const item of pending) {
+                  expect(
+                    item.text.endsWith(text) || item.id.startsWith("health:")
+                  ).toBe(true);
+                  real.messages.push(
+                    message(item.id, next, item.text, "assistant")
+                  );
+                  model.received.push(item.id);
+                }
+              }
+
+              break;
+            }
+
+            default: {
+              const unknownAction: never = action;
+              throw new Error(String(unknownAction));
+            }
+          }
+
+          expect(real.ledger.seen(inbound.id)).toBe(model.queued);
+          expect(real.ledger.reply(inbound.id)).toEqual(
+            model.delivered
+              ? ReplySchema.cases.Complete.make({
+                  entryId: "assistant-entry",
+                  text,
+                })
+              : undefined
+          );
+        }),
+        toString: () => action,
+      });
+
+      const path: Action[] = [
+        "submit",
+        "restart",
+        "overdue",
+        "disconnect",
+        "restart",
+        "deliver",
+        "overdue",
+        "readback",
+        ...generated,
+        "readback",
+      ];
+
+      const model: Model = {
+        delivered: false,
+        expected: [],
+        queued: false,
+        received: [],
+      };
+
+      yield* Effect.promise(
+        asyncModelRun.bind(
+          undefined,
+          () => ({ model, real: driver }),
+          path.map(step)
+        )
+      );
+    }).pipe(Effect.provide(NodeFileSystem.layer)),
+  { arbitrary: { runs: 25 }, timeout: 20_000 }
+);
