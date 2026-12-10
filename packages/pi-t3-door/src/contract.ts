@@ -37,9 +37,14 @@ export type Authorship = typeof unverified;
 export const label = (message: Inbound): string =>
   `[T3 Code: Switchboard thread · unverified · msg ${message.id}]\n\n${message.text}`;
 
+export const maxStoredReplyBytes = 8 * 1024 * 1024 - 4096;
+
+export const replySizeError = `Switchboard reply exceeds the ${maxStoredReplyBytes.toLocaleString("en-US")}-byte JSON limit`;
+
 export const ReplySchema = Schema.TaggedUnion({
   Complete: { entryId: Id, text: Schema.String },
   Interrupted: {},
+  TooLarge: {},
 });
 
 export type Reply = typeof ReplySchema.Type;

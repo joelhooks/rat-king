@@ -10,7 +10,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { NodeFileSystem } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { Effect, FileSystem, Schema } from "effect";
+import { Deferred, Effect, FileSystem, Schema } from "effect";
 import { expect } from "vitest";
 
 import {
@@ -56,6 +56,19 @@ const job = (id: string, text: string): Inbound => ({
 
 const interrupted = ReplySchema.cases.Interrupted.make({});
 
+const settlementDelay = Effect.sleep("700 millis");
+
+const runDelay = Effect.runPromise<
+  Effect.Success<typeof settlementDelay>,
+  never
+>;
+
+const settledHandlerDelay = runDelay.bind(
+  undefined,
+  settlementDelay,
+  undefined
+);
+
 interface InputNoise {
   send?: () => Promise<InputEventResult>;
 }
@@ -65,6 +78,10 @@ it.live(
   () =>
     Effect.gen(function* realPiLifecycle() {
       const fs = yield* FileSystem.FileSystem;
+      const streaming = yield* Deferred.make<AbortSignal>();
+      const brokenTranscript = yield* Deferred.make<AbortSignal>();
+      const abortSettled = yield* Deferred.make<boolean>();
+      const unrelatedSettled = yield* Deferred.make<boolean>();
 
       const directory = yield* fs.makeTempDirectoryScoped({
         prefix: "door-pi-",
@@ -92,7 +109,21 @@ it.live(
       );
 
       const recovered = job("recovered", "ack already in transcript");
+      const afterTerminal = job("after-terminal", "first settlement fixture");
+      const afterT3 = job("after-t3", "second settlement fixture");
+      const liveAbort = job("live-abort", "hold this model stream");
+      const mixed = job("mixed", "interrupted by a custom message");
+
+      const pumpFailure = job(
+        "pump-failure",
+        "wait for the transcript failure"
+      );
+
       const requests: { prompt: string; warned: boolean }[] = [];
+      const settling = [afterTerminal, afterT3];
+      const unrelated = "unrelated deferred extension input";
+      let armSettlements = false;
+      let unrelatedSent = false;
       const extensionErrors: string[] = [];
       const noise: InputNoise = {};
 
@@ -166,6 +197,50 @@ it.live(
             });
           }
         });
+        pi.on("turn_end", (event) =>
+          requests.at(-1)?.prompt === label(mixed)
+            ? {
+                entries: [
+                  ...event.entries,
+                  {
+                    content: "mid-turn fixture",
+                    customType: "fixture-mail",
+                    display: true,
+                    type: "custom_message",
+                  },
+                ],
+              }
+            : undefined
+        );
+        pi.on("agent_settled", (event): Promise<void> | void => {
+          const prompt = requests.at(-1)?.prompt;
+
+          if (prompt === label(liveAbort)) {
+            Deferred.doneUnsafe(abortSettled, Effect.succeed(event.aborted));
+          } else if (prompt === label(afterT3) && !unrelatedSent) {
+            unrelatedSent = true;
+            pi.sendUserMessage(unrelated);
+          } else if (prompt === unrelated) {
+            Deferred.doneUnsafe(
+              unrelatedSettled,
+              Effect.succeed(event.aborted)
+            );
+          }
+
+          if (!armSettlements) {
+            return;
+          }
+
+          const next = settling.shift();
+
+          if (next === undefined) {
+            return;
+          }
+
+          ledger.queue(next);
+
+          return settledHandlerDelay();
+        });
         pi.registerProvider(provider, {
           api: provider,
           apiKey: "offline-fixture",
@@ -181,24 +256,50 @@ it.live(
               reasoning: false,
             },
           ],
-          streamSimple(model) {
+          streamSimple(model, _context, options) {
             const stream = createAssistantMessageEventStream();
 
-            stream.push({
-              message: {
-                api: model.api,
-                content: [{ text: "fixture reply", type: "text" }],
-                model: model.id,
-                provider: model.provider,
-                role: "assistant",
-                stopReason: "stop",
-                timestamp: 1,
-                usage,
-              },
-              reason: "stop",
-              type: "done",
-            });
-            stream.end();
+            const message = {
+              api: model.api,
+              content: [{ text: "fixture reply", type: "text" as const }],
+              model: model.id,
+              provider: model.provider,
+              role: "assistant" as const,
+              timestamp: 1,
+              usage,
+            };
+
+            const signal = options?.signal;
+            const prompt = requests.at(-1)?.prompt;
+
+            if (
+              (prompt === label(liveAbort) || prompt === label(pumpFailure)) &&
+              signal !== undefined
+            ) {
+              signal.addEventListener(
+                "abort",
+                () => {
+                  stream.push({
+                    error: { ...message, content: [], stopReason: "aborted" },
+                    reason: "aborted",
+                    type: "error",
+                  });
+                  stream.end();
+                },
+                { once: true }
+              );
+              Deferred.doneUnsafe(
+                prompt === label(liveAbort) ? streaming : brokenTranscript,
+                Effect.succeed(signal)
+              );
+            } else {
+              stream.push({
+                message: { ...message, stopReason: "stop" },
+                reason: "stop",
+                type: "done",
+              });
+              stream.end();
+            }
 
             return stream;
           },
@@ -296,6 +397,67 @@ it.live(
         { prompt: label(accepted), warned: true },
       ]);
 
+      armSettlements = true;
+      yield* Effect.promise(
+        session.prompt.bind(session, "terminal fixture", {})
+      );
+
+      for (const inbound of [afterTerminal, afterT3]) {
+        yield* callDoor(
+          stateDir,
+          Request.cases.Result.make({ id: inbound.id })
+        ).pipe(Effect.timeout("4 seconds"));
+        expect(ledger.reply(inbound.id)).toMatchObject({
+          text: "fixture reply",
+        });
+      }
+
+      expect(
+        yield* Deferred.await(unrelatedSettled).pipe(
+          Effect.timeout("4 seconds")
+        )
+      ).toBe(true);
+      expect(requests.slice(-4)).toEqual([
+        { prompt: "terminal fixture", warned: false },
+        { prompt: label(afterTerminal), warned: true },
+        { prompt: label(afterT3), warned: true },
+        { prompt: unrelated, warned: true },
+      ]);
+
+      ledger.queue(liveAbort);
+
+      const signal = yield* Deferred.await(streaming).pipe(
+        Effect.timeout("4 seconds")
+      );
+
+      expect(
+        yield* callDoor(
+          stateDir,
+          Request.cases.Abort.make({ id: liveAbort.id })
+        )
+      ).toEqual(SocketReply.cases.Accepted.make({}));
+      expect(signal.aborted).toBe(true);
+      expect(
+        yield* Deferred.await(abortSettled).pipe(Effect.timeout("4 seconds"))
+      ).toBe(true);
+      expect(ledger.reply(liveAbort.id)).toEqual(interrupted);
+
+      ledger.queue(mixed);
+      yield* callDoor(
+        stateDir,
+        Request.cases.Result.make({ id: mixed.id })
+      ).pipe(Effect.timeout("4 seconds"));
+      expect(ledger.reply(mixed.id)).toEqual(interrupted);
+      expect(
+        manager
+          .getBranch()
+          .some(
+            (entry) =>
+              entry.type === "custom_message" &&
+              entry.customType === "fixture-mail"
+          )
+      ).toBe(true);
+
       const persistedFile = manager.getSessionFile();
 
       if (persistedFile === undefined) {
@@ -317,7 +479,11 @@ it.live(
 
       const matching = transcript
         .split("\n")
-        .filter((line) => line.includes('"t3MessageId":"actual"'));
+        .filter((line) =>
+          [accepted, afterTerminal, afterT3].some((inbound) =>
+            line.includes(`"t3MessageId":"${inbound.id}"`)
+          )
+        );
 
       const decoded = [];
 
@@ -325,13 +491,36 @@ it.live(
         decoded.push((yield* stamped(line)).message);
       }
 
-      expect(decoded).toEqual([
-        {
-          content: [{ text: label(accepted) }],
-          metadata: unverified(accepted),
-        },
-      ]);
+      expect(decoded).toEqual(
+        [accepted, afterTerminal, afterT3].map((inbound) => ({
+          content: [{ text: label(inbound) }],
+          metadata: unverified(inbound),
+        }))
+      );
       expect(transcript.includes("unlabeled replacement")).toBe(false);
+      expect(
+        transcript.split("\n").filter((line) => line.includes(unrelated))
+      ).toHaveLength(1);
+
+      ledger.queue(pumpFailure);
+      yield* Deferred.await(brokenTranscript).pipe(Effect.timeout("4 seconds"));
+
+      const failure = yield* Effect.acquireUseRelease(
+        fs.chmod(persistedFile, 0o000),
+        () =>
+          callDoor(
+            stateDir,
+            Request.cases.Result.make({ id: pumpFailure.id })
+          ).pipe(Effect.timeout("4 seconds"), Effect.flip),
+        () => fs.chmod(persistedFile, 0o600).pipe(Effect.orDie)
+      );
+
+      expect(failure).toMatchObject({
+        reason:
+          "Switchboard bridge is unreachable; the message is queued locally",
+      });
+      expect(yield* fs.exists(`${stateDir}/endpoint`)).toBe(false);
+      yield* Effect.promise(session.abort.bind(session));
     }).pipe(Effect.scoped, Effect.provide(NodeFileSystem.layer)),
   27_000
 );

@@ -5,7 +5,13 @@ import { createMachine, transition } from "xstate";
 
 import { outputs, replyAt, runFinal } from "./adapter.ts";
 import type { OutboxItem, Snapshot } from "./adapter.ts";
-import { DoorConfigSchema, InboundSchema, ReplySchema } from "./contract.ts";
+import {
+  DoorConfigSchema,
+  InboundSchema,
+  ReplySchema,
+  maxStoredReplyBytes,
+  replySizeError,
+} from "./contract.ts";
 import type { DoorConfig, Inbound, Reply } from "./contract.ts";
 import { ledgerPath, privateDirectory, readPrivate } from "./host.ts";
 
@@ -38,6 +44,8 @@ export const loadConfig = (path: string): DoorConfig => {
 const textOf = Schema.decodeUnknownSync(Schema.String);
 
 const interrupted = JSON.stringify(ReplySchema.cases.Interrupted.make({}));
+
+const tooLarge = JSON.stringify(ReplySchema.cases.TooLarge.make({}));
 
 const healthMachine = createMachine({
   initial: "healthy",
@@ -126,14 +134,23 @@ export const openLedger = (
   };
 
   const putNotice = (id: string, text: string): void => {
+    const label = `[T3 Code: queued · ${id}]\n\n`;
+    const encoded = JSON.stringify(`${label}${text}`);
+
     db.prepare("INSERT OR IGNORE INTO outbox(id, text) VALUES (?, ?)").run(
       id,
-      JSON.stringify(`[T3 Code: queued · ${id}]\n\n${text}`)
+      Buffer.byteLength(encoded) > maxStoredReplyBytes + 2048
+        ? JSON.stringify(`${label}${replySizeError}`)
+        : encoded
     );
   };
 
   const reply = (id: string): Reply | undefined => {
-    const row = db.prepare("SELECT reply FROM inbox WHERE id = ?").get(id);
+    const row = db
+      .prepare(
+        "SELECT CASE WHEN length(CAST(reply AS BLOB)) > ? THEN ? ELSE reply END AS reply FROM inbox WHERE id = ?"
+      )
+      .get(maxStoredReplyBytes, tooLarge, id);
 
     return Schema.is(Schema.String)(row?.reply)
       ? decodeReply(row.reply)
@@ -174,12 +191,18 @@ export const openLedger = (
         db.close();
       }
     },
-    finish: (id: string, result: Reply) =>
-      db
+    finish: (id: string, result: Reply) => {
+      const encoded = JSON.stringify(result);
+
+      return db
         .prepare(
           "UPDATE inbox SET reply = ? WHERE id = ? AND ack IS NOT NULL AND reply IS NULL"
         )
-        .run(JSON.stringify(result), id),
+        .run(
+          Buffer.byteLength(encoded) > maxStoredReplyBytes ? tooLarge : encoded,
+          id
+        );
+    },
     hasOffer: (runId: string): boolean =>
       db
         .prepare("SELECT 1 FROM reply_offer WHERE run = ? LIMIT 1")
@@ -311,11 +334,13 @@ export const openLedger = (
 
         const answered = db
           .prepare(
-            `SELECT inbox.id, inbox.payload, inbox.reply, reply_offer.slot FROM inbox
+            `SELECT inbox.id, inbox.payload,
+              CASE WHEN length(CAST(inbox.reply AS BLOB)) > ? THEN ? ELSE inbox.reply END AS reply,
+              reply_offer.slot FROM inbox
               LEFT JOIN reply_offer USING(id) LEFT JOIN reply_reconciled USING(id)
               WHERE inbox.reply IS NOT NULL AND reply_reconciled.id IS NULL ORDER BY inbox.seq`
           )
-          .all();
+          .all(maxStoredReplyBytes, tooLarge);
 
         for (const row of answered) {
           const original = decodeInbound(textOf(row.payload));

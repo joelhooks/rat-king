@@ -2,7 +2,7 @@ import type {
   ExtensionAPI,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { Clock, Effect, Fiber, Option, Schedule, Schema } from "effect";
+import { Clock, Effect, Fiber, Option, Schedule, Schema, flow } from "effect";
 
 import { DoorFailure } from "./adapter.ts";
 import {
@@ -16,6 +16,7 @@ import {
 import type { Authorship, Inbound } from "./contract.ts";
 import {
   cleanOrphanedSockets,
+  dispatchTicket,
   flushTranscript,
   invocationScope,
 } from "./host.ts";
@@ -110,6 +111,11 @@ interface Runtime {
 }
 
 type DispatchState =
+  | {
+      readonly phase: "Scheduled";
+      readonly deadline: number;
+      readonly ticket: string;
+    }
   | { readonly phase: "Preflight"; readonly deadline: number }
   | {
       readonly phase: "Running";
@@ -127,6 +133,8 @@ interface Dispatch {
 }
 
 const preflightLimitMillis = 15_000;
+
+const dispatchCommand = "t3-door-dispatch";
 
 const after = (
   branch: readonly Entry[],
@@ -195,6 +203,47 @@ export const installDoor = (
       runtime.ledger.interrupt([dispatch.inbound.id]);
     }
   };
+
+  pi.registerCommand(dispatchCommand, {
+    description: "Internal one-use T3 door dispatch",
+    handler: flow(
+      (ticket: string, ctx: ExtensionContext) =>
+        Effect.sync(() => {
+          const dispatch = pending;
+
+          if (
+            dispatch?.state.phase !== "Scheduled" ||
+            dispatch.state.ticket !== ticket ||
+            runtime !== dispatch.runtime
+          ) {
+            return;
+          }
+
+          if (!ctx.isIdle() || ctx.hasPendingMessages()) {
+            retire(dispatch);
+
+            return;
+          }
+
+          dispatch.state = {
+            deadline:
+              Effect.runSync(Clock.currentTimeMillis) + preflightLimitMillis,
+            phase: "Preflight",
+          };
+
+          try {
+            invocation.run(dispatch, () => {
+              pi.sendUserMessage(dispatch.text, {
+                expandPromptTemplates: false,
+              });
+            });
+          } catch {
+            retire(dispatch);
+          }
+        }),
+      Effect.runPromise
+    ),
+  });
 
   pi.on("session_start", (_event, ctx): Promise<void> | undefined => {
     const file = ctx.sessionManager.getSessionFile();
@@ -270,7 +319,8 @@ export const installDoor = (
                 ctx.abort();
               }
             } else if (
-              dispatch.state.phase === "Preflight" &&
+              (dispatch.state.phase === "Scheduled" ||
+                dispatch.state.phase === "Preflight") &&
               now >= dispatch.state.deadline
             ) {
               retire(dispatch);
@@ -299,10 +349,16 @@ export const installDoor = (
             return;
           }
 
+          const ticket = dispatchTicket();
+
           const claimed: Dispatch = {
             inbound,
             runtime: active,
-            state: { deadline: now + preflightLimitMillis, phase: "Preflight" },
+            state: {
+              deadline: now + preflightLimitMillis,
+              phase: "Scheduled",
+              ticket,
+            },
             text: label(inbound),
             userPending: false,
           };
@@ -310,10 +366,8 @@ export const installDoor = (
           pending = claimed;
 
           try {
-            invocation.run(claimed, () => {
-              pi.sendUserMessage(claimed.text, {
-                expandPromptTemplates: false,
-              });
+            pi.sendUserMessage(`/${dispatchCommand} ${ticket}`, {
+              expandPromptTemplates: true,
             });
           } catch {
             retire(claimed);
@@ -343,14 +397,22 @@ export const installDoor = (
             ),
             Effect.catch(() =>
               Effect.sync(() => {
-                if (pending !== undefined) {
-                  retire(pending);
-                }
+                const dispatch = pending;
 
-                ctx.ui.notify(
-                  "T3 door stopped: the local inbox or Pi transcript could not be read safely",
-                  "error"
-                );
+                try {
+                  stopServer();
+
+                  if (dispatch !== undefined) {
+                    retire(dispatch);
+                  }
+                } finally {
+                  runtime = undefined;
+                  ledger.close();
+                  ctx.ui.notify(
+                    "T3 door stopped: the local inbox or Pi transcript could not be read safely",
+                    "error"
+                  );
+                }
               })
             )
           )
@@ -391,11 +453,15 @@ export const installDoor = (
       const dispatch = invocation.getStore();
 
       if (dispatch !== undefined && event.messageType === "user") {
-        dispatch.userPending = true;
+        const ownsPreflight =
+          pending === dispatch && dispatch.state.phase === "Preflight";
+
+        if (ownsPreflight) {
+          dispatch.userPending = true;
+        }
 
         if (
-          pending !== dispatch ||
-          dispatch.state.phase !== "Preflight" ||
+          !ownsPreflight ||
           event.prompt !== dispatch.text ||
           (event.images?.length ?? 0) > 0 ||
           dispatch.runtime.ledger.isSettled(dispatch.inbound.id)

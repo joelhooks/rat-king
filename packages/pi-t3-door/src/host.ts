@@ -22,6 +22,8 @@ import { DateTime, Effect } from "effect";
 
 export const invocationScope = <A>() => new AsyncLocalStorage<A>();
 
+export { randomUUID as dispatchTicket } from "node:crypto";
+
 const privateFile = (filename: string, flags: number): number => {
   if (!path.isAbsolute(filename)) {
     throw new Error("T3 door file paths must be absolute");

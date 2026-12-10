@@ -1,11 +1,15 @@
 #!/usr/bin/env node
-import { createInterface } from "node:readline";
 
-import { Clock, Effect, Fiber, Schema } from "effect";
+import { Clock, Effect, Fiber, Schema, Stream } from "effect";
 
 import { DoorFailure, localView, matchDispatch } from "./adapter.ts";
 import type { T3Adapter } from "./adapter.ts";
-import { ReplySchema, Request, SocketReply } from "./contract.ts";
+import {
+  ReplySchema,
+  Request,
+  SocketReply,
+  replySizeError,
+} from "./contract.ts";
 import type { DoorConfig, Inbound } from "./contract.ts";
 import { nativeSessionFile, readPrivate } from "./host.ts";
 import { loadConfig, openLedger } from "./ledger.ts";
@@ -42,7 +46,7 @@ const emit = (message: RpcFrame): void => {
 
 const assistant = (text: string): void => {
   const message = {
-    content: [{ text, type: "text" }],
+    content: [],
     model: model.id,
     provider: model.provider,
     role: "assistant",
@@ -61,7 +65,10 @@ const assistant = (text: string): void => {
     message,
     type: "message_update",
   });
-  emit({ message, type: "message_end" });
+  emit({
+    message: { ...message, content: [{ text, type: "text" }] },
+    type: "message_end",
+  });
 };
 
 interface Transport {
@@ -182,6 +189,10 @@ const rpcSession = (
     Effect.gen(function* deliverReplies() {
       for (const job of run.jobs) {
         const reply = yield* getReply(link, job.id);
+
+        if (Schema.is(ReplySchema.cases.TooLarge)(reply)) {
+          return yield* new DoorFailure({ reason: replySizeError });
+        }
 
         if (!Schema.is(ReplySchema.cases.Complete)(reply)) {
           return yield* new DoorFailure({
@@ -421,30 +432,46 @@ const rpcSession = (
   };
 };
 
+const inputLines = () =>
+  Stream.fromAsyncIterable<unknown, unknown>(
+    process.stdin.setEncoding("utf-8"),
+    (cause) => cause
+  ).pipe(
+    Stream.map((input) => Schema.decodeUnknownSync(Schema.String)(input)),
+    Stream.mapAccum(
+      () => "",
+      (tail, input): readonly [string, readonly string[]] => {
+        const parts = `${tail}${input}`.split("\n");
+        const last = parts.pop() ?? "";
+
+        return [last, parts];
+      },
+      { onHalt: (tail) => (tail === "" ? [] : [tail]) }
+    )
+  );
+
 if (process.argv.includes("--version")) {
   process.stdout.write("1.8.0\n");
 } else {
-  const input = createInterface({ crlfDelay: Infinity, input: process.stdin });
-
   const handle = rpcSession(
     process.env.T3CODE_THREAD_ID,
     process.env.T3_DOOR_CONFIG
   );
 
-  for await (const line of input) {
-    let command;
+  await inputLines().pipe(
+    Stream.runForEach((line) => {
+      try {
+        return handle(decode(line));
+      } catch {
+        emit({
+          error: "Malformed Pi RPC command",
+          success: false,
+          type: "response",
+        });
 
-    try {
-      command = decode(line);
-    } catch {
-      emit({
-        error: "Malformed Pi RPC command",
-        success: false,
-        type: "response",
-      });
-      continue;
-    }
-
-    await Effect.runPromise(handle(command));
-  }
+        return Effect.void;
+      }
+    }),
+    Effect.runPromise
+  );
 }
