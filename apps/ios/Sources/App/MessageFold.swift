@@ -65,14 +65,14 @@ struct MessageFold: Equatable {
     }
 }
 
-// Native card for one message. Tap folds and unfolds in place; expanded shows
-// `Summary:` above the full body. The column width comes from the pixel font.
+// Native card for one message. Ordinary messages fold in place; approval asks stay open.
 struct MessageFoldView: View {
     let sender: String
     var markers: [String] = []
     let summary: String?
     let text: String
     var quote: String?
+    var alwaysExpanded = false
     @State private var expanded = false
     @State private var columns = 40
     var body: some View {
@@ -80,7 +80,7 @@ struct MessageFoldView: View {
         let unit = FontBook.columnWidth
         VStack(alignment: .leading, spacing: 4) {
             message(fold)
-            if expanded || !fold.folds { MessageLinks(text: text) }
+            if alwaysExpanded || expanded || !fold.folds { MessageLinks(text: text) }
         }
         .onGeometryChange(for: Int.self) { proxy in Int(proxy.size.width / unit) } action: { columns = max(1, $0) }
     }
@@ -98,13 +98,13 @@ struct MessageFoldView: View {
                     if !markers.isEmpty { Text(markers.joined(separator: " · ")).fixedSize(horizontal: false, vertical: true) }
                 }
             }.font(TUITheme.microFontBold).foregroundStyle(TUITheme.accent)
-            if expanded {
+            if alwaysExpanded || expanded {
                 if let quote { Text(quote).font(TUITheme.microFont).foregroundStyle(TUITheme.dim) }
-                if let summary, MessageText.oneLine(text) != summary {
+                if !alwaysExpanded, let summary, MessageText.oneLine(text) != summary {
                     Text("Summary: " + summary).foregroundStyle(TUITheme.teal).fixedSize(horizontal: false, vertical: true)
                 }
                 ReadingBody(text: text).foregroundStyle(TUITheme.fg)
-                Text("[− fold]").font(TUITheme.microFont).foregroundStyle(TUITheme.accent)
+                if !alwaysExpanded { Text("[− fold]").font(TUITheme.microFont).foregroundStyle(TUITheme.accent) }
             } else {
                 ForEach(Array(fold.lines.enumerated()), id: \.offset) { index, line in
                     Text(line).lineLimit(1).truncationMode(.tail)
@@ -114,8 +114,8 @@ struct MessageFoldView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
-        .onTapGesture { if fold.folds || expanded { expanded.toggle() } }
+        .onTapGesture { if !alwaysExpanded, fold.folds || expanded { expanded.toggle() } }
         .accessibilityElement(children: .combine)
-        .accessibilityHint(fold.folds ? (expanded ? "Tap to fold" : "Tap to show the full message") : "")
+        .accessibilityHint(!alwaysExpanded && fold.folds ? (expanded ? "Tap to fold" : "Tap to show the full message") : "")
     }
 }

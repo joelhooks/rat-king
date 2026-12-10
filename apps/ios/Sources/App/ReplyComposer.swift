@@ -8,6 +8,10 @@ struct ReplyComposer: View {
     var body: some View {
         TerminalPanel(title: "REPLY / SIGNED PLAINTEXT") {
             Text("TO " + target.sender).foregroundStyle(TUITheme.dim)
+            let message = MessageText(target.text)
+            if message.approvalAction != nil {
+                ReadingBody(text: message.text).foregroundStyle(TUITheme.fg)
+            }
             SummaryField(summary: $summary, message: text)
             TextEditor(text: $text).font(TUITheme.monoFont).scrollContentBackground(.hidden).frame(minHeight: 64).background(TUITheme.panel)
             Text("Signed by this phone. Not encrypted.").foregroundStyle(TUITheme.warn).font(TUITheme.microFont)

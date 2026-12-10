@@ -274,9 +274,8 @@ struct ConversationEntryView: View {
                     actions
                 }
             default:
-                // Message Fold: sender and markers, then summary or body, at most four lines.
                 VStack(alignment: .leading, spacing: 10) {
-                    MessageFoldView(sender: who, markers: markers, summary: entry.summary, text: entry.text, quote: parent.map(quote))
+                    MessageFoldView(sender: who, markers: markers, summary: entry.summary, text: entry.text, quote: parent.map(quote), alwaysExpanded: entry.approvalAction != nil)
                     actions
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(12)
                     .background(TUITheme.panel).overlay(Rectangle().stroke(TUITheme.grid, lineWidth: 1))
@@ -323,10 +322,21 @@ struct ConversationComposer: View {
         VStack(alignment: .leading, spacing: 6) {
             ThinDivider()
             if let target {
-                HStack {
-                    Text("↳ replying to: " + InboxThread.firstLine(MessageText(target.text).text)).font(TUITheme.microFont).foregroundStyle(TUITheme.dim).lineLimit(1)
-                    Spacer()
-                    Button("[x new]") { clearTarget() }.font(TUITheme.microFont).foregroundStyle(TUITheme.accent)
+                let message = MessageText(target.text)
+                if let action = message.approvalAction {
+                    HStack {
+                        Text("Approval action").font(TUITheme.microFont).foregroundStyle(TUITheme.dim)
+                        Spacer()
+                        clearReplyButton
+                    }
+                    Text(verbatim: action).font(.body).foregroundStyle(TUITheme.fg)
+                        .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    HStack {
+                        Text("↳ replying to: " + InboxThread.firstLine(message.text)).font(TUITheme.microFont).foregroundStyle(TUITheme.dim).lineLimit(1)
+                        Spacer()
+                        clearReplyButton
+                    }
                 }
             }
             SummaryField(summary: $summary, message: text)
@@ -356,6 +366,10 @@ struct ConversationComposer: View {
         .onChange(of: autofocus) { _, focus in if focus, visible { focused = true } }
         .onChange(of: visible) { _, visible in if !visible { focused = false } }
         .onChange(of: scenePhase) { _, phase in if phase != .active { text = ""; summary = "" } }
+    }
+
+    private var clearReplyButton: some View {
+        Button("[x new]") { clearTarget() }.font(TUITheme.microFont).foregroundStyle(TUITheme.accent)
     }
 }
 

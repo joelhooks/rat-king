@@ -120,7 +120,7 @@ struct TrafficDetailView: View {
                     if let message = detail.latest.message {
                         MessageFoldView(sender: message.label ?? detail.selected.route,
                             markers: [message.replyTo != nil ? "↩" : nil, detail.latest.state.uppercased()].compactMap { $0 },
-                            summary: message.summary, text: message.text)
+                            summary: message.summary, text: message.text, alwaysExpanded: message.approvalAction != nil)
                         Text("Signature verified by the mailbox at admission.").foregroundStyle(TUITheme.dim)
                     } else if copies.isEmpty {
                         Text("content not copied to this phone").foregroundStyle(TUITheme.dim)
@@ -134,7 +134,15 @@ struct TrafficDetailView: View {
                     ForEach(inbox.messages.filter { $0.outgoingTo == detail.selected.senderDid && $0.replyTo == ref }) { reply in
                         TerminalPanel(title: "YOU / " + reply.receipt.uppercased()) { TerminalMessage(text: MessageText(reply.text).text) }
                     }
-                    ReplyComposer(store: inbox, target: MailItem(id: detail.selected.senderDid + "/" + detail.selected.messageId, message: ref, sender: detail.selected.senderDid, text: detail.latest.body ?? "", receipt: detail.latest.state)).id(detail.selected.messageKey)
+                    let id = detail.selected.senderDid + "/" + detail.selected.messageId
+                    let addressedToPhone = detail.selected.recipientDid == inbox.identity?.did
+                    if addressedToPhone, let target = inbox.messages.first(where: { $0.id == id && $0.outgoingTo == nil }) {
+                        ReplyComposer(store: inbox, target: target).id(detail.selected.messageKey)
+                    } else if detail.latest.body != nil || !addressedToPhone {
+                        ReplyComposer(store: inbox, target: MailItem(id: id, message: ref, sender: detail.selected.senderDid, text: detail.latest.body ?? "", receipt: detail.latest.state)).id(detail.selected.messageKey)
+                    } else {
+                        Text("Open the message in Mail to reply.").foregroundStyle(TUITheme.dim)
+                    }
                 }
             }.padding(12).readingColumn()
         }.background(TUITheme.bg).toolbar(.visible, for: .navigationBar)

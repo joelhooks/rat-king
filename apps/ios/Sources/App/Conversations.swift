@@ -39,6 +39,7 @@ struct ConversationEntry: Identifiable, Equatable {
     var parentId: String?; var depth = 0
     let kind: Kind; let mailId: String?
     var label: String?; var summary: String?
+    var approvalAction: String? = nil
     // Answers another message, in this conversation or not.
     var isReply = false
     var preview: String { summary ?? InboxThread.firstLine(text) }
@@ -82,7 +83,7 @@ func conversationList(phone: String?, messages: [MailItem], threads: [InboxThrea
             add(mail.threadPeer, ConversationEntry(id: mail.id, messageId: messageId, outgoing: outgoing, text: (try? deskAnswerLine(value)) ?? "Reply", receipt: mail.receipt, kind: .message, mailId: mail.id), replyToId: replyToId)
         default:
             let parsed = MessageText(mail.text)
-            add(mail.threadPeer, ConversationEntry(id: mail.id, messageId: messageId, outgoing: outgoing, text: parsed.text, receipt: mail.receipt, kind: .message, mailId: mail.id, label: parsed.label, summary: parsed.summary), replyTo: parsed.replyTo, replyToId: replyToId)
+            add(mail.threadPeer, ConversationEntry(id: mail.id, messageId: messageId, outgoing: outgoing, text: parsed.text, receipt: mail.receipt, kind: .message, mailId: mail.id, label: parsed.label, summary: parsed.summary, approvalAction: parsed.approvalAction), replyTo: parsed.replyTo, replyToId: replyToId)
         }
     }
     // Desk answers are sealed and saved as preferences, not Mail items.
@@ -98,7 +99,7 @@ func conversationList(phone: String?, messages: [MailItem], threads: [InboxThrea
             guard let peer else { continue }
             let parsed = row.message
             add(peer, ConversationEntry(id: row.senderDid + "/" + row.messageId, messageId: row.messageId, outgoing: row.senderDid == phone,
-                text: parsed?.text ?? "sealed · \(row.ciphertextSize) B", receipt: row.state, kind: parsed == nil ? .sealed : .message, mailId: nil, label: parsed?.label, summary: parsed?.summary), replyTo: parsed?.replyTo)
+                text: parsed?.text ?? "sealed · \(row.ciphertextSize) B", receipt: row.state, kind: parsed == nil ? .sealed : .message, mailId: nil, label: parsed?.label, summary: parsed?.summary, approvalAction: parsed?.approvalAction), replyTo: parsed?.replyTo)
         }
     }
     var result: [Conversation] = []
