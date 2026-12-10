@@ -1,7 +1,8 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Operator build adapter resolves its entrypoint.
 import { fileURLToPath } from "node:url";
 
-import { NodeRuntime, NodeServices } from "@effect/platform-node";
+import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Config, Effect } from "effect";
 import { build } from "esbuild";
 

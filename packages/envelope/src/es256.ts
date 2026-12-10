@@ -1,5 +1,6 @@
 /* oxlint-disable typescript/promise-function-async -- Effect's lazy WebCrypto Promise adapters do not need redundant async wrappers. */
-import { Effect, Predicate } from "effect";
+import * as Effect from "effect/Effect";
+import * as Predicate from "effect/Predicate";
 
 import { concatenate } from "./bytes.ts";
 import { EnvelopeFailure } from "./failure.ts";

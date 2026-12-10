@@ -1,8 +1,13 @@
 import * as Runtime from "@rat-king/lexicon/runtime";
 import { Transport } from "@rat-king/lexicon/transport";
 import { TransportFailure } from "@rat-king/lexicon/transport-failure";
-import { Clock, Effect, Layer, Result, Schema } from "effect";
-import { HttpClient, HttpClientRequest } from "effect/http";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as Layer from "effect/Layer";
+import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 
 import { base64url, serviceToken } from "./auth.ts";
 import * as Deadline from "./deadline.ts";

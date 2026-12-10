@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import * as Schema from "effect/Schema";
 declare const ServiceAuthFailure_base: Schema.Class<ServiceAuthFailure, Schema.TaggedStruct<"XrpcFailure", {
     readonly error: Schema.String;
     readonly message: Schema.optionalKey<Schema.String>;

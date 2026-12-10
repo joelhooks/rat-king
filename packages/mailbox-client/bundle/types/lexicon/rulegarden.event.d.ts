@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import * as Schema from "effect/Schema";
 import * as Runtime from "./runtime.js";
 export declare const Agree: Schema.StructWithRest<Schema.Struct<{
     readonly at: Schema.brand<Schema.String, "Lexicon:datetime">;

@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import * as Schema from "effect/Schema";
 
 import * as AttentionPrefs from "./attention.prefs.ts";
 import * as Runtime from "./runtime.ts";

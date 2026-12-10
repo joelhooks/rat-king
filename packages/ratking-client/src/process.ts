@@ -1,5 +1,7 @@
-import { Effect, Schema, Stream } from "effect";
+import * as Effect from "effect/Effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 
 export class CommandFailed extends Schema.TaggedError<CommandFailed>()(
   "CommandFailed",

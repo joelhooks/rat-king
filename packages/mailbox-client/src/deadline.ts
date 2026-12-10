@@ -1,12 +1,10 @@
-import {
-  Cause,
-  Clock,
-  Context,
-  Duration,
-  Effect,
-  Option,
-  Schedule,
-} from "effect";
+import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schedule from "effect/Schedule";
 
 export const Deadline = Context.Reference<number>("RatKing/Deadline", {
   defaultValue: () => Number.POSITIVE_INFINITY,

@@ -1,6 +1,9 @@
 import type { Es256Signer } from "../envelope/es256.js";
 import type { XrpcFailure } from "../lexicon/xrpc-failure.js";
-import { Context, Effect, Layer, Schema } from "effect";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import { ReplayAuthority } from "./replay.js";
 export { sign, verify, lowS, normalizeSignature, p256Order, } from "../envelope/es256.js";
 export { ReplayAuthority } from "./replay.js";

@@ -1,7 +1,8 @@
 import { decode, encode } from "@ipld/dag-cbor";
 import type * as Defs from "@rat-king/lexicon/defs";
 import * as Runtime from "@rat-king/lexicon/runtime";
-import { Effect, Schema } from "effect";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 
 import { concatenate } from "./bytes.ts";
 import { EnvelopeFailure } from "./failure.ts";

@@ -3,7 +3,10 @@ import type { Es256Signer } from "@rat-king/envelope/es256";
 import { sign, verify } from "@rat-king/envelope/es256";
 import { cryptoOperation } from "@rat-king/envelope/webcrypto";
 import type { XrpcFailure } from "@rat-king/lexicon/xrpc-failure";
-import { Context, Effect, Layer, Schema } from "effect";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 
 import { ServiceAuthFailure } from "./auth-failure.ts";
 import { ReplayAuthority } from "./replay.ts";

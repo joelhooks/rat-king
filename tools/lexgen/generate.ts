@@ -533,8 +533,8 @@ const hasParameters = (doc: LexiconDoc) =>
 
 const parameterImports = (doc: LexiconDoc) =>
   hasParameters(doc)
-    ? 'import { Effect, Schema } from "effect";\nimport * as Query from "./query.ts";'
-    : 'import { Schema } from "effect";\n';
+    ? 'import * as Effect from "effect/Effect";\nimport * as Schema from "effect/Schema";\nimport * as Query from "./query.ts";'
+    : 'import * as Schema from "effect/Schema";\n';
 
 const renderDocument = (docs: readonly LexiconDoc[], doc: LexiconDoc) => {
   const render = renderer(docs, doc);

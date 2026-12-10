@@ -1,4 +1,5 @@
-import { Effect, Schema } from "effect";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { EnvelopeFailure } from "./failure.js";
 export type ResolveSigningKey = (senderDid: string, keyId: string) => Effect.Effect<CryptoKey, EnvelopeFailure>;
 export declare const verifySigned: (envelope: {

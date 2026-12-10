@@ -10,7 +10,8 @@
     "./health": "./src/health.ts",
     "./identity": "./src/identity.ts",
     "./owner-queue": "./src/owner-queue.ts",
-    "./payload": "./src/payload.ts"
+    "./payload": "./src/payload.ts",
+    "./transport": "./src/transport.ts"
   },
   "dependencies": {
     "@rat-king/envelope": "workspace:*",

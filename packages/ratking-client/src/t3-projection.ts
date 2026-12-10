@@ -1,6 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
 
-import { Config, Effect, Schema } from "effect";
+import * as Config from "effect/Config";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 
 export class T3ProjectionError extends Schema.TaggedError<T3ProjectionError>()(
   "T3ProjectionError",

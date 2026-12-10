@@ -1,4 +1,6 @@
-import { Console, Effect, Predicate } from "effect";
+import * as Console from "effect/Console";
+import * as Effect from "effect/Effect";
+import * as Predicate from "effect/Predicate";
 
 import { faulted, promptText } from "./faults.ts";
 import type { Fault, Ground } from "./faults.ts";

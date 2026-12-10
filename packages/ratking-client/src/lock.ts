@@ -1,13 +1,11 @@
-import {
-  Clock,
-  DateTime,
-  Effect,
-  FileSystem,
-  Option,
-  Path,
-  Schedule,
-  Schema,
-} from "effect";
+import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 
 export class LockBusy extends Schema.TaggedError<LockBusy>()("LockBusy", {
   reason: Schema.String,

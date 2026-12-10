@@ -1,4 +1,6 @@
-import { Hash, Option, Schema } from "effect";
+import * as Hash from "effect/Hash";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 
 import { AgentName, labelSlug } from "./name.ts";
 

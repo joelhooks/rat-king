@@ -2,7 +2,7 @@ import type { Inbound, InboundRecord } from "@rat-king/ratking-client/payload";
 import type { Delivered, LeaseHolder } from "@rat-king/ratking-client/ratking";
 import type { ReceivedMail } from "@rat-king/ratking-client/received-mail";
 import type { Received } from "@rat-king/ratking-client/threads";
-import { Option } from "effect";
+import * as Option from "effect/Option";
 
 export const short = (id: string) => id.slice(0, 8);
 

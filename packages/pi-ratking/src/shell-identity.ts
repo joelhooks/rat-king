@@ -1,4 +1,4 @@
-import { ConfigProvider } from "effect";
+import * as ConfigProvider from "effect/ConfigProvider";
 
 export const foreignSessionMarkers = [
   ["claude", "CLAUDE_CODE_SESSION_ID"],

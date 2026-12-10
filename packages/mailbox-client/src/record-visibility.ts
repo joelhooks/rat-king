@@ -1,6 +1,8 @@
 import * as Presence from "@rat-king/lexicon/mailbox.getPresence";
 import { Transport } from "@rat-king/lexicon/transport";
-import { Effect, Option, Schema } from "effect";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 
 import { clientError, MailboxClientError } from "./error.ts";
 

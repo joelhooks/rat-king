@@ -1,6 +1,6 @@
 import type * as Defs from "../lexicon/defs.js";
 import * as Runtime from "../lexicon/runtime.js";
-import { Effect } from "effect";
+import * as Effect from "effect/Effect";
 import { EnvelopeFailure } from "./failure.js";
 export { concatenate } from "./bytes.js";
 export declare const suite: Readonly<{
