@@ -2,7 +2,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 
-import { NodeFileSystem } from "@effect/platform-node";
+import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import { MailboxClientError } from "@rat-king/mailbox-client";
 import { Effect, FileSystem, Option, Path, Predicate, Schema } from "effect";
 

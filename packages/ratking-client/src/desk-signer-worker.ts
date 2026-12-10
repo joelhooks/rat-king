@@ -10,7 +10,7 @@ import {
 import { argv, getuid, stdin, stdout } from "node:process";
 import { createInterface } from "node:readline";
 
-import { NodeRuntime } from "@effect/platform-node";
+import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import { Identity } from "@rat-king/mailbox-client";
 import { Effect, Schema, Stream } from "effect";
 

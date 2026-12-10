@@ -1,4 +1,5 @@
-import { NodeServices, NodeCrypto } from "@effect/platform-node";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Effect, Logger, Option, References } from "effect";
 import { Command } from "effect/cli";
 

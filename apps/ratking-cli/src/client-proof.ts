@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 
-import { NodeServices } from "@effect/platform-node";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Defs from "@rat-king/lexicon/defs";
 import { ownIdentity, prepare } from "@rat-king/mailbox-client";
 import {
