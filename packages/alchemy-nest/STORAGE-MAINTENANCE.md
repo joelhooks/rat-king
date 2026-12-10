@@ -31,7 +31,7 @@ It performs **only GET** against the existing loopback master `/dir/status`. JSO
 
 Proposed hawk cadence: one minute. Alert immediately on `alarm` (free slots **<= 64**, or zero default writable volumes with free slots **< 16**), command failure or unavailable/stale diagnostics. Zero writable volumes with plenty of free slots is not an alarm: the master grows a volume on the first assign. Exit 0 means the counters passed; exit 1 means alarm or unavailable. Treat a missing/malformed signal as unhealthy, never as zero usage. The desk relays this proposal; this packet does not change the hawk.
 
-The hourly retention pass also prints this signal to the journal. Celld's `ExecStopPost` runs the read-only diagnostic on every exit, including startup failure. If free slots are at or below 64, the journal says `storage free-volume slots at or below threshold 64`; if the default collection has no writable volume but slots remain, it says `no writable default-collection volume yet; will grow on first write`. The original celld exception remains intact. The diagnostic's exit status is ignored for celld, preserving its existing failure exit and restart policy.
+The hourly retention pass also prints this signal to the journal. At or below the instance's slot floor, `retain` warns with the free slots, maximum, floor and shortfall, then exits 0 if retention and diagnostics succeeded. `diagnose` still exits 1 for the same alarm. Celld's `ExecStopPost` runs the read-only diagnostic on every exit, including startup failure. If free slots are at or below 64, the journal says `storage free-volume slots at or below threshold 64`; if the default collection has no writable volume but slots remain, it says `no writable default-collection volume yet; will grow on first write`. The original celld exception remains intact. The diagnostic's exit status is ignored for celld, preserving its existing failure exit and restart policy.
 
 ## Default-collection pre-grow
 
@@ -39,8 +39,8 @@ The default (unnamed) collection holds the filer metadata log, which fills 64 MB
 
 `<instance>-storage-grow.timer` runs every ten minutes (`OnCalendar=*:0/10`, `Persistent=true`) and starts the oneshot `<instance>-storage-grow.service`, which has the same limits and slice as retention.
 
-- It reads the `diagnose` signal. If `defaultCollectionWritableVolumes < 4` **and** `freeVolumeSlots > 64`, it POSTs `MASTER/vol/grow?count=8&replication=000` (no collection, so the default) and prints one receipt, `{"grew": 8, "before": {...}, "after": {...}}`. Otherwise it prints `{"grew": 0, ...}` and exits 0.
-- It never grows when free slots are `<= 64`: it prints the receipt, writes a stderr line naming the slot shortfall and exits 1.
+- It reads the `diagnose` signal. If `defaultCollectionWritableVolumes < 4` and free slots exceed the floor, it POSTs `MASTER/vol/grow?count=N&replication=000` (no collection, so the default). `N` is at most 8 and leaves the floor intact. It prints one receipt, `{"grew": N, "before": {...}, "after": {...}}`.
+- At or below the floor (`min(64, max(2, maxVolumeSlots // 8))`), it skips growth, prints the `{"grew": 0, ...}` receipt, and warns with the free slots, maximum, floor and shortfall. It exits 0.
 - A response other than exactly `{"count": N}` with N >= 1, a request error, a redirect or a malformed signal exits 1. `diagnose` and `retain` never POST.
 
 Ship safety: the script is a `RemoteFile` whose digest feeds only the retention and grow units' `restartOn`. Celld lists it in `prepared`, which orders creation but is stripped before diffing and never restarts it. Celld's `restartOn` is its environment and binary digests; the seaweed unit's is its identity and binary digests. The celld and seaweed unit bytes are unchanged (`render-units.test.ts`), so shipping adds the grow service and timer and rewrites the script file only. Existing oneshot retention is already `started: false`.
