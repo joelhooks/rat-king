@@ -10,16 +10,42 @@ final class ApprovalReplyTests: XCTestCase {
         ExactApprovalAction(text: action).apply(to: label, category: .accessibilityExtraExtraExtraLarge)
         let rendered = try XCTUnwrap(label.attributedText)
         XCTAssertEqual(Array(rendered.string.utf8), Array(action.utf8))
+        XCTAssertEqual(label.accessibilityLabel, action)
         let paragraph = try XCTUnwrap(rendered.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
         XCTAssertFalse(paragraph.usesDefaultHyphenation)
         XCTAssertEqual(paragraph.hyphenationFactor, 0)
         XCTAssertEqual(paragraph.lineBreakStrategy, [])
-        XCTAssertEqual(paragraph.lineBreakMode, .byWordWrapping)
+        XCTAssertEqual(paragraph.lineBreakMode, .byCharWrapping)
+        XCTAssertEqual(label.lineBreakMode, .byCharWrapping)
         XCTAssertEqual(label.numberOfLines, 0)
         let font = try XCTUnwrap(rendered.attribute(.font, at: 0, effectiveRange: nil) as? UIFont)
         XCTAssertGreaterThan(font.pointSize, UIFont.preferredFont(forTextStyle: .body,
             compatibleWith: UITraitCollection(preferredContentSizeCategory: .large)).pointSize)
-        XCTAssertGreaterThan(label.sizeThatFits(CGSize(width: 288, height: CGFloat.greatestFiniteMagnitude)).height, font.lineHeight)
+
+        // Check the label's actual attributed text through TextKit at the SE
+        // portrait width and a narrower width, both after 32 pt of padding.
+        let widths: [CGFloat] = [343, 288]
+        for width in widths {
+            let size = CGSize(width: width, height: CGFloat.greatestFiniteMagnitude)
+            XCTAssertGreaterThan(label.sizeThatFits(size).height, font.lineHeight)
+            let storage = NSTextStorage(attributedString: rendered)
+            let layout = NSLayoutManager()
+            let container = NSTextContainer(size: size)
+            container.lineFragmentPadding = 0
+            container.lineBreakMode = label.lineBreakMode
+            storage.addLayoutManager(layout)
+            layout.addTextContainer(container)
+            var lines: [String] = []
+            layout.enumerateLineFragments(forGlyphRange: layout.glyphRange(for: container)) { _, _, _, glyphs, _ in
+                let slice = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+                let line = (storage.string as NSString).substring(with: slice)
+                // This ASCII fixture has one glyph per character and no literal hyphens.
+                XCTAssertEqual(glyphs.length, slice.length, "Unexpected glyph in \(line)")
+                lines.append(line)
+            }
+            XCTAssertGreaterThan(lines.count, 1)
+            XCTAssertEqual(Array(lines.joined().utf8), Array(action.utf8))
+        }
     }
 
     func testAskShapeKeepsThe48UnitActionAndRejectsEachBrokenLine() throws {

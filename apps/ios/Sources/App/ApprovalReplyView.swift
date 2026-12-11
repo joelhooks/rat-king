@@ -145,8 +145,8 @@ private struct ApprovalReplyView: View {
     private var action: some View { ExactApprovalAction(text: target.action) }
 }
 
-// UILabel consumes the paragraph style directly. The approval preview must
-// never add a hyphen to the bound text, even inside a wrapped URL.
+// Use character wrapping: at AX5, UILabel word wrapping can insert a visible
+// hyphen inside a URL even with paragraph hyphenation disabled.
 struct ExactApprovalAction: UIViewRepresentable {
     let text: String
     @Environment(\.dynamicTypeSize) private var textSize
@@ -159,7 +159,7 @@ struct ExactApprovalAction: UIViewRepresentable {
 
     func apply(to label: UILabel, category: UIContentSizeCategory) {
         let paragraph = NSMutableParagraphStyle()
-        paragraph.lineBreakMode = .byWordWrapping
+        paragraph.lineBreakMode = .byCharWrapping
         paragraph.lineBreakStrategy = []
         paragraph.usesDefaultHyphenation = false
         paragraph.hyphenationFactor = 0
@@ -171,6 +171,7 @@ struct ExactApprovalAction: UIViewRepresentable {
         label.attributedText = NSAttributedString(string: text, attributes: [
             .font: font, .foregroundColor: UIColor(TUITheme.fg), .paragraphStyle: paragraph,
         ])
+        label.accessibilityLabel = text
         label.accessibilityIdentifier = "exact-approval-action"
     }
 
