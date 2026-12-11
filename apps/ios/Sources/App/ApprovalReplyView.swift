@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // Approval never shares the auto-targeted chat editor. A review owns one immutable
 // MailItem from before typing begins; arrival of another ask can't change it.
@@ -141,9 +142,42 @@ private struct ApprovalReplyView: View {
         typing = false; reviewing = true
     }
 
-    private var action: some View {
-        Text(verbatim: target.action).font(.body).lineLimit(nil)
-            .fixedSize(horizontal: false, vertical: true)
-            .accessibilityIdentifier("exact-approval-action")
+    private var action: some View { ExactApprovalAction(text: target.action) }
+}
+
+// Use character wrapping: at AX5, UILabel word wrapping can insert a visible
+// hyphen inside a URL even with paragraph hyphenation disabled.
+struct ExactApprovalAction: UIViewRepresentable {
+    let text: String
+    @Environment(\.dynamicTypeSize) private var textSize
+
+    func makeUIView(context: Context) -> UILabel { UILabel() }
+
+    func updateUIView(_ label: UILabel, context: Context) {
+        apply(to: label, category: UIContentSizeCategory(textSize))
+    }
+
+    func apply(to label: UILabel, category: UIContentSizeCategory) {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byCharWrapping
+        paragraph.lineBreakStrategy = []
+        paragraph.usesDefaultHyphenation = false
+        paragraph.hyphenationFactor = 0
+        let font = UIFont.preferredFont(forTextStyle: .body,
+            compatibleWith: UITraitCollection(preferredContentSizeCategory: category))
+        label.numberOfLines = 0
+        label.lineBreakMode = paragraph.lineBreakMode
+        label.lineBreakStrategy = paragraph.lineBreakStrategy
+        label.attributedText = NSAttributedString(string: text, attributes: [
+            .font: font, .foregroundColor: UIColor(TUITheme.fg), .paragraphStyle: paragraph,
+        ])
+        label.accessibilityLabel = text
+        label.accessibilityIdentifier = "exact-approval-action"
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView label: UILabel, context: Context) -> CGSize? {
+        // Measure all lines, not just the height offered by ViewThatFits.
+        let unbounded = CGFloat.greatestFiniteMagnitude
+        return label.sizeThatFits(CGSize(width: proposal.width ?? unbounded, height: unbounded))
     }
 }
