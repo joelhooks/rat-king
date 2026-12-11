@@ -8,14 +8,11 @@ import {
   Schema,
 } from "effect";
 
-import {
-  CredentialSlot,
-  secretSource,
-} from "../../ratking-client/src/systemd-credentials.ts";
 import { InventoryError } from "./inventory-error.ts";
 import { Instance } from "./inventory-schema.ts";
 import type { Node } from "./inventory-schema.ts";
 import type { CredentialNames } from "./store-credentials.ts";
+import { CredentialSlot, secretSource } from "./systemd-credentials.ts";
 
 export { InventoryError } from "./inventory-error.ts";
 
