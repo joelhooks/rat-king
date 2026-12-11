@@ -41,9 +41,12 @@ struct ConversationHarness: View {
 }
 
 struct ApprovalConversationHarness: View {
-    private static let ordinary = ApprovalPreviewFixture.mail(id: "3m5abcde23454", text: "Is this test running?")
+    private static let ordinary = ApprovalPreviewFixture.mail(id: "3m5abcde23454",
+        text: #"{"body":"Is this test running?","from":"sample-sender","label":"Sample Desk"}"#)
     private static let followUp = ApprovalPreviewFixture.mail(id: "3m5abcde23455", text: "Ordinary follow-up")
-    @State private var store = InboxStore(preview: ApprovalPreviewFixture.phone, peers: [ApprovalPreviewFixture.sender], messages: [ApprovalConversationHarness.ordinary], live: true)
+    @State private var store = InboxStore(preview: ApprovalPreviewFixture.phone, peers: [ApprovalPreviewFixture.sender],
+        messages: [ApprovalConversationHarness.ordinary], live: !ProcessInfo.processInfo.arguments.contains("--approval-offline"),
+        savedSend: ProcessInfo.processInfo.arguments.contains("--approval-other-pending") ? ApprovalPreviewFixture.savedApproval : nil)
 
     var body: some View {
         let arguments = ProcessInfo.processInfo.arguments
@@ -69,8 +72,10 @@ struct ApprovalConversationHarness: View {
                 if arguments.contains("--approval-oversize") {
                     let action = String(repeating: "Invented no-send layout fixture. ", count: 16) + "End."
                     store.replaceBenchmarkMessages([ApprovalPreviewFixture.mail(text: ApprovalPreviewFixture.makeWire(action: action))])
+                } else if arguments.contains("--approval-other-pending") {
+                    store.replaceBenchmarkMessages([Self.ordinary, ApprovalPreviewFixture.mail(), ApprovalPreviewFixture.nextAsk])
                 } else if arguments.contains("--approval-mail-test") || arguments.contains("--approval-ready") {
-                    store.replaceBenchmarkMessages([ApprovalPreviewFixture.mail()])
+                    store.replaceBenchmarkMessages([Self.ordinary, ApprovalPreviewFixture.mail()])
                 }
             }
     }

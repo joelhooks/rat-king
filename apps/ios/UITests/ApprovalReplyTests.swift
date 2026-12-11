@@ -74,7 +74,53 @@ final class ApprovalReplyTests: XCTestCase {
         capture(app, "oversize-approval-no-send")
     }
 
-    @MainActor func testAX5LandscapeKeyboardCannotExposeSendAndPortraitReviewFits() async throws {
+    @MainActor func testArrivalDuringReviewNeverRetargetsTheReviewedYes() {
+        let app = launch(["--approval-conversation-test", "--approval-ready", "--approval-arrival-test"])
+        let open = app.buttons["review-approval-ask"]
+        XCTAssertTrue(open.waitForExistence(timeout: 5)); open.tap()
+        typeYesAndReview(app)
+        assertSendAndActionFit(app)
+        app.buttons["approval-test-deliver-next"].tap()
+
+        // SwiftUI can dismiss the replaced launcher or leave its immutable review
+        // open. Neither outcome may apply the reviewed yes to the new ask.
+        let send = app.buttons["send-approval-yes"]
+        if send.exists {
+            assertSendAndActionFit(app)
+            app.buttons["Cancel"].tap()
+        }
+        XCTAssertTrue(open.waitForExistence(timeout: 5)); open.tap()
+        let input = app.textFields["approval-reply-input"]
+        XCTAssertTrue(input.waitForExistence(timeout: 5))
+        XCTAssertNotEqual(input.value as? String, "yes")
+        XCTAssertFalse(send.exists)
+        typeYesAndReview(app)
+        assertSendAndActionFit(app, expectedAction: "Hold the sample refund")
+    }
+
+    @MainActor func testReviewShowsWhySendCannotProceed() {
+        for (flags, reason) in [
+            (["--approval-offline"], "Phone is not connected."),
+            (["--approval-other-pending"], "Open the original approval ask to retry."),
+            ([], "Reply not confirmed."),
+        ] {
+            let app = launch(["--approval-conversation-test", "--approval-ready"] + flags)
+            let open = app.buttons["review-approval-ask"]
+            XCTAssertTrue(open.waitForExistence(timeout: 5)); open.tap()
+            typeYesAndReview(app)
+            let send = app.buttons["send-approval-yes"]
+            XCTAssertTrue(send.waitForExistence(timeout: 5))
+            if flags.isEmpty { send.tap() }
+            else { XCTAssertFalse(send.isEnabled) }
+            let notice = app.staticTexts["approval-send-notice"]
+            XCTAssertTrue(notice.waitForExistence(timeout: 5))
+            XCTAssertTrue(notice.label.contains(reason))
+            XCTAssertTrue(app.staticTexts["exact-approval-action"].exists)
+            app.terminate()
+        }
+    }
+
+    @MainActor func testAX5ReviewShowsFullActionOrExplicitFallbackInBothOrientations() async throws {
         let app = launch(["--approval-conversation-test", "--approval-ready", "--approval-ax5", "--approval-landscape"])
         defer { XCUIDevice.shared.orientation = .portrait }
         let open = app.buttons["review-approval-ask"]
@@ -94,8 +140,14 @@ final class ApprovalReplyTests: XCTestCase {
         scrollUntilHittable(input, in: app)
         if !app.keyboards.firstMatch.exists { input.tap() }
         input.typeText("yes\n")
-        assertSendAndActionFit(app, wrapped: true)
-        capture(app, "ax5-portrait-full-action-and-send")
+        assertReviewLayout(app, wrapped: true)
+        capture(app, "ax5-portrait-review")
+
+        XCUIDevice.shared.orientation = .landscapeLeft
+        try await waitForOrientation(app, landscape: true)
+        XCTAssertFalse(app.keyboards.firstMatch.exists)
+        assertReviewLayout(app)
+        capture(app, "ax5-landscape-review")
     }
 
     @MainActor private func launch(_ arguments: [String]) -> XCUIApplication {
@@ -122,11 +174,33 @@ final class ApprovalReplyTests: XCTestCase {
         input.tap(); input.typeText("yes\n")
     }
 
-    @MainActor private func assertSendAndActionFit(_ app: XCUIApplication, wrapped: Bool = false) {
+    @MainActor private func assertReviewLayout(_ app: XCUIApplication, wrapped: Bool = false) {
+        let send = app.buttons["send-approval-yes"]
+        let fallback = app.staticTexts["approval-layout-blocked"]
+        let review = app.descendants(matching: .any).matching(NSPredicate(format: "identifier == %@ OR identifier == %@",
+            "send-approval-yes", "approval-layout-blocked")).firstMatch
+        XCTAssertTrue(review.waitForExistence(timeout: 5))
+        if send.exists {
+            XCTAssertFalse(fallback.exists)
+            assertSendAndActionFit(app, wrapped: wrapped)
+            let sender = app.staticTexts["approval-review-sender"]
+            let expiry = app.staticTexts["approval-review-expiry"]
+            XCTAssertEqual(sender.label, "Asked by Sample Desk")
+            XCTAssertTrue(expiry.label.hasPrefix("Expires "))
+            let window = app.windows.firstMatch.frame
+            XCTAssertTrue(window.contains(sender.frame)); XCTAssertTrue(window.contains(expiry.frame))
+            XCTAssertLessThanOrEqual(expiry.frame.maxY, app.staticTexts["exact-approval-action"].frame.minY)
+        } else {
+            XCTAssertTrue(fallback.exists)
+            XCTAssertTrue(fallback.label.contains("Make text smaller to approve"))
+        }
+    }
+
+    @MainActor private func assertSendAndActionFit(_ app: XCUIApplication, wrapped: Bool = false, expectedAction: String? = nil) {
         let send = app.buttons["send-approval-yes"]
         let exact = app.staticTexts["exact-approval-action"]
         XCTAssertTrue(send.waitForExistence(timeout: 5)); XCTAssertTrue(send.isHittable); XCTAssertTrue(send.isEnabled)
-        XCTAssertTrue(exact.exists); XCTAssertEqual(exact.label, action)
+        XCTAssertTrue(exact.exists); XCTAssertEqual(exact.label, expectedAction ?? action)
         let window = app.windows.firstMatch.frame
         XCTAssertTrue(window.contains(exact.frame)); XCTAssertTrue(window.contains(send.frame))
         XCTAssertLessThan(exact.frame.maxY, send.frame.minY)

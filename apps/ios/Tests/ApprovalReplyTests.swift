@@ -100,6 +100,47 @@ final class ApprovalReplyTests: XCTestCase {
         }
     }
 
+    func testReviewReadsExpiryWithoutChangingAskDetection() throws {
+        let fixture = ApprovalPreviewFixture.mail()
+        let target = try XCTUnwrap(ApprovalReplyTarget(fixture))
+        XCTAssertEqual(try XCTUnwrap(target.expiresAt).timeIntervalSince1970, 1_767_269_700)
+        let malformed = ApprovalPreviewFixture.mail(text: fixture.text.replacingOccurrences(of: "2026-01-01T12:15:00.000Z", with: "not-a-date"))
+        XCTAssertNil(try XCTUnwrap(ApprovalReplyTarget(malformed)).expiresAt)
+    }
+
+    @MainActor func testOrdinaryPathsRefuseApprovalReplyAndRetry() async throws {
+        let original = ApprovalPreviewFixture.mail()
+        let store = InboxStore(preview: ApprovalPreviewFixture.phone, peers: [], messages: [original], live: true)
+        let reply = await store.reply(to: original, text: "yes")
+        XCTAssertEqual(reply, .refused("Open the approval ask to review your reply."))
+
+        let pending = InboxStore(preview: ApprovalPreviewFixture.phone, peers: [], messages: [original], live: true,
+            savedSend: ApprovalPreviewFixture.savedApproval)
+        let retry = await pending.retryPendingSend()
+        XCTAssertEqual(retry, .refused("A signed reply is saved. Open the original approval ask to retry."))
+        XCTAssertTrue(pending.hasPendingApproval)
+    }
+
+    @MainActor func testReviewSendReportsRefusalAndDoesNotClaimAReceipt() async throws {
+        let first = ApprovalPreviewFixture.mail(), next = ApprovalPreviewFixture.nextAsk
+        let target = try XCTUnwrap(ApprovalReplyTarget(next))
+        let offline = InboxStore(preview: ApprovalPreviewFixture.phone, peers: [], messages: [first, next])
+        let offlineResult = await offline.sendApproval(target, retry: false)
+        XCTAssertEqual(offlineResult, .refused("Phone is not connected."))
+
+        let pending = InboxStore(preview: ApprovalPreviewFixture.phone, peers: [], messages: [first, next], live: true,
+            savedSend: ApprovalPreviewFixture.savedApproval)
+        let pendingResult = await pending.sendApproval(target, retry: false)
+        XCTAssertEqual(pendingResult, .refused("A signed reply is saved. Open the original approval ask to retry."))
+        let wrongRetry = await pending.sendApproval(target, retry: true)
+        XCTAssertEqual(wrongRetry, pendingResult)
+
+        let noTransport = InboxStore(preview: ApprovalPreviewFixture.phone, peers: [], messages: [next], live: true)
+        let unconfirmed = await noTransport.sendApproval(target, retry: false)
+        XCTAssertEqual(unconfirmed, .notConfirmed)
+        XCTAssertNil(noTransport.lastSend)
+    }
+
     private func traffic(id: String, recipient: String = ApprovalPreviewFixture.phone, body: String? = nil) throws -> TrafficEntry {
         var fields: [String: Value] = ["seq": .int(1), "recipientSeq": .int(1), "time": .string("2026-01-01T12:00:00.000Z"),
             "senderDid": .string(ApprovalPreviewFixture.sender), "recipientDid": .string(recipient), "messageId": .string(id),

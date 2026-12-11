@@ -6,6 +6,7 @@ import UserNotifications
 // Native projection of packages/mailbox-client/src/watch.ts's auth-ready/list/live
 // lifecycle. The desk approved the Swift projection instead of embedding XState.
 enum ConnectionState: String { case stopped, acquiring, waiting, authenticating, catchingUp, live, retrying }
+enum SendOutcome: Equatable, Sendable { case confirmed, notConfirmed, refused(String) }
 enum ConnectionEvent { case start, held, leaseReady, socketReady, notice, caughtUp, lost, background }
 func nextState(_ state: ConnectionState, _ event: ConnectionEvent) -> ConnectionState {
     switch (state, event) {
@@ -576,19 +577,23 @@ final class InboxStore {
         guard !hasPendingSend else { return }
         await sendBytes(to: did, bytes: outgoing(text, summary: summary), plaintext: true)
     }
-    func reply(to item: MailItem, text: String, summary: String = "") async {
-        guard item.outgoingTo == nil, !hasPendingSend, ApprovalReplyTarget(item) == nil else { return }
-        await sendBytes(to: item.sender, bytes: outgoing(text, summary: summary), replyTo: item.message, plaintext: true)
+    @discardableResult func reply(to item: MailItem, text: String, summary: String = "") async -> SendOutcome {
+        if ApprovalReplyTarget(item) != nil { return .refused("Open the approval ask to review your reply.") }
+        guard item.outgoingTo == nil, !hasPendingSend else { return .notConfirmed }
+        return await sendBytes(to: item.sender, bytes: outgoing(text, summary: summary), replyTo: item.message, plaintext: true)
     }
-    func sendApproval(_ target: ApprovalReplyTarget, retry: Bool) async {
-        if retry {
-            guard canRetryApproval(target) else { return }
-            await sendBytes(to: "", bytes: Data())
-        } else {
-            guard !hasPendingSend else { return }
-            await sendBytes(to: target.mail.sender, bytes: outgoing("yes", summary: "yes"),
-                replyTo: target.mail.message, plaintext: true, approvalAction: target.action)
-        }
+    func approvalSendBlock(_ target: ApprovalReplyTarget, retry: Bool) -> String? {
+        if state != .live { return "Phone is not connected." }
+        if sending { return "Another send is in progress." }
+        if hasPendingSend, !(retry && canRetryApproval(target)) { return composeNotice }
+        if retry, !canRetryApproval(target) { return "The saved reply changed. Reopen the original approval ask." }
+        return nil
+    }
+    func sendApproval(_ target: ApprovalReplyTarget, retry: Bool) async -> SendOutcome {
+        if let reason = approvalSendBlock(target, retry: retry) { return .refused(reason) }
+        if retry { return await sendBytes(to: "", bytes: Data()) }
+        return await sendBytes(to: target.mail.sender, bytes: outgoing("yes", summary: "yes"),
+            replyTo: target.mail.message, plaintext: true, approvalAction: target.action)
     }
     private func outgoing(_ text: String, summary: String) -> Data {
         guard !text.isEmpty, let did = client?.identity.did else { return Data(text.utf8) }
@@ -603,12 +608,14 @@ final class InboxStore {
         } catch { lastError = error.localizedDescription }
         return lastError
     }
-    func retryPendingSend(answering threadId: String? = nil) async {
-        guard hasPendingSend, !hasPendingApproval, pendingAnswerThread == threadId else { return }
-        await sendBytes(to: "", bytes: Data())
+    @discardableResult func retryPendingSend(answering threadId: String? = nil) async -> SendOutcome {
+        if hasPendingApproval { return .refused(composeNotice) }
+        guard hasPendingSend, pendingAnswerThread == threadId else { return .notConfirmed }
+        return await sendBytes(to: "", bytes: Data())
     }
-    private func sendBytes(to did: String, bytes: Data, threadId: String? = nil, replyTo: Value? = nil, plaintext: Bool = false, approvalAction: String? = nil) async {
-        guard state == .live, !sending, let client, let lease else { return }
+    @discardableResult private func sendBytes(to did: String, bytes: Data, threadId: String? = nil, replyTo: Value? = nil, plaintext: Bool = false, approvalAction: String? = nil) async -> SendOutcome {
+        guard state == .live, !sending, let client, let lease else { return .notConfirmed }
+        lastError = nil
         sending = true; defer { sending = false }; let token = generation
         do {
             if pending == nil {
@@ -631,7 +638,7 @@ final class InboxStore {
                 let entry = Value.map(saved)
                 try writeLocal("outbox.json", entry.jsonData()); pending = entry; hasPendingSend = true
             }
-            guard let pending else { return }
+            guard let pending else { return .notConfirmed }
             // Legacy encrypted outbox entries remain retryable after upgrade.
             var body = lease.fence; body["envelope"] = pending["envelope"] ?? pending
             let receipt = try await client.call("mailbox.send", body: .map(body)).required("receipt"); try current(token)
@@ -655,6 +662,10 @@ final class InboxStore {
             }
             try FileManager.default.removeItem(at: directory().appendingPathComponent("outbox.json"))
             self.pending = nil; hasPendingSend = false; lastSend = try receipt.required("state").text; lastError = nil
-        } catch { if generation == token { lastError = error.localizedDescription } }
+            return .confirmed
+        } catch {
+            if generation == token { lastError = error.localizedDescription }
+            return .notConfirmed
+        }
     }
 }
