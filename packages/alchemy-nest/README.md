@@ -72,6 +72,12 @@ Opt-in purge drains paginated bucket objects before DeleteBucket. Alchemy depend
 
 The live provider layer installs `UnitStartup` checks in both SystemdUnit and Celld.Node create/update reconciliation. Only missing allowed sockets may wait for up to ten seconds; any extra port, wrong process or wrong bind stops both units immediately and fails the reconcile. Store startup requires its exact eight ports; node startup requires the final ten. No diagnose runs before that gate. Probe diagnostics retain at most 16 KiB of stderr, redact generated credentials and host facts, and drain the stream.
 
+## Deployment
+
+`Celld.Deployment` runs `celld deploy --json` and lets celld's pointer watcher adopt the published deployment. It checks the node's loopback `/state` for the active celld version and prefix, then confirms the Worker's version and commit at `/.well-known/rat-king/version`. Readback has a 75-second deadline: the default 30-second pointer poll backs up a missed notification, with time left to build and serve the generation. A timeout reports the expected and last observed celld versions; it does not force a reload.
+
+celld v0.6.1 rejects `CELLD_VARS_FILE`. Set Worker vars in the Wrangler config instead. Those vars and generated private bindings are part of the versioned deployment, so changing their values moves the pointer like a bundle update. Only a future celld with a runtime vars file would need a separate forced-reload path.
+
 `Celld.Deployment` accepts optional `secretNames: readonly string[]`. Omit it to keep the mailbox allowlist: `AGENT_IDENTITIES_CREDENTIAL`, `MODEL_GATEWAY_CREDENTIAL` and `CLAUDE_SIDECAR_CREDENTIAL`. Custom deployments supply their own names; binding generation still refuses undeclared names and collisions with public vars. For named staging, pass the layout and the config-root resource output: `stageDeploymentFiles(host.home, prepared, mailboxOnly, cells.layout, bucket.configuration)`. The fifth argument orders fresh staging after its config root; omitting it keeps the older declaration-only API and does not establish that dependency. Named files stay under `${cells.layout.configuration}/deployment` with instance-scoped resource ids. Omitting the layout preserves the mailbox paths and ids.
 
 ## Live probes

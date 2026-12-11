@@ -31,6 +31,13 @@ import { s3Script } from "../src/s3-script.ts";
 import { nodeUnit, sliceUnit, storeUnit } from "../src/service-units.ts";
 import { renderUnit } from "../src/systemd.ts";
 import { checkedStack } from "./checked-stack.ts";
+import {
+  celldVersion,
+  deployReceipt,
+  isWorkerInstall,
+  nodeState,
+  readsNodeState,
+} from "./instance-worker-model.ts";
 
 const host = {
   dataRoot: "/srv/example",
@@ -64,6 +71,20 @@ const runtime = Layer.effectContext(
       ...fake.shell,
       exec: (argv) => {
         commands.push(argv);
+
+        if (isWorkerInstall(argv)) {
+          return Effect.succeed({
+            code: 0,
+            stdout: JSON.stringify(deployReceipt(celldVersion)),
+          });
+        }
+
+        if (readsNodeState(argv)) {
+          return Effect.succeed({
+            code: 0,
+            stdout: JSON.stringify(nodeState(celldVersion, 1)),
+          });
+        }
 
         if (["sh", "curl"].includes(argv[0] ?? "")) {
           return Effect.succeed({ code: 0, stdout: "" });

@@ -2,7 +2,7 @@ import { Resource } from "alchemy";
 import { Unowned } from "alchemy/AdoptPolicy";
 import { isResolved } from "alchemy/Diff";
 import * as Provider from "alchemy/Provider";
-import { Effect, Result, Schedule, Schema } from "effect";
+import { Effect, Ref, Result, Schedule, Schema } from "effect";
 import { HttpClient } from "effect/http";
 
 import { absent } from "./absent.ts";
@@ -98,6 +98,27 @@ const identity = Schema.Struct({
   version: Schema.String,
 });
 
+const pointerPollAndBuildBudget = "75 seconds";
+
+const deployReceipt = Schema.fromJsonString(
+  Schema.Struct({
+    dry_run: Schema.Literal(false),
+    version: Schema.NonEmptyString,
+    worker: Schema.NonEmptyString,
+  })
+);
+
+const nodeDeployment = Schema.Struct({
+  prefix: Schema.NonEmptyString,
+  version: Schema.NonEmptyString,
+});
+
+const nodeState = Schema.fromJsonString(
+  Schema.Struct({
+    deployment: nodeDeployment,
+  })
+);
+
 const fingerprint = (props: DeploymentProps) => {
   const values: (string | readonly string[] | undefined)[] = [
     props.bundle,
@@ -165,7 +186,7 @@ const validate = Effect.fn("Celld.Deployment.validate")(function* validate(
     internal.pathname !== "/"
   ) {
     return yield* new DeploymentError({
-      reason: "Reload must use the loopback operator listener",
+      reason: "Deployment readback must use the loopback operator listener",
     });
   }
 
@@ -237,12 +258,112 @@ export const DeploymentProvider = () =>
           observed.commit !== props.commit
         ) {
           return yield* new DeploymentError({
-            reason: "Bundle identity does not match",
+            reason: `Worker identity mismatch: observed version ${JSON.stringify(observed.version)}, commit ${JSON.stringify(observed.commit)}`,
           });
         }
 
         return true;
       });
+
+      const waitForAdoption = Effect.fn("Celld.Deployment.waitForAdoption")(
+        function* waitForAdoption(
+          props: DeploymentProps,
+          receipt: typeof deployReceipt.Type
+        ) {
+          const prefix = `deploy/${receipt.worker}/${receipt.version}`;
+
+          const lastObserved = yield* Ref.make<
+            typeof nodeDeployment.Type | null
+          >(null);
+
+          const lastVerification = yield* Ref.make("node state not yet read");
+
+          const probe = Effect.gen(function* probe() {
+            const stdout = yield* must(shell, [
+              "curl",
+              "--fail",
+              "--silent",
+              "--show-error",
+              "--noproxy",
+              "*",
+              "--max-time",
+              "5",
+              new URL("/state", props.internalUrl).href,
+            ]).pipe(
+              Effect.mapError(
+                () =>
+                  new DeploymentError({ reason: "Node /state request failed" })
+              )
+            );
+
+            const { deployment } = yield* Schema.decodeEffect(nodeState)(
+              stdout
+            ).pipe(
+              Effect.mapError(
+                () =>
+                  new DeploymentError({
+                    reason: "Malformed node /state response",
+                  })
+              )
+            );
+
+            yield* Ref.set(lastObserved, deployment);
+
+            if (
+              deployment.version !== receipt.version ||
+              deployment.prefix !== prefix
+            ) {
+              return yield* new DeploymentError({
+                reason: "celld has not adopted the published deployment",
+              });
+            }
+
+            const verified = yield* version(props).pipe(
+              Effect.catchTag("HttpClientError", () =>
+                Effect.fail(
+                  new DeploymentError({
+                    reason: "Worker version request or body read failed",
+                  })
+                )
+              )
+            );
+
+            if (!verified) {
+              return yield* new DeploymentError({
+                reason: "Worker response has no valid version identity",
+              });
+            }
+
+            return yield* Effect.void;
+          });
+
+          yield* probe.pipe(
+            Effect.tapError((error) => Ref.set(lastVerification, error.reason)),
+            Effect.retry(Schedule.spaced("1 second")),
+            Effect.timeoutOrElse({
+              duration: pointerPollAndBuildBudget,
+              orElse: () =>
+                Effect.all([
+                  Ref.get(lastObserved),
+                  Ref.get(lastVerification),
+                ]).pipe(
+                  Effect.flatMap(([observed, verification]) => {
+                    const actual =
+                      observed === null
+                        ? "unavailable"
+                        : `${observed.version} (${observed.prefix})`;
+
+                    return Effect.fail(
+                      new DeploymentError({
+                        reason: `Deployment readback timed out: expected celld version ${receipt.version} (${prefix}), last observed ${actual}; expected worker version ${JSON.stringify(props.version)}, commit ${JSON.stringify(props.commit)}; last verification: ${verification}`,
+                      })
+                    );
+                  })
+                ),
+            })
+          );
+        }
+      );
 
       const installed = Effect.fn("Celld.Deployment.installed")(
         function* installed(props: DeploymentProps) {
@@ -427,37 +548,22 @@ export const DeploymentProvider = () =>
             ]);
           }
 
-          yield* must(shell, [
+          const publishedPointer = yield* must(shell, [
             "sh",
             "-c",
             `set -a; . ${shellQuote(news.environmentFile)}; set +a; exec ${shellQuote(news.binary)} deploy ${shellQuote(news.directory)} --json`,
           ]);
-          yield* must(shell, [
-            "curl",
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--max-time",
-            "30",
-            "-X",
-            "POST",
-            new URL("/reload", news.internalUrl).href,
-          ]);
-          yield* version(news).pipe(
-            Effect.flatMap(
-              Effect.fn(function* requireInstalled(found) {
-                if (!found) {
-                  return yield* new DeploymentError({
-                    reason: "Installed worker has no version identity",
-                  });
-                }
 
-                return yield* Effect.void;
-              })
-            ),
-            Effect.retry(Schedule.spaced("1 second")),
-            Effect.timeout("60 seconds")
+          const receipt = yield* Schema.decodeEffect(deployReceipt)(
+            publishedPointer
+          ).pipe(
+            Effect.mapError(
+              () =>
+                new DeploymentError({ reason: "Invalid celld deploy receipt" })
+            )
           );
+
+          yield* waitForAdoption(news, receipt);
 
           return { ...news, sha256: fingerprint(news) };
         }),
