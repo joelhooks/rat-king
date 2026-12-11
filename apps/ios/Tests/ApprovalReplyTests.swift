@@ -1,8 +1,27 @@
 #if DEBUG
+import UIKit
 import XCTest
 @testable import RatKing
 
 final class ApprovalReplyTests: XCTestCase {
+    @MainActor func testApprovalLabelWrapsAtAX5WithoutDiscretionaryHyphens() throws {
+        let action = ApprovalPreviewFixture.action
+        let label = UILabel()
+        ExactApprovalAction(text: action).apply(to: label, category: .accessibilityExtraExtraExtraLarge)
+        let rendered = try XCTUnwrap(label.attributedText)
+        XCTAssertEqual(Array(rendered.string.utf8), Array(action.utf8))
+        let paragraph = try XCTUnwrap(rendered.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
+        XCTAssertFalse(paragraph.usesDefaultHyphenation)
+        XCTAssertEqual(paragraph.hyphenationFactor, 0)
+        XCTAssertEqual(paragraph.lineBreakStrategy, [])
+        XCTAssertEqual(paragraph.lineBreakMode, .byWordWrapping)
+        XCTAssertEqual(label.numberOfLines, 0)
+        let font = try XCTUnwrap(rendered.attribute(.font, at: 0, effectiveRange: nil) as? UIFont)
+        XCTAssertGreaterThan(font.pointSize, UIFont.preferredFont(forTextStyle: .body,
+            compatibleWith: UITraitCollection(preferredContentSizeCategory: .large)).pointSize)
+        XCTAssertGreaterThan(label.sizeThatFits(CGSize(width: 288, height: .greatestFiniteMagnitude)).height, font.lineHeight)
+    }
+
     func testAskShapeKeepsThe48UnitActionAndRejectsEachBrokenLine() throws {
         let action = ApprovalPreviewFixture.action
         let body = ApprovalPreviewFixture.body
