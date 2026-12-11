@@ -1,14 +1,33 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
+import { layer, RatKingMailbox } from "@rat-king/mailbox-client";
 import { Directory } from "@rat-king/ratking-client/directory";
 import { Inbox } from "@rat-king/ratking-client/ratking";
-import { Console, Effect, FileSystem, Result, Schema } from "effect";
+import { secretStoreLayer } from "@rat-king/ratking-client/secrets";
+import {
+  Config,
+  ConfigProvider,
+  Console,
+  Effect,
+  FileSystem,
+  Option,
+  Result,
+  Schema,
+} from "effect";
+import { HttpClient } from "effect/http";
 import { expect } from "vitest";
 
 import { harness } from "../../../packages/pi-ratking/test/harness.ts";
 import { runRatking } from "../src/main.ts";
 import { Wiring } from "../src/session.ts";
-import { captured, fakeMailbox, people, TESTER } from "./fixture.ts";
+import {
+  captured,
+  ENDPOINT,
+  fakeMailbox,
+  people,
+  SERVICE,
+  TESTER,
+} from "./fixture.ts";
 
 const Label = Schema.String.check(Schema.isPattern(/^[a-z]{1,12}$/u));
 
@@ -123,6 +142,98 @@ for (const mode of ["script", "both"] as const) {
     { arbitrary: { runs: 8 }, timeout: 30_000 }
   );
 }
+
+it.effect.prop(
+  "send --as signs with the mounted script identity for slashed names",
+  [Label],
+  ([label]) =>
+    Effect.gen(function* mountedSigner() {
+      const fs = yield* FileSystem.FileSystem;
+
+      const scratch = Option.getOrUndefined(
+        yield* Config.option(Config.String("TMPDIR"))
+      );
+
+      const directory = yield* fs.makeTempDirectoryScoped({
+        directory: scratch,
+      });
+
+      const state = yield* fs.makeTempDirectoryScoped({ directory: scratch });
+
+      const who = yield* people;
+
+      const name = `acme/${label}-job`;
+
+      yield* fs.writeFileString(
+        `${directory}/rat_king_script_acme-${label}-job_identity`,
+        JSON.stringify(who.tester),
+        { mode: 0o600 }
+      );
+
+      const mailbox = fakeMailbox([]);
+
+      const wiring = harness(state, mailbox.http, [], {
+        reserved: { [name]: { did: TESTER } },
+        secretLayer: secretStoreLayer,
+      });
+
+      yield* Effect.gen(function* send() {
+        yield* Directory.use((peers) =>
+          peers.record("peer", who.peerDocument)
+        ).pipe(Effect.provide(wiring));
+
+        const out = captured();
+
+        yield* runRatking([
+          "send",
+          "--to",
+          "peer",
+          "--body",
+          label,
+          "--as",
+          name,
+          "--json",
+        ]).pipe(
+          Effect.provideService(Console.Console, out.console),
+          Effect.provideService(Wiring, wiring)
+        );
+
+        expect(out.stderr, out.stderr.join("\n")).toEqual([]);
+      }).pipe(
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromUnknown({
+              CREDENTIALS_DIRECTORY: directory,
+              RAT_KING_SECRET_SOURCE: "systemd",
+            })
+          )
+        )
+      );
+
+      const [envelope] = mailbox.sends;
+
+      if (envelope === undefined) {
+        throw new Error("Missing sent envelope");
+      }
+
+      const opened = yield* RatKingMailbox.use((peer) =>
+        peer.open(envelope)
+      ).pipe(
+        Effect.provide(
+          layer({
+            documents: [who.testerDocument],
+            endpoint: ENDPOINT,
+            identity: who.peer,
+            serviceDid: SERVICE,
+          })
+        ),
+        Effect.provideService(HttpClient.HttpClient, mailbox.http)
+      );
+
+      expect(opened).toMatchObject({ senderDid: TESTER, verified: true });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 8 } }
+);
 
 it.effect.prop(
   "neither candidate: attach refuses NoIdentity without minting or using an arbitrary secret",

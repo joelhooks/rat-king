@@ -9,7 +9,11 @@ import * as Schema from "effect/Schema";
 import { Settings } from "./config.ts";
 import { scriptSecretName, secretName } from "./name.ts";
 import { runCommand } from "./process.ts";
-import { secretSource, systemdCredential } from "./systemd-credentials.ts";
+import {
+  CredentialSlot,
+  secretSource,
+  systemdCredential,
+} from "./systemd-credentials.ts";
 
 export class SecretError extends Schema.TaggedError<SecretError>()(
   "SecretError",
@@ -64,15 +68,20 @@ const systemdStore = SecretStore.of({
     Effect.fail(
       new SecretError({ reason: "Systemd credentials are read only" })
     ),
-  exists: (name) =>
-    systemdCredential(name).pipe(
+  exists: (name) => {
+    if (!Schema.is(CredentialSlot)(name)) {
+      return Effect.succeed(false);
+    }
+
+    return systemdCredential(name).pipe(
       Effect.as(true),
       Effect.catchIf(
         ({ kind }) => kind === "absent",
         () => Effect.succeed(false)
       ),
       Effect.mapError(({ reason }) => new SecretError({ reason }))
-    ),
+    );
+  },
   lease: systemdLease,
 });
 
