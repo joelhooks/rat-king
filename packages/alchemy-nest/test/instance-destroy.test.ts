@@ -52,7 +52,14 @@ import { checkedRead, checkedStack } from "./checked-stack.ts";
 import { BucketFixture } from "./instance-bucket-model.ts";
 import { goneFixture } from "./instance-teardown-model.ts";
 import type { WorkerMode } from "./instance-worker-model.ts";
-import { isWorkerInstall, WorkerFixture } from "./instance-worker-model.ts";
+import {
+  celldVersion,
+  deployReceipt,
+  isWorkerInstall,
+  nodeState,
+  readsNodeState,
+  WorkerFixture,
+} from "./instance-worker-model.ts";
 
 const host = {
   dataRoot: "/srv/example/mailbox",
@@ -238,6 +245,11 @@ const runtime = Layer.effectContext(
         if (isWorkerInstall(argv)) {
           worker = "installed";
           installs += 1;
+
+          return Effect.succeed({
+            code: 0,
+            stdout: JSON.stringify(deployReceipt(celldVersion)),
+          });
         }
 
         if (argv[0] === "systemd-run") {
@@ -303,17 +315,24 @@ const runtime = Layer.effectContext(
 
         if (
           argv[0] === "sh" ||
-          argv[0] === "curl" ||
-          (argv[0] === "python3" &&
-            argv[2] ===
-              storeSocketScript
-                .replace("seaweedfs-s3-18333.sock", "seaweedfs-s3-28016.sock")
-                .replace(
-                  "seaweedfs-s3-grpc-28333.sock",
-                  "seaweedfs-s3-grpc-28017.sock"
-                ))
+          argv[2] ===
+            storeSocketScript
+              .replace("seaweedfs-s3-18333.sock", "seaweedfs-s3-28016.sock")
+              .replace(
+                "seaweedfs-s3-grpc-28333.sock",
+                "seaweedfs-s3-grpc-28017.sock"
+              )
         ) {
           return Effect.succeed({ code: 0, stdout: "ready" });
+        }
+
+        if (argv[0] === "curl") {
+          return Effect.succeed({
+            code: 0,
+            stdout: readsNodeState(argv)
+              ? JSON.stringify(nodeState(celldVersion, installs + 1))
+              : "ready",
+          });
         }
 
         return fake.shell.exec(argv);

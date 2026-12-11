@@ -1,16 +1,37 @@
 import * as Test from "@alchemy.run/test/Vitest";
-import { Context, Effect, Layer } from "effect";
+import { it } from "@effect/vitest";
+import { noopSession } from "alchemy/Report";
+import {
+  Arbitrary,
+  Clock,
+  Context,
+  Effect,
+  Fiber,
+  Layer,
+  Result,
+  Schema,
+} from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
+import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
+import { DeploymentError } from "../src/deployment-config.ts";
 import {
   Deployment,
   DeploymentProvider,
   bindingConfigurationScriptFor,
 } from "../src/deployment.ts";
+import type { DeploymentAttributes } from "../src/deployment.ts";
 import { makeFakeShell } from "../src/fake-shell.ts";
 import { HostShell } from "../src/host-shell.ts";
 import { checkedStack } from "./checked-stack.ts";
+import {
+  celldVersion,
+  deployReceipt,
+  isWorkerInstall,
+  nodeState,
+  readsNodeState,
+} from "./instance-worker-model.ts";
 
 class Commands extends Context.Service<Commands, (readonly string[])[]>()(
   "Test/DeploymentCommands"
@@ -51,7 +72,14 @@ const runtime = Layer.effectContext(
           Effect.sync(() => {
             commands.push(argv);
 
-            return { code: 0, stdout: "" };
+            return {
+              code: 0,
+              stdout: JSON.stringify(
+                readsNodeState(argv)
+                  ? nodeState(celldVersion, 1)
+                  : deployReceipt(celldVersion)
+              ),
+            };
           }),
       }),
       Context.add(
@@ -64,6 +92,176 @@ const runtime = Layer.effectContext(
       )
     );
   })
+);
+
+const reconcile = Effect.fn(function* reconcile(
+  news: typeof props,
+  output?: DeploymentAttributes
+) {
+  const provider = yield* Deployment.Provider;
+
+  return yield* provider.reconcile({
+    bindings: [],
+    fqn: "worker",
+    id: "worker",
+    instanceId: "worker",
+    news,
+    olds: output,
+    output,
+    session: noopSession,
+  });
+});
+
+const adoptionFixture = Effect.fn(function* adoptionFixture(delayMs: number) {
+  const fake = yield* makeFakeShell();
+  const previous = "320013d44afc20c7";
+  let served = previous;
+  let published = previous;
+  let publishedAt = 0;
+  let generation = 0;
+  let deploys = 0;
+  let reloads = 0;
+
+  const exec: typeof fake.shell.exec = (argv) =>
+    Effect.gen(function* command() {
+      const now = yield* Clock.currentTimeMillis;
+
+      if (isWorkerInstall(argv)) {
+        deploys += 1;
+        published = deploys === 1 ? previous : celldVersion;
+        publishedAt = now;
+
+        return { code: 0, stdout: JSON.stringify(deployReceipt(published)) };
+      }
+
+      if (argv[0] === "curl" && argv.at(-1)?.endsWith("/reload") === true) {
+        reloads += 1;
+        served = published;
+        generation += 1;
+      }
+
+      if (readsNodeState(argv)) {
+        if (served !== published && now - publishedAt >= delayMs) {
+          served = published;
+          generation += 1;
+        }
+
+        return {
+          code: 0,
+          stdout: JSON.stringify(nodeState(served, generation + 1)),
+        };
+      }
+
+      return { code: 0, stdout: "" };
+    });
+
+  const providers = DeploymentProvider().pipe(
+    Layer.provide(
+      Layer.merge(
+        Layer.succeed(HostShell, { ...fake.shell, exec }),
+        Layer.succeed(
+          HttpClient.HttpClient,
+          HttpClient.make((request) =>
+            Effect.succeed(
+              HttpClientResponse.fromWeb(request, Response.json(identity))
+            )
+          )
+        )
+      )
+    )
+  );
+
+  return {
+    counts: () => ({ adoptions: generation, deploys, reloads }),
+    previous,
+    providers,
+  };
+});
+
+const change = (kind: "bundle" | "configuration") =>
+  kind === "bundle"
+    ? { ...props, bundle: "export default { fetch: () => new Response() };" }
+    : {
+        ...props,
+        configuration: props.configuration.replace(
+          '"vars":{}',
+          '"vars":{"REGION":"example"}'
+        ),
+      };
+
+it.effect.prop(
+  "bundle and Wrangler config updates each adopt once without a forced reload",
+  {
+    kind: Arbitrary.schema(Schema.Literals(["bundle", "configuration"])),
+    seconds: Arbitrary.schema(
+      Schema.Int.check(Schema.isBetween({ maximum: 32, minimum: 1 }))
+    ),
+  },
+  ({ kind, seconds }) =>
+    Effect.gen(function* update() {
+      const fixture = yield* adoptionFixture(seconds * 1000);
+
+      const first = yield* reconcile(props).pipe(
+        Effect.provide(fixture.providers)
+      );
+
+      const fiber = yield* reconcile(change(kind), first).pipe(
+        Effect.provide(fixture.providers),
+        Effect.forkChild
+      );
+
+      yield* TestClock.adjust(`${seconds + 1} seconds`);
+      yield* Fiber.join(fiber);
+
+      expect(fixture.counts()).toEqual({
+        adoptions: 1,
+        deploys: 2,
+        reloads: 0,
+      });
+    })
+);
+
+it.effect(
+  "a config update whose pointer never adopts fails with the expected and observed celld versions",
+  () =>
+    Effect.gen(function* timeout() {
+      const fixture = yield* adoptionFixture(Infinity);
+
+      const first = yield* reconcile(props).pipe(
+        Effect.provide(fixture.providers)
+      );
+
+      const fiber = yield* reconcile(change("configuration"), first).pipe(
+        Effect.provide(fixture.providers),
+        Effect.result,
+        Effect.forkChild
+      );
+
+      yield* TestClock.adjust("90 seconds");
+
+      const result = yield* Fiber.join(fiber);
+
+      expect(Result.isFailure(result)).toBe(true);
+
+      if (Result.isFailure(result)) {
+        expect(result.failure).toBeInstanceOf(DeploymentError);
+
+        if (Schema.is(DeploymentError)(result.failure)) {
+          expect(result.failure.reason).toContain(
+            `expected celld version ${celldVersion}`
+          );
+          expect(result.failure.reason).toContain(
+            `last observed ${fixture.previous}`
+          );
+        }
+      }
+
+      expect(fixture.counts()).toEqual({
+        adoptions: 0,
+        deploys: 2,
+        reloads: 0,
+      });
+    })
 );
 
 const { test } = Test.make({
