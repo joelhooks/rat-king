@@ -19,7 +19,7 @@ final class ApprovalReplyTests: XCTestCase {
         let font = try XCTUnwrap(rendered.attribute(.font, at: 0, effectiveRange: nil) as? UIFont)
         XCTAssertGreaterThan(font.pointSize, UIFont.preferredFont(forTextStyle: .body,
             compatibleWith: UITraitCollection(preferredContentSizeCategory: .large)).pointSize)
-        XCTAssertGreaterThan(label.sizeThatFits(CGSize(width: 288, height: .greatestFiniteMagnitude)).height, font.lineHeight)
+        XCTAssertGreaterThan(label.sizeThatFits(CGSize(width: 288, height: CGFloat.greatestFiniteMagnitude)).height, font.lineHeight)
     }
 
     func testAskShapeKeepsThe48UnitActionAndRejectsEachBrokenLine() throws {

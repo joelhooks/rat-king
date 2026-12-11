@@ -176,6 +176,7 @@ struct ExactApprovalAction: UIViewRepresentable {
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView label: UILabel, context: Context) -> CGSize? {
         // Measure all lines, not just the height offered by ViewThatFits.
-        label.sizeThatFits(CGSize(width: proposal.width ?? .greatestFiniteMagnitude, height: .greatestFiniteMagnitude))
+        let unbounded = CGFloat.greatestFiniteMagnitude
+        return label.sizeThatFits(CGSize(width: proposal.width ?? unbounded, height: unbounded))
     }
 }
