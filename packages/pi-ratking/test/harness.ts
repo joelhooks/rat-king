@@ -13,6 +13,7 @@ import {
   AdmissionBackoff,
 } from "@rat-king/ratking-client/ratking";
 import { SecretStore } from "@rat-king/ratking-client/secrets";
+import type { secretStoreLayer } from "@rat-king/ratking-client/secrets";
 import { Effect, FileSystem, Layer, Option, Redacted, Duration } from "effect";
 import { HttpClient } from "effect/http";
 
@@ -61,6 +62,7 @@ export const harness = (
     readonly documents?: readonly string[];
     readonly secrets?: Map<string, string>;
     readonly secretStore?: typeof SecretStore.Service;
+    readonly secretLayer?: typeof secretStoreLayer;
   } = {},
   filesystem?: FileSystem.FileSystem
 ) =>
@@ -68,9 +70,10 @@ export const harness = (
     Layer.provideMerge(Layer.succeed(AdmissionBackoff, () => Duration.zero)),
     Layer.provideMerge(issuer),
     Layer.provideMerge(
-      overrides.secretStore === undefined
-        ? secrets(overrides.secrets ?? new Map<string, string>())
-        : Layer.succeed(SecretStore, overrides.secretStore)
+      overrides.secretLayer ??
+        (overrides.secretStore === undefined
+          ? secrets(overrides.secrets ?? new Map<string, string>())
+          : Layer.succeed(SecretStore, overrides.secretStore))
     ),
     Layer.provideMerge(directoryLayer),
     Layer.provideMerge(
