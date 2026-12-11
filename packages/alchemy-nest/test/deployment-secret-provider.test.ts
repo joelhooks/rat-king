@@ -112,7 +112,16 @@ const reconcile = Effect.fn(function* reconcile(
   });
 });
 
-const adoptionFixture = Effect.fn(function* adoptionFixture(delayMs: number) {
+const readbackFault = Schema.Literals(["prefix", "worker", "receipt", "state"]);
+
+const wrongPrefix = "deploy/other-worker/same-version";
+
+const wrongWorker = { commit: "other-commit", version: "other-version" };
+
+const adoptionFixture = Effect.fn(function* adoptionFixture(
+  delayMs: number,
+  fault?: typeof readbackFault.Type
+) {
   const fake = yield* makeFakeShell();
   const previous = "320013d44afc20c7";
   let served = previous;
@@ -131,7 +140,13 @@ const adoptionFixture = Effect.fn(function* adoptionFixture(delayMs: number) {
         published = deploys === 1 ? previous : celldVersion;
         publishedAt = now;
 
-        return { code: 0, stdout: JSON.stringify(deployReceipt(published)) };
+        return {
+          code: 0,
+          stdout:
+            fault === "receipt"
+              ? "not json"
+              : JSON.stringify(deployReceipt(published)),
+        };
       }
 
       if (argv[0] === "curl" && argv.at(-1)?.endsWith("/reload") === true) {
@@ -146,9 +161,16 @@ const adoptionFixture = Effect.fn(function* adoptionFixture(delayMs: number) {
           generation += 1;
         }
 
+        const state = nodeState(served, generation + 1);
+
+        if (fault === "prefix") {
+          state.deployment.prefix = wrongPrefix;
+        }
+
         return {
           code: 0,
-          stdout: JSON.stringify(nodeState(served, generation + 1)),
+          stdout:
+            fault === "state" ? '{"deployment":{}}' : JSON.stringify(state),
         };
       }
 
@@ -163,7 +185,10 @@ const adoptionFixture = Effect.fn(function* adoptionFixture(delayMs: number) {
           HttpClient.HttpClient,
           HttpClient.make((request) =>
             Effect.succeed(
-              HttpClientResponse.fromWeb(request, Response.json(identity))
+              HttpClientResponse.fromWeb(
+                request,
+                Response.json(fault === "worker" ? wrongWorker : identity)
+              )
             )
           )
         )
@@ -259,6 +284,57 @@ it.effect(
       expect(fixture.counts()).toEqual({
         adoptions: 0,
         deploys: 2,
+        reloads: 0,
+      });
+    })
+);
+
+const faultReasons = {
+  prefix: ["deploy/example-worker/320013d44afc20c7", wrongPrefix],
+  receipt: ["Invalid celld deploy receipt"],
+  state: ["last observed unavailable", "Malformed node /state response"],
+  worker: [
+    identity.version,
+    identity.commit,
+    wrongWorker.version,
+    wrongWorker.commit,
+    "Worker identity mismatch",
+  ],
+};
+
+it.effect.each(readbackFault.literals)(
+  "rejects %s readback faults with a typed diagnostic",
+  (fault) =>
+    Effect.gen(function* rejectedReadback() {
+      const fixture = yield* adoptionFixture(0, fault);
+
+      const fiber = yield* reconcile(props).pipe(
+        Effect.provide(fixture.providers),
+        Effect.result,
+        Effect.forkChild
+      );
+
+      if (fault !== "receipt") {
+        yield* TestClock.adjust("75 seconds");
+      }
+
+      const result = yield* Fiber.join(fiber);
+
+      expect(Result.isFailure(result)).toBe(true);
+
+      if (Result.isFailure(result)) {
+        expect(result.failure).toBeInstanceOf(DeploymentError);
+
+        if (Schema.is(DeploymentError)(result.failure)) {
+          for (const reason of faultReasons[fault]) {
+            expect(result.failure.reason).toContain(reason);
+          }
+        }
+      }
+
+      expect(fixture.counts()).toEqual({
+        adoptions: 0,
+        deploys: 1,
         reloads: 0,
       });
     })

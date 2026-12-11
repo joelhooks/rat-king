@@ -258,7 +258,7 @@ export const DeploymentProvider = () =>
           observed.commit !== props.commit
         ) {
           return yield* new DeploymentError({
-            reason: "Bundle identity does not match",
+            reason: `Worker identity mismatch: observed version ${JSON.stringify(observed.version)}, commit ${JSON.stringify(observed.commit)}`,
           });
         }
 
@@ -276,6 +276,8 @@ export const DeploymentProvider = () =>
             typeof nodeDeployment.Type | null
           >(null);
 
+          const lastVerification = yield* Ref.make("node state not yet read");
+
           const probe = Effect.gen(function* probe() {
             const stdout = yield* must(shell, [
               "curl",
@@ -287,10 +289,23 @@ export const DeploymentProvider = () =>
               "--max-time",
               "5",
               new URL("/state", props.internalUrl).href,
-            ]);
+            ]).pipe(
+              Effect.mapError(
+                () =>
+                  new DeploymentError({ reason: "Node /state request failed" })
+              )
+            );
 
-            const { deployment } =
-              yield* Schema.decodeEffect(nodeState)(stdout);
+            const { deployment } = yield* Schema.decodeEffect(nodeState)(
+              stdout
+            ).pipe(
+              Effect.mapError(
+                () =>
+                  new DeploymentError({
+                    reason: "Malformed node /state response",
+                  })
+              )
+            );
 
             yield* Ref.set(lastObserved, deployment);
 
@@ -303,9 +318,19 @@ export const DeploymentProvider = () =>
               });
             }
 
-            if (!(yield* version(props))) {
+            const verified = yield* version(props).pipe(
+              Effect.catchTag("HttpClientError", () =>
+                Effect.fail(
+                  new DeploymentError({
+                    reason: "Worker version request or body read failed",
+                  })
+                )
+              )
+            );
+
+            if (!verified) {
               return yield* new DeploymentError({
-                reason: "Installed worker has no version identity",
+                reason: "Worker response has no valid version identity",
               });
             }
 
@@ -313,26 +338,24 @@ export const DeploymentProvider = () =>
           });
 
           yield* probe.pipe(
+            Effect.tapError((error) => Ref.set(lastVerification, error.reason)),
             Effect.retry(Schedule.spaced("1 second")),
             Effect.timeoutOrElse({
               duration: pointerPollAndBuildBudget,
               orElse: () =>
-                Ref.get(lastObserved).pipe(
-                  Effect.flatMap((observed) => {
+                Effect.all([
+                  Ref.get(lastObserved),
+                  Ref.get(lastVerification),
+                ]).pipe(
+                  Effect.flatMap(([observed, verification]) => {
                     const actual =
                       observed === null
                         ? "unavailable"
                         : `${observed.version} (${observed.prefix})`;
 
-                    const worker =
-                      observed?.version === receipt.version &&
-                      observed.prefix === prefix
-                        ? `; worker did not confirm ${props.version} (${props.commit})`
-                        : "";
-
                     return Effect.fail(
                       new DeploymentError({
-                        reason: `Deployment readback timed out: expected celld version ${receipt.version} (${prefix}), last observed ${actual}${worker}`,
+                        reason: `Deployment readback timed out: expected celld version ${receipt.version} (${prefix}), last observed ${actual}; expected worker version ${JSON.stringify(props.version)}, commit ${JSON.stringify(props.commit)}; last verification: ${verification}`,
                       })
                     );
                   })
