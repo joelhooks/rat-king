@@ -33,12 +33,13 @@ const unavailable = () =>
   new T3ProjectionError({ reason: "T3 projection is unavailable" });
 
 const projectionSql = (
-  extra = ""
+  extra = "",
+  joins = ""
 ) => `SELECT t.archived_at, t.created_at, t.deleted_at, t.updated_at, r.completed_at, r.run_id ${extra}
   FROM orchestration_v2_projection_threads t
   LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = (
     SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = t.thread_id ORDER BY ordinal DESC LIMIT 1
-  ) WHERE t.thread_id = ?`;
+  ) ${joins} WHERE t.thread_id = ?`;
 
 const ProbeProjection = Schema.Struct({
   ...Projection.fields,
@@ -76,6 +77,82 @@ const read = <S extends Schema.ConstraintDecoder<unknown>>(
 
 export const readProjection = (file: string, thread: string) =>
   read(file, thread, projectionSql(), Projection);
+
+const WakeProjection = Schema.Struct({
+  ...ProbeProjection.fields,
+  fallbackReason: Schema.NullOr(Schema.String),
+  unknownRunStatus: Schema.Literals([0, 1]),
+});
+
+const runTable = "orchestration_v2_projection_runs";
+
+const latestWithStatus = (statuses: string) =>
+  `SELECT run_id FROM ${runTable}
+    WHERE thread_id = t.thread_id AND status IN (${statuses})
+    ORDER BY ordinal DESC LIMIT 1`;
+
+const wakeSql = projectionSql(
+  `,
+    COALESCE(activity.status, r.status, 'idle') AS status,
+    COALESCE(active.run_id, CASE WHEN activity.status = 'waiting' THEN activity.run_id END) AS activeRunId,
+    (SELECT COUNT(*) FROM orchestration_v2_projection_runtime_requests
+      WHERE thread_id = t.thread_id AND status = 'pending') AS pendingRequestCount,
+    EXISTS (SELECT 1 FROM ${runTable} unknown_run WHERE unknown_run.thread_id = t.thread_id
+      AND unknown_run.status NOT IN ('queued', 'preparing', 'starting', 'running', 'waiting',
+        'completed', 'failed', 'cancelled', 'interrupted', 'rolled_back')) AS unknownRunStatus,
+    CASE
+      WHEN r.status = 'queued' AND json_extract(r.payload_json, '$.queueHeld') IS 1
+        THEN 'latest run is held in the queue'
+      WHEN r.status = 'cancelled' AND json_extract(r.payload_json, '$.startedAt') IS NULL
+        AND r.completed_at IS NOT NULL AND EXISTS (
+          SELECT 1 FROM ${runTable} earlier WHERE earlier.thread_id = t.thread_id
+            AND earlier.ordinal < r.ordinal AND earlier.status <> 'queued'
+            AND (earlier.completed_at IS NULL OR julianday(earlier.completed_at) >= julianday(r.completed_at))
+        ) THEN 'latest run was cancelled before it started'
+      WHEN EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_messages prompt
+          WHERE prompt.message_id IN (json_extract(r.payload_json, '$.userMessageId'),
+            json_extract(active.payload_json, '$.userMessageId'), json_extract(activity.payload_json, '$.userMessageId'))
+          AND prompt.role = 'user'
+          AND lower(trim(json_extract(prompt.payload_json, '$.text'),
+            char(9, 10, 11, 12, 13, 32, 160, 5760, 8192, 8193, 8194, 8195,
+              8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288, 65279))) = '/compact'
+          AND (json_extract(prompt.payload_json, '$.idleCompaction') IS NOT NULL
+            OR (json_extract(prompt.payload_json, '$.createdBy') = 'agent'
+                AND json_extract(prompt.payload_json, '$.creationSource') = 'server'))
+        ) THEN 'T3 may hide an idle compaction run'
+      WHEN EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_turn_items item WHERE item.thread_id = t.thread_id
+          AND item.type = 'error' AND item.status = 'failed'
+          AND CASE WHEN json_valid(item.payload_json) THEN
+            json_extract(item.payload_json, '$.failure.class') = 'usage_limit' ELSE 0 END
+        ) THEN 'T3 may present a different run after a usage limit'
+      WHEN EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_provider_threads p WHERE p.thread_id = t.thread_id
+          AND CASE WHEN json_valid(p.payload_json) THEN
+            json_array_length(p.payload_json, '$.pendingBackgroundTasks') > 0 ELSE 0 END
+        ) OR EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_turn_items i WHERE i.thread_id = t.thread_id
+          AND i.type IN ('dynamic_tool', 'subagent') AND i.status IN ('pending', 'running', 'waiting')
+          AND NOT (i.type = 'dynamic_tool' AND json_extract(i.payload_json, '$.input.persistent') IS 1)
+        ) OR EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_subagents task JOIN ${runTable} task_run ON task_run.run_id = task.run_id
+          WHERE task.thread_id = t.thread_id AND task.status IN ('completed', 'interrupted', 'failed', 'cancelled')
+            AND task.completion_delivery_state IN ('pending', 'claimed') AND task.origin = 'app_owned'
+            AND task_run.status <> 'rolled_back'
+            AND json_extract(task_run.payload_json, '$.delegatedCompletion.disposition') = 'open'
+            AND json_extract(task_run.payload_json, '$.delegatedCompletion.delivery.messageId') IS NOT NULL
+        ) OR EXISTS (
+        SELECT 1 FROM json_each(t.payload_json, '$.pullRequests') pr
+          WHERE json_type(pr.value, '$.watch') IS 'object'
+        ) THEN 'background work may hold completion'
+    END AS fallbackReason`,
+  `LEFT JOIN ${runTable} active ON active.run_id = (${latestWithStatus("'preparing', 'starting', 'running'")})
+   LEFT JOIN ${runTable} activity ON activity.run_id = (${latestWithStatus("'preparing', 'starting', 'running', 'waiting'")})`
+);
+
+export const readWakeProjection = (file: string, thread: string) =>
+  read(file, thread, wakeSql, WakeProjection);
 
 export const readProbeProjection = (file: string, thread: string) =>
   read(

@@ -1,8 +1,25 @@
+import { DatabaseSync } from "node:sqlite";
+
+import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { Arbitrary, DateTime, Schema } from "effect";
+import { readWakeProjection } from "@rat-king/ratking-client/t3-projection";
+import {
+  Arbitrary,
+  DateTime,
+  Effect,
+  Fiber,
+  FileSystem,
+  Logger,
+  Result,
+  Schema,
+  Sink,
+  Stream,
+} from "effect";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
-import { wakeCheck } from "../src/t3-wake.ts";
+import { t3, wakeCheck } from "../src/t3-wake.ts";
 
 const Condition = Schema.Literals([
   "eligible",
@@ -96,4 +113,265 @@ it.prop(
       ["eligible", "initial", "fallback", "rolled_back"].includes(condition)
     );
   }
+);
+
+const Fixture = Schema.Literals([
+  "idle",
+  "completed",
+  "running",
+  "waiting",
+  "pending",
+  "archived",
+]);
+
+const date = "1969-12-31T23:59:00.000Z";
+
+const fixture = (state: typeof Fixture.Type, pendingCount: number, items = 0) =>
+  Effect.gen(function* makeFixture() {
+    const fs = yield* FileSystem.FileSystem;
+
+    const base = yield* fs.makeTempDirectoryScoped();
+
+    yield* fs.makeDirectory(`${base}/userdata`);
+
+    const file = `${base}/userdata/statev2.sqlite`;
+
+    const db = new DatabaseSync(file);
+
+    try {
+      db.exec(`
+        CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, archived_at TEXT, deleted_at TEXT, created_at TEXT, updated_at TEXT, payload_json TEXT);
+        CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT, ordinal INTEGER, status TEXT, completed_at TEXT, payload_json TEXT);
+        CREATE UNIQUE INDEX runs_ordinal ON orchestration_v2_projection_runs(thread_id, ordinal);
+        CREATE INDEX runs_status ON orchestration_v2_projection_runs(thread_id, status);
+        CREATE TABLE orchestration_v2_projection_runtime_requests (thread_id TEXT, status TEXT);
+        CREATE INDEX requests_status ON orchestration_v2_projection_runtime_requests(thread_id, status);
+        CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, role TEXT, payload_json TEXT);
+        CREATE TABLE orchestration_v2_projection_provider_threads (thread_id TEXT, payload_json TEXT);
+        CREATE TABLE orchestration_v2_projection_subagents (thread_id TEXT, run_id TEXT, status TEXT, completion_delivery_state TEXT, origin TEXT);
+        CREATE TABLE orchestration_v2_projection_turn_items (thread_id TEXT, type TEXT, status TEXT, payload_json TEXT);
+        CREATE INDEX items_type_status ON orchestration_v2_projection_turn_items(thread_id, type, status);
+        INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('other-thread', 'pending'), ('thread-1', 'resolved');
+      `);
+
+      db.prepare(
+        `INSERT INTO orchestration_v2_projection_threads VALUES ('thread-1', ?, NULL, ?, ?, '{}')`
+      ).run(state === "archived" ? date : null, date, date);
+
+      if (state !== "idle") {
+        const live = state === "running" || state === "waiting";
+
+        db.prepare(
+          `INSERT INTO orchestration_v2_projection_runs VALUES ('run-1', 'thread-1', 1, ?, ?, '{}')`
+        ).run(live ? state : "completed", live ? null : date);
+      }
+
+      db.prepare(`WITH RECURSIVE seq(n) AS (SELECT 1 WHERE ? > 0 UNION ALL SELECT n+1 FROM seq WHERE n < ?)
+        INSERT INTO orchestration_v2_projection_runtime_requests SELECT 'thread-1', 'pending' FROM seq`).run(
+        pendingCount,
+        pendingCount
+      );
+
+      db.prepare(`WITH RECURSIVE seq(n) AS (SELECT 1 WHERE ? > 0 UNION ALL SELECT n+1 FROM seq WHERE n < ?)
+        INSERT INTO orchestration_v2_projection_turn_items SELECT 'thread-1', 'assistant_message', 'completed', '{}' FROM seq`).run(
+        items,
+        items
+      );
+    } finally {
+      db.close();
+    }
+
+    return { base, file };
+  });
+
+const noSpawn = ChildProcessSpawner.make(() =>
+  Effect.die("Unexpected thread show")
+);
+
+it.effect.prop(
+  "maps indexed T3 rows and holds live runs, pending requests and archived threads without a subprocess",
+  [
+    Arbitrary.schema(Fixture),
+    Arbitrary.schema(
+      Schema.Int.check(Schema.isBetween({ maximum: 6, minimum: 1 }))
+    ),
+  ],
+  ([state, count]) =>
+    Effect.gen(function* mapping() {
+      const pending = state === "pending" ? count : 0;
+
+      const { base, file } = yield* fixture(state, pending);
+
+      const row = yield* readWakeProjection(file, "thread-1");
+
+      expect(row).toMatchObject({
+        activeRunId:
+          state === "running" || state === "waiting" ? "run-1" : null,
+        archived_at: state === "archived" ? date : null,
+        pendingRequestCount: pending,
+        run_id: state === "idle" ? null : "run-1",
+        status:
+          state === "pending" || state === "archived" ? "completed" : state,
+      });
+
+      const proof = yield* t3("fake-t3", base).check("thread-1", 0);
+
+      expect(proof !== null).toBe(state === "idle" || state === "completed");
+    }).pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+      Effect.provide(NodeServices.layer)
+    )
+);
+
+it.effect(
+  "checks a 17,000-item thread in under a second without spawning thread show",
+  () =>
+    Effect.gen(function* timing() {
+      const { base } = yield* fixture("completed", 0, 17_000);
+
+      const started = performance.now();
+
+      const proof = yield* t3("fake-t3", base).check("thread-1", 0);
+
+      expect(performance.now() - started).toBeLessThan(1000);
+
+      expect(proof?.settledRun).toBe("run-1");
+    }).pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+      Effect.provide(NodeServices.layer)
+    )
+);
+
+it.effect.each([
+  "missing-fields",
+  "ambiguous",
+  "pending",
+  "unknown",
+  "timeout",
+])(
+  "fallback for %s logs a reason, checks safety and uses the 90-second deadline",
+  (mode) =>
+    Effect.gen(function* fallback() {
+      const { base, file } = yield* fixture(
+        "completed",
+        mode === "pending" ? 1 : 0
+      );
+
+      const db = new DatabaseSync(file);
+
+      try {
+        if (mode === "ambiguous" || mode === "pending") {
+          db.exec(
+            `INSERT INTO orchestration_v2_projection_provider_threads VALUES ('thread-1', '{"pendingBackgroundTasks":[{}]}')`
+          );
+        } else if (mode === "unknown") {
+          db.exec(
+            `UPDATE orchestration_v2_projection_runs SET status = 'future-status'`
+          );
+        } else {
+          db.exec(`DROP TABLE orchestration_v2_projection_runtime_requests`);
+        }
+      } finally {
+        db.close();
+      }
+
+      const stdout = Stream.succeed(
+        new TextEncoder().encode(
+          JSON.stringify({
+            thread: {
+              activeRunId: null,
+              archived: false,
+              latestRunId: "run-1",
+              pendingRequestCount: 0,
+              status: "completed",
+              threadId: "thread-1",
+            },
+          })
+        )
+      );
+
+      const logs: unknown[] = [];
+
+      const capture = Logger.layer([
+        Logger.make(({ message }) => logs.push(message)),
+      ]);
+
+      const spawned: string[][] = [];
+
+      const spawner = ChildProcessSpawner.make((command) =>
+        Effect.sync(() => {
+          if (ChildProcess.isStandardCommand(command)) {
+            spawned.push([command.command, ...command.args.map(String)]);
+          }
+
+          return ChildProcessSpawner.makeHandle({
+            all: stdout,
+            exitCode: Effect.sleep(
+              mode === "timeout" ? "91 seconds" : "60 seconds"
+            ).pipe(Effect.as(ChildProcessSpawner.ExitCode(0))),
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+            isRunning: Effect.succeed(false),
+            kill: () => Effect.void,
+            pid: ChildProcessSpawner.ProcessId(1),
+            stderr: Stream.empty,
+            stdin: Sink.drain,
+            stdout,
+            unref: Effect.succeed(Effect.void),
+          });
+        })
+      );
+
+      const checked = yield* t3("fake-t3", base)
+        .check("thread-1", 0)
+        .pipe(
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            spawner
+          ),
+          Effect.provide(capture),
+          Effect.result,
+          Effect.forkScoped
+        );
+
+      yield* TestClock.adjust(mode === "timeout" ? "90 seconds" : "60 seconds");
+
+      const result = yield* Fiber.join(checked);
+
+      expect(spawned).toEqual([
+        [
+          "fake-t3",
+          "thread",
+          "show",
+          "--base-dir",
+          base,
+          "--messages",
+          "0",
+          "--json",
+          "thread-1",
+        ],
+      ]);
+
+      let reason = "projection row or fields unavailable";
+
+      if (mode === "ambiguous" || mode === "pending") {
+        reason = "background work may hold completion";
+      } else if (mode === "unknown") {
+        reason = "projection contains an unknown run status";
+      }
+
+      expect(logs.map(String)).toEqual([
+        `T3 wake check falling back to thread show: ${reason}`,
+      ]);
+
+      expect(Result.isFailure(result)).toBe(mode === "timeout");
+
+      if (Result.isFailure(result)) {
+        expect(result.failure).toMatchObject({ reason: "Command timed out" });
+      } else {
+        expect(result.success?.settledRun ?? null).toBe(
+          mode === "unknown" || mode === "pending" ? null : "run-1"
+        );
+      }
+    }).pipe(Effect.provide(NodeServices.layer))
 );

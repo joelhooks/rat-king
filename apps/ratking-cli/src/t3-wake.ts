@@ -4,6 +4,7 @@ import { runCommand } from "@rat-king/ratking-client/process";
 import {
   projectionFile,
   readProjection,
+  readWakeProjection,
 } from "@rat-king/ratking-client/t3-projection";
 import type { Projection } from "@rat-king/ratking-client/t3-projection";
 import { Clock, Effect, Schema } from "effect";
@@ -120,21 +121,22 @@ export const t3 = (binary: string, base: string) => {
       }
     });
 
-  const check = Effect.fn("T3Relay.check")(function* check(
-    threadId: string,
-    quietMs: number
-  ) {
-    const shown = yield* runCommand([
-      binary,
-      "thread",
-      "show",
-      "--base-dir",
-      base,
-      "--messages",
-      "0",
-      "--json",
-      threadId,
-    ]);
+  const show = Effect.fn("T3Relay.show")(function* show(threadId: string) {
+    const shown = yield* runCommand(
+      [
+        binary,
+        "thread",
+        "show",
+        "--base-dir",
+        base,
+        "--messages",
+        "0",
+        "--json",
+        threadId,
+      ],
+      undefined,
+      { timeoutMs: 90_000 }
+    );
 
     if (shown.code !== 0) {
       return yield* new RelayFault({ reason: "T3 thread show failed" });
@@ -142,12 +144,69 @@ export const t3 = (binary: string, base: string) => {
 
     const { thread } = yield* Schema.decodeEffect(Show)(shown.stdout);
 
-    const latest = yield* projection(threadId);
+    return thread;
+  });
+
+  const wakeProjection = (threadId: string) =>
+    readWakeProjection(file, threadId).pipe(
+      Effect.map((row) => row ?? null),
+      Effect.orElseSucceed(() => null)
+    );
+
+  const check = Effect.fn("T3Relay.check")(function* check(
+    threadId: string,
+    quietMs: number
+  ) {
+    const row = yield* wakeProjection(threadId);
+
+    if (row?.fallbackReason === null && row.unknownRunStatus === 0) {
+      return (
+        wakeCheck({
+          now: yield* Clock.currentTimeMillis,
+          projection: row,
+          quietMs,
+          thread: {
+            activeRunId: row.activeRunId,
+            archived: row.archived_at !== null,
+            latestRunId: row.run_id,
+            pendingRequestCount: row.pendingRequestCount,
+            status: row.status,
+            threadId,
+          },
+        }) ?? null
+      );
+    }
+
+    const reason =
+      row?.unknownRunStatus === 1
+        ? "projection contains an unknown run status"
+        : (row?.fallbackReason ?? "projection row or fields unavailable");
+
+    yield* Effect.logWarning(
+      `T3 wake check falling back to thread show: ${reason}`
+    );
+
+    const thread = yield* show(threadId);
+
+    const current = yield* wakeProjection(threadId);
+
+    const latest = current ?? (yield* projection(threadId));
 
     if (latest === undefined || thread.threadId !== threadId) {
       return yield* new RelayFault({
         reason: "T3 thread show disagrees with the projection",
       });
+    }
+
+    if (
+      row?.unknownRunStatus === 1 ||
+      (current !== null &&
+        (current.unknownRunStatus === 1 ||
+          current.activeRunId !== null ||
+          current.pendingRequestCount !== 0 ||
+          current.status === "queued"))
+    ) {
+      return null;
     }
 
     return (
