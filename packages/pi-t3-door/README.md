@@ -29,6 +29,12 @@ The default extension still treats every bridged turn as unverified. The desk ca
 
 `t3_door_countersign` takes the acknowledged T3 message ID, the short exact action, and an explicit customer-data classification. Retrying resends the same reserved envelope; it does not create a new ask. The admitted phone reply drives a separate `t3-door.countersign` Pi entry without changing the original turn. A protected consumer submits the exact action and turn binding over the local socket. The verifier re-reads both admissions, verifies signatures and encrypted proof as applicable, then atomically consumes the grant once. A transcript marker cannot authorize anything. See [THREAT.md](THREAT.md) for the preview check and release boundary.
 
+### Paired-phone display check
+
+From the repo root and with the desk's ordinary Rat King configuration, run `node packages/pi-t3-door/scripts/phone-preview-ask.ts --dry-run DESK_NAME PHONE_PIN_FILE EXPECTED_PHONE_DID`. This leases only an existing desk identity (or uses the launcher's inherited signer grant), reads the registered peer documents, checks the pairing pin, and builds and verifies the signed plaintext ask. It does not send. The JSON receipt contains a preview-only message ID, the expiry, and the fixed action `TEST: tap Cancel, do not send`.
+
+After that passes, the desk may run the same command **once** with `--send`. It sends one new ask and returns its actual message ID. Only an explicit `409 LeaseMismatch` triggers a second POST: the script resolves the desk's own live fence and submits the same signed envelope once. If no accepted receipt comes back, use the error's message ID to check admission before trying again. This script does not create or use a countersign ledger, so even a signed yes cannot grant approval. Keep the provider off during the check.
+
 ## Delivery and recovery
 
 - The shim persists a text dispatch before contacting Pi. A missing Pi socket fails the run with a queued receipt, not an empty success. Pi acknowledges after flushing the marked transcript entry. A swallowed preflight retires after 15 seconds. A transformed prompt is aborted before the provider call. An explicit abort retires queued and claimed messages, so restarting cannot replay them. Reopening the session reconciles transcript acknowledgements before considering redelivery. If Pi crashes after accepting a message but before saving its answer, the bridge reports interruption, not a second Pi turn.

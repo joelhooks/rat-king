@@ -5,6 +5,7 @@ import type { Es256Signer } from "@rat-king/envelope/es256";
 import * as Defs from "@rat-king/lexicon/defs";
 import * as Peer from "@rat-king/lexicon/mailbox.getPeerDocument";
 import * as Send from "@rat-king/lexicon/mailbox.send";
+import * as Resolve from "@rat-king/lexicon/runtime.resolveLease";
 import type { Transport } from "@rat-king/lexicon/transport";
 import { tid } from "@rat-king/mailbox-client";
 import { Document } from "@rat-king/mailbox-client/auth";
@@ -68,6 +69,52 @@ export const approvalMail = (
       return document;
     },
     Effect.mapError(() => refuse("authority"))
+  );
+
+  const post = Effect.fn("T3Door.postApprovalEnvelope")(function* post(
+    envelope: Send.InputValue["envelope"],
+    fence: Pick<Send.InputValue, "leaseId" | "generation">
+  ) {
+    const input = yield* Schema.encodeEffect(Send.Input)({
+      ...fence,
+      envelope,
+      wakeReason: "to",
+      woke: true,
+    });
+
+    return yield* transport.request({
+      input,
+      method: "POST",
+      nsid: Send.Method.nsid,
+      params: undefined,
+    });
+  });
+
+  const ownFence = Effect.fn("T3Door.resolveApprovalSenderFence")(
+    function* ownFence(did: Resolve.ParamsValue["did"]) {
+      const params = yield* Resolve.encodeParams({ did });
+
+      const response = yield* transport.request({
+        input: undefined,
+        method: "GET",
+        nsid: Resolve.Method.nsid,
+        params: Object.fromEntries(params),
+      });
+
+      if (response.kind !== "json" || response.status !== 200) {
+        return yield* refuse("admission");
+      }
+
+      const { lease } = yield* Schema.decodeUnknownEffect(Resolve.Output)(
+        response.body
+      );
+
+      if (lease.did !== did) {
+        return yield* refuse("admission");
+      }
+
+      return { generation: lease.generation, leaseId: lease.leaseId };
+    }
   );
 
   return {
@@ -139,18 +186,21 @@ export const approvalMail = (
     read: readAdmission(transport),
     send: Effect.fn("T3Door.sendApprovalMail")(
       function* send(envelope) {
-        const input = yield* Schema.encodeEffect(Send.Input)({
-          envelope,
-          wakeReason: "to",
-          woke: true,
-        });
+        const { senderDid } = envelope.aad;
 
-        const response = yield* transport.request({
-          input,
-          method: "POST",
-          nsid: Send.Method.nsid,
-          params: undefined,
-        });
+        if (senderDid !== config.deskDid) {
+          return yield* refuse("admission");
+        }
+
+        const initial = yield* post(envelope, {});
+
+        const response =
+          initial.status === 409 &&
+          initial.kind === "json" &&
+          Schema.is(Send.ErrorBody)(initial.body) &&
+          initial.body.error === "LeaseMismatch"
+            ? yield* post(envelope, yield* ownFence(senderDid))
+            : initial;
 
         if (response.kind !== "json" || response.status !== 200) {
           return yield* refuse("admission");

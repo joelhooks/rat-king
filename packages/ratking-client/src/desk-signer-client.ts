@@ -102,6 +102,14 @@ const makeChannel = (socket: Socket) => {
 
 const channels = new Map<number, ReturnType<typeof makeChannel>>();
 
+const grantSocket = (fd: number): Socket => {
+  if (fd < 3 || !fstatSync(fd).isSocket()) {
+    throw grantFailure();
+  }
+
+  return new Socket({ fd, readable: true, writable: true });
+};
+
 const channelFor = (fd: number) =>
   Effect.try({
     catch: grantFailure,
@@ -112,13 +120,7 @@ const channelFor = (fd: number) =>
         return current;
       }
 
-      if (fd < 3 || !fstatSync(fd).isSocket()) {
-        throw grantFailure();
-      }
-
-      const channel = makeChannel(
-        new Socket({ fd, readable: true, writable: true })
-      );
+      const channel = makeChannel(grantSocket(fd));
 
       channels.set(fd, channel);
 
@@ -169,5 +171,16 @@ export const bindDeskSigner = Effect.fn("DeskSigner.bind")(
     const exchange = yield* channelFor(fd);
 
     return yield* identityFromGrant(exchange, name, did);
+  }
+);
+
+export const bindScopedDeskSigner = Effect.fn("DeskSigner.bindScoped")(
+  function* bindScopedDeskSigner(fd: number, name: string, did: string) {
+    const socket = yield* Effect.acquireRelease(
+      Effect.try({ catch: grantFailure, try: () => grantSocket(fd) }),
+      (connected) => Effect.sync(() => connected.destroy()).pipe(Effect.asVoid)
+    );
+
+    return yield* identityFromGrant(makeChannel(socket), name, did);
   }
 );
