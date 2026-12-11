@@ -1,3 +1,10 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- The test needs Node's extra bidirectional stdio descriptor.
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { Socket } from "node:net";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import { cryptoOperation, open, seal, suite, verify } from "@rat-king/envelope";
@@ -14,6 +21,7 @@ import {
 import { expect } from "vitest";
 
 import { Settings } from "../src/config.ts";
+import { bindScopedDeskSigner } from "../src/desk-signer-client.ts";
 import { Request, Response, signerRequests } from "../src/desk-signer-wire.ts";
 import { ensureIdentity } from "../src/identity.ts";
 import { Issuer } from "../src/issuer.ts";
@@ -161,6 +169,107 @@ it.effect.prop(
 
       const otherRecipient = yield* sealFor("did:web:other.example.test");
       expect(yield* ask(otherRecipient)).toEqual({ kind: "refused" });
+    })
+);
+
+it.effect("scoped desk signer refuses a standard descriptor", () =>
+  Effect.gen(function* invalidDescriptor() {
+    yield* bindScopedDeskSigner(1, "alpha", "did:web:alpha.example.test").pipe(
+      Effect.scoped,
+      Effect.flip
+    );
+  })
+);
+
+const scopedChild = fileURLToPath(
+  new URL("fixtures/scoped-desk-signer-child.ts", import.meta.url)
+);
+
+const grantDescriptor = 3;
+
+// @effect-diagnostics-next-line asyncFunction:off -- Native child and descriptor lifetime are observed together.
+const scopedGrant = async (
+  name: "alpha" | "foreign",
+  replies: ReadonlyMap<string, string>
+) => {
+  const signal = AbortSignal.timeout(4000);
+
+  const child = spawn(process.execPath, [scopedChild, name], {
+    stdio: ["pipe", "ignore", "inherit", "pipe"],
+  });
+
+  const peer = child.stdio[grantDescriptor];
+
+  if (!(peer instanceof Socket)) {
+    child.kill();
+    throw new Error("Synthetic grant descriptor is not a socket");
+  }
+
+  const closed = once(peer, "end", { signal });
+  const lines = createInterface({ input: peer });
+
+  // @effect-diagnostics-next-line asyncFunction:off -- Node readline is an async iterable.
+  const answer = async () => {
+    const seen: string[] = [];
+
+    for await (const line of lines) {
+      const reply = replies.get(line);
+
+      if (reply === undefined) {
+        throw new Error("Unexpected synthetic grant request");
+      }
+
+      seen.push(line);
+      peer.write(`${reply}\n`);
+    }
+
+    expect(seen).toEqual([...replies.keys()]);
+  };
+
+  try {
+    const exited = once(child, "exit", { signal });
+    await Promise.all([closed, answer()]);
+    expect(child.exitCode).toBeNull();
+    child.stdin?.end();
+    await exited;
+    expect(child.exitCode).toBe(0);
+  } finally {
+    if (child.exitCode === null) {
+      child.kill();
+    }
+
+    lines.close();
+    peer.destroy();
+  }
+};
+
+it.effect(
+  "the inherited grant closes at scope exit, including after a name refusal",
+  () =>
+    Effect.gen(function* scopedDescriptor() {
+      const { identity } = yield* fixture;
+      const serve = yield* signerRequests("alpha", identity);
+
+      const describe = yield* Schema.encodeEffect(Request)({
+        kind: "describe",
+      });
+
+      const sign = yield* Schema.encodeEffect(Request)({
+        bytes: new TextEncoder().encode("synthetic"),
+        kind: "sign",
+      });
+
+      const description = yield* serve(describe);
+      const signed = yield* serve(sign);
+
+      const exchange = new Map([
+        [describe, description],
+        [sign, signed],
+      ]);
+
+      const refused = new Map([[describe, description]]);
+      yield* Effect.tryPromise(scopedGrant.bind(null, "alpha", exchange));
+      yield* Effect.tryPromise(scopedGrant.bind(null, "foreign", refused));
     })
 );
 

@@ -110,6 +110,7 @@ it.effect(
 
       const attempts: Send.InputValue[] = [];
       const resolvedFor: string[] = [];
+      let peerReads = 0;
       const leaseId = "3aaaaaaaaaaaf";
       const generation = 7;
 
@@ -117,6 +118,7 @@ it.effect(
         request: (request) =>
           Effect.gen(function* respond() {
             if (request.nsid === Peer.Method.nsid) {
+              peerReads += 1;
               expect(request.method).toBe("GET");
               const peer = request.params?.did === deskDid ? desk : phone;
 
@@ -224,6 +226,23 @@ it.effect(
             } as const;
           }).pipe(Effect.orDie),
       };
+
+      const self = {
+        ...config,
+        phonePin: yield* Schema.decodeEffect(Document)(desk.document),
+      };
+
+      for (const mode of ["--dry-run", "--send"] as const) {
+        expect(
+          yield* Effect.flip(previewAsk(transport, self, mode))
+        ).toMatchObject({
+          reason:
+            "The desk and paired phone must have distinct DIDs; nothing sent.",
+        });
+      }
+
+      expect(peerReads).toBe(0);
+      expect(attempts).toEqual([]);
 
       const dry = yield* previewAsk(transport, config, "--dry-run");
       expect(dry.action).toBe("TEST: tap Cancel, do not send");
