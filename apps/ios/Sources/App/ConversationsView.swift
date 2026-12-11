@@ -31,6 +31,8 @@ struct ConversationsView: View {
                             Spacer()
                             if let id = store.pendingAnswerThread {
                                 Button("[REVIEW ANSWER]") { path.append(.desk(id)) }.foregroundStyle(TUITheme.accent)
+                            } else if store.hasPendingApproval {
+                                Text("Open the original ask to retry.").foregroundStyle(TUITheme.warn)
                             } else {
                                 Button("[RETRY PENDING SEND]") { Task { await store.retryPendingSend() } }.disabled(store.state != .live || store.sending).foregroundStyle(TUITheme.accent)
                             }
@@ -241,8 +243,18 @@ struct ConversationView: View {
         }
         .onChange(of: autofocus) { _, focus in if focus, timelineAnchor != nil { chosen = nil; fresh = true } }
         .safeAreaInset(edge: .bottom) {
-            ConversationComposer(store: store, peer: peer, name: agent.headline, target: target, autofocus: autofocus, visible: composerVisible) { chosen = nil; fresh = true }
-                .readingColumn().background(TUITheme.bg)
+            Group {
+                if let target, let approval = ApprovalReplyTarget(target) {
+                    HStack {
+                        ApprovalReplyButton(store: store, target: approval).id(approval.id)
+                        Spacer()
+                        Button("[x new]") { chosen = nil; fresh = true }.foregroundStyle(TUITheme.accent)
+                    }.padding(8)
+                } else {
+                    ConversationComposer(store: store, peer: peer, name: agent.headline, target: target, autofocus: autofocus, visible: composerVisible) { chosen = nil; fresh = true }
+                        .id(target?.id)
+                }
+            }.readingColumn().background(TUITheme.bg)
         }
         .background(TUITheme.bg).toolbar(.visible, for: .navigationBar).toolbarBackground(TUITheme.bg, for: .navigationBar)
     }
@@ -274,9 +286,8 @@ struct ConversationEntryView: View {
                     actions
                 }
             default:
-                // Message Fold: sender and markers, then summary or body, at most four lines.
                 VStack(alignment: .leading, spacing: 10) {
-                    MessageFoldView(sender: who, markers: markers, summary: entry.summary, text: entry.text, quote: parent.map(quote))
+                    MessageFoldView(sender: who, markers: markers, summary: entry.summary, text: entry.text, quote: parent.map(quote), alwaysExpanded: entry.approvalAction != nil)
                     actions
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(12)
                     .background(TUITheme.panel).overlay(Rectangle().stroke(TUITheme.grid, lineWidth: 1))
@@ -323,10 +334,11 @@ struct ConversationComposer: View {
         VStack(alignment: .leading, spacing: 6) {
             ThinDivider()
             if let target {
+                let message = MessageText(target.text)
                 HStack {
-                    Text("↳ replying to: " + InboxThread.firstLine(MessageText(target.text).text)).font(TUITheme.microFont).foregroundStyle(TUITheme.dim).lineLimit(1)
+                    Text("↳ replying to: " + InboxThread.firstLine(message.text)).font(TUITheme.microFont).foregroundStyle(TUITheme.dim).lineLimit(1)
                     Spacer()
-                    Button("[x new]") { clearTarget() }.font(TUITheme.microFont).foregroundStyle(TUITheme.accent)
+                    clearReplyButton
                 }
             }
             SummaryField(summary: $summary, message: text)
@@ -342,7 +354,7 @@ struct ConversationComposer: View {
                         else { await store.send(to: peer, text: text, summary: summary) }
                         if !store.hasPendingSend, store.lastError == nil { text = ""; summary = "" }
                     }
-                }.disabled(store.state != .live || store.sending || store.pendingAnswerThread != nil || (!store.hasPendingSend && text.isEmpty)).foregroundStyle(TUITheme.accent).padding(.vertical, 8)
+                }.disabled(store.state != .live || store.sending || store.pendingAnswerThread != nil || store.hasPendingApproval || (!store.hasPendingSend && text.isEmpty)).foregroundStyle(TUITheme.accent).padding(.vertical, 8)
             }
             Text(store.composeNotice)
                 .font(TUITheme.microFont).foregroundStyle(TUITheme.warn)
@@ -356,6 +368,10 @@ struct ConversationComposer: View {
         .onChange(of: autofocus) { _, focus in if focus, visible { focused = true } }
         .onChange(of: visible) { _, visible in if !visible { focused = false } }
         .onChange(of: scenePhase) { _, phase in if phase != .active { text = ""; summary = "" } }
+    }
+
+    private var clearReplyButton: some View {
+        Button("[x new]") { clearTarget() }.font(TUITheme.microFont).foregroundStyle(TUITheme.accent)
     }
 }
 

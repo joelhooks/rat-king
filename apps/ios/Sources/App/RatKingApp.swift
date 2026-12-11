@@ -18,6 +18,7 @@ struct RatKingApp: App {
             if ProcessInfo.processInfo.arguments.contains("--terminal-gesture-test") { TerminalGestureHarness() }
             else if ProcessInfo.processInfo.arguments.contains("--traffic-preview-test") { TrafficPreviewHarness() }
             else if ProcessInfo.processInfo.arguments.contains("--conversation-test") { ConversationHarness() }
+            else if ProcessInfo.processInfo.arguments.contains("--approval-conversation-test") { ApprovalConversationHarness() }
             else if ProcessInfo.processInfo.arguments.contains("--timeline-test") { ConversationHarness(timeline: true) }
             else if ProcessInfo.processInfo.arguments.contains("--inbox-benchmark") { InboxBenchmarkView() }
             else { TerminalView(notifications: notifications) }

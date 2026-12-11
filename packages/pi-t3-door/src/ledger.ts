@@ -13,6 +13,7 @@ import {
   replySizeError,
 } from "./contract.ts";
 import type { DoorConfig, Inbound, Reply } from "./contract.ts";
+import { countersignLedger } from "./countersign-ledger.ts";
 import { ledgerPath, privateDirectory, readPrivate } from "./host.ts";
 
 const fromJson = <S extends Schema.Top>(
@@ -157,6 +158,12 @@ export const openLedger = (
       : undefined;
   };
 
+  const readOriginal = (id: string): Inbound | undefined => {
+    const row = db.prepare("SELECT payload FROM inbox WHERE id = ?").get(id);
+
+    return row === undefined ? undefined : decodeInbound(textOf(row.payload));
+  };
+
   return {
     acknowledge: (id: string, piId: string) =>
       db
@@ -191,6 +198,7 @@ export const openLedger = (
         db.close();
       }
     },
+    countersign: countersignLedger(db, readOriginal, transaction),
     finish: (id: string, result: Reply) => {
       const encoded = JSON.stringify(result);
 
@@ -278,11 +286,7 @@ export const openLedger = (
         slot
       );
     },
-    original: (id: string): Inbound | undefined => {
-      const row = db.prepare("SELECT payload FROM inbox WHERE id = ?").get(id);
-
-      return row === undefined ? undefined : decodeInbound(textOf(row.payload));
-    },
+    original: readOriginal,
     own: (): void => {
       const lock = new DatabaseSync(
         ledgerPath(config.stateDir, "owner.sqlite"),

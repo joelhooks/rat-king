@@ -144,7 +144,10 @@ struct DeskThreadView: View {
                     if !thread.requiresSealedAnswer, let target = store.messages.last(where: { thread.mailIds.contains($0.id) && $0.outgoingTo == nil }) {
                         ReplyComposer(store: store, target: target).id(target.id)
                     }
-                    ForEach(Array(thread.lines.enumerated()), id: \.offset) { _, line in TerminalMessage(text: line) }
+                    ForEach(Array(thread.lines.enumerated()), id: \.offset) { index, line in
+                        if thread.approvalLines.contains(index) { ReadingBody(text: line) }
+                        else { TerminalMessage(text: line) }
+                    }
                     ForEach(store.messages.filter { thread.mailIds.contains($0.id) }) { item in
                         HStack {
                             Text(item.receipt.uppercased()).foregroundStyle(TUITheme.dim)

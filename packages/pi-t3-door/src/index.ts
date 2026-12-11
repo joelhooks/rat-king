@@ -5,6 +5,9 @@ import type {
 import { Clock, Effect, Fiber, Option, Schedule, Schema, flow } from "effect";
 
 import { DoorFailure } from "./adapter.ts";
+import { registerApprovalTool } from "./approval-tool.ts";
+import { approval, proofEntry } from "./approval.ts";
+import type { ApprovalMail } from "./approval.ts";
 import {
   Provenance,
   ReplySchema,
@@ -105,6 +108,7 @@ const recoverAcks = (
 };
 
 interface Runtime {
+  readonly approval?: ReturnType<typeof approval>;
   readonly ledger: Ledger;
   readonly file: string;
   stop: () => void;
@@ -180,13 +184,18 @@ const assistantReply = (entries: readonly Entry[], aborted: boolean) => {
 export const installDoor = (
   pi: ExtensionAPI,
   configPath: string,
-  authorship: Authorship = unverified
+  authorship: Authorship = unverified,
+  approvalTransport?: ApprovalMail
 ): void => {
   const config = loadConfig(configPath);
   const invocation = invocationScope<Dispatch>();
   let runtime: Runtime | undefined;
   let pending: Dispatch | undefined;
   let terminalInput: Terminal | undefined;
+
+  if (approvalTransport !== undefined) {
+    registerApprovalTool(pi, () => runtime?.approval);
+  }
 
   let terminalRun:
     | { readonly input: Terminal; readonly baseline: string | null }
@@ -261,6 +270,24 @@ export const installDoor = (
     }
 
     const ledger = openLedger(config);
+
+    const countersign =
+      approvalTransport === undefined
+        ? undefined
+        : approval(ledger.countersign, config.piSessionId, approvalTransport, {
+            append: (proof) => {
+              pi.appendEntry(proofEntry, proof);
+              flushTranscript(file);
+            },
+            list: () =>
+              ctx.sessionManager
+                .getEntries()
+                .flatMap((entry) =>
+                  entry.type === "custom" && entry.customType === proofEntry
+                    ? [entry.data]
+                    : []
+                ),
+          });
 
     const doorError = new DoorFailure({
       reason: "Could not safely recover the Switchboard inbox",
@@ -388,7 +415,22 @@ export const installDoor = (
           },
         });
 
-        const stopServer = yield* serveDoor(config.stateDir, handle);
+        if (countersign !== undefined) {
+          yield* countersign.reconcile();
+        }
+
+        const grant =
+          countersign === undefined
+            ? undefined
+            : (request: typeof Request.cases.CountersignUse.Type) =>
+                countersign
+                  .use(request.id, request.action, request.entryId, request)
+                  .pipe(
+                    Effect.as(true),
+                    Effect.orElseSucceed(() => false)
+                  );
+
+        const stopServer = yield* serveDoor(config.stateDir, handle, grant);
 
         const pump = yield* Effect.forkDetach(
           Effect.sleep("250 millis").pipe(
@@ -420,7 +462,7 @@ export const installDoor = (
 
         const fork = Effect.runForkWith(yield* Effect.context());
 
-        runtime = {
+        const active: Runtime = {
           file,
           ledger,
           stop: () => {
@@ -433,6 +475,11 @@ export const installDoor = (
             }
           },
         };
+
+        runtime =
+          countersign === undefined
+            ? active
+            : { ...active, approval: countersign };
       }).pipe(Effect.onError(() => Effect.sync(ledger.close)))
     );
   });

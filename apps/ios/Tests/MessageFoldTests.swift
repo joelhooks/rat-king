@@ -39,6 +39,22 @@ final class MessageFoldTests: XCTestCase {
         }
     }
 
+    func testOnlyT3ApprovalAsksSupplyTheUnfoldedAction() throws {
+        let action = "Refund Zoë $49.50 for order SAMPLE-17"
+        let body = "\(action)\n\nReply to this message with exactly: yes\nExpires: 2026-01-01T00:15:00.000Z\nT3 message: sample-message\nT3 thread: sample-thread\nSHA-256: \(String(repeating: "a", count: 64))"
+        func parse(body: String, kind: String, summary: String) throws -> MessageText {
+            let data = try JSONSerialization.data(withJSONObject: ["body": body, "from": "sample-desk", "kind": kind, "summary": summary])
+            return MessageText(String(decoding: data, as: UTF8.self))
+        }
+        let approval = try parse(body: body, kind: "ask", summary: action)
+        XCTAssertEqual(approval.approvalAction, action)
+        XCTAssertEqual(approval.text, body)
+        XCTAssertNil(try parse(body: body, kind: "send", summary: action).approvalAction)
+        XCTAssertNil(try parse(body: body, kind: "ask", summary: "Refund Zoë").approvalAction)
+        XCTAssertNil(try parse(body: action, kind: "ask", summary: action).approvalAction)
+        XCTAssertNil(MessageText(body).approvalAction)
+    }
+
     // Phone sends are pi-ratking payloads: body intact, and a one-line summary of at most
     // 280 UTF-16 units, typed or the first sentence.
     func testOutgoingPayloadCarriesBodyAndOneLineSummary() {

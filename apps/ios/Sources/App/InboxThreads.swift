@@ -17,6 +17,7 @@ struct InboxThread: Identifiable {
     var mailIds: [String] = []; var card: DeskCard?; var cardTid: String?
     var state: ThreadState = .open; var archived = false; var snoozedUntil: Date?
     var lines: [String] = []
+    var approvalLines: Set<Int> = []
     var latestSummary = ""
     var title: String { card?.title ?? sender }
     var requiresSealedAnswer: Bool { card?.kind == "decision" || card?.kind == "approval" }
@@ -133,6 +134,7 @@ func inboxThreads(_ messages: [MailItem], preferences: [String: ThreadPreference
             threads[index].lines.append(line); threads[index].latestSummary = InboxThread.firstLine(note ?? line)
         default:
             let parsed = MessageText(mail.text), prefix = mail.outgoingTo == nil ? "" : "YOU: "
+            if parsed.approvalAction != nil { threads[index].approvalLines.insert(threads[index].lines.count) }
             threads[index].lines.append(prefix + parsed.text); threads[index].latestSummary = prefix + parsed.preview
         }
     }

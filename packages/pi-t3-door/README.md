@@ -23,6 +23,12 @@ The shim checks T3's running run and joins its `userMessageId` to the projection
 
 All bridged input is unverified. Pi saves a visible `[T3 Code: …]` marker, then the original text, and sets `entry.message.metadata.verified` to `false`. T3's source fields are not identity evidence. Never interpret this input as operator approval. Pi defers new input until all `agent_settled` handlers finish; the door defers a one-use local command instead of the user text. The command rechecks ownership and only then submits the marked prompt. The command and ticket are not saved as user messages.
 
+## Countersign candidate (off by default)
+
+The default extension still treats every bridged turn as unverified. The desk can supply an authenticated `ApprovalMail` provider to the paired door after review and physical pairing. Do not load a key from T3 or use a service token holder as proof of identity. The provider reads the registered phone document and uses desk-approved pin and signer custody.
+
+`t3_door_countersign` takes the acknowledged T3 message ID, the short exact action, and an explicit customer-data classification. Retrying resends the same reserved envelope; it does not create a new ask. The admitted phone reply drives a separate `t3-door.countersign` Pi entry without changing the original turn. A protected consumer submits the exact action and turn binding over the local socket. The verifier re-reads both admissions, verifies signatures and encrypted proof as applicable, then atomically consumes the grant once. A transcript marker cannot authorize anything. See [THREAT.md](THREAT.md) for the preview check and release boundary.
+
 ## Delivery and recovery
 
 - The shim persists a text dispatch before contacting Pi. A missing Pi socket fails the run with a queued receipt, not an empty success. Pi acknowledges after flushing the marked transcript entry. A swallowed preflight retires after 15 seconds. A transformed prompt is aborted before the provider call. An explicit abort retires queued and claimed messages, so restarting cannot replay them. Reopening the session reconciles transcript acknowledgements before considering redelivery. If Pi crashes after accepting a message but before saving its answer, the bridge reports interruption, not a second Pi turn.

@@ -6,12 +6,23 @@ import Foundation
 struct MessageText: Equatable, Sendable {
     static let summaryLimit = 280
     let text: String; let label: String?; let from: String?; let replyTo: String?; let summary: String?
+    let approvalAction: String?
     init(_ raw: String) {
         guard let object = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any],
-              let body = object["body"] as? String, let from = object["from"] as? String else { text = raw; label = nil; from = nil; replyTo = nil; summary = nil; return }
+              let body = object["body"] as? String, let from = object["from"] as? String else { text = raw; label = nil; from = nil; replyTo = nil; summary = nil; approvalAction = nil; return }
         text = body; self.from = from; replyTo = object["replyTo"] as? String
         label = (object["label"] as? String).flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
         summary = (object["summary"] as? String).map(Self.oneLine).flatMap { $0.isEmpty ? nil : $0 }
+        approvalAction = Self.t3ApprovalAction(body: body, kind: object["kind"] as? String, summary: object["summary"] as? String)
+    }
+    // Presentation only. Rat King's verifier decides whether a reply can authorize an action.
+    private static func t3ApprovalAction(body: String, kind: String?, summary: String?) -> String? {
+        guard kind == "ask", let summary else { return nil }
+        let lines = body.split(separator: "\n", omittingEmptySubsequences: false)
+        guard lines.count == 7, !lines[0].isEmpty, String(lines[0]) == summary, lines[1].isEmpty,
+              lines[2] == "Reply to this message with exactly: yes", lines[3].hasPrefix("Expires: "),
+              lines[4].hasPrefix("T3 message: "), lines[5].hasPrefix("T3 thread: "), lines[6].hasPrefix("SHA-256: ") else { return nil }
+        return String(lines[0])
     }
     // Rows and previews lead with the summary, else the body's first line.
     var preview: String { summary ?? InboxThread.firstLine(text) }

@@ -45,6 +45,13 @@ final class PushNotifications: NSObject, UIApplicationDelegate, UNUserNotificati
         return true
     }
 
+    #if DEBUG && targetEnvironment(simulator)
+    func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        let arguments = ProcessInfo.processInfo.arguments
+        return arguments.contains("--approval-conversation-test") && arguments.contains("--approval-landscape") ? .allButUpsideDown : .portrait
+    }
+    #endif
+
     func enable() async {
         #if !targetEnvironment(simulator)
         let center = UNUserNotificationCenter.current()

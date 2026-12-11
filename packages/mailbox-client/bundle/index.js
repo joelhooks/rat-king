@@ -868,36 +868,62 @@ var hpke = new CipherSuite({
   kem: new CompatibleP256Kem()
 });
 var info = new TextEncoder().encode("sh.mschf.ratking.hpke.v1");
+var signEnvelopeInner = Effect5.fn("Envelope.signInner")(
+  function* signEnvelopeInner2(request) {
+    const { payload } = request;
+    if (!supported(payload) || request.recipientKeyId !== payload.aad.recipientKeyId || !request.recipientKeyId.startsWith(`${payload.aad.recipientDid}#`) || !request.signingKeyId.startsWith(`${payload.aad.senderDid}#`)) {
+      return yield* Effect5.fail(
+        new EnvelopeFailure({
+          reason: "Unsupported envelope or unauthorized key id"
+        })
+      );
+    }
+    const validated = yield* Schema7.decodeUnknownEffect(
+      Schema7.toType(SigningPayload)
+    )(payload);
+    const bytes2 = signingBytes(validated);
+    const signature3 = yield* sign(request.signingKey, bytes2);
+    const signed = yield* Schema7.decodeUnknownEffect(
+      Schema7.toType(SignedMessage)
+    )({
+      appSignature: {
+        algorithm: "ES256",
+        keyId: request.signingKeyId,
+        signature: signature3
+      },
+      canonicalSigningBytes: bytes2
+    });
+    return canonical(signed);
+  }
+);
+var sealEnvelopeInner = Effect5.fn("Envelope.sealInner")(
+  function* sealEnvelopeInner2(payload, inner, recipientPublicKey, cipher = hpke) {
+    const context = yield* cryptoOperation(
+      () => cipher.createSenderContext({ info, recipientPublicKey })
+    );
+    const header = {
+      aad: payload.aad,
+      enc: new Uint8Array(context.enc),
+      suite: payload.suite,
+      version: payload.version
+    };
+    const ciphertext = yield* cryptoOperation(
+      () => context.seal(inner, aadBytes(header))
+    );
+    return yield* Schema7.decodeUnknownEffect(
+      Schema7.toType(EncryptedEnvelope)
+    )({ ...header, ciphertext: new Uint8Array(ciphertext) });
+  }
+);
 var seal = Effect5.fn("Envelope.seal")(function* seal2(request) {
   const { payload } = request;
-  if (!supported(payload) || request.recipientKeyId !== payload.aad.recipientKeyId || !request.recipientKeyId.startsWith(`${payload.aad.recipientDid}#`) || !request.signingKeyId.startsWith(`${payload.aad.senderDid}#`)) {
-    return yield* Effect5.fail(
-      new EnvelopeFailure({
-        reason: "Unsupported envelope or unauthorized key id"
-      })
-    );
-  }
-  const validated = yield* Schema7.decodeUnknownEffect(
-    Schema7.toType(SigningPayload)
-  )(payload);
-  const bytes2 = signingBytes(validated);
-  const signature3 = yield* sign(request.signingKey, bytes2);
-  const signed = yield* Schema7.decodeUnknownEffect(
-    Schema7.toType(SignedMessage)
-  )({
-    appSignature: {
-      algorithm: "ES256",
-      keyId: request.signingKeyId,
-      signature: signature3
-    },
-    canonicalSigningBytes: bytes2
-  });
+  const inner = yield* signEnvelopeInner(request);
   if (plaintext(payload)) {
     return yield* Schema7.decodeUnknownEffect(
       Schema7.toType(EncryptedEnvelope)
     )({
       aad: payload.aad,
-      ciphertext: canonical(signed),
+      ciphertext: inner,
       enc: plaintextEnc(),
       suite: payload.suite,
       version: payload.version
@@ -909,21 +935,7 @@ var seal = Effect5.fn("Envelope.seal")(function* seal2(request) {
       reason: "Encryption requires a recipient key"
     });
   }
-  const context = yield* cryptoOperation(
-    () => hpke.createSenderContext({ info, recipientPublicKey })
-  );
-  const header = {
-    aad: payload.aad,
-    enc: new Uint8Array(context.enc),
-    suite: payload.suite,
-    version: payload.version
-  };
-  const ciphertext = yield* cryptoOperation(
-    () => context.seal(canonical(signed), aadBytes(header))
-  );
-  return yield* Schema7.decodeUnknownEffect(
-    Schema7.toType(EncryptedEnvelope)
-  )({ ...header, ciphertext: new Uint8Array(ciphertext) });
+  return yield* sealEnvelopeInner(payload, inner, recipientPublicKey);
 });
 var openCiphertext = Effect5.fn("Envelope.openCiphertext")(
   function* openCiphertext2(key, envelope) {

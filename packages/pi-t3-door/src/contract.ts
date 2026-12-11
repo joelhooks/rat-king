@@ -51,11 +51,20 @@ export type Reply = typeof ReplySchema.Type;
 
 export const Request = Schema.TaggedUnion({
   Abort: { id: Id },
+  CountersignUse: {
+    action: Schema.String,
+    entryId: Id,
+    id: Id,
+    sessionId: Id,
+    sha256: Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/u)),
+    threadId: Id,
+  },
   Result: { id: Id },
 });
 
 export const SocketReply = Schema.TaggedUnion({
   Accepted: {},
+  CountersignAccepted: {},
   Ready: {},
   Unavailable: {},
 });

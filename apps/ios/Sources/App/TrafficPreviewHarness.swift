@@ -5,11 +5,15 @@ import SwiftUI
 struct TrafficPreviewHarness: View {
     @State private var store = TrafficStore(transport: TrafficPreviewHarness.transport)
     @State private var filter = ListFilter()
+    @State private var inbox = InboxStore(preview: ApprovalPreviewFixture.phone, peers: [], messages:
+        ProcessInfo.processInfo.arguments.contains("--traffic-approval-opened") ? [ApprovalPreviewFixture.mail()] : [], live: true)
     static let transport = TrafficTransport(open: {
         let notices = PreviewNotices()
         return TrafficConnection(authenticate: {}, notice: { try await notices.next() }, close: {})
     }, list: { cursor in
-        let count = ProcessInfo.processInfo.arguments.contains("--traffic-next-test") ? 5 : 4
+        let arguments = ProcessInfo.processInfo.arguments
+        let count = arguments.contains("--traffic-next-test") ? 5 : 4
+        let approval = arguments.contains("--traffic-approval-test")
         var events: [Value] = []
         if cursor == 0 {
             for seq in 1...count {
@@ -18,7 +22,7 @@ struct TrafficPreviewHarness: View {
                 let fields: [String: Value] = ["seq": .int(Int64(seq)), "recipientSeq": .int(Int64(seq)),
                     "time": .string("2026-01-01T12:00:0\(seq).000Z"),
                     "senderDid": .string("did:web:sample-sender.example.invalid"),
-                    "recipientDid": .string("did:web:sample-recipient.example.invalid"),
+                    "recipientDid": .string(approval ? ApprovalPreviewFixture.phone : "did:web:sample-recipient.example.invalid"),
                     "messageId": .string(messageId), "ciphertextSize": .int(1024), "state": .string(state)]
                 events.append(.map(fields))
             }
@@ -34,7 +38,7 @@ struct TrafficPreviewHarness: View {
         return [copy]
     }
     var body: some View {
-        TrafficView(store: store, copies: copies, filter: $filter)
+        TrafficView(store: store, inbox: ProcessInfo.processInfo.arguments.contains("--traffic-approval-test") ? inbox : nil, copies: copies, filter: $filter)
             .preferredColorScheme(ProcessInfo.processInfo.arguments.contains("Dark") ? .dark : .light)
             .task { store.start() }.onDisappear { store.stop() }
     }
