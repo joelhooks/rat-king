@@ -24,7 +24,7 @@ final class ApprovalReplyTests: XCTestCase {
         let ordinary = ApprovalPreviewFixture.mail(id: "3m5abcde23455", text: "Ordinary question")
         let rows = [
             try traffic(id: "3m5abcde23457", body: ApprovalPreviewFixture.wire),
-            try traffic(id: "3m5abcde23458"),
+            try traffic(id: "3m5abcde2345a"),
         ]
         let threads = try inboxThreads([ordinary, mail], preferences: [:])
         let conversation = try XCTUnwrap(conversationList(phone: ApprovalPreviewFixture.phone,
@@ -69,7 +69,7 @@ final class ApprovalReplyTests: XCTestCase {
         let body = Value.map(["$type": .string(CarbonCopy.marker), "body": .string(mail.text),
             "primary": .map(["messageId": .string(row.messageId), "senderDid": .string(row.senderDid), "recipientDid": .string(elsewhere)])])
         let payload = Value.map(["body": .bytes(try body.jsonData()), "replyTo": mail.message,
-            "aad": .map(["senderDid": .string(row.senderDid), "messageId": .string("3m5abcde23459"), "recipientDid": .string(phone)])])
+            "aad": .map(["senderDid": .string(row.senderDid), "messageId": .string("3m5abcde2345b"), "recipientDid": .string(phone)])])
         let copy = try XCTUnwrap(CarbonCopy.decode(payload, time: "2026-01-01T12:00:00.000Z", receipt: "acked"))
         guard case let .visible(copied) = TrafficReplyTarget.select(detail, phone: phone, messages: [], copies: [copy]) else {
             return XCTFail("a linked copy should be replyable")
