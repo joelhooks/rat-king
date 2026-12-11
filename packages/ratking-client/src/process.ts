@@ -17,7 +17,8 @@ export const COMMAND_OUTPUT_BYTES = 16_777_216;
 
 export const runCommand = Effect.fn("RatKing.runCommand")(function* runCommand(
   argv: readonly [string, ...string[]],
-  input?: Uint8Array
+  input?: Uint8Array,
+  options?: { readonly timeoutMs: number }
 ) {
   const [command, ...args] = argv;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -78,7 +79,7 @@ export const runCommand = Effect.fn("RatKing.runCommand")(function* runCommand(
         : failed("Command could not run")()
     ),
     Effect.timeoutOrElse({
-      duration: "30 seconds",
+      duration: options?.timeoutMs ?? 30_000,
       orElse: () => Effect.fail(failed("Command timed out")()),
     })
   );
