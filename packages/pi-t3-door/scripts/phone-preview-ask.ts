@@ -59,6 +59,12 @@ export const previewAsk = Effect.fn("T3Door.phonePreviewAsk")(
     config: ApprovalMailboxConfig,
     mode: "--dry-run" | "--send"
   ) {
+    if (config.deskDid === config.phonePin.id) {
+      return yield* refuse(
+        "The desk and paired phone must have distinct DIDs; nothing sent."
+      );
+    }
+
     const mail = approvalMail(transport, config);
 
     const authority = yield* mail.authority.pipe(
@@ -155,7 +161,7 @@ export const previewAsk = Effect.fn("T3Door.phonePreviewAsk")(
   }
 );
 
-const existingDeskIdentity = Effect.fn("T3Door.previewDeskIdentity")(
+export const existingDeskIdentity = Effect.fn("T3Door.previewDeskIdentity")(
   function* existingDeskIdentity(name: string) {
     const { directory, reserved } = yield* Settings;
     const entries = yield* readDirectoryEntries(directory);

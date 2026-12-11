@@ -9,7 +9,7 @@ import * as Resolve from "@rat-king/lexicon/runtime.resolveLease";
 import type { Transport } from "@rat-king/lexicon/transport";
 import { tid } from "@rat-king/mailbox-client";
 import { Document } from "@rat-king/mailbox-client/auth";
-import { DateTime, Effect, Schema } from "effect";
+import { DateTime, Effect, Option, Schema } from "effect";
 
 import { readAdmission } from "./admission-client.ts";
 import type { ApprovalMail } from "./approval.ts";
@@ -28,6 +28,11 @@ export interface ApprovalMailboxConfig {
   readonly signer: Es256Signer | CryptoKey;
   readonly phonePin: typeof Document.Type;
 }
+
+const decodeSendError = Schema.decodeUnknownOption(Send.ErrorBody);
+
+const isLeaseMismatch = (error: Send.ErrorBodyValue) =>
+  error.error === "LeaseMismatch";
 
 const refuse = (reason: CountersignRefusal["reason"]) =>
   new CountersignRefusal({ reason });
@@ -197,8 +202,7 @@ export const approvalMail = (
         const response =
           initial.status === 409 &&
           initial.kind === "json" &&
-          Schema.is(Send.ErrorBody)(initial.body) &&
-          initial.body.error === "LeaseMismatch"
+          Option.exists(decodeSendError(initial.body), isLeaseMismatch)
             ? yield* post(envelope, yield* ownFence(senderDid))
             : initial;
 

@@ -8,6 +8,7 @@ import * as Admission from "@rat-king/lexicon/mailbox.getAdmission";
 import * as Peer from "@rat-king/lexicon/mailbox.getPeerDocument";
 import * as Send from "@rat-king/lexicon/mailbox.send";
 import { Bytes } from "@rat-king/lexicon/runtime";
+import * as Resolve from "@rat-king/lexicon/runtime.resolveLease";
 import type { Response, Transport } from "@rat-king/lexicon/transport";
 import { Clock, DateTime, Effect, FileSystem, Schema } from "effect";
 import { TestClock } from "effect/testing";
@@ -103,6 +104,10 @@ for (const privacy of ["customer-data", "no-customer-data"] as const) {
 
         const mail = new Map<string, Defs.EncryptedEnvelopeValue>();
         const sends: Uint8Array[] = [];
+        const attempts: Send.InputValue[] = [];
+        const leaseId = "3aaaaaaaaaaaf";
+        const generation = 7;
+        let failFencedSend = privacy === "customer-data";
         let unavailable: string | undefined;
         const missing = { body: "missing", kind: "text" as const, status: 404 };
 
@@ -121,8 +126,50 @@ for (const privacy of ["customer-data", "no-customer-data"] as const) {
                 );
               }
 
+              if (request.nsid === Resolve.Method.nsid) {
+                expect(request.method).toBe("GET");
+                expect(request.params).toEqual({ did: deskDid });
+
+                return response({
+                  lease: {
+                    did: deskDid,
+                    expiresAt: DateTime.formatIso(
+                      DateTime.makeUnsafe(now + 60_000)
+                    ),
+                    generation,
+                    harness: {
+                      $type: "sh.mschf.ratking.runtime.lease#pi",
+                      sessionId: "synthetic",
+                    },
+                    leaseId,
+                  },
+                });
+              }
+
               if (request.nsid === Send.Method.nsid) {
-                const { envelope } = decodeSend(request.input);
+                const input = decodeSend(request.input);
+                attempts.push(input);
+                const { envelope } = input;
+
+                if (
+                  input.leaseId !== leaseId ||
+                  input.generation !== generation
+                ) {
+                  return {
+                    body: { error: "LeaseMismatch" },
+                    kind: "json" as const,
+                    status: 409,
+                  };
+                }
+
+                if (failFencedSend) {
+                  return {
+                    body: { error: "MailboxUnavailable" },
+                    kind: "json" as const,
+                    status: 503,
+                  };
+                }
+
                 mail.set(envelope.aad.messageId, envelope);
                 sends.push(canonical(envelope));
 
@@ -207,8 +254,29 @@ for (const privacy of ["customer-data", "no-customer-data"] as const) {
         expect(
           (yield* Effect.flip(door.use(inbound.id, action, "pi-entry"))).reason
         ).toBe("message");
+
+        if (privacy === "customer-data") {
+          expect(
+            (yield* Effect.flip(door.start(inbound.id, action, privacy))).reason
+          ).toBe("admission");
+          expect(attempts).toHaveLength(2);
+          const reserved = ledger.countersign.pendingBy("message", inbound.id);
+          expect(reserved?.envelope).toStrictEqual(attempts[1]?.envelope);
+          expect(mail.size).toBe(0);
+          failFencedSend = false;
+        }
+
         const askId = yield* door.start(inbound.id, action, privacy);
         expect(yield* door.start(inbound.id, action, privacy)).toBe(askId);
+        expect(attempts).toHaveLength(privacy === "customer-data" ? 6 : 4);
+        const [first] = attempts;
+
+        for (const [index, attempt] of attempts.entries()) {
+          expect(attempt).toStrictEqual(
+            index % 2 === 0 ? first : { ...first, generation, leaseId }
+          );
+        }
+
         expect(sends).toStrictEqual([sends[0], sends[0]]);
         expect(
           (yield* Effect.flip(
@@ -573,10 +641,13 @@ it.effect(
       const now = yield* Clock.currentTimeMillis;
       const timestamp = DateTime.formatIso(DateTime.makeUnsafe(now));
       let override: Response | undefined;
+      const calls: string[] = [];
 
       const transport: Transport["Service"] = {
         request: (request) =>
           Effect.sync(() => {
+            calls.push(request.nsid);
+
             if (
               request.nsid === Peer.Method.nsid &&
               request.params?.did === deskDid
@@ -761,6 +832,23 @@ it.effect(
       override = response(encodeSend({ receipt: decodeReceipt(receipt) }));
       yield* mail.send(envelope);
 
+      for (const rejection of [
+        { body: '{"error":"LeaseMismatch"}', kind: "text", status: 409 },
+        {
+          body: { error: "LeaseMismatch", message: 17 },
+          kind: "json",
+          status: 409,
+        },
+        { body: { error: "LeaseMismatch" }, kind: "json", status: 500 },
+      ] as const) {
+        override = rejection;
+        calls.length = 0;
+        expect((yield* Effect.flip(mail.send(envelope))).reason).toBe(
+          "admission"
+        );
+        expect(calls).toStrictEqual([Send.Method.nsid]);
+      }
+
       const foreignEnvelope = {
         ...envelope,
         aad: { ...envelope.aad, senderDid: recipientDid },
@@ -774,9 +862,11 @@ it.effect(
           }),
         })
       );
+      calls.length = 0;
       expect((yield* Effect.flip(mail.send(foreignEnvelope))).reason).toBe(
         "admission"
       );
+      expect(calls).toStrictEqual([]);
 
       override = response({
         admittedAt: timestamp,
