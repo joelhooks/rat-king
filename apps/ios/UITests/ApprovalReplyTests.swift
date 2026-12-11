@@ -125,8 +125,8 @@ final class ApprovalReplyTests: XCTestCase {
         defer { XCUIDevice.shared.orientation = .portrait }
         let open = app.buttons["review-approval-ask"]
         XCTAssertTrue(open.waitForExistence(timeout: 5)); open.tap()
-        let input = app.textFields["approval-reply-input"]
-        scrollUntilHittable(input, in: app)
+        guard let input = hittableReplyInput(in: app) else { return }
+        capture(app, "ax5-portrait-typing-field")
         input.tap()
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
         XCUIDevice.shared.orientation = .landscapeLeft
@@ -137,9 +137,8 @@ final class ApprovalReplyTests: XCTestCase {
 
         XCUIDevice.shared.orientation = .portrait
         try await waitForOrientation(app, landscape: false)
-        scrollUntilHittable(input, in: app)
-        if !app.keyboards.firstMatch.exists { input.tap() }
-        input.typeText("yes\n")
+        guard let returnedInput = hittableReplyInput(in: app) else { return }
+        returnedInput.tap(); returnedInput.typeText("yes\n")
         assertReviewLayout(app, wrapped: true)
         capture(app, "ax5-portrait-review")
 
@@ -169,9 +168,18 @@ final class ApprovalReplyTests: XCTestCase {
     }
 
     @MainActor private func typeYesAndReview(_ app: XCUIApplication) {
-        let input = app.textFields["approval-reply-input"]
-        scrollUntilHittable(input, in: app)
+        guard let input = hittableReplyInput(in: app) else { return }
         input.tap(); input.typeText("yes\n")
+    }
+
+    @MainActor private func hittableReplyInput(in app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) -> XCUIElement? {
+        let input = app.textFields["approval-reply-input"]
+        let hittable = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: input)
+        guard XCTWaiter.wait(for: [hittable], timeout: 5) == .completed, input.isHittable else {
+            XCTFail("The approval reply field must be tappable without scrolling before typing.", file: file, line: line)
+            return nil
+        }
+        return input
     }
 
     @MainActor private func assertReviewLayout(_ app: XCUIApplication, wrapped: Bool = false) {

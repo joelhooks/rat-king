@@ -83,18 +83,23 @@ private struct ApprovalReplyView: View {
                     }
                 }
             } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Button("Cancel", role: .cancel) { dismiss() }
-                        action
-                        TextField("Type yes to continue", text: $reply)
-                            .textFieldStyle(.roundedBorder).textInputAutocapitalization(.never).autocorrectionDisabled()
-                            .focused($typing).submitLabel(.continue).onSubmit(beginReview)
-                            .accessibilityIdentifier("approval-reply-input")
-                        Button("Review signed reply", action: beginReview)
-                            .disabled(reply != "yes").accessibilityIdentifier("review-approval-reply")
-                    }
-                }.scrollDismissesKeyboard(.interactively)
+                VStack(alignment: .leading, spacing: 12) {
+                    // Keep the field at the top outside the scroller, even if
+                    // the action wraps past the keyboard's remaining viewport.
+                    TextField("Type yes", text: $reply)
+                        .textFieldStyle(.roundedBorder).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .focused($typing).submitLabel(.continue).onSubmit(beginReview)
+                        .fixedSize(horizontal: false, vertical: true).layoutPriority(1)
+                        .accessibilityIdentifier("approval-reply-input")
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Button("Review reply", action: beginReview)
+                                .disabled(reply != "yes").accessibilityIdentifier("review-approval-reply")
+                            Button("Cancel", role: .cancel) { dismiss() }
+                            action
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }.scrollDismissesKeyboard(.interactively)
+                }
             }
         }
         .font(.body).foregroundStyle(TUITheme.fg).tint(TUITheme.accent).padding(16)
