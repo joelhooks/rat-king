@@ -9,6 +9,7 @@ import {
   documentResolver,
 } from "@rat-king/mailbox-client/auth";
 import { Identity, signingFor } from "@rat-king/mailbox-client/identity";
+import type { RuntimeIdentity } from "@rat-king/mailbox-client/identity";
 import { transportLayer } from "@rat-king/mailbox-client/transport";
 import { Settings, settingsLayer } from "@rat-king/ratking-client/config";
 import { bindScopedDeskSigner } from "@rat-king/ratking-client/desk-signer-client";
@@ -209,6 +210,17 @@ const existingDeskIdentity = Effect.fn("T3Door.previewDeskIdentity")(
   }
 );
 
+export const previewTransportLayer = (
+  endpoint: string,
+  serviceDid: string,
+  identity: RuntimeIdentity
+) =>
+  transportLayer(
+    endpoint,
+    `${serviceDid.replace(/#mailbox$/u, "")}#mailbox`,
+    identity
+  );
+
 const run = Effect.fn("T3Door.runPhonePreviewAsk")(function* run(
   mode: "--dry-run" | "--send",
   name: string,
@@ -243,7 +255,7 @@ const run = Effect.fn("T3Door.runPhonePreviewAsk")(function* run(
     previewAsk(transport, config, mode)
   ).pipe(
     Effect.provide(
-      transportLayer(settings.endpoint, settings.serviceDid, identity)
+      previewTransportLayer(settings.endpoint, settings.serviceDid, identity)
     ),
     Effect.provideService(FetchHttpClient.RequestInit, {
       cache: "no-store",

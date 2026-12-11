@@ -1,15 +1,83 @@
+/* oxlint-disable typescript/promise-function-async -- Effect wraps fixture WebCrypto; fetch is in-memory. */
 import { it } from "@effect/vitest";
 import { plaintext } from "@rat-king/envelope/canonical";
+import { cryptoOperation } from "@rat-king/envelope/webcrypto";
 import * as Peer from "@rat-king/lexicon/mailbox.getPeerDocument";
 import * as Send from "@rat-king/lexicon/mailbox.send";
-import type { Transport } from "@rat-king/lexicon/transport";
-import { Document } from "@rat-king/mailbox-client/auth";
-import { Clock, DateTime, Effect, Schema } from "effect";
+import { Transport } from "@rat-king/lexicon/transport";
+import { Claims, Document, unbase64url } from "@rat-king/mailbox-client/auth";
+import { Identity } from "@rat-king/mailbox-client/identity";
+import { Clock, DateTime, Effect, Layer, Schema } from "effect";
+import { FetchHttpClient } from "effect/http";
 import { expect } from "vitest";
 
-import { previewAsk } from "../scripts/phone-preview-ask.ts";
+import {
+  previewAsk,
+  previewTransportLayer,
+} from "../scripts/phone-preview-ask.ts";
 import { approvalMillis } from "../src/countersign.ts";
 import { deskDid, party, phoneDid } from "./approval-fixture.ts";
+
+it.effect(
+  "phone preview's HTTP transport signs peer reads for the mailbox audience",
+  () =>
+    Effect.gen(function* mailboxAuth() {
+      const desk = yield* party(deskDid);
+
+      const identity = yield* Schema.decodeUnknownEffect(Identity)({
+        agreement: yield* cryptoOperation(() =>
+          crypto.subtle.exportKey("jwk", desk.agreement.privateKey)
+        ),
+        did: deskDid,
+        signing: yield* cryptoOperation(() =>
+          crypto.subtle.exportKey("jwk", desk.signing.privateKey)
+        ),
+      });
+
+      const authorization: (string | null)[] = [];
+
+      const fetch: typeof globalThis.fetch = (_input, init) => {
+        authorization.push(new Headers(init?.headers).get("authorization"));
+
+        return Promise.resolve(Response.json({}));
+      };
+
+      const serviceDid = "did:web:mail.example.invalid";
+      const audience = "did:web:mail.example.invalid#mailbox";
+
+      for (const configuredDid of [serviceDid, audience]) {
+        yield* Transport.use((transport) =>
+          transport.request({
+            input: undefined,
+            method: "GET",
+            nsid: Peer.Method.nsid,
+            params: { did: phoneDid },
+          })
+        ).pipe(
+          Effect.provide(
+            previewTransportLayer(
+              "https://mail.example.invalid",
+              configuredDid,
+              identity
+            ).pipe(Layer.provide(FetchHttpClient.layer))
+          ),
+          Effect.provideService(FetchHttpClient.Fetch, fetch)
+        );
+      }
+
+      expect(authorization).toHaveLength(2);
+
+      for (const header of authorization) {
+        const payload = header?.split(".")[1] ?? "";
+
+        const claims = yield* Schema.decodeEffect(
+          Schema.fromJsonString(Claims)
+        )(new TextDecoder().decode(unbase64url(payload)));
+
+        expect(claims.aud).toBe(audience);
+      }
+    })
+);
 
 it.effect(
   "phone preview validates without a POST, sends one signed plaintext ask, and never retries an ambiguous receipt",
