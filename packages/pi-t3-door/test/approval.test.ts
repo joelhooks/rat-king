@@ -761,6 +761,23 @@ it.effect(
       override = response(encodeSend({ receipt: decodeReceipt(receipt) }));
       yield* mail.send(envelope);
 
+      const foreignEnvelope = {
+        ...envelope,
+        aad: { ...envelope.aad, senderDid: recipientDid },
+      };
+
+      override = response(
+        encodeSend({
+          receipt: decodeReceipt({
+            ...receipt,
+            message: { messageId, senderDid: recipientDid },
+          }),
+        })
+      );
+      expect((yield* Effect.flip(mail.send(foreignEnvelope))).reason).toBe(
+        "admission"
+      );
+
       override = response({
         admittedAt: timestamp,
         envelopeBytes: encodeBytes(canonical(envelope)),

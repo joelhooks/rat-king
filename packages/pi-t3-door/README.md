@@ -33,7 +33,7 @@ The default extension still treats every bridged turn as unverified. The desk ca
 
 From the repo root and with the desk's ordinary Rat King configuration, run `node packages/pi-t3-door/scripts/phone-preview-ask.ts --dry-run DESK_NAME PHONE_PIN_FILE EXPECTED_PHONE_DID`. This leases only an existing desk identity (or uses the launcher's inherited signer grant), reads the registered peer documents, checks the pairing pin, and builds and verifies the signed plaintext ask. It does not send. The JSON receipt contains a preview-only message ID, the expiry, and the fixed action `TEST: tap Cancel, do not send`.
 
-After that passes, the desk may run the same command **once** with `--send`. It sends one new ask and returns its actual message ID. If no accepted receipt comes back, use the error's message ID to check admission before trying again. This script does not create or use a countersign ledger, so even a signed yes cannot grant approval. Keep the provider off during the check.
+After that passes, the desk may run the same command **once** with `--send`. It sends one new ask and returns its actual message ID. Only an explicit `409 LeaseMismatch` triggers a second POST: the script resolves the desk's own live fence and submits the same signed envelope once. If no accepted receipt comes back, use the error's message ID to check admission before trying again. This script does not create or use a countersign ledger, so even a signed yes cannot grant approval. Keep the provider off during the check.
 
 ## Delivery and recovery
 

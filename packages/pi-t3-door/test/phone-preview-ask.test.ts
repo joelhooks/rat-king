@@ -4,6 +4,7 @@ import { plaintext } from "@rat-king/envelope/canonical";
 import { cryptoOperation } from "@rat-king/envelope/webcrypto";
 import * as Peer from "@rat-king/lexicon/mailbox.getPeerDocument";
 import * as Send from "@rat-king/lexicon/mailbox.send";
+import * as Resolve from "@rat-king/lexicon/runtime.resolveLease";
 import { Transport } from "@rat-king/lexicon/transport";
 import { Claims, Document, unbase64url } from "@rat-king/mailbox-client/auth";
 import { Identity } from "@rat-king/mailbox-client/identity";
@@ -80,7 +81,7 @@ it.effect(
 );
 
 it.effect(
-  "phone preview validates without a POST, sends one signed plaintext ask, and never retries an ambiguous receipt",
+  "phone preview sends one signed plaintext ask, repeating the POST only to supply the live sender fence",
   () =>
     Effect.gen(function* phonePreview() {
       const desk = yield* party(deskDid);
@@ -99,6 +100,19 @@ it.effect(
       const recordedAt = DateTime.formatIso(DateTime.makeUnsafe(now));
       let receiptAvailable = true;
 
+      let fenceState:
+        | "none"
+        | "live"
+        | "foreign"
+        | "missing"
+        | "rotated"
+        | "conflict" = "none";
+
+      const attempts: Send.InputValue[] = [];
+      const resolvedFor: string[] = [];
+      const leaseId = "3aaaaaaaaaaaf";
+      const generation = 7;
+
       const transport: Transport["Service"] = {
         request: (request) =>
           Effect.gen(function* respond() {
@@ -115,13 +129,72 @@ it.effect(
               } as const;
             }
 
+            if (request.nsid === Resolve.Method.nsid) {
+              expect(request.method).toBe("GET");
+              expect(request.params).toEqual({ did: deskDid });
+              resolvedFor.push(deskDid);
+
+              if (fenceState === "missing") {
+                return {
+                  body: { error: "LeaseNotFound" },
+                  kind: "json",
+                  status: 404,
+                } as const;
+              }
+
+              return {
+                body: {
+                  lease: {
+                    did: fenceState === "foreign" ? phoneDid : deskDid,
+                    expiresAt: DateTime.formatIso(
+                      DateTime.makeUnsafe(now + 60_000)
+                    ),
+                    generation,
+                    harness: {
+                      $type: "sh.mschf.ratking.runtime.lease#pi",
+                      sessionId: "synthetic",
+                    },
+                    leaseId,
+                  },
+                },
+                kind: "json",
+                status: 200,
+              } as const;
+            }
+
             expect(request.nsid).toBe(Send.Method.nsid);
             expect(request.method).toBe("POST");
 
-            const { envelope } = yield* Schema.decodeUnknownEffect(Send.Input)(
+            const input = yield* Schema.decodeUnknownEffect(Send.Input)(
               request.input
             );
 
+            attempts.push(input);
+
+            if (fenceState === "conflict") {
+              return {
+                body: { error: "Conflict" },
+                kind: "json",
+                status: 409,
+              } as const;
+            }
+
+            const activeGeneration =
+              fenceState === "rotated" ? generation + 1 : generation;
+
+            if (
+              fenceState !== "none" &&
+              (input.leaseId !== leaseId ||
+                input.generation !== activeGeneration)
+            ) {
+              return {
+                body: { error: "LeaseMismatch" },
+                kind: "json",
+                status: 409,
+              } as const;
+            }
+
+            const { envelope } = input;
             const { messageId, recipientDid, senderDid } = envelope.aad;
             posts.push(messageId);
             expect(plaintext(envelope)).toBe(true);
@@ -160,7 +233,8 @@ it.effect(
       expect(dry.messageId).toMatch(
         /^[234567abcdefghijklmnopqrstuvwxyz]{13}$/u
       );
-      expect(posts).toEqual([]);
+      expect(attempts).toEqual([]);
+      expect(resolvedFor).toEqual([]);
 
       const pinMismatch = {
         ...config,
@@ -170,7 +244,7 @@ it.effect(
       yield* previewAsk(transport, pinMismatch, "--send").pipe(Effect.flip);
       const wrongSigner = { ...config, signer: phone.signing.privateKey };
       yield* previewAsk(transport, wrongSigner, "--send").pipe(Effect.flip);
-      expect(posts).toEqual([]);
+      expect(attempts).toEqual([]);
 
       const sent = yield* previewAsk(transport, config, "--send");
       expect(posts).toEqual([sent.messageId]);
@@ -186,5 +260,83 @@ it.effect(
       expect(uncertain).toMatchObject({
         reason: `No accepted receipt for ${posts[1]}. Check admission by this ID before retrying; delivery may have succeeded.`,
       });
+      expect(resolvedFor).toEqual([]);
+      expect(attempts).toHaveLength(2);
+
+      for (const scenario of [
+        {
+          available: true,
+          fence: "live",
+          posts: 2,
+          reachesAdmission: 1,
+          resolves: 1,
+        },
+        {
+          available: false,
+          fence: "live",
+          posts: 2,
+          reachesAdmission: 1,
+          resolves: 1,
+        },
+        {
+          available: true,
+          fence: "foreign",
+          posts: 1,
+          reachesAdmission: 0,
+          resolves: 1,
+        },
+        {
+          available: true,
+          fence: "missing",
+          posts: 1,
+          reachesAdmission: 0,
+          resolves: 1,
+        },
+        {
+          available: true,
+          fence: "rotated",
+          posts: 2,
+          reachesAdmission: 0,
+          resolves: 1,
+        },
+        {
+          available: true,
+          fence: "conflict",
+          posts: 1,
+          reachesAdmission: 0,
+          resolves: 0,
+        },
+      ] as const) {
+        fenceState = scenario.fence;
+        receiptAvailable = scenario.available;
+        attempts.length = 0;
+        resolvedFor.length = 0;
+        posts.length = 0;
+
+        const outcome = yield* previewAsk(transport, config, "--send").pipe(
+          Effect.result
+        );
+
+        const [initial, fenced] = attempts;
+        expect(attempts).toHaveLength(scenario.posts);
+        expect(resolvedFor).toHaveLength(scenario.resolves);
+        expect(posts).toHaveLength(scenario.reachesAdmission);
+        expect(initial).not.toHaveProperty("leaseId");
+        expect(initial).not.toHaveProperty("generation");
+
+        if (scenario.posts === 2) {
+          expect(fenced).toStrictEqual({ ...initial, generation, leaseId });
+        }
+
+        if (scenario.fence === "live" && scenario.available) {
+          expect(outcome).toMatchObject({ success: { messageId: posts[0] } });
+        } else {
+          expect(outcome).toMatchObject({
+            failure: {
+              reason: `No accepted receipt for ${initial?.envelope.aad.messageId}. Check admission by this ID before retrying; delivery may have succeeded.`,
+            },
+          });
+        }
+      }
     })
 );
