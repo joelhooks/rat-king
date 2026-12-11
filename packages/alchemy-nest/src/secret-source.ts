@@ -1,11 +1,8 @@
 import { Context, Effect, Layer, Redacted, Schema, Stream } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-import {
-  secretSource,
-  systemdCredential,
-} from "../../ratking-client/src/systemd-credentials.ts";
 import { HostError } from "./host-error.ts";
+import { secretSource, systemdCredential } from "./systemd-credentials.ts";
 
 export const SecretName = Schema.String.check(
   Schema.isPattern(/^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$/u)
