@@ -695,6 +695,9 @@ importers:
       '@effect/vitest':
         specifier: 4.1.4
         version: 4.1.4(effect@4.1.4)(vitest@5.1.2(@types/node@24.19.2)(vite@8.3.4(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))
+      '@rat-king/ratking-client':
+        specifier: workspace:*
+        version: link:../ratking-client
       fast-check:
         specifier: 4.10.2
         version: 4.10.2
