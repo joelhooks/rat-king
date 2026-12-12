@@ -112,6 +112,7 @@ const isoTime = (time: number): string =>
   DateTime.formatIso(DateTime.makeUnsafe(time));
 
 export const bindsMessage = (challenge: Challenge, message: Inbound): boolean =>
+  message.senderThreadId === undefined &&
   challenge.messageId === message.id &&
   challenge.threadId === message.threadId &&
   validUtf8(message.text) &&
@@ -123,7 +124,7 @@ export const makeChallenge = Effect.fn("T3Door.makeChallenge")(
       Effect.mapError(() => refused("message"))
     );
 
-    if (!validUtf8(message.text)) {
+    if (message.senderThreadId !== undefined || !validUtf8(message.text)) {
       return yield* refused("message");
     }
 

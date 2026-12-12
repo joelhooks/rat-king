@@ -12,6 +12,7 @@ import type { Inbound } from "../src/contract.ts";
 import { matchOrigin, mirrorOrigin } from "../src/index.ts";
 import { openLedger } from "../src/ledger.ts";
 import type { Ledger } from "../src/ledger.ts";
+import { observeDoor } from "../src/watchdog.ts";
 import { asyncStep } from "./model-step.ts";
 
 const createdAt = "2026-01-01T00:00:00.000Z";
@@ -246,6 +247,168 @@ it.effect.prop(
         ).toBeInstanceOf(DoorFailure);
       }
     })
+);
+
+const sender = "mcp:sender-thread";
+
+const threadSend = (id: string, runId: string, text: string) => ({
+  ...message(id, runId, text),
+  createdBy: "agent",
+  creationSource: "mcp",
+  senderThreadId: sender,
+});
+
+const refusedOnThreadSend = {
+  attachments: ["file"],
+  context: { guest: {} },
+  createdBy: "user",
+  creationSource: "web",
+  delegatedCompletion: {},
+  idleCompaction: {},
+  linkedSender: {},
+  notification: {},
+  scheduledTaskId: "scheduled",
+  senderThreadId: "not a thread id",
+  workflowScript: true,
+};
+
+it.effect.prop(
+  "a thread-send relays under an agent header and its own provenance; Joel's web and mobile input keeps the plain header",
+  [Arbitrary.schema(Schema.String)],
+  ([text]) =>
+    Effect.gen(function* relayThreadSend() {
+      const base = fixture(text);
+
+      const input = {
+        activeRunId: undefined,
+        consumed: () => false,
+        notBefore: createdAt,
+        rpcText: text,
+        threadId: thread.id,
+      };
+
+      const sent = {
+        ...base,
+        messages: [threadSend("user-2", "run-2", text)],
+      };
+
+      const relayed = yield* matchDispatch(fakeView(sent), sent, input);
+
+      expect(label(relayed)).toBe(
+        `[T3 Code: Switchboard thread · from agent thread ${sender} · unverified · msg user-2]\n\n${text}`
+      );
+      expect(unverified(relayed)).toEqual({
+        createdAt,
+        senderThreadId: sender,
+        source: "t3",
+        t3MessageId: "user-2",
+        t3ThreadId: thread.id,
+        verified: false,
+      });
+
+      for (const creationSource of ["web", "mobile"]) {
+        const typed = {
+          ...base,
+          messages: [{ ...message("user-2", "run-2", text), creationSource }],
+        };
+
+        const joel = yield* matchDispatch(fakeView(typed), typed, input);
+
+        expect(joel.senderThreadId).toBeUndefined();
+        expect(label(joel)).toBe(
+          `[T3 Code: Switchboard thread · unverified · msg user-2]\n\n${text}`
+        );
+      }
+
+      const { senderThreadId: _dropped, ...unsigned } = threadSend(
+        "user-2",
+        "run-2",
+        text
+      );
+
+      const variants: { key: string; variant: Snapshot["messages"][number] }[] =
+        [
+          ...Object.entries(refusedOnThreadSend).map(([key, value]) => ({
+            key,
+            variant: { ...threadSend("user-2", "run-2", text), [key]: value },
+          })),
+          { key: "no sender thread", variant: unsigned },
+          {
+            key: "own thread",
+            variant: {
+              ...threadSend("user-2", "run-2", text),
+              senderThreadId: thread.id,
+            },
+          },
+        ];
+
+      for (const { key, variant } of variants) {
+        const snapshot = { ...base, messages: [variant] };
+
+        expect(
+          yield* Effect.flip(
+            matchDispatch(fakeView(snapshot), snapshot, input)
+          ),
+          key
+        ).toBeInstanceOf(DoorFailure);
+      }
+    })
+);
+
+it.effect(
+  "the watchdog stays quiet for Joel's input and admitted thread-sends, and flags every other non-client message",
+  () =>
+    Effect.gen(function* watchAnomalies() {
+      const fs = yield* FileSystem.FileSystem;
+
+      const stateDir = yield* fs.makeTempDirectoryScoped({
+        prefix: "t3-door-test-",
+      });
+
+      const ledger = openLedger({
+        piSessionId: "pi",
+        stateDir,
+        threadId: thread.id,
+      });
+
+      yield* Effect.addFinalizer(() => Effect.sync(ledger.close));
+
+      const flagged: string[] = [];
+
+      const refused = Object.entries(refusedOnThreadSend).map(
+        ([key, value]) => ({
+          ...threadSend(`refused-${key}`, "run-2", "x"),
+          [key]: value,
+        })
+      );
+
+      const snapshot: Snapshot = {
+        ...fixture("x"),
+        messages: [
+          message("web", "run-1", "x"),
+          { ...message("mobile", "run-1", "x"), creationSource: "mobile" },
+          threadSend("sent", "run-2", "x"),
+          ...refused,
+        ],
+      };
+
+      yield* observeDoor(
+        fakeView(snapshot),
+        {
+          ...ledger,
+          anomaly: (id) => {
+            flagged.push(id);
+
+            return false;
+          },
+        },
+        createdAt
+      );
+
+      expect(flagged.toSorted()).toEqual(
+        refused.map((entry) => entry.id).toSorted()
+      );
+    }).pipe(Effect.provide(NodeFileSystem.layer))
 );
 
 const actions = Schema.Array(

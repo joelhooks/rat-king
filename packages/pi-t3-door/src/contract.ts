@@ -9,6 +9,7 @@ export const InboundSchema = Schema.Struct({
   id: Id,
   kind: Schema.Literals(["root", "follow-up"]),
   runId: Id,
+  senderThreadId: Schema.optionalKey(Id),
   text: Schema.String,
   threadId: Id,
 });
@@ -17,14 +18,15 @@ export type Inbound = typeof InboundSchema.Type;
 
 export const Provenance = Schema.Struct({
   createdAt: Schema.String,
+  senderThreadId: Schema.optionalKey(Id),
   source: Schema.Literal("t3"),
   t3MessageId: Id,
   t3ThreadId: Id,
   verified: Schema.Literal(false),
 });
 
-export const unverified = (message: Inbound): typeof Provenance.Type =>
-  Provenance.make({
+export const unverified = (message: Inbound): typeof Provenance.Type => {
+  const provenance = Provenance.make({
     createdAt: message.createdAt,
     source: "t3",
     t3MessageId: message.id,
@@ -32,10 +34,20 @@ export const unverified = (message: Inbound): typeof Provenance.Type =>
     verified: false,
   });
 
+  return message.senderThreadId === undefined
+    ? provenance
+    : Provenance.make({
+        ...provenance,
+        senderThreadId: message.senderThreadId,
+      });
+};
+
 export type Authorship = typeof unverified;
 
 export const label = (message: Inbound): string =>
-  `[T3 Code: Switchboard thread · unverified · msg ${message.id}]\n\n${message.text}`;
+  message.senderThreadId === undefined
+    ? `[T3 Code: Switchboard thread · unverified · msg ${message.id}]\n\n${message.text}`
+    : `[T3 Code: Switchboard thread · from agent thread ${message.senderThreadId} · unverified · msg ${message.id}]\n\n${message.text}`;
 
 export const maxStoredReplyBytes = 8 * 1024 * 1024 - 4096;
 

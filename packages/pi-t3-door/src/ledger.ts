@@ -423,6 +423,7 @@ export const openLedger = (
           recorded.createdAt !== message.createdAt ||
           recorded.threadId !== message.threadId ||
           recorded.runId !== message.runId ||
+          recorded.senderThreadId !== message.senderThreadId ||
           recorded.kind !== message.kind
         ) {
           throw new Error(
