@@ -187,6 +187,7 @@ const faults = Schema.Literals([
   "duplicate-method",
   "wrong-controller",
   "key-id-namespace",
+  "agent-thread",
 ]);
 
 type Fault = typeof faults.Type;
@@ -539,6 +540,8 @@ it.effect.prop(
           current = messageOf(`${text}\uD800`);
         } else if (fault === "invalid-inbound") {
           current = { ...message, runId: "invalid run id" };
+        } else if (fault === "agent-thread") {
+          current = { ...message, senderThreadId: "mcp:sender-thread" };
         }
 
         const refused = yield* Effect.flip(
@@ -547,6 +550,7 @@ it.effect.prop(
 
         const reason: Partial<Record<Fault, string>> = {
           action: "ask",
+          "agent-thread": "message",
           "ask-duplicate-key": "ask",
           "ask-extra": "ask",
           "ask-kind": "ask",
@@ -588,6 +592,23 @@ it.effect.prop(
       }
     }),
   { arbitrary: { runs: 6 } }
+);
+
+it.effect.prop(
+  "an agent-thread message cannot open an approval challenge",
+  [Arbitrary.schema(utf8Text)],
+  ([text]) =>
+    Effect.gen(function* refuseAgentChallenge() {
+      const refusal = yield* Effect.flip(
+        makeChallenge(
+          { ...messageOf(text), senderThreadId: "mcp:sender-thread" },
+          action,
+          now
+        )
+      );
+
+      expect(refusal.reason).toBe("message");
+    })
 );
 
 it.effect.prop(

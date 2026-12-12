@@ -1,7 +1,7 @@
 import { Effect, Schema } from "effect";
 import { FetchHttpClient, HttpClient } from "effect/http";
 
-import { InboundSchema } from "./contract.ts";
+import { Id, InboundSchema } from "./contract.ts";
 import type { DoorConfig, Inbound } from "./contract.ts";
 
 const MessageSchema = Schema.Struct({
@@ -181,6 +181,42 @@ export const normalClient = (message: Message): boolean =>
   message.delegatedCompletion === undefined &&
   message.workflowScript !== true;
 
+export const agentThreadSend = (message: Message): boolean =>
+  message.role === "user" &&
+  message.createdBy === "agent" &&
+  message.creationSource === "mcp" &&
+  message.senderThreadId !== undefined &&
+  Schema.is(Id)(message.senderThreadId) &&
+  message.senderThreadId !== message.threadId &&
+  message.attachments.length === 0 &&
+  message.linkedSender === undefined &&
+  message.idleCompaction === undefined &&
+  message.scheduledTaskId === undefined &&
+  message.context?.guest === undefined &&
+  message.notification === undefined &&
+  message.delegatedCompletion === undefined &&
+  message.workflowScript !== true;
+
+export const admitted = (message: Message): boolean =>
+  normalClient(message) || agentThreadSend(message);
+
+const relayableText = (
+  message: Message,
+  input: {
+    readonly threadId: string;
+    readonly notBefore: string;
+    readonly rpcText: string;
+  },
+  runId: string
+): boolean =>
+  message.threadId === input.threadId &&
+  message.runId === runId &&
+  admitted(message) &&
+  Number.isFinite(Date.parse(message.createdAt)) &&
+  Date.parse(message.createdAt) >= Date.parse(input.notBefore) &&
+  message.attachments.length === 0 &&
+  message.text === input.rpcText;
+
 export const runFinal = (status: string): boolean =>
   status === "completed" ||
   status === "failed" ||
@@ -268,30 +304,29 @@ export const matchDispatch = (
     const message =
       id === undefined ? undefined : view.readMessage(snapshot, id);
 
-    if (
-      message === undefined ||
-      message.threadId !== input.threadId ||
-      message.runId !== run.id ||
-      !normalClient(message) ||
-      !Number.isFinite(Date.parse(message.createdAt)) ||
-      Date.parse(message.createdAt) < Date.parse(input.notBefore) ||
-      message.attachments.length !== 0 ||
-      message.text !== input.rpcText
-    ) {
+    if (message === undefined || !relayableText(message, input, run.id)) {
       return yield* new DoorFailure({
         reason:
           "T3 did not supply an eligible, byte-identical text message for this dispatch",
       });
     }
 
-    return yield* Schema.decodeEffect(InboundSchema)({
+    const identity: Omit<Inbound, "senderThreadId"> = {
       createdAt: message.createdAt,
       id: message.id,
       kind: followUp ? "follow-up" : "root",
       runId: run.id,
       text: message.text,
       threadId: message.threadId,
-    }).pipe(
+    };
+
+    const senderThreadId = agentThreadSend(message)
+      ? message.senderThreadId
+      : undefined;
+
+    return yield* Schema.decodeEffect(InboundSchema)(
+      senderThreadId === undefined ? identity : { ...identity, senderThreadId }
+    ).pipe(
       Effect.mapError(
         () => new DoorFailure({ reason: "Invalid T3 dispatch identity" })
       )

@@ -1,6 +1,6 @@
 import { Clock, Effect, Schema } from "effect";
 
-import { localView, normalClient } from "./adapter.ts";
+import { admitted, localView } from "./adapter.ts";
 import type { AppView } from "./adapter.ts";
 import { Id } from "./contract.ts";
 import { readPrivate } from "./host.ts";
@@ -17,7 +17,7 @@ export const observeDoor = (view: AppView, ledger: Ledger, notBefore: string) =>
       if (
         message.role !== "user" ||
         Date.parse(message.createdAt) < Date.parse(notBefore) ||
-        normalClient(message)
+        admitted(message)
       ) {
         continue;
       }
