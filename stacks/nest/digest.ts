@@ -10,7 +10,11 @@ import type { CountsValue } from "./comms.ts";
 import { configDoctor } from "./config-doctor.ts";
 import type { FailedHealth } from "./digest-config.ts";
 import { FleetDigest } from "./digest-config.ts";
-import { DigestJson, doctorUnavailableSummary } from "./health.ts";
+import {
+  DigestJson,
+  doctorUnavailableSummary,
+  healthUnavailableSummary,
+} from "./health.ts";
 import type { HealthDigest } from "./health.ts";
 import { FleetError } from "./stage-config.ts";
 import type { StageConfigValue } from "./stage-config.ts";
@@ -128,6 +132,7 @@ export const digest = Effect.fn("Nest.digest")(function* digest<E, R = never>(
   const history = `${config.runtime.RAT_KING_STATE_DIR}/health.jsonl`;
   let prior: string | undefined;
   let previousDoctorCount = 0;
+  let previousHealthCount = 0;
 
   if (yield* fs.exists(history)) {
     const lines = (yield* fs.readFileString(history)).trim().split("\n");
@@ -143,6 +148,7 @@ export const digest = Effect.fn("Nest.digest")(function* digest<E, R = never>(
       );
 
       previousDoctorCount = previous.doctorUnavailableCount ?? 0;
+      previousHealthCount = previous.healthUnavailableCount ?? 0;
 
       if ("observedAt" in previous.rat_king) {
         prior = yield* Schema.encodeEffect(DigestJson)(previous.rat_king);
@@ -194,13 +200,17 @@ export const digest = Effect.fn("Nest.digest")(function* digest<E, R = never>(
     journal.sources.doctorUnavailableReason
   );
 
+  const healthCount = journal.sources.healthUnavailableCount ?? 0;
+
   const line = {
     ...composed,
     ...metadata,
     doctorUnavailableCount: doctorCount,
+    healthUnavailableCount: healthCount,
     reasons: [
       ...composed.reasons,
       ...(doctorOff ? [] : doctorSummary),
+      ...healthUnavailableSummary(healthCount, previousHealthCount),
       ...digestMaintenanceReasons(journal.sources, now),
       ...mail,
       ...(clients === undefined ? [] : [clients]),

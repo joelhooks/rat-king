@@ -96,7 +96,7 @@ describe("digest.fail evidence", () => {
 
         const missed = {
           ...clean,
-          failed: ["health"],
+          failed: ["readers@alpha"],
           measurementFailed: true,
         };
 
