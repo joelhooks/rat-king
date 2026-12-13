@@ -768,11 +768,11 @@ const doctorUnavailableReading = (
       )
     : ok;
 
-const digestReading = (
+const stopMemoryOf = (
   facts: typeof AlarmFacts.Type,
   sources: typeof SourceState.Type,
   now: number
-): AlarmReadingValue => {
+) => {
   const stopped = coveringWindow(facts, MAILBOX_INSTANCE, now);
 
   const checks =
@@ -783,6 +783,16 @@ const digestReading = (
   const memory = checks
     .filter((check) => stopped === undefined || check.kind !== "unavailable")
     .map((check) => check.text);
+
+  return { checks, memory, stopped };
+};
+
+const digestReading = (
+  facts: typeof AlarmFacts.Type,
+  sources: typeof SourceState.Type,
+  now: number
+): AlarmReadingValue => {
+  const { checks, memory, stopped } = stopMemoryOf(facts, sources, now);
 
   const backup = backupCover(facts.backup ?? null);
 
@@ -848,6 +858,32 @@ const freezeMisses = (
     : { ...rest, measurementMisses: prior.measurementMisses };
 };
 
+const uplinkCandidates = (
+  facts: typeof AlarmFacts.Type,
+  sources: typeof SourceState.Type,
+  observed: typeof Readings.Type,
+  now: number
+) => {
+  const drill = observed["backup.restore-drill"];
+
+  const digest = observed["digest.fail"];
+
+  const measurementsOnly =
+    facts.measurementFailed &&
+    facts.digest !== "fail" &&
+    stopMemoryOf(facts, sources, now).memory.length === 0 &&
+    (digest.status === "firing" || digest.status === "unknown");
+
+  return {
+    ...(facts.restoreDrill === "unavailable" && drill.status === "firing"
+      ? { "backup.restore-drill": drill.evidence }
+      : undefined),
+    ...(measurementsOnly
+      ? { "digest.fail": digestEvidence(facts) }
+      : undefined),
+  };
+};
+
 const settleUplink = (
   prior: typeof SourceState.Type,
   facts: typeof AlarmFacts.Type,
@@ -856,26 +892,18 @@ const settleUplink = (
   raised: readonly string[],
   now: number
 ) => {
-  const frozen =
-    facts.measurementFailed && uplinkHolds(prior.uplinkLoss, facts.uplink, now);
-
-  const digest = observed["digest.fail"];
-
   const uplink = holdUplink(
     prior.uplinkLoss,
     facts.uplink,
-    {
-      "backup.restore-drill": observed["backup.restore-drill"],
-      "digest.fail":
-        frozen && digest.status !== "firing" && !raised.includes("digest.fail")
-          ? firing("warn", digestEvidence(facts))
-          : digest,
-    },
+    uplinkCandidates(facts, sources, observed, now),
     raised,
     now
   );
 
-  const settled = frozen ? freezeMisses(sources, prior) : sources;
+  const settled =
+    facts.measurementFailed && uplinkHolds(prior.uplinkLoss, facts.uplink, now)
+      ? freezeMisses(sources, prior)
+      : sources;
 
   return {
     ended: uplink.ended,

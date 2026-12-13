@@ -196,8 +196,12 @@ export const probeUplink = <E, R>(
 const stamp = (at: number) =>
   DateTime.formatIso(DateTime.makeUnsafe(at)).slice(11, 16);
 
+type HeldKeyValue = (typeof UPLINK_HELD_KEYS)[number];
+
+export type HoldCandidates = Readonly<Partial<Record<HeldKeyValue, string>>>;
+
 export type HeldReadings = Readonly<
-  Record<(typeof UPLINK_HELD_KEYS)[number], AlarmReadingValue>
+  Partial<Record<HeldKeyValue, AlarmReadingValue>>
 >;
 
 export interface UplinkHold {
@@ -206,35 +210,42 @@ export interface UplinkHold {
   readonly readings: HeldReadings;
 }
 
-const holdFiring = (
-  readings: HeldReadings,
-  firing: readonly string[],
+const holdCandidates = (
+  candidates: HoldCandidates,
+  raised: readonly string[],
   why: string,
   window: string
 ) => {
-  const next = { ...readings };
+  const readings: Partial<Record<HeldKeyValue, AlarmReadingValue>> = {};
 
   const held: (typeof HeldItem.Type)[] = [];
 
   for (const key of UPLINK_HELD_KEYS) {
-    const reading = readings[key];
+    const evidence = candidates[key];
 
-    if (reading.status !== "firing" || firing.includes(key)) {
+    if (evidence === undefined || raised.includes(key)) {
       continue;
     }
 
-    held.push({ evidence: reading.evidence, key });
+    held.push({ evidence, key });
 
-    next[key] = {
-      evidence: `${why}; ${reading.evidence}`,
+    readings[key] = {
+      evidence: `${why}; ${evidence}`,
       recipients: [],
       status: "maintenance",
       windows: [window],
     };
   }
 
-  return { held, readings: next };
+  return { held, readings };
 };
+
+const liveLoss = (
+  prior: UplinkLossValue | undefined,
+  fact: UplinkFactValue,
+  now: number
+) =>
+  prior !== undefined && now - prior.last < fact.holdMs ? prior : undefined;
 
 const lanOnlyLoss = (
   prior: UplinkLossValue | undefined,
@@ -251,42 +262,44 @@ export const uplinkHolds = (
   fact: UplinkFactValue | undefined,
   now: number
 ) => {
-  if (fact?.verdict === "up") {
-    return prior !== undefined && !prior.expired;
-  }
-
-  if (fact?.verdict !== "lan-only") {
+  if (fact === undefined || fact.verdict === "unknown") {
     return false;
   }
 
-  const loss = lanOnlyLoss(prior, now);
+  const live = liveLoss(prior, fact, now);
+
+  if (fact.verdict === "up") {
+    return live !== undefined && !live.expired;
+  }
+
+  const loss = lanOnlyLoss(live, now);
 
   return !loss.expired && now - loss.since < fact.holdMs;
 };
 
 const endLoss = (
-  prior: UplinkLossValue | undefined,
-  readings: HeldReadings,
-  firing: readonly string[]
+  live: UplinkLossValue | undefined,
+  candidates: HoldCandidates,
+  raised: readonly string[]
 ): UplinkHold => {
-  if (prior === undefined || prior.expired) {
-    return { ended: undefined, loss: undefined, readings };
+  if (live === undefined || live.expired) {
+    return { ended: undefined, loss: undefined, readings: {} };
   }
 
-  const graced = holdFiring(
-    readings,
-    firing,
-    `held one cycle after the uplink loss since ${stamp(prior.since)}Z ended`,
-    `uplink:${prior.since}`
+  const graced = holdCandidates(
+    candidates,
+    raised,
+    `held one cycle after the uplink loss since ${stamp(live.since)}Z ended`,
+    `uplink:${live.since}`
   );
 
-  const held = prior.held.filter((item) => !firing.includes(item.key));
+  const held = live.held.filter((item) => !raised.includes(item.key));
 
   return {
     ended:
       held.length === 0
         ? undefined
-        : { end: prior.last, held, since: prior.since },
+        : { end: live.last, held, since: live.since },
     loss: undefined,
     readings: graced.readings,
   };
@@ -295,31 +308,33 @@ const endLoss = (
 export const holdUplink = (
   prior: UplinkLossValue | undefined,
   fact: UplinkFactValue | undefined,
-  readings: HeldReadings,
-  firing: readonly string[],
+  candidates: HoldCandidates,
+  raised: readonly string[],
   now: number
 ): UplinkHold => {
   if (fact === undefined) {
-    return { ended: undefined, loss: undefined, readings };
+    return { ended: undefined, loss: undefined, readings: {} };
   }
 
+  const live = liveLoss(prior, fact, now);
+
   if (fact.verdict === "up") {
-    return endLoss(prior, readings, firing);
+    return endLoss(live, candidates, raised);
   }
 
   if (fact.verdict === "unknown") {
-    return { ended: undefined, loss: prior, readings };
+    return { ended: undefined, loss: live, readings: {} };
   }
 
-  const loss = lanOnlyLoss(prior, now);
+  const loss = lanOnlyLoss(live, now);
 
   if (!uplinkHolds(prior, fact, now)) {
-    return { ended: undefined, loss: { ...loss, expired: true }, readings };
+    return { ended: undefined, loss: { ...loss, expired: true }, readings: {} };
   }
 
-  const hold = holdFiring(
-    readings,
-    firing,
+  const hold = holdCandidates(
+    candidates,
+    raised,
     `held for uplink loss since ${stamp(loss.since)}Z (${fact.evidence})`,
     `uplink:${loss.since}`
   );

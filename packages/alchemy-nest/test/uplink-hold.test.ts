@@ -6,8 +6,12 @@ import { asyncModelRun } from "fast-check";
 import type { AsyncCommand } from "fast-check";
 import { describe, expect } from "vitest";
 
-import { AlarmSettings } from "../../../stacks/nest/alarm-config.ts";
+import {
+  AlarmSettings,
+  AlarmState,
+} from "../../../stacks/nest/alarm-config.ts";
 import type { AlarmKeyValue } from "../../../stacks/nest/alarm-config.ts";
+import { advanceAlarm } from "../../../stacks/nest/alarm-machine.ts";
 import {
   emptySources,
   observeAlarms,
@@ -21,7 +25,11 @@ import {
   uplinkVerdict,
 } from "../../../stacks/nest/alarm-uplink.ts";
 import type { UplinkFactValue } from "../../../stacks/nest/alarm-uplink.ts";
-import { alarmCycle, emptyJournal } from "../../../stacks/nest/alarm.ts";
+import {
+  alarmCycle,
+  emptyJournal,
+  firingKeys,
+} from "../../../stacks/nest/alarm.ts";
 import type { AlarmJournalValue } from "../../../stacks/nest/alarm.ts";
 import { healthy, recorder } from "./maintenance-fixtures.ts";
 
@@ -227,6 +235,7 @@ describe("uplink probe", () => {
 
 const Operation = Schema.Struct({
   failing: Schema.Boolean,
+  genuine: Schema.Boolean,
   minutes: Schema.Int.check(Schema.isBetween({ maximum: 6, minimum: 1 })),
   verdict: Schema.Literals(["up", "lan-only", "unknown"]),
 });
@@ -236,7 +245,8 @@ type OperationValue = typeof Operation.Type;
 const factsOf = (
   op: OperationValue,
   now: number,
-  uplink: boolean
+  uplink: boolean,
+  extra: Partial<typeof AlarmFacts.Type> = {}
 ): typeof AlarmFacts.Type => {
   const fact: UplinkFactValue = {
     evidence: `fixture ${op.verdict}`,
@@ -259,7 +269,11 @@ const factsOf = (
             completedAt: now - 3_600_000,
           },
         }),
+    ...(op.genuine
+      ? { digest: "fail" as const, restoreDrill: "failed" as const }
+      : undefined),
     ...(uplink ? { uplink: fact } : undefined),
+    ...extra,
   };
 };
 
@@ -343,6 +357,15 @@ const checkSummary = (
   );
 };
 
+const dropStaleEpisode = (model: Model) => {
+  if (
+    model.episode !== undefined &&
+    model.now - model.episode.last >= HOLD_MS
+  ) {
+    model.episode = undefined;
+  }
+};
+
 const advanceEpisode = (model: Model, op: OperationValue) => {
   if (op.verdict !== "lan-only") {
     return false;
@@ -364,10 +387,15 @@ const advanceEpisode = (model: Model, op: OperationValue) => {
   return !episode.expired;
 };
 
-const firingNow = (op: OperationValue, counted: number, quiet: boolean) => [
-  ...(op.failing ? (["backup.restore-drill"] as const) : []),
-  ...(op.failing && (quiet || counted >= 2) ? (["digest.fail"] as const) : []),
+const firingNow = (op: OperationValue, counted: number) => [
+  ...(op.failing || op.genuine ? (["backup.restore-drill"] as const) : []),
+  ...(op.genuine || (op.failing && counted >= 2)
+    ? (["digest.fail"] as const)
+    : []),
 ];
+
+const holdable = (op: OperationValue): readonly AlarmKeyValue[] =>
+  op.failing && !op.genuine ? UPLINK_HELD_KEYS : [];
 
 const step = (op: OperationValue): AsyncCommand<Model, Real> => ({
   check: () => true,
@@ -390,6 +418,8 @@ const step = (op: OperationValue): AsyncCommand<Model, Real> => ({
       );
 
       const sent = real.output.sent.slice(before);
+
+      dropStaleEpisode(model);
 
       const summaries = sent.filter((entry) => entry.text.startsWith("📡"));
 
@@ -414,7 +444,9 @@ const step = (op: OperationValue): AsyncCommand<Model, Real> => ({
 
       model.misses = op.failing && quiet ? model.misses : counted;
 
-      const failing = firingNow(op, counted, quiet);
+      const held = quiet
+        ? holdable(op).filter((key) => !firingBefore.has(key))
+        : [];
 
       const raises = sentKeys(sent, "🚨");
 
@@ -424,16 +456,16 @@ const step = (op: OperationValue): AsyncCommand<Model, Real> => ({
         model.fired.delete(key);
       }
 
-      for (const key of failing) {
-        if (quiet && !firingBefore.has(key)) {
-          expect(raises).not.toContain(key);
-        }
+      for (const key of held) {
+        expect(raises).not.toContain(key);
 
-        if (holding && !firingBefore.has(key)) {
+        if (holding) {
           model.episode?.held.add(key);
         }
+      }
 
-        if (!quiet) {
+      for (const key of firingNow(op, counted)) {
+        if (!held.includes(key)) {
           expect(real.journal.alarms[key]?.value).toBe("firing");
         }
       }
@@ -448,7 +480,10 @@ const step = (op: OperationValue): AsyncCommand<Model, Real> => ({
   toString: () => JSON.stringify(op),
 });
 
-const runTicks = (ticks: readonly (readonly [number, OperationValue])[]) =>
+const runTicks = (
+  ticks: readonly (readonly [number, OperationValue])[],
+  extra: Partial<typeof AlarmFacts.Type> = {}
+) =>
   Effect.gen(function* ticksRun() {
     const output = recorder();
 
@@ -459,7 +494,7 @@ const runTicks = (ticks: readonly (readonly [number, OperationValue])[]) =>
 
       journal = yield* alarmCycle(
         journal,
-        factsOf(op, now, true),
+        factsOf(op, now, true, extra),
         now,
         settings,
         output.ports
@@ -471,8 +506,9 @@ const runTicks = (ticks: readonly (readonly [number, OperationValue])[]) =>
 
 const tick = (
   verdict: OperationValue["verdict"],
-  failing: boolean
-): OperationValue => ({ failing, minutes: 1, verdict });
+  failing: boolean,
+  genuine = false
+): OperationValue => ({ failing, genuine, minutes: 1, verdict });
 
 describe("uplink hold", () => {
   it.effect.prop(
@@ -589,6 +625,164 @@ describe("uplink hold", () => {
 
         expect(summary).not.toContain("backup.restore-drill");
       })
+  );
+
+  it.effect(
+    "a genuine digest failure or failed drill during lan-only raises at once and is not summarised",
+    () =>
+      Effect.gen(function* genuine() {
+        const { sent } = yield* runTicks([
+          [1, tick("up", false)],
+          [2, tick("lan-only", false, true)],
+          [3, tick("lan-only", true, true)],
+          [4, tick("up", false)],
+        ]);
+
+        expect(sent.map(label)).toEqual([
+          "fire digest.fail",
+          "fire backup.restore-drill",
+          "clear digest.fail",
+          "clear backup.restore-drill",
+        ]);
+
+        const memory = yield* runTicks(
+          [
+            [1, tick("lan-only", true)],
+            [2, tick("lan-only", true)],
+          ],
+          {
+            stopMemory: {
+              celld: { anon: null, current: 1, max: 1, peak: 1 },
+            },
+          }
+        );
+
+        expect(memory.sent.map(label)).toEqual(["fire digest.fail"]);
+
+        expect(memory.sent[0]).toContain("anonymous memory accounting");
+      })
+  );
+
+  it.effect(
+    "a backup cover keeps its own digest maintenance while lan-only holds only the drill",
+    () =>
+      Effect.gen(function* covered() {
+        const backup = { end: null, start: START };
+
+        const output = recorder();
+
+        let journal = emptyJournal;
+
+        const readings: string[] = [];
+
+        for (const [at, op] of [
+          [1, tick("lan-only", true)],
+          [2, tick("lan-only", true)],
+          [3, tick("up", false)],
+        ] as const) {
+          const now = START + at * MINUTE;
+
+          const facts = factsOf(op, now, true, { backup });
+
+          const observed = observeAlarms(journal.sources, facts, now);
+
+          const digest = observed.readings["digest.fail"];
+
+          readings.push(
+            `${digest.status} ${digest.status === "maintenance" ? digest.evidence : ""}`
+          );
+
+          journal = yield* alarmCycle(
+            journal,
+            facts,
+            now,
+            settings,
+            output.ports
+          );
+        }
+
+        expect(readings[0]).toMatch(/^maintenance .*maintenance by backup/u);
+
+        expect(readings[1]).toMatch(/^maintenance .*maintenance by backup/u);
+
+        expect(output.sent).toHaveLength(1);
+
+        expect(output.sent[0]?.text).toContain("backup.restore-drill");
+
+        expect(output.sent[0]?.text).not.toContain("digest.fail");
+
+        expect(output.sent[0]?.recipients).toEqual([owners.backup]);
+      })
+  );
+
+  it.effect(
+    "an unknown stretch longer than the hold ends the episode silently",
+    () =>
+      Effect.gen(function* unknownStretch() {
+        const unknowns = Array.from(
+          { length: HOLD_MINUTES },
+          (_, index) => [index + 2, tick("unknown", false)] as const
+        );
+
+        const lateUp = yield* runTicks([
+          [1, tick("lan-only", true)],
+          ...unknowns,
+          [HOLD_MINUTES + 2, tick("up", true)],
+        ]);
+
+        expect(lateUp.sent.map(label)).toEqual(["fire backup.restore-drill"]);
+
+        const fresh = yield* runTicks([
+          [1, tick("lan-only", true)],
+          ...unknowns,
+          [HOLD_MINUTES + 2, tick("lan-only", true)],
+          [HOLD_MINUTES + 3, tick("up", false)],
+        ]);
+
+        expect(fresh.sent).toHaveLength(1);
+
+        expect(fresh.sent[0]).toContain(
+          `from ${iso(START + (HOLD_MINUTES + 2) * MINUTE)} to ${iso(START + (HOLD_MINUTES + 2) * MINUTE)}`
+        );
+
+        const shortGap = yield* runTicks([
+          [1, tick("lan-only", true)],
+          ...unknowns.slice(0, HOLD_MINUTES - 2),
+          [HOLD_MINUTES, tick("up", true)],
+        ]);
+
+        expect(shortGap.sent).toHaveLength(1);
+
+        expect(shortGap.sent[0]).toMatch(/^📡/u);
+      })
+  );
+
+  it.prop(
+    "firingKeys names exactly the keys the real machine treats as already raised",
+    [
+      AlarmState,
+      Schema.Int.check(Schema.isBetween({ maximum: 60, minimum: 0 })),
+    ],
+    ([state, minutes]) => {
+      const now = state.context.lastSent + minutes * MINUTE;
+
+      const journal = { ...emptyJournal, alarms: { "digest.fail": state } };
+
+      const next = advanceAlarm(
+        state,
+        {
+          evidence: "fixture",
+          severity: state.context.severity,
+          status: "firing",
+        },
+        now,
+        120 * MINUTE
+      );
+
+      expect(firingKeys(journal).includes("digest.fail")).toBe(
+        next.notice !== "fire"
+      );
+    }
   );
 
   it.effect("a dead gateway never holds", () =>
