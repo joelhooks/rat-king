@@ -210,7 +210,6 @@ it.effect.prop(
                   entered: initial,
                   health: 200,
                   measurementFailed: false,
-                  quarantinedHour: 0,
                   readers: null,
                   receipts: [],
                   receiptsKnown: true,

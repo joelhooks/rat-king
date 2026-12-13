@@ -77,7 +77,6 @@ const healthy: typeof AlarmFacts.Type = {
   entered: null,
   health: 200,
   measurementFailed: false,
-  quarantinedHour: 0,
   readers: null,
   receipts: [],
   receiptsKnown: true,

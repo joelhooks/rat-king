@@ -215,21 +215,6 @@ const mailbox = (now: number, quietUnacked: number) => ({
   quietUnacked,
 });
 
-const counts = { fallbacks: 0, lost: 0, quarantined: 0, sent: 0 };
-
-it.prop(
-  "ops digest reports traffic loss as failure despite a healthy mailbox, without mislabeling the mailbox",
-  [epoch, id],
-  ([now, lost]) => {
-    const result = projectOpsDigest(health(now), { ...counts, lost }, now);
-    expect(result).toMatchObject({
-      comms: { lost_24h: lost },
-      mailbox: { status: "ok" },
-      status: "fail",
-    });
-  }
-);
-
 it.prop(
   "ops digest counts issues without passing through raw reasons or source measurements",
   [epoch, id],
@@ -239,15 +224,11 @@ it.prop(
       (_, i) => `fixture detail ${i}`
     );
 
-    const result = projectOpsDigest(
-      { ...health(now), reasons },
-      { ...counts, quarantined: n },
-      now
-    );
+    const result = projectOpsDigest({ ...health(now), reasons }, now);
 
     expect(result).toMatchObject({
       issueCount: reasons.length,
-      status: "warn",
+      status: "ok",
     });
     expect(result).not.toHaveProperty("reasons");
     expect(result).not.toHaveProperty("services");

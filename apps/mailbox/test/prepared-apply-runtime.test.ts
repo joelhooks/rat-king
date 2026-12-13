@@ -102,48 +102,43 @@ const fakeProviders = (
   };
 };
 
-const stage = (root: string): StageConfigValue => {
-  const paths = { quarantine: root, receipts: root };
-
-  return {
-    comms: { local: paths, remote: { ...paths, ssh: "example" } },
-    runtime: {
-      HOME: root,
-      RATS_NEST_INSTANCE: `${root}/instance.json`,
-      RAT_KING_AGENT_MODEL: "faux",
-      RAT_KING_AGENT_SECRET_TEMPLATE: "test_{agent}",
-      RAT_KING_BACKUP_ROOT: root,
-      RAT_KING_CLAUDE_SIDECAR: false,
-      RAT_KING_CLI_OUTPUT: `${root}/must-not-read.mjs`,
-      RAT_KING_COMMIT: sha,
-      RAT_KING_DOCUMENTS: `${root}/documents.json`,
-      RAT_KING_ENDPOINT: "https://mail.example.invalid",
-      RAT_KING_ISSUER_RESERVED: [],
-      RAT_KING_LEASE_RESOLVERS: [],
-      RAT_KING_LIVE_NODE: "example",
-      RAT_KING_OBSERVER_DIDS: [],
-      RAT_KING_OFFLINE_PLAN: true,
-      RAT_KING_OPERATOR_DIDS: ["did:web:operator.example.invalid"],
-      RAT_KING_OPERATOR_IDENTITY: "fixture",
-      RAT_KING_SERVICE_DID: "did:web:mail.example.invalid",
-      RAT_KING_SLICE_MEMORY_MAX: "256M",
-      RAT_KING_STAGE: "fleet",
-      RAT_KING_START_APPROVED: true,
-      RAT_KING_STATE_DIR: root,
-      RAT_KING_VERSION: "1.2.3",
+const stage = (root: string): StageConfigValue => ({
+  runtime: {
+    HOME: root,
+    RATS_NEST_INSTANCE: `${root}/instance.json`,
+    RAT_KING_AGENT_MODEL: "faux",
+    RAT_KING_AGENT_SECRET_TEMPLATE: "test_{agent}",
+    RAT_KING_BACKUP_ROOT: root,
+    RAT_KING_CLAUDE_SIDECAR: false,
+    RAT_KING_CLI_OUTPUT: `${root}/must-not-read.mjs`,
+    RAT_KING_COMMIT: sha,
+    RAT_KING_DOCUMENTS: `${root}/documents.json`,
+    RAT_KING_ENDPOINT: "https://mail.example.invalid",
+    RAT_KING_ISSUER_RESERVED: [],
+    RAT_KING_LEASE_RESOLVERS: [],
+    RAT_KING_LIVE_NODE: "example",
+    RAT_KING_OBSERVER_DIDS: [],
+    RAT_KING_OFFLINE_PLAN: true,
+    RAT_KING_OPERATOR_DIDS: ["did:web:operator.example.invalid"],
+    RAT_KING_OPERATOR_IDENTITY: "fixture",
+    RAT_KING_SERVICE_DID: "did:web:mail.example.invalid",
+    RAT_KING_SLICE_MEMORY_MAX: "256M",
+    RAT_KING_STAGE: "fleet",
+    RAT_KING_START_APPROVED: true,
+    RAT_KING_STATE_DIR: root,
+    RAT_KING_VERSION: "1.2.3",
+  },
+  shipAttempt: {
+    events: `${root}/events`,
+    restart: {
+      lock: `${root}/lock`,
+      marker: `${root}/marker`,
+      unit: "test.service",
+      units: ["test.service"],
     },
-    shipAttempt: {
-      events: `${root}/events`,
-      restart: {
-        lock: `${root}/lock`,
-        marker: `${root}/marker`,
-        unit: "test.service",
-        units: ["test.service"],
-      },
-      sha,
-    },
-  };
-};
+    sha,
+  },
+});
 
 it.effect.prop(
   "prepared apply gives Alchemy candidate bytes, current stage variables and ambient credentials",

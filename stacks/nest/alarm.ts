@@ -116,7 +116,6 @@ const summaries: Partial<Record<AlarmKeyValue, string>> = {
   "filer.slots": "Storage free slots are low",
   "instance.down": "Named celld instance health is unavailable",
   "issuer.broken": "Identity configuration is broken",
-  "quarantine.growth": "Quarantine is growing",
   "readers.stuck": "Desk readers are stuck",
   "recall.flowing-canary": "Flowing recall canary failed",
   "ship.churn": "Ship restarts exceed the 24 hour churn limit",
@@ -319,16 +318,18 @@ const rememberInstanceRecipients = (
   };
 };
 
-const retireWakeAlarm = (journal: AlarmJournalValue): AlarmJournalValue => ({
+const retiredKeys = new Set<string>(["wake.unacked", "quarantine.growth"]);
+
+const live = ({ key }: { readonly key: string }) => !retiredKeys.has(key);
+
+const retireAlarms = (journal: AlarmJournalValue): AlarmJournalValue => ({
   ...journal,
   alarms: Object.fromEntries(
-    Object.entries(journal.alarms).filter(([key]) => key !== "wake.unacked")
+    Object.entries(journal.alarms).filter(([key]) => !retiredKeys.has(key))
   ),
-  notices: journal.notices.filter((notice) => notice.key !== "wake.unacked"),
-  pages: journal.pages.filter((page) => page.key !== "wake.unacked"),
-  pending: journal.pending.filter(
-    (delivery) => delivery.key !== "wake.unacked"
-  ),
+  notices: journal.notices.filter(live),
+  pages: journal.pages.filter(live),
+  pending: journal.pending.filter(live),
   wakeRecipients: [],
 });
 
@@ -619,7 +620,7 @@ export const alarmCycle = Effect.fn("Alarm.cycle")(function* alarmCycle<R>(
   settings: AlarmSettingsValue,
   ports: AlarmPorts<R>
 ) {
-  const prior = retireStrandedMail(retireWakeAlarm(start), facts, now);
+  const prior = retireStrandedMail(retireAlarms(start), facts, now);
 
   const observation = observeAlarms(
     prior.sources,

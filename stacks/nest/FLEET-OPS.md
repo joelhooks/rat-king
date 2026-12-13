@@ -5,8 +5,7 @@ The nest CLI loads its settings from one private JSON file selected by `RAT_KING
 The JSON contains:
 
 - `runtime`: the named settings declared by `RuntimeConfig`. Arrays and booleans are JSON values, not shell strings. `HOME` and the inventory location are explicit. Publication metadata is explicit; the desk sets the approved commit before cutover. Listener approval, offline planning and recovery remain separate settings.
-- `comms` → `local`: absolute locations for route receipts and quarantine.
-- `comms` → `remote`: the same locations plus an SSH target. Both hosts require readable receipts and an existing quarantine directory. Older stage files may still contain `sessions`; the loader ignores it and warns.
+- `comms` is retired. It pointed at the legacy Muster network's route receipts and quarantine, which Rat King replaced. Older stage files may still contain it; the loader ignores it and warns.
 - Optional `mintHost`: the SSH target, Node executable, DID and secret-store entry name. Omit it when minting is not authorized.
 
 A private launcher only needs to select the JSON and execute `stacks/nest/cli.ts` with its arguments. It no longer exports individual settings.
@@ -19,8 +18,7 @@ A private launcher only needs to select the JSON and execute `stacks/nest/cli.ts
 | `ship` | Fetch main, require its successful publication-fence workflow, and deploy changed commits serially. |
 | `ship-plist` | Print the launchd plist using configured paths. Never install or load it. |
 | `doctor` | Inspect each configured host’s selected Pi config, issuer executable/script arguments, document files and service-issuer identity lease. Print sanitized fail reasons; exit nonzero on failure. |
-| `digest` | Read-only host health plus comms counts. Append one JSON line to the configured state's `health.jsonl` and print that line. Read the last history line for the previous health sample. |
-| `done-bar` | Print separate host counts. Exit zero only when neither host recorded any lost messages in the last 24 hours. |
+| `digest` | Read-only host health. Append one JSON line to the configured state's `health.jsonl` and print that line. Read the last history line for the previous health sample. |
 | `provision` | Forward mailbox provisioning flags. Without `--secret`, substitute the agent label into `RAT_KING_AGENT_SECRET_TEMPLATE`. |
 | `mailbox` | Forward any mailbox CLI command and flags under the same configuration. |
 | `mint-host` | Generate signing/agreement keys on the configured target. Refuse an existing secret-store entry. Send private keys only through target-local stdin to the secret store. Print only the DID after successful storage. |
@@ -29,9 +27,7 @@ A private launcher only needs to select the JSON and execute `stacks/nest/cli.ts
 | `send --as <identity-secret> --sealed -` | Submit bare sealed envelope JSON from stdin without re-sealing. Print its receipt. |
 | `drain`, `ack` | Read or acknowledge script inbox messages. See [DRAIN.md](DRAIN.md). |
 
-The read-only Python collector emits route receipts and one frame per recent quarantine file. It does not read session transcripts. Invalid route receipts, missing inputs, SSH failures and collector timeouts fail rather than reporting zero.
-
-Digest requires both collectors to succeed and records the local route, fallback, loss and quarantine counts. Done-bar checks losses on both hosts. A failed measurement does not append a successful digest.
+Digest and `ops-digest` carry no comms counts. They counted the legacy Muster network's route receipts and quarantine files, which no longer exist. Lost and stuck mail shows in the `mail.stranded/*`, `reader.absent/*` and `readers.stuck` alarms; a reader's own quarantine shows in the Rat King `status` action. `done-bar` was retired with them. A failed measurement does not append a successful digest.
 
 ## Directory inventory and lease scans
 

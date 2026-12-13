@@ -14,12 +14,11 @@ const Inputs = Schema.Struct({
   doctor: Schema.Boolean,
   explained: Schema.Boolean,
   free: Schema.Int.check(Schema.isBetween({ maximum: 100, minimum: 0 })),
-  quarantine: Schema.Int.check(Schema.isBetween({ maximum: 30, minimum: 0 })),
   reader: Schema.Literals(["complete", "partial", "unconfigured"]),
 });
 
 it.effect.prop(
-  "source evidence gates downtime, restart accounting, lease absence, storage thresholds and quarantine growth",
+  "source evidence gates downtime, restart accounting, lease absence and storage thresholds",
   [Inputs],
   ([input]) =>
     Effect.sync(() => {
@@ -47,7 +46,6 @@ it.effect.prop(
         entered: now,
         health: 503,
         measurementFailed: false,
-        quarantinedHour: input.quarantine,
         readers:
           input.reader === "unconfigured"
             ? null
@@ -72,9 +70,6 @@ it.effect.prop(
         expect(slots.severity).toBe(input.free < 5 ? "critical" : "warn");
       }
 
-      expect(second.readings["quarantine.growth"].status).toBe(
-        input.quarantine > 20 ? "firing" : "ok"
-      );
       expect(second.readings["issuer.broken"].status).toBe(
         input.doctor ? "ok" : "unknown"
       );
@@ -130,7 +125,6 @@ it.effect.prop(
           ...facts,
           health: 200,
           measurementFailed: true,
-          quarantinedHour: null,
           readers: { complete: false, seen: [running] },
           receiptsKnown: false,
           slots: null,
@@ -141,7 +135,6 @@ it.effect.prop(
       expect(uncertain.readings["filer.slots"].status).toBe("unknown");
       expect(uncertain.readings["ship.failed"].status).toBe("unknown");
       expect(uncertain.readings["readers.stuck"].status).toBe("unknown");
-      expect(uncertain.readings["quarantine.growth"].status).toBe("unknown");
       expect(uncertain.readings["digest.fail"].status).toBe("unknown");
 
       const stillUncertain = observeAlarms(
@@ -150,7 +143,6 @@ it.effect.prop(
           ...facts,
           health: 200,
           measurementFailed: true,
-          quarantinedHour: null,
           readers: { complete: false, seen: [running] },
           receiptsKnown: false,
           slots: null,
@@ -204,7 +196,6 @@ it.effect.prop(
         entered: null,
         health: 200,
         measurementFailed: false,
-        quarantinedHour: 0,
         readers: null,
         receipts: [],
         receiptsKnown: true,
@@ -285,7 +276,6 @@ it.effect.prop(
             entered: null,
             health: now < down ? 200 : 503,
             measurementFailed: false,
-            quarantinedHour: 0,
             readers: null,
             receipts: now >= receipt.end * 1000 ? [receipt] : [],
             receiptsKnown: true,
@@ -341,7 +331,6 @@ it.effect.prop(
         entered: now,
         health: 200,
         measurementFailed: false,
-        quarantinedHour: 0,
         readers: null,
         receipts: [
           ...Array.from({ length: input.old }, () => receipt(30)),

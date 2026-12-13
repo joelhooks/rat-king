@@ -7,8 +7,6 @@ import { AgentName } from "../../packages/ratking-client/src/name.ts";
 import { AlarmSourcesOff, alarmSourceMetadata } from "./alarm-config.ts";
 import type { AlarmSettingsValue } from "./alarm-config.ts";
 import { prepareAlarmMail } from "./alarm-mail.ts";
-import { collectComms, Counts } from "./comms.ts";
-import type { CountsValue } from "./comms.ts";
 import { Digest, MemoryMax, Status } from "./health.ts";
 import type { HealthDigest, UnitState } from "./health.ts";
 import { FleetError } from "./stage-config.ts";
@@ -19,7 +17,7 @@ const OpsName = AgentName.check(
   Schema.makeFilter((value) => !/\s/u.test(value))
 );
 
-const Count = Counts.fields.sent;
+const Count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 
 const Mailbox = Schema.Struct({
   status: Status,
@@ -31,12 +29,6 @@ const alarmSourceFields = { alarmSources: Schema.optionalKey(AlarmSourcesOff) };
 const OpsDigest = Schema.Struct({
   ...alarmSourceFields,
   at: Schema.DateTimeUtcFromString,
-  comms: Schema.Struct({
-    fallbacks_24h: Count,
-    lost_24h: Count,
-    quarantined_24h: Schema.NullOr(Count),
-    sent_24h: Count,
-  }),
   issueCount: Count,
   mailbox: Mailbox,
   status: Status,
@@ -116,32 +108,16 @@ const opsMailbox = ({ status, storage }: HealthDigest): typeof Mailbox.Type => {
   };
 };
 
-const digestStatus = (status: HealthDigest["status"], counts: CountsValue) => {
-  if (status === "fail" || counts.lost > 0) {
-    return "fail";
-  }
-
-  return counts.fallbacks > 0 || counts.quarantined > 0 ? "warn" : status;
-};
-
 export const projectOpsDigest = (
   health: HealthDigest,
-  counts: CountsValue,
   now: number,
   settings?: AlarmSettingsValue
 ): typeof OpsDigest.Type => ({
   ...alarmSourceMetadata(settings),
   at: DateTime.makeUnsafe(now),
-  comms: {
-    fallbacks_24h: counts.fallbacks,
-    lost_24h: counts.lost,
-    quarantined_24h:
-      settings?.sources?.quarantine === false ? null : counts.quarantined,
-    sent_24h: counts.sent,
-  },
   issueCount: health.reasons.length,
   mailbox: opsMailbox(health),
-  status: digestStatus(health.status, counts),
+  status: health.status,
 });
 
 export const opsDigest = <E, R>(
@@ -151,21 +127,9 @@ export const opsDigest = <E, R>(
   Effect.gen(function* digestCommand() {
     const now = yield* Clock.currentTimeMillis;
 
-    const results = yield* Effect.all(
-      {
-        counts: collectComms(
-          config.comms.local,
-          now - 86_400_000,
-          config.alarm?.sources?.quarantine === false ? "receipts" : undefined
-        ),
-        health,
-      },
-      { concurrency: "unbounded" }
-    );
-
     return yield* boundedPrint(
       OpsDigest,
-      projectOpsDigest(results.health, results.counts, now, config.alarm)
+      projectOpsDigest(yield* health, now, config.alarm)
     );
   }).pipe(
     Effect.provide(Logger.layer([])),

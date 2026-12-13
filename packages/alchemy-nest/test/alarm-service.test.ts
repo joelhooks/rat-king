@@ -293,7 +293,7 @@ it.effect.prop(
         const { spawner } = yield* supervision(true, true);
         const { doctor, ...stage } = base;
         const { page: _page, sources: _sources, ...alarm } = settings;
-        const config = { ...stage, alarm, comms: { local: stage.comms.local } };
+        const config = { ...stage, alarm };
 
         const readings = Effect.succeed({
           "celld.down": { status: "unknown" },
@@ -318,7 +318,6 @@ it.effect.prop(
 
         const common = {
           "celld.down": { status: "unknown" },
-          "comms.remote": "not configured",
           page: "not configured",
           service:
             settings.systemd === undefined

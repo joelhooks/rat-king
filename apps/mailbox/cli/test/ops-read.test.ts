@@ -4,9 +4,9 @@ import { Console, Effect, FileSystem, Schema } from "effect";
 import { expect } from "vitest";
 
 import { MailboxHealth } from "../../../../packages/mailbox-client/src/health.ts";
-import { Counts } from "../../../../stacks/nest/comms.ts";
 import {
   Digest,
+  Status,
   parseShow,
   serviceLimits,
 } from "../../../../stacks/nest/health.ts";
@@ -47,25 +47,31 @@ const plantDetails = (health: HealthDigest, probe: string): HealthDigest => ({
 
 it.prop(
   "ops digest exposes no diagnostic, backup, service, or object names",
-  [Digest, Counts, Schema.Int],
-  ([health, counts, nonce]) => {
+  [Digest, Schema.Int],
+  ([health, nonce]) => {
     const probe = `private diagnostic ${nonce}`;
-    const output = projectOpsDigest(plantDetails(health, probe), counts, 100);
+    const output = projectOpsDigest(plantDetails(health, probe), 100);
 
     expect(JSON.stringify(output)).not.toContain(probe);
     expect(output).toMatchObject({
-      comms: {
-        fallbacks_24h: counts.fallbacks,
-        lost_24h: counts.lost,
-        quarantined_24h: counts.quarantined,
-        sent_24h: counts.sent,
-      },
       issueCount: 1,
       mailbox: {
         status: health.status,
         storage: { slots: health.storage.slots },
       },
     });
+  }
+);
+
+it.prop(
+  "ops digest status is the mailbox health status for every status value",
+  [Digest, Schema.Array(Schema.String)],
+  ([health, reasons]) => {
+    for (const status of Status.literals) {
+      expect(projectOpsDigest({ ...health, reasons, status }, 100).status).toBe(
+        status
+      );
+    }
   }
 );
 
@@ -128,18 +134,9 @@ it.effect.prop(
       const lines: string[] = [];
 
       yield* fs.writeFileString(history, prior);
-      yield* fs.writeFileString(`${dir}/receipts`, "");
-      yield* fs.makeDirectory(`${dir}/quarantine`);
 
       const config = {
         ...base,
-        comms: {
-          ...base.comms,
-          local: {
-            quarantine: `${dir}/quarantine`,
-            receipts: `${dir}/receipts`,
-          },
-        },
         runtime: { ...base.runtime, RAT_KING_STATE_DIR: dir },
       };
 

@@ -218,7 +218,7 @@ it.prop(
 
 it.prop(
   "an unrelated probe failure does not stop new observations refreshing reader windows",
-  [epoch, positive, Schema.Literals(["receipts", "doctor", "quarantine"])],
+  [epoch, positive, Schema.Literals(["receipts", "doctor", "deploy"])],
   ([started, lag, failed]) => {
     const first = updateReaderWindows(null, {}, started);
     const observedAt = started + lag;

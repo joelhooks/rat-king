@@ -145,12 +145,6 @@ it.effect.prop(
             user: "fixture-alarm",
           },
         },
-        comms: {
-          local: {
-            quarantine: `${home}/quarantine`,
-            receipts: `${home}/receipts`,
-          },
-        },
         doctor: { primary: { node: `${home}/doctor` } },
         runtime: {
           ...runtime,

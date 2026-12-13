@@ -55,7 +55,6 @@ export const healthy: typeof AlarmFacts.Type = {
     { name: "instance-b", status: "ok" },
   ],
   measurementFailed: false,
-  quarantinedHour: 0,
   readers: null,
   receipts: [],
   receiptsKnown: true,

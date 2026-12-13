@@ -60,7 +60,6 @@ const facts: typeof AlarmFacts.Type = {
   entered: null,
   health: 200,
   measurementFailed: false,
-  quarantinedHour: 0,
   readers: null,
   receipts: [],
   receiptsKnown: true,
@@ -378,7 +377,7 @@ it.prop(
 
 it.prop(
   "falls back to broadcast for unowned warnings",
-  [Schema.Literals(["digest.fail", "quarantine.growth", "celld.restarted"])],
+  [Schema.Literals(["digest.fail", "cache.rewrites", "celld.restarted"])],
   ([key]) => {
     expect(alarmRecipients(settings, key, "warn")).toEqual([
       "observer-invalid",
@@ -411,7 +410,6 @@ const Page = Schema.Struct({
     "issuer.broken",
     "readers.stuck",
     "filer.slots",
-    "quarantine.growth",
     "digest.fail",
   ]),
 });

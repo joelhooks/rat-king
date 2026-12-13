@@ -12,6 +12,7 @@ import {
 } from "effect";
 import { expect } from "vitest";
 
+import { AlarmSettings } from "../../../stacks/nest/alarm-config.ts";
 import { ShipSettings } from "../../../stacks/nest/ship-config.ts";
 import type { JsonDocument } from "../../../stacks/nest/stage-config.ts";
 import {
@@ -66,8 +67,8 @@ const withRetired = (
 
 it.effect.prop(
   "a retired key still decodes with a warning naming it; any other unknown key is refused naming it",
-  [StageConfig, ShipSettings],
-  ([config, ship]) =>
+  [StageConfig, ShipSettings, AlarmSettings],
+  ([config, ship, alarm]) =>
     Effect.gen(function* retiredKeys() {
       const stage = yield* Schema.encodeEffect(StageConfig)(config);
 
@@ -76,27 +77,31 @@ it.effect.prop(
           "ship.restart.minIntervalHours",
           withRetired(config, ship, "minIntervalHours"),
         ],
-        ...(["local", "remote"] as const).map(
-          (host) =>
-            [
-              `comms.${host}.sessions`,
-              {
-                ...stage,
-                comms: {
-                  ...stage.comms,
-                  [host]: {
-                    ...(host === "remote"
-                      ? (stage.comms.remote ?? {
-                          ...stage.comms.local,
-                          ssh: "fixture.invalid",
-                        })
-                      : stage.comms.local),
-                    sessions: "/unused",
-                  },
-                },
+        [
+          "comms",
+          {
+            ...stage,
+            comms: {
+              local: { quarantine: "/unused", receipts: "/unused" },
+              remote: {
+                quarantine: "/unused",
+                receipts: "/unused",
+                sessions: "/unused",
+                ssh: "fixture.invalid",
               },
-            ] as const
-        ),
+            },
+          },
+        ],
+        [
+          "alarm.sources.quarantine",
+          {
+            ...(yield* Schema.encodeEffect(StageConfig)({ ...config, alarm })),
+            alarm: {
+              ...(yield* Schema.encodeEffect(AlarmSettings)(alarm)),
+              sources: { ...alarm.sources, quarantine: false },
+            },
+          },
+        ],
       ] as const;
 
       for (const [key, fixture] of fixtures) {

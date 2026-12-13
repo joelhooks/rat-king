@@ -13,7 +13,6 @@ import {
   trackClientHolds,
 } from "./alarm-clients.ts";
 import {
-  AlarmKey,
   AlarmReading,
   AlarmSourcesOff,
   DOCTOR_UNAVAILABLE_SPAN_MS,
@@ -21,6 +20,7 @@ import {
   INSTANCE_DOWN_CHECKS,
   ISSUER_FAILURE_CHECKS,
   ISSUER_FAILURE_SPAN_MS,
+  LiveAlarmKey,
 } from "./alarm-config.ts";
 import type { AlarmReadingValue } from "./alarm-config.ts";
 import {
@@ -178,7 +178,6 @@ export const AlarmFacts = Schema.Struct({
   instances: Schema.optionalKey(Schema.Array(InstanceHealth)),
   maintenance: Schema.optionalKey(Schema.Array(MaintenanceWindow)),
   measurementFailed: Schema.Boolean,
-  quarantinedHour: Schema.NullOr(Count),
   readers: Schema.NullOr(
     Schema.Struct({
       complete: Schema.Boolean,
@@ -237,7 +236,7 @@ export const emptySources: typeof SourceState.Type = {
   wakeTargets: [],
 };
 
-export const Readings = Schema.Record(AlarmKey, AlarmReading);
+export const Readings = Schema.Record(LiveAlarmKey, AlarmReading);
 
 const off: AlarmReadingValue = { status: "off" };
 
@@ -705,21 +704,6 @@ const restartReading = (
     : ok;
 };
 
-const quarantineReading = (
-  facts: typeof AlarmFacts.Type
-): AlarmReadingValue => {
-  if (facts.quarantinedHour === null) {
-    return unknown;
-  }
-
-  return facts.quarantinedHour > 20
-    ? firing(
-        "warn",
-        `${facts.quarantinedHour} new quarantine files in one hour`
-      )
-    : ok;
-};
-
 export const CACHE_PAGE_SESSIONS = 3;
 
 const cacheReading = (
@@ -1005,8 +989,6 @@ export const observeAlarms = (
     "instance.down": instanceReading(facts, sources, now),
     "issuer.broken":
       disabled?.doctor === "off" ? off : doctorReading(facts, sources, now),
-    "quarantine.growth":
-      disabled?.quarantine === "off" ? off : quarantineReading(facts),
     "readers.stuck": readerReading(facts, now),
     "recall.flowing-canary": recallCanaryReading(facts.recallCanary),
     "ship.churn":

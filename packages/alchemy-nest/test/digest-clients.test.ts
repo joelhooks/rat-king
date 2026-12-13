@@ -41,8 +41,6 @@ it.effect.prop(
 
       yield* TestClock.setTime(T0);
       yield* fs.writeFileString(versions, JSON.stringify(snapshot));
-      yield* fs.makeDirectory(`${directory}/quarantine`);
-      yield* fs.writeFileString(`${directory}/receipts`, "");
 
       const run = Effect.fn("digestRun")(function* digestRun(
         name: string,
@@ -54,7 +52,7 @@ it.effect.prop(
 
         const settings = {
           ...Struct.omit(alarm, ["clientVersions"]),
-          sources: { doctor: false, quarantine: false, receipts: false },
+          sources: { doctor: false, receipts: false },
         };
 
         yield* digest(
@@ -64,12 +62,6 @@ it.effect.prop(
               clientVersions === undefined
                 ? settings
                 : { ...settings, clientVersions },
-            comms: {
-              local: {
-                quarantine: `${directory}/quarantine`,
-                receipts: `${directory}/receipts`,
-              },
-            },
             runtime: { ...base.runtime, RAT_KING_STATE_DIR: state },
           },
           () => Effect.succeed(health)
