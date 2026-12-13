@@ -67,11 +67,6 @@ export const RuntimeConfig = Schema.Struct({
   RAT_KING_VERSION: Text,
 });
 
-const Paths = Schema.Struct({
-  quarantine: Text,
-  receipts: Text,
-});
-
 const DoctorHost = Schema.Struct({
   config: Schema.optionalKey(Text),
   node: Schema.optionalKey(Text),
@@ -79,10 +74,6 @@ const DoctorHost = Schema.Struct({
 
 export const StageConfig = Schema.Struct({
   alarm: Schema.optionalKey(AlarmSettings),
-  comms: Schema.Struct({
-    local: Paths,
-    remote: Schema.optionalKey(Schema.Struct({ ...Paths.fields, ssh: Text })),
-  }),
   doctor: Schema.optionalKey(
     Schema.Struct({
       primary: DoctorHost,
@@ -137,8 +128,8 @@ export const RETIRED_KEYS: readonly {
   readonly path: readonly string[];
 }[] = [
   { key: "minIntervalHours", path: ["ship", "restart"] },
-  { key: "sessions", path: ["comms", "local"] },
-  { key: "sessions", path: ["comms", "remote"] },
+  { key: "comms", path: [] },
+  { key: "quarantine", path: ["alarm", "sources"] },
 ];
 
 const JsonObject = Schema.Record(Schema.String, Schema.Json);

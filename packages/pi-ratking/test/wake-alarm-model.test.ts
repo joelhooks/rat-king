@@ -89,18 +89,21 @@ it.effect.prop(
 );
 
 it.effect.prop(
-  "legacy wake journals decode and disappear without sending queued notices",
+  "retired alarm keys in a legacy journal decode and disappear without sending queued notices",
   {
+    key: Arbitrary.schema(
+      Schema.Literals(["wake.unacked", "quarantine.growth"])
+    ),
     recipient: Arbitrary.schema(Schema.String),
   },
-  ({ recipient }) =>
+  ({ key, recipient }) =>
     Effect.gen(function* retired() {
       const { ports, pages, sent } = recorder();
 
       const legacy = yield* Schema.decodeUnknownEffect(AlarmJournal)({
         ...emptyJournal,
         alarms: {
-          "wake.unacked": {
+          [key]: {
             context: {
               lastSent: now,
               severity: "critical",
@@ -112,15 +115,13 @@ it.effect.prop(
         notices: [
           {
             incident: now,
-            key: "wake.unacked",
+            key,
             kind: "fire",
             recipients: ["owner-invalid"],
             text: "obsolete",
           },
         ],
-        pages: [
-          { at: now, incident: now - STRANDED_MAIL_MS, key: "wake.unacked" },
-        ],
+        pages: [{ at: now, incident: now - STRANDED_MAIL_MS, key }],
         pending: [
           {
             envelope: {
@@ -135,7 +136,7 @@ it.effect.prop(
               suite: { aeadId: 0, kdfId: 0, kemId: 0 },
               version: 1,
             },
-            key: "wake.unacked",
+            key,
             recipient,
           },
         ],
@@ -146,7 +147,7 @@ it.effect.prop(
         send: () => Effect.die("retired delivery was sent"),
       });
 
-      expect(result.alarms["wake.unacked"]).toBeUndefined();
+      expect(result.alarms[key]).toBeUndefined();
       expect(result.pending).toEqual([]);
       expect(result.notices).toEqual([]);
       expect(pages).toEqual([]);

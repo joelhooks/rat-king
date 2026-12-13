@@ -202,7 +202,8 @@ it.prop(
   [sample, sample, sample],
   ([n, port, sessions]) => {
     const original = {
-      comms: { local: { port, sessions }, remote: { sessions } },
+      alarm: { sources: { doctor: port, quarantine: n } },
+      comms: { local: { port, sessions } },
       sessions,
       ship: { restart: { minIntervalHours: n, neighbor: n } },
     };
@@ -211,11 +212,11 @@ it.prop(
     expect(first).toEqual({
       retired: [
         "ship.restart.minIntervalHours",
-        "comms.local.sessions",
-        "comms.remote.sessions",
+        "comms",
+        "alarm.sources.quarantine",
       ],
       value: {
-        comms: { local: { port }, remote: {} },
+        alarm: { sources: { doctor: port } },
         sessions,
         ship: { restart: { neighbor: n } },
       },
@@ -225,12 +226,13 @@ it.prop(
       value: first.value,
     });
     expect(original.comms.local.sessions).toBe(sessions);
+    expect(original.alarm.sources.quarantine).toBe(n);
   }
 );
 
 it.prop(
   "a malformed non-object ancestor is left for the stage schema, not rewritten as an empty section",
-  [sample, Schema.Literals(["comms", "ship"])],
+  [sample, Schema.Literals(["alarm", "ship"])],
   ([n, key]) => {
     const document = { [key]: [n, null] };
     const result = dropRetiredKeys(document);

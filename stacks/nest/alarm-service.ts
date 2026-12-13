@@ -222,17 +222,12 @@ export const stageAlarmCheck = Effect.fn("Alarm.checkStage")(
 
     const checked = { ...observed, ...alarmSourceMetadata(config.alarm) };
 
-    const remote =
-      config.comms.remote === undefined
-        ? { "comms.remote": "not configured" }
-        : {};
-
     if (config.alarm.sources?.doctor === false) {
-      return { ...checked, ...remote, "doctor.primary": "off" };
+      return { ...checked, "doctor.primary": "off" };
     }
 
     if (config.doctor === undefined) {
-      return { ...checked, ...remote, "doctor.primary": "missing" };
+      return { ...checked, "doctor.primary": "missing" };
     }
 
     const doctor =
@@ -240,7 +235,7 @@ export const stageAlarmCheck = Effect.fn("Alarm.checkStage")(
         ? { "doctor.secondary": "not configured" }
         : {};
 
-    return { ...checked, ...remote, ...doctor };
+    return { ...checked, ...doctor };
   }
 );
 

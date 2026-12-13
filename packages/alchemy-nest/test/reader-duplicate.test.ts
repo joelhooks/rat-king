@@ -54,7 +54,6 @@ it.effect.prop(
         entered: 0,
         health: 200,
         measurementFailed: false,
-        quarantinedHour: 0,
         readers: { complete: true, seen },
         receipts: [],
         receiptsKnown: true,

@@ -24,7 +24,6 @@ const FixedAlarmKey = Schema.Literals([
   "doctor.unavailable",
   "readers.stuck",
   "filer.slots",
-  "quarantine.growth",
   "digest.fail",
   "cache.rewrites",
   "instance.down",
@@ -34,12 +33,19 @@ const FixedAlarmKey = Schema.Literals([
   "client.drift",
 ]);
 
-export const AlarmKey = Schema.Union([
-  FixedAlarmKey,
+const AgentAlarmKey = Schema.Union([
   Schema.TemplateLiteral(["mail.stranded/", AgentName]),
   Schema.TemplateLiteral(["mail.owner/", AgentName]),
   Schema.TemplateLiteral(["mail.wake/", AgentName]),
   Schema.TemplateLiteral(["reader.absent/", AgentName]),
+]);
+
+export const LiveAlarmKey = Schema.Union([FixedAlarmKey, AgentAlarmKey]);
+
+export const AlarmKey = Schema.Union([
+  FixedAlarmKey,
+  Schema.Literal("quarantine.growth"),
+  AgentAlarmKey,
 ]);
 
 export type AlarmKeyValue = typeof AlarmKey.Type;
@@ -134,13 +140,11 @@ export const ConfiguredWakeTargets = Schema.optionalKey(
 
 const AlarmSourceSwitches = Schema.Struct({
   doctor: Schema.optionalKey(Schema.Boolean),
-  quarantine: Schema.optionalKey(Schema.Boolean),
   receipts: Schema.optionalKey(Schema.Boolean),
 });
 
 export const AlarmSourcesOff = Schema.Struct({
   doctor: Schema.optionalKey(Schema.Literal("off")),
-  quarantine: Schema.optionalKey(Schema.Literal("off")),
   receipts: Schema.optionalKey(Schema.Literal("off")),
 });
 
@@ -151,7 +155,7 @@ export const alarmSourceMetadata = (settings?: AlarmSettingsValue) => {
     Record<keyof typeof AlarmSourcesOff.Type, "off">
   > = {};
 
-  for (const source of ["doctor", "quarantine", "receipts"] as const) {
+  for (const source of ["doctor", "receipts"] as const) {
     if (switches?.[source] === false) {
       alarmSources[source] = "off";
     }
@@ -322,7 +326,6 @@ export const alarmKeys: readonly AlarmKeyValue[] = [
   "doctor.unavailable",
   "readers.stuck",
   "filer.slots",
-  "quarantine.growth",
   "digest.fail",
   "cache.rewrites",
   "instance.down",

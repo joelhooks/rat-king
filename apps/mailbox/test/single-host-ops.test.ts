@@ -1,16 +1,12 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { Console, Effect, FileSystem, Result, Sink, Stream } from "effect";
+import { Console, Effect, FileSystem, Sink, Stream } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
 import { LaunchdAlarmSettings } from "../../../stacks/nest/alarm-config.ts";
-import {
-  commsCounts,
-  digest,
-  doneBarCommand,
-} from "../../../stacks/nest/digest.ts";
+import { digest } from "../../../stacks/nest/digest.ts";
 import { Digest } from "../../../stacks/nest/health.ts";
 import { opsDigest, opsMailboxHealth } from "../../../stacks/nest/ops-read.ts";
 import { StageConfig } from "../../../stacks/nest/stage-config.ts";
@@ -34,7 +30,7 @@ const handle = (output: string, code: number) => {
 };
 
 it.effect.prop(
-  "single-host digest, ops-digest and done-bar run without an SSH probe",
+  "single-host digest and ops-digest spawn only the doctor and carry no comms block",
   [StageConfig, Digest],
   ([base, facts]) =>
     Effect.gen(function* singleHost() {
@@ -43,15 +39,9 @@ it.effect.prop(
       yield* TestClock.setTime(1_800_000_000_000);
       const directory = yield* fs.makeTempDirectoryScoped();
       const calls: string[] = [];
-      const lines: unknown[] = [];
+      const lines: string[] = [];
       const console = yield* Console.Console;
       const overrides = {};
-      const counts = { fallbacks: 0, lost: 0, quarantined: 0, sent: 1 };
-
-      const frame = JSON.stringify({
-        kind: "receipt",
-        line: '{"at":"2027-01-15T09:00:00.000Z"}',
-      });
 
       const health = { ...facts, reasons: [], status: "ok" as const };
 
@@ -59,7 +49,6 @@ it.effect.prop(
 
       const config = {
         ...stage,
-        comms: { local: base.comms.local },
         doctor: { primary: {} },
         runtime: { ...base.runtime, RAT_KING_STATE_DIR: directory },
       };
@@ -71,20 +60,15 @@ it.effect.prop(
 
         calls.push(command.command);
 
-        return Effect.succeed(
-          command.command === "python3"
-            ? handle(frame, 0)
-            : handle('{"status":"ok","reasons":[]}', 0)
-        );
+        return Effect.succeed(handle('{"status":"ok","reasons":[]}', 0));
       });
 
-      const result = yield* Effect.gen(function* commands() {
-        const observed = yield* commsCounts(config, 1_800_000_000_000);
-        const fleet = yield* digest(config, () => Effect.succeed(health));
-        yield* opsDigest(config, Effect.succeed(health));
-        yield* doneBarCommand(config);
+      const fleet = yield* Effect.gen(function* commands() {
+        const line = yield* digest(config, () => Effect.succeed(health));
 
-        return { fleet, observed };
+        yield* opsDigest(config, Effect.succeed(health));
+
+        return line;
       }).pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         Effect.provideService(
@@ -97,25 +81,17 @@ it.effect.prop(
         )
       );
 
-      expect(result.observed).toEqual({ primary: counts, secondary: null });
-      expect(calls).toEqual([
-        "python3",
-        "python3",
-        "node",
-        "python3",
-        "python3",
-      ]);
-      expect(result.fleet).toContain('"sent_24h":1');
-      expect(lines).toEqual([
-        expect.stringContaining('"sent_24h":1'),
-        JSON.stringify({ local: counts, passed: true, remote: null }),
-      ]);
+      expect(calls).toEqual(["node"]);
+      expect(JSON.parse(fleet)).not.toHaveProperty("comms");
+      expect(lines).toHaveLength(1);
+      expect(JSON.parse(lines[0] ?? "")).not.toHaveProperty("comms");
+      expect(JSON.parse(lines[0] ?? "")).toHaveProperty("status", "ok");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 3 } }
 );
 
 it.effect.prop(
-  "disabled sources show as off in digest and health without fabricating quarantine counts or skipping comms receipts",
+  "disabled sources show as off in digest and health",
   [StageConfig, LaunchdAlarmSettings, Digest],
   ([base, alarm, facts]) =>
     Effect.gen(function* sourceOutput() {
@@ -123,25 +99,16 @@ it.effect.prop(
       const console = yield* Console.Console;
       const lines: string[] = [];
       const directory = yield* fs.makeTempDirectoryScoped();
-      const receipts = `${directory}/comms.jsonl`;
       const health = { ...facts, reasons: [], status: "ok" as const };
       const { doctor: _doctor, ...stage } = base;
 
       const config = {
         ...stage,
-        alarm: {
-          ...alarm,
-          sources: { doctor: false, quarantine: false, receipts: false },
-        },
-        comms: { local: { quarantine: `${directory}/missing`, receipts } },
+        alarm: { ...alarm, sources: { doctor: false, receipts: false } },
         runtime: { ...base.runtime, RAT_KING_STATE_DIR: directory },
       };
 
       yield* TestClock.setTime(1_800_000_000_000);
-      yield* fs.writeFileString(
-        receipts,
-        '{"at":"2027-01-15T09:00:00.000Z"}\n'
-      );
 
       const fleet = yield* digest(config, () => Effect.succeed(health));
 
@@ -161,35 +128,15 @@ it.effect.prop(
         )
       );
 
-      const off =
-        '"alarmSources":{"doctor":"off","quarantine":"off","receipts":"off"}';
+      const off = '"alarmSources":{"doctor":"off","receipts":"off"}';
 
       expect(fleet).toContain(off);
-      expect(fleet).toContain('"quarantined_24h":null');
-      expect(fleet).toContain('"sent_24h":1');
       expect(fleet).not.toContain("issuer is not configured");
       expect(lines).toEqual([
-        expect.stringContaining('"quarantined_24h":null'),
+        expect.stringContaining('"issueCount"'),
         expect.stringContaining('"name":"mailbox"'),
       ]);
       expect(lines.every((line) => line.includes(off))).toBe(true);
-
-      const required = {
-        ...config,
-        alarm: {
-          ...config.alarm,
-          sources: { ...config.alarm.sources, quarantine: true },
-        },
-      };
-
-      const enabled = yield* Effect.result(
-        opsDigest(required, Effect.succeed(health))
-      );
-
-      const doneBar = yield* Effect.result(doneBarCommand(config));
-
-      expect(Result.isFailure(enabled)).toBe(true);
-      expect(Result.isFailure(doneBar)).toBe(true);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 3 } }
 );

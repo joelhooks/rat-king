@@ -24,7 +24,6 @@ const facts = (
   entered: now,
   health: 200,
   measurementFailed: false,
-  quarantinedHour: 0,
   readers: null,
   receipts: [],
   receiptsKnown: true,

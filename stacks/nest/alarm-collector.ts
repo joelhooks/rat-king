@@ -32,7 +32,6 @@ import type {
   UplinkHoldSettingsValue,
 } from "./alarm-uplink.ts";
 import type { WakeSighting, WakeTarget } from "./alarm-wakes.ts";
-import { collectComms, commsSources } from "./comms.ts";
 import { configDoctor } from "./config-doctor.ts";
 import { FleetDigest } from "./digest-config.ts";
 import type { HealthDigest } from "./health.ts";
@@ -303,7 +302,7 @@ const collectConfiguredUplink = (
 const uplinkFacts = (uplink: UplinkFactValue | null) =>
   uplink === null ? {} : { uplink };
 
-const collectorPorts = { comms: collectComms, doctor: configDoctor };
+const collectorPorts = { doctor: configDoctor };
 
 export const withLiveness = (liveness?: Effect.Effect<number, FleetError>) =>
   liveness === undefined ? undefined : { ...collectorPorts, liveness };
@@ -385,7 +384,6 @@ export const collectAlarmFacts = Effect.fn("Alarm.collect")(
       R4
     > = Effect.succeed([]),
     ports: {
-      readonly comms: typeof collectComms;
       readonly doctor: typeof configDoctor;
       readonly liveness?: Effect.Effect<number, FleetError>;
       readonly restoreDrill?: typeof collectLiveRestoreDrill;
@@ -402,7 +400,6 @@ export const collectAlarmFacts = Effect.fn("Alarm.collect")(
     const metadata = alarmSourceMetadata(config.alarm);
     const sources = metadata.alarmSources ?? {};
     const fs = yield* FileSystem.FileSystem;
-    const now = yield* Clock.currentTimeMillis;
 
     const observations = yield* Effect.all(
       {
@@ -461,20 +458,6 @@ export const collectAlarmFacts = Effect.fn("Alarm.collect")(
           "maintenance",
           readMaintenance(config.runtime.RAT_KING_STATE_DIR)
         ),
-        quarantine: optionalMeasurement(sources.quarantine, () =>
-          Effect.all(
-            commsSources(config.comms).map((source) =>
-              ports.comms(source, now - 3_600_000, "quarantine")
-            ),
-            { concurrency: "unbounded" }
-          ).pipe(
-            Effect.map((counts) =>
-              counts.reduce((total, count) => total + count.quarantined, 0)
-            ),
-            Effect.timeout("30 seconds"),
-            Effect.option
-          )
-        ),
         readers: observeReaders(config.alarm.readerHeartbeats),
         recallCanary:
           config.alarm.recallCanary === undefined
@@ -507,7 +490,6 @@ export const collectAlarmFacts = Effect.fn("Alarm.collect")(
         digest: observations.digest,
         health: observations.health,
         maintenance: observations.maintenance,
-        quarantine: observations.quarantine,
         receipts: observations.receipts,
         windows: observations.windows,
       }).filter((name) => !Object.hasOwn(sources, name)),
@@ -541,7 +523,6 @@ export const collectAlarmFacts = Effect.fn("Alarm.collect")(
       instances: observations.instances,
       maintenance: Option.getOrElse(observations.maintenance, () => []),
       measurementFailed: failed.length > 0,
-      quarantinedHour: Option.getOrNull(observations.quarantine),
       readers: observations.readers.facts,
       recallCanary: observations.recallCanary,
       receipts: Option.getOrElse(observations.receipts, () => []),

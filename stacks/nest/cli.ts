@@ -30,7 +30,7 @@ import {
 import { billingCommand } from "./billing-command.ts";
 import { stageDoctor } from "./config-doctor.ts";
 import { collectDigestWaitingMail } from "./digest-mail-collector.ts";
-import { digest, doneBarCommand } from "./digest.ts";
+import { digest } from "./digest.ts";
 import { drainCommand } from "./drain.ts";
 import {
   frontDeskCommand,
@@ -115,7 +115,6 @@ const program = Effect.gen(function* launcher() {
       "ops-digest",
       "ops-health",
       "doctor",
-      "done-bar",
       "mint-host",
       "provision",
       "mailbox",
@@ -180,7 +179,6 @@ const program = Effect.gen(function* launcher() {
   process.env.ALCHEMY_TELEMETRY_DISABLED = "1";
 
   const dispatch = Match.value(action).pipe(
-    Match.when("done-bar", () => doneBarCommand(config)),
     Match.when(Match.is("ship", "ship-prepared"), (mode) =>
       withShipLock(
         canonical,

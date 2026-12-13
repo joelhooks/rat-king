@@ -2,7 +2,7 @@ import { it } from "@effect/vitest";
 import { Effect, Schema } from "effect";
 import { expect } from "vitest";
 
-import { composeDigest } from "../../../stacks/nest/digest.ts";
+import { FleetDigest, composeDigest } from "../../../stacks/nest/digest.ts";
 import {
   Digest,
   doctorUnavailableSummary,
@@ -49,14 +49,7 @@ it.effect.prop(
   ],
   ([health, reasons, status]) =>
     Effect.sync(() => {
-      const counts = {
-        fallbacks: 0,
-        lost: 0,
-        quarantined: 0,
-        sent: 0,
-      };
-
-      const result = composeDigest(health, counts, "2026-01-01T00:00:00Z", {
+      const result = composeDigest(health, "2026-01-01T00:00:00Z", {
         reasons,
         status,
       });
@@ -64,4 +57,31 @@ it.effect.prop(
       expect(result.status).toBe(status);
       expect(result.reasons).toEqual(reasons);
     })
+);
+
+const Count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
+
+it.effect.prop(
+  "a history line written before comms retired still decodes as the same digest",
+  [FleetDigest, Count, Count, Schema.NullOr(Count), Count],
+  ([line, fallbacks, lost, quarantined, sent]) =>
+    Effect.gen(function* legacyHistory() {
+      const current = yield* Schema.encodeEffect(FleetDigest)(line);
+      const codec = Schema.fromJsonString(FleetDigest);
+
+      const legacy = JSON.stringify({
+        ...current,
+        comms: {
+          fallbacks_24h: fallbacks,
+          lost_24h: lost,
+          quarantined_24h: quarantined,
+          sent_24h: sent,
+        },
+      });
+
+      expect(yield* Schema.decodeEffect(codec)(legacy)).toEqual(
+        yield* Schema.decodeEffect(codec)(JSON.stringify(current))
+      );
+    }),
+  { arbitrary: { runs: 20 } }
 );

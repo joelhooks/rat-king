@@ -20,7 +20,6 @@ import {
   observeAlarms,
 } from "../../../stacks/nest/alarm-sources.ts";
 import { alarmRecipients, pageDue } from "../../../stacks/nest/alarm.ts";
-import { Counts } from "../../../stacks/nest/comms.ts";
 import { Digest } from "../../../stacks/nest/health.ts";
 import { RestoreDrillFailure } from "../../../stacks/nest/restore-drill-receipts.ts";
 import { ShipSettings } from "../../../stacks/nest/ship-config.ts";
@@ -28,8 +27,8 @@ import { FleetError, StageConfig } from "../../../stacks/nest/stage-config.ts";
 
 it.effect.prop(
   "configured restore drill receipts reach alarm facts and warn the backup owner",
-  [StageConfig, ShipSettings, LaunchdAlarmSettings, Counts],
-  ([base, ship, alarm, counts]) =>
+  [StageConfig, ShipSettings, LaunchdAlarmSettings],
+  ([base, ship, alarm]) =>
     Effect.gen(function* drillAlarm() {
       const receipt = "/srv/example/receipts.jsonl";
 
@@ -54,7 +53,6 @@ it.effect.prop(
         undefined,
         undefined,
         {
-          comms: () => Effect.succeed(counts),
           doctor: () => Effect.succeed({ reasons: [], status: "ok" as const }),
           restoreDrill: (selected) =>
             collectRestoreDrill(selected, (file) => {
@@ -89,8 +87,8 @@ it.effect.prop(
 
 it.effect.prop(
   "the uplink probe runs only when uplinkHold is configured and its verdict reaches alarm facts",
-  [StageConfig, ShipSettings, LaunchdAlarmSettings, Counts],
-  ([base, ship, alarm, counts]) =>
+  [StageConfig, ShipSettings, LaunchdAlarmSettings],
+  ([base, ship, alarm]) =>
     Effect.gen(function* uplinkFacts() {
       const { uplinkHold: _ignored, ...plain } = alarm;
 
@@ -112,7 +110,6 @@ it.effect.prop(
           undefined,
           undefined,
           {
-            comms: () => Effect.succeed(counts),
             doctor: () =>
               Effect.succeed({ reasons: [], status: "ok" as const }),
             uplink: (selected) =>
@@ -205,8 +202,8 @@ it.prop(
 
 it.effect.prop(
   "collector preserves churn limits and routes doctor timeouts only to the sustained availability alarm",
-  [StageConfig, ShipSettings, LaunchdAlarmSettings, Schema.Int, Counts],
-  ([base, ship, alarm, limit, counts]) =>
+  [StageConfig, ShipSettings, LaunchdAlarmSettings, Schema.Int],
+  ([base, ship, alarm, limit]) =>
     Effect.gen(function* proof() {
       const restart = { ...ship.restart };
       delete restart.churnLimit;
@@ -241,7 +238,6 @@ it.effect.prop(
           undefined,
           undefined,
           {
-            comms: () => Effect.succeed(counts),
             doctor: () => Effect.never,
           }
         ).pipe(Effect.forkChild);
@@ -300,7 +296,7 @@ it.effect.prop(
           musterDesk: alarm.musterDesk,
           notify: alarm.notify,
           owners: alarm.owners,
-          sources: { doctor: false, quarantine: false, receipts: true },
+          sources: { doctor: false, receipts: true },
         },
         runtime: { ...base.runtime, RAT_KING_STATE_DIR: state },
         ship: { ...ship, receipts },
@@ -313,7 +309,6 @@ it.effect.prop(
         undefined,
         undefined,
         {
-          comms: () => Effect.die("quarantine is disabled"),
           doctor: () => Effect.die("doctor is disabled"),
           liveness: stalls ? Effect.never : Effect.succeed(200),
         }
@@ -345,9 +340,8 @@ it.effect.prop(
     Digest,
     Schema.Boolean,
     Schema.Boolean,
-    Schema.Boolean,
   ],
-  ([base, ship, alarm, health, doctor, quarantine, receipts]) =>
+  ([base, ship, alarm, health, doctor, receipts]) =>
     Effect.gen(function* sources() {
       const receiptPath = "/fixture-ship-receipts.jsonl";
       const calls: string[] = [];
@@ -361,9 +355,8 @@ it.effect.prop(
           musterDesk: alarm.musterDesk,
           notify: alarm.notify,
           owners: alarm.owners,
-          sources: { doctor, quarantine, receipts },
+          sources: { doctor, receipts },
         },
-        comms: { local: base.comms.local },
         ship: { ...ship, receipts: receiptPath },
       };
 
@@ -386,13 +379,6 @@ it.effect.prop(
         undefined,
         undefined,
         {
-          comms: () => {
-            calls.push("quarantine");
-
-            return Effect.fail(
-              new FleetError({ reason: "missing quarantine" })
-            );
-          },
           doctor: () => {
             calls.push("doctor");
 
@@ -424,23 +410,14 @@ it.effect.prop(
 
       expect(calls.toSorted()).toEqual([
         ...(doctor ? ["doctor"] : []),
-        ...(quarantine ? ["quarantine"] : []),
         ...(receipts ? ["receipts"] : []),
       ]);
-      expect(facts.failed).toEqual([
-        ...(quarantine ? ["quarantine"] : []),
-        ...(receipts ? ["receipts"] : []),
-      ]);
+      expect(facts.failed).toEqual(receipts ? ["receipts"] : []);
       expect(readings["issuer.broken"].status).toBe(doctor ? "firing" : "off");
       expect(readings["doctor.unavailable"].status).toBe(doctor ? "ok" : "off");
-      expect(readings["quarantine.growth"].status).toBe(
-        quarantine ? "unknown" : "off"
-      );
       expect(readings["ship.failed"].status).toBe(receipts ? "unknown" : "off");
       expect(readings["ship.churn"].status).toBe(receipts ? "unknown" : "off");
-      expect(readings["digest.fail"].status).toBe(
-        quarantine || receipts ? "firing" : "ok"
-      );
+      expect(readings["digest.fail"].status).toBe(receipts ? "firing" : "ok");
 
       const incident = {
         context: { lastSent: 0, severity: "critical" as const, since: 0 },
@@ -458,8 +435,8 @@ it.effect.prop(
 
 it.effect.prop(
   "a failed health digest does not hide the mailbox status the liveness probe read, and the digest falls back when liveness fails",
-  [StageConfig, ShipSettings, LaunchdAlarmSettings, Counts, Schema.Int],
-  ([base, ship, alarm, counts, status]) =>
+  [StageConfig, ShipSettings, LaunchdAlarmSettings, Schema.Int],
+  ([base, ship, alarm, status]) =>
     Effect.gen(function* proof() {
       const fixture = {
         ...base,
@@ -471,7 +448,6 @@ it.effect.prop(
           notify: alarm.notify,
           owners: alarm.owners,
         },
-        comms: { local: base.comms.local },
         doctor: { primary: {} },
         ship,
       };
@@ -482,15 +458,7 @@ it.effect.prop(
         Effect.flatMap(Schema.decodeEffect(stage))
       );
 
-      const observed: string[] = [];
-
       const ports = {
-        comms: (source: typeof base.comms.local) =>
-          Effect.sync(() => {
-            observed.push(source.receipts);
-
-            return counts;
-          }),
         doctor: () => Effect.succeed({ reasons: [], status: "ok" as const }),
       };
 
@@ -521,12 +489,6 @@ it.effect.prop(
 
       expect(blind.health).toBeNull();
       expect(blind.failed).toContain("liveness");
-      expect(measured.failed).not.toContain("quarantine");
-      expect(blind.failed).not.toContain("quarantine");
-      expect(observed).toEqual([
-        config.comms.local.receipts,
-        config.comms.local.receipts,
-      ]);
     }).pipe(
       Effect.provide(
         FileSystem.layerNoop({ exists: () => Effect.succeed(false) })

@@ -28,7 +28,6 @@ import {
 
 const switches = Schema.Struct({
   doctor: Schema.optionalKey(Schema.Boolean),
-  quarantine: Schema.optionalKey(Schema.Boolean),
   receipts: Schema.optionalKey(Schema.Boolean),
 });
 
@@ -63,7 +62,6 @@ it.prop(
         ...healthy,
         alarmSources,
         doctor: false,
-        quarantinedHour: count,
         receiptsKnown: false,
       },
       now
@@ -71,11 +69,10 @@ it.prop(
 
     const keys = {
       doctor: ["issuer.broken", "doctor.unavailable"],
-      quarantine: ["quarantine.growth"],
       receipts: ["ship.churn", "ship.failed"],
     } as const;
 
-    for (const source of ["doctor", "quarantine", "receipts"] as const) {
+    for (const source of ["doctor", "receipts"] as const) {
       for (const key of keys[source]) {
         expect(readings[key]?.status === "off").toBe(
           alarmSources[source] === "off"

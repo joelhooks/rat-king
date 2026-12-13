@@ -104,7 +104,6 @@ it.effect.prop(
           entered: null,
           health: 200,
           measurementFailed: false,
-          quarantinedHour: 0,
           readers: {
             complete: true,
             seen: [
