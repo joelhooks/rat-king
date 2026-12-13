@@ -386,16 +386,32 @@ export const assess = (facts: HealthFacts, previous?: HealthDigest) => {
   };
 };
 
+const sinceDigest = (count: number, previous: number) =>
+  count < previous ? count : count - previous;
+
 export const doctorUnavailableSummary = (
   count: number,
   previous: number,
   lastReason: string | undefined
 ): readonly string[] => {
-  const delta = count < previous ? count : count - previous;
+  const delta = sinceDigest(count, previous);
 
   return delta > 0
     ? [
         `Configuration doctor unavailable: ${delta} readings since previous digest; last reason: ${lastReason ?? "no reason reported"}`,
+      ]
+    : [];
+};
+
+export const healthUnavailableSummary = (
+  count: number,
+  previous: number
+): readonly string[] => {
+  const delta = sinceDigest(count, previous);
+
+  return delta > 0
+    ? [
+        `Health measurement unavailable: ${delta} readings since previous digest`,
       ]
     : [];
 };

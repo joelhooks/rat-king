@@ -20,6 +20,9 @@ export const FleetDigest = Schema.Struct({
   doctorUnavailableCount: Schema.optionalKey(
     Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))
   ),
+  healthUnavailableCount: Schema.optionalKey(
+    Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))
+  ),
   rat_king: Schema.Union([Digest, FailedHealth]),
   reasons: Schema.Array(Schema.String),
   status: Schema.Literals(["ok", "warn", "fail"]),

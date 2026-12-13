@@ -17,6 +17,7 @@ import {
   AlarmReading,
   AlarmSourcesOff,
   DOCTOR_UNAVAILABLE_SPAN_MS,
+  HEALTH_UNAVAILABLE_SPAN_MS,
   INSTANCE_DOWN_CHECKS,
   ISSUER_FAILURE_CHECKS,
   ISSUER_FAILURE_SPAN_MS,
@@ -209,6 +210,8 @@ export const SourceState = Schema.Struct({
   doctorUnavailableSince: Schema.optionalKey(Schema.Finite),
   downChecks: Count,
   entered: Schema.NullOr(Schema.Finite),
+  healthUnavailableCount: Schema.optionalKey(Count),
+  healthUnavailableSince: Schema.optionalKey(Schema.Finite),
   instanceDownChecks: Schema.optionalKey(Schema.Record(Schema.String, Count)),
   lastUp: Schema.optionalKey(Schema.Record(Schema.String, Schema.Finite)),
   measurementMaintenance: Schema.optionalKey(
@@ -289,6 +292,43 @@ const trackDoctorAvailability = (
       };
 };
 
+const healthUnavailable = (facts: typeof AlarmFacts.Type) =>
+  (facts.failed ?? []).includes("health");
+
+const trackHealthAvailability = (
+  prior: typeof SourceState.Type,
+  facts: typeof AlarmFacts.Type,
+  now: number
+) => {
+  if (healthUnavailable(facts)) {
+    return {
+      healthUnavailableCount: (prior.healthUnavailableCount ?? 0) + 1,
+      healthUnavailableSince: prior.healthUnavailableSince ?? now,
+    };
+  }
+
+  return prior.healthUnavailableCount === undefined
+    ? {}
+    : { healthUnavailableCount: prior.healthUnavailableCount };
+};
+
+const healthOverdue = (
+  sources: Pick<typeof SourceState.Type, "healthUnavailableSince">,
+  now: number
+) =>
+  sources.healthUnavailableSince !== undefined &&
+  now - sources.healthUnavailableSince >= HEALTH_UNAVAILABLE_SPAN_MS;
+
+const countedFailure = (
+  facts: typeof AlarmFacts.Type,
+  sources: Pick<typeof SourceState.Type, "healthUnavailableSince">,
+  now: number
+) =>
+  facts.measurementFailed &&
+  (!healthUnavailable(facts) ||
+    (facts.failed ?? []).some((name) => name !== "health") ||
+    healthOverdue(sources, now));
+
 const trackDoctorFailures = (
   prior: typeof SourceState.Type,
   facts: typeof AlarmFacts.Type,
@@ -357,8 +397,11 @@ const trackSources = (
     )
   );
 
+  const health = trackHealthAvailability(prior, facts, now);
+
   const base = {
     ...trackDoctorAvailability(prior, facts, now),
+    ...health,
     ...trackDoctorFailures(prior, facts, now),
     downChecks:
       !facts.deployKnown || deployWindow(facts, now) || facts.health === 200
@@ -369,12 +412,17 @@ const trackSources = (
     unexplained,
   };
 
-  const measured: typeof SourceState.Type = facts.measurementFailed
+  const measured: typeof SourceState.Type = countedFailure(facts, health, now)
     ? {
         ...base,
         measurementMisses: Math.min((prior.measurementMisses ?? 0) + 1, 2),
       }
-    : base;
+    : {
+        ...base,
+        ...(facts.measurementFailed && prior.measurementMisses !== undefined
+          ? { measurementMisses: prior.measurementMisses }
+          : undefined),
+      };
 
   return facts.instances === undefined || facts.instances.length === 0
     ? measured
@@ -715,13 +763,21 @@ const cacheReading = (
   );
 };
 
-const digestEvidence = (facts: typeof AlarmFacts.Type) => {
+const digestEvidence = (
+  facts: typeof AlarmFacts.Type,
+  sources: typeof SourceState.Type,
+  now: number
+) => {
   const failed = facts.failed ?? [];
 
-  const named =
+  const listed =
     failed.length > 0
       ? `Measurements unavailable: ${failed.join(", ")}`
       : "An alarm measurement was unavailable";
+
+  const named = healthOverdue(sources, now)
+    ? `${listed}; health unavailable for at least 15 minutes`
+    : listed;
 
   if (facts.digest !== "fail") {
     return named;
@@ -804,21 +860,24 @@ const digestReading = (
 
   const digestFailed =
     facts.digest === "fail" ||
-    (facts.measurementFailed &&
+    (countedFailure(facts, sources, now) &&
       !coveredMeasurements &&
       (sources.measurementMisses ?? 0) >= 2);
 
   if (memory.length > 0 || digestFailed) {
     return firing(
       "warn",
-      [...(digestFailed ? [digestEvidence(facts)] : []), ...memory].join("; ")
+      [
+        ...(digestFailed ? [digestEvidence(facts, sources, now)] : []),
+        ...memory,
+      ].join("; ")
     );
   }
 
   if (coveredMeasurements) {
     return {
       ...maintenance([backup]),
-      evidence: `${maintenanceEvidence(backup)}; ${digestEvidence(facts)}`,
+      evidence: `${maintenanceEvidence(backup)}; ${digestEvidence(facts, sources, now)}`,
     };
   }
 
@@ -879,7 +938,7 @@ const uplinkCandidates = (
       ? { "backup.restore-drill": drill.evidence }
       : undefined),
     ...(measurementsOnly
-      ? { "digest.fail": digestEvidence(facts) }
+      ? { "digest.fail": digestEvidence(facts, sources, now) }
       : undefined),
   };
 };
