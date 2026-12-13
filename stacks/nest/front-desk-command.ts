@@ -2,6 +2,7 @@ import {
   Clock,
   Config,
   Console,
+  Data,
   Effect,
   Logger,
   Schema,
@@ -76,6 +77,58 @@ export const readFrontDeskInput = Effect.fn("Nest.frontDeskInput")(
   }
 );
 
+export const frontDeskCauses = {
+  config: "config var missing",
+  lookup: "recipient lookup failed",
+  noEncryptionKey: "recipient lacks an encryption key",
+  noIdentity: "signer has no identity",
+  receipt: "receipt did not match",
+  timeout: "timed out",
+  uncertain: "send outcome uncertain",
+  unknownRecipient: "recipient unknown",
+} as const;
+
+class BeforeSend extends Data.TaggedError("FrontDeskBeforeSend")<{
+  readonly cause: string | undefined;
+  readonly inner: string | undefined;
+}> {}
+
+const Refusal = Schema.Struct({
+  _tag: Schema.Literal("Refused"),
+  code: Schema.String,
+});
+
+const isRefusal = Schema.is(Refusal);
+
+const isPublic = Schema.is(FleetError);
+
+const refusalCauses = new Map<string, string>([
+  ["NoIdentity", frontDeskCauses.noIdentity],
+  ["UnknownName", frontDeskCauses.unknownRecipient],
+]);
+
+const beforeSendCauses = new Map<string, string>([
+  ["ConfigError", frontDeskCauses.config],
+  ["NotConfigured", frontDeskCauses.config],
+  ["Uncertain", frontDeskCauses.lookup],
+]);
+
+const beforeSend = <A, E extends { readonly _tag: string }, R>(
+  effect: Effect.Effect<A, E, R>
+) =>
+  effect.pipe(
+    Effect.mapError((failure) =>
+      isPublic(failure) || failure instanceof BeforeSend
+        ? failure
+        : new BeforeSend({
+            cause: isRefusal(failure)
+              ? refusalCauses.get(failure.code)
+              : beforeSendCauses.get(failure._tag),
+            inner: failure._tag,
+          })
+    )
+  );
+
 const prepareDelivery = Effect.fn("Nest.prepareFrontDeskDelivery")(
   function* prepareDelivery() {
     const as = yield* Config.schema(
@@ -89,17 +142,24 @@ const prepareDelivery = Effect.fn("Nest.prepareFrontDeskDelivery")(
     const prepared = yield* prepareScript({ as, cc: [cc], to });
     const [, copy] = prepared.targets;
 
+    if (copy === undefined) {
+      return yield* refused();
+    }
+
     if (
-      copy === undefined ||
       !prepared.targets.every(({ did, document }) =>
         document.keyAgreement.includes(`${did}#encryption`)
       )
     ) {
-      return yield* refused();
+      return yield* new BeforeSend({
+        cause: frontDeskCauses.noEncryptionKey,
+        inner: undefined,
+      });
     }
 
     return { ...prepared, copy };
-  }
+  },
+  beforeSend
 );
 
 type Delivery = Effect.Success<ReturnType<typeof prepareDelivery>>;
@@ -129,13 +189,21 @@ const sealDelivery = Effect.fn("Nest.sealFrontDeskDelivery")(
 const requireReceipt = (
   envelope: Parameters<Delivery["client"]["send"]>[0],
   sent: Effect.Success<ReturnType<Delivery["client"]["send"]>>
-) =>
-  SendOutcomes.$is("Accepted")(sent) &&
-  sent.receipt.message.messageId === envelope.aad.messageId &&
-  sent.receipt.message.senderDid === envelope.aad.senderDid &&
-  sent.receipt.recipientDid === envelope.aad.recipientDid
+) => {
+  if (!SendOutcomes.$is("Accepted")(sent)) {
+    return Console.error(
+      `${refused().reason}: ${frontDeskCauses.uncertain} (${sent._tag})`
+    ).pipe(Effect.andThen(Effect.fail(refused())));
+  }
+
+  return sent.receipt.message.messageId === envelope.aad.messageId &&
+    sent.receipt.message.senderDid === envelope.aad.senderDid &&
+    sent.receipt.recipientDid === envelope.aad.recipientDid
     ? Effect.void
-    : Effect.fail(refused());
+    : Console.error(`${refused().reason}: ${frontDeskCauses.receipt}`).pipe(
+        Effect.andThen(Effect.fail(refused()))
+      );
+};
 
 export const sendFrontDesk = Effect.fn("Nest.frontDeskSend")(
   function* frontDeskSend(payload: typeof Payload.Type) {
@@ -211,23 +279,60 @@ export const sendFrontDesk = Effect.fn("Nest.frontDeskSend")(
   }
 );
 
+const errorTag = (tag: string) =>
+  /^[A-Z][A-Za-z]{0,39}$/u.test(tag) ? tag : "Unknown";
+
+const afterSendCauses = new Map<string, string>([
+  ["TimeoutError", frontDeskCauses.timeout],
+  ["Uncertain", frontDeskCauses.uncertain],
+]);
+
+export const frontDeskFailureLine = (error: {
+  readonly _tag: string;
+}): string | undefined => {
+  if (isPublic(error)) {
+    return undefined;
+  }
+
+  const known =
+    error instanceof BeforeSend
+      ? { cause: error.cause, inner: error.inner }
+      : { cause: afterSendCauses.get(error._tag), inner: error._tag };
+
+  const cause = known.cause === undefined ? "" : `: ${known.cause}`;
+
+  const tag = known.inner === undefined ? "" : ` (${errorTag(known.inner)})`;
+
+  return `${refused().reason}${cause}${tag}`;
+};
+
+const reportFailure = (error: { readonly _tag: string }) => {
+  const line = frontDeskFailureLine(error);
+
+  return line === undefined ? Effect.void : Console.error(line);
+};
+
 const publicError = (error: { readonly _tag: string }) =>
-  Schema.is(FleetError)(error) ? error : refused();
+  isPublic(error) ? error : refused();
 
 export const frontDeskServiceHealth = Effect.gen(
   function* readFrontDeskHealth() {
-    if ((yield* secretSource) !== "systemd") {
+    if ((yield* beforeSend(secretSource)) !== "systemd") {
       return yield* refused();
     }
 
-    const { state } = yield* loadSettings();
+    const { state } = yield* beforeSend(loadSettings());
     const result = yield* frontDeskJournalHealth(state);
 
     return yield* Console.log(
       JSON.stringify({ ...result, service: "front-desk" })
     );
   }
-).pipe(Effect.timeout("5 seconds"), Effect.mapError(publicError));
+).pipe(
+  Effect.timeout("5 seconds"),
+  Effect.tapError(reportFailure),
+  Effect.mapError(publicError)
+);
 
 export const frontDeskCommand = (argv: readonly string[]) =>
   Effect.gen(function* relay() {
@@ -237,7 +342,7 @@ export const frontDeskCommand = (argv: readonly string[]) =>
       });
     }
 
-    if ((yield* secretSource) !== "systemd") {
+    if ((yield* beforeSend(secretSource)) !== "systemd") {
       return yield* refused();
     }
 
@@ -245,7 +350,7 @@ export const frontDeskCommand = (argv: readonly string[]) =>
       readFrontDeskInput(stdio.stdin)
     );
 
-    const settings = yield* loadSettings();
+    const settings = yield* beforeSend(loadSettings());
 
     const receipt = yield* sendFrontDesk(payload).pipe(
       Effect.provide([directoryLayer, secretStoreLayer]),
@@ -256,5 +361,6 @@ export const frontDeskCommand = (argv: readonly string[]) =>
   }).pipe(
     Effect.provide(Logger.layer([])),
     Effect.timeout("12 seconds"),
+    Effect.tapError(reportFailure),
     Effect.mapError(publicError)
   );
