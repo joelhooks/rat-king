@@ -15,7 +15,6 @@ import { expect } from "vitest";
 
 import {
   frontDeskCommand,
-  frontDeskFailureReasons,
   readFrontDeskInput,
 } from "../../../../stacks/nest/front-desk-command.ts";
 
@@ -75,8 +74,10 @@ it.effect("front desk times out a stalled stdin without a delivery", () =>
     yield* TestClock.adjust("12 seconds");
 
     expect((yield* Fiber.join(child)).reason).toBe(
-      frontDeskFailureReasons.timeout
+      "Front desk delivery not confirmed"
     );
-    expect(stderr).toEqual(["Front desk timed out (TimeoutError)"]);
+    expect(stderr).toEqual([
+      "Front desk delivery not confirmed: timed out (TimeoutError)",
+    ]);
   }).pipe(Effect.provide(NodeServices.layer))
 );

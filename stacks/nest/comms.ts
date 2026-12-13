@@ -1,4 +1,12 @@
-import { DateTime, Effect, FileSystem, Match, Schema, Stream } from "effect";
+import {
+  DateTime,
+  Effect,
+  FileSystem,
+  Match,
+  Predicate,
+  Schema,
+  Stream,
+} from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { shellQuote } from "../../packages/alchemy-nest/src/ssh.ts";
@@ -80,9 +88,12 @@ const unavailable = (detail: string) =>
 
 export const commsFailureReasons = {
   exit: unavailable("collector exited non-zero"),
+  failed: unavailable("collector failed"),
   parse: unavailable("collector output unreadable"),
   quarantineMissing: unavailable("quarantine directory missing"),
+  receiptsCorrupt: unavailable("receipts file unreadable"),
   receiptsMissing: unavailable("receipts file missing"),
+  receiptsPermission: unavailable("receipts unreadable (permission)"),
   ssh: unavailable("ssh to the remote failed"),
   start: unavailable("collector could not run"),
   timeout: unavailable("collector timed out"),
@@ -91,20 +102,29 @@ export const commsFailureReasons = {
 const commsFailure = (kind: keyof typeof commsFailureReasons) =>
   new FleetError({ reason: commsFailureReasons[kind] });
 
+const commsReasons = new Set<string>(Object.values(commsFailureReasons));
+
+const isFleetError = Schema.is(FleetError);
+
 const exitFailure = (code: number, remote: boolean) =>
   Match.value(code).pipe(
     Match.when(3, () => commsFailure("receiptsMissing")),
     Match.when(4, () => commsFailure("quarantineMissing")),
+    Match.when(5, () => commsFailure("receiptsPermission")),
+    Match.when(6, () => commsFailure("receiptsCorrupt")),
     Match.when(255, () => commsFailure(remote ? "ssh" : "exit")),
     Match.orElse(() => commsFailure("exit"))
   );
 
-const collectorFailure = (error: { readonly _tag: string }) =>
-  Match.value(error._tag).pipe(
-    Match.when("SchemaError", () => commsFailure("parse")),
-    Match.when("PlatformError", () => commsFailure("start")),
-    Match.orElse(() => commsFailure("exit"))
-  );
+const fixedFailure = (failure: { readonly _tag: string }) => {
+  if (isFleetError(failure) && commsReasons.has(failure.reason)) {
+    return failure;
+  }
+
+  return Predicate.isTagged(failure, "PlatformError")
+    ? commsFailure("start")
+    : commsFailure("failed");
+};
 
 export const collectComms = Effect.fn("Nest.collectComms")(
   function* collectComms(
@@ -158,13 +178,21 @@ export const collectComms = Effect.fn("Nest.collectComms")(
       Stream.splitLines,
       Stream.filter((line) => line.length > 0),
       Stream.mapEffect((line) =>
-        Schema.decodeEffect(Schema.fromJsonString(Frame))(line)
+        Schema.decodeEffect(Schema.fromJsonString(Frame))(line).pipe(
+          Effect.mapError(() => commsFailure("parse"))
+        )
       )
     );
 
     const [counts, code] = yield* Effect.all(
       [
-        countFrames(frames, cut),
+        countFrames(frames, cut).pipe(
+          Effect.mapError((failure) =>
+            Predicate.isTagged(failure, "SchemaError")
+              ? commsFailure("receiptsCorrupt")
+              : failure
+          )
+        ),
         handle.exitCode,
         Stream.runDrain(handle.stderr),
       ],
@@ -180,9 +208,7 @@ export const collectComms = Effect.fn("Nest.collectComms")(
   Effect.scoped,
   (effect) =>
     effect.pipe(
-      Effect.mapError((failure) =>
-        Schema.is(FleetError)(failure) ? failure : collectorFailure(failure)
-      ),
+      Effect.mapError(fixedFailure),
       Effect.timeoutOrElse({
         duration: "90 seconds",
         orElse: () => Effect.fail(commsFailure("timeout")),

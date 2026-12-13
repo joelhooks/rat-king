@@ -20,9 +20,14 @@ if not config.get("onlyQuarantine", False):
         source = open(config["receipts"])
     except FileNotFoundError:
         fail(3, "Missing receipts file")
+    except (PermissionError, IsADirectoryError):
+        fail(5, "Receipts file not readable")
     with source:
-        for line in source:
-            emit({"kind": "receipt", "line": line})
+        try:
+            for line in source:
+                emit({"kind": "receipt", "line": line})
+        except UnicodeDecodeError:
+            fail(6, "Receipts file is not text")
 
 if config.get("skipQuarantine", False):
     sys.exit(0)

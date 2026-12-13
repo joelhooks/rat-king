@@ -81,6 +81,30 @@ class CommsCollectorTest(unittest.TestCase):
             self.assertEqual(result.stdout, "")
             self.assertEqual(result.stderr, "Missing receipts file\n")
 
+    def test_unreadable_receipts_exit_with_their_own_codes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "quarantine").mkdir()
+            receipts = root / "receipts"
+
+            receipts.mkdir()
+            with self.subTest(kind="directory"):
+                self.assertEqual(collect(root).returncode, 5)
+            receipts.rmdir()
+
+            receipts.write_bytes(b"\xff\xfe\xfa\n")
+            with self.subTest(kind="not text"):
+                result = collect(root)
+                self.assertEqual(result.returncode, 6)
+                self.assertEqual(result.stdout, "")
+
+            receipts.chmod(0)
+            if os.access(receipts, os.R_OK):
+                self.skipTest("running as a user that ignores file modes")
+            with self.subTest(kind="permission"):
+                self.assertEqual(collect(root).returncode, 5)
+            receipts.chmod(0o600)
+
 
 if __name__ == "__main__":
     unittest.main()

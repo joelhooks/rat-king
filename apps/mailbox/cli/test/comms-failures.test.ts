@@ -1,6 +1,14 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { Effect, Fiber, FileSystem, Schema } from "effect";
+import {
+  Effect,
+  Fiber,
+  FileSystem,
+  PlatformError,
+  Schema,
+  Sink,
+  Stream,
+} from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
@@ -25,6 +33,44 @@ const reasonOf = (effect: ReturnType<typeof collectComms>) =>
     Effect.flip,
     Effect.map((error) => error.reason)
   );
+
+const handle = (output: string, code: number) => {
+  const stdout = Stream.succeed(new TextEncoder().encode(output));
+
+  return ChildProcessSpawner.makeHandle({
+    all: stdout,
+    exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(code)),
+    getInputFd: () => Sink.drain,
+    getOutputFd: () => Stream.empty,
+    isRunning: Effect.succeed(false),
+    kill: () => Effect.void,
+    pid: ChildProcessSpawner.ProcessId(1),
+    stderr: Stream.empty,
+    stdin: Sink.drain,
+    stdout,
+    unref: Effect.succeed(Effect.void),
+  });
+};
+
+const withSpawner = (
+  spawn: Parameters<typeof ChildProcessSpawner.make>[0],
+  effect: ReturnType<typeof collectComms>
+) =>
+  effect.pipe(
+    Effect.provideService(
+      ChildProcessSpawner.ChildProcessSpawner,
+      ChildProcessSpawner.make(spawn)
+    )
+  );
+
+const Value = Schema.String.check(Schema.isMinLength(8));
+
+const exitReasons = new Map([
+  [3, commsFailureReasons.receiptsMissing],
+  [4, commsFailureReasons.quarantineMissing],
+  [5, commsFailureReasons.receiptsPermission],
+  [6, commsFailureReasons.receiptsCorrupt],
+]);
 
 it.effect(
   "comms names a missing receipts file and a missing quarantine directory, and still counts when both exist",
@@ -57,7 +103,7 @@ it.effect(
 );
 
 it.effect.prop(
-  "comms reports unreadable collector output with one fixed reason, whatever the receipt holds",
+  "comms reports a corrupt receipts line as an unreadable receipts file, whatever the line holds",
   [Schema.String],
   ([content]) =>
     Effect.gen(function* check() {
@@ -67,7 +113,7 @@ it.effect.prop(
       yield* fs.makeDirectory(paths.quarantine);
 
       expect(yield* reasonOf(collectComms(paths, 0))).toBe(
-        commsFailureReasons.parse
+        commsFailureReasons.receiptsCorrupt
       );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 8 } }
@@ -93,4 +139,69 @@ it.effect("comms names a collector that never finishes as a timeout", () =>
 
     expect(yield* Fiber.join(child)).toBe(commsFailureReasons.timeout);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.prop(
+  "comms maps every collector exit code to a fixed reason that carries no path or host",
+  [
+    Schema.Int.check(Schema.isBetween({ maximum: 255, minimum: 1 })),
+    Schema.Boolean,
+    Value,
+    Value,
+  ],
+  ([code, remote, path, host]) =>
+    Effect.gen(function* check() {
+      const paths = { quarantine: `/${path}/q`, receipts: `/${path}/r` };
+
+      const reason = yield* reasonOf(
+        withSpawner(
+          () => Effect.succeed(handle("", code)),
+          collectComms(remote ? { ...paths, ssh: host } : paths, 0)
+        )
+      );
+
+      const expected =
+        code === 255 && remote
+          ? commsFailureReasons.ssh
+          : (exitReasons.get(code) ?? commsFailureReasons.exit);
+
+      expect(reason).toBe(expected);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 40 } }
+);
+
+it.effect.prop(
+  "comms names broken collector frames and a collector that cannot start, without echoing what it saw",
+  [Schema.String, Value],
+  ([output, path]) =>
+    Effect.gen(function* check() {
+      const paths = { quarantine: `/${path}/q`, receipts: `/${path}/r` };
+
+      const broken = yield* reasonOf(
+        withSpawner(
+          () => Effect.succeed(handle(`!${output}\n`, 0)),
+          collectComms(paths, 0)
+        )
+      );
+
+      const unstarted = yield* reasonOf(
+        withSpawner(
+          () =>
+            Effect.fail(
+              PlatformError.badArgument({
+                description: `spawn failed for ${path}`,
+                method: "spawn",
+                module: "ChildProcess",
+              })
+            ),
+          collectComms(paths, 0)
+        )
+      );
+
+      expect({ broken, unstarted }).toEqual({
+        broken: commsFailureReasons.parse,
+        unstarted: commsFailureReasons.start,
+      });
+    }).pipe(Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 8 } }
 );
