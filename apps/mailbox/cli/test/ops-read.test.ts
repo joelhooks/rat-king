@@ -6,6 +6,7 @@ import { expect } from "vitest";
 import { MailboxHealth } from "../../../../packages/mailbox-client/src/health.ts";
 import {
   Digest,
+  Status,
   parseShow,
   serviceLimits,
 } from "../../../../stacks/nest/health.ts";
@@ -59,6 +60,18 @@ it.prop(
         storage: { slots: health.storage.slots },
       },
     });
+  }
+);
+
+it.prop(
+  "ops digest status is the mailbox health status for every status value",
+  [Digest, Schema.Array(Schema.String)],
+  ([health, reasons]) => {
+    for (const status of Status.literals) {
+      expect(projectOpsDigest({ ...health, reasons, status }, 100).status).toBe(
+        status
+      );
+    }
   }
 );
 

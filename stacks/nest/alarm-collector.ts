@@ -33,7 +33,7 @@ import type {
 } from "./alarm-uplink.ts";
 import type { WakeSighting, WakeTarget } from "./alarm-wakes.ts";
 import { configDoctor } from "./config-doctor.ts";
-import { FleetDigest } from "./digest-config.ts";
+import { decodeDigestHistoryLine } from "./digest-config.ts";
 import type { HealthDigest } from "./health.ts";
 import { connection } from "./nest-connection.ts";
 import { ShipReceipt } from "./ship-config.ts";
@@ -443,7 +443,7 @@ export const collectAlarmFacts = Effect.fn("Alarm.collect")(
 
               return last === undefined || last === ""
                 ? Effect.succeed(null)
-                : Schema.decodeEffect(Schema.fromJsonString(FleetDigest))(last);
+                : decodeDigestHistoryLine(last);
             }),
             Effect.timeout("30 seconds"),
             Effect.option

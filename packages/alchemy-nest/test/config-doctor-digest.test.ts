@@ -2,7 +2,11 @@ import { it } from "@effect/vitest";
 import { Effect, Schema } from "effect";
 import { expect } from "vitest";
 
-import { FleetDigest, composeDigest } from "../../../stacks/nest/digest.ts";
+import {
+  FleetDigest,
+  composeDigest,
+  decodeDigestHistoryLine,
+} from "../../../stacks/nest/digest.ts";
 import {
   Digest,
   doctorUnavailableSummary,
@@ -67,7 +71,6 @@ it.effect.prop(
   ([line, fallbacks, lost, quarantined, sent]) =>
     Effect.gen(function* legacyHistory() {
       const current = yield* Schema.encodeEffect(FleetDigest)(line);
-      const codec = Schema.fromJsonString(FleetDigest);
 
       const legacy = JSON.stringify({
         ...current,
@@ -79,8 +82,8 @@ it.effect.prop(
         },
       });
 
-      expect(yield* Schema.decodeEffect(codec)(legacy)).toEqual(
-        yield* Schema.decodeEffect(codec)(JSON.stringify(current))
+      expect(yield* decodeDigestHistoryLine(legacy)).toEqual(
+        yield* decodeDigestHistoryLine(JSON.stringify(current))
       );
     }),
   { arbitrary: { runs: 20 } }

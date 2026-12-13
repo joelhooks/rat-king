@@ -22,3 +22,7 @@ export const FleetDigest = Schema.Struct({
   status: Schema.Literals(["ok", "warn", "fail"]),
   waitingMail: Schema.optionalKey(Schema.Array(Schema.String)),
 });
+
+export const decodeDigestHistoryLine = Schema.decodeEffect(
+  Schema.fromJsonString(FleetDigest)
+);

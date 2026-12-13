@@ -6,7 +6,7 @@ import { readAlarmJournal } from "./alarm-journal.ts";
 import type { SourceState } from "./alarm-sources.ts";
 import { configDoctor } from "./config-doctor.ts";
 import type { FailedHealth } from "./digest-config.ts";
-import { FleetDigest } from "./digest-config.ts";
+import { FleetDigest, decodeDigestHistoryLine } from "./digest-config.ts";
 import {
   DigestJson,
   doctorUnavailableSummary,
@@ -16,7 +16,7 @@ import type { HealthDigest } from "./health.ts";
 import { FleetError } from "./stage-config.ts";
 import type { StageConfigValue } from "./stage-config.ts";
 
-export { FleetDigest } from "./digest-config.ts";
+export { FleetDigest, decodeDigestHistoryLine } from "./digest-config.ts";
 
 export const digestMaintenanceReasons = (
   sources: typeof SourceState.Type,
@@ -69,9 +69,7 @@ export const digest = Effect.fn("Nest.digest")(function* digest<E, R = never>(
     const last = lines.at(-1);
 
     if (last !== undefined && last !== "") {
-      const previous = yield* Schema.decodeUnknownEffect(
-        Schema.fromJsonString(FleetDigest)
-      )(last).pipe(
+      const previous = yield* decodeDigestHistoryLine(last).pipe(
         Effect.mapError(
           () => new FleetError({ reason: "Invalid digest history" })
         )
