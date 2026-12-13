@@ -64,15 +64,10 @@ const readingOf = (wait: typeof Wait.Type, now: number): AlarmReadingValue =>
       }
     : { status: "ok" };
 
-export interface DeskWakeSighting {
-  readonly name: string;
-  readonly health: MailboxHealthValue | null;
-}
-
-const readUnavailable: AlarmReadingValue = {
-  evidence: "Desk wake nameHealth read unavailable",
-  status: "unknown",
-};
+export type DeskWakeSighting = { readonly name: string } & (
+  | { readonly health: MailboxHealthValue | null; readonly unavailable?: never }
+  | { readonly health: null; readonly unavailable: "directory" }
+);
 
 const logDeskWake = (
   action:
@@ -91,13 +86,17 @@ const inspectDesks = (
   state: State,
   now: number
 ) => {
-  const seen = new Map(sightings?.map(({ name, health }) => [name, health]));
+  const seen = new Map(sightings?.map((sighting) => [sighting.name, sighting]));
+
   const sent = new Set(state.sent);
+
   const priorWaiting = new Map(Object.entries(state.waiting));
+
   const waiting = new Map<string, typeof Wait.Type>();
+
   const readings: Record<string, AlarmReadingValue> = {};
 
-  const unavailable: string[] = [];
+  const unavailable = new Map<string, string>();
 
   const requests = new Map<
     string,
@@ -107,8 +106,12 @@ const inspectDesks = (
   for (const [name, waker] of new Map(
     configured.map((desk) => [desk.name, desk.waker])
   )) {
-    const health = seen.get(name) ?? null;
+    const sighting = seen.get(name);
+
+    const health = sighting?.health ?? null;
+
     const wake = health?.oldestWakeSinceAck ?? null;
+
     const id = wakeWanted(health, now);
 
     if (id !== undefined && wake !== null) {
@@ -128,8 +131,14 @@ const inspectDesks = (
         waiting.set(name, previous);
       }
 
-      unavailable.push(name);
-      readings[`mail.wake/${name}`] = readUnavailable;
+      const evidence =
+        sighting?.unavailable === "directory"
+          ? "Desk wake name not in the alarm directory"
+          : "Desk wake nameHealth read unavailable";
+
+      unavailable.set(name, evidence);
+
+      readings[`mail.wake/${name}`] = { evidence, status: "unknown" };
     } else {
       readings[`mail.wake/${name}`] = { status: "ok" };
     }
@@ -158,7 +167,7 @@ export const collectDeskWake = Effect.fn("Alarm.collectDeskWake")(
 
     yield* Effect.forEach(
       unread,
-      (name) => logDeskWake("read_unavailable", name, readUnavailable.evidence),
+      ([name, reason]) => logDeskWake("read_unavailable", name, reason),
       { discard: true }
     );
 
