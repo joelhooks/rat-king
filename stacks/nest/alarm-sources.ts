@@ -40,6 +40,12 @@ import {
   restoreDrillReading,
 } from "./alarm-restore-drill.ts";
 import { mailReadings, rememberMailTargets } from "./alarm-stranded.ts";
+import {
+  UplinkFact,
+  UplinkLoss,
+  holdUplink,
+  uplinkHolds,
+} from "./alarm-uplink.ts";
 import { WakeSighting, WakeTarget } from "./alarm-wakes.ts";
 import { Sha, ShipReceipt } from "./ship-config.ts";
 import { sanitizeCandidateStderr } from "./ship-diagnostics.ts";
@@ -189,6 +195,7 @@ export const AlarmFacts = Schema.Struct({
   ),
   slots: Schema.NullOr(Schema.Struct({ free: Count, max: Count })),
   stopMemory: Schema.optionalKey(Schema.NullOr(StopMemory)),
+  uplink: Schema.optionalKey(UplinkFact),
   wakes: Schema.optionalKey(Schema.NullOr(Schema.Array(WakeSighting))),
   windows: Schema.optionalKey(Schema.Array(WindowReceipt)),
 });
@@ -216,6 +223,7 @@ export const SourceState = Schema.Struct({
   measurementMisses: Schema.optionalKey(Count),
   preStopHistory: Schema.optionalKey(StopMemoryHistory),
   unexplained: Schema.Array(Schema.Finite),
+  uplinkLoss: Schema.optionalKey(UplinkLoss),
   wakeTargets: Schema.optionalKey(Schema.Array(WakeTarget)),
 });
 
@@ -760,11 +768,11 @@ const doctorUnavailableReading = (
       )
     : ok;
 
-const digestReading = (
+const stopMemoryOf = (
   facts: typeof AlarmFacts.Type,
   sources: typeof SourceState.Type,
   now: number
-): AlarmReadingValue => {
+) => {
   const stopped = coveringWindow(facts, MAILBOX_INSTANCE, now);
 
   const checks =
@@ -775,6 +783,16 @@ const digestReading = (
   const memory = checks
     .filter((check) => stopped === undefined || check.kind !== "unavailable")
     .map((check) => check.text);
+
+  return { checks, memory, stopped };
+};
+
+const digestReading = (
+  facts: typeof AlarmFacts.Type,
+  sources: typeof SourceState.Type,
+  now: number
+): AlarmReadingValue => {
+  const { checks, memory, stopped } = stopMemoryOf(facts, sources, now);
 
   const backup = backupCover(facts.backup ?? null);
 
@@ -829,10 +847,79 @@ const trackStopMemory = (
   return preStopHistory.length === 0 ? undefined : { preStopHistory };
 };
 
+const freezeMisses = (
+  counted: typeof SourceState.Type,
+  prior: typeof SourceState.Type
+): typeof SourceState.Type => {
+  const { measurementMisses: _counted, ...rest } = counted;
+
+  return prior.measurementMisses === undefined
+    ? rest
+    : { ...rest, measurementMisses: prior.measurementMisses };
+};
+
+const uplinkCandidates = (
+  facts: typeof AlarmFacts.Type,
+  sources: typeof SourceState.Type,
+  observed: typeof Readings.Type,
+  now: number
+) => {
+  const drill = observed["backup.restore-drill"];
+
+  const digest = observed["digest.fail"];
+
+  const measurementsOnly =
+    facts.measurementFailed &&
+    facts.digest !== "fail" &&
+    stopMemoryOf(facts, sources, now).memory.length === 0 &&
+    (digest.status === "firing" || digest.status === "unknown");
+
+  return {
+    ...(facts.restoreDrill === "unavailable" && drill.status === "firing"
+      ? { "backup.restore-drill": drill.evidence }
+      : undefined),
+    ...(measurementsOnly
+      ? { "digest.fail": digestEvidence(facts) }
+      : undefined),
+  };
+};
+
+const settleUplink = (
+  prior: typeof SourceState.Type,
+  facts: typeof AlarmFacts.Type,
+  sources: typeof SourceState.Type,
+  observed: typeof Readings.Type,
+  raised: readonly string[],
+  now: number
+) => {
+  const uplink = holdUplink(
+    prior.uplinkLoss,
+    facts.uplink,
+    uplinkCandidates(facts, sources, observed, now),
+    raised,
+    now
+  );
+
+  const settled =
+    facts.measurementFailed && uplinkHolds(prior.uplinkLoss, facts.uplink, now)
+      ? freezeMisses(sources, prior)
+      : sources;
+
+  return {
+    ended: uplink.ended,
+    readings: { ...observed, ...uplink.readings },
+    tracked:
+      uplink.loss === undefined
+        ? settled
+        : { ...settled, uplinkLoss: uplink.loss },
+  };
+};
+
 export const observeAlarms = (
   prior: typeof SourceState.Type,
   facts: typeof AlarmFacts.Type,
-  now: number
+  now: number,
+  raised: readonly string[] = []
 ) => {
   const clientHolds = trackClientHolds(prior.clientHolds, facts.clientVersions);
 
@@ -845,7 +932,7 @@ export const observeAlarms = (
 
   const disabled = facts.alarmSources;
 
-  const readings: typeof Readings.Type = {
+  const observed: typeof Readings.Type = {
     "backup.restore-drill": restoreDrillReading(facts.restoreDrill, now),
     "backup.sessions-index": sessionsBackupReading(facts.sessionsBackup, now),
     "cache.rewrites": cacheReading(facts, now),
@@ -870,8 +957,18 @@ export const observeAlarms = (
     ...mailReadings(facts.wakes, now),
   };
 
+  const { ended, readings, tracked } = settleUplink(
+    prior,
+    facts,
+    sources,
+    observed,
+    raised,
+    now
+  );
+
   const cover = backupCover(facts.backup ?? null);
-  const digest = readings["digest.fail"];
+
+  const digest = observed["digest.fail"];
 
   const measurementMaintenance =
     facts.measurementFailed &&
@@ -884,8 +981,8 @@ export const observeAlarms = (
     measurementMaintenance === null &&
     prior.measurementMaintenance === undefined
   ) {
-    return { readings, sources };
+    return { ended, readings, sources: tracked };
   }
 
-  return { readings, sources: { ...sources, measurementMaintenance } };
+  return { ended, readings, sources: { ...tracked, measurementMaintenance } };
 };

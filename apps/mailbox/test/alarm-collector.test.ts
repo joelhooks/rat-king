@@ -87,6 +87,71 @@ it.effect.prop(
   { arbitrary: { runs: 5 } }
 );
 
+it.effect.prop(
+  "the uplink probe runs only when uplinkHold is configured and its verdict reaches alarm facts",
+  [StageConfig, ShipSettings, LaunchdAlarmSettings, Counts],
+  ([base, ship, alarm, counts]) =>
+    Effect.gen(function* uplinkFacts() {
+      const { uplinkHold: _ignored, ...plain } = alarm;
+
+      const uplinkHold = {
+        minutes: 15,
+        targets: [
+          { host: "192.0.2.10", port: 443 },
+          { host: "198.51.100.10", port: 443 },
+        ],
+      };
+
+      const probed: unknown[] = [];
+
+      const collect = (settings: typeof alarm) =>
+        collectAlarmFacts(
+          { ...base, alarm: { ...settings, enabled: true }, ship },
+          Effect.fail("health unavailable"),
+          Effect.succeed(null),
+          undefined,
+          undefined,
+          {
+            comms: () => Effect.succeed(counts),
+            doctor: () =>
+              Effect.succeed({ reasons: [], status: "ok" as const }),
+            uplink: (selected) =>
+              Effect.sync(() => {
+                probed.push(selected);
+
+                return {
+                  evidence: "fixture",
+                  holdMs: selected.minutes * 60_000,
+                  verdict: "lan-only" as const,
+                };
+              }),
+          }
+        );
+
+      const without = yield* collect(plain);
+
+      expect(Object.hasOwn(without, "uplink")).toBe(false);
+
+      expect(probed).toEqual([]);
+
+      const held = yield* collect({ ...plain, uplinkHold });
+
+      expect(probed).toEqual([uplinkHold]);
+
+      expect(held.uplink).toEqual({
+        evidence: "fixture",
+        holdMs: 900_000,
+        verdict: "lan-only",
+      });
+    }).pipe(
+      Effect.provide(
+        FileSystem.layerNoop({ exists: () => Effect.succeed(false) })
+      ),
+      Effect.provide([NodeServices.layer, FetchHttpClient.layer])
+    ),
+  { arbitrary: { runs: 5 } }
+);
+
 it.prop(
   "restore-drill evidence can notify its owner but cannot trigger a phone page",
   [LaunchdAlarmSettings, RestoreDrillFailure],

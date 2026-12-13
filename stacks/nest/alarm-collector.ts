@@ -26,6 +26,11 @@ import { collectRecallCanary } from "./alarm-recall.ts";
 import { observeRestoreDrill } from "./alarm-restore-drill.ts";
 import type { DeployMarker, WindowReceipt } from "./alarm-sources.ts";
 import { AlarmFacts, CacheBreach, sightReaders } from "./alarm-sources.ts";
+import { probeUplink } from "./alarm-uplink.ts";
+import type {
+  UplinkFactValue,
+  UplinkHoldSettingsValue,
+} from "./alarm-uplink.ts";
 import type { WakeSighting, WakeTarget } from "./alarm-wakes.ts";
 import { collectComms, commsSources } from "./comms.ts";
 import { configDoctor } from "./config-doctor.ts";
@@ -278,6 +283,26 @@ const backupWindowOf = (digest: HealthDigest | null) => {
   return { end: DateTime.toEpochMillis(run.endedAt), start };
 };
 
+export const ROUTE_TABLE = "/proc/self/net/route";
+
+const collectLiveUplink = (settings: UplinkHoldSettingsValue) =>
+  probeUplink(
+    settings,
+    Effect.gen(function* readRoutes() {
+      const fs = yield* FileSystem.FileSystem;
+
+      return yield* fs.readFileString(ROUTE_TABLE);
+    })
+  );
+
+const collectConfiguredUplink = (
+  settings: UplinkHoldSettingsValue | undefined,
+  collect = collectLiveUplink
+) => (settings === undefined ? Effect.succeed(null) : collect(settings));
+
+const uplinkFacts = (uplink: UplinkFactValue | null) =>
+  uplink === null ? {} : { uplink };
+
 const collectorPorts = { comms: collectComms, doctor: configDoctor };
 
 export const withLiveness = (liveness?: Effect.Effect<number, FleetError>) =>
@@ -364,6 +389,7 @@ export const collectAlarmFacts = Effect.fn("Alarm.collect")(
       readonly doctor: typeof configDoctor;
       readonly liveness?: Effect.Effect<number, FleetError>;
       readonly restoreDrill?: typeof collectLiveRestoreDrill;
+      readonly uplink?: typeof collectLiveUplink;
     } = collectorPorts
   ) {
     if (config.alarm === undefined || config.ship === undefined) {
@@ -465,6 +491,7 @@ export const collectAlarmFacts = Effect.fn("Alarm.collect")(
           config.alarm.sessionsBackup === undefined
             ? Effect.succeed("off" as const)
             : collectSessionsBackup(config.alarm.sessionsBackup),
+        uplink: collectConfiguredUplink(config.alarm.uplinkHold, ports.uplink),
         windows: probe("windows", windows),
       },
       { concurrency: "unbounded" }
@@ -523,6 +550,7 @@ export const collectAlarmFacts = Effect.fn("Alarm.collect")(
       sessionsBackup: observations.sessionsBackup,
       slots: healthy?.storage.slots ?? null,
       stopMemory: stopMemoryOf(healthy),
+      ...uplinkFacts(observations.uplink),
       wakes: sightings,
       windows: Option.getOrElse(observations.windows, () => []),
     }).pipe(

@@ -44,7 +44,12 @@ import {
   collectDeskWakeHealth,
   collectWakeHealth,
 } from "./alarm-wake-collector.ts";
-import { AlarmJournal, deskWakeReadings, runAlarmCycle } from "./alarm.ts";
+import {
+  AlarmJournal,
+  deskWakeReadings,
+  firingKeys,
+  runAlarmCycle,
+} from "./alarm.ts";
 import type { AlarmPorts, AlarmJournalValue } from "./alarm.ts";
 import type { HealthDigest } from "./health.ts";
 import { rotateLogs } from "./log-rotation.ts";
@@ -440,7 +445,8 @@ export const alarmReadings = Effect.fn("Alarm.readings")(
     const { readings } = observeAlarms(
       prior.sources,
       facts,
-      yield* Clock.currentTimeMillis
+      yield* Clock.currentTimeMillis,
+      firingKeys(prior)
     );
 
     const settings = config.alarm;
