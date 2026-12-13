@@ -283,7 +283,7 @@ const backupWindowOf = (digest: HealthDigest | null) => {
   return { end: DateTime.toEpochMillis(run.endedAt), start };
 };
 
-export const ROUTE_TABLE = "/proc/net/route";
+export const ROUTE_TABLE = "/proc/self/net/route";
 
 const collectLiveUplink = (settings: UplinkHoldSettingsValue) =>
   probeUplink(

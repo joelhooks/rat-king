@@ -41,15 +41,21 @@ export const UPLINK_HELD_KEYS = [
 
 const HeldKey = Schema.Literals(UPLINK_HELD_KEYS);
 
+const HeldItem = Schema.Struct({ evidence: Schema.String, key: HeldKey });
+
 export const UplinkLoss = Schema.Struct({
-  held: Schema.Array(Schema.Struct({ evidence: Schema.String, key: HeldKey })),
+  expired: Schema.Boolean,
+  held: Schema.Array(HeldItem),
+  last: Schema.Finite,
   since: Schema.Finite,
 });
 
 export type UplinkLossValue = typeof UplinkLoss.Type;
 
-export interface UplinkEpisode extends UplinkLossValue {
+export interface UplinkEpisode {
   readonly end: number;
+  readonly held: readonly (typeof HeldItem.Type)[];
+  readonly since: number;
 }
 
 export const DEFAULT_GATEWAY_PORT = 53;
@@ -200,38 +206,89 @@ export interface UplinkHold {
   readonly readings: HeldReadings;
 }
 
-const holdReadings = (
-  loss: UplinkLossValue,
-  fact: UplinkFactValue,
-  readings: HeldReadings
-): UplinkHold => {
-  const held = [...loss.held];
-
+const holdFiring = (
+  readings: HeldReadings,
+  firing: readonly string[],
+  why: string,
+  window: string
+) => {
   const next = { ...readings };
+
+  const held: (typeof HeldItem.Type)[] = [];
 
   for (const key of UPLINK_HELD_KEYS) {
     const reading = readings[key];
 
-    if (reading.status !== "firing") {
+    if (reading.status !== "firing" || firing.includes(key)) {
       continue;
     }
 
-    if (!held.some((item) => item.key === key)) {
-      held.push({ evidence: reading.evidence, key });
-    }
+    held.push({ evidence: reading.evidence, key });
 
     next[key] = {
-      evidence: `held for uplink loss since ${stamp(loss.since)}Z (${fact.evidence}); ${reading.evidence}`,
+      evidence: `${why}; ${reading.evidence}`,
       recipients: [],
       status: "maintenance",
-      windows: [`uplink:${loss.since}`],
+      windows: [window],
     };
   }
 
+  return { held, readings: next };
+};
+
+const lanOnlyLoss = (
+  prior: UplinkLossValue | undefined,
+  now: number
+): UplinkLossValue => ({
+  expired: prior?.expired ?? false,
+  held: prior?.held ?? [],
+  last: now,
+  since: prior?.since ?? now,
+});
+
+export const uplinkHolds = (
+  prior: UplinkLossValue | undefined,
+  fact: UplinkFactValue | undefined,
+  now: number
+) => {
+  if (fact?.verdict === "up") {
+    return prior !== undefined && !prior.expired;
+  }
+
+  if (fact?.verdict !== "lan-only") {
+    return false;
+  }
+
+  const loss = lanOnlyLoss(prior, now);
+
+  return !loss.expired && now - loss.since < fact.holdMs;
+};
+
+const endLoss = (
+  prior: UplinkLossValue | undefined,
+  readings: HeldReadings,
+  firing: readonly string[]
+): UplinkHold => {
+  if (prior === undefined || prior.expired) {
+    return { ended: undefined, loss: undefined, readings };
+  }
+
+  const graced = holdFiring(
+    readings,
+    firing,
+    `held one cycle after the uplink loss since ${stamp(prior.since)}Z ended`,
+    `uplink:${prior.since}`
+  );
+
+  const held = prior.held.filter((item) => !firing.includes(item.key));
+
   return {
-    ended: undefined,
-    loss: { held, since: loss.since },
-    readings: next,
+    ended:
+      held.length === 0
+        ? undefined
+        : { end: prior.last, held, since: prior.since },
+    loss: undefined,
+    readings: graced.readings,
   };
 };
 
@@ -239,6 +296,7 @@ export const holdUplink = (
   prior: UplinkLossValue | undefined,
   fact: UplinkFactValue | undefined,
   readings: HeldReadings,
+  firing: readonly string[],
   now: number
 ): UplinkHold => {
   if (fact === undefined) {
@@ -246,25 +304,39 @@ export const holdUplink = (
   }
 
   if (fact.verdict === "up") {
-    return {
-      ended:
-        prior === undefined || prior.held.length === 0
-          ? undefined
-          : { ...prior, end: now },
-      loss: undefined,
-      readings,
-    };
+    return endLoss(prior, readings, firing);
   }
 
   if (fact.verdict === "unknown") {
     return { ended: undefined, loss: prior, readings };
   }
 
-  const loss = { held: prior?.held ?? [], since: prior?.since ?? now };
+  const loss = lanOnlyLoss(prior, now);
 
-  return now - loss.since >= fact.holdMs
-    ? { ended: undefined, loss, readings }
-    : holdReadings(loss, fact, readings);
+  if (!uplinkHolds(prior, fact, now)) {
+    return { ended: undefined, loss: { ...loss, expired: true }, readings };
+  }
+
+  const hold = holdFiring(
+    readings,
+    firing,
+    `held for uplink loss since ${stamp(loss.since)}Z (${fact.evidence})`,
+    `uplink:${loss.since}`
+  );
+
+  return {
+    ended: undefined,
+    loss: {
+      ...loss,
+      held: [
+        ...loss.held,
+        ...hold.held.filter(
+          (item) => !loss.held.some((seen) => seen.key === item.key)
+        ),
+      ],
+    },
+    readings: hold.readings,
+  };
 };
 
 export const uplinkSummaryText = (episode: UplinkEpisode) =>

@@ -1,7 +1,7 @@
 import { createServer } from "node:net";
 
 import { it } from "@effect/vitest";
-import { Effect, Schema } from "effect";
+import { DateTime, Effect, Schema } from "effect";
 import { asyncModelRun } from "fast-check";
 import type { AsyncCommand } from "fast-check";
 import { describe, expect } from "vitest";
@@ -263,11 +263,17 @@ const factsOf = (
   };
 };
 
+interface Episode {
+  readonly since: number;
+  last: number;
+  expired: boolean;
+  readonly held: Set<AlarmKeyValue>;
+}
+
 interface Model {
   misses: number;
   now: number;
-  since: number | undefined;
-  held: Set<AlarmKeyValue>;
+  episode: Episode | undefined;
   fired: Set<AlarmKeyValue>;
 }
 
@@ -276,88 +282,92 @@ interface Real {
   output: ReturnType<typeof recorder>;
 }
 
+interface SentLike {
+  readonly recipients: readonly string[];
+  readonly text: string;
+}
+
 const keyOf = (text: string) =>
   UPLINK_HELD_KEYS.find(
     (key) => text.startsWith(`🚨 ${key} `) || text.startsWith(`✅ ${key} `)
   );
 
-const sentKeys = (
-  sent: readonly { readonly text: string }[],
-  mark: "🚨" | "✅"
-) =>
+const sentKeys = (sent: readonly SentLike[], mark: "🚨" | "✅") =>
   sent.flatMap((entry) => {
     const key = keyOf(entry.text);
 
     return key !== undefined && entry.text.startsWith(mark) ? [key] : [];
   });
 
-const checkSummaries = (
-  model: Model,
-  op: OperationValue,
-  summaries: readonly {
-    readonly recipients: readonly string[];
-    readonly text: string;
-  }[]
-) => {
-  if (op.verdict !== "up") {
-    expect(summaries).toHaveLength(0);
+const label = (text: string) => {
+  const key = keyOf(text) ?? "other";
 
-    return;
+  if (text.startsWith("🚨")) {
+    return `fire ${key}`;
   }
 
-  expect(summaries).toHaveLength(model.held.size > 0 ? 1 : 0);
+  return text.startsWith("✅") ? `clear ${key}` : `other ${key}`;
+};
+
+const iso = (at: number) => DateTime.formatIso(DateTime.makeUnsafe(at));
+
+const ownerOf = (key: AlarmKeyValue) =>
+  key === "digest.fail" ? owners.digest : owners.backup;
+
+const checkSummary = (
+  summaries: readonly SentLike[],
+  episode: Episode | undefined,
+  firingBefore: ReadonlySet<AlarmKeyValue>
+) => {
+  const held =
+    episode === undefined || episode.expired
+      ? []
+      : [...episode.held].filter((key) => !firingBefore.has(key));
+
+  expect(summaries).toHaveLength(held.length > 0 ? 1 : 0);
 
   const [summary] = summaries;
 
-  if (summary !== undefined) {
-    expect(new Set(summary.recipients)).toEqual(
-      new Set(
-        [...model.held].map((key) =>
-          key === "digest.fail" ? owners.digest : owners.backup
-        )
-      )
-    );
-
-    for (const key of model.held) {
-      expect(summary.text).toContain(key);
-    }
-  }
-
-  model.since = undefined;
-  model.held = new Set();
-};
-
-const checkHold = (
-  model: Model,
-  op: OperationValue,
-  journal: AlarmJournalValue,
-  holding: boolean,
-  raises: readonly AlarmKeyValue[]
-) => {
-  if (holding) {
-    expect(raises).toEqual([]);
-
-    if (op.failing) {
-      model.held.add("backup.restore-drill");
-    }
-
-    if (op.failing && model.misses >= 2) {
-      model.held.add("digest.fail");
-    }
-
+  if (summary === undefined || episode === undefined) {
     return;
   }
 
-  if (!op.failing) {
-    return;
+  expect(new Set(summary.recipients)).toEqual(new Set(held.map(ownerOf)));
+
+  for (const key of held) {
+    expect(summary.text).toContain(key);
   }
 
-  expect(journal.alarms["backup.restore-drill"]?.value).toBe("firing");
-
-  if (model.misses >= 2) {
-    expect(journal.alarms["digest.fail"]?.value).toBe("firing");
-  }
+  expect(summary.text).toContain(
+    `from ${iso(episode.since)} to ${iso(episode.last)} (${Math.round((episode.last - episode.since) / 1000)} seconds)`
+  );
 };
+
+const advanceEpisode = (model: Model, op: OperationValue) => {
+  if (op.verdict !== "lan-only") {
+    return false;
+  }
+
+  const episode = model.episode ?? {
+    expired: false,
+    held: new Set<AlarmKeyValue>(),
+    last: model.now,
+    since: model.now,
+  };
+
+  episode.last = model.now;
+
+  episode.expired ||= model.now - episode.since >= HOLD_MS;
+
+  model.episode = episode;
+
+  return !episode.expired;
+};
+
+const firingNow = (op: OperationValue, counted: number, quiet: boolean) => [
+  ...(op.failing ? (["backup.restore-drill"] as const) : []),
+  ...(op.failing && (quiet || counted >= 2) ? (["digest.fail"] as const) : []),
+];
 
 const step = (op: OperationValue): AsyncCommand<Model, Real> => ({
   check: () => true,
@@ -366,6 +376,8 @@ const step = (op: OperationValue): AsyncCommand<Model, Real> => ({
       model.now += op.minutes * MINUTE;
 
       const { now } = model;
+
+      const firingBefore = new Set(model.fired);
 
       const before = real.output.sent.length;
 
@@ -379,34 +391,52 @@ const step = (op: OperationValue): AsyncCommand<Model, Real> => ({
 
       const sent = real.output.sent.slice(before);
 
-      model.misses = op.failing ? Math.min(model.misses + 1, 2) : 0;
+      const summaries = sent.filter((entry) => entry.text.startsWith("📡"));
 
-      checkSummaries(
-        model,
-        op,
-        sent.filter((entry) => entry.text.startsWith("📡"))
-      );
+      const counted = op.failing ? Math.min(model.misses + 1, 2) : 0;
 
-      if (op.verdict === "lan-only") {
-        model.since ??= now;
+      const grace =
+        op.verdict === "up" &&
+        model.episode !== undefined &&
+        !model.episode.expired;
+
+      if (op.verdict === "up") {
+        checkSummary(summaries, model.episode, firingBefore);
+
+        model.episode = undefined;
+      } else {
+        expect(summaries).toHaveLength(0);
       }
 
-      const holding =
-        op.verdict === "lan-only" &&
-        model.since !== undefined &&
-        now - model.since < HOLD_MS;
+      const holding = advanceEpisode(model, op);
+
+      const quiet = holding || grace;
+
+      model.misses = op.failing && quiet ? model.misses : counted;
+
+      const failing = firingNow(op, counted, quiet);
 
       const raises = sentKeys(sent, "🚨");
 
-      const clears = sentKeys(sent, "✅");
-
-      for (const key of clears) {
+      for (const key of sentKeys(sent, "✅")) {
         expect(model.fired.has(key)).toBe(true);
 
         model.fired.delete(key);
       }
 
-      checkHold(model, op, real.journal, holding, raises);
+      for (const key of failing) {
+        if (quiet && !firingBefore.has(key)) {
+          expect(raises).not.toContain(key);
+        }
+
+        if (holding && !firingBefore.has(key)) {
+          model.episode?.held.add(key);
+        }
+
+        if (!quiet) {
+          expect(real.journal.alarms[key]?.value).toBe("firing");
+        }
+      }
 
       for (const key of raises) {
         model.fired.add(key);
@@ -418,33 +448,35 @@ const step = (op: OperationValue): AsyncCommand<Model, Real> => ({
   toString: () => JSON.stringify(op),
 });
 
-const runFailing = (
-  verdict: OperationValue["verdict"],
-  minutes: readonly number[]
-) =>
-  Effect.gen(function* ticks() {
+const runTicks = (ticks: readonly (readonly [number, OperationValue])[]) =>
+  Effect.gen(function* ticksRun() {
     const output = recorder();
 
     let journal = emptyJournal;
 
-    for (const at of minutes) {
+    for (const [at, op] of ticks) {
       const now = START + at * MINUTE;
 
       journal = yield* alarmCycle(
         journal,
-        factsOf({ failing: true, minutes: 1, verdict }, now, true),
+        factsOf(op, now, true),
         now,
         settings,
         output.ports
       );
     }
 
-    return { journal, output };
+    return { journal, sent: output.sent.map((entry) => entry.text) };
   });
+
+const tick = (
+  verdict: OperationValue["verdict"],
+  failing: boolean
+): OperationValue => ({ failing, minutes: 1, verdict });
 
 describe("uplink hold", () => {
   it.effect.prop(
-    "lan-only under the hold holds both keys, past it or with the uplink up they raise, and an ended held episode sends exactly one summary",
+    "lan-only under the hold holds keys not already firing, the first up cycle after it is quiet, past the hold they raise with no summary, and an ended held episode sends exactly one summary",
     [
       Schema.Array(Operation).check(
         Schema.isMinLength(8),
@@ -457,87 +489,119 @@ describe("uplink hold", () => {
           undefined,
           () => ({
             model: {
+              episode: undefined,
               fired: new Set<AlarmKeyValue>(),
-              held: new Set<AlarmKeyValue>(),
               misses: 0,
               now: START,
-              since: undefined,
             } satisfies Model,
             real: { journal: emptyJournal, output: recorder() },
           }),
           operations.map(step)
         )
       ),
-    { arbitrary: { runs: 200, seed: 20_261_213 } }
+    { arbitrary: { runs: 300, seed: 20_261_213 } }
   );
 
   it.effect(
-    "a short blip with failed measurements sends nothing during the loss and one summary after it",
+    "a blip whose first up cycle still times out sends only the summary, timed to the last lan-only reading",
     () =>
       Effect.gen(function* blip() {
-        const output = recorder();
+        const { journal, sent } = yield* runTicks([
+          [1, tick("up", false)],
+          [2, tick("lan-only", true)],
+          [3, tick("lan-only", true)],
+          [4, tick("lan-only", true)],
+          [5, tick("unknown", false)],
+          [6, tick("up", true)],
+          [7, tick("up", false)],
+          [8, tick("up", false)],
+        ]);
 
-        let journal = emptyJournal;
+        expect(sent).toHaveLength(1);
 
-        const ticks: readonly OperationValue[] = [
-          { failing: false, minutes: 1, verdict: "up" },
-          { failing: true, minutes: 1, verdict: "lan-only" },
-          { failing: true, minutes: 1, verdict: "lan-only" },
-          { failing: true, minutes: 1, verdict: "lan-only" },
-          { failing: false, minutes: 1, verdict: "up" },
-          { failing: false, minutes: 1, verdict: "up" },
-        ];
+        expect(sent[0]).toContain("digest.fail");
 
-        let now = START;
+        expect(sent[0]).toContain("backup.restore-drill");
 
-        for (const op of ticks) {
-          now += op.minutes * MINUTE;
+        expect(sent[0]).toContain(
+          `from ${iso(START + 2 * MINUTE)} to ${iso(START + 4 * MINUTE)} (120 seconds)`
+        );
 
-          journal = yield* alarmCycle(
-            journal,
-            factsOf(op, now, true),
-            now,
-            settings,
-            output.ports
-          );
-        }
+        expect(journal.sources.uplinkLoss).toBeUndefined();
 
-        expect(output.sent).toHaveLength(1);
+        expect(journal.sources.measurementMisses).toBeUndefined();
+      })
+  );
 
-        expect(output.sent[0]?.text).toContain("digest.fail");
+  it.effect(
+    "lan-only past the hold raises both keys and sends no summary when it ends",
+    () =>
+      Effect.gen(function* longOutage() {
+        const within = yield* runTicks(
+          [0, 1, 14].map((at) => [at, tick("lan-only", true)] as const)
+        );
 
-        expect(output.sent[0]?.text).toContain("backup.restore-drill");
+        expect(within.sent).toEqual([]);
 
-        expect(output.sent[0]?.text).toContain("(180 seconds)");
+        const { journal, sent } = yield* runTicks([
+          ...Array.from(
+            { length: 21 },
+            (_, at) => [at, tick("lan-only", true)] as const
+          ),
+          [21, tick("up", false)],
+        ]);
+
+        expect(sent.map(label)).toEqual([
+          "fire backup.restore-drill",
+          "fire digest.fail",
+          "clear digest.fail",
+          "clear backup.restore-drill",
+        ]);
 
         expect(journal.sources.uplinkLoss).toBeUndefined();
       })
   );
 
   it.effect(
-    "lan-only past the hold raises both keys, and a dead gateway never holds",
+    "an alert already firing when the loss starts stays firing, raises once and clears once",
     () =>
-      Effect.gen(function* longOutage() {
-        const within = yield* runFailing("lan-only", [0, 1, 14]);
+      Effect.gen(function* alreadyFiring() {
+        const { sent } = yield* runTicks([
+          [1, tick("up", true)],
+          [2, tick("lan-only", true)],
+          [3, tick("lan-only", true)],
+          [4, tick("up", false)],
+        ]);
 
-        expect(within.output.sent).toEqual([]);
+        expect(sent).toHaveLength(3);
 
-        const past = yield* runFailing("lan-only", [0, 1, 14, 15]);
+        expect(
+          sent.filter((text) => text.startsWith("🚨 backup.restore-drill "))
+        ).toHaveLength(1);
 
-        expect(past.journal.alarms["digest.fail"]?.value).toBe("firing");
+        expect(
+          sent.filter((text) => text.startsWith("✅ backup.restore-drill "))
+        ).toHaveLength(1);
 
-        expect(past.journal.alarms["backup.restore-drill"]?.value).toBe(
-          "firing"
-        );
+        const summary = sent.find((text) => text.startsWith("📡"));
 
-        const gatewayDown = yield* runFailing("unknown", [0, 1]);
+        expect(summary).toContain("digest.fail");
 
-        expect(gatewayDown.journal.alarms["digest.fail"]?.value).toBe("firing");
-
-        expect(gatewayDown.journal.alarms["backup.restore-drill"]?.value).toBe(
-          "firing"
-        );
+        expect(summary).not.toContain("backup.restore-drill");
       })
+  );
+
+  it.effect("a dead gateway never holds", () =>
+    Effect.gen(function* gatewayDown() {
+      const { journal } = yield* runTicks([
+        [0, tick("unknown", true)],
+        [1, tick("unknown", true)],
+      ]);
+
+      expect(journal.alarms["digest.fail"]?.value).toBe("firing");
+
+      expect(journal.alarms["backup.restore-drill"]?.value).toBe("firing");
+    })
   );
 
   it.effect.prop(

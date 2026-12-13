@@ -40,7 +40,12 @@ import {
   restoreDrillReading,
 } from "./alarm-restore-drill.ts";
 import { mailReadings, rememberMailTargets } from "./alarm-stranded.ts";
-import { UplinkFact, UplinkLoss, holdUplink } from "./alarm-uplink.ts";
+import {
+  UplinkFact,
+  UplinkLoss,
+  holdUplink,
+  uplinkHolds,
+} from "./alarm-uplink.ts";
 import { WakeSighting, WakeTarget } from "./alarm-wakes.ts";
 import { Sha, ShipReceipt } from "./ship-config.ts";
 import { sanitizeCandidateStderr } from "./ship-diagnostics.ts";
@@ -832,10 +837,61 @@ const trackStopMemory = (
   return preStopHistory.length === 0 ? undefined : { preStopHistory };
 };
 
+const freezeMisses = (
+  counted: typeof SourceState.Type,
+  prior: typeof SourceState.Type
+): typeof SourceState.Type => {
+  const { measurementMisses: _counted, ...rest } = counted;
+
+  return prior.measurementMisses === undefined
+    ? rest
+    : { ...rest, measurementMisses: prior.measurementMisses };
+};
+
+const settleUplink = (
+  prior: typeof SourceState.Type,
+  facts: typeof AlarmFacts.Type,
+  sources: typeof SourceState.Type,
+  observed: typeof Readings.Type,
+  raised: readonly string[],
+  now: number
+) => {
+  const frozen =
+    facts.measurementFailed && uplinkHolds(prior.uplinkLoss, facts.uplink, now);
+
+  const digest = observed["digest.fail"];
+
+  const uplink = holdUplink(
+    prior.uplinkLoss,
+    facts.uplink,
+    {
+      "backup.restore-drill": observed["backup.restore-drill"],
+      "digest.fail":
+        frozen && digest.status !== "firing" && !raised.includes("digest.fail")
+          ? firing("warn", digestEvidence(facts))
+          : digest,
+    },
+    raised,
+    now
+  );
+
+  const settled = frozen ? freezeMisses(sources, prior) : sources;
+
+  return {
+    ended: uplink.ended,
+    readings: { ...observed, ...uplink.readings },
+    tracked:
+      uplink.loss === undefined
+        ? settled
+        : { ...settled, uplinkLoss: uplink.loss },
+  };
+};
+
 export const observeAlarms = (
   prior: typeof SourceState.Type,
   facts: typeof AlarmFacts.Type,
-  now: number
+  now: number,
+  raised: readonly string[] = []
 ) => {
   const clientHolds = trackClientHolds(prior.clientHolds, facts.clientVersions);
 
@@ -873,24 +929,14 @@ export const observeAlarms = (
     ...mailReadings(facts.wakes, now),
   };
 
-  const uplink = holdUplink(
-    prior.uplinkLoss,
-    facts.uplink,
-    {
-      "backup.restore-drill": observed["backup.restore-drill"],
-      "digest.fail": observed["digest.fail"],
-    },
+  const { ended, readings, tracked } = settleUplink(
+    prior,
+    facts,
+    sources,
+    observed,
+    raised,
     now
   );
-
-  const readings = { ...observed, ...uplink.readings };
-
-  const { ended } = uplink;
-
-  const tracked =
-    uplink.loss === undefined
-      ? sources
-      : { ...sources, uplinkLoss: uplink.loss };
 
   const cover = backupCover(facts.backup ?? null);
 

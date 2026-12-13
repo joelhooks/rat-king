@@ -607,6 +607,11 @@ const noticeUplinkEpisode = (
   };
 };
 
+export const firingKeys = (journal: AlarmJournalValue) =>
+  Object.entries(journal.alarms)
+    .filter(([, state]) => state.value === "firing")
+    .map(([key]) => key);
+
 export const alarmCycle = Effect.fn("Alarm.cycle")(function* alarmCycle<R>(
   start: AlarmJournalValue,
   facts: typeof AlarmFacts.Type,
@@ -615,7 +620,14 @@ export const alarmCycle = Effect.fn("Alarm.cycle")(function* alarmCycle<R>(
   ports: AlarmPorts<R>
 ) {
   const prior = retireStrandedMail(retireWakeAlarm(start), facts, now);
-  const observation = observeAlarms(prior.sources, facts, now);
+
+  const observation = observeAlarms(
+    prior.sources,
+    facts,
+    now,
+    firingKeys(prior)
+  );
+
   const sendPage = settings.page === undefined ? undefined : ports.page;
 
   let current: AlarmJournalValue = {
