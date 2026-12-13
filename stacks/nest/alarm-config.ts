@@ -2,6 +2,7 @@ import { Schema } from "effect";
 
 import { SecretName } from "../../packages/alchemy-nest/src/secret-source.ts";
 import { AgentName } from "../../packages/ratking-client/src/name.ts";
+import { UplinkHoldSettings } from "./alarm-uplink.ts";
 
 export const ISSUER_FAILURE_CHECKS = 3;
 
@@ -233,6 +234,7 @@ const AlarmCommon = Schema.Struct({
   ),
   sources: Schema.optionalKey(AlarmSourceSwitches),
   turnRecords: Schema.optionalKey(Schema.Boolean),
+  uplinkHold: Schema.optionalKey(UplinkHoldSettings),
   wakeOnMail: Schema.optionalKey(
     Schema.Array(
       Schema.Struct({ name: AgentName, waker: Schema.optionalKey(AgentName) })

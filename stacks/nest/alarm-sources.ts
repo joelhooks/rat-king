@@ -40,6 +40,7 @@ import {
   restoreDrillReading,
 } from "./alarm-restore-drill.ts";
 import { mailReadings, rememberMailTargets } from "./alarm-stranded.ts";
+import { UplinkFact, UplinkLoss, holdUplink } from "./alarm-uplink.ts";
 import { WakeSighting, WakeTarget } from "./alarm-wakes.ts";
 import { Sha, ShipReceipt } from "./ship-config.ts";
 import { sanitizeCandidateStderr } from "./ship-diagnostics.ts";
@@ -189,6 +190,7 @@ export const AlarmFacts = Schema.Struct({
   ),
   slots: Schema.NullOr(Schema.Struct({ free: Count, max: Count })),
   stopMemory: Schema.optionalKey(Schema.NullOr(StopMemory)),
+  uplink: Schema.optionalKey(UplinkFact),
   wakes: Schema.optionalKey(Schema.NullOr(Schema.Array(WakeSighting))),
   windows: Schema.optionalKey(Schema.Array(WindowReceipt)),
 });
@@ -216,6 +218,7 @@ export const SourceState = Schema.Struct({
   measurementMisses: Schema.optionalKey(Count),
   preStopHistory: Schema.optionalKey(StopMemoryHistory),
   unexplained: Schema.Array(Schema.Finite),
+  uplinkLoss: Schema.optionalKey(UplinkLoss),
   wakeTargets: Schema.optionalKey(Schema.Array(WakeTarget)),
 });
 
@@ -845,7 +848,7 @@ export const observeAlarms = (
 
   const disabled = facts.alarmSources;
 
-  const readings: typeof Readings.Type = {
+  const observed: typeof Readings.Type = {
     "backup.restore-drill": restoreDrillReading(facts.restoreDrill, now),
     "backup.sessions-index": sessionsBackupReading(facts.sessionsBackup, now),
     "cache.rewrites": cacheReading(facts, now),
@@ -870,8 +873,28 @@ export const observeAlarms = (
     ...mailReadings(facts.wakes, now),
   };
 
+  const uplink = holdUplink(
+    prior.uplinkLoss,
+    facts.uplink,
+    {
+      "backup.restore-drill": observed["backup.restore-drill"],
+      "digest.fail": observed["digest.fail"],
+    },
+    now
+  );
+
+  const readings = { ...observed, ...uplink.readings };
+
+  const { ended } = uplink;
+
+  const tracked =
+    uplink.loss === undefined
+      ? sources
+      : { ...sources, uplinkLoss: uplink.loss };
+
   const cover = backupCover(facts.backup ?? null);
-  const digest = readings["digest.fail"];
+
+  const digest = observed["digest.fail"];
 
   const measurementMaintenance =
     facts.measurementFailed &&
@@ -884,8 +907,8 @@ export const observeAlarms = (
     measurementMaintenance === null &&
     prior.measurementMaintenance === undefined
   ) {
-    return { readings, sources };
+    return { ended, readings, sources: tracked };
   }
 
-  return { readings, sources: { ...sources, measurementMaintenance } };
+  return { ended, readings, sources: { ...tracked, measurementMaintenance } };
 };
