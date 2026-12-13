@@ -69,8 +69,17 @@ class CommsCollectorTest(unittest.TestCase):
             for only_quarantine in (False, True):
                 with self.subTest(only_quarantine=only_quarantine):
                     result = collect(root, onlyQuarantine=only_quarantine)
-                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.returncode, 4)
                     self.assertIn("Missing quarantine directory", result.stderr)
+
+    def test_missing_receipts_exits_with_its_own_code(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "quarantine").mkdir()
+            result = collect(root)
+            self.assertEqual(result.returncode, 3)
+            self.assertEqual(result.stdout, "")
+            self.assertEqual(result.stderr, "Missing receipts file\n")
 
 
 if __name__ == "__main__":

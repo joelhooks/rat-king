@@ -75,6 +75,37 @@ export const countFrames = <E, R>(
     return { fallbacks, lost, quarantined, sent } satisfies CountsValue;
   });
 
+const unavailable = (detail: string) =>
+  `Comms counts unavailable: ${detail}; no zero-count fallback` as const;
+
+export const commsFailureReasons = {
+  exit: unavailable("collector exited non-zero"),
+  parse: unavailable("collector output unreadable"),
+  quarantineMissing: unavailable("quarantine directory missing"),
+  receiptsMissing: unavailable("receipts file missing"),
+  ssh: unavailable("ssh to the remote failed"),
+  start: unavailable("collector could not run"),
+  timeout: unavailable("collector timed out"),
+} as const;
+
+const commsFailure = (kind: keyof typeof commsFailureReasons) =>
+  new FleetError({ reason: commsFailureReasons[kind] });
+
+const exitFailure = (code: number, remote: boolean) =>
+  Match.value(code).pipe(
+    Match.when(3, () => commsFailure("receiptsMissing")),
+    Match.when(4, () => commsFailure("quarantineMissing")),
+    Match.when(255, () => commsFailure(remote ? "ssh" : "exit")),
+    Match.orElse(() => commsFailure("exit"))
+  );
+
+const collectorFailure = (error: { readonly _tag: string }) =>
+  Match.value(error._tag).pipe(
+    Match.when("SchemaError", () => commsFailure("parse")),
+    Match.when("PlatformError", () => commsFailure("start")),
+    Match.orElse(() => commsFailure("exit"))
+  );
+
 export const collectComms = Effect.fn("Nest.collectComms")(
   function* collectComms(
     paths:
@@ -141,9 +172,7 @@ export const collectComms = Effect.fn("Nest.collectComms")(
     );
 
     if (code !== 0) {
-      return yield* new FleetError({
-        reason: "Comms collector failed; no zero-count fallback",
-      });
+      return yield* exitFailure(code, remote);
     }
 
     return counts;
@@ -151,13 +180,12 @@ export const collectComms = Effect.fn("Nest.collectComms")(
   Effect.scoped,
   (effect) =>
     effect.pipe(
+      Effect.mapError((failure) =>
+        Schema.is(FleetError)(failure) ? failure : collectorFailure(failure)
+      ),
       Effect.timeoutOrElse({
         duration: "90 seconds",
-        orElse: () =>
-          Effect.fail(new FleetError({ reason: "Comms collector timed out" })),
-      }),
-      Effect.mapError(
-        () => new FleetError({ reason: "Comms counts unavailable" })
-      )
+        orElse: () => Effect.fail(commsFailure("timeout")),
+      })
     )
 );

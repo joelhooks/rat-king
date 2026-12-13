@@ -31,7 +31,7 @@ import {
   frontDeskReviewReason,
   withFrontDeskJournal,
 } from "./front-desk-journal.ts";
-import { prepareScript } from "./send.ts";
+import { prepareScript, refused as refusedVerdict } from "./send.ts";
 import { FleetError } from "./stage-config.ts";
 
 const Payload = Schema.Struct({
@@ -89,13 +89,21 @@ const prepareDelivery = Effect.fn("Nest.prepareFrontDeskDelivery")(
     const prepared = yield* prepareScript({ as, cc: [cc], to });
     const [, copy] = prepared.targets;
 
+    if (copy === undefined) {
+      return yield* refused();
+    }
+
     if (
-      copy === undefined ||
       !prepared.targets.every(({ did, document }) =>
         document.keyAgreement.includes(`${did}#encryption`)
       )
     ) {
-      return yield* refused();
+      return yield* Effect.fail(
+        refusedVerdict(
+          "NoAgreementKey",
+          "Encrypted send requires a recipient agreement key"
+        )
+      );
     }
 
     return { ...prepared, copy };
@@ -211,8 +219,55 @@ export const sendFrontDesk = Effect.fn("Nest.frontDeskSend")(
   }
 );
 
+export const frontDeskFailureReasons = {
+  config: "Front desk config var missing",
+  lookup: "Front desk recipient lookup failed",
+  noEncryptionKey: "Front desk recipient lacks an encryption key",
+  noIdentity: "Front desk signer has no identity",
+  timeout: "Front desk timed out",
+  unknownRecipient: "Front desk recipient unknown",
+} as const;
+
+const tagReasons = new Map<string, string>([
+  ["ConfigError", frontDeskFailureReasons.config],
+  ["NotConfigured", frontDeskFailureReasons.config],
+  ["TimeoutError", frontDeskFailureReasons.timeout],
+  ["Uncertain", frontDeskFailureReasons.lookup],
+]);
+
+const refusalReasons = new Map<string, string>([
+  ["NoAgreementKey", frontDeskFailureReasons.noEncryptionKey],
+  ["NoIdentity", frontDeskFailureReasons.noIdentity],
+  ["UnknownName", frontDeskFailureReasons.unknownRecipient],
+]);
+
+const errorTag = (tag: string) =>
+  /^[A-Z][A-Za-z]{0,39}$/u.test(tag) ? tag : "Unknown";
+
+const Refusal = Schema.Struct({
+  _tag: Schema.Literal("Refused"),
+  code: Schema.String,
+});
+
+const isRefusal = Schema.is(Refusal);
+
+const isPublic = Schema.is(FleetError);
+
+const failureReason = (error: { readonly _tag: string }) => {
+  const named = isRefusal(error)
+    ? refusalReasons.get(error.code)
+    : tagReasons.get(error._tag);
+
+  return named ?? refused().reason;
+};
+
+const reportFailure = (error: { readonly _tag: string }) =>
+  isPublic(error)
+    ? Effect.void
+    : Console.error(`${failureReason(error)} (${errorTag(error._tag)})`);
+
 const publicError = (error: { readonly _tag: string }) =>
-  Schema.is(FleetError)(error) ? error : refused();
+  isPublic(error) ? error : new FleetError({ reason: failureReason(error) });
 
 export const frontDeskServiceHealth = Effect.gen(
   function* readFrontDeskHealth() {
@@ -227,7 +282,11 @@ export const frontDeskServiceHealth = Effect.gen(
       JSON.stringify({ ...result, service: "front-desk" })
     );
   }
-).pipe(Effect.timeout("5 seconds"), Effect.mapError(publicError));
+).pipe(
+  Effect.timeout("5 seconds"),
+  Effect.tapError(reportFailure),
+  Effect.mapError(publicError)
+);
 
 export const frontDeskCommand = (argv: readonly string[]) =>
   Effect.gen(function* relay() {
@@ -256,5 +315,6 @@ export const frontDeskCommand = (argv: readonly string[]) =>
   }).pipe(
     Effect.provide(Logger.layer([])),
     Effect.timeout("12 seconds"),
+    Effect.tapError(reportFailure),
     Effect.mapError(publicError)
   );

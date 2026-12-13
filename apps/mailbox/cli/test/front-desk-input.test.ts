@@ -1,12 +1,21 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { ConfigProvider, Effect, Fiber, Schema, Stdio, Stream } from "effect";
+import {
+  ConfigProvider,
+  Console,
+  Effect,
+  Fiber,
+  Schema,
+  Stdio,
+  Stream,
+} from "effect";
 import { HttpClient } from "effect/http";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
 import {
   frontDeskCommand,
+  frontDeskFailureReasons,
   readFrontDeskInput,
 } from "../../../../stacks/nest/front-desk-command.ts";
 
@@ -40,6 +49,8 @@ it.effect.prop(
 
 it.effect("front desk times out a stalled stdin without a delivery", () =>
   Effect.gen(function* verify() {
+    const stderr: string[] = [];
+
     const child = yield* frontDeskCommand(["--stdin"]).pipe(
       Effect.provide([
         ConfigProvider.layer(
@@ -51,6 +62,12 @@ it.effect("front desk times out a stalled stdin without a delivery", () =>
         HttpClient.HttpClient,
         HttpClient.make(() => Effect.die("Unexpected delivery"))
       ),
+      Effect.provideService(Console.Console, {
+        ...console,
+        error: (line: string) => {
+          stderr.push(line);
+        },
+      }),
       Effect.flip,
       Effect.forkScoped
     );
@@ -58,7 +75,8 @@ it.effect("front desk times out a stalled stdin without a delivery", () =>
     yield* TestClock.adjust("12 seconds");
 
     expect((yield* Fiber.join(child)).reason).toBe(
-      "Front desk delivery not confirmed"
+      frontDeskFailureReasons.timeout
     );
+    expect(stderr).toEqual(["Front desk timed out (TimeoutError)"]);
   }).pipe(Effect.provide(NodeServices.layer))
 );

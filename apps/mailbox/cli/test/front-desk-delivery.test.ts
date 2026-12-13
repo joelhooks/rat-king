@@ -22,7 +22,10 @@ import {
   document,
   identity,
 } from "../../../../packages/mailbox-client/test/identity.ts";
-import { frontDeskCommand } from "../../../../stacks/nest/front-desk-command.ts";
+import {
+  frontDeskCommand,
+  frontDeskFailureReasons,
+} from "../../../../stacks/nest/front-desk-command.ts";
 import {
   frontDeskJournalHealth,
   frontDeskReviewReason,
@@ -70,17 +73,21 @@ const seed = Effect.gen(function* seed() {
     })
   );
 
+  const env = {
+    CREDENTIALS_DIRECTORY: dir,
+    RATKING_CONFIG: piConfig,
+    RAT_KING_FRONT_DESK_CC: "copy",
+    RAT_KING_FRONT_DESK_SIGNER: signer,
+    RAT_KING_FRONT_DESK_TO: "primary",
+    RAT_KING_SECRET_SOURCE: "systemd",
+  };
+
   return {
     dir,
+    env,
+    peerPath,
     peers,
-    provider: ConfigProvider.fromUnknown({
-      CREDENTIALS_DIRECTORY: dir,
-      RATKING_CONFIG: piConfig,
-      RAT_KING_FRONT_DESK_CC: "copy",
-      RAT_KING_FRONT_DESK_SIGNER: signer,
-      RAT_KING_FRONT_DESK_TO: "primary",
-      RAT_KING_SECRET_SOURCE: "systemd",
-    }),
+    provider: ConfigProvider.fromUnknown(env),
   };
 });
 
@@ -336,4 +343,140 @@ it.live(
 
       return yield* Effect.void;
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+const lookupStatus = (status: number) =>
+  HttpClient.make((request) =>
+    Effect.succeed(
+      HttpClientResponse.fromWeb(
+        request,
+        Response.json({ error: "Fixture" }, { status })
+      )
+    )
+  );
+
+const namedFailures = [
+  {
+    env: { RAT_KING_FRONT_DESK_SIGNER: "absent-signer" },
+    reason: frontDeskFailureReasons.noIdentity,
+    tag: "Refused",
+  },
+  {
+    env: { RAT_KING_FRONT_DESK_TO: "stranger" },
+    reason: frontDeskFailureReasons.unknownRecipient,
+    status: 404,
+    tag: "Refused",
+  },
+  {
+    env: { RAT_KING_FRONT_DESK_TO: "stranger" },
+    reason: frontDeskFailureReasons.lookup,
+    status: 503,
+    tag: "Uncertain",
+  },
+  {
+    drop: "RAT_KING_FRONT_DESK_CC",
+    env: {},
+    reason: frontDeskFailureReasons.config,
+    tag: "ConfigError",
+  },
+  {
+    drop: "RATKING_CONFIG",
+    env: {},
+    reason: frontDeskFailureReasons.config,
+    tag: "NotConfigured",
+  },
+  {
+    env: {},
+    reason: frontDeskFailureReasons.noEncryptionKey,
+    stripCopyKey: true,
+    tag: "Refused",
+  },
+] as const;
+
+it.live(
+  "front desk names each delivery failure with a fixed reason and the inner tag, and leaks no value",
+  () =>
+    Effect.all(
+      namedFailures.map((failure) =>
+        Effect.gen(function* check() {
+          const { env, peerPath, peers } = yield* seed;
+          const fs = yield* FileSystem.FileSystem;
+          const stderr: string[] = [];
+          const stdout: string[] = [];
+
+          if ("stripCopyKey" in failure) {
+            yield* fs.writeFileString(
+              peerPath,
+              JSON.stringify(
+                peers.map((peer) =>
+                  peer.id === copyDid ? { ...peer, keyAgreement: [] } : peer
+                )
+              )
+            );
+          }
+
+          const values = Object.fromEntries(
+            Object.entries({
+              ...env,
+              ...failure.env,
+            }).filter(([key]) => !("drop" in failure) || key !== failure.drop)
+          );
+
+          const error = yield* frontDeskCommand(["--stdin"]).pipe(
+            Effect.provide([
+              ConfigProvider.layer(ConfigProvider.fromUnknown(values)),
+              Stdio.layerTest({
+                stdin: Stream.succeed(
+                  new TextEncoder().encode(
+                    JSON.stringify({
+                      body: "private fixture",
+                      id: "named",
+                      quiet: false,
+                      summary: "secret summary",
+                    })
+                  )
+                ),
+              }),
+            ]),
+            Effect.provideService(
+              HttpClient.HttpClient,
+              "status" in failure
+                ? lookupStatus(failure.status)
+                : HttpClient.make(() => Effect.die("Unexpected request"))
+            ),
+            Effect.provideService(Console.Console, {
+              ...console,
+              error: (line: string) => {
+                stderr.push(line);
+              },
+              log: (line: string) => {
+                stdout.push(line);
+              },
+            }),
+            Effect.flip
+          );
+
+          expect({ reason: error.reason, stderr, stdout }).toEqual({
+            reason: failure.reason,
+            stderr: [`${failure.reason} (${failure.tag})`],
+            stdout: [],
+          });
+
+          const leaked = [
+            "absent-signer",
+            signer,
+            "stranger",
+            primaryDid,
+            copyDid,
+            senderDid,
+            "private fixture",
+            "secret summary",
+          ].filter((value) =>
+            [...stderr, error.reason].join("\n").includes(value)
+          );
+
+          expect(leaked).toEqual([]);
+        }).pipe(Effect.scoped)
+      )
+    ).pipe(Effect.provide(NodeServices.layer))
 );
