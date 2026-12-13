@@ -340,12 +340,17 @@ it.effect.prop(
     }).pipe(captureConsole(), Effect.scoped)
 );
 
+const logLine = (event: string, reason?: string) =>
+  JSON.stringify({ action: event, name: desk, reason, source: "desk_wake" });
+
 it.effect.prop(
   "unavailable desk health persists unknown evidence and never replays pending mail",
   [serial, Schema.Boolean],
   ([message, partial]) =>
     Effect.gen(function* test() {
       const { ports } = recorder();
+
+      const logs: string[] = [];
 
       const pending = {
         [idOf(message)]: {
@@ -376,17 +381,23 @@ it.effect.prop(
             send: () => Effect.die("unread desk must not send"),
           },
         }
-      );
+      ).pipe(captureConsole(logs));
 
       const encoded = yield* Schema.encodeEffect(JournalJson)(journal);
+
       const reloaded = yield* Schema.decodeEffect(JournalJson)(encoded);
 
+      const reason = "Desk wake nameHealth read unavailable";
+
       expect(deskWakeReadings(reloaded, optedIn)[key]).toEqual({
-        evidence: "Desk wake nameHealth read unavailable",
+        evidence: reason,
         status: "unknown",
       });
+
+      expect(logs).toEqual([logLine("read_unavailable", reason)]);
+
       expect(reloaded.wakeOnMail?.pending).toEqual(pending);
-    }).pipe(captureConsole())
+    })
 );
 
 const actions = [
@@ -395,9 +406,6 @@ const actions = [
   "sent",
   "read_unavailable",
 ] as const;
-
-const logLine = (event: string, reason?: string) =>
-  JSON.stringify({ action: event, name: desk, reason, source: "desk_wake" });
 
 it.effect.prop(
   "logs each desk wake action with a safe reason and no record fields",

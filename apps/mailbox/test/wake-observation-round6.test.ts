@@ -1,7 +1,7 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import type * as NameHealth from "@rat-king/lexicon/mailbox.nameHealth";
-import { DateTime, Effect, FileSystem, Schema } from "effect";
+import { Console, DateTime, Effect, FileSystem, Schema } from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
@@ -12,6 +12,7 @@ import {
 } from "../../../packages/mailbox-client/test/identity.ts";
 import { LaunchdAlarmSettings } from "../../../stacks/nest/alarm-config.ts";
 import type { AlarmSettingsValue } from "../../../stacks/nest/alarm-config.ts";
+import { collectDeskWake } from "../../../stacks/nest/alarm-desk-wake.ts";
 import {
   collectDeskWakeHealth,
   collectWakeHealth,
@@ -476,20 +477,60 @@ it.effect.prop(
 );
 
 it.effect.prop(
-  "an explicitly opted-in but unresolved desk remains an unknown row without an HTTP request",
+  "an opted-in desk missing from the directory names the lookup failure without an HTTP request",
   cases,
   ([base, alarm, ship, n]) =>
     Effect.gen(function* unresolvedDesk() {
       const { config, observe, seen } = yield* fixture(base, alarm, ship, n);
+
       const name = `missing-${n}`;
-      expect(
-        yield* observe(
-          collectDeskWakeHealth({
-            ...config,
-            alarm: { ...config.alarm, wakeOnMail: [{ name }] },
-          })
-        )
-      ).toEqual([{ health: null, name }]);
+
+      const desks = [{ name }];
+
+      const logs: string[] = [];
+
+      const reason = "Desk wake name not in the alarm directory";
+
+      const sightings = yield* observe(
+        collectDeskWakeHealth({
+          ...config,
+          alarm: { ...config.alarm, wakeOnMail: desks },
+        })
+      );
+
+      const state = yield* collectDeskWake(
+        desks,
+        sightings,
+        undefined,
+        0,
+        {
+          prepare: () => Effect.die("An unresolved desk must not wake"),
+          send: () => Effect.die("An unresolved desk must not wake"),
+        },
+        () => Effect.void
+      ).pipe(
+        Effect.provideService(Console.Console, {
+          ...console,
+          log: (line: string) => {
+            logs.push(line);
+          },
+        })
+      );
+
+      expect(state.readings[`mail.wake/${name}`]).toEqual({
+        evidence: reason,
+        status: "unknown",
+      });
+
+      expect(logs).toEqual([
+        JSON.stringify({
+          action: "read_unavailable",
+          name,
+          reason,
+          source: "desk_wake",
+        }),
+      ]);
+
       expect(seen).toEqual([]);
     }),
   options

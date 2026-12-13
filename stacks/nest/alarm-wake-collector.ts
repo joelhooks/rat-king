@@ -1,5 +1,6 @@
 import { Clock, Effect } from "effect";
 
+import type { DeskWakeSighting } from "./alarm-desk-wake.ts";
 import { prepareAlarmMail } from "./alarm-mail.ts";
 import { needsTurnHealth } from "./alarm-stranded.ts";
 import { mergeWakeTargets } from "./alarm-wakes.ts";
@@ -120,7 +121,11 @@ export const collectDeskWakeHealth = Effect.fn("Alarm.collectDeskWakeHealth")(
         const target = targets.find((candidate) => candidate.name === name);
 
         return target === undefined
-          ? Effect.succeed({ health: null, name })
+          ? Effect.succeed<DeskWakeSighting>({
+              health: null,
+              name,
+              unavailable: "directory",
+            })
           : client.health(target.did, name).pipe(
               Effect.timeout("8 seconds"),
               Effect.orElseSucceed(() => null),
