@@ -959,7 +959,6 @@ const settleUplink = (
       : sources;
 
   return {
-    ended: uplink.ended,
     readings: { ...observed, ...uplink.readings },
     tracked:
       uplink.loss === undefined
@@ -1016,7 +1015,7 @@ export const observeAlarms = (
     ...mailReadings(facts.wakes, now),
   };
 
-  const { ended, readings, tracked } = settleUplink(
+  const { readings, tracked } = settleUplink(
     prior,
     facts,
     sources,
@@ -1040,8 +1039,8 @@ export const observeAlarms = (
     measurementMaintenance === null &&
     prior.measurementMaintenance === undefined
   ) {
-    return { ended, readings, sources: tracked };
+    return { readings, sources: tracked };
   }
 
-  return { ended, readings, sources: { ...tracked, measurementMaintenance } };
+  return { readings, sources: { ...tracked, measurementMaintenance } };
 };
