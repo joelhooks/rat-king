@@ -14,6 +14,7 @@ import {
   FileSystem,
   Layer,
   Option,
+  Predicate,
   Result,
   Schema,
 } from "effect";
@@ -923,4 +924,186 @@ it.live.prop(
       ).toEqual([]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 3 }, timeout: 120_000 }
+);
+
+const Settled = Schema.Literals(["accepted", "delivered", "acked", "expired"]);
+
+const PATHS = {
+  accepted: [],
+  acked: ["queued", "delivered", "acked"],
+  delivered: ["queued", "delivered"],
+  expired: ["expired"],
+} as const;
+
+const StatedDocument = Schema.fromJsonString(
+  Schema.Struct({
+    held: Schema.optionalKey(
+      Schema.Array(Schema.Struct({ id: Schema.String }))
+    ),
+    messages: Schema.optionalKey(
+      Schema.Array(Schema.Struct({ id: Schema.String, state: Schema.String }))
+    ),
+    ok: Schema.Boolean,
+  })
+);
+
+it.live.prop(
+  "inbox folds later receipt events over each message event's accepted snapshot: peek lists only unsettled mail at its current state, --all shows settled state, and --hold drains exactly the unsettled mail",
+  [Schema.Array(Settled).check(Schema.isMaxLength(4))],
+  ([finals]) =>
+    Effect.gen(function* foldProof() {
+      const fs = yield* FileSystem.FileSystem;
+      const who = yield* people;
+
+      const mails = yield* Effect.forEach(
+        finals.map((final, index) => ({ final, index })),
+        ({ final, index }) =>
+          mail(who, index + 1, "accepted", {
+            body: `message ${index}`,
+            cc: [],
+            thread: `thread-${index}`,
+          }).pipe(Effect.map((entry) => ({ entry, final })))
+      );
+
+      const receipts = mails.flatMap(({ entry, final }) =>
+        PATHS[final].map((state) => ({ entry, state }))
+      );
+
+      const events = [
+        ...mails.map(({ entry }) => entry.event),
+        ...receipts.map(({ entry, state }, index) => ({
+          $type: "sh.mschf.ratking.defs#receiptEvent" as const,
+          receipt: {
+            ...entry.event.receipt,
+            seq: mails.length + index + 1,
+            state,
+          },
+          seq: mails.length + index + 1,
+        })),
+      ];
+
+      const settled = new Map(
+        mails.flatMap(({ entry, final }) =>
+          final === "acked" || final === "expired"
+            ? [[entry.event.receipt.message.messageId, final] as const]
+            : []
+        )
+      );
+
+      const unsettledIds = mails
+        .filter(({ final }) => final === "accepted" || final === "delivered")
+        .map(({ entry }) => entry.event.receipt.message.messageId);
+
+      const run = (args: readonly string[]) =>
+        Effect.gen(function* runOnce() {
+          const state = yield* fs.makeTempDirectoryScoped();
+
+          const fake = fakeMailbox(mails.map(({ entry }) => entry));
+
+          const http = HttpClient.make((request) => {
+            const url = new URL(request.url);
+
+            if (url.pathname.endsWith(".list")) {
+              const after = Number(url.searchParams.get("afterSeq") ?? 0);
+
+              return Schema.decodeUnknownEffect(Schema.toType(List.Output))({
+                events: events.filter((event) => event.seq > after),
+                throughSeq: events.length,
+              }).pipe(
+                Effect.flatMap(Schema.encodeEffect(List.Output)),
+                Effect.map((body) =>
+                  HttpClientResponse.fromWeb(request, Response.json(body))
+                ),
+                Effect.orDie
+              );
+            }
+
+            if (url.pathname.endsWith(".deliver")) {
+              const text = Predicate.isTagged(request.body, "Uint8Array")
+                ? new TextDecoder().decode(request.body.body)
+                : "{}";
+
+              const settledAs = [...settled].find(([id]) => text.includes(id));
+
+              if (settledAs !== undefined) {
+                return Effect.succeed(
+                  HttpClientResponse.fromWeb(
+                    request,
+                    Response.json(
+                      {
+                        error: "InvalidTransition",
+                        message:
+                          settledAs[1] === "expired"
+                            ? "Expired message"
+                            : "Message already settled",
+                      },
+                      { status: 409 }
+                    )
+                  )
+                );
+              }
+            }
+
+            return fake.http.execute(request);
+          });
+
+          const out = captured();
+
+          const wiring = harness(state, http, [], {
+            secrets: seeded(who),
+          }).pipe(Layer.provideMerge(socketLayer));
+
+          yield* Directory.use((directory) =>
+            directory.record("peer", who.peerDocument)
+          ).pipe(Effect.provide(wiring));
+
+          yield* runRatking([
+            "inbox",
+            "--as",
+            "tester",
+            "--json",
+            ...args,
+          ]).pipe(
+            Effect.provideService(Console.Console, out.console),
+            Effect.provideService(Wiring, wiring),
+            Effect.timeout("20 seconds")
+          );
+
+          const document = yield* Schema.decodeUnknownEffect(StatedDocument)(
+            out.stdout.join("\n")
+          );
+
+          expect(document.ok).toBe(true);
+
+          return { document, fake };
+        });
+
+      const peeked = yield* run([]);
+
+      expect(peeked.document.messages?.map(({ id }) => id)).toEqual(
+        unsettledIds
+      );
+
+      const all = yield* run(["--all"]);
+
+      expect(
+        all.document.messages?.map(({ id, state }) => [id, state])
+      ).toEqual(
+        mails.map(({ entry, final }) => [
+          entry.event.receipt.message.messageId,
+          final,
+        ])
+      );
+
+      const held = yield* run(["--hold"]);
+
+      expect(held.document.held?.map(({ id }) => id)).toEqual(unsettledIds);
+
+      if (unsettledIds.length === 0) {
+        expect(
+          held.fake.calls.filter(({ nsid }) => nsid.endsWith(".deliver"))
+        ).toEqual([]);
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 12 }, timeout: 180_000 }
 );
