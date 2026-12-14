@@ -52,12 +52,6 @@ export const UplinkLoss = Schema.Struct({
 
 export type UplinkLossValue = typeof UplinkLoss.Type;
 
-export interface UplinkEpisode {
-  readonly end: number;
-  readonly held: readonly (typeof HeldItem.Type)[];
-  readonly since: number;
-}
-
 export const DEFAULT_GATEWAY_PORT = 53;
 
 export const UPLINK_CONNECT_MS = 2000;
@@ -205,7 +199,6 @@ export type HeldReadings = Readonly<
 >;
 
 export interface UplinkHold {
-  readonly ended: UplinkEpisode | undefined;
   readonly loss: UplinkLossValue | undefined;
   readonly readings: HeldReadings;
 }
@@ -283,7 +276,7 @@ const endLoss = (
   raised: readonly string[]
 ): UplinkHold => {
   if (live === undefined || live.expired) {
-    return { ended: undefined, loss: undefined, readings: {} };
+    return { loss: undefined, readings: {} };
   }
 
   const graced = holdCandidates(
@@ -293,16 +286,7 @@ const endLoss = (
     `uplink:${live.since}`
   );
 
-  const held = live.held.filter((item) => !raised.includes(item.key));
-
-  return {
-    ended:
-      held.length === 0
-        ? undefined
-        : { end: live.last, held, since: live.since },
-    loss: undefined,
-    readings: graced.readings,
-  };
+  return { loss: undefined, readings: graced.readings };
 };
 
 export const holdUplink = (
@@ -313,7 +297,7 @@ export const holdUplink = (
   now: number
 ): UplinkHold => {
   if (fact === undefined) {
-    return { ended: undefined, loss: undefined, readings: {} };
+    return { loss: undefined, readings: {} };
   }
 
   const live = liveLoss(prior, fact, now);
@@ -323,13 +307,13 @@ export const holdUplink = (
   }
 
   if (fact.verdict === "unknown") {
-    return { ended: undefined, loss: live, readings: {} };
+    return { loss: live, readings: {} };
   }
 
   const loss = lanOnlyLoss(live, now);
 
   if (!uplinkHolds(prior, fact, now)) {
-    return { ended: undefined, loss: { ...loss, expired: true }, readings: {} };
+    return { loss: { ...loss, expired: true }, readings: {} };
   }
 
   const hold = holdCandidates(
@@ -340,7 +324,6 @@ export const holdUplink = (
   );
 
   return {
-    ended: undefined,
     loss: {
       ...loss,
       held: [
@@ -353,8 +336,3 @@ export const holdUplink = (
     readings: hold.readings,
   };
 };
-
-export const uplinkSummaryText = (episode: UplinkEpisode) =>
-  `📡 uplink loss ended: the LAN gateway answered but no internet target did from ${DateTime.formatIso(DateTime.makeUnsafe(episode.since))} to ${DateTime.formatIso(DateTime.makeUnsafe(episode.end))} (${Math.max(0, Math.round((episode.end - episode.since) / 1000))} seconds). Held instead of raised: ${episode.held
-    .map((item) => `${item.key} (${item.evidence})`)
-    .join("; ")}. SR 🐀`;

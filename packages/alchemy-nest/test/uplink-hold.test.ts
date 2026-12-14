@@ -26,6 +26,7 @@ import {
 } from "../../../stacks/nest/alarm-uplink.ts";
 import type { UplinkFactValue } from "../../../stacks/nest/alarm-uplink.ts";
 import {
+  AlarmJournal,
   alarmCycle,
   emptyJournal,
   firingKeys,
@@ -708,6 +709,100 @@ describe("uplink hold", () => {
         next.notice !== "fire"
       );
     }
+  );
+
+  it.effect.prop(
+    "a mid-loss journal in the live release's shape decodes, keeps holding, ends quietly, and is written back in a shape that release still reads",
+    [
+      Schema.Int.check(
+        Schema.isBetween({ maximum: HOLD_MINUTES - 3, minimum: 1 })
+      ),
+      Schema.Array(Schema.Literals(UPLINK_HELD_KEYS)),
+    ],
+    ([age, keys]) =>
+      Effect.gen(function* releaseJournal() {
+        const JournalJson = Schema.fromJsonString(AlarmJournal);
+
+        const now = START + age * MINUTE;
+
+        const since = START;
+
+        const held = [...new Set(keys)].map((key) => ({
+          evidence: `fixture ${key}`,
+          key,
+        }));
+
+        const Fields = Schema.Record(Schema.String, Schema.Unknown);
+
+        const empty = yield* Schema.decodeUnknownEffect(Fields)(
+          JSON.parse(yield* Schema.encodeEffect(JournalJson)(emptyJournal))
+        );
+
+        const sources = yield* Schema.decodeUnknownEffect(Fields)(
+          empty.sources
+        );
+
+        const written = JSON.stringify({
+          ...empty,
+          sources: {
+            ...sources,
+            uplinkLoss: { expired: false, held, last: now - MINUTE, since },
+          },
+        });
+
+        const decoded = yield* Schema.decodeEffect(JournalJson)(written);
+
+        expect(decoded.sources.uplinkLoss).toEqual({
+          expired: false,
+          held,
+          last: now - MINUTE,
+          since,
+        });
+
+        const output = recorder();
+
+        const holding = yield* alarmCycle(
+          decoded,
+          factsOf(tick("lan-only", true), now, true),
+          now,
+          settings,
+          output.ports
+        );
+
+        expect(holding.sources.uplinkLoss?.since).toBe(since);
+
+        const rewritten = yield* Schema.decodeUnknownEffect(
+          Schema.Struct({
+            sources: Schema.Struct({
+              uplinkLoss: Schema.Struct({
+                expired: Schema.Boolean,
+                held: Schema.Array(
+                  Schema.Struct({
+                    evidence: Schema.String,
+                    key: Schema.Literals(UPLINK_HELD_KEYS),
+                  })
+                ),
+                last: Schema.Finite,
+                since: Schema.Finite,
+              }),
+            }),
+          })
+        )(JSON.parse(yield* Schema.encodeEffect(JournalJson)(holding)));
+
+        expect(rewritten.sources.uplinkLoss.last).toBe(now);
+
+        const ended = yield* alarmCycle(
+          holding,
+          factsOf(tick("up", false), now + MINUTE, true),
+          now + MINUTE,
+          settings,
+          output.ports
+        );
+
+        expect(output.sent).toEqual([]);
+
+        expect(ended.sources.uplinkLoss).toBeUndefined();
+      })
   );
 
   it.effect("a dead gateway never holds", () =>
