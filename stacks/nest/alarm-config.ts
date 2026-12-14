@@ -2,6 +2,7 @@ import { Schema } from "effect";
 
 import { SecretName } from "../../packages/alchemy-nest/src/secret-source.ts";
 import { AgentName } from "../../packages/ratking-client/src/name.ts";
+import { RelaySettings } from "./alarm-relay.ts";
 import { UplinkHoldSettings } from "./alarm-uplink.ts";
 
 export const ISSUER_FAILURE_CHECKS = 3;
@@ -31,6 +32,7 @@ const FixedAlarmKey = Schema.Literals([
   "backup.sessions-index",
   "recall.flowing-canary",
   "client.drift",
+  "relay.front-desk",
 ]);
 
 const AgentAlarmKey = Schema.Union([
@@ -169,6 +171,7 @@ const AlarmCommon = Schema.Struct({
   cacheHealth: Schema.optionalKey(Schema.NonEmptyString),
   clientVersions: Schema.optionalKey(SystemdPath),
   enabled: Schema.Boolean,
+  frontDeskRelay: Schema.optionalKey(RelaySettings),
   instances: Schema.optionalKey(
     Schema.Array(
       Schema.Struct({
@@ -261,6 +264,7 @@ const operatorPush = Schema.makeFilter<typeof AlarmCommon.Type>(
 
 export const LaunchdAlarmSettings = Schema.Struct({
   ...AlarmCommon.fields,
+  frontDeskRelay: Schema.optionalKey(Schema.Never),
   launchd: LaunchdAlarm,
   systemd: Schema.optionalKey(Schema.Never),
 }).check(operatorPush);
@@ -333,4 +337,5 @@ export const alarmKeys: readonly AlarmKeyValue[] = [
   "backup.sessions-index",
   "recall.flowing-canary",
   "client.drift",
+  "relay.front-desk",
 ];

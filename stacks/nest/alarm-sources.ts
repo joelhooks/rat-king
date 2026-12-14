@@ -37,6 +37,12 @@ import type { Cover } from "./alarm-maintenance.ts";
 import { readerRecovering } from "./alarm-reader-windows.ts";
 import { RecallCanaryFact, recallCanaryReading } from "./alarm-recall.ts";
 import {
+  RelayFact,
+  RelayHistory,
+  relayReading,
+  trackRelay,
+} from "./alarm-relay.ts";
+import {
   RestoreDrillFact,
   restoreDrillReading,
 } from "./alarm-restore-drill.ts";
@@ -174,6 +180,9 @@ export const AlarmFacts = Schema.Struct({
   doctorReasons: Schema.optionalKey(Schema.Array(Schema.String)),
   entered: Schema.NullOr(Schema.Finite),
   failed: Schema.optionalKey(Schema.Array(Schema.String)),
+  frontDeskRelay: Schema.optionalKey(
+    Schema.Union([Schema.Literal("off"), RelayFact])
+  ),
   health: Schema.NullOr(Schema.Int),
   instances: Schema.optionalKey(Schema.Array(InstanceHealth)),
   maintenance: Schema.optionalKey(Schema.Array(MaintenanceWindow)),
@@ -209,6 +218,7 @@ export const SourceState = Schema.Struct({
   doctorUnavailableSince: Schema.optionalKey(Schema.Finite),
   downChecks: Count,
   entered: Schema.NullOr(Schema.Finite),
+  frontDeskRelay: Schema.optionalKey(RelayHistory),
   healthUnavailableCount: Schema.optionalKey(Count),
   healthUnavailableSince: Schema.optionalKey(Schema.Finite),
   instanceDownChecks: Schema.optionalKey(Schema.Record(Schema.String, Count)),
@@ -966,10 +976,17 @@ export const observeAlarms = (
 ) => {
   const clientHolds = trackClientHolds(prior.clientHolds, facts.clientVersions);
 
+  const frontDeskRelay = trackRelay(
+    prior.frontDeskRelay,
+    facts.frontDeskRelay,
+    now
+  );
+
   const sources = {
     ...trackSources(prior, facts, now),
     ...trackStopMemory(prior, facts, now),
     ...(clientHolds === undefined ? undefined : { clientHolds }),
+    ...(frontDeskRelay === undefined ? undefined : { frontDeskRelay }),
     wakeTargets: rememberMailTargets(prior.wakeTargets ?? [], facts.wakes),
   };
 
@@ -991,6 +1008,7 @@ export const observeAlarms = (
       disabled?.doctor === "off" ? off : doctorReading(facts, sources, now),
     "readers.stuck": readerReading(facts, now),
     "recall.flowing-canary": recallCanaryReading(facts.recallCanary),
+    "relay.front-desk": relayReading(facts.frontDeskRelay, frontDeskRelay, now),
     "ship.churn":
       disabled?.receipts === "off" ? off : shipChurnReading(facts, now),
     "ship.failed": disabled?.receipts === "off" ? off : shipReading(facts),
