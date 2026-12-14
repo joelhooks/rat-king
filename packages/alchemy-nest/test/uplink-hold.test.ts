@@ -1,7 +1,7 @@
 import { createServer } from "node:net";
 
 import { it } from "@effect/vitest";
-import { DateTime, Effect, Schema } from "effect";
+import { Effect, Schema } from "effect";
 import { asyncModelRun } from "fast-check";
 import type { AsyncCommand } from "fast-check";
 import { describe, expect } from "vitest";
@@ -281,7 +281,6 @@ interface Episode {
   readonly since: number;
   last: number;
   expired: boolean;
-  readonly held: Set<AlarmKeyValue>;
 }
 
 interface Model {
@@ -323,40 +322,6 @@ const label = (text: string) => {
   return text.startsWith("✅") ? `clear ${key}` : `other ${key}`;
 };
 
-const iso = (at: number) => DateTime.formatIso(DateTime.makeUnsafe(at));
-
-const ownerOf = (key: AlarmKeyValue) =>
-  key === "digest.fail" ? owners.digest : owners.backup;
-
-const checkSummary = (
-  summaries: readonly SentLike[],
-  episode: Episode | undefined,
-  firingBefore: ReadonlySet<AlarmKeyValue>
-) => {
-  const held =
-    episode === undefined || episode.expired
-      ? []
-      : [...episode.held].filter((key) => !firingBefore.has(key));
-
-  expect(summaries).toHaveLength(held.length > 0 ? 1 : 0);
-
-  const [summary] = summaries;
-
-  if (summary === undefined || episode === undefined) {
-    return;
-  }
-
-  expect(new Set(summary.recipients)).toEqual(new Set(held.map(ownerOf)));
-
-  for (const key of held) {
-    expect(summary.text).toContain(key);
-  }
-
-  expect(summary.text).toContain(
-    `from ${iso(episode.since)} to ${iso(episode.last)} (${Math.round((episode.last - episode.since) / 1000)} seconds)`
-  );
-};
-
 const dropStaleEpisode = (model: Model) => {
   if (
     model.episode !== undefined &&
@@ -373,7 +338,6 @@ const advanceEpisode = (model: Model, op: OperationValue) => {
 
   const episode = model.episode ?? {
     expired: false,
-    held: new Set<AlarmKeyValue>(),
     last: model.now,
     since: model.now,
   };
@@ -421,7 +385,7 @@ const step = (op: OperationValue): AsyncCommand<Model, Real> => ({
 
       dropStaleEpisode(model);
 
-      const summaries = sent.filter((entry) => entry.text.startsWith("📡"));
+      expect(sent.filter((entry) => entry.text.startsWith("📡"))).toEqual([]);
 
       const counted = op.failing ? Math.min(model.misses + 1, 2) : 0;
 
@@ -431,11 +395,7 @@ const step = (op: OperationValue): AsyncCommand<Model, Real> => ({
         !model.episode.expired;
 
       if (op.verdict === "up") {
-        checkSummary(summaries, model.episode, firingBefore);
-
         model.episode = undefined;
-      } else {
-        expect(summaries).toHaveLength(0);
       }
 
       const holding = advanceEpisode(model, op);
@@ -458,10 +418,6 @@ const step = (op: OperationValue): AsyncCommand<Model, Real> => ({
 
       for (const key of held) {
         expect(raises).not.toContain(key);
-
-        if (holding) {
-          model.episode?.held.add(key);
-        }
       }
 
       for (const key of firingNow(op, counted)) {
@@ -512,7 +468,7 @@ const tick = (
 
 describe("uplink hold", () => {
   it.effect.prop(
-    "lan-only under the hold holds keys not already firing, the first up cycle after it is quiet, past the hold they raise with no summary, and an ended held episode sends exactly one summary",
+    "lan-only under the hold holds keys not already firing, the first up cycle after it is quiet, past the hold they raise, and no uplink loss ever sends a summary",
     [
       Schema.Array(Operation).check(
         Schema.isMinLength(8),
@@ -539,7 +495,7 @@ describe("uplink hold", () => {
   );
 
   it.effect(
-    "a blip whose first up cycle still times out sends only the summary, timed to the last lan-only reading",
+    "a blip shorter than the hold, even one whose first up cycle still times out, sends no notice",
     () =>
       Effect.gen(function* blip() {
         const { journal, sent } = yield* runTicks([
@@ -553,15 +509,7 @@ describe("uplink hold", () => {
           [8, tick("up", false)],
         ]);
 
-        expect(sent).toHaveLength(1);
-
-        expect(sent[0]).toContain("digest.fail");
-
-        expect(sent[0]).toContain("backup.restore-drill");
-
-        expect(sent[0]).toContain(
-          `from ${iso(START + 2 * MINUTE)} to ${iso(START + 4 * MINUTE)} (120 seconds)`
-        );
+        expect(sent).toEqual([]);
 
         expect(journal.sources.uplinkLoss).toBeUndefined();
 
@@ -609,21 +557,10 @@ describe("uplink hold", () => {
           [4, tick("up", false)],
         ]);
 
-        expect(sent).toHaveLength(3);
-
-        expect(
-          sent.filter((text) => text.startsWith("🚨 backup.restore-drill "))
-        ).toHaveLength(1);
-
-        expect(
-          sent.filter((text) => text.startsWith("✅ backup.restore-drill "))
-        ).toHaveLength(1);
-
-        const summary = sent.find((text) => text.startsWith("📡"));
-
-        expect(summary).toContain("digest.fail");
-
-        expect(summary).not.toContain("backup.restore-drill");
+        expect(sent.map(label)).toEqual([
+          "fire backup.restore-drill",
+          "clear backup.restore-drill",
+        ]);
       })
   );
 
@@ -705,13 +642,7 @@ describe("uplink hold", () => {
 
         expect(readings[1]).toMatch(/^maintenance .*maintenance by backup/u);
 
-        expect(output.sent).toHaveLength(1);
-
-        expect(output.sent[0]?.text).toContain("backup.restore-drill");
-
-        expect(output.sent[0]?.text).not.toContain("digest.fail");
-
-        expect(output.sent[0]?.recipients).toEqual([owners.backup]);
+        expect(output.sent).toEqual([]);
       })
   );
 
@@ -739,11 +670,7 @@ describe("uplink hold", () => {
           [HOLD_MINUTES + 3, tick("up", false)],
         ]);
 
-        expect(fresh.sent).toHaveLength(1);
-
-        expect(fresh.sent[0]).toContain(
-          `from ${iso(START + (HOLD_MINUTES + 2) * MINUTE)} to ${iso(START + (HOLD_MINUTES + 2) * MINUTE)}`
-        );
+        expect(fresh.sent).toEqual([]);
 
         const shortGap = yield* runTicks([
           [1, tick("lan-only", true)],
@@ -751,9 +678,7 @@ describe("uplink hold", () => {
           [HOLD_MINUTES, tick("up", true)],
         ]);
 
-        expect(shortGap.sent).toHaveLength(1);
-
-        expect(shortGap.sent[0]).toMatch(/^📡/u);
+        expect(shortGap.sent).toEqual([]);
       })
   );
 
