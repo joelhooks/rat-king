@@ -264,6 +264,7 @@ const operatorPush = Schema.makeFilter<typeof AlarmCommon.Type>(
 
 export const LaunchdAlarmSettings = Schema.Struct({
   ...AlarmCommon.fields,
+  frontDeskRelay: Schema.optionalKey(Schema.Never),
   launchd: LaunchdAlarm,
   systemd: Schema.optionalKey(Schema.Never),
 }).check(operatorPush);

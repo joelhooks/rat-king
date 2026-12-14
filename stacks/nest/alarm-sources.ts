@@ -976,7 +976,11 @@ export const observeAlarms = (
 ) => {
   const clientHolds = trackClientHolds(prior.clientHolds, facts.clientVersions);
 
-  const frontDeskRelay = trackRelay(prior.frontDeskRelay, facts.frontDeskRelay);
+  const frontDeskRelay = trackRelay(
+    prior.frontDeskRelay,
+    facts.frontDeskRelay,
+    now
+  );
 
   const sources = {
     ...trackSources(prior, facts, now),

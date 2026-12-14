@@ -1,6 +1,7 @@
 import { DateTime, Effect, Schema } from "effect";
 
 import { runCommand } from "../../packages/ratking-client/src/process.ts";
+import type { CommandResult } from "../../packages/ratking-client/src/process.ts";
 import type { AlarmReadingValue } from "./alarm-config.ts";
 
 export const RELAY_WINDOW = 10;
@@ -11,6 +12,12 @@ export const RELAY_CLEAN_PASSES = 15;
 
 export const RELAY_STALE_MS = 600_000;
 
+export const RELAY_HUNG_MS = 300_000;
+
+export const RELAY_UNREADABLE_MS = 600_000;
+
+const Millis = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
+
 export const RelayUnit = Schema.NonEmptyString.check(
   Schema.isPattern(/^[A-Za-z0-9_.@-]+\.service$/u)
 );
@@ -20,15 +27,18 @@ export const RelaySettings = Schema.Struct({ unit: RelayUnit });
 export type RelaySettingsValue = typeof RelaySettings.Type;
 
 export const RelayPass = Schema.Struct({
-  at: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  at: Millis,
   invocation: Schema.String.check(Schema.isPattern(/^[0-9a-f]{32}$/u)),
   result: Schema.String.check(Schema.isPattern(/^[a-z][a-z-]{0,39}$/u)),
 });
 
 export type RelayPassValue = typeof RelayPass.Type;
 
+export const RelayRunning = Schema.Struct({ startedAt: Millis });
+
 export const RelayFact = Schema.Union([
-  Schema.Literals(["unreadable", "missing", "running", "never"]),
+  Schema.Literals(["unreadable", "missing", "never"]),
+  RelayRunning,
   RelayPass,
 ]);
 
@@ -37,11 +47,14 @@ export type RelayFactValue = typeof RelayFact.Type;
 export const RelayHistory = Schema.Struct({
   firing: Schema.Boolean,
   passes: Schema.Array(RelayPass).check(Schema.isMaxLength(RELAY_CLEAN_PASSES)),
+  unreadableSince: Schema.optionalKey(Millis),
 });
 
 export type RelayHistoryValue = typeof RelayHistory.Type;
 
 const isPass = Schema.is(RelayPass);
+
+const isRunning = Schema.is(RelayRunning);
 
 const failed = (pass: RelayPassValue) => pass.result !== "success";
 
@@ -51,6 +64,7 @@ export const RELAY_PROPERTIES = [
   "InvocationID",
   "Result",
   "InactiveEnterTimestamp",
+  "InactiveExitTimestamp",
 ] as const;
 
 const finished = new Set(["inactive", "failed"]);
@@ -62,6 +76,13 @@ const busy = new Set([
   "reloading",
   "refreshing",
 ]);
+
+const unixMillis = (value: string | undefined) => {
+  const seconds = /^@(?<seconds>\d+)(?:\.\d+)?$/u.exec(value ?? "")?.groups
+    ?.seconds;
+
+  return seconds === undefined ? Number.NaN : Number(seconds) * 1000;
+};
 
 export const relayFactOf = (text: string): RelayFactValue => {
   const props = new Map(
@@ -88,7 +109,11 @@ export const relayFactOf = (text: string): RelayFactValue => {
   }
 
   if (busy.has(active)) {
-    return "running";
+    const running = {
+      startedAt: unixMillis(props.get("InactiveExitTimestamp")),
+    };
+
+    return isRunning(running) ? running : "unreadable";
   }
 
   if (!finished.has(active)) {
@@ -101,12 +126,8 @@ export const relayFactOf = (text: string): RelayFactValue => {
     return "never";
   }
 
-  const stamp = /^@(?<seconds>\d+)(?:\.\d+)?$/u.exec(
-    props.get("InactiveEnterTimestamp") ?? ""
-  )?.groups?.seconds;
-
   const pass = {
-    at: Number(stamp ?? Number.NaN) * 1000,
+    at: unixMillis(props.get("InactiveEnterTimestamp")),
     invocation,
     result: props.get("Result") ?? "",
   };
@@ -114,28 +135,35 @@ export const relayFactOf = (text: string): RelayFactValue => {
   return isPass(pass) ? pass : "unreadable";
 };
 
-export const collectRelay = Effect.fn("Alarm.collectRelay")(
-  function* collectRelay(settings: RelaySettingsValue) {
-    const result = yield* runCommand([
-      "/usr/bin/systemctl",
-      "--system",
-      "show",
-      "--timestamp=unix",
-      ...RELAY_PROPERTIES.map((name) => `--property=${name}`),
-      "--",
-      settings.unit,
-    ]);
+export const relayCommand = (
+  settings: RelaySettingsValue
+): readonly [string, ...string[]] => [
+  "/usr/bin/systemctl",
+  "--system",
+  "show",
+  "--timestamp=unix",
+  ...RELAY_PROPERTIES.map((name) => `--property=${name}`),
+  "--",
+  settings.unit,
+];
 
-    return result.code === 0
-      ? relayFactOf(result.stdout)
-      : ("unreadable" as const);
-  },
-  (effect) =>
-    effect.pipe(
+export const collectRelayWith =
+  <E, R>(
+    run: (
+      argv: readonly [string, ...string[]]
+    ) => Effect.Effect<CommandResult, E, R>
+  ) =>
+  (settings: RelaySettingsValue) =>
+    run(relayCommand(settings)).pipe(
+      Effect.map((result): RelayFactValue =>
+        result.code === 0 ? relayFactOf(result.stdout) : "unreadable"
+      ),
       Effect.timeout("10 seconds"),
-      Effect.orElseSucceed((): RelayFactValue => "unreadable")
-    )
-);
+      Effect.orElseSucceed((): RelayFactValue => "unreadable"),
+      Effect.withSpan("Alarm.collectRelay")
+    );
+
+export const collectRelay = collectRelayWith((argv) => runCommand(argv));
 
 export const readRelay = (
   settings: RelaySettingsValue | undefined,
@@ -145,22 +173,31 @@ export const readRelay = (
     ? Effect.succeed<RelayFactValue | "off">("off")
     : collect(settings);
 
+const unreadableSince = (
+  prior: RelayHistoryValue | undefined,
+  fact: RelayFactValue,
+  now: number
+) => {
+  if (fact !== "unreadable") {
+    return {};
+  }
+
+  return { unreadableSince: prior?.unreadableSince ?? now };
+};
+
 export const trackRelay = (
   prior: RelayHistoryValue | undefined,
-  fact: RelayFactValue | "off" | undefined
+  fact: RelayFactValue | "off" | undefined,
+  now: number
 ): RelayHistoryValue | undefined => {
   if (fact === undefined || fact === "off") {
     return undefined;
   }
 
-  const history = prior ?? { firing: false, passes: [] };
-
-  const fresh =
-    isPass(fact) && history.passes.at(-1)?.invocation !== fact.invocation;
-
-  const passes = fresh
-    ? [...history.passes, fact].slice(-RELAY_CLEAN_PASSES)
-    : history.passes;
+  const passes =
+    isPass(fact) && prior?.passes.at(-1)?.invocation !== fact.invocation
+      ? [...(prior?.passes ?? []), fact].slice(-RELAY_CLEAN_PASSES)
+      : (prior?.passes ?? []);
 
   const recent = passes.slice(-RELAY_WINDOW).filter(failed).length;
 
@@ -169,12 +206,25 @@ export const trackRelay = (
     passes.slice(-RELAY_CLEAN_PASSES).every((pass) => !failed(pass));
 
   return {
-    firing: recent >= RELAY_FAILURES || (history.firing && !clean),
+    firing: recent >= RELAY_FAILURES || (prior?.firing === true && !clean),
     passes,
+    ...unreadableSince(prior, fact, now),
   };
 };
 
 const iso = (at: number) => DateTime.formatIso(DateTime.makeUnsafe(at));
+
+const critical = (evidence: string): AlarmReadingValue => ({
+  evidence,
+  severity: "critical",
+  status: "firing",
+});
+
+const warn = (evidence: string): AlarmReadingValue => ({
+  evidence,
+  severity: "warn",
+  status: "firing",
+});
 
 const failingEvidence = (history: RelayHistoryValue) => {
   const recent = history.passes.slice(-RELAY_WINDOW);
@@ -189,6 +239,17 @@ const failingEvidence = (history: RelayHistoryValue) => {
   return `front-desk relay failed ${failures.length} of its last ${recent.length} observed passes${tail}; clears after ${RELAY_CLEAN_PASSES} clean passes in a row`;
 };
 
+const unreadableReading = (
+  history: RelayHistoryValue | undefined,
+  now: number
+): AlarmReadingValue => {
+  const since = history?.unreadableSince;
+
+  return since !== undefined && now - since >= RELAY_UNREADABLE_MS
+    ? warn(`front-desk relay unit state unreadable since ${iso(since)}`)
+    : { evidence: "front-desk relay unit state unreadable", status: "unknown" };
+};
+
 export const relayReading = (
   fact: RelayFactValue | "off" | undefined,
   history: RelayHistoryValue | undefined,
@@ -199,32 +260,26 @@ export const relayReading = (
   }
 
   if (history?.firing === true) {
-    return {
-      evidence: failingEvidence(history),
-      severity: "critical",
-      status: "firing",
-    };
+    return critical(failingEvidence(history));
+  }
+
+  if (isRunning(fact)) {
+    return now - fact.startedAt > RELAY_HUNG_MS
+      ? critical(
+          `front-desk relay run started ${iso(fact.startedAt)} is still running`
+        )
+      : { status: "ok" };
   }
 
   if (fact === "missing") {
-    return {
-      evidence: "front-desk relay unit is not loaded",
-      severity: "warn",
-      status: "firing",
-    };
+    return warn("front-desk relay unit is not loaded");
   }
 
   if (fact === "unreadable") {
-    return {
-      evidence: "front-desk relay unit state unreadable",
-      status: "unknown",
-    };
+    return unreadableReading(history, now);
   }
 
-  const last =
-    fact === "running" || fact === "never"
-      ? history?.passes.at(-1)?.at
-      : fact.at;
+  const last = fact === "never" ? history?.passes.at(-1)?.at : fact.at;
 
   if (last === undefined) {
     return {
@@ -233,11 +288,9 @@ export const relayReading = (
     };
   }
 
-  return fact !== "running" && now - last > RELAY_STALE_MS
-    ? {
-        evidence: `front-desk relay has not finished a pass since ${iso(last)}`,
-        severity: "warn",
-        status: "firing",
-      }
+  return now - last > RELAY_STALE_MS
+    ? critical(
+        `front-desk relay has not finished a pass since ${iso(last)}, so no front-desk pages are going out`
+      )
     : { status: "ok" };
 };

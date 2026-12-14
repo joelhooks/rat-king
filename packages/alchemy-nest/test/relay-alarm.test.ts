@@ -1,14 +1,24 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { Arbitrary, Effect, Schema } from "effect";
+import { Arbitrary, Effect, Fiber, FileSystem, Schema } from "effect";
 import { FetchHttpClient } from "effect/http";
+import { TestClock } from "effect/testing";
 import * as fc from "fast-check";
 import type { Command } from "fast-check";
 import { describe, expect } from "vitest";
 
+import { CommandFailed } from "../../../packages/ratking-client/src/process.ts";
 import { collectAlarmFacts } from "../../../stacks/nest/alarm-collector.ts";
-import { LaunchdAlarmSettings } from "../../../stacks/nest/alarm-config.ts";
 import {
+  LaunchdAlarmSettings,
+  SystemdAlarmSettings,
+} from "../../../stacks/nest/alarm-config.ts";
+import {
+  readAlarmJournal,
+  saveAlarmJournal,
+} from "../../../stacks/nest/alarm-journal.ts";
+import {
+  collectRelayWith,
   RelayPass,
   RelaySettings,
   relayFactOf,
@@ -24,6 +34,7 @@ import {
   observeAlarms,
 } from "../../../stacks/nest/alarm-sources.ts";
 import type { AlarmFacts } from "../../../stacks/nest/alarm-sources.ts";
+import { emptyJournal } from "../../../stacks/nest/alarm.ts";
 import { ShipSettings } from "../../../stacks/nest/ship-config.ts";
 import { StageConfig } from "../../../stacks/nest/stage-config.ts";
 
@@ -60,11 +71,14 @@ const failing = (count: number) => {
   let history: RelayHistoryValue | undefined;
 
   for (let index = 0; index < count; index += 1) {
-    history = trackRelay(history, pass(index, false));
+    history = trackRelay(history, pass(index, false), start + index * minute);
   }
 
   return history;
 };
+
+const severityOf = (reading: ReturnType<typeof relayReading>) =>
+  reading.status === "firing" ? reading.severity : reading.status;
 
 const Operation = Schema.Union([
   Schema.Struct({
@@ -108,16 +122,21 @@ const step = (op: typeof Operation.Type): Command<Model, Real> => ({
       }
     }
 
-    const fact =
-      op.kind === "pass" || op.kind === "again" ? real.last : op.kind;
+    const now = start + model.passes * minute;
 
-    real.history = trackRelay(real.history, fact);
+    const observed = (): RelayFactValue => {
+      if (op.kind === "pass" || op.kind === "again") {
+        return real.last;
+      }
 
-    const reading = relayReading(
-      fact,
-      real.history,
-      start + model.passes * minute
-    );
+      return op.kind === "running" ? { startedAt: now } : op.kind;
+    };
+
+    const fact = observed();
+
+    real.history = trackRelay(real.history, fact, now);
+
+    const reading = relayReading(fact, real.history, now);
 
     expect(reading.status === "firing" && reading.severity === "critical").toBe(
       model.firing
@@ -159,7 +178,11 @@ describe("relay.front-desk history", () => {
     let history: RelayHistoryValue | undefined;
 
     for (let index = 0; index < night.length; index += 1) {
-      const next = trackRelay(history, pass(index, night[index] === "o"));
+      const next = trackRelay(
+        history,
+        pass(index, night[index] === "o"),
+        start + index * minute
+      );
 
       if ((next?.firing ?? false) !== (history?.firing ?? false)) {
         changes.push(`${next?.firing === true ? "fire" : "clear"}@${index}`);
@@ -171,6 +194,10 @@ describe("relay.front-desk history", () => {
     expect(changes).toEqual(["fire@27", "clear@116", "fire@202"]);
   });
 });
+
+const Age = Schema.Int.check(
+  Schema.isBetween({ maximum: 3_600_000, minimum: 0 })
+);
 
 describe("relay.front-desk reading", () => {
   it("is off and keeps no state when the relay is not configured", () => {
@@ -193,33 +220,66 @@ describe("relay.front-desk reading", () => {
   });
 
   it.prop(
-    "warns when the newest finished pass is over 10 minutes old and nothing is running",
-    [
-      Arbitrary.schema(RelayPass),
-      Schema.Int.check(Schema.isBetween({ maximum: 3_600_000, minimum: 0 })),
-    ],
+    "goes critical when the newest finished pass is over 10 minutes old",
+    [Arbitrary.schema(RelayPass), Age],
     ([seen, age]) => {
-      const history = trackRelay(undefined, seen);
-
       const now = seen.at + age;
 
-      const reading = relayReading(seen, history, now);
+      const history = trackRelay(undefined, seen, now);
 
       if (history?.firing === true) {
         return;
       }
 
-      expect(
-        reading.status === "firing" ? reading.severity : reading.status
-      ).toBe(age > 600_000 ? "warn" : "ok");
+      expect(severityOf(relayReading(seen, history, now))).toBe(
+        age > 600_000 ? "critical" : "ok"
+      );
 
-      expect(relayReading("running", history, now)).toEqual({ status: "ok" });
+      expect(severityOf(relayReading("never", history, now))).toBe(
+        age > 600_000 ? "critical" : "ok"
+      );
     }
   );
 
-  it("is unknown when unreadable or never seen, and warns when the unit is gone", () => {
-    expect(relayReading("unreadable", undefined, start).status).toBe("unknown");
+  it.prop(
+    "goes critical when one run has been running for over 5 minutes",
+    [Age],
+    ([age]) => {
+      const fact = { startedAt: start };
 
+      const now = start + age;
+
+      expect(
+        severityOf(relayReading(fact, trackRelay(undefined, fact, now), now))
+      ).toBe(age > 300_000 ? "critical" : "ok");
+    }
+  );
+
+  it.prop(
+    "warns once every read for 10 minutes was unreadable, and any readable read restarts the clock",
+    [Age, Age],
+    ([first, second]) => {
+      const opened = trackRelay(undefined, "unreadable", start);
+
+      const later = start + first;
+
+      const held = trackRelay(opened, "unreadable", later);
+
+      expect(severityOf(relayReading("unreadable", held, later))).toBe(
+        first >= 600_000 ? "warn" : "unknown"
+      );
+
+      const seen = trackRelay(held, pass(0, true), later);
+
+      const after = trackRelay(seen, "unreadable", later + second);
+
+      expect(
+        severityOf(relayReading("unreadable", after, later + second))
+      ).toBe("unknown");
+    }
+  );
+
+  it("is unknown when never seen, and warns when the unit is gone", () => {
     expect(relayReading("never", undefined, start).status).toBe("unknown");
 
     expect(relayReading("missing", undefined, start)).toMatchObject({
@@ -265,6 +325,16 @@ const show = (fields: Record<string, string>) =>
     .map(([key, value]) => `${key}=${value}`)
     .join("\n");
 
+const sloatCapture = [
+  "LoadState=loaded",
+  "ActiveState=inactive",
+  "InactiveExitTimestamp=@1797212100",
+  "InactiveEnterTimestamp=@1797212102",
+  "InvocationID=ab009fdde8e24de08dd2746c01ae5afb",
+  "Result=success",
+  "",
+].join("\n");
+
 describe("systemctl show parsing", () => {
   it.prop(
     "reads a finished pass back exactly",
@@ -290,14 +360,21 @@ describe("systemctl show parsing", () => {
     const base = {
       ActiveState: "inactive",
       InactiveEnterTimestamp: "@1800000000",
+      InactiveExitTimestamp: "@1799999990",
       InvocationID: invocation(1),
       LoadState: "loaded",
       Result: "success",
     };
 
-    expect(relayFactOf(show({ ...base, ActiveState: "activating" }))).toBe(
-      "running"
-    );
+    expect(relayFactOf(show({ ...base, ActiveState: "activating" }))).toEqual({
+      startedAt: 1_799_999_990_000,
+    });
+
+    expect(
+      relayFactOf(
+        show({ ...base, ActiveState: "activating", InactiveExitTimestamp: "" })
+      )
+    ).toBe("unreadable");
 
     expect(relayFactOf(show({ ...base, InvocationID: "" }))).toBe("never");
 
@@ -331,9 +408,195 @@ describe("systemctl show parsing", () => {
   });
 });
 
+describe("relay settings by supervisor", () => {
+  const frontDeskRelay = { unit: "rat-king-front-desk-relay.service" };
+
+  it.prop(
+    "a launchd alarm refuses frontDeskRelay at load time",
+    [LaunchdAlarmSettings],
+    ([alarm]) => {
+      expect(
+        Schema.decodeUnknownResult(LaunchdAlarmSettings)({
+          ...Schema.encodeSync(LaunchdAlarmSettings)(alarm),
+          frontDeskRelay,
+        })._tag
+      ).toBe("Failure");
+    },
+    { arbitrary: { runs: 20 } }
+  );
+
+  it.prop(
+    "a systemd alarm accepts frontDeskRelay",
+    [SystemdAlarmSettings],
+    ([alarm]) => {
+      expect(
+        Schema.decodeUnknownResult(SystemdAlarmSettings)({
+          ...Schema.encodeSync(SystemdAlarmSettings)(alarm),
+          frontDeskRelay,
+        })._tag
+      ).toBe("Success");
+    },
+    { arbitrary: { runs: 20 } }
+  );
+});
+
+const systemctlShow = (capture: string) => (argv: readonly string[]) => {
+  const asked = new Set(
+    argv.flatMap((arg) =>
+      arg.startsWith("--property=") ? [arg.slice("--property=".length)] : []
+    )
+  );
+
+  return Effect.succeed({
+    code: 0,
+    stdout: capture
+      .split("\n")
+      .filter((line) => asked.has(line.slice(0, line.indexOf("="))))
+      .join("\n"),
+  });
+};
+
+describe("collectRelay through a fake command", () => {
+  const settings = { unit: "rat-king-front-desk-relay.service" };
+
+  it.effect(
+    "reads a running unit's start time from the properties it asks for",
+    () =>
+      Effect.gen(function* running() {
+        const fact = yield* collectRelayWith(
+          systemctlShow(
+            sloatCapture.replace(
+              "ActiveState=inactive",
+              "ActiveState=activating"
+            )
+          )
+        )(settings);
+
+        expect(fact).toEqual({ startedAt: 1_797_212_100_000 });
+      })
+  );
+
+  it.effect("reads a captured Sloat systemctl show output", () =>
+    Effect.gen(function* captured() {
+      const argvs: (readonly string[])[] = [];
+
+      const fact = yield* collectRelayWith((argv) => {
+        argvs.push(argv);
+
+        return systemctlShow(sloatCapture)(argv);
+      })(settings);
+
+      expect(fact).toEqual({
+        at: 1_797_212_102_000,
+        invocation: "ab009fdde8e24de08dd2746c01ae5afb",
+        result: "success",
+      });
+
+      expect(argvs[0]?.slice(0, 4)).toEqual([
+        "/usr/bin/systemctl",
+        "--system",
+        "show",
+        "--timestamp=unix",
+      ]);
+
+      expect(argvs[0]?.slice(-2)).toEqual(["--", settings.unit]);
+    })
+  );
+
+  it.effect(
+    "reads the default human timestamp format as unreadable, which is why it asks for unix",
+    () =>
+      Effect.gen(function* human() {
+        const fact = yield* collectRelayWith(() =>
+          Effect.succeed({
+            code: 0,
+            stdout: sloatCapture.replace(
+              "InactiveEnterTimestamp=@1797212102",
+              "InactiveEnterTimestamp=Sun 2026-12-13 17:35:02 PST"
+            ),
+          })
+        )(settings);
+
+        expect(fact).toBe("unreadable");
+      })
+  );
+
+  it.effect("reads a non-zero exit or a failed spawn as unreadable", () =>
+    Effect.gen(function* refused() {
+      expect(
+        yield* collectRelayWith(() =>
+          Effect.succeed({ code: 1, stdout: sloatCapture })
+        )(settings)
+      ).toBe("unreadable");
+
+      expect(
+        yield* collectRelayWith(() =>
+          Effect.fail(
+            new CommandFailed({ command: "systemctl", reason: "spawn" })
+          )
+        )(settings)
+      ).toBe("unreadable");
+    })
+  );
+
+  it.effect(
+    "reads a command that never answers as unreadable after 10 seconds",
+    () =>
+      Effect.gen(function* hung() {
+        const pending = yield* collectRelayWith(() => Effect.never)(
+          settings
+        ).pipe(Effect.forkChild);
+
+        yield* TestClock.adjust("10 seconds");
+
+        expect(yield* Fiber.join(pending)).toBe("unreadable");
+      })
+  );
+});
+
+it.effect(
+  "relay history survives a journal save and reload, and one cycle with the stage key removed drops it",
+  () =>
+    Effect.gen(function* roundTrip() {
+      const fs = yield* FileSystem.FileSystem;
+
+      const directory = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+
+      const history = trackRelay(failing(3), "unreadable", start + 3 * minute);
+
+      expect(history?.unreadableSince).toBe(start + 3 * minute);
+
+      const sources =
+        history === undefined
+          ? emptySources
+          : { ...emptySources, frontDeskRelay: history };
+
+      yield* saveAlarmJournal(directory, { ...emptyJournal, sources });
+
+      const reloaded = yield* readAlarmJournal(directory);
+
+      expect(reloaded.sources.frontDeskRelay).toEqual(history);
+
+      const removed = observeAlarms(
+        reloaded.sources,
+        { ...healthy, frontDeskRelay: "off" },
+        start + 4 * minute
+      );
+
+      yield* saveAlarmJournal(directory, {
+        ...reloaded,
+        sources: removed.sources,
+      });
+
+      const after = yield* readAlarmJournal(directory);
+
+      expect(Object.hasOwn(after.sources, "frontDeskRelay")).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
 it.effect.prop(
   "the configured relay unit reaches the probe and its fact reaches alarm facts",
-  [StageConfig, ShipSettings, LaunchdAlarmSettings],
+  [StageConfig, ShipSettings, SystemdAlarmSettings],
   ([base, ship, alarm]) =>
     Effect.gen(function* relayFacts() {
       const unit = "rat-king-front-desk-relay.service";
@@ -347,10 +610,10 @@ it.effect.prop(
             broadcast: alarm.broadcast,
             enabled: true,
             frontDeskRelay: { unit },
-            launchd: alarm.launchd,
             musterDesk: alarm.musterDesk,
             notify: alarm.notify,
             owners: {},
+            systemd: alarm.systemd,
           },
           ship,
         },
