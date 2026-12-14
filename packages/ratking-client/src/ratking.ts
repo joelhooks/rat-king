@@ -854,6 +854,40 @@ const unsettled = (event: Defs.MessageEventValue) =>
   event.receipt.state !== "expired" &&
   event.receipt.state !== "failed";
 
+const receiptKey = ({ message }: Defs.ReceiptValue) =>
+  `${message.senderDid}/${message.messageId}`;
+
+const currentMail = (
+  events: readonly unknown[]
+): readonly Defs.MessageEventValue[] => {
+  const folded = new Map<string, Defs.MessageEventValue>();
+
+  for (const event of events) {
+    if (Schema.is(Defs.MessageEvent)(event)) {
+      folded.set(receiptKey(event.receipt), event);
+
+      continue;
+    }
+
+    if (!Schema.is(Defs.ReceiptEvent)(event)) {
+      continue;
+    }
+
+    const key = receiptKey(event.receipt);
+
+    const prior = folded.get(key);
+
+    if (prior !== undefined) {
+      folded.set(key, {
+        ...prior,
+        receipt: { ...prior.receipt, state: event.receipt.state },
+      });
+    }
+  }
+
+  return [...folded.values()];
+};
+
 const clipsCopy = (inbound: Inbound | InboundRecord) =>
   !("record" in inbound) &&
   inbound.cc &&
@@ -4479,9 +4513,8 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
             const page = yield* client.mailbox.list({ afterSeq, limit: 100 });
 
-            for (const event of page.events) {
+            for (const event of currentMail(page.events)) {
               if (
-                Schema.is(Defs.MessageEvent)(event) &&
                 unsettled(event) &&
                 event.envelope.aad.messageId === options.id
               ) {
@@ -4557,11 +4590,8 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           const messages: Peeked[] = [];
           const unreadable: Unreadable[] = [];
 
-          for (const event of batch.events) {
-            if (
-              !Schema.is(Defs.MessageEvent)(event) ||
-              (options?.all !== true && !unsettled(event))
-            ) {
+          for (const event of currentMail(batch.events)) {
+            if (options?.all !== true && !unsettled(event)) {
               continue;
             }
 
@@ -5029,8 +5059,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
             .pipe(Effect.tapError(() => release));
 
           const backlog = new Set<string>(
-            batch.events
-              .filter(Schema.is(Defs.MessageEvent))
+            currentMail(batch.events)
               .filter(unsettled)
               .map((event) => event.receipt.message.messageId)
           );
