@@ -118,6 +118,7 @@ const summaries: Partial<Record<AlarmKeyValue, string>> = {
   "issuer.broken": "Identity configuration is broken",
   "readers.stuck": "Desk readers are stuck",
   "recall.flowing-canary": "Flowing recall canary failed",
+  "relay.front-desk": "Front-desk relay passes are failing",
   "ship.churn": "Ship restarts exceed the 24 hour churn limit",
   "ship.failed": "Candidate deployment failed",
   "wake.unacked": "Agents are not acknowledging delivered wake mail",

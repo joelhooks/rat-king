@@ -23,6 +23,8 @@ import { collectInstanceHealth } from "./alarm-instances.ts";
 import { readMaintenance } from "./alarm-maintenance.ts";
 import type { ReaderWindowFacts } from "./alarm-reader-windows.ts";
 import { collectRecallCanary } from "./alarm-recall.ts";
+import { readRelay } from "./alarm-relay.ts";
+import type { collectRelay } from "./alarm-relay.ts";
 import { observeRestoreDrill } from "./alarm-restore-drill.ts";
 import type { DeployMarker, WindowReceipt } from "./alarm-sources.ts";
 import { AlarmFacts, CacheBreach, sightReaders } from "./alarm-sources.ts";
@@ -386,6 +388,7 @@ export const collectAlarmFacts = Effect.fn("Alarm.collect")(
     ports: {
       readonly doctor: typeof configDoctor;
       readonly liveness?: Effect.Effect<number, FleetError>;
+      readonly relay?: typeof collectRelay;
       readonly restoreDrill?: typeof collectLiveRestoreDrill;
       readonly uplink?: typeof collectLiveUplink;
     } = collectorPorts
@@ -451,6 +454,7 @@ export const collectAlarmFacts = Effect.fn("Alarm.collect")(
         doctor: optionalMeasurement(sources.doctor, () =>
           probe("doctor", ports.doctor(config))
         ),
+        frontDeskRelay: readRelay(config.alarm.frontDeskRelay, ports.relay),
         health: probe("health", health),
         instances: collectInstanceHealth(config.alarm.instances),
         liveness: observeLiveness(ports.liveness),
@@ -519,6 +523,7 @@ export const collectAlarmFacts = Effect.fn("Alarm.collect")(
           ? null
           : DateTime.toEpochMillis(healthy.services.celld.activeEnterTimestamp),
       failed,
+      frontDeskRelay: observations.frontDeskRelay,
       health: mailboxHealth(observations.liveness.status, healthy),
       instances: observations.instances,
       maintenance: Option.getOrElse(observations.maintenance, () => []),
