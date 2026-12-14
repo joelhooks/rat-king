@@ -26,8 +26,6 @@ import {
   recentlyExisted,
   strandedObservationExpired,
 } from "./alarm-stranded.ts";
-import { uplinkSummaryText } from "./alarm-uplink.ts";
-import type { UplinkEpisode } from "./alarm-uplink.ts";
 import type { FleetError } from "./stage-config.ts";
 
 export const Delivery = Schema.Struct({
@@ -571,44 +569,6 @@ const alarmPage = (
   return null;
 };
 
-const noticeUplinkEpisode = (
-  journal: AlarmJournalValue,
-  episode: UplinkEpisode | undefined,
-  settings: AlarmSettingsValue
-): AlarmJournalValue => {
-  const [first] = episode?.held ?? [];
-
-  if (episode === undefined || first === undefined) {
-    return journal;
-  }
-
-  const recipients = [
-    ...new Set(
-      episode.held.flatMap((item) =>
-        alarmRecipients(settings, item.key, "warn")
-      )
-    ),
-  ];
-
-  if (recipients.length === 0) {
-    return journal;
-  }
-
-  return {
-    ...journal,
-    notices: [
-      ...journal.notices,
-      {
-        incident: episode.since,
-        key: first.key,
-        kind: "maintenance",
-        recipients,
-        text: uplinkSummaryText(episode),
-      },
-    ],
-  };
-};
-
 export const firingKeys = (journal: AlarmJournalValue) =>
   Object.entries(journal.alarms)
     .filter(([, state]) => state.value === "firing")
@@ -650,8 +610,6 @@ export const alarmCycle = Effect.fn("Alarm.cycle")(function* alarmCycle<R>(
     ),
     sources: observation.sources,
   };
-
-  current = noticeUplinkEpisode(current, observation.ended, settings);
 
   const readings: Partial<Record<AlarmKeyValue, AlarmReadingValue>> = {
     ...observation.readings,
