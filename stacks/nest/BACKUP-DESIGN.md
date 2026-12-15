@@ -11,7 +11,10 @@ Before anything stops, the job checks the SMB mount, both units' health, and loc
 The stopped window is:
 
 1. Stop celld, then SeaweedFS. Both must report `inactive` with `Result=success`. A failed or timed-out shutdown refuses the copy.
-2. Copy `seaweedfs/` and `celld/` into staging. Each file is a reflink (`FICLONE`) where the filesystem supports it, so no data is written. Otherwise the copy goes through the shared writer, which fsyncs and drops file cache every 8 MiB. Modes and timestamps are preserved.
+2. Copy `seaweedfs/` and `celld/` into staging. Each file is a reflink (`FICLONE`) where the filesystem supports it, so no data is written. Otherwise the copy writes only the source's data extents (`SEEK_DATA`/`SEEK_HOLE`) through the shared writer, which fsyncs and drops file cache every 8 MiB, then truncates to the source size so holes stay holes. Modes and timestamps are preserved. Celld's epoch databases are mostly holes (one sampled at 2.61 GB logical held about 1.1 MB), so writing only data keeps the stopped copy proportional to changed allocated bytes, not logical size.
+
+   Files copied while stopped are not hashed inside the window. Their entries record a pending checksum, and `pack` seals it from the private staged copy after restart, before the full staged-tree verification. That is the same assurance precopied files already have: their checksum is also the staged copy's hash. What the window gives up is a byte comparison of the staged copy against the stopped source; the count, byte and per-file size checks remain.
+
 3. Compare file count, directory count and total bytes of each copy with its source. A mismatch fails the backup.
 4. Start SeaweedFS, then celld. Each `systemctl start` returns only after the unit's `ExecStartPost` health gate passes; the job then checks `is-active`. Celld starts exactly once on the success path.
 5. Disarm the marker and log `BACKUP_STOP_MS`.

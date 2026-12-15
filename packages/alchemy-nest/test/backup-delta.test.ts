@@ -73,9 +73,9 @@ with tempfile.TemporaryDirectory() as tmp:
     events.clear()
     run('snapshot', str(staging))
     assert {key for event, key in events if event == 'copy'} == changed, events
-    digested = {key for event, key in events if event == 'digest'}
-    assert digested == {str(base/key) for base in [data, staging] for key in changed}, events
-    assert not any(event == 'verify' for event, key in events), events
+    assert not any(event in {'digest', 'verify'} for event, key in events), events
+    pending = json.loads((staging/'entries.json').read_text())
+    assert {key for key, value in pending.items() if value is not None and value[4] is None} == changed, pending
     def tree(base):
         return {str(p.relative_to(base)): p.read_bytes() if p.is_file() else None for p in base.rglob('*')}
     for name in ['celld', 'seaweedfs']:
@@ -90,6 +90,7 @@ with tempfile.TemporaryDirectory() as tmp:
         run('pack', str(staging), source=script)
         assert fault == 'none', 'Mismatch was accepted'
         assert [(event, key) for event, key in events if event == 'verify'] == [('verify', 'staging'), ('verify', 'archive')]
+        assert {key for event, key in events if event == 'digest'} >= {str(staging/key) for key in changed}, events
         assert (staging/'archive.json').is_file()
     except RuntimeError as error:
         assert fault != 'none', str(error)
@@ -99,7 +100,7 @@ with tempfile.TemporaryDirectory() as tmp:
 `;
 
 it.effect.prop(
-  "stopped snapshots copy and hash exactly changed entries, remove deletions, and verify the entire frozen tree and archive after restart before publication",
+  "stopped snapshots copy exactly changed entries without hashing, remove deletions, seal those entries after restart, and verify the entire frozen tree and archive before publication",
   {
     fault: Schema.Literals(["none", "staging", "archive"]),
     payloads: Arbitrary.schema(
