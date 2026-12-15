@@ -366,6 +366,9 @@ importers:
       '@effect/platform-node':
         specifier: 4.1.4
         version: 4.1.4(effect@4.1.4)(redis@6.3.0)
+      '@rat-king/envelope':
+        specifier: workspace:*
+        version: link:../../packages/envelope
       '@rat-king/lexicon':
         specifier: workspace:*
         version: link:../../packages/lexicon

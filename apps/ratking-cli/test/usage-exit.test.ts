@@ -18,6 +18,7 @@ const clientCommands = [
   ["ask", true],
   ["reply", true],
   ["inbox", false],
+  ["inbox export", true],
   ["read", true],
   ["thread", true],
   ["pending", false],
@@ -52,6 +53,8 @@ const clientCommands = [
   ["resolve", true],
   ["role", true],
   ["role list", false],
+  ["envelope", true],
+  ["envelope verify", true],
 ] as const;
 
 const mailboxCommands = [

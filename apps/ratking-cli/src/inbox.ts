@@ -10,6 +10,7 @@ import { Console, Effect, Option, Result, Schema } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
 
 import { entryDocument, threadOf } from "./entries.ts";
+import { exportCommand } from "./envelope.ts";
 import { withField } from "./output.ts";
 import type { Report } from "./output.ts";
 import { inboxLine, oneLine, readLines, short } from "./render.ts";
@@ -182,8 +183,9 @@ export const inboxCommand = Command.make(
     )
 ).pipe(
   Command.withDescription(
-    "List unsettled mail. Peeks and never acks while another reader holds the lease; --hold alone takes the lease, delivers, acks, and refuses LeaseHeld if a live holder exists."
-  )
+    "List unsettled mail. Peeks and never acks while another reader holds the lease; --hold alone takes the lease, delivers, acks, and refuses LeaseHeld if a live holder exists. inbox export saves one admitted envelope for ratking envelope verify."
+  ),
+  Command.withSubcommands([exportCommand])
 );
 
 export const locateRead = Effect.fn("RatkingCli.locateRead")(
