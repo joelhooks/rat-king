@@ -20,7 +20,7 @@ const backupFormatPath = fileURLToPath(
 const readerSlot = "snapshot_reader = None";
 
 export const backupScript = String.raw`
-import datetime, gzip, hashlib, json, os, pathlib, re, shutil, signal, sqlite3, stat, subprocess, sys, tarfile, tempfile, time, uuid
+import datetime, errno, gzip, hashlib, json, os, pathlib, re, shutil, signal, sqlite3, stat, subprocess, sys, tarfile, tempfile, time, uuid
 operation, data_arg, backup_arg = sys.argv[1:4]
 if operation == 'snapshot-reader-probe':
     print('SNAPSHOT_READER_TRANSPORT_OK')
@@ -182,7 +182,47 @@ def clone_file(source, destination):
         except (ImportError, OSError):
             pass
         # Stop-window CPU is capped; counts and bytes are the acceptance check, not a hash.
-        cache_copy(src, dst, hashed=False, durable=False)
+        sparse_copy(src, dst)
+def data_segments(fd, size):
+    if not hasattr(os, 'SEEK_DATA'):
+        yield 0, size
+        return
+    offset = 0
+    while offset < size:
+        try:
+            start = os.lseek(fd, offset, os.SEEK_DATA)
+        except OSError as error:
+            if error.errno == errno.ENXIO:
+                return
+            if offset == 0 and error.errno == errno.EINVAL:
+                yield 0, size
+                return
+            raise
+        if start >= size:
+            return
+        end = min(os.lseek(fd, start, os.SEEK_HOLE), size)
+        yield start, end
+        offset = end
+def copy_segment(src, dst, start, end):
+    dst.seek(start)
+    writer = CacheWriter(dst)
+    offset = released = start
+    while offset < end:
+        chunk = os.pread(src.fileno(), min(COPY_CHUNK, end - offset), offset)
+        if not chunk:
+            break
+        writer.write(chunk)
+        offset += len(chunk)
+        if offset - released >= CACHE_WINDOW:
+            released = discard_cache(src, released, offset)
+    discard_cache(src, released, offset)
+    writer.flush()
+def sparse_copy(src, dst):
+    size = os.fstat(src.fileno()).st_size
+    for start, end in data_segments(src.fileno(), size):
+        copy_segment(src, dst, start, end)
+    dst.truncate(size)
+    dst.flush()
 def copy_file(source, target):
     info = source.lstat()
     temporary = target.with_name(target.name + '.rk-tmp')
@@ -224,11 +264,12 @@ def sync_file(source, target, info, prior, live, key, observed_at):
     if tail is not None:
         return file_record(info, tail, False, prior[5], observed_at)
     copy_file(source, target)
+    if not live:
+        if target.stat().st_size != info.st_size:
+            fail('Changed snapshot entry does not match source')
+        return file_record(info, None, False, '', observed_at)
     checksum = digest(target, info.st_size)
-    if not live and (target.stat().st_size != info.st_size or checksum != digest(source)):
-        fail('Changed snapshot entry does not match source')
-    guard = prefix_guard(target, info.st_size) if live else ''
-    return file_record(info, checksum, live, guard, observed_at)
+    return file_record(info, checksum, live, prefix_guard(target, info.st_size), observed_at)
 def safe_entry(key):
     parts = key.split('/')
     return parts[0] in SNAPSHOT_ROOTS and not any(part in {'', '.', '..'} for part in parts)
@@ -326,6 +367,10 @@ def entry_counts(entries):
             counts[root]['directories' if value is None else 'files'] += 1
             counts[root]['bytes'] += 0 if value is None else value[1]
     return counts
+def seal_pending(staging, entries):
+    for key, value in entries.items():
+        if value is not None and value[4] is None:
+            value[4] = digest(staging / key, value[1])
 def verify_snapshot(staging, entries, trees):
     actual = {}
     for root in SNAPSHOT_ROOTS:
@@ -664,6 +709,7 @@ elif operation == 'pack':
     staging = staging_path()
     trees = json.loads((staging / 'snapshot.json').read_text())
     entries = json.loads((staging / 'entries.json').read_text())
+    seal_pending(staging, entries)
     verify_snapshot(staging, entries, trees)
     target = staging / SNAPSHOT_ARCHIVE
     h = hashlib.sha256()
