@@ -801,6 +801,9 @@ export interface T3ProbeReader {
 export class Inbox extends Context.Service<
   Inbox,
   {
+    readonly admitted: (
+      id: string
+    ) => Effect.Effect<readonly InboxPage.MessageValue[], NotDelivered>;
     readonly attach: (name: string) => Effect.Effect<Attached, NotDelivered>;
     readonly follow: (
       deliver: HeldDelivery,
@@ -821,6 +824,9 @@ export class Inbox extends Context.Service<
     readonly levers: Effect.Effect<AttentionSnapshot, NotDelivered>;
     readonly locate: (name: string) => Effect.Effect<Located, NotDelivered>;
     readonly peek: (options?: PeekOptions) => Effect.Effect<Peek, NotDelivered>;
+    readonly peerDocument: (
+      did: string
+    ) => Effect.Effect<PeerDocument, NotDelivered>;
     readonly readPage: (
       options: ReadPageOptions
     ) => Effect.Effect<ReadPage, NotDelivered>;
@@ -4577,6 +4583,64 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     );
   });
 
+  const admitted = Effect.fn("RatKing.admitted")(function* admitted(
+    id: string
+  ) {
+    const own = yield* awaitSelf;
+
+    const wanted: string = id;
+
+    if (!isMessageId(id)) {
+      return yield* refused("NotAttempted")(
+        `${wanted} is not a full message ID; export needs the exact ID`
+      );
+    }
+
+    const params = yield* Schema.decodeUnknownEffect(InboxPage.Params)({
+      id,
+      recipientDid: own.did,
+    }).pipe(
+      Effect.mapError(() => refused("NotAttempted")("Invalid inbox page query"))
+    );
+
+    const page = yield* Transport.use((transport) =>
+      listPage(transport, params)
+    ).pipe(
+      Effect.provide(
+        transportLayer(
+          settings.endpoint,
+          `${settings.serviceDid.replace(/#mailbox$/u, "")}#mailbox`,
+          own.identity
+        )
+      ),
+      Effect.provideService(HttpClient.HttpClient, http),
+      Effect.mapError(unreachable),
+      foreground
+    );
+
+    return (page.messages ?? []).filter(
+      (row) => row.envelope.aad.messageId === id
+    );
+  });
+
+  const peerDocument = Effect.fn("RatKing.peerDocument")(function* peerDocument(
+    did: string
+  ) {
+    const own = yield* awaitSelf;
+
+    return yield* withClient(
+      own,
+      peersOf(yield* directory.documents),
+      (client) => client.refresh(did)
+    ).pipe(
+      Effect.mapError((error) =>
+        refused("NotAttempted")(
+          `No verifiable DID document for ${did}: ${reasonOf(error)}`
+        )
+      )
+    );
+  });
+
   const peek = Effect.fn("RatKing.peek")(function* peek(options?: PeekOptions) {
     const own = yield* awaitSelf;
     const afterSeq = yield* afterSeqOf(own, options);
@@ -5842,6 +5906,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     Context.add(
       Inbox,
       Inbox.of({
+        admitted,
         attach,
         change,
         follow,
@@ -5850,6 +5915,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         levers,
         locate,
         peek,
+        peerDocument,
         readPage,
         readReceived: (id) =>
           awaitSelf.pipe(

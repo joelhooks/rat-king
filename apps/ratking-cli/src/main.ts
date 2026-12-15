@@ -6,6 +6,7 @@ import { Command } from "effect/cli";
 import { isUsageError, refuseUsage } from "../../mailbox/cli/usage.ts";
 import { attentionCommand } from "./attention.ts";
 import { cliLogger, ROOT_DESCRIPTION } from "./dispatch.ts";
+import { envelopeCommand } from "./envelope.ts";
 import { filterCommand } from "./filter.ts";
 import { healthCommand } from "./health.ts";
 import { doctorCommand, whoamiCommand } from "./identity.ts";
@@ -51,6 +52,7 @@ export const command = Command.make("ratking").pipe(
     seedNameStateCommand,
     resolveCommand,
     roleCommand,
+    envelopeCommand,
   ])
 );
 

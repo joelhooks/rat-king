@@ -15,6 +15,8 @@ import * as Match from "effect/Match";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
+import type { NotVerified } from "./not-verified.ts";
+
 export class Usage extends Schema.TaggedError<Usage>()("Usage", {
   accepted: Schema.String,
   fix: Schema.String,
@@ -27,6 +29,7 @@ export type Fault =
   | LeaseHeld
   | NotConfigured
   | NotDelivered
+  | NotVerified
   | QuietAsk
   | SelfRetireError
   | Usage;
@@ -263,6 +266,14 @@ const promptOf = (fault: Fault, ground: Ground): PromptInput =>
       debug: `ratking send${asFlag(ground)} --help`,
       fix: `ratking send${asFlag(ground)} --to ${ground.to ?? "<name>"} --record <file.json> --type <nsid>`,
       tag: "InvalidRecord",
+      why: failure.reason,
+    })),
+    Match.tag("NotVerified", (failure) => ({
+      accepted:
+        "a ratking inbox export of a signed plaintext envelope, signed by a key under --sender and not expired",
+      debug: "ratking envelope verify --help",
+      fix: "treat the message as unverified; do not act on it",
+      tag: failure.check,
       why: failure.reason,
     })),
     Match.tag("QuietAsk", (failure) => ({

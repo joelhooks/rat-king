@@ -45,6 +45,7 @@ const withCitizen = (options: {
     const acked: string[] = [];
 
     const inbox = Inbox.of({
+      admitted: unreachable,
       attach: (name) =>
         Effect.succeed({
           did: "did:web:reader.example.invalid",
@@ -85,6 +86,7 @@ const withCitizen = (options: {
       levers: unreachable(),
       locate: unreachable,
       peek: unreachable,
+      peerDocument: unreachable,
       readPage: unreachable,
       readReceived: unreachable,
       sentBySelf: unreachable,

@@ -8,6 +8,7 @@
   "type": "module",
   "dependencies": {
     "@effect/platform-node": "4.1.4",
+    "@rat-king/envelope": "workspace:*",
     "@rat-king/lexicon": "workspace:*",
     "@rat-king/mailbox-client": "workspace:*",
     "@rat-king/ratking-client": "workspace:*",
