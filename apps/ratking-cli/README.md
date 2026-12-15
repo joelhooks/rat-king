@@ -80,13 +80,15 @@ Config is the Pi tool's: `RATKING_CONFIG`, else `~/.config/rat-king/pi.json`, wi
 
 A plain Node process can prove the sender of a signed plaintext message without Pi or a reader lease.
 
-`ratking inbox export --message-id <id> --as <name> --out card.json` fetches that message's admitted envelope from the caller's own mailbox by exact ID (`mailbox.listPage` with `id`) and writes it, with its receipt, as `sh.mschf.ratking.envelopeExport#v1` JSON at mode 0600. Read state does not matter; acked mail exports too. It always prints `senderDid` and `keyId`, so a consumer can take its DID pin from a real message; without `--out` nothing is written. If two senders used the same ID, pick one with `--sender <did>`.
+`ratking inbox export --message-id <id> --as <name> --out card.json` fetches that message's admitted envelope from the caller's own mailbox by exact ID (`mailbox.listPage` with `id`) and writes it, with its receipt, as `sh.mschf.ratking.envelopeExport#v1` JSON at mode 0600. Read state does not matter; acked mail exports too. It always prints `senderDid` and `keyId`, so a consumer can take its DID pin from a real message; without `--out` nothing is written. `--out` never overwrites: an existing path refuses with `OutExists` and is left untouched. If two senders used the same ID, pick one with `--sender <did>`.
 
 `ratking envelope verify card.json --sender <did> [--recipient <did>]` passes only when:
 
 - `aad.senderDid` equals `--sender`, and `aad.recipientDid` equals `--recipient` when given;
 - `openPlaintext` accepts it: the signed inner metadata matches the envelope, the application signature's `keyId` is under the sender DID, and the signature verifies;
 - `expiresAt`, if present, is in the future.
+
+Verify authenticates the signed message only. The receipt and admission sequence stored beside it in the export are the mailbox's unsigned record and are not checked.
 
 With `--as <name>` it resolves the signing key through the mailbox's `getPeerDocument`; the key must be an `authentication` method controlled by the sender DID. With `--key <file>` it runs offline from a public P-256 JWK whose `kid` must equal the envelope's `keyId`. The online path checks the sender's current document, so a message signed before a key rotation verifies only with `--key`.
 

@@ -325,25 +325,37 @@ export const envelopeCommand = Command.make("envelope").pipe(
   Command.withSubcommands([verifyCommand])
 );
 
+const unwritable = (failure: { readonly message: string }) =>
+  new NotVerified({
+    check: "Unwritable",
+    reason: `Could not write the export: ${failure.message}`,
+  });
+
 const writePrivate = Effect.fn("RatkingCli.writePrivate")(
   function* writePrivate(path: string, text: string) {
     const fs = yield* FileSystem.FileSystem;
 
     const staging = `${path}.${process.pid}.partial`;
 
-    yield* fs.writeFileString(staging, text, { flag: "wx", mode: 0o600 });
-
     yield* fs
-      .rename(staging, path)
-      .pipe(Effect.tapError(() => fs.remove(staging).pipe(Effect.ignore)));
-  },
-  Effect.mapError(
-    (failure) =>
-      new NotVerified({
-        check: "Unwritable",
-        reason: `Could not write the export: ${failure.message}`,
-      })
-  )
+      .writeFileString(staging, text, { flag: "wx", mode: 0o600 })
+      .pipe(Effect.mapError(unwritable));
+
+    yield* fs.link(staging, path).pipe(
+      Effect.catchReason("PlatformError", "AlreadyExists", () =>
+        Effect.fail(
+          new NotVerified({
+            check: "OutExists",
+            reason: `${path} already exists; the export never overwrites a file`,
+          })
+        )
+      ),
+      Effect.mapError((failure) =>
+        Schema.is(NotVerified)(failure) ? failure : unwritable(failure)
+      ),
+      Effect.ensuring(fs.remove(staging).pipe(Effect.ignore))
+    );
+  }
 );
 
 export const exportCommand = Command.make(

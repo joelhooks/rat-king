@@ -433,7 +433,7 @@ export const fakeMailbox = (
           events: [],
           latestSeq: Math.max(0, ...mails.map(({ event }) => event.seq)),
           ...(id === null ? undefined : { matchedId: id }),
-          messages: rows,
+          messages: id === null ? rows : rows.slice(0, 2),
         }).pipe(Effect.flatMap(Schema.encodeEffect(Page.Output)));
 
         return { body, status: 200 };

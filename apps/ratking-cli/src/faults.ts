@@ -268,14 +268,25 @@ const promptOf = (fault: Fault, ground: Ground): PromptInput =>
       tag: "InvalidRecord",
       why: failure.reason,
     })),
-    Match.tag("NotVerified", (failure) => ({
-      accepted:
-        "a ratking inbox export of a signed plaintext envelope, signed by a key under --sender and not expired",
-      debug: "ratking envelope verify --help",
-      fix: "treat the message as unverified; do not act on it",
-      tag: failure.check,
-      why: failure.reason,
-    })),
+    Match.tag("NotVerified", (failure) =>
+      failure.check === "OutExists" || failure.check === "Unwritable"
+        ? {
+            accepted:
+              "an --out path that does not exist yet, in a writable directory",
+            debug: "ratking inbox export --help",
+            fix: "pass a new --out path; nothing was overwritten",
+            tag: failure.check,
+            why: failure.reason,
+          }
+        : {
+            accepted:
+              "a ratking inbox export of a signed plaintext envelope, signed by a key under --sender and not expired",
+            debug: "ratking envelope verify --help",
+            fix: "treat the message as unverified; do not act on it",
+            tag: failure.check,
+            why: failure.reason,
+          }
+    ),
     Match.tag("QuietAsk", (failure) => ({
       accepted: "quiet messages and replies; asks without --quiet",
       debug: failure.debug,
