@@ -14,6 +14,14 @@ import { it } from "@effect/vitest";
 import { Schema } from "effect";
 import { describe, expect } from "vitest";
 
+const python = spawnSync(
+  "python3",
+  ["-c", "import sys; print(sys.executable)"],
+  {
+    encoding: "utf-8",
+  }
+).stdout.trim();
+
 const script = (file: string, body: string) => {
   writeFileSync(file, `#!/usr/bin/env bash\nset -eu\n${body}\n`, {
     mode: 0o700,
@@ -57,7 +65,7 @@ describe.skipIf(process.platform !== "linux")(
           const daemon = path.join(bin, "tailscaled");
           writeFileSync(
             daemon,
-            `#!/usr/bin/env python3\nimport os,socket,sys,time,signal\nhome=os.environ["HOME"]\nwith open(home+"/starts","a") as f: f.write("start\\n")\nif os.environ.get("FAKE_LIVE")=="1": signal.pause()\ntime.sleep(${scenario === "delayed" ? 2 : 0})\nsock=next(a.split("=",1)[1] for a in sys.argv if a.startswith("--socket="))\ns=socket.socket(socket.AF_UNIX);s.bind(sock)\nopen(home+"/ready","w").close()\nsignal.pause()\n`,
+            `#!${python}\nimport os,socket,sys,time,signal\nhome=os.environ["HOME"]\nwith open(home+"/starts","a") as f: f.write("start\\n")\nif os.environ.get("FAKE_LIVE")=="1": signal.pause()\ntime.sleep(${scenario === "delayed" ? 2 : 0})\nsock=next(a.split("=",1)[1] for a in sys.argv if a.startswith("--socket="))\ns=socket.socket(socket.AF_UNIX);s.bind(sock)\nopen(home+"/ready","w").close()\nsignal.pause()\n`,
             { mode: 0o700 }
           );
           const sha = "b".repeat(40);
@@ -91,7 +99,7 @@ describe.skipIf(process.platform !== "linux")(
 
           if (scenario === "stale") {
             expect(
-              spawnSync("python3", [
+              spawnSync(python, [
                 "-c",
                 "import socket,sys;s=socket.socket(socket.AF_UNIX);s.bind(sys.argv[1])",
                 sock,
