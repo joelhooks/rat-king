@@ -7,7 +7,7 @@ import { backupScript } from "../../../stacks/nest/backup-script.ts";
 import { localExec } from "../src/local-exec.ts";
 
 const fixture = String.raw`
-import base64, contextlib, io, json, os, pathlib, subprocess, sys, tarfile, tempfile
+import base64, contextlib, hashlib, io, json, os, pathlib, subprocess, sys, tarfile, tempfile
 script = sys.argv[1].replace('fcntl.ioctl(dst.fileno(), FICLONE, src.fileno())', 'raise OSError("reflink unavailable")')
 layouts = json.loads(sys.argv[2])
 assert script != sys.argv[1]
@@ -53,9 +53,15 @@ with tempfile.TemporaryDirectory() as tmp:
             assert allocated(staged) < source.stat().st_size, (key, allocated(staged), source.stat().st_size)
         assert entries[key][4] is None, entries[key]
     run('pack', str(staging))
+    sealed = json.loads((staging/'entries.json').read_text())
+    assert not (staging/'entries.sealed').exists()
+    assert sealed.keys() == entries.keys()
+    assert all(value is None or value[4] is not None for value in sealed.values()), sealed
     with tarfile.open(staging/'mailbox.tar.gz') as archive:
         for key in keys:
-            assert archive.extractfile(key).read() == (data/key).read_bytes(), key
+            archived = archive.extractfile(key).read()
+            assert archived == (data/key).read_bytes(), key
+            assert sealed[key][4] == hashlib.sha256(archived).hexdigest(), key
     print('SPARSE_PASSED')
 `;
 
@@ -78,7 +84,7 @@ const encode = (layout: typeof Layout.Type) => ({
 });
 
 it.effect.prop(
-  "stopped copies of sparse files stay byte-identical, keep holes unallocated, and are sealed into the archive after restart",
+  "stopped copies of sparse files stay byte-identical, keep holes unallocated, and are sealed into the archive and the on-disk inventory after restart",
   {
     layouts: Arbitrary.schema(
       Schema.Array(Schema.Tuple([Layout, Layout])).check(
