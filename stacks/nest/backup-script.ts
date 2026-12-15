@@ -43,7 +43,7 @@ SETTLE_NS = 2000000000
 TAIL_CHECK = 65536
 FICLONE = 0x40049409
 LEGACY_STAGING_FILES = {'objects.tar', 'celld.tar', 'objects.tar.gz', 'celld.tar.gz', 'objects.tar.sqlite', 'objects.tar.sqlite-journal', 'objects.tar.data'}
-STAGING_FILES = LEGACY_STAGING_FILES | {'snapshot.json', 'precopy.json', 'precopy-ready.json', 'entries.json', 'archive.json', SNAPSHOT_ARCHIVE}
+STAGING_FILES = LEGACY_STAGING_FILES | {'snapshot.json', 'precopy.json', 'precopy-ready.json', 'entries.json', 'entries.sealed', 'archive.json', SNAPSHOT_ARCHIVE}
 PUBLISH_FILES = {'objects.tar', 'celld.tar', 'objects.tar.gz', 'celld.tar.gz', SNAPSHOT_ARCHIVE, 'manifest.pending', 'manifest.json'}
 def regular(path):
     return path.is_file() and not path.is_symlink()
@@ -710,6 +710,10 @@ elif operation == 'pack':
     trees = json.loads((staging / 'snapshot.json').read_text())
     entries = json.loads((staging / 'entries.json').read_text())
     seal_pending(staging, entries)
+    (staging / 'entries.sealed').unlink(missing_ok=True)
+    write_synced(staging / 'entries.sealed', entries)
+    os.replace(staging / 'entries.sealed', staging / 'entries.json')
+    sync_directory(staging)
     verify_snapshot(staging, entries, trees)
     target = staging / SNAPSHOT_ARCHIVE
     h = hashlib.sha256()
