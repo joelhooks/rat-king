@@ -7,7 +7,11 @@ import type { AsyncCommand } from "fast-check";
 import { expect } from "vitest";
 
 import { RelayFailure } from "../../stacks/nest/billing-failure.ts";
-import { HookRelay, relayHookAlert } from "../../stacks/nest/hook-relay.ts";
+import {
+  HookRelay,
+  reconcileCopies,
+  relayHookAlert,
+} from "../../stacks/nest/hook-relay.ts";
 import type {
   HookJournalEntryValue,
   WakeIntent,
@@ -58,7 +62,7 @@ const sealedFor = (index: number): typeof Sealed.Type => {
 };
 
 it.effect.prop(
-  "models sends, copies and crash windows: one seal, copies after the primary, wake intent kept, ack only after delivery",
+  "models sends, copies and crash windows: one seal, copies after the primary, wake intent kept, a refused primary is terminal, ack only after delivery",
   { input: Arbitrary.schema(Input) },
   ({ input }) =>
     Effect.gen(function* modelTest() {
@@ -90,6 +94,7 @@ it.effect.prop(
 
       interface Model {
         acked: boolean;
+        refused: boolean;
       }
 
       const commands: AsyncCommand<Model, object>[] = input.passes.map(
@@ -98,6 +103,7 @@ it.effect.prop(
           run: async (model) => {
             const outcomes = [...pass.sends];
             let saveCrashed = false;
+            let primaryRefused = false;
             const beforeAcks = acks;
 
             const relay = HookRelay.of({
@@ -151,11 +157,17 @@ it.effect.prop(
                 expect(deliveries).toContainEqual(sealed);
                 expect(intent).toEqual(expectedIntent(sealed.to));
 
-                if (sealed.to !== "primary-desk") {
+                if (sealed.to === "primary-desk") {
+                  expect(journal?.deliveries[0]?.state).toBe("pending");
+                } else {
                   expect(journal?.deliveries[0]?.state).toBe("sent");
                 }
 
                 const outcome = outcomes.shift() ?? "success";
+
+                if (sealed.to === "primary-desk" && outcome === "refused") {
+                  primaryRefused = true;
+                }
 
                 if (outcome === "success" || outcome === "lost") {
                   admitted.add(sealed.messageId);
@@ -182,7 +194,21 @@ it.effect.prop(
               expect(Result.getOrUndefined(result)).toBe("acked");
             }
 
+            if (primaryRefused && !saveCrashed) {
+              expect(journal?.deliveries[0]?.state).toBe("refused");
+            }
+
+            if (journal?.deliveries[0]?.state === "refused") {
+              model.refused = true;
+            }
+
+            if (model.refused) {
+              expect(acks).toBe(beforeAcks);
+              expect(Result.getOrUndefined(result)).toBe("refused");
+            }
+
             if (
+              !model.refused &&
               pass.crash === "none" &&
               pass.sends
                 .slice(0, deliveries.length)
@@ -196,7 +222,58 @@ it.effect.prop(
       );
 
       yield* Effect.promise(() =>
-        asyncModelRun(() => ({ model: { acked: false }, real: {} }), commands)
+        asyncModelRun(
+          () => ({ model: { acked: false, refused: false }, real: {} }),
+          commands
+        )
       );
     })
+);
+
+const Delivery = Schema.Struct({
+  role: Schema.Literals(["to", "cc"]),
+  state: Schema.Literals(["pending", "sent", "refused", "dropped"]),
+  to: Schema.Literals(["copy-a", "copy-b", "copy-c"]),
+});
+
+it.prop(
+  "on reload, pending copies to names no longer in the stage cc are dropped and nothing else changes",
+  {
+    copies: Arbitrary.schema(
+      Schema.Array(Delivery).check(Schema.isMaxLength(3))
+    ),
+    current: Arbitrary.schema(
+      Schema.Array(Schema.Literals(["copy-a", "copy-b", "copy-c"]))
+    ),
+  },
+  ({ copies, current }) => {
+    const entry: HookJournalEntryValue = {
+      alert: { id: "c".repeat(64), payload: null, receivedAt: 0 },
+      deliveries: [
+        { role: "to", sealed: sealedFor(0), state: "sent" },
+        ...copies.map(({ state, to }, index) => ({
+          role: "cc" as const,
+          sealed: { ...sealedFor(index + 1), to },
+          state,
+        })),
+      ],
+      wake: false,
+    };
+
+    const reconciled = reconcileCopies(entry, current);
+
+    expect(reconciled.deliveries[0]).toEqual(entry.deliveries[0]);
+
+    for (const [index, before] of entry.deliveries.entries()) {
+      const after = reconciled.deliveries[index];
+
+      const stale =
+        before.role === "cc" &&
+        before.state === "pending" &&
+        !current.some((name) => name === before.sealed.to);
+
+      expect(after?.state).toBe(stale ? "dropped" : before.state);
+      expect(after?.sealed).toEqual(before.sealed);
+    }
+  }
 );

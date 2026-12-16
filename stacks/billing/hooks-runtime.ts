@@ -122,11 +122,10 @@ export const run = (action: Action, offline: boolean, ids: readonly string[]) =>
             ConfigProvider.fromUnknown(
               Object.fromEntries(
                 ["HOOK_PULL_CREDENTIAL", ...ids.map(hookSecretBinding)].map(
-                  (name) => [name, "offline-unset"]
+                  (name) => [name, `offline-unset-${name}`]
                 )
               )
-            ),
-            { asPrimary: true }
+            )
           )
         : Layer.empty
     )

@@ -1,15 +1,21 @@
 import { it } from "@effect/vitest";
-import { Arbitrary, DateTime, Effect, Schema } from "effect";
+import { Arbitrary, DateTime, Effect, Match, Option, Schema } from "effect";
 import { expect } from "vitest";
 
 import { AgentName } from "../../packages/ratking-client/src/name.ts";
+import { findSecret } from "../../packages/ratking-client/src/secret-guard.ts";
 import {
   EXCERPT_LIMIT,
   formatPacific,
   hookMail,
   SUMMARY_LIMIT,
+  withholdLeaks,
 } from "../../stacks/nest/hook-alert.ts";
-import { HookRoute, Severity } from "../../stacks/nest/hook-config.ts";
+import {
+  HookRoute,
+  HookSettings,
+  Severity,
+} from "../../stacks/nest/hook-config.ts";
 import type {
   HookRouteValue,
   SeverityValue,
@@ -210,4 +216,121 @@ it.effect(
       );
       expect(mail.wake).toBe(false);
     })
+);
+
+it.prop(
+  "an action nested under event, as some templates send it, decodes like the top-level form",
+  {
+    action: Arbitrary.schema(Action),
+    monitor: Arbitrary.schema(Word),
+    route: Arbitrary.schema(HookRoute),
+  },
+  ({ action, monitor, route }) => {
+    const mapped = routeOf(route, { monitors: { [monitor]: "critical" } });
+
+    const fields = {
+      monitorID: monitor,
+      title: "Axiom Monitor Test Triggered",
+      value: 57_347,
+    };
+
+    const nested = hookMail(mapped, alertOf({ event: { ...fields, action } }));
+
+    const flat = hookMail(mapped, alertOf({ action, event: fields }));
+
+    expect(nested.wake).toBe(action === "Open");
+    expect(nested.summary).toBe(flat.summary);
+  }
+);
+
+const HIGH_ENTROPY = "Zq8xT4mW2pL9vK6nR3sY7bH5cJ1dF0gE";
+
+const Planted = Schema.Struct({
+  github: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9]{36}$/u)),
+  place: Schema.Literals(["title", "body", "unknown", "header"]),
+  shift: Schema.Int.check(Schema.isBetween({ maximum: 31, minimum: 0 })),
+});
+
+it.prop(
+  "credential-shaped values never reach the sealed summary or body",
+  { planted: Arbitrary.schema(Planted), route: Arbitrary.schema(HookRoute) },
+  ({ planted, route }) => {
+    const github = `ghp_${planted.github}`;
+    const rotated = `${HIGH_ENTROPY.slice(planted.shift)}${HIGH_ENTROPY.slice(0, planted.shift)}`;
+    const labelled = `api_key=${rotated}`;
+    const bearer = `Bearer opaque${planted.shift}value`;
+    const text = `leaked ${github} and ${labelled}`;
+
+    const payload = Match.value(planted.place).pipe(
+      Match.when("title", () => ({ action: "Open", event: { title: text } })),
+      Match.when("body", () => ({
+        action: "Open",
+        event: { body: text, matchedEvent: { note: text } },
+      })),
+      Match.when("unknown", () => ({ dump: text })),
+      Match.orElse(() => ({
+        action: "Open",
+        headers: { Authorization: bearer },
+      }))
+    );
+
+    const mail = hookMail(route, alertOf(payload));
+
+    for (const secret of [github, rotated, bearer]) {
+      expect(mail.summary).not.toContain(secret);
+      expect(mail.body).not.toContain(secret);
+    }
+
+    expect(
+      Option.isNone(findSecret({ body: mail.body, summary: mail.summary }))
+    ).toBe(true);
+  }
+);
+
+it.prop(
+  "stage hooks refuse two routes naming the same webhook secret",
+  { route: Arbitrary.schema(HookRoute), twin: Arbitrary.schema(HookRoute) },
+  ({ route, twin }) => {
+    const settings = (secret: string) => ({
+      journal: "/example/journal",
+      origin: "https://hooks.example.invalid",
+      routes: [route, { ...twin, id: `${route.id.slice(0, 30)}-b`, secret }],
+    });
+
+    expect(Schema.is(HookSettings)(settings(route.secret))).toBe(false);
+    expect(Schema.is(HookSettings)(settings(`${route.secret}-other`))).toBe(
+      true
+    );
+  }
+);
+
+it.prop(
+  "the final scan withholds any mail text that still carries a credential, and leaves clean mail alone",
+  {
+    planted: Arbitrary.schema(Planted),
+    route: Arbitrary.schema(HookRoute),
+    where: Arbitrary.schema(Schema.Literals(["summary", "body", "none"])),
+  },
+  ({ planted, route, where }) => {
+    const token = `ghp_${planted.github}`;
+    const alert = alertOf({ action: "Open" });
+
+    const mail = {
+      body: where === "body" ? `detail ${token}` : "detail",
+      cc: [],
+      summary: where === "summary" ? `alert ${token}` : "alert",
+      to: route.to,
+      wake: true,
+    };
+
+    const guarded = withholdLeaks(route, alert, mail);
+
+    if (where === "none") {
+      expect(guarded).toEqual(mail);
+    } else {
+      expect(`${guarded.summary} ${guarded.body}`).not.toContain(token);
+      expect(guarded.summary).toContain("withheld");
+      expect(guarded.wake).toBe(true);
+    }
+  }
 );

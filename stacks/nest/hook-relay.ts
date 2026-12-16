@@ -14,7 +14,11 @@ export const hookRelayMachine = createMachine({
     acked: { type: "final" },
     delivered: { on: { ACK: { target: "acked" } } },
     delivering: {
-      on: { SETTLED: { target: "delivered" }, SUBMIT: { target: "sending" } },
+      on: {
+        PRIMARY_REFUSED: { target: "refused" },
+        SETTLED: { target: "delivered" },
+        SUBMIT: { target: "sending" },
+      },
     },
     held: { type: "final" },
     pending: { on: { SEALED: { target: "delivering" } } },
@@ -35,7 +39,7 @@ export const DeliveryRole = Schema.Literals(["to", "cc"]);
 export const HookDelivery = Schema.Struct({
   role: DeliveryRole,
   sealed: Sealed,
-  state: Schema.Literals(["pending", "sent", "refused"]),
+  state: Schema.Literals(["pending", "sent", "refused", "dropped"]),
 });
 
 export const HookJournalEntry = Schema.Struct({
@@ -45,6 +49,20 @@ export const HookJournalEntry = Schema.Struct({
 });
 
 export type HookJournalEntryValue = typeof HookJournalEntry.Type;
+
+export const reconcileCopies = (
+  entry: HookJournalEntryValue,
+  copies: readonly string[]
+): HookJournalEntryValue => ({
+  ...entry,
+  deliveries: entry.deliveries.map((delivery) =>
+    delivery.role === "cc" &&
+    delivery.state === "pending" &&
+    !copies.includes(delivery.sealed.to)
+      ? { ...delivery, state: "dropped" as const }
+      : delivery
+  ),
+});
 
 export interface WakeIntent {
   readonly wakeReason: "to" | "quiet" | "cc";
@@ -127,6 +145,14 @@ export const relayHookAlert = Effect.fn("Hooks.relayAlert")(
 
     [state] = transition(hookRelayMachine, state, { type: "SEALED" });
 
+    if (entry.deliveries[0]?.state === "refused") {
+      [state] = transition(hookRelayMachine, state, {
+        type: "PRIMARY_REFUSED",
+      });
+
+      return "refused";
+    }
+
     for (const [index, delivery] of entry.deliveries.entries()) {
       if (delivery.state !== "pending") {
         continue;
@@ -151,10 +177,6 @@ export const relayHookAlert = Effect.fn("Hooks.relayAlert")(
         yield* relay.refused(alert.id, delivery.sealed.to, code);
       }
 
-      if (state.matches("refused")) {
-        return "refused";
-      }
-
       const settled: "sent" | "refused" = code === 0 ? "sent" : "refused";
       const deliveries: HookJournalEntryValue["deliveries"] = entry.deliveries;
 
@@ -165,6 +187,10 @@ export const relayHookAlert = Effect.fn("Hooks.relayAlert")(
         ),
       };
       yield* relay.save(entry);
+
+      if (state.matches("refused")) {
+        return "refused";
+      }
     }
 
     [state] = transition(hookRelayMachine, state, { type: "SETTLED" });

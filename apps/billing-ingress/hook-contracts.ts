@@ -11,6 +11,22 @@ export const HookId = Schema.String.check(
 export const hookSecretBinding = (hook: string) =>
   `HOOK_SECRET_${hook.toUpperCase().replaceAll("-", "_")}` as const;
 
+export const HOOK_PULL_BINDING = "HOOK_PULL_CREDENTIAL";
+
+export const credentialCollisions = (
+  pull: string,
+  secrets: readonly (readonly [string, string])[]
+): readonly string[] => {
+  const all = [[HOOK_PULL_BINDING, pull] as const, ...secrets];
+
+  return all.flatMap(([name, value]) =>
+    value !== "" &&
+    all.some(([other, candidate]) => other !== name && candidate === value)
+      ? [name]
+      : []
+  );
+};
+
 export const HOOK_RATE_LIMIT = {
   limit: 30,
   namespaceId: 1002,

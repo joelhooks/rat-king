@@ -16,7 +16,7 @@ Each hook has an id matching `^[a-z][a-z0-9-]{0,31}$`, for example `egghead-web`
 | `GET /hooks/<id>/pull` | `Authorization: Bearer <pull token>` | 200 JSON array, at most 20 alerts; 401 without the token |
 | `POST /hooks/<id>/ack` | `Authorization: Bearer <pull token>` | 200 for `{ "ids": [...] }`; 400 for invalid input; 401 without the token |
 
-An id with no configured secret, or any other path, returns 404. A known path with the wrong method returns 405 and `Allow`. The 404 check runs before auth, so a caller can tell configured hook ids apart; the ids are not secret. Auth runs before any Durable Object stub is obtained. Each hook has its own Durable Object queue, keyed by id. The rate limit is 30 requests per 60 seconds per hook, on namespace 1002 (billing uses 1001).
+An id with no configured secret, or any other path, returns 404. A known path with the wrong method returns 405 and `Allow`. The 404 check runs before auth, so a caller can tell configured hook ids apart; the ids are not secret. Auth runs before any Durable Object stub is obtained. Every credential must be distinct: if two hooks share a secret value, or a hook secret equals the pull token, the Worker refuses auth with every colliding credential (401), and the plan refuses to deploy, naming the bindings but never the values. Each hook has its own Durable Object queue, keyed by id. The rate limit is 30 requests per 60 seconds per hook, on namespace 1002 (billing uses 1001).
 
 Replays dedupe as billing does: the alert id is the SHA-256 of the first top-level `alert_id`, `notification_id` or `id`, or else of the exact body. Axiom's default template has no notification id, so a retried identical body dedupes and a later firing with a new timestamp does not.
 
@@ -24,7 +24,9 @@ Replays dedupe as billing does: the alert id is the SHA-256 of the first top-lev
 
 Create a custom webhook notifier with URL `https://<hostname>/hooks/<id>`. Put `Authorization: Bearer <secret>` under **Webhook secret headers**. The default body template works unchanged. To add a monitor name or severity, extend the template, for example `"name": {{jsonString .Name}}` and `"labels": {{jsonArray .Labels}}`.
 
-The relay reads these fields, under `event` (default template) or at the top level (flat templates): `action` (`Open` or `Closed`, required), `name`, `title`, `monitorID`, `value`, `timestamp`, `labels`, `severity`, `body`, `description`, `monitorURL`, `queryURL`. A label is a string or an object with a string `name`.
+The relay reads these fields, under `event` (default template) or at the top level (flat templates): `action` (`Open` or `Closed`, required, at the top level or under `event`; `event` wins if both are present), `name`, `title`, `monitorID`, `value`, `timestamp`, `labels`, `severity`, `body`, `description`, `monitorURL`, `queryURL`. A label is a string or an object with a string `name`.
+
+Before any text is built, the relay redacts credential-shaped values with Rat King's outbound secret guard (`findSecret`). A string the guard flags becomes `[redacted]`, as does any string or number under a key that names a credential (authorization, cookie, password, secret, token, API key, private key). After the mail is built, the guard scans the summary and body again; if anything still matches, the text is replaced by a withheld notice that keeps the alert id and receipt time. The wake decision is unchanged.
 
 A body without a valid `action` still mails, quietly, with a summary of `<id>: unrecognized alert payload` and a raw excerpt capped at 4,000 characters.
 
@@ -68,13 +70,13 @@ The summary is one line, at most 280 characters: `<id> <severity>: <monitor> <fi
 }
 ```
 
-The recipient and copies come only from the route; a payload that names anyone else changes nothing. `secret` names the webhook secret in the secret store; only the deploy reads it. `identity` defaults to `rat_king_script_hook-alerts_identity`. The pull token comes from `HOOK_PULL_CREDENTIAL` with agent-secrets, or the systemd slot named by `RAT_KING_HOOK_PULL_SLOT`.
+Stage loading refuses two routes that name the same webhook secret. The recipient and copies come only from the route; a payload that names anyone else changes nothing. `secret` names the webhook secret in the secret store; only the deploy reads it. `identity` defaults to `rat_king_script_hook-alerts_identity`. The pull token comes from `HOOK_PULL_CREDENTIAL` with agent-secrets, or the systemd slot named by `RAT_KING_HOOK_PULL_SLOT`.
 
-For each route, one pass pulls `/hooks/<id>/pull` and relays each alert in order. Sealing happens once per alert: one encrypted envelope for the recipient, then one per copy, from the same payload. The journal (`<journal>/<id>/<alert id>.json`, mode 600, directory mode 700, outside the checkout) holds the alert, the envelopes, each envelope's state and the wake decision, fsynced before any send. Sends happen in process with an explicit intent: `to` and woken, or `quiet`, for the recipient; `cc` and not woken for copies. A copy is sent only after the recipient's envelope is accepted.
+For each route, one pass pulls `/hooks/<id>/pull` and relays each alert in order. Sealing happens once per alert: one encrypted envelope for the recipient, then one per copy, from the same payload. The journal (`<journal>/<id>/<alert id>.json`, mode 600, directory mode 700, outside the checkout) holds the alert, the envelopes, each envelope's state and the wake decision, fsynced before any send. On first use the relay creates the journal root and each hook directory, then fsyncs each new directory and its parent before writing anything into it, so a host crash cannot lose a saved envelope and force a new seal. Sends happen in process with an explicit intent: `to` and woken, or `quiet`, for the recipient; `cc` and not woken for copies. A copy is sent only after the recipient's envelope is accepted. On reload, a pending copy whose recipient is no longer in the route's `cc` is marked `dropped` and never sent.
 
-Outcomes follow billing's relay. Accepted marks that envelope sent. An uncertain send keeps the same envelope for the next pass, so a replay hits Rat King's admission dedupe instead of making a new message. A refused primary is logged and never acked. A refused copy is logged and dropped, and the alert is acked once the primary is in. A crash after send and before the journal write replays identical bytes; a crash after the write retries only ack. Exit 0 means every route finished, 3 means at least one send will retry, 2 means a refusal or a failed pass. One failing route does not stop the others.
+Outcomes follow billing's relay. Accepted marks that envelope sent. An uncertain send keeps the same envelope for the next pass, so a replay hits Rat King's admission dedupe instead of making a new message. A refused primary is terminal: the relay records `refused` for it in the journal and never resends or acks it, including on later passes that reload the entry. It stays in the ingress queue until the seven-day expiry. A refused copy is logged and dropped, and the alert is acked once the primary is in. A crash after send and before the journal write replays identical bytes; a crash after the write retries only ack. Exit 0 means every route finished, 3 means at least one send will retry, 2 means a refusal or a failed pass. One failing route does not stop the others.
 
-Run one relay job. Do not run a manual relay alongside the timer.
+One relay runs at a time. Each pass takes `<journal>/.hook-relay.lock`, which holds its process id. A second relay refuses while that process is alive and takes over the lock if the holder has died. The lock is removed when the pass ends.
 
 ## Deploy
 
@@ -94,7 +96,7 @@ RAT_KING_HOOK_IDS=example-web \
 node stacks/billing/hooks-cli.ts plan
 ```
 
-The offline plan is a hypothetical fresh-account create, as with billing: one new Worker with the queue, rate limit, pull token and one secret per hook. Before a live deploy, obtain a network-read plan with real external state and check it shows only that Worker, with no delete or replace.
+Offline, the secret inputs fall back to distinct placeholders, so values supplied in the environment are still checked for collisions. The offline plan is a hypothetical fresh-account create, as with billing: one new Worker with the queue, rate limit, pull token and one secret per hook. Before a live deploy, obtain a network-read plan with real external state and check it shows only that Worker, with no delete or replace.
 
 Adding a hook later means a new route in the stage file, a new id in `RAT_KING_HOOK_IDS`, a new secret, and a redeploy of the same Worker. Rollback: disable the Axiom notifier and stop the relay job, keeping queue and journal data. Removing one hook is a redeploy without its id. Deleting the Worker needs an inspected destroy plan and its own approval.
 

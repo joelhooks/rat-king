@@ -18,6 +18,7 @@ import { initialize, queueMethods } from "./queue.ts";
 const Mode = Schema.Literals([
   "ok",
   "replay",
+  "replay-acked",
   "missing",
   "wrong",
   "cross",
@@ -47,6 +48,7 @@ const statusOf = {
   "pull-denied": 401,
   rate: 429,
   replay: 200,
+  "replay-acked": 200,
   unknown: 404,
   wrong: 401,
 } as const;
@@ -216,15 +218,27 @@ it.effect.prop(
         expect((yield* send()).status).toBe(200);
       }
 
+      if (mode === "replay-acked") {
+        const first = yield* queueFor(hook).pull();
+        expect(first).toHaveLength(1);
+        yield* queueFor(hook).ack(first.map(({ id }) => id));
+        expect((yield* send()).status).toBe(200);
+      }
+
       expect(new Set(stubs)).toEqual(
         statusOf[mode] === 200 ? new Set([hook]) : new Set()
       );
 
-      const posted = ["ok", "replay", "rate", "oversize", "invalid"].includes(
-        mode
-      );
+      const posted = [
+        "ok",
+        "replay",
+        "replay-acked",
+        "rate",
+        "oversize",
+        "invalid",
+      ].includes(mode);
 
-      const requests = mode === "replay" ? 2 : 1;
+      const requests = mode.startsWith("replay") ? 2 : 1;
       expect(limitCalls).toBe(posted ? requests : 0);
 
       const stored =

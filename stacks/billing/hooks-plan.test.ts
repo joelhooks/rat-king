@@ -106,6 +106,40 @@ it.effect.prop(
   { arbitrary: { runs: 3 }, timeout: 30_000 }
 );
 
+it.effect.prop(
+  "a plan refuses credentials that share a value, naming bindings and never values",
+  {
+    ids: Schema.Array(
+      Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9-]{0,10}$/u))
+    ).check(Schema.isMinLength(1), Schema.isMaxLength(3)),
+  },
+  ({ ids }) =>
+    Effect.gen(function* collisionPlan() {
+      const unique = [...new Set(ids)];
+      const fs = yield* FileSystem.FileSystem;
+
+      const directory = yield* fs.makeTempDirectoryScoped({
+        prefix: "hooks-collision-proof-",
+      });
+
+      const result = plan(directory, {
+        ...Object.fromEntries(
+          unique.map((id) => [hookSecretBinding(id), "shared-cred-value"])
+        ),
+        HOOK_PULL_CREDENTIAL: "shared-cred-value",
+        RAT_KING_HOOKS_HOSTNAME: "hooks.example.invalid",
+        RAT_KING_HOOK_IDS: unique.join(","),
+      });
+
+      expect(result.status).not.toBe(0);
+      expect(result.stdout + result.stderr).toContain(
+        "Hook credentials must be distinct"
+      );
+      expect(result.stdout + result.stderr).not.toContain("shared-cred-value");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 2 }, timeout: 30_000 }
+);
+
 it("a hooks deploy without explicit approval is refused", () => {
   const denied = spawnSync(
     process.execPath,

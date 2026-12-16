@@ -36,6 +36,11 @@ export const HookSettings = Schema.Struct({
     Schema.makeFilter(
       (routes) => new Set(routes.map(({ id }) => id)).size === routes.length,
       { expected: "unique hook ids" }
+    ),
+    Schema.makeFilter(
+      (routes) =>
+        new Set(routes.map(({ secret }) => secret)).size === routes.length,
+      { expected: "a distinct webhook secret name per hook" }
     )
   ),
 });

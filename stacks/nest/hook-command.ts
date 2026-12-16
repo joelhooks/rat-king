@@ -38,7 +38,13 @@ import {
 import { RelayFailure } from "./billing-failure.ts";
 import { hookMail } from "./hook-alert.ts";
 import type { HookRouteValue, HookSettingsValue } from "./hook-config.ts";
-import { HookJournalEntry, HookRelay, relayHookAlert } from "./hook-relay.ts";
+import { acquireRelayLock, durableDirectory } from "./hook-journal.ts";
+import {
+  HookJournalEntry,
+  HookRelay,
+  reconcileCopies,
+  relayHookAlert,
+} from "./hook-relay.ts";
 import { prepareScript } from "./send.ts";
 import { loadStageConfig } from "./stage-config.ts";
 
@@ -114,16 +120,11 @@ const relayRoute = Effect.fn("Nest.hookRoute")(function* relayRoute(
   const identity = settings.identity ?? HOOK_SIGNER;
 
   const root = yield* fs.realPath(path.resolve(import.meta.dirname, "../.."));
-  const directory = path.join(path.resolve(settings.journal), route.id);
 
-  yield* fs.makeDirectory(directory, { mode: 0o700, recursive: true });
-  const canonical = yield* fs.realPath(directory);
-
-  if (canonical === root || canonical.startsWith(`${root}/`)) {
-    return yield* new RelayFailure({ operation: "journal-must-be-external" });
-  }
-
-  yield* fs.chmod(canonical, 0o700);
+  const canonical = yield* durableDirectory(
+    path.join(path.resolve(settings.journal), route.id),
+    root
+  );
 
   const journalPath = (id: string) => path.join(canonical, `${id}.json`);
   const client = (yield* HttpClient.HttpClient).pipe(HttpClient.filterStatusOk);
@@ -192,7 +193,7 @@ const relayRoute = Effect.fn("Nest.hookRoute")(function* relayRoute(
           });
         }
 
-        return entry;
+        return reconcileCopies(entry, route.cc ?? []);
       }).pipe(Effect.mapError(failure("journal-load"))),
     refused: (_id, to, code) =>
       Console.error(
@@ -339,6 +340,16 @@ const relayRoute = Effect.fn("Nest.hookRoute")(function* relayRoute(
   return outcomes.includes("retry") ? 3 : 0;
 });
 
+const processAlive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+
+    return true;
+  } catch (error) {
+    return Predicate.hasProperty(error, "code") && error.code === "EPERM";
+  }
+};
+
 const passCode = (codes: readonly number[]) => {
   if (codes.includes(2)) {
     return 2;
@@ -369,6 +380,15 @@ export const hookCommand = Effect.fn("Nest.hook-relay")(function* hookCommand(
 
     const origin = yield* httpsOrigin(settings.origin);
     const token = yield* pullToken();
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+
+    const journal = yield* durableDirectory(
+      path.resolve(settings.journal),
+      yield* fs.realPath(path.resolve(import.meta.dirname, "../.."))
+    );
+
+    yield* acquireRelayLock(journal, process.pid, processAlive);
 
     return yield* Effect.forEach(
       settings.routes,
@@ -384,6 +404,7 @@ export const hookCommand = Effect.fn("Nest.hook-relay")(function* hookCommand(
       { concurrency: 1 }
     );
   }).pipe(
+    Effect.scoped,
     Effect.provide(FetchHttpClient.layer),
     Effect.tapError((error) =>
       Console.error(

@@ -2,6 +2,7 @@ import { Option, Predicate, Schema } from "effect";
 
 import type { AlertValue } from "../../apps/billing-ingress/contracts.ts";
 import { isJsonObject } from "../../apps/billing-ingress/contracts.ts";
+import { findSecret } from "../../packages/ratking-client/src/secret-guard.ts";
 import { Severity } from "./hook-config.ts";
 import type {
   HookRouteValue,
@@ -17,7 +18,10 @@ export const EXCERPT_LIMIT = 4000;
 
 const Scalar = Schema.Union([Schema.Finite, Schema.String]);
 
+export const Action = Schema.Literals(["Open", "Closed"]);
+
 const Fields = {
+  action: Schema.optionalKey(Action),
   body: Schema.optionalKey(Schema.String),
   description: Schema.optionalKey(Schema.String),
   labels: Schema.optionalKey(Schema.Array(Schema.Json)),
@@ -33,7 +37,6 @@ const Fields = {
 
 export const AxiomNotification = Schema.Struct({
   ...Fields,
-  action: Schema.Literals(["Open", "Closed"]),
   event: Schema.optionalKey(Schema.Struct(Fields)),
 });
 
@@ -105,10 +108,8 @@ export const severityOf = (
   return Option.getOrElse(declared, () => mapping?.default ?? "warn");
 };
 
-export const wakes = (
-  action: AxiomNotificationValue["action"],
-  severity: SeverityValue
-) => action === "Open" && rank[severity] >= rank.high;
+export const wakes = (action: typeof Action.Type, severity: SeverityValue) =>
+  action === "Open" && rank[severity] >= rank.high;
 
 const GO_TIME =
   /^(?<date>\d{4}-\d{2}-\d{2})[ T](?<time>\d{2}:\d{2}:\d{2})(?<fraction>\.\d+)?(?: ?(?<zone>Z|[+-]\d{2}:?\d{2}))?(?: UTC)?$/u;
@@ -154,15 +155,16 @@ export interface HookMail {
   readonly wake: boolean;
 }
 
-export const hookMail = (
-  route: HookRouteValue,
-  alert: AlertValue
-): HookMail => {
+const composeMail = (route: HookRouteValue, alert: AlertValue): HookMail => {
   const recipients = { cc: route.cc ?? [], to: route.to };
   const decoded = Schema.decodeUnknownOption(AxiomNotification)(alert.payload);
   const raw = JSON.stringify(alert.payload, null, 2);
 
-  if (Option.isNone(decoded)) {
+  const action = Option.flatMapNullishOr(decoded, (notification) =>
+    field(notification, "action")
+  );
+
+  if (Option.isNone(decoded) || Option.isNone(action)) {
     return {
       ...recipients,
       body: [
@@ -183,7 +185,7 @@ export const hookMail = (
 
   const notification = decoded.value;
   const severity = severityOf(notification, route.severity);
-  const state = notification.action === "Open" ? "firing" : "resolved";
+  const state = action.value === "Open" ? "firing" : "resolved";
 
   const name =
     field(notification, "name") ??
@@ -228,6 +230,68 @@ export const hookMail = (
       ),
       SUMMARY_LIMIT
     ),
-    wake: wakes(notification.action, severity),
+    wake: wakes(action.value, severity),
   };
 };
+
+export const REDACTED = "[redacted]";
+
+const SENSITIVE_KEY =
+  /authorization|cookie|password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|credential/iu;
+
+const leaks = (text: string) => Option.isSome(findSecret({ body: text }));
+
+export const redactJson = (value: Schema.Json): Schema.Json => {
+  if (Predicate.isString(value)) {
+    return leaks(value) ? REDACTED : value;
+  }
+
+  if (Array.isArray(value)) {
+    return value.map(redactJson);
+  }
+
+  if (!isJsonObject(value)) {
+    return value;
+  }
+
+  return Object.fromEntries(
+    Object.entries(value).map(([key, entry]) => {
+      const scalar = Predicate.isString(entry) || Predicate.isNumber(entry);
+
+      if (
+        scalar &&
+        (SENSITIVE_KEY.test(key) || leaks(`${key}: ${String(entry)}`))
+      ) {
+        return [key, REDACTED];
+      }
+
+      return [key, redactJson(entry)];
+    })
+  );
+};
+
+export const withholdLeaks = (
+  route: HookRouteValue,
+  alert: AlertValue,
+  mail: HookMail
+): HookMail => {
+  if (Option.isNone(findSecret({ body: mail.body, summary: mail.summary }))) {
+    return mail;
+  }
+
+  return {
+    ...mail,
+    body: `Hook ${route.id} withheld this alert's text: it still looked like it carried a credential after redaction. Received ${formatPacific(alert.receivedAt)}; alert id ${alert.id}.`,
+    summary: clip(
+      `${route.id}: alert text withheld (credential-shaped content), ${formatPacific(alert.receivedAt)}`,
+      SUMMARY_LIMIT
+    ),
+  };
+};
+
+export const hookMail = (route: HookRouteValue, alert: AlertValue): HookMail =>
+  withholdLeaks(
+    route,
+    alert,
+    composeMail(route, { ...alert, payload: redactJson(alert.payload) })
+  );

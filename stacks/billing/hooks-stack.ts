@@ -1,10 +1,10 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import { localState, Stack } from "alchemy";
 import * as Provider from "alchemy/Provider";
-import { Config, Effect, Path } from "effect";
-import type { Redacted } from "effect";
+import { Config, Effect, Path, Redacted } from "effect";
 
 import {
+  credentialCollisions,
   HOOK_RATE_LIMIT,
   hookSecretBinding,
 } from "../../apps/billing-ingress/hook-contracts.ts";
@@ -74,6 +74,22 @@ export const hooksStack = (offline: boolean) =>
         { concurrency: 1 }
       );
 
+      const pull = yield* Config.Redacted("HOOK_PULL_CREDENTIAL");
+
+      const colliding = credentialCollisions(
+        Redacted.value(pull),
+        secrets.map(
+          ([hook, secret]) =>
+            [hookSecretBinding(hook), Redacted.value(secret)] as const
+        )
+      );
+
+      if (colliding.length > 0) {
+        return yield* Effect.die(
+          `Hook credentials must be distinct; shared value in ${colliding.join(", ")}`
+        );
+      }
+
       const script = yield* workerBundle(
         path.resolve(
           import.meta.dirname,
@@ -83,12 +99,7 @@ export const hooksStack = (offline: boolean) =>
 
       const worker = yield* Cloudflare.Worker(
         "ingress",
-        hookWorkerProps(
-          hostname,
-          script,
-          yield* Config.Redacted("HOOK_PULL_CREDENTIAL"),
-          secrets
-        )
+        hookWorkerProps(hostname, script, pull, secrets)
       );
 
       return { url: worker.url };
