@@ -1,0 +1,202 @@
+// @effect-diagnostics asyncFunction:off -- fast-check models execute Effect at the test boundary.
+/* oxlint-disable typescript/promise-function-async -- asyncModelRun is a Promise-based test adapter. */
+import { it } from "@effect/vitest";
+import { Arbitrary, Effect, Result, Schema } from "effect";
+import { asyncModelRun } from "fast-check";
+import type { AsyncCommand } from "fast-check";
+import { expect } from "vitest";
+
+import { RelayFailure } from "../../stacks/nest/billing-failure.ts";
+import { HookRelay, relayHookAlert } from "../../stacks/nest/hook-relay.ts";
+import type {
+  HookJournalEntryValue,
+  WakeIntent,
+} from "../../stacks/nest/hook-relay.ts";
+import type { Sealed } from "../../stacks/nest/seal.ts";
+
+const Outcome = Schema.Literals(["success", "refused", "uncertain", "lost"]);
+
+const Pass = Schema.Struct({
+  crash: Schema.Literals(["none", "save", "ack"]),
+  sends: Schema.Tuple([Outcome, Outcome, Outcome]),
+});
+
+const Input = Schema.Struct({
+  copies: Schema.Int.check(Schema.isBetween({ maximum: 2, minimum: 0 })),
+  passes: Schema.Array(Pass).check(
+    Schema.isMinLength(3),
+    Schema.isMaxLength(25)
+  ),
+  payload: Schema.Json,
+  receivedAt: Schema.Finite,
+  wake: Schema.Boolean,
+});
+
+const exitCode = { lost: 3, refused: 2, success: 0, uncertain: 3 } as const;
+
+const names = ["primary-desk", "copy-a", "copy-b"];
+
+const sealedFor = (index: number): typeof Sealed.Type => {
+  const messageId = `222222222222${index + 2}`;
+
+  return {
+    envelope: {
+      aad: {
+        messageId,
+        recipientDid: `did:web:${names[index] ?? "x"}.example.invalid`,
+        recipientKeyId: `did:web:${names[index] ?? "x"}.example.invalid#encryption`,
+        senderDid: "did:web:hook-alerts.example.invalid",
+      },
+      ciphertext: { $bytes: "AQ==" },
+      enc: { $bytes: "AQ==" },
+      suite: { aeadId: 1, kdfId: 1, kemId: 16 },
+      version: 1,
+    },
+    messageId,
+    to: names[index] ?? "x",
+  };
+};
+
+it.effect.prop(
+  "models sends, copies and crash windows: one seal, copies after the primary, wake intent kept, ack only after delivery",
+  { input: Arbitrary.schema(Input) },
+  ({ input }) =>
+    Effect.gen(function* modelTest() {
+      const alert = {
+        id: "a".repeat(64),
+        payload: input.payload,
+        receivedAt: input.receivedAt,
+      };
+
+      const deliveries = Array.from({ length: input.copies + 1 }, (_, index) =>
+        sealedFor(index)
+      );
+
+      let journal: HookJournalEntryValue | undefined;
+      let seals = 0;
+      let acks = 0;
+      const admitted = new Set<string>();
+      const outer = yield* Effect.context();
+
+      const expectedIntent = (to: string): WakeIntent => {
+        if (to !== "primary-desk") {
+          return { wakeReason: "cc", woke: false };
+        }
+
+        return input.wake
+          ? { wakeReason: "to", woke: true }
+          : { wakeReason: "quiet", woke: false };
+      };
+
+      interface Model {
+        acked: boolean;
+      }
+
+      const commands: AsyncCommand<Model, object>[] = input.passes.map(
+        (pass) => ({
+          check: (model) => !model.acked,
+          run: async (model) => {
+            const outcomes = [...pass.sends];
+            let saveCrashed = false;
+            const beforeAcks = acks;
+
+            const relay = HookRelay.of({
+              ack: () => {
+                expect(journal?.deliveries[0]?.state).toBe("sent");
+                expect(
+                  journal?.deliveries.every(({ state }) => state !== "pending")
+                ).toBe(true);
+
+                if (pass.crash === "ack") {
+                  return Effect.fail(
+                    new RelayFailure({ operation: "simulated-ack-crash" })
+                  );
+                }
+
+                acks += 1;
+
+                return Effect.void;
+              },
+              load: () => Effect.succeed(journal),
+              refused: () => Effect.void,
+              save: (entry) => {
+                const progressed = entry.deliveries.some(
+                  ({ state }) => state !== "pending"
+                );
+
+                if (progressed && pass.crash === "save" && !saveCrashed) {
+                  saveCrashed = true;
+
+                  return Effect.fail(
+                    new RelayFailure({ operation: "simulated-save-crash" })
+                  );
+                }
+
+                journal = entry;
+
+                return Effect.void;
+              },
+              seal: () => {
+                seals += 1;
+
+                return Effect.succeed({
+                  deliveries: deliveries.map((sealed, index) => ({
+                    role: index === 0 ? ("to" as const) : ("cc" as const),
+                    sealed,
+                  })),
+                  wake: input.wake,
+                });
+              },
+              send: (sealed, intent) => {
+                expect(deliveries).toContainEqual(sealed);
+                expect(intent).toEqual(expectedIntent(sealed.to));
+
+                if (sealed.to !== "primary-desk") {
+                  expect(journal?.deliveries[0]?.state).toBe("sent");
+                }
+
+                const outcome = outcomes.shift() ?? "success";
+
+                if (outcome === "success" || outcome === "lost") {
+                  admitted.add(sealed.messageId);
+                }
+
+                return Effect.succeed(exitCode[outcome]);
+              },
+            });
+
+            // oxlint-disable-next-line effect-tests/no-manual-effect-runtime-in-tests -- asyncModelRun requires a Promise command.
+            const result = await Effect.runPromiseWith(outer)(
+              relayHookAlert(alert).pipe(
+                Effect.provideService(HookRelay, relay),
+                Effect.result
+              )
+            );
+
+            expect(seals).toBe(1);
+            expect(journal?.wake).toBe(input.wake);
+            expect(admitted.size).toBeLessThanOrEqual(deliveries.length);
+
+            if (acks > beforeAcks) {
+              model.acked = true;
+              expect(Result.getOrUndefined(result)).toBe("acked");
+            }
+
+            if (
+              pass.crash === "none" &&
+              pass.sends
+                .slice(0, deliveries.length)
+                .every((s) => s === "success")
+            ) {
+              expect(model.acked).toBe(true);
+            }
+          },
+          toString: () => JSON.stringify(pass),
+        })
+      );
+
+      yield* Effect.promise(() =>
+        asyncModelRun(() => ({ model: { acked: false }, real: {} }), commands)
+      );
+    })
+);

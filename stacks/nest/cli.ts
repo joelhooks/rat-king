@@ -383,6 +383,15 @@ const scriptCommand = () => {
     return billingCommand(process.argv.slice(3));
   }
 
+  if (process.argv[2] === "hook-relay") {
+    return Effect.tryPromise({
+      catch: () => new FleetError({ reason: "Hook relay command unavailable" }),
+      try: async () => await import("./hook-command.ts"),
+    }).pipe(
+      Effect.flatMap(({ hookCommand }) => hookCommand(process.argv.slice(3)))
+    );
+  }
+
   if (process.argv[2] === "ops-front-desk-send") {
     return frontDeskCommand(process.argv.slice(3)).pipe(
       Effect.provide(FetchHttpClient.layer),

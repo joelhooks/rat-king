@@ -15,6 +15,7 @@ import {
   SecretSourceMode,
 } from "../../packages/ratking-client/src/systemd-credentials.ts";
 import { AlarmSettings } from "./alarm-config.ts";
+import { HookSettings } from "./hook-config.ts";
 import { WeeklyRestoreDrill } from "./restore-drill-units.ts";
 import { ShipAttempt, ShipSettings } from "./ship-config.ts";
 
@@ -85,6 +86,7 @@ export const StageConfig = Schema.Struct({
       ),
     })
   ),
+  hooks: Schema.optionalKey(HookSettings),
   mintHost: Schema.optionalKey(
     Schema.Struct({
       did: Text,
