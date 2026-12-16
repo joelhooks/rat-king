@@ -13,6 +13,7 @@ import {
   reconcileCopies,
   relayHookAlert,
   reloadEntry,
+  StoredJournalJson,
 } from "../../stacks/nest/hook-relay.ts";
 import type {
   HookJournalEntryValue,
@@ -64,7 +65,7 @@ const sealedFor = (index: number): typeof Sealed.Type => {
 };
 
 it.effect.prop(
-  "models sends, copies and crash windows: one seal, copies after the primary, wake intent kept, a refused primary is recorded terminal, never resent, noticed once, then acked",
+  "models sends, copies and crash windows: one seal, copies after the primary, wake intent kept, a refused primary is recorded terminal, never resent, noticed, then acked",
   { input: Arbitrary.schema(Input) },
   ({ input }) =>
     Effect.gen(function* modelTest() {
@@ -320,22 +321,27 @@ it.prop(
   }
 );
 
+const State = Schema.Literals(["pending", "sent", "refused", "dropped"]);
+
 it.prop(
-  "a pre-redaction journal entry with anything pending is resealed; a settled one continues",
+  "reloading stored journal JSON never reseals or resends a settled primary: a legacy entry is resealed only while its primary is pending, and its unsent copies are dropped",
   {
-    states: Arbitrary.schema(
-      Schema.Array(
-        Schema.Literals(["pending", "sent", "refused", "dropped"])
-      ).check(Schema.isMinLength(1), Schema.isMaxLength(3))
-    ),
+    copies: Arbitrary.schema(Schema.Array(State).check(Schema.isMaxLength(2))),
+    primary: Arbitrary.schema(Schema.Literals(["pending", "sent", "refused"])),
     versioned: Arbitrary.schema(Schema.Boolean),
   },
-  ({ states, versioned }) => {
-    const deliveries = states.map((state, index) => ({
-      role: index === 0 ? ("to" as const) : ("cc" as const),
-      sealed: sealedFor(index),
-      state,
-    }));
+  ({ copies, primary, versioned }) => {
+    const deliveries = [primary, ...copies].map((state, index) => {
+      const delivery = {
+        role: index === 0 ? ("to" as const) : ("cc" as const),
+        sealed: sealedFor(index),
+        state,
+      };
+
+      return state === "refused"
+        ? { ...delivery, code: exitCode.refused }
+        : delivery;
+    });
 
     const raw = {
       alert: { id: "d".repeat(64), payload: null, receivedAt: 0 },
@@ -343,17 +349,31 @@ it.prop(
       wake: false,
     };
 
-    const loaded = reloadEntry(
+    const text = JSON.stringify(
       versioned ? { ...raw, version: JOURNAL_VERSION } : raw
     );
 
-    const reseal = !versioned && states.includes("pending");
+    const loaded = reloadEntry(
+      Schema.decodeUnknownSync(StoredJournalJson)(text)
+    );
 
-    expect(loaded === undefined).toBe(reseal);
+    if (!versioned && primary === "pending") {
+      expect(loaded).toBeUndefined();
 
-    if (loaded !== undefined) {
-      expect(loaded.version).toBe(JOURNAL_VERSION);
-      expect(loaded.deliveries).toEqual(deliveries);
+      return;
     }
+
+    expect(loaded?.version).toBe(JOURNAL_VERSION);
+    expect(loaded?.deliveries[0]).toEqual(deliveries[0]);
+
+    expect(loaded?.deliveries.slice(1)).toEqual(
+      deliveries
+        .slice(1)
+        .map((delivery) =>
+          !versioned && delivery.state === "pending"
+            ? { ...delivery, state: "dropped" }
+            : delivery
+        )
+    );
   }
 );

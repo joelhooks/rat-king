@@ -20,20 +20,19 @@ import {
   acquireRelayLock,
   durableDirectory,
   LOCK_NAME,
-  noticeOnce,
+  noticeAtLeastOnce,
+  pacificDay,
 } from "../../stacks/nest/hook-journal.ts";
 
 const Segment = Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9-]{0,8}$/u));
 
 it.effect.prop(
-  "every directory a journal mkdir creates, and the deepest existing ancestor, is fsynced before the directory is handed out",
+  "every start fsyncs the whole directory chain up to the filesystem root, so a retry after a crash mid-mkdir still makes created ancestors durable",
   {
     existing: Arbitrary.schema(
       Schema.Array(Segment).check(Schema.isMaxLength(2))
     ),
-    fresh: Arbitrary.schema(
-      Schema.Array(Segment).check(Schema.isMinLength(1), Schema.isMaxLength(4))
-    ),
+    fresh: Arbitrary.schema(Schema.Array(Segment).check(Schema.isMaxLength(4))),
   },
   ({ existing, fresh }) =>
     Effect.gen(function* durabilityTest() {
@@ -78,13 +77,15 @@ it.effect.prop(
         Effect.provide(spying)
       );
 
-      const created = fresh.map((_, index) =>
-        path.join(ancestor, ...fresh.slice(0, index + 1))
-      );
+      const chain = [directory];
+
+      while (path.dirname(chain.at(-1) ?? "/") !== chain.at(-1)) {
+        chain.push(path.dirname(chain.at(-1) ?? "/"));
+      }
 
       expect(canonical).toBe(directory);
       expect(events[0]).toBe("mkdir");
-      expect(new Set(events.slice(1))).toEqual(new Set([...created, ancestor]));
+      expect(new Set(events.slice(1))).toEqual(new Set(chain));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 10 } }
 );
@@ -160,13 +161,21 @@ it.effect(
         prefix: "hook-lock-crash-",
       });
 
-      const holder = spawn(
-        process.execPath,
-        [
-          "-e",
-          `const { DatabaseSync } = require("node:sqlite"); const db = new DatabaseSync(${JSON.stringify(path.join(journal, LOCK_NAME))}); db.exec("PRAGMA busy_timeout=0"); db.exec("BEGIN EXCLUSIVE"); console.log("held"); setInterval(() => {}, 1000);`,
-        ],
-        { stdio: ["ignore", "pipe", "ignore"] }
+      const holder = yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          spawn(
+            process.execPath,
+            [
+              "-e",
+              `const { DatabaseSync } = require("node:sqlite"); const db = new DatabaseSync(${JSON.stringify(path.join(journal, LOCK_NAME))}); db.exec("PRAGMA busy_timeout=0"); db.exec("BEGIN EXCLUSIVE"); console.log("held"); setInterval(() => {}, 1000);`,
+            ],
+            { stdio: ["ignore", "pipe", "ignore"] }
+          )
+        ),
+        (child) =>
+          Effect.sync(() => {
+            child.kill("SIGKILL");
+          })
       );
 
       yield* Effect.callback<string>((resume) => {
@@ -204,7 +213,7 @@ const Attempt = Schema.Struct({
 });
 
 it.effect.prop(
-  "a refusal notice goes out at most once per hook per day, and a failed send is retried",
+  "refusal notices are at least once: deduped per hook per Pacific day after acceptance, and a send that failed, or was accepted before a crash, goes out again",
   {
     attempts: Arbitrary.schema(
       Schema.Array(Attempt).check(Schema.isMinLength(1), Schema.isMaxLength(12))
@@ -235,7 +244,7 @@ it.effect.prop(
         }
 
         const outcome = yield* Effect.result(
-          noticeOnce(directory, day, () =>
+          noticeAtLeastOnce(directory, day, () =>
             Effect.suspend(() => {
               calls.push(day);
 
@@ -253,4 +262,25 @@ it.effect.prop(
       expect(calls).toEqual(expectedCalls);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 20 } }
+);
+
+it.prop(
+  "the notice marker day is the America/Los_Angeles calendar date, as a filename-safe YYYY-MM-DD",
+  {
+    millis: Arbitrary.schema(
+      Schema.Int.check(
+        Schema.isBetween({ maximum: 4_102_444_800_000, minimum: 0 })
+      )
+    ),
+  },
+  ({ millis }) => {
+    const day = pacificDay(millis);
+
+    const reference = new Intl.DateTimeFormat("sv-SE", {
+      timeZone: "America/Los_Angeles",
+    }).format(millis);
+
+    expect(day).toMatch(/^(?<year>\d{4})-(?<month>\d{2})-(?<date>\d{2})$/u);
+    expect(day).toBe(reference);
+  }
 );

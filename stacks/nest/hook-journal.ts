@@ -16,32 +16,22 @@ const syncDirectory = (fs: FileSystem.FileSystem, directory: string) =>
 const io = <A, E, R>(operation: Effect.Effect<A, E, R>) =>
   operation.pipe(Effect.mapError(failure("journal-directory")));
 
-const deepestExisting = Effect.fn("Hooks.deepestExisting")(
-  function* deepestExisting(directory: string) {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const created: string[] = [];
-    let current = directory;
+const directoryChain = (path: Path.Path, directory: string) => {
+  const chain = [directory];
+  let current = directory;
 
-    while (!(yield* io(fs.exists(current)))) {
-      created.push(current);
-      const parent = path.dirname(current);
-
-      if (parent === current) {
-        break;
-      }
-
-      current = parent;
-    }
-
-    return { ancestor: current, created };
+  while (path.dirname(current) !== current) {
+    current = path.dirname(current);
+    chain.push(current);
   }
-);
+
+  return chain;
+};
 
 export const durableDirectory = Effect.fn("Hooks.durableDirectory")(
   function* durableDirectory(directory: string, root: string) {
     const fs = yield* FileSystem.FileSystem;
-    const { ancestor, created } = yield* deepestExisting(directory);
+    const path = yield* Path.Path;
 
     yield* io(fs.makeDirectory(directory, { mode: 0o700, recursive: true }));
     const canonical = yield* io(fs.realPath(directory));
@@ -52,7 +42,7 @@ export const durableDirectory = Effect.fn("Hooks.durableDirectory")(
 
     yield* io(fs.chmod(canonical, 0o700));
 
-    yield* Effect.forEach([...created, ancestor], (entry) =>
+    yield* Effect.forEach(directoryChain(path, canonical), (entry) =>
       io(syncDirectory(fs, entry))
     );
 
@@ -60,24 +50,36 @@ export const durableDirectory = Effect.fn("Hooks.durableDirectory")(
   }
 );
 
-export const noticeOnce = Effect.fn("Hooks.noticeOnce")(function* noticeOnce<
-  E,
-  R,
->(directory: string, day: string, send: () => Effect.Effect<void, E, R>) {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const marker = path.join(directory, `refusal-notice-${day}`);
-
-  if (yield* io(fs.exists(marker))) {
-    return false;
-  }
-
-  yield* send();
-  yield* io(fs.writeFileString(marker, day, { mode: 0o600 }));
-  yield* io(syncDirectory(fs, directory));
-
-  return true;
+const pacificFormat = new Intl.DateTimeFormat("en-CA", {
+  day: "2-digit",
+  month: "2-digit",
+  timeZone: "America/Los_Angeles",
+  year: "numeric",
 });
+
+export const pacificDay = (millis: number) => pacificFormat.format(millis);
+
+export const noticeAtLeastOnce = Effect.fn("Hooks.noticeAtLeastOnce")(
+  function* noticeAtLeastOnce<E, R>(
+    directory: string,
+    day: string,
+    send: () => Effect.Effect<void, E, R>
+  ) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const marker = path.join(directory, `refusal-notice-${day}`);
+
+    if (yield* io(fs.exists(marker))) {
+      return false;
+    }
+
+    yield* send();
+    yield* io(fs.writeFileString(marker, day, { mode: 0o600 }));
+    yield* io(syncDirectory(fs, directory));
+
+    return true;
+  }
+);
 
 export const LOCK_NAME = ".hook-relay.lock.sqlite";
 

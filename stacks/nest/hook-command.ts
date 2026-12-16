@@ -41,7 +41,8 @@ import type { HookRouteValue, HookSettingsValue } from "./hook-config.ts";
 import {
   acquireRelayLock,
   durableDirectory,
-  noticeOnce,
+  noticeAtLeastOnce,
+  pacificDay,
 } from "./hook-journal.ts";
 import {
   HookJournalEntry,
@@ -49,7 +50,7 @@ import {
   reconcileCopies,
   relayHookAlert,
   reloadEntry,
-  StoredJournalEntry,
+  StoredJournalJson,
 } from "./hook-relay.ts";
 import { prepareScript } from "./send.ts";
 import { loadStageConfig } from "./stage-config.ts";
@@ -57,8 +58,6 @@ import { loadStageConfig } from "./stage-config.ts";
 const failure = (operation: string) => () => new RelayFailure({ operation });
 
 const JournalJson = Schema.fromJsonString(HookJournalEntry);
-
-const StoredJson = Schema.fromJsonString(StoredJournalEntry);
 
 export const HOOK_SIGNER = "rat_king_script_hook-alerts_identity";
 
@@ -117,13 +116,6 @@ const outcomeCode = (outcome: SendOutcome) =>
     Uncertain: () => 3,
   });
 
-const pacificDay = new Intl.DateTimeFormat("en-CA", {
-  day: "2-digit",
-  month: "2-digit",
-  timeZone: "America/Los_Angeles",
-  year: "numeric",
-});
-
 const refusalNotice = Effect.fn("Nest.hookRefusalNotice")(
   function* refusalNotice(
     settings: HookSettingsValue,
@@ -143,11 +135,11 @@ const refusalNotice = Effect.fn("Nest.hookRefusalNotice")(
     });
 
     const payload: PayloadValue = {
-      body: `Hook ${route.id} refused alert ${id}: the mailbox send to ${route.to} exited ${code}. The relay recorded it as terminal in the journal and acked it, so it will not be resent. Later refusals for this hook today are journaled without another notice.`,
+      body: `Hook ${route.id} refused alert ${id}: the mailbox send to ${route.to} exited ${code}. The relay recorded the refusal as terminal in its journal and will not resend the alert. It acks the alert only after this notice is accepted. Later refusals for this hook today are journaled without another notice. A crash can rarely repeat this notice.`,
       cc: [],
       from,
       kind: "message",
-      summary: `hook ${route.id}: alert refused (exit ${code}), recorded and acked`,
+      summary: `hook ${route.id}: alert refused (exit ${code}), recorded terminal`,
       to: primary.name,
     };
 
@@ -241,7 +233,7 @@ const relayRoute = Effect.fn("Nest.hookRoute")(function* relayRoute(
 
         const stored = yield* fs
           .readFileString(file)
-          .pipe(Effect.flatMap(Schema.decodeUnknownEffect(StoredJson)));
+          .pipe(Effect.flatMap(Schema.decodeUnknownEffect(StoredJournalJson)));
 
         if (
           stored.alert.id !== id ||
@@ -257,7 +249,7 @@ const relayRoute = Effect.fn("Nest.hookRoute")(function* relayRoute(
 
         if (entry === undefined) {
           yield* Console.error(
-            `hook relay ${route.id}: alert ${id} had pending mail sealed before redaction; resealing`
+            `hook relay ${route.id}: alert ${id} had an unsent primary sealed before redaction; resealing`
           );
 
           // oxlint-disable-next-line unicorn/no-useless-undefined -- The journal contract returns undefined, not void, to force a fresh seal.
@@ -269,17 +261,23 @@ const relayRoute = Effect.fn("Nest.hookRoute")(function* relayRoute(
     notice: (id, code) =>
       Clock.currentTimeMillis.pipe(
         Effect.flatMap((now) =>
-          noticeOnce(canonical, pacificDay.format(now), () =>
+          noticeAtLeastOnce(canonical, pacificDay(now), () =>
             withMailbox(refusalNotice(settings, route, identity, id, code))
           )
         ),
-        Effect.asVoid,
+        Effect.flatMap((sent) =>
+          Console.error(
+            sent
+              ? `hook relay ${route.id}: alert ${id} refusal notice sent to ${settings.notify}`
+              : `hook relay ${route.id}: alert ${id} refusal notice already sent today; not repeated`
+          )
+        ),
         Effect.provide(runtimeContext),
         Effect.mapError(failure("refusal-notice"))
       ),
     refused: (_id, to, code) =>
       Console.error(
-        `hook relay ${route.id}: send to ${to} exit ${code}${to === route.to ? "; recorded terminal, desk notified, acked" : "; copy dropped"}`
+        `hook relay ${route.id}: send to ${to} exit ${code}; ${to === route.to ? "refused, recorded" : "copy refused, recorded"}`
       ),
     save: (entry) =>
       Effect.scoped(
@@ -393,7 +391,14 @@ const relayRoute = Effect.fn("Nest.hookRoute")(function* relayRoute(
   const outcomes = yield* Effect.forEach(
     pending,
     (alert) =>
-      relayHookAlert(alert).pipe(Effect.provideService(HookRelay, relay)),
+      relayHookAlert(alert).pipe(
+        Effect.provideService(HookRelay, relay),
+        Effect.tap((outcome) =>
+          outcome === "refused"
+            ? Console.error(`hook relay ${route.id}: alert ${alert.id} acked`)
+            : Effect.void
+        )
+      ),
     { concurrency: 1 }
   );
 
@@ -408,7 +413,7 @@ const relayRoute = Effect.fn("Nest.hookRoute")(function* relayRoute(
 
     const entry = yield* fs
       .readFileString(file)
-      .pipe(Effect.flatMap(Schema.decodeUnknownEffect(JournalJson)));
+      .pipe(Effect.flatMap(Schema.decodeUnknownEffect(StoredJournalJson)));
 
     if (entry.alert.receivedAt + RETENTION + 86_400_000 < now) {
       yield* fs.remove(file);

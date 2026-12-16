@@ -65,6 +65,8 @@ export const StoredJournalEntry = Schema.Union([
   LegacyJournalEntry,
 ]);
 
+export const StoredJournalJson = Schema.fromJsonString(StoredJournalEntry);
+
 export const reloadEntry = (
   stored: typeof StoredJournalEntry.Type
 ): HookJournalEntryValue | undefined => {
@@ -72,9 +74,22 @@ export const reloadEntry = (
     return stored;
   }
 
-  return stored.deliveries.some(({ state }) => state === "pending")
-    ? undefined
-    : { ...stored, version: JOURNAL_VERSION };
+  const [primary, ...copies] = stored.deliveries;
+
+  if (primary === undefined || primary.state === "pending") {
+    return undefined;
+  }
+
+  return {
+    ...stored,
+    deliveries: [
+      primary,
+      ...copies.map((copy) =>
+        copy.state === "pending" ? { ...copy, state: "dropped" as const } : copy
+      ),
+    ],
+    version: JOURNAL_VERSION,
+  };
 };
 
 export const reconcileCopies = (
