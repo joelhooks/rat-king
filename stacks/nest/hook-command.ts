@@ -48,6 +48,8 @@ import {
   HookRelay,
   reconcileCopies,
   relayHookAlert,
+  reloadEntry,
+  StoredJournalEntry,
 } from "./hook-relay.ts";
 import { prepareScript } from "./send.ts";
 import { loadStageConfig } from "./stage-config.ts";
@@ -55,6 +57,8 @@ import { loadStageConfig } from "./stage-config.ts";
 const failure = (operation: string) => () => new RelayFailure({ operation });
 
 const JournalJson = Schema.fromJsonString(HookJournalEntry);
+
+const StoredJson = Schema.fromJsonString(StoredJournalEntry);
 
 export const HOOK_SIGNER = "rat_king_script_hook-alerts_identity";
 
@@ -235,18 +239,29 @@ const relayRoute = Effect.fn("Nest.hookRoute")(function* relayRoute(
           return yield* Effect.succeed<undefined>(undefined);
         }
 
-        const entry = yield* fs
+        const stored = yield* fs
           .readFileString(file)
-          .pipe(Effect.flatMap(Schema.decodeUnknownEffect(JournalJson)));
+          .pipe(Effect.flatMap(Schema.decodeUnknownEffect(StoredJson)));
 
         if (
-          entry.alert.id !== id ||
-          entry.deliveries[0]?.role !== "to" ||
-          entry.deliveries[0].sealed.to !== route.to
+          stored.alert.id !== id ||
+          stored.deliveries[0]?.role !== "to" ||
+          stored.deliveries[0].sealed.to !== route.to
         ) {
           return yield* new RelayFailure({
             operation: "journal-identity-mismatch",
           });
+        }
+
+        const entry = reloadEntry(stored);
+
+        if (entry === undefined) {
+          yield* Console.error(
+            `hook relay ${route.id}: alert ${id} had pending mail sealed before redaction; resealing`
+          );
+
+          // oxlint-disable-next-line unicorn/no-useless-undefined -- The journal contract returns undefined, not void, to force a fresh seal.
+          return yield* Effect.succeed<undefined>(undefined);
         }
 
         return reconcileCopies(entry, route.cc ?? []);
@@ -407,16 +422,6 @@ const relayRoute = Effect.fn("Nest.hookRoute")(function* relayRoute(
   return outcomes.includes("retry") ? 3 : 0;
 });
 
-const processAlive = (pid: number) => {
-  try {
-    process.kill(pid, 0);
-
-    return true;
-  } catch (error) {
-    return Predicate.hasProperty(error, "code") && error.code === "EPERM";
-  }
-};
-
 const passCode = (codes: readonly number[]) => {
   if (codes.includes(2)) {
     return 2;
@@ -455,7 +460,7 @@ export const hookCommand = Effect.fn("Nest.hook-relay")(function* hookCommand(
       yield* fs.realPath(path.resolve(import.meta.dirname, "../.."))
     );
 
-    yield* acquireRelayLock(journal, process.pid, processAlive);
+    yield* acquireRelayLock(journal);
 
     return yield* Effect.forEach(
       settings.routes,

@@ -335,3 +335,79 @@ it.prop(
     }
   }
 );
+
+it.prop(
+  "a valid nested action wins even when top-level fields are invalid",
+  {
+    action: Arbitrary.schema(Action),
+    junk: Arbitrary.schema(Schema.Json),
+    monitor: Arbitrary.schema(Word),
+    route: Arbitrary.schema(HookRoute),
+  },
+  ({ action, junk, monitor, route }) => {
+    const mapped = routeOf(route, { monitors: { [monitor]: "critical" } });
+    const fields = { action, monitorID: monitor, value: 7 };
+    const clean = hookMail(mapped, alertOf({ event: fields }));
+
+    const noisy = hookMail(
+      mapped,
+      alertOf({
+        action: junk === "Open" || junk === "Closed" ? 42 : junk,
+        event: fields,
+        labels: "not-an-array",
+        value: { nested: junk },
+      })
+    );
+
+    expect(noisy.wake).toBe(action === "Open");
+    expect(noisy.wake).toBe(clean.wake);
+
+    const contradicted = hookMail(
+      mapped,
+      alertOf({
+        action: action === "Open" ? "Closed" : "Open",
+        event: fields,
+      })
+    );
+
+    expect(contradicted.wake).toBe(clean.wake);
+  }
+);
+
+const SensitiveKey = Schema.Literals([
+  "token",
+  "Authorization",
+  "apiKey",
+  "clientSecret",
+  "password",
+]);
+
+it.prop(
+  "everything under a credential-named key is redacted, arrays and objects included",
+  {
+    container: Arbitrary.schema(Schema.Literals(["array", "object", "nested"])),
+    key: Arbitrary.schema(SensitiveKey),
+    seed: Arbitrary.schema(Schema.Int),
+  },
+  ({ container, key, seed }) => {
+    const opaque = `opaque${Math.abs(seed)}`;
+
+    const value = Match.value(container).pipe(
+      Match.when("array", () => [opaque, "second"]),
+      Match.when("object", () => ({ inner: opaque })),
+      Match.orElse(() => [{ deeper: [opaque] }])
+    );
+
+    const mail = hookMail(
+      { id: "example-web", secret: "invented", to: "example/desk" },
+      alertOf({
+        action: "Open",
+        event: { title: "t" },
+        headers: { [key]: value },
+      })
+    );
+
+    expect(mail.body).not.toContain(opaque);
+    expect(mail.body).toContain("[redacted]");
+  }
+);

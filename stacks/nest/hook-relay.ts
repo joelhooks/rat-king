@@ -45,13 +45,37 @@ export const HookDelivery = Schema.Struct({
   state: Schema.Literals(["pending", "sent", "refused", "dropped"]),
 });
 
-export const HookJournalEntry = Schema.Struct({
+export const JOURNAL_VERSION = 2;
+
+const LegacyJournalEntry = Schema.Struct({
   alert: Alert,
   deliveries: Schema.Array(HookDelivery).check(Schema.isMinLength(1)),
   wake: Schema.Boolean,
 });
 
+export const HookJournalEntry = Schema.Struct({
+  ...LegacyJournalEntry.fields,
+  version: Schema.Literal(JOURNAL_VERSION),
+});
+
 export type HookJournalEntryValue = typeof HookJournalEntry.Type;
+
+export const StoredJournalEntry = Schema.Union([
+  HookJournalEntry,
+  LegacyJournalEntry,
+]);
+
+export const reloadEntry = (
+  stored: typeof StoredJournalEntry.Type
+): HookJournalEntryValue | undefined => {
+  if ("version" in stored) {
+    return stored;
+  }
+
+  return stored.deliveries.some(({ state }) => state === "pending")
+    ? undefined
+    : { ...stored, version: JOURNAL_VERSION };
+};
 
 export const reconcileCopies = (
   entry: HookJournalEntryValue,
@@ -145,6 +169,7 @@ export const relayHookAlert = Effect.fn("Hooks.relayAlert")(
           ...delivery,
           state: "pending" as const,
         })),
+        version: JOURNAL_VERSION,
         wake: sealed.wake,
       };
       yield* relay.save(entry);
@@ -192,10 +217,6 @@ export const relayHookAlert = Effect.fn("Hooks.relayAlert")(
         return "retry";
       }
 
-      if (code !== 0) {
-        yield* relay.refused(alert.id, delivery.sealed.to, code);
-      }
-
       const settled: "sent" | "refused" = code === 0 ? "sent" : "refused";
       const deliveries: HookJournalEntryValue["deliveries"] = entry.deliveries;
       const terminal = state.matches("refused");
@@ -213,6 +234,10 @@ export const relayHookAlert = Effect.fn("Hooks.relayAlert")(
         }),
       };
       yield* relay.save(entry);
+
+      if (code !== 0) {
+        yield* relay.refused(alert.id, delivery.sealed.to, code);
+      }
 
       if (state.matches("refused")) {
         return yield* closeRefused(code);

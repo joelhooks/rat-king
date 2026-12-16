@@ -9,8 +9,10 @@ import { expect } from "vitest";
 import { RelayFailure } from "../../stacks/nest/billing-failure.ts";
 import {
   HookRelay,
+  JOURNAL_VERSION,
   reconcileCopies,
   relayHookAlert,
+  reloadEntry,
 } from "../../stacks/nest/hook-relay.ts";
 import type {
   HookJournalEntryValue,
@@ -155,7 +157,15 @@ it.effect.prop(
 
                 return Effect.void;
               },
-              refused: () => Effect.void,
+              refused: (_id, to) => {
+                const settled = journal?.deliveries.find(
+                  (delivery) => delivery.sealed.to === to
+                );
+
+                expect(["refused", "dropped"]).toContain(settled?.state);
+
+                return Effect.void;
+              },
               save: (entry) => {
                 const progressed = entry.deliveries.some(
                   ({ state }) => state !== "pending"
@@ -288,6 +298,7 @@ it.prop(
           state,
         })),
       ],
+      version: JOURNAL_VERSION,
       wake: false,
     };
 
@@ -305,6 +316,44 @@ it.prop(
 
       expect(after?.state).toBe(stale ? "dropped" : before.state);
       expect(after?.sealed).toEqual(before.sealed);
+    }
+  }
+);
+
+it.prop(
+  "a pre-redaction journal entry with anything pending is resealed; a settled one continues",
+  {
+    states: Arbitrary.schema(
+      Schema.Array(
+        Schema.Literals(["pending", "sent", "refused", "dropped"])
+      ).check(Schema.isMinLength(1), Schema.isMaxLength(3))
+    ),
+    versioned: Arbitrary.schema(Schema.Boolean),
+  },
+  ({ states, versioned }) => {
+    const deliveries = states.map((state, index) => ({
+      role: index === 0 ? ("to" as const) : ("cc" as const),
+      sealed: sealedFor(index),
+      state,
+    }));
+
+    const raw = {
+      alert: { id: "d".repeat(64), payload: null, receivedAt: 0 },
+      deliveries,
+      wake: false,
+    };
+
+    const loaded = reloadEntry(
+      versioned ? { ...raw, version: JOURNAL_VERSION } : raw
+    );
+
+    const reseal = !versioned && states.includes("pending");
+
+    expect(loaded === undefined).toBe(reseal);
+
+    if (loaded !== undefined) {
+      expect(loaded.version).toBe(JOURNAL_VERSION);
+      expect(loaded.deliveries).toEqual(deliveries);
     }
   }
 );

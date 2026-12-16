@@ -21,33 +21,66 @@ const Scalar = Schema.Union([Schema.Finite, Schema.String]);
 export const Action = Schema.Literals(["Open", "Closed"]);
 
 const Fields = {
-  action: Schema.optionalKey(Action),
-  body: Schema.optionalKey(Schema.String),
-  description: Schema.optionalKey(Schema.String),
-  labels: Schema.optionalKey(Schema.Array(Schema.Json)),
-  monitorID: Schema.optionalKey(Schema.String),
-  monitorURL: Schema.optionalKey(Schema.String),
-  name: Schema.optionalKey(Schema.String),
-  queryURL: Schema.optionalKey(Schema.String),
-  severity: Schema.optionalKey(Schema.String),
-  timestamp: Schema.optionalKey(Schema.String),
-  title: Schema.optionalKey(Schema.String),
-  value: Schema.optionalKey(Schema.NullOr(Scalar)),
+  action: Action,
+  body: Schema.String,
+  description: Schema.String,
+  labels: Schema.Array(Schema.Json),
+  monitorID: Schema.String,
+  monitorURL: Schema.String,
+  name: Schema.String,
+  queryURL: Schema.String,
+  severity: Schema.String,
+  timestamp: Schema.String,
+  title: Schema.String,
+  value: Schema.NullOr(Scalar),
 };
 
 export const AxiomNotification = Schema.Struct({
-  ...Fields,
-  event: Schema.optionalKey(Schema.Struct(Fields)),
+  action: Schema.optionalKey(Fields.action),
+  body: Schema.optionalKey(Fields.body),
+  description: Schema.optionalKey(Fields.description),
+  labels: Schema.optionalKey(Fields.labels),
+  monitorID: Schema.optionalKey(Fields.monitorID),
+  monitorURL: Schema.optionalKey(Fields.monitorURL),
+  name: Schema.optionalKey(Fields.name),
+  queryURL: Schema.optionalKey(Fields.queryURL),
+  severity: Schema.optionalKey(Fields.severity),
+  timestamp: Schema.optionalKey(Fields.timestamp),
+  title: Schema.optionalKey(Fields.title),
+  value: Schema.optionalKey(Fields.value),
 });
 
 export type AxiomNotificationValue = typeof AxiomNotification.Type;
 
-type FieldName = keyof typeof Fields;
+type FieldName = keyof AxiomNotificationValue;
+
+export const readNotification = (
+  payload: Schema.Json
+): AxiomNotificationValue => {
+  const sources = isJsonObject(payload)
+    ? [payload.event, payload].filter(
+        (source): source is Schema.JsonObject =>
+          source !== undefined && isJsonObject(source)
+      )
+    : [];
+
+  const picked = Object.fromEntries(
+    Object.entries(Fields).flatMap(([key, schema]) => {
+      const found = sources
+        .filter((source) => Object.hasOwn(source, key))
+        .find((source) => Schema.is(schema)(source[key]));
+
+      return found === undefined ? [] : [[key, found[key]]];
+    })
+  );
+
+  return Schema.decodeUnknownSync(AxiomNotification)(picked);
+};
 
 const field = <K extends FieldName>(
   notification: AxiomNotificationValue,
   key: K
-) => notification.event?.[key] ?? notification[key];
+) => notification[key];
 
 const rank: Record<SeverityValue, number> = {
   critical: 3,
@@ -157,14 +190,12 @@ export interface HookMail {
 
 const composeMail = (route: HookRouteValue, alert: AlertValue): HookMail => {
   const recipients = { cc: route.cc ?? [], to: route.to };
-  const decoded = Schema.decodeUnknownOption(AxiomNotification)(alert.payload);
+  const notification = readNotification(alert.payload);
   const raw = JSON.stringify(alert.payload, null, 2);
 
-  const action = Option.flatMapNullishOr(decoded, (notification) =>
-    field(notification, "action")
-  );
+  const action = Option.fromNullishOr(notification.action);
 
-  if (Option.isNone(decoded) || Option.isNone(action)) {
+  if (Option.isNone(action)) {
     return {
       ...recipients,
       body: [
@@ -183,7 +214,6 @@ const composeMail = (route: HookRouteValue, alert: AlertValue): HookMail => {
     };
   }
 
-  const notification = decoded.value;
   const severity = severityOf(notification, route.severity);
   const state = action.value === "Open" ? "firing" : "resolved";
 
@@ -256,12 +286,13 @@ export const redactJson = (value: Schema.Json): Schema.Json => {
 
   return Object.fromEntries(
     Object.entries(value).map(([key, entry]) => {
+      if (SENSITIVE_KEY.test(key) && !Predicate.isNull(entry)) {
+        return [key, REDACTED];
+      }
+
       const scalar = Predicate.isString(entry) || Predicate.isNumber(entry);
 
-      if (
-        scalar &&
-        (SENSITIVE_KEY.test(key) || leaks(`${key}: ${String(entry)}`))
-      ) {
+      if (scalar && leaks(`${key}: ${String(entry)}`)) {
         return [key, REDACTED];
       }
 

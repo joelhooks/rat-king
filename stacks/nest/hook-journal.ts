@@ -1,3 +1,5 @@
+import { DatabaseSync } from "node:sqlite";
+
 import { Effect, FileSystem, Path } from "effect";
 
 import { RelayFailure } from "./billing-failure.ts";
@@ -14,10 +16,32 @@ const syncDirectory = (fs: FileSystem.FileSystem, directory: string) =>
 const io = <A, E, R>(operation: Effect.Effect<A, E, R>) =>
   operation.pipe(Effect.mapError(failure("journal-directory")));
 
+const deepestExisting = Effect.fn("Hooks.deepestExisting")(
+  function* deepestExisting(directory: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const created: string[] = [];
+    let current = directory;
+
+    while (!(yield* io(fs.exists(current)))) {
+      created.push(current);
+      const parent = path.dirname(current);
+
+      if (parent === current) {
+        break;
+      }
+
+      current = parent;
+    }
+
+    return { ancestor: current, created };
+  }
+);
+
 export const durableDirectory = Effect.fn("Hooks.durableDirectory")(
   function* durableDirectory(directory: string, root: string) {
     const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
+    const { ancestor, created } = yield* deepestExisting(directory);
 
     yield* io(fs.makeDirectory(directory, { mode: 0o700, recursive: true }));
     const canonical = yield* io(fs.realPath(directory));
@@ -27,8 +51,10 @@ export const durableDirectory = Effect.fn("Hooks.durableDirectory")(
     }
 
     yield* io(fs.chmod(canonical, 0o700));
-    yield* io(syncDirectory(fs, canonical));
-    yield* io(syncDirectory(fs, path.dirname(canonical)));
+
+    yield* Effect.forEach([...created, ancestor], (entry) =>
+      io(syncDirectory(fs, entry))
+    );
 
     return canonical;
   }
@@ -53,50 +79,34 @@ export const noticeOnce = Effect.fn("Hooks.noticeOnce")(function* noticeOnce<
   return true;
 });
 
-export const LOCK_NAME = ".hook-relay.lock";
+export const LOCK_NAME = ".hook-relay.lock.sqlite";
 
 export const acquireRelayLock = Effect.fn("Hooks.acquireRelayLock")(
-  function* acquireRelayLock(
-    journal: string,
-    pid: number,
-    alive: (holder: number) => boolean
-  ) {
-    const fs = yield* FileSystem.FileSystem;
+  function* acquireRelayLock(journal: string) {
     const path = yield* Path.Path;
     const file = path.join(journal, LOCK_NAME);
 
-    const claim = fs
-      .writeFileString(file, String(pid), { flag: "wx", mode: 0o600 })
-      .pipe(
-        Effect.as(true),
-        Effect.orElseSucceed(() => false)
-      );
+    const database = yield* Effect.acquireRelease(
+      Effect.try({
+        catch: failure("relay-lock-open"),
+        try: () => new DatabaseSync(file),
+      }),
+      (opened) =>
+        Effect.sync(() => {
+          if (opened.isTransaction) {
+            opened.exec("COMMIT");
+          }
 
-    if (!(yield* claim)) {
-      const holder = Number(
-        yield* fs.readFileString(file).pipe(Effect.orElseSucceed(() => ""))
-      );
-
-      if (Number.isSafeInteger(holder) && holder > 0 && alive(holder)) {
-        return yield* new RelayFailure({ operation: "relay-already-running" });
-      }
-
-      yield* fs.remove(file).pipe(Effect.ignore);
-
-      if (!(yield* claim)) {
-        return yield* new RelayFailure({ operation: "relay-already-running" });
-      }
-    }
-
-    yield* Effect.addFinalizer(() =>
-      fs.readFileString(file).pipe(
-        Effect.flatMap((owner) =>
-          owner === String(pid) ? fs.remove(file) : Effect.void
-        ),
-        Effect.ignore
-      )
+          opened.close();
+        })
     );
 
-    return yield* Effect.void;
+    yield* Effect.try({
+      catch: failure("relay-already-running"),
+      try: () => {
+        database.exec("PRAGMA busy_timeout=0");
+        database.exec("BEGIN EXCLUSIVE");
+      },
+    });
   }
 );
