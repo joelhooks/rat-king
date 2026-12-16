@@ -33,6 +33,10 @@ After every ship attempt, once its receipt is written, the ship agent prunes `sh
 
 `stacks/nest/send.ts` is now a thin wrapper over `ratking send` (`apps/ratking-cli`). It prints one deprecation line on stderr, maps an identity secret name such as `rat_king_agent_example_identity` given to `--as` to the agent name `example`, and prints the old `{id,seq,to}` line on success. The wrapper is deleted after one release; use `ratking send --as <name> --to <name> ...` directly. The sealed path (`send --sealed`) is unchanged.
 
+## Alert hooks
+
+`nest hook-relay` relays monitor alerts, such as Axiom webhooks, from the hook ingress Worker into Rat King mail. It reads the `hooks` section of the stage file: each route names a hook id, one recipient, optional quiet copies, a severity mapping and the secret-store name of its webhook secret. A firing critical or high alert wakes the recipient; everything else arrives quiet. Recipients come only from the stage file, never the alert body. See [HOOKS.md](../billing/HOOKS.md) for the contract, journal and deploy inputs.
+
 ## Scheduled batch intake
 
 [Drain and ack](DRAIN.md) read a dedicated script name in scheduled batches. Plain `nest drain` never acks anything, including unverified lines; the consumer chooses which IDs to `nest ack`. Unverified lines are counted on stderr. `--exec` acknowledges its batch only after its consumer exits 0.
