@@ -6,6 +6,8 @@ import {
   assess,
   defaultGrowthLimits,
   DigestJson,
+  growthHistoryLimit,
+  objectGrowth,
   summarize,
   withObjectHistory,
 } from "../../../stacks/nest/health.ts";
@@ -111,7 +113,7 @@ it.prop(
     expect(sparse.reasons).toEqual(
       unknown(`readings cover only ${hours.toFixed(1)} h`)
     );
-    expect(summarize(sparse)).toContain("growth unknown");
+    expect(summarize(sparse).split("growth unknown")).toHaveLength(2);
   }
 );
 
@@ -170,8 +172,24 @@ it.prop(
 
     expect(digest.status).toBe("warn");
     expect(digest.reasons).toEqual([
-      `rat-king-cells volumes +160 in 24.5 h (limit ${volumeLimit}/24 h)`,
+      `rat-king-cells volumes +160 in 24.0 h (limit ${volumeLimit}/24 h)`,
     ]);
+  }
+);
+
+it.prop(
+  "thinning keeps the newest reading at or before the cutoff, not the first of its hour",
+  [epoch],
+  ([start]) => {
+    const digest = chain(start, [
+      [0, 1000, 0],
+      [hour / 2, 1100, 0],
+      [hour, 1100, 0],
+      [24 * hour + hour / 2, 1160, 0],
+    ]);
+
+    expect(digest.status).toBe("ok");
+    expect(summarize(digest)).toContain("growth 24.0h +60 volumes");
   }
 );
 
@@ -287,9 +305,32 @@ it.prop(
 
     const digest = chain(start, [[0, base, 0], ...steps]);
 
-    expect(digest.objectHistory?.length).toBeLessThanOrEqual(27);
-    expect(digest.objectHistory?.length).toBeGreaterThanOrEqual(25);
+    expect(digest.objectHistory?.length).toBeLessThanOrEqual(
+      growthHistoryLimit + 1
+    );
     expect(digest.reasons).toEqual([]);
+
+    const growing = chain(start, [
+      [0, base, 0],
+      ...steps.map(([offset]): Step => [
+        offset,
+        base + offset / (10 * minute),
+        0,
+      ]),
+    ]);
+
+    const measured = objectGrowth(growing);
+
+    expect(growing.objectHistory?.length).toBeLessThanOrEqual(
+      growthHistoryLimit + 1
+    );
+    expect(measured.kind).toBe("measured");
+
+    if (measured.kind === "measured") {
+      expect(measured.hours).toBeGreaterThanOrEqual(24);
+      expect(measured.hours).toBeLessThan(25);
+      expect(measured.volumes).toBe(Math.round(measured.hours * 6));
+    }
   }
 );
 
@@ -328,5 +369,60 @@ it.prop(
 
     expect(decoded.objectHistory).toHaveLength(2);
     expect(summarize(decoded)).toContain("growth 24.0h +7 volumes +2.00 GiB");
+  }
+);
+
+it.prop(
+  "repeated clock rollbacks cannot grow the history past its cap",
+  [epoch, integer(1, 1000)],
+  ([start, base]) => {
+    let digest = chain(start, [[300 * hour, base, 0]]);
+
+    for (let step = 1; step <= 200; step += 1) {
+      digest = digestOf(
+        reading(start + 300 * hour - step * minute, base + step, 0),
+        digest
+      );
+    }
+
+    expect(digest.objectHistory?.length).toBeLessThanOrEqual(
+      growthHistoryLimit + 1
+    );
+    expect(digest.objectHistory?.some((s) => s.volumes === base + 200)).toBe(
+      true
+    );
+  }
+);
+
+it.prop(
+  "a run with no objects reading keeps the sample already taken at its timestamp",
+  [epoch, integer(1, 1000)],
+  ([start, base]) => {
+    const previous = chain(start, [
+      [0, base, 0],
+      [hour, base + 3, 0],
+    ]);
+
+    const blind = {
+      ...reading(start + hour, base, 0),
+      storage: { dataDirs: null, objects: null, slots: null },
+    };
+
+    expect(
+      withObjectHistory(blind, previous).objectHistory?.map((s) => s.volumes)
+    ).toEqual([base, base + 3]);
+  }
+);
+
+it.prop(
+  "the summary signs shrinking growth without a plus",
+  [epoch, integer(100, 1000)],
+  ([start, base]) => {
+    const digest = chain(start, [
+      [0, base, 4 * 1024 ** 3],
+      [24 * hour, base - 7, 2 * 1024 ** 3],
+    ]);
+
+    expect(summarize(digest)).toContain("growth 24.0h -7 volumes -2.00 GiB");
   }
 );

@@ -709,6 +709,10 @@ export const healthDigest = (previous?: string, config?: StageConfigValue) =>
       Config.withDefault(defaultGrowthLimits.bytes)
     );
 
+    if (bytes <= 0) {
+      return yield* refuse("RAT_KING_HEALTH_BYTE_GROWTH must be above 0");
+    }
+
     const digest = {
       ...facts,
       ...assess(facts, prior, { ...defaultGrowthLimits, bytes }),

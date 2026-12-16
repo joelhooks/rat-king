@@ -16,6 +16,7 @@ import {
   objectSpikeFactor,
   probeLimit,
   retentionService,
+  withObjectHistory,
 } from "../../../stacks/nest/health.ts";
 import type { HealthDigest, HealthFacts } from "../../../stacks/nest/health.ts";
 import { declaredListeners } from "../src/listener-contract.ts";
@@ -470,10 +471,9 @@ it.effect.prop(
         previousMemory
       ).pipe(Effect.provideService(HttpClient.HttpClient, client));
 
-      const verdict = assess({
-        ...facts,
-        objectHistory: dayEarlier,
-      });
+      const verdict = assess(
+        withObjectHistory(facts, { ...healthy, ...assess(healthy) })
+      );
 
       const growth =
         "seaweedfs pre-stop anonymous memory grew to 3290000000 bytes vs prior-night median 1550000000 bytes";

@@ -40,6 +40,10 @@ export const growthWindow = Duration.hours(24);
 
 export const growthSampleSpacing = Duration.hours(1);
 
+export const growthHistoryLimit = 48;
+
+const signed = (value: number, text: string) => (value < 0 ? text : `+${text}`);
+
 export const defaultGrowthLimits = {
   bytes: 10_000_000_000,
   volumes: 150,
@@ -270,6 +274,29 @@ const sampleOf = (
 const millisOf = (sample: typeof ObjectSample.Type) =>
   DateTime.toEpochMillis(sample.at);
 
+const newestPerSlot = (
+  samples: readonly (typeof ObjectSample.Type)[],
+  spacing: number
+) => {
+  const kept: (typeof ObjectSample.Type)[] = [];
+
+  for (const sample of samples) {
+    const last = kept.at(-1);
+
+    if (
+      last !== undefined &&
+      Math.floor(millisOf(last) / spacing) ===
+        Math.floor(millisOf(sample) / spacing)
+    ) {
+      kept[kept.length - 1] = sample;
+    } else {
+      kept.push(sample);
+    }
+  }
+
+  return kept;
+};
+
 export const withObjectHistory = (
   facts: HealthFacts,
   previous: HealthDigest | undefined
@@ -277,6 +304,7 @@ export const withObjectHistory = (
   const now = DateTime.toEpochMillis(facts.observedAt);
   const from = now - Duration.toMillis(growthWindow);
   const spacing = Duration.toMillis(growthSampleSpacing);
+  const current = sampleOf(facts.observedAt, facts.storage.objects);
 
   const prior = (
     previous === undefined
@@ -287,30 +315,29 @@ export const withObjectHistory = (
 
   const baseline = prior.filter((sample) => millisOf(sample) <= from).slice(-1);
 
-  const inside: (typeof ObjectSample.Type)[] = [];
-
-  for (const sample of prior) {
+  const inside = prior.filter((sample) => {
     const at = millisOf(sample);
-    const last = inside.at(-1);
 
-    if (
-      at > from &&
-      at < now &&
-      (last === undefined || at - millisOf(last) >= spacing)
-    ) {
-      inside.push(sample);
-    }
-  }
+    return at > from && (current.length === 0 ? at <= now : at < now);
+  });
 
   const ahead = prior.filter((sample) => millisOf(sample) > now);
+  const room = growthHistoryLimit - current.length;
+
+  const recent =
+    inside.length <= room
+      ? inside
+      : newestPerSlot(inside, spacing).slice(-room);
+
+  const futureRoom = Math.max(0, room - recent.length);
 
   return {
     ...facts,
     objectHistory: [
       ...baseline,
-      ...inside,
-      ...sampleOf(facts.observedAt, facts.storage.objects),
-      ...ahead,
+      ...recent,
+      ...current,
+      ...ahead.slice(ahead.length - Math.min(ahead.length, futureRoom)),
     ],
   };
 };
@@ -583,9 +610,9 @@ const growthSummary = (digest: HealthDigest) => {
   const growth = objectGrowth(digest);
 
   return growth.kind === "unknown"
-    ? ["growth unknown"]
+    ? []
     : [
-        `growth ${growth.hours.toFixed(1)}h +${growth.volumes} volumes +${gib(growth.bytes)}`,
+        `growth ${growth.hours.toFixed(1)}h ${signed(growth.volumes, String(growth.volumes))} volumes ${signed(growth.bytes, gib(growth.bytes))}`,
       ];
 };
 
