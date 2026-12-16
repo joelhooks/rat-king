@@ -141,6 +141,9 @@ it.effect.prop(
 
             expect(measured).toEqual({
               celldRestarted: changed,
+              restartReason: changed
+                ? "celld restarted; cause not recorded"
+                : "celld unchanged; not restarted",
               restartSeconds: changed ? input.downtimeMillis / 1000 : 0,
               result: input.result,
               retryAt: end / 1000 + 60,

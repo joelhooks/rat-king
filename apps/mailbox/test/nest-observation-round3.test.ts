@@ -201,7 +201,12 @@ it.prop(
   ([retryAt]) => {
     expect(
       deployOutcome(0, [event({ phase: "deferred", retryAt }), event()])
-    ).toEqual({ celldRestarted: false, restartSeconds: 0, result: "success" });
+    ).toEqual({
+      celldRestarted: false,
+      restartReason: "celld unchanged; not restarted",
+      restartSeconds: 0,
+      result: "success",
+    });
   }
 );
 

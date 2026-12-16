@@ -74,6 +74,7 @@ export const RestartObservation = Schema.Struct({
 });
 
 export const RestartEvent = Schema.Struct({
+  cause: Schema.optionalKey(Text),
   durationSeconds: Schema.Number,
   observation: Schema.optionalKey(RestartObservation),
   override: Schema.optionalKey(Text),
@@ -81,6 +82,7 @@ export const RestartEvent = Schema.Struct({
   reason: Schema.optionalKey(Text),
   restarted: Schema.NullOr(Schema.Boolean),
   retryAt: Schema.optionalKey(Schema.Number),
+  unit: Schema.optionalKey(Text),
 });
 
 export const ShipReceipt = Schema.Struct({
@@ -90,6 +92,7 @@ export const ShipReceipt = Schema.Struct({
   hold: Schema.optionalKey(Text),
   override: Schema.optionalKey(Text),
   recovered: Schema.optionalKey(Schema.Boolean),
+  restartReason: Schema.optionalKey(Text),
   restartSeconds: Schema.NullOr(Schema.Number),
   result: Schema.Literals([
     "success",

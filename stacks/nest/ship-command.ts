@@ -29,6 +29,7 @@ import { durableGithubBudget } from "./ship-github-budget.ts";
 import { recordHeldReceipts } from "./ship-hold-receipts.ts";
 import { verifyPreparedInputs } from "./ship-inputs.ts";
 import { installDependencies, quarantineInstall } from "./ship-install.ts";
+import { shipResultNotice } from "./ship-notice.ts";
 import { sendShipNotification } from "./ship-notify.ts";
 import { durableParentCache } from "./ship-parent-cache.ts";
 import {
@@ -239,16 +240,6 @@ export const launchdPlist = (config: StageConfigValue, configPath: string) => {
   return `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>Label</key>${string(ship.launchd.label)}<key>ProgramArguments</key><array>${[ship.launchd.node, `${ship.source}/stacks/nest/cli.ts`, "ship"].map(string).join("")}</array><key>EnvironmentVariables</key><dict><key>RAT_KING_STAGE_CONFIG</key>${string(configPath)}<key>PATH</key>${string(ship.launchd.path)}</dict><key>WorkingDirectory</key>${string(ship.source)}<key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>30</integer><key>StandardOutPath</key>${string(ship.launchd.outputLog)}<key>StandardErrorPath</key>${string(ship.launchd.errorLog)}</dict></plist>\n`;
 };
 
-const recoveryNote = (recovered: boolean | undefined) => {
-  if (recovered === undefined) {
-    return "";
-  }
-
-  return recovered
-    ? "; celld and seaweedfs were down after the failure and were started again"
-    : "; RECOVERY FAILED: celld or seaweedfs is still down after the failed deploy, start them by hand";
-};
-
 type Services =
   | FileSystem.FileSystem
   | Path.Path
@@ -387,7 +378,7 @@ export const shipCommand = Effect.fn("Ship.command")(
       notify: (receipt) =>
         sendShipNotification(
           config,
-          `ship ${receipt.sha.slice(0, 12)} ${receipt.result}; celld restart=${receipt.celldRestarted ?? "unknown"}; restart ${receipt.restartSeconds === null ? "unknown" : receipt.restartSeconds.toFixed(3)}s${recoveryNote(receipt.recovered)} SR 🐀`,
+          shipResultNotice(receipt),
           receipt.result === "deferred" ||
             (receipt.result === "success" && receipt.celldRestarted !== true)
         ).pipe(Effect.provideService(SecretStore, store)),

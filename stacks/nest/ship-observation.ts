@@ -1,5 +1,6 @@
 import { Schema } from "effect";
 
+import { restartCauseValues } from "../../packages/alchemy-nest/src/systemd.ts";
 import type {
   RestartEvent,
   RestartObservation,
@@ -92,12 +93,115 @@ export const restartOutcome = (
   };
 };
 
+const knownRestartUnits: ReadonlySet<string> = new Set([
+  "rat-king-celld.service",
+  "rat-king-seaweedfs.service",
+  "rat-king-storage-retention.service",
+  "rat-king-storage-grow.service",
+  "rat-king-mailbox-backup.service",
+  "rat-king-claude-sidecar.service",
+  "rat-king.slice",
+]);
+
+const knownCauses: ReadonlySet<string> = new Set(restartCauseValues);
+
+const restartLabel = (unit: string, cause: string) => {
+  const causes = [
+    ...new Set(
+      cause
+        .split(", ")
+        .map((part) => (knownCauses.has(part) ? part : "other cause"))
+    ),
+  ].join(", ");
+
+  return `${knownRestartUnits.has(unit) ? unit : "other unit"}: ${causes}`;
+};
+
+interface Attributed {
+  readonly cause: string;
+  readonly unit: string;
+}
+
+const attributed = (
+  events: readonly (typeof RestartEvent.Type)[],
+  keep: (event: typeof RestartEvent.Type) => boolean
+): Attributed[] =>
+  events.flatMap((event) =>
+    keep(event) && event.cause !== undefined && event.unit !== undefined
+      ? [{ cause: event.cause, unit: event.unit }]
+      : []
+  );
+
+const rawKey = ({ cause, unit }: Attributed) => JSON.stringify([unit, cause]);
+
+const tally = (restarts: readonly Attributed[]) => {
+  const counts = new Map<string, number>();
+
+  for (const restart of restarts) {
+    counts.set(rawKey(restart), (counts.get(rawKey(restart)) ?? 0) + 1);
+  }
+
+  return counts;
+};
+
+const unmatched = (
+  requests: readonly Attributed[],
+  observed: readonly Attributed[]
+) => {
+  const asked = tally(requests);
+  const seen = tally(observed);
+
+  return requests.filter(
+    (request) =>
+      (asked.get(rawKey(request)) ?? 0) > (seen.get(rawKey(request)) ?? 0)
+  );
+};
+
+const display = (restarts: readonly Attributed[]) => [
+  ...new Set(restarts.map(({ cause, unit }) => restartLabel(unit, cause))),
+];
+
+const restartReason = (
+  restarted: boolean | null,
+  events: readonly (typeof RestartEvent.Type)[]
+) => {
+  if (restarted === null) {
+    return null;
+  }
+
+  const observed = attributed(
+    events,
+    (event) => event.phase === "completed" && event.restarted === true
+  );
+
+  const pending = display(
+    unmatched(
+      attributed(events, (event) => event.phase === "requested"),
+      observed
+    )
+  );
+
+  const tail =
+    pending.length === 0
+      ? ""
+      : `; requested, not observed: ${pending.join("; ")}`;
+
+  if (!restarted) {
+    return `celld unchanged; not restarted${tail}`;
+  }
+
+  const named =
+    observed.length === 0 ? "cause not recorded" : display(observed).join("; ");
+
+  return `celld restarted; ${named}${tail}`;
+};
+
 export const deployOutcome = (
   code: number,
   events: readonly (typeof RestartEvent.Type)[]
 ): Pick<
   typeof ShipReceipt.Type,
-  "celldRestarted" | "restartSeconds" | "retryAt" | "override"
+  "celldRestarted" | "restartReason" | "restartSeconds" | "retryAt" | "override"
 > & { readonly result: "success" | "failed" | "deferred" } => {
   const lastGate = events.at(-1);
   const deferral = events.findLast((event) => event.phase === "deferred");
@@ -113,7 +217,11 @@ export const deployOutcome = (
     (event) => event.override !== undefined
   )?.override;
 
-  const outcome = restartOutcome(events);
+  const restarts = restartOutcome(events);
+  const reason = restartReason(restarts.celldRestarted, events);
+
+  const outcome =
+    reason === null ? restarts : { ...restarts, restartReason: reason };
 
   const verdict =
     override === undefined
