@@ -27,6 +27,11 @@ import { fleetCelldBinary } from "./celld-build.ts";
 import { mailboxCliEnvironment } from "./cli-environment.ts";
 import { celldMemoryMax, configuration, stageName } from "./config.ts";
 import { fleetStoreCredentials } from "./credentials.ts";
+import {
+  dataSizesTimer,
+  dataSizesUnit,
+  renderDataSizesScript,
+} from "./data-sizes.ts";
 import { deploymentPayloads } from "./deploy-payloads.ts";
 import { nestProviders } from "./nest-providers.ts";
 import type { PreparedFleetPayload } from "./prepared-payload.ts";
@@ -392,6 +397,38 @@ export const nestStack = (
           "mailbox-backup-timer",
           backupService.sha256.pipe(
             Output.map((ready) => backupTimer(node.home, ready))
+          )
+        );
+
+        const sizesScript = yield* RemoteFile("data-sizes-script", {
+          content: renderDataSizesScript(),
+          mode: 0o600,
+          path: Output.interpolate`${bucket.bin}/data-sizes.py`,
+        });
+
+        const sizesService = yield* SystemdUnit(
+          "data-sizes-service",
+          Output.all(
+            sizesScript.path,
+            sizesScript.sha256,
+            bucket.configuration
+          ).pipe(
+            Output.map(([script, ready, configDirectory]) =>
+              dataSizesUnit({
+                dataRoot: node.dataRoot,
+                home: node.home,
+                output: `${configDirectory}/data-sizes.json`,
+                ready,
+                script,
+              })
+            )
+          )
+        );
+
+        yield* SystemdUnit(
+          "data-sizes-timer",
+          sizesService.sha256.pipe(
+            Output.map((ready) => dataSizesTimer(node.home, ready))
           )
         );
 

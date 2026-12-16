@@ -1,6 +1,14 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { Arbitrary, DateTime, Duration, Effect, Fiber, Schema } from "effect";
+import {
+  Arbitrary,
+  DateTime,
+  Duration,
+  Effect,
+  Fiber,
+  Match,
+  Schema,
+} from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
@@ -11,6 +19,7 @@ import {
   assess,
   backupTimer,
   collectHealth,
+  Digest,
   Facts,
   freshBackupHours,
   objectSpikeFactor,
@@ -69,7 +78,15 @@ const healthy: HealthFacts = {
     },
   },
   storage: {
-    dataDirs: { celld: 58_409_685, seaweedfs: 1_523_063_415 },
+    dirSizes: { ageHours: 6, celld: 58_409_685, seaweedfs: 1_523_063_415 },
+    filesystem: {
+      availableBytes: 600_000_000_000,
+      inodesFree: 4_830_289,
+      inodesTotal: 6_553_600,
+      inodesUsed: 1_723_311,
+      sizeBytes: 1_000_000_000_000,
+      usedBytes: 400_000_000_000,
+    },
     objects: {
       bytes: 461_857_984,
       collection: "rat-king-cells",
@@ -263,10 +280,16 @@ const probes = {
   "services.seaweedfs": (argv: readonly string[]) =>
     argv.includes(storeService) && argv.includes("--property=ActiveState"),
   stopMemory: (argv: readonly string[]) => argv.includes("memory"),
-  "storage.dataDirs": (argv: readonly string[]) => argv[0] === "du",
+  "storage.dirSizes": (argv: readonly string[]) => argv[0] === "cat",
+  "storage.filesystem": (argv: readonly string[]) => argv[0] === "df",
   "storage.objects": (argv: readonly string[]) => argv.includes("volumes"),
   "storage.slots": (argv: readonly string[]) => argv.includes("diagnose"),
 };
+
+const dfReply =
+  "    1B-blocks         Used        Avail  Inodes   IUsed   IFree\n1000000000000 400000000000 600000000000 6553600 1723311 4830289\n";
+
+const sizesFile = "/home/example/.config/rat-king/data-sizes.json";
 
 const cgroup = (unit: string) => `/user.slice/rat-king.slice/${unit}`;
 
@@ -337,7 +360,19 @@ const reply = (argv: readonly string[]) => {
     return '{"newest": {"name": "20261009T123419.326905Z-00000000000000000000000000000000", "format": 4, "archiveBytes": 378553952}}\n';
   }
 
-  return "58409685\t/data/celld\n1523063415\t/data/seaweedfs\n";
+  if (argv[0] === "df") {
+    return dfReply;
+  }
+
+  if (argv[0] === "cat") {
+    return JSON.stringify({
+      celld: 58_409_685,
+      measuredAt: Date.parse(observedAt) / 1000 - 6 * 3600,
+      seaweedfs: 1_523_063_415,
+    });
+  }
+
+  return "";
 };
 
 it.effect.prop(
@@ -677,3 +712,180 @@ it.effect.prop(
       expect(result.stdout.trim()).toBe("NEWEST_COMPLETE_BACKUP_SELECTED");
     }).pipe(Effect.provide(NodeServices.layer))
 );
+
+const inputFor = {
+  backupRoot: "/srv/backups",
+  bucket: "rat-king-cells",
+  dataRoot: "/data",
+  healthUrl: "http://192.0.2.10:18787/.well-known/celld/health",
+  home: "/home/example",
+  publicIPv4: "192.0.2.10",
+  sidecar: false,
+};
+
+const okClient = HttpClient.make((request) =>
+  Effect.succeed(HttpClientResponse.fromWeb(request, new Response("ok")))
+);
+
+it.effect.prop(
+  "the digest reads the data filesystem from df and never walks a directory; directory sizes come only from the once-a-day sizes file, shown with their age, and missing, malformed or stale sizes are said plainly",
+  [Schema.Literals(["missing", "fresh", "stale", "malformed"])],
+  ([sizes]) =>
+    Effect.gen(function* noWalk() {
+      yield* TestClock.setTime(Date.parse(observedAt));
+      const commands: (readonly string[])[] = [];
+      const age = sizes === "stale" ? 72 : 6;
+
+      const sizesReply = Match.value(sizes).pipe(
+        Match.when("missing", () => ({ code: 1, stdout: "" })),
+        Match.when("malformed", () => ({ code: 0, stdout: "{" })),
+        Match.orElse(() => ({
+          code: 0,
+          stdout: JSON.stringify({
+            celld: 58_409_685,
+            measuredAt: Date.parse(observedAt) / 1000 - age * 3600,
+            seaweedfs: 1_523_063_415,
+          }),
+        }))
+      );
+
+      const shell = {
+        exec: (argv: readonly string[]) => {
+          const command = argv.slice(4);
+          commands.push(argv);
+
+          return Effect.succeed(
+            command[0] === "cat" && command.includes(sizesFile)
+              ? sizesReply
+              : { code: 0, stdout: reply(command) }
+          );
+        },
+      };
+
+      const facts = yield* collectHealth(shell, inputFor).pipe(
+        Effect.provideService(HttpClient.HttpClient, okClient)
+      );
+
+      const programs = commands.flatMap((argv) => argv.slice(0, 5));
+
+      expect(programs).not.toContain("du");
+      expect(programs).not.toContain("find");
+
+      expect(commands).toContainEqual([
+        "timeout",
+        "-k",
+        "2",
+        "20",
+        "df",
+        "-B1",
+        "--output=size,used,avail,itotal,iused,iavail",
+        "/data",
+      ]);
+
+      expect(facts.storage.filesystem).toStrictEqual(
+        healthy.storage.filesystem
+      );
+
+      const reasons = assess(facts).reasons.join("; ");
+
+      if (sizes === "missing" || sizes === "malformed") {
+        expect(facts.storage.dirSizes).toBeNull();
+        expect(facts.unavailable["storage.dirSizes"]).toBe(
+          sizes === "missing" ? "not measured yet or unreadable" : "malformed"
+        );
+
+        return;
+      }
+
+      expect(facts.storage.dirSizes).toStrictEqual({
+        ageHours: age,
+        celld: 58_409_685,
+        seaweedfs: 1_523_063_415,
+      });
+      expect("storage.dirSizes" in facts.unavailable).toBe(false);
+      expect(reasons.includes("directory sizes 72.0h old")).toBe(
+        sizes === "stale"
+      );
+    })
+);
+
+const Level = Schema.Int.check(Schema.isBetween({ maximum: 400, minimum: 0 }));
+
+const rank = { fail: 2, ok: 0, warn: 1 } as const;
+
+const levelOf = (free: number) => {
+  if (free < 50) {
+    return "fail" as const;
+  }
+
+  return free < 150 ? ("warn" as const) : ("ok" as const);
+};
+
+it.prop(
+  "low space or low inodes on the data filesystem fail under 5% free and warn under 15%; a filesystem without inode counts is judged on space alone",
+  {
+    available: Arbitrary.schema(Level),
+    inodeCounts: Arbitrary.schema(Schema.Boolean),
+    inodesFree: Arbitrary.schema(Level),
+  },
+  ({ available, inodeCounts, inodesFree }) => {
+    const sizeBytes = 1000 * 2 ** 30;
+    const availableBytes = available * 2 ** 30;
+    const inodesTotal = inodeCounts ? 1000 : 0;
+    const free = inodeCounts ? inodesFree : 0;
+
+    const facts: HealthFacts = {
+      ...healthy,
+      storage: {
+        ...healthy.storage,
+        filesystem: {
+          availableBytes,
+          inodesFree: free,
+          inodesTotal,
+          inodesUsed: inodesTotal - free,
+          sizeBytes,
+          usedBytes: sizeBytes - availableBytes,
+        },
+      },
+    };
+
+    const space = levelOf(available);
+    const inodes = inodeCounts ? levelOf(inodesFree) : "ok";
+    const { reasons, status } = assess(facts);
+
+    expect(rank[status]).toBe(Math.max(rank[space], rank[inodes]));
+    expect(reasons.some((reason) => reason.includes("space free"))).toBe(
+      space !== "ok"
+    );
+    expect(reasons.some((reason) => reason.includes("inodes free"))).toBe(
+      inodes !== "ok"
+    );
+  }
+);
+
+it("a digest written before this change, with the old directory walk field, still decodes as a prior digest", () => {
+  const {
+    dirSizes: _sizes,
+    filesystem: _filesystem,
+    ...storage
+  } = healthy.storage;
+
+  const legacy = {
+    ...Schema.encodeSync(Facts)(healthy),
+    reasons: [],
+    status: "ok",
+    storage: {
+      ...Schema.encodeSync(Facts)(healthy).storage,
+      ...storage,
+      dataDirs: { celld: 1, seaweedfs: 2 },
+      dirSizes: undefined,
+      filesystem: undefined,
+    },
+  };
+
+  const text = JSON.stringify(legacy);
+
+  expect(() =>
+    Schema.decodeUnknownSync(Schema.fromJsonString(Digest))(text)
+  ).not.toThrow();
+});

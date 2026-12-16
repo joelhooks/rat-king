@@ -37,7 +37,7 @@ const reading = (now: number, volumes: number, bytes: number): HealthFacts => ({
   observedAt: at(now),
   retention: null,
   services: { celld: null, seaweedfs: null },
-  storage: { dataDirs: null, objects: objects(volumes, bytes), slots: null },
+  storage: { objects: objects(volumes, bytes), slots: null },
   unavailable: {},
 });
 
@@ -136,7 +136,7 @@ it.prop(
 
     const blind = {
       ...reading(start + 25 * hour, base, 0),
-      storage: { dataDirs: null, objects: null, slots: null },
+      storage: { objects: null, slots: null },
     };
 
     const carried = withObjectHistory(blind, previous);
@@ -427,7 +427,7 @@ it.prop(
 
     const blind = {
       ...reading(start + hour, base, 0),
-      storage: { dataDirs: null, objects: null, slots: null },
+      storage: { objects: null, slots: null },
     };
 
     expect(
