@@ -49,6 +49,7 @@ it.effect.prop(
 
       expect(verdict).toEqual({
         celldRestarted: true,
+        restartReason: "celld restarted; cause not recorded",
         restartSeconds: a + b,
         result: "success",
       });

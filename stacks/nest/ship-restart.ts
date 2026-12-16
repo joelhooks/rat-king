@@ -5,6 +5,7 @@ import {
   HostShell,
 } from "../../packages/alchemy-nest/src/host-shell.ts";
 import type { Interface } from "../../packages/alchemy-nest/src/host-shell.ts";
+import { RestartCause } from "../../packages/alchemy-nest/src/systemd.ts";
 import { RestartEvent, ShipAttempt } from "./ship-config.ts";
 import { observedRestartEvent, ProcessStart } from "./ship-observation.ts";
 
@@ -348,11 +349,30 @@ export const guardedShell = Effect.fn("Ship.guardedShell")(
             return yield* shell.exec(argv, diagnostics);
           }
 
-          yield* appendRestartEvent(target, {
-            durationSeconds: 0,
-            phase: "requested",
-            restarted: null,
-          });
+          const cause = yield* Effect.serviceOption(RestartCause);
+
+          const attributed = (event: typeof RestartEvent.Type) =>
+            Option.isNone(cause)
+              ? event
+              : {
+                  ...event,
+                  cause: cause.value.join(", "),
+                  unit: argv
+                    .slice(1)
+                    .filter(
+                      (arg) => !arg.startsWith("-") && !unitLifecycle.has(arg)
+                    )
+                    .join(" "),
+                };
+
+          yield* appendRestartEvent(
+            target,
+            attributed({
+              durationSeconds: 0,
+              phase: "requested",
+              restarted: null,
+            })
+          );
 
           const result = yield* shell.exec([
             "python3",
@@ -381,18 +401,20 @@ export const guardedShell = Effect.fn("Ship.guardedShell")(
 
           yield* appendRestartEvent(
             target,
-            observed.override === undefined
-              ? {
-                  durationSeconds: observed.durationSeconds,
-                  phase: "completed",
-                  restarted: observed.restarted,
-                }
-              : {
-                  durationSeconds: observed.durationSeconds,
-                  override: observed.override,
-                  phase: "completed",
-                  restarted: observed.restarted,
-                }
+            attributed(
+              observed.override === undefined
+                ? {
+                    durationSeconds: observed.durationSeconds,
+                    phase: "completed",
+                    restarted: observed.restarted,
+                  }
+                : {
+                    durationSeconds: observed.durationSeconds,
+                    override: observed.override,
+                    phase: "completed",
+                    restarted: observed.restarted,
+                  }
+            )
           );
 
           return { code: observed.code, stdout: "" };

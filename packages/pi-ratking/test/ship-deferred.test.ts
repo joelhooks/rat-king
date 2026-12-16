@@ -28,6 +28,7 @@ it("a deploy whose restart gate deferred reports deferred even when later steps 
 
   expect(deployOutcome(1, events)).toEqual({
     celldRestarted: false,
+    restartReason: "celld unchanged; not restarted",
     restartSeconds: 0,
     result: "deferred",
     retryAt: 1_792_253_848,

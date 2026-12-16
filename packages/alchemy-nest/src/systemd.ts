@@ -1,4 +1,4 @@
-import { Effect, Option, Schedule, Schema } from "effect";
+import { Context, Effect, Option, Schedule, Schema } from "effect";
 
 import { absent } from "./absent.ts";
 import { ownedPath } from "./adoption.ts";
@@ -60,6 +60,19 @@ export const unitPath = (props: Pick<UnitProps, "home" | "name">): string =>
 
 const enabled = (props: UnitProps): boolean =>
   props.enabled ?? props.sections.some((s) => s.name === "Install");
+
+export const restartCauseValues = [
+  "unit text",
+  "restartOn fingerprints",
+  "daemon reload",
+] as const;
+
+export type RestartCauseValue = (typeof restartCauseValues)[number];
+
+export class RestartCause extends Context.Service<
+  RestartCause,
+  readonly RestartCauseValue[]
+>()("@rat-king/RestartCause") {}
 
 const configDigest = (props: UnitProps): string =>
   textDigest((props.restartOn ?? []).join("\n"));
@@ -462,6 +475,32 @@ const cascadeChanged = (
   !wrote &&
   !live.needDaemonReload;
 
+const restartCauses = (
+  valid: UnitProps,
+  rendered: { readonly sha256: string; readonly wrote: boolean },
+  output: UnitAttributes | undefined,
+  needDaemonReload: boolean
+) => {
+  const causes: RestartCauseValue[] = [];
+
+  if (
+    rendered.wrote ||
+    (output !== undefined && output.sha256 !== rendered.sha256)
+  ) {
+    causes.push("unit text");
+  }
+
+  if (output !== undefined && output.configSha256 !== configDigest(valid)) {
+    causes.push("restartOn fingerprints");
+  }
+
+  if (needDaemonReload) {
+    causes.push("daemon reload");
+  }
+
+  return causes;
+};
+
 export const reconcileUnit = Effect.fn("SystemdUnit.reconcile")(
   function* reconcileUnit(
     shell: Interface,
@@ -511,13 +550,14 @@ export const reconcileUnit = Effect.fn("SystemdUnit.reconcile")(
     const cascadeApplied =
       cascadeChanged(output, live, wrote) && (yield* processMatches);
 
-    const changed =
-      !cascadeApplied &&
-      (wrote ||
-        live.needDaemonReload ||
-        (output !== undefined &&
-          (output.sha256 !== sha256 ||
-            output.configSha256 !== configDigest(valid))));
+    const causes = restartCauses(
+      valid,
+      { sha256, wrote },
+      output,
+      live.needDaemonReload
+    );
+
+    const changed = !cascadeApplied && causes.length > 0;
 
     const apply = Effect.gen(function* apply() {
       if (wrote) {
@@ -541,7 +581,9 @@ export const reconcileUnit = Effect.fn("SystemdUnit.reconcile")(
           yield* ctl(shell, "start", valid.name);
         } else if (changed && !valid.name.endsWith(".slice")) {
           yield* settled(shell, valid.name);
-          yield* ctl(shell, "restart", valid.name);
+          yield* ctl(shell, "restart", valid.name).pipe(
+            Effect.provideService(RestartCause, causes)
+          );
         }
       } else if (live.active && !spareRunning) {
         yield* ctl(shell, "stop", valid.name);

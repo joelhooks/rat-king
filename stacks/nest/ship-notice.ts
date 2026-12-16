@@ -1,6 +1,19 @@
 import { Duration, Effect } from "effect";
 
-import type { ShipAttempt } from "./ship-config.ts";
+import type { ShipAttempt, ShipReceipt } from "./ship-config.ts";
+
+const recoveryNote = (recovered: boolean | undefined) => {
+  if (recovered === undefined) {
+    return "";
+  }
+
+  return recovered
+    ? "; celld and seaweedfs were down after the failure and were started again"
+    : "; RECOVERY FAILED: celld or seaweedfs is still down after the failed deploy, start them by hand";
+};
+
+export const shipResultNotice = (receipt: typeof ShipReceipt.Type) =>
+  `ship ${receipt.sha.slice(0, 12)} ${receipt.result}; celld restart=${receipt.celldRestarted ?? "unknown"}; restart ${receipt.restartSeconds === null ? "unknown" : receipt.restartSeconds.toFixed(3)}s${receipt.restartReason === undefined ? "" : ` (${receipt.restartReason})`}${recoveryNote(receipt.recovered)} SR 🐀`;
 
 export const announceRestart = Effect.fn("Ship.announceRestart")(
   function* announceRestart<E, R>(

@@ -21,6 +21,7 @@ export interface ShipPorts<R = never> {
     Pick<
       typeof ShipReceipt.Type,
       | "celldRestarted"
+      | "restartReason"
       | "restartSeconds"
       | "retryAt"
       | "stderrTail"

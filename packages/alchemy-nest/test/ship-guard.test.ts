@@ -1,14 +1,23 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { ConfigProvider, Effect, FileSystem, Result, Schema } from "effect";
+import {
+  Arbitrary,
+  ConfigProvider,
+  Effect,
+  FileSystem,
+  Result,
+  Schema,
+} from "effect";
 import { expect } from "vitest";
 
+import { RestartEvent } from "../../../stacks/nest/ship-config.ts";
 import type { RestartSettings } from "../../../stacks/nest/ship-config.ts";
 import {
   guardedShell,
   restartScript,
 } from "../../../stacks/nest/ship-restart.ts";
 import { localExec } from "../src/local-exec.ts";
+import { RestartCause } from "../src/systemd.ts";
 
 const fixture = String.raw`#!/usr/bin/env python3
 import json, os, pathlib, sys
@@ -394,4 +403,92 @@ it.live.prop(
       })
     ).pipe(Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 10 } }
+);
+
+const Cause = Schema.Array(
+  Schema.Literals(["unit text", "restartOn fingerprints", "daemon reload"])
+).check(Schema.isMinLength(1), Schema.isMaxLength(3));
+
+it.live.prop(
+  "a guarded restart records the unit and the causes the reconcile gave for it, in both its requested and completed events",
+  {
+    cause: Arbitrary.schema(Cause),
+    unit: Arbitrary.schema(
+      Schema.Literals(["cell.invalid.service", "store.invalid.service"])
+    ),
+  },
+  ({ cause, unit }) =>
+    Effect.gen(function* causeEvents() {
+      const fs = yield* FileSystem.FileSystem;
+      const local = yield* localExec;
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const state = `${root}/state.json`;
+      const events = `${root}/events.jsonl`;
+
+      yield* fs.writeFileString(`${root}/systemctl`, fixture, { mode: 0o700 });
+
+      yield* fs.writeFileString(
+        state,
+        JSON.stringify({ duration: 1, enter: 1000, exit: 0, id: "before" })
+      );
+
+      yield* fs.writeFileString(events, "");
+
+      const shell = yield* guardedShell({
+        exec: (argv) =>
+          local.exec([
+            "env",
+            `PATH=${root}:/usr/bin:/bin`,
+            `FIXTURE_STATE=${state}`,
+            ...argv,
+          ]),
+        mkdir: () => Effect.void,
+        purgeRoots: [],
+        read: () => Effect.die("Unexpected file read"),
+        remove: () => Effect.void,
+        rmdir: () => Effect.void,
+        stat: () => Effect.die("Unexpected file stat"),
+        write: () => Effect.void,
+      }).pipe(
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromUnknown({
+              RAT_KING_SHIP_ATTEMPT: JSON.stringify({
+                events,
+                restart: {
+                  backupUnit: "backup.invalid.service",
+                  lock: `${root}/restart.lock`,
+                  marker: `${root}/marker.json`,
+                  unit: "cell.invalid.service",
+                  units: ["maintenance.invalid.service"],
+                },
+                sha: "a".repeat(40),
+              }),
+            })
+          )
+        )
+      );
+
+      yield* shell
+        .exec(["systemctl", "--user", "restart", unit])
+        .pipe(Effect.provideService(RestartCause, cause));
+
+      const recorded = (yield* fs.readFileString(events))
+        .split("\n")
+        .filter((line) => line !== "")
+        .map((line) =>
+          Schema.decodeUnknownSync(Schema.fromJsonString(RestartEvent))(line)
+        );
+
+      expect(recorded.map(({ phase }) => phase)).toEqual([
+        "requested",
+        "completed",
+      ]);
+
+      for (const event of recorded) {
+        expect(event.unit).toBe(unit);
+        expect(event.cause).toBe(cause.join(", "));
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 6 } }
 );
