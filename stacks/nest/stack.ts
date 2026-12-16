@@ -258,7 +258,7 @@ export const nestStack = (
         purgeOnDelete: !recoverState,
         restartGateBundle: bundles.restart,
         slice: slice.sha256,
-        volumeMax: 2048,
+        volumeMax: 4096,
       });
 
       const cells = yield* Celld.Node("celld", {

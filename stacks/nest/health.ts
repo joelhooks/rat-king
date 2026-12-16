@@ -34,6 +34,28 @@ export const freeSlotFloor = 0.25;
 
 export const objectSpikeFactor = 3;
 
+const gib = (bytes: number) => `${(bytes / 1_073_741_824).toFixed(2)} GiB`;
+
+export const growthWindow = Duration.hours(24);
+
+export const growthKeep = Duration.hours(26);
+
+export const growthSlot = Duration.minutes(10);
+
+export const growthHistoryLimit = 160;
+
+const signed = (value: number, text: string) => (value < 0 ? text : `+${text}`);
+
+export const defaultGrowthLimits = {
+  bytes: 10_000_000_000,
+  volumes: 150,
+} as const;
+
+export interface GrowthLimits {
+  readonly bytes: number;
+  readonly volumes: number;
+}
+
 export const restartWindowWithoutPrevious = Duration.hours(1);
 
 export const plannedBackupStartGrace = Duration.minutes(2);
@@ -69,6 +91,12 @@ export const UnitState = Schema.Struct({
   mainPidPresent: Schema.optionalKey(Schema.Boolean),
   memoryMax: Schema.optionalKey(MemoryMax),
   nRestarts: Count,
+});
+
+export const ObjectSample = Schema.Struct({
+  at: Instant,
+  bytes: Count,
+  volumes: Count,
 });
 
 const Run = Schema.Struct({
@@ -110,6 +138,7 @@ export const Facts = Schema.Struct({
       foreign: Schema.optionalKey(Schema.Array(Schema.String)),
     })
   ),
+  objectHistory: Schema.optionalKey(Schema.Array(ObjectSample)),
   observedAt: Instant,
   retention: Schema.NullOr(Run),
   services: Schema.Struct({
@@ -236,9 +265,182 @@ const serviceFindings = (
   return { failures, maintenance, warnings };
 };
 
-const storageFindings = (
+const sampleOf = (
+  at: DateTime.Utc,
+  objects: HealthFacts["storage"]["objects"]
+): (typeof ObjectSample.Type)[] =>
+  objects === null
+    ? []
+    : [{ at, bytes: objects.bytes, volumes: objects.volumes }];
+
+const millisOf = (sample: typeof ObjectSample.Type) =>
+  DateTime.toEpochMillis(sample.at);
+
+const newestPerSlot = (
+  samples: readonly (typeof ObjectSample.Type)[],
+  slot: number
+) => {
+  const kept: (typeof ObjectSample.Type)[] = [];
+
+  for (const sample of samples) {
+    const last = kept.at(-1);
+
+    if (
+      last !== undefined &&
+      Math.floor(millisOf(last) / slot) === Math.floor(millisOf(sample) / slot)
+    ) {
+      kept[kept.length - 1] = sample;
+    } else {
+      kept.push(sample);
+    }
+  }
+
+  return kept;
+};
+
+export const withObjectHistory = (
   facts: HealthFacts,
   previous: HealthDigest | undefined
+): HealthFacts => {
+  const now = DateTime.toEpochMillis(facts.observedAt);
+  const cutoff = now - Duration.toMillis(growthWindow);
+  const keepFrom = now - Duration.toMillis(growthKeep);
+  const current = sampleOf(facts.observedAt, facts.storage.objects);
+
+  const prior = (
+    previous === undefined
+      ? []
+      : (previous.objectHistory ??
+        sampleOf(previous.observedAt, previous.storage.objects))
+  ).toSorted((a, b) => millisOf(a) - millisOf(b));
+
+  const past = [
+    ...prior.filter((sample) =>
+      current.length === 0 ? millisOf(sample) <= now : millisOf(sample) < now
+    ),
+    ...current,
+  ];
+
+  const baseline = past.findLast((sample) => millisOf(sample) <= cutoff);
+
+  const recent = newestPerSlot(
+    past.filter((sample) => millisOf(sample) > keepFrom),
+    Duration.toMillis(growthSlot)
+  );
+
+  const kept = [
+    ...(baseline === undefined || recent.includes(baseline) ? [] : [baseline]),
+    ...recent,
+  ].toSorted((a, b) => millisOf(a) - millisOf(b));
+
+  const pinned = (sample: typeof ObjectSample.Type) =>
+    sample === baseline || current.includes(sample);
+
+  let excess = kept.length - growthHistoryLimit;
+
+  const bounded = kept.filter((sample) => {
+    if (excess > 0 && !pinned(sample)) {
+      excess -= 1;
+
+      return false;
+    }
+
+    return true;
+  });
+
+  const future = prior.filter((sample) => millisOf(sample) > now);
+  const room = Math.max(0, growthHistoryLimit - bounded.length);
+
+  return {
+    ...facts,
+    objectHistory: [
+      ...bounded,
+      ...future.slice(future.length - Math.min(future.length, room)),
+    ],
+  };
+};
+
+export type ObjectGrowth =
+  | { readonly kind: "unknown"; readonly reason: string }
+  | {
+      readonly bytes: number;
+      readonly hours: number;
+      readonly kind: "measured";
+      readonly volumes: number;
+    };
+
+const hoursBetween = (from: number, to: number) => (to - from) / 3_600_000;
+
+export const objectGrowth = (facts: HealthFacts): ObjectGrowth => {
+  const { objects } = facts.storage;
+  const now = DateTime.toEpochMillis(facts.observedAt);
+
+  if (objects === null) {
+    return { kind: "unknown", reason: "no current objects reading" };
+  }
+
+  const earlier = (facts.objectHistory ?? []).filter(
+    (sample) => millisOf(sample) < now
+  );
+
+  const from = now - Duration.toMillis(growthWindow);
+  const baseline = earlier.findLast((sample) => millisOf(sample) <= from);
+
+  if (baseline === undefined) {
+    const [oldest] = earlier;
+
+    return {
+      kind: "unknown",
+      reason:
+        oldest === undefined
+          ? "no earlier reading"
+          : `readings cover only ${hoursBetween(millisOf(oldest), now).toFixed(1)} h`,
+    };
+  }
+
+  return {
+    bytes: objects.bytes - baseline.bytes,
+    hours: hoursBetween(millisOf(baseline), now),
+    kind: "measured",
+    volumes: objects.volumes - baseline.volumes,
+  };
+};
+
+const growthFindings = (facts: HealthFacts, limits: GrowthLimits): string[] => {
+  const growth = objectGrowth(facts);
+  const collection = facts.storage.objects?.collection ?? "objects";
+
+  if (
+    facts.storage.objects === null &&
+    "storage.objects" in facts.unavailable
+  ) {
+    return [];
+  }
+
+  if (growth.kind === "unknown") {
+    return [`${collection} 24 h growth unknown: ${growth.reason}`];
+  }
+
+  const span = `${growth.hours.toFixed(1)} h`;
+
+  return [
+    ...(growth.volumes > limits.volumes
+      ? [
+          `${collection} volumes +${growth.volumes} in ${span} (limit ${limits.volumes}/24 h)`,
+        ]
+      : []),
+    ...(growth.bytes > limits.bytes
+      ? [
+          `${collection} bytes +${gib(growth.bytes)} in ${span} (limit ${gib(limits.bytes)}/24 h)`,
+        ]
+      : []),
+  ];
+};
+
+const storageFindings = (
+  facts: HealthFacts,
+  previous: HealthDigest | undefined,
+  limits: GrowthLimits
 ): Findings => {
   const failures: string[] = [];
   const warnings: string[] = [];
@@ -265,6 +467,8 @@ const storageFindings = (
   if (now !== undefined && before > 0 && now > before * objectSpikeFactor) {
     warnings.push(`objects ${before} -> ${now}`);
   }
+
+  warnings.push(...growthFindings(facts, limits));
 
   return { failures, warnings };
 };
@@ -323,7 +527,11 @@ const statusOf = (findings: Findings): typeof Status.Type => {
   return "ok";
 };
 
-export const assess = (facts: HealthFacts, previous?: HealthDigest) => {
+export const assess = (
+  facts: HealthFacts,
+  previous?: HealthDigest,
+  limits: GrowthLimits = defaultGrowthLimits
+) => {
   const since =
     millis(previous?.observedAt ?? null) ??
     DateTime.toEpochMillis(facts.observedAt) -
@@ -353,7 +561,7 @@ export const assess = (facts: HealthFacts, previous?: HealthDigest) => {
       ? { failures: [], maintenance: health, warnings: [] }
       : { failures: health, warnings: [] },
     serviceFindings(facts, since, stopping),
-    storageFindings(facts, previous),
+    storageFindings(facts, previous, limits),
     backupFindings(facts),
     {
       failures: [],
@@ -386,6 +594,16 @@ export const assess = (facts: HealthFacts, previous?: HealthDigest) => {
   };
 };
 
+export const digestFrom = (
+  collected: HealthFacts,
+  previous?: HealthDigest,
+  limits: GrowthLimits = defaultGrowthLimits
+): HealthDigest => {
+  const facts = withObjectHistory(collected, previous);
+
+  return { ...facts, ...assess(facts, previous, limits) };
+};
+
 const sinceDigest = (count: number, previous: number) =>
   count < previous ? count : count - previous;
 
@@ -416,7 +634,15 @@ export const healthUnavailableSummary = (
     : [];
 };
 
-const gib = (bytes: number) => `${(bytes / 1_073_741_824).toFixed(2)} GiB`;
+const growthSummary = (digest: HealthDigest) => {
+  const growth = objectGrowth(digest);
+
+  return growth.kind === "unknown"
+    ? []
+    : [
+        `growth ${growth.hours.toFixed(1)}h ${signed(growth.volumes, String(growth.volumes))} volumes ${signed(growth.bytes, gib(growth.bytes))}`,
+      ];
+};
 
 export const summarize = (digest: HealthDigest) =>
   [
@@ -429,6 +655,7 @@ export const summarize = (digest: HealthDigest) =>
     digest.storage.objects === null
       ? "objects ?"
       : `objects ${digest.storage.objects.fileCount} (${gib(digest.storage.objects.bytes)})`,
+    ...growthSummary(digest),
     `backup ${digest.backup.newest === null ? "none" : `${digest.backup.newest.ageHours.toFixed(1)}h`}`,
     `stop ${digest.backup.lastRun?.stopMs ?? "?"}ms`,
     ...(digest.reasons.length > 0 ? [`(${digest.reasons.join("; ")})`] : []),

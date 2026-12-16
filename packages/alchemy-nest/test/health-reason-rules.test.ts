@@ -39,10 +39,21 @@ const healthy = (now: number): HealthFacts => ({
   },
   health: { latencyMs: 0, status: 200 },
   listeners: null,
+  objectHistory: [{ at: at(now - day - minute), bytes: 1, volumes: 1 }],
   observedAt: at(now),
   retention: null,
   services: { celld: null, seaweedfs: null },
-  storage: { dataDirs: null, objects: null, slots: null },
+  storage: {
+    dataDirs: null,
+    objects: {
+      bytes: 1,
+      collection: "rat-king-cells",
+      deleteCount: 0,
+      fileCount: 1,
+      volumes: 1,
+    },
+    slots: null,
+  },
   unavailable: {},
 });
 

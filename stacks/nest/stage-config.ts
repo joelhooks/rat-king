@@ -41,6 +41,9 @@ export const RuntimeConfig = Schema.Struct({
   RAT_KING_DELEGATION: OptionalBoolean,
   RAT_KING_DOCUMENTS: Text,
   RAT_KING_ENDPOINT: Text,
+  RAT_KING_HEALTH_BYTE_GROWTH: Schema.optionalKey(
+    Schema.Int.check(Schema.isGreaterThan(0))
+  ),
   RAT_KING_HEALTH_READER_DIDS: Schema.optionalKey(Schema.Array(Text)),
   RAT_KING_ISSUER_DID_TEMPLATE: OptionalText,
   RAT_KING_ISSUER_RESERVED: Schema.Array(Text),

@@ -35,7 +35,12 @@ import { DeployMarker } from "./alarm-sources.ts";
 import type { WindowReceipt } from "./alarm-sources.ts";
 import { readWindowReceipts } from "./alarm-windows.ts";
 import { stageName, workerIPv4, workerUrl } from "./config.ts";
-import { assess, collectHealth, DigestJson } from "./health.ts";
+import {
+  collectHealth,
+  defaultGrowthLimits,
+  digestFrom,
+  DigestJson,
+} from "./health.ts";
 import { nestProviders } from "./nest-providers.ts";
 import { qualifyPlanActions } from "./plan-guard.ts";
 import type { PreparedFleetPayload } from "./prepared-payload.ts";
@@ -679,7 +684,7 @@ export const healthDigest = (previous?: string, config?: StageConfigValue) =>
       yield* Config.String("RAT_KING_LIVE_NODE")
     );
 
-    const facts = yield* collectHealth(
+    const collected = yield* collectHealth(
       yield* HostShell,
       {
         backupRoot: yield* Config.String("RAT_KING_BACKUP_ROOT"),
@@ -697,7 +702,18 @@ export const healthDigest = (previous?: string, config?: StageConfigValue) =>
       prior?.stopMemory
     );
 
-    const digest = { ...facts, ...assess(facts, prior) };
+    const bytes = yield* Config.Int("RAT_KING_HEALTH_BYTE_GROWTH").pipe(
+      Config.withDefault(defaultGrowthLimits.bytes)
+    );
+
+    if (bytes <= 0) {
+      return yield* refuse("RAT_KING_HEALTH_BYTE_GROWTH must be above 0");
+    }
+
+    const digest = digestFrom(collected, prior, {
+      ...defaultGrowthLimits,
+      bytes,
+    });
 
     return config === undefined
       ? digest

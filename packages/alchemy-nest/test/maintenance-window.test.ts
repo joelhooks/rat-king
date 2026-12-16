@@ -288,6 +288,7 @@ const hostFacts = (now: number, start: number): HealthFacts => ({
   },
   health: { latencyMs: null, status: null },
   listeners: null,
+  objectHistory: [{ at: at(now - 25 * 60 * MINUTE), bytes: 1, volumes: 1 }],
   observedAt: at(now),
   retention: null,
   services: {
@@ -303,7 +304,17 @@ const hostFacts = (now: number, start: number): HealthFacts => ({
     },
   },
   stopMemory: { celld: { anon: null, current: null, max: null, peak: null } },
-  storage: { dataDirs: null, objects: null, slots: null },
+  storage: {
+    dataDirs: null,
+    objects: {
+      bytes: 1,
+      collection: "rat-king-cells",
+      deleteCount: 0,
+      fileCount: 1,
+      volumes: 1,
+    },
+    slots: null,
+  },
   unavailable: {},
 });
 
