@@ -60,7 +60,6 @@ export const dataSizesTimer = (home: string, ready: string): UnitProps => ({
     {
       lines: [
         ["OnCalendar", "*-*-* 07:40:00 UTC"],
-        ["Persistent", "true"],
         ["Unit", dataSizesService],
       ],
       name: "Timer",
@@ -76,8 +75,8 @@ sizes = {}
 for name in ['celld', 'seaweedfs']:
     walked = subprocess.run(['du', '-sb', '--', os.path.join(root, name)], capture_output=True, text=True)
     first = walked.stdout.split('\t', 1)[0].strip()
-    if not first.isdigit():
-        sys.stderr.write('du gave no total for ' + name + ' (exit ' + str(walked.returncode) + ')\n')
+    if walked.returncode != 0 or not first.isdigit():
+        sys.stderr.write('du gave no complete total for ' + name + ' (exit ' + str(walked.returncode) + '); keeping the previous sizes\n')
         sys.exit(1)
     sizes[name] = int(first)
 sizes['measuredAt'] = time.time()

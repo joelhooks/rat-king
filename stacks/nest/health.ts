@@ -171,7 +171,7 @@ export const Facts = Schema.Struct({
     filesystem: Schema.optionalKey(
       Schema.NullOr(
         Schema.Struct({
-          availableBytes: Count,
+          availableBytes: Schema.Int,
           inodesFree: Count,
           inodesTotal: Count,
           inodesUsed: Count,
@@ -756,6 +756,9 @@ export const unixInstant = (value: string | undefined) => {
 const count = (value: string | undefined) =>
   /^\d+$/u.test(value ?? "") ? Number(value) : null;
 
+const signedCount = (value: string | undefined) =>
+  /^-?\d+$/u.test(value ?? "") ? Number(value) : null;
+
 interface ServiceLimits {
   mainPidPresent?: boolean;
   memoryMax?: typeof MemoryMax.Type;
@@ -1024,14 +1027,18 @@ export const collectHealth = Effect.fn("Nest.health")(function* collectHealth(
     input.dataRoot,
   ]).pipe(
     Effect.flatMap((text) => {
-      const figures = (text.trim().split("\n")[1] ?? "")
-        .trim()
-        .split(/\s+/u)
-        .map(count);
+      const lines = text.trim().split("\n");
+      const [header = "", row = ""] = lines.length === 2 ? lines : [];
+      const fields = row.trim().split(/\s+/u);
+
+      const figures = fields.map((column, index) =>
+        index === 2 ? signedCount(column) : count(column)
+      );
 
       const [sizeBytes, usedBytes, availableBytes, total, used, free] = figures;
 
       return figures.length !== 6 ||
+        !/\p{L}/u.test(header) ||
         sizeBytes === null ||
         sizeBytes === undefined ||
         usedBytes === null ||

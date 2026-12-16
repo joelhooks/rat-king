@@ -22,6 +22,8 @@ const Tree = Schema.Struct({
   ).check(Schema.isMaxLength(5)),
 });
 
+const previous = '{"celld":1,"measuredAt":0,"seaweedfs":1}';
+
 const Sizes = Schema.Struct({
   celld: Schema.Int,
   measuredAt: Schema.Finite,
@@ -29,9 +31,9 @@ const Sizes = Schema.Struct({
 });
 
 it.live.prop(
-  "the once-a-day job writes the same byte counts du reports, with the time it measured, atomically and owner-only",
-  { tree: Arbitrary.schema(Tree) },
-  ({ tree }) =>
+  "the once-a-day job writes the same byte counts du reports, with the time it measured, atomically and owner-only, and keeps the previous file when du reports a traversal error",
+  { broken: Arbitrary.schema(Schema.Boolean), tree: Arbitrary.schema(Tree) },
+  ({ broken, tree }) =>
     Effect.gen(function* sizesJob() {
       const fs = yield* FileSystem.FileSystem;
       const local = yield* localExec;
@@ -54,10 +56,30 @@ it.live.prop(
       }
 
       yield* fs.writeFileString(script, renderDataSizesScript());
+      yield* fs.writeFileString(out, previous);
+
+      const locked = `${data}/celld/locked`;
+
+      if (broken) {
+        yield* fs.makeDirectory(`${locked}/inner`, { recursive: true });
+        yield* fs.chmod(locked, 0o000);
+      }
 
       const before = (yield* Clock.currentTimeMillis) / 1000;
       const ran = yield* local.exec(["/usr/bin/python3", script, data, out]);
       const after = (yield* Clock.currentTimeMillis) / 1000;
+
+      if (broken) {
+        yield* fs.chmod(locked, 0o755);
+
+        expect(ran.code).not.toBe(0);
+        expect(yield* fs.readFileString(out)).toBe(previous);
+        expect(yield* fs.readDirectory(`${root}/config`)).toEqual([
+          "data-sizes.json",
+        ]);
+
+        return;
+      }
 
       expect(ran.code).toBe(0);
 
@@ -109,4 +131,5 @@ it("the sizes job runs once a day at idle CPU and I/O priority and writes the fi
   );
   expect(timer).toMatch(/^OnCalendar=\*-\*-\* \d{2}:\d{2}:00 UTC$/mu);
   expect(timer).toContain(`Unit=${dataSizesService}`);
+  expect(timer).not.toContain("Persistent=");
 });

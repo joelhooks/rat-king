@@ -811,6 +811,83 @@ it.effect.prop(
 
 const Level = Schema.Int.check(Schema.isBetween({ maximum: 400, minimum: 0 }));
 
+const SignedLevel = Schema.Int.check(
+  Schema.isBetween({ maximum: 400, minimum: -100 })
+);
+
+const dfHeader =
+  "    1B-blocks         Used        Avail  Inodes   IUsed   IFree";
+
+const dfRow = (avail: number) =>
+  `1000000000000 400000000000 ${avail} 6553600 1723311 4830289`;
+
+it.effect.prop(
+  "df must give exactly one header and one data row; a negative Avail, which GNU df prints when reserved space is in use, is kept and fails the digest",
+  [
+    Schema.Literals(["one row", "two rows", "no header", "header only"]),
+    SignedLevel,
+  ],
+  ([form, avail]) =>
+    Effect.gen(function* dfReplyForm() {
+      yield* TestClock.setTime(Date.parse(observedAt));
+      const availableBytes = avail * 1_000_000_000;
+
+      const text = Match.value(form).pipe(
+        Match.when("one row", () => `${dfHeader}\n${dfRow(availableBytes)}\n`),
+        Match.when(
+          "two rows",
+          () =>
+            `${dfHeader}\n${dfRow(availableBytes)}\n${dfRow(availableBytes)}\n`
+        ),
+        Match.when(
+          "no header",
+          () => `${dfRow(availableBytes)}\n${dfRow(availableBytes)}\n`
+        ),
+        Match.orElse(() => `${dfHeader}\n`)
+      );
+
+      const shell = {
+        exec: (argv: readonly string[]) => {
+          const command = argv.slice(4);
+
+          return Effect.succeed({
+            code: 0,
+            stdout: command[0] === "df" ? text : reply(command),
+          });
+        },
+      };
+
+      const facts = yield* collectHealth(shell, inputFor).pipe(
+        Effect.provideService(HttpClient.HttpClient, okClient)
+      );
+
+      if (form !== "one row") {
+        expect(facts.storage.filesystem).toBeNull();
+        expect(facts.unavailable["storage.filesystem"]).toBe("malformed");
+
+        return;
+      }
+
+      expect(facts.storage.filesystem?.availableBytes).toBe(availableBytes);
+
+      const stored = yield* Schema.decodeUnknownEffect(Facts)(
+        yield* Schema.encodeEffect(Facts)(facts)
+      );
+
+      expect(stored.storage.filesystem?.availableBytes).toBe(availableBytes);
+
+      const { reasons, status } = assess(facts);
+
+      expect(reasons.some((reason) => reason.includes("space free"))).toBe(
+        avail < 150
+      );
+
+      if (avail < 50) {
+        expect(status).toBe("fail");
+      }
+    })
+);
+
 const rank = { fail: 2, ok: 0, warn: 1 } as const;
 
 const levelOf = (free: number) => {
@@ -824,7 +901,7 @@ const levelOf = (free: number) => {
 it.prop(
   "low space or low inodes on the data filesystem fail under 5% free and warn under 15%; a filesystem without inode counts is judged on space alone",
   {
-    available: Arbitrary.schema(Level),
+    available: Arbitrary.schema(SignedLevel),
     inodeCounts: Arbitrary.schema(Schema.Boolean),
     inodesFree: Arbitrary.schema(Level),
   },
