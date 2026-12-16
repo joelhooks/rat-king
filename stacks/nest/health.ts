@@ -38,9 +38,11 @@ const gib = (bytes: number) => `${(bytes / 1_073_741_824).toFixed(2)} GiB`;
 
 export const growthWindow = Duration.hours(24);
 
-export const growthSampleSpacing = Duration.hours(1);
+export const growthKeep = Duration.hours(26);
 
-export const growthHistoryLimit = 48;
+export const growthSlot = Duration.minutes(10);
+
+export const growthHistoryLimit = 160;
 
 const signed = (value: number, text: string) => (value < 0 ? text : `+${text}`);
 
@@ -276,7 +278,7 @@ const millisOf = (sample: typeof ObjectSample.Type) =>
 
 const newestPerSlot = (
   samples: readonly (typeof ObjectSample.Type)[],
-  spacing: number
+  slot: number
 ) => {
   const kept: (typeof ObjectSample.Type)[] = [];
 
@@ -285,8 +287,7 @@ const newestPerSlot = (
 
     if (
       last !== undefined &&
-      Math.floor(millisOf(last) / spacing) ===
-        Math.floor(millisOf(sample) / spacing)
+      Math.floor(millisOf(last) / slot) === Math.floor(millisOf(sample) / slot)
     ) {
       kept[kept.length - 1] = sample;
     } else {
@@ -302,8 +303,8 @@ export const withObjectHistory = (
   previous: HealthDigest | undefined
 ): HealthFacts => {
   const now = DateTime.toEpochMillis(facts.observedAt);
-  const from = now - Duration.toMillis(growthWindow);
-  const spacing = Duration.toMillis(growthSampleSpacing);
+  const cutoff = now - Duration.toMillis(growthWindow);
+  const keepFrom = now - Duration.toMillis(growthKeep);
   const current = sampleOf(facts.observedAt, facts.storage.objects);
 
   const prior = (
@@ -313,31 +314,48 @@ export const withObjectHistory = (
         sampleOf(previous.observedAt, previous.storage.objects))
   ).toSorted((a, b) => millisOf(a) - millisOf(b));
 
-  const baseline = prior.filter((sample) => millisOf(sample) <= from).slice(-1);
+  const past = [
+    ...prior.filter((sample) =>
+      current.length === 0 ? millisOf(sample) <= now : millisOf(sample) < now
+    ),
+    ...current,
+  ];
 
-  const inside = prior.filter((sample) => {
-    const at = millisOf(sample);
+  const baseline = past.findLast((sample) => millisOf(sample) <= cutoff);
 
-    return at > from && (current.length === 0 ? at <= now : at < now);
+  const recent = newestPerSlot(
+    past.filter((sample) => millisOf(sample) > keepFrom),
+    Duration.toMillis(growthSlot)
+  );
+
+  const kept = [
+    ...(baseline === undefined || recent.includes(baseline) ? [] : [baseline]),
+    ...recent,
+  ].toSorted((a, b) => millisOf(a) - millisOf(b));
+
+  const pinned = (sample: typeof ObjectSample.Type) =>
+    sample === baseline || current.includes(sample);
+
+  let excess = kept.length - growthHistoryLimit;
+
+  const bounded = kept.filter((sample) => {
+    if (excess > 0 && !pinned(sample)) {
+      excess -= 1;
+
+      return false;
+    }
+
+    return true;
   });
 
-  const ahead = prior.filter((sample) => millisOf(sample) > now);
-  const room = growthHistoryLimit - current.length;
-
-  const recent =
-    inside.length <= room
-      ? inside
-      : newestPerSlot(inside, spacing).slice(-room);
-
-  const futureRoom = Math.max(0, room - recent.length);
+  const future = prior.filter((sample) => millisOf(sample) > now);
+  const room = Math.max(0, growthHistoryLimit - bounded.length);
 
   return {
     ...facts,
     objectHistory: [
-      ...baseline,
-      ...recent,
-      ...current,
-      ...ahead.slice(ahead.length - Math.min(ahead.length, futureRoom)),
+      ...bounded,
+      ...future.slice(future.length - Math.min(future.length, room)),
     ],
   };
 };
@@ -574,6 +592,16 @@ export const assess = (
     ],
     status: statusOf(total),
   };
+};
+
+export const digestFrom = (
+  collected: HealthFacts,
+  previous?: HealthDigest,
+  limits: GrowthLimits = defaultGrowthLimits
+): HealthDigest => {
+  const facts = withObjectHistory(collected, previous);
+
+  return { ...facts, ...assess(facts, previous, limits) };
 };
 
 const sinceDigest = (count: number, previous: number) =>

@@ -194,6 +194,29 @@ it.prop(
 );
 
 it.prop(
+  "dense readings thin per 10-minute slot and never drop a later baseline",
+  [epoch],
+  ([start]) => {
+    const dense = Array.from({ length: 46 }, (_, index): Step => [
+      2 * hour + index * minute,
+      1100,
+      0,
+    ]);
+
+    const digest = chain(start, [
+      [0, 1000, 0],
+      [hour + 30 * minute, 1100, 0],
+      [hour + 45 * minute, 1100, 0],
+      ...dense,
+      [25 * hour + 30 * minute, 1160, 0],
+    ]);
+
+    expect(digest.status).toBe("ok");
+    expect(summarize(digest)).toContain("growth 24.0h +60 volumes");
+  }
+);
+
+it.prop(
   "growth is measured from the newest reading at or before now minus 24 h",
   [epoch, integer(1, 1000)],
   ([start, base]) => {
@@ -294,7 +317,7 @@ it.prop(
 );
 
 it.prop(
-  "frequent readings thin to one sample an hour, so the history stays bounded",
+  "frequent readings thin to one sample per 10-minute slot, so the history stays bounded and exact",
   [epoch, integer(1, 1000)],
   ([start, base]) => {
     const steps = Array.from({ length: 48 * 6 }, (_, index): Step => [
@@ -306,7 +329,7 @@ it.prop(
     const digest = chain(start, [[0, base, 0], ...steps]);
 
     expect(digest.objectHistory?.length).toBeLessThanOrEqual(
-      growthHistoryLimit + 1
+      growthHistoryLimit
     );
     expect(digest.reasons).toEqual([]);
 
@@ -322,14 +345,13 @@ it.prop(
     const measured = objectGrowth(growing);
 
     expect(growing.objectHistory?.length).toBeLessThanOrEqual(
-      growthHistoryLimit + 1
+      growthHistoryLimit
     );
     expect(measured.kind).toBe("measured");
 
     if (measured.kind === "measured") {
-      expect(measured.hours).toBeGreaterThanOrEqual(24);
-      expect(measured.hours).toBeLessThan(25);
-      expect(measured.volumes).toBe(Math.round(measured.hours * 6));
+      expect(measured.hours).toBe(24);
+      expect(measured.volumes).toBe(144);
     }
   }
 );
@@ -386,7 +408,7 @@ it.prop(
     }
 
     expect(digest.objectHistory?.length).toBeLessThanOrEqual(
-      growthHistoryLimit + 1
+      growthHistoryLimit
     );
     expect(digest.objectHistory?.some((s) => s.volumes === base + 200)).toBe(
       true
