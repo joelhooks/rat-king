@@ -57,7 +57,17 @@ const pacificFormat = new Intl.DateTimeFormat("en-CA", {
   year: "numeric",
 });
 
-export const pacificDay = (millis: number) => pacificFormat.format(millis);
+export const pacificDay = (millis: number) => {
+  const parts = new Map(
+    pacificFormat
+      .formatToParts(millis)
+      .map(({ type, value }) => [type, value] as const)
+  );
+
+  const part = (type: "year" | "month" | "day") => parts.get(type) ?? "";
+
+  return `${part("year")}-${part("month")}-${part("day")}`;
+};
 
 export const noticeAtLeastOnce = Effect.fn("Hooks.noticeAtLeastOnce")(
   function* noticeAtLeastOnce<E, R>(

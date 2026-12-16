@@ -249,7 +249,7 @@ const relayRoute = Effect.fn("Nest.hookRoute")(function* relayRoute(
 
         if (entry === undefined) {
           yield* Console.error(
-            `hook relay ${route.id}: alert ${id} had an unsent primary sealed before redaction; resealing`
+            `hook relay ${route.id}: alert ${id} was journaled before redaction with its primary recorded as pending; resealing`
           );
 
           // oxlint-disable-next-line unicorn/no-useless-undefined -- The journal contract returns undefined, not void, to force a fresh seal.
@@ -269,7 +269,7 @@ const relayRoute = Effect.fn("Nest.hookRoute")(function* relayRoute(
           Console.error(
             sent
               ? `hook relay ${route.id}: alert ${id} refusal notice sent to ${settings.notify}`
-              : `hook relay ${route.id}: alert ${id} refusal notice already sent today; not repeated`
+              : `hook relay ${route.id}: refusal notice for hook ${route.id} already sent today (this alert ${id} not noticed separately)`
           )
         ),
         Effect.provide(runtimeContext),
