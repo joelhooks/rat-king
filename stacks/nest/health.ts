@@ -34,6 +34,22 @@ export const freeSlotFloor = 0.25;
 
 export const objectSpikeFactor = 3;
 
+const gib = (bytes: number) => `${(bytes / 1_073_741_824).toFixed(2)} GiB`;
+
+export const growthWindow = Duration.hours(24);
+
+export const growthSampleSpacing = Duration.hours(1);
+
+export const defaultGrowthLimits = {
+  bytes: 10_000_000_000,
+  volumes: 150,
+} as const;
+
+export interface GrowthLimits {
+  readonly bytes: number;
+  readonly volumes: number;
+}
+
 export const restartWindowWithoutPrevious = Duration.hours(1);
 
 export const plannedBackupStartGrace = Duration.minutes(2);
@@ -69,6 +85,12 @@ export const UnitState = Schema.Struct({
   mainPidPresent: Schema.optionalKey(Schema.Boolean),
   memoryMax: Schema.optionalKey(MemoryMax),
   nRestarts: Count,
+});
+
+export const ObjectSample = Schema.Struct({
+  at: Instant,
+  bytes: Count,
+  volumes: Count,
 });
 
 const Run = Schema.Struct({
@@ -110,6 +132,7 @@ export const Facts = Schema.Struct({
       foreign: Schema.optionalKey(Schema.Array(Schema.String)),
     })
   ),
+  objectHistory: Schema.optionalKey(Schema.Array(ObjectSample)),
   observedAt: Instant,
   retention: Schema.NullOr(Run),
   services: Schema.Struct({
@@ -236,9 +259,105 @@ const serviceFindings = (
   return { failures, maintenance, warnings };
 };
 
-const storageFindings = (
+const sampleOf = (
+  at: DateTime.Utc,
+  objects: HealthFacts["storage"]["objects"]
+): (typeof ObjectSample.Type)[] =>
+  objects === null
+    ? []
+    : [{ at, bytes: objects.bytes, volumes: objects.volumes }];
+
+export const withObjectHistory = (
   facts: HealthFacts,
   previous: HealthDigest | undefined
+): HealthFacts => {
+  const now = DateTime.toEpochMillis(facts.observedAt);
+  const from = now - Duration.toMillis(growthWindow);
+  const spacing = Duration.toMillis(growthSampleSpacing);
+
+  const prior =
+    previous === undefined
+      ? []
+      : (previous.objectHistory ??
+        sampleOf(previous.observedAt, previous.storage.objects));
+
+  const kept: (typeof ObjectSample.Type)[] = [];
+
+  for (const sample of prior.toSorted(
+    (a, b) => DateTime.toEpochMillis(a.at) - DateTime.toEpochMillis(b.at)
+  )) {
+    const at = DateTime.toEpochMillis(sample.at);
+    const last = kept.at(-1);
+
+    if (
+      at >= from &&
+      at < now &&
+      (last === undefined || at - DateTime.toEpochMillis(last.at) >= spacing)
+    ) {
+      kept.push(sample);
+    }
+  }
+
+  const current = sampleOf(facts.observedAt, facts.storage.objects);
+
+  return current.length === 0 && kept.length === 0
+    ? facts
+    : { ...facts, objectHistory: [...kept, ...current] };
+};
+
+export const objectGrowth = (facts: HealthFacts) => {
+  const history = facts.objectHistory ?? [];
+  const [first] = history;
+  const last = history.at(-1);
+  const { objects } = facts.storage;
+
+  if (
+    first === undefined ||
+    last === undefined ||
+    history.length < 2 ||
+    objects === null ||
+    DateTime.toEpochMillis(last.at) !== DateTime.toEpochMillis(facts.observedAt)
+  ) {
+    return null;
+  }
+
+  return {
+    bytes: last.bytes - first.bytes,
+    hours:
+      (DateTime.toEpochMillis(last.at) - DateTime.toEpochMillis(first.at)) /
+      3_600_000,
+    volumes: last.volumes - first.volumes,
+  };
+};
+
+const growthFindings = (facts: HealthFacts, limits: GrowthLimits): string[] => {
+  const growth = objectGrowth(facts);
+  const collection = facts.storage.objects?.collection ?? "objects";
+
+  if (growth === null) {
+    return [];
+  }
+
+  const span = `${growth.hours.toFixed(1)} h`;
+
+  return [
+    ...(growth.volumes > limits.volumes
+      ? [
+          `${collection} volumes +${growth.volumes} in ${span} (limit ${limits.volumes}/24 h)`,
+        ]
+      : []),
+    ...(growth.bytes > limits.bytes
+      ? [
+          `${collection} bytes +${gib(growth.bytes)} in ${span} (limit ${gib(limits.bytes)}/24 h)`,
+        ]
+      : []),
+  ];
+};
+
+const storageFindings = (
+  facts: HealthFacts,
+  previous: HealthDigest | undefined,
+  limits: GrowthLimits
 ): Findings => {
   const failures: string[] = [];
   const warnings: string[] = [];
@@ -265,6 +384,8 @@ const storageFindings = (
   if (now !== undefined && before > 0 && now > before * objectSpikeFactor) {
     warnings.push(`objects ${before} -> ${now}`);
   }
+
+  warnings.push(...growthFindings(facts, limits));
 
   return { failures, warnings };
 };
@@ -323,7 +444,11 @@ const statusOf = (findings: Findings): typeof Status.Type => {
   return "ok";
 };
 
-export const assess = (facts: HealthFacts, previous?: HealthDigest) => {
+export const assess = (
+  facts: HealthFacts,
+  previous?: HealthDigest,
+  limits: GrowthLimits = defaultGrowthLimits
+) => {
   const since =
     millis(previous?.observedAt ?? null) ??
     DateTime.toEpochMillis(facts.observedAt) -
@@ -353,7 +478,7 @@ export const assess = (facts: HealthFacts, previous?: HealthDigest) => {
       ? { failures: [], maintenance: health, warnings: [] }
       : { failures: health, warnings: [] },
     serviceFindings(facts, since, stopping),
-    storageFindings(facts, previous),
+    storageFindings(facts, previous, limits),
     backupFindings(facts),
     {
       failures: [],
@@ -416,7 +541,15 @@ export const healthUnavailableSummary = (
     : [];
 };
 
-const gib = (bytes: number) => `${(bytes / 1_073_741_824).toFixed(2)} GiB`;
+const growthSummary = (digest: HealthDigest) => {
+  const growth = objectGrowth(digest);
+
+  return growth === null
+    ? []
+    : [
+        `growth ${growth.hours.toFixed(1)}h +${growth.volumes} volumes +${gib(growth.bytes)}`,
+      ];
+};
 
 export const summarize = (digest: HealthDigest) =>
   [
@@ -429,6 +562,7 @@ export const summarize = (digest: HealthDigest) =>
     digest.storage.objects === null
       ? "objects ?"
       : `objects ${digest.storage.objects.fileCount} (${gib(digest.storage.objects.bytes)})`,
+    ...growthSummary(digest),
     `backup ${digest.backup.newest === null ? "none" : `${digest.backup.newest.ageHours.toFixed(1)}h`}`,
     `stop ${digest.backup.lastRun?.stopMs ?? "?"}ms`,
     ...(digest.reasons.length > 0 ? [`(${digest.reasons.join("; ")})`] : []),
