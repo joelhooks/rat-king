@@ -267,6 +267,9 @@ const sampleOf = (
     ? []
     : [{ at, bytes: objects.bytes, volumes: objects.volumes }];
 
+const millisOf = (sample: typeof ObjectSample.Type) =>
+  DateTime.toEpochMillis(sample.at);
+
 export const withObjectHistory = (
   facts: HealthFacts,
   previous: HealthDigest | undefined
@@ -275,58 +278,86 @@ export const withObjectHistory = (
   const from = now - Duration.toMillis(growthWindow);
   const spacing = Duration.toMillis(growthSampleSpacing);
 
-  const prior =
+  const prior = (
     previous === undefined
       ? []
       : (previous.objectHistory ??
-        sampleOf(previous.observedAt, previous.storage.objects));
+        sampleOf(previous.observedAt, previous.storage.objects))
+  ).toSorted((a, b) => millisOf(a) - millisOf(b));
 
-  const kept: (typeof ObjectSample.Type)[] = [];
+  const baseline = prior.filter((sample) => millisOf(sample) <= from).slice(-1);
 
-  for (const sample of prior.toSorted(
-    (a, b) => DateTime.toEpochMillis(a.at) - DateTime.toEpochMillis(b.at)
-  )) {
-    const at = DateTime.toEpochMillis(sample.at);
-    const last = kept.at(-1);
+  const inside: (typeof ObjectSample.Type)[] = [];
+
+  for (const sample of prior) {
+    const at = millisOf(sample);
+    const last = inside.at(-1);
 
     if (
-      at >= from &&
+      at > from &&
       at < now &&
-      (last === undefined || at - DateTime.toEpochMillis(last.at) >= spacing)
+      (last === undefined || at - millisOf(last) >= spacing)
     ) {
-      kept.push(sample);
+      inside.push(sample);
     }
   }
 
-  const current = sampleOf(facts.observedAt, facts.storage.objects);
+  const ahead = prior.filter((sample) => millisOf(sample) > now);
 
-  return current.length === 0 && kept.length === 0
-    ? facts
-    : { ...facts, objectHistory: [...kept, ...current] };
+  return {
+    ...facts,
+    objectHistory: [
+      ...baseline,
+      ...inside,
+      ...sampleOf(facts.observedAt, facts.storage.objects),
+      ...ahead,
+    ],
+  };
 };
 
-export const objectGrowth = (facts: HealthFacts) => {
-  const history = facts.objectHistory ?? [];
-  const [first] = history;
-  const last = history.at(-1);
-  const { objects } = facts.storage;
+export type ObjectGrowth =
+  | { readonly kind: "unknown"; readonly reason: string }
+  | {
+      readonly bytes: number;
+      readonly hours: number;
+      readonly kind: "measured";
+      readonly volumes: number;
+    };
 
-  if (
-    first === undefined ||
-    last === undefined ||
-    history.length < 2 ||
-    objects === null ||
-    DateTime.toEpochMillis(last.at) !== DateTime.toEpochMillis(facts.observedAt)
-  ) {
-    return null;
+const hoursBetween = (from: number, to: number) => (to - from) / 3_600_000;
+
+export const objectGrowth = (facts: HealthFacts): ObjectGrowth => {
+  const { objects } = facts.storage;
+  const now = DateTime.toEpochMillis(facts.observedAt);
+
+  if (objects === null) {
+    return { kind: "unknown", reason: "no current objects reading" };
+  }
+
+  const earlier = (facts.objectHistory ?? []).filter(
+    (sample) => millisOf(sample) < now
+  );
+
+  const from = now - Duration.toMillis(growthWindow);
+  const baseline = earlier.findLast((sample) => millisOf(sample) <= from);
+
+  if (baseline === undefined) {
+    const [oldest] = earlier;
+
+    return {
+      kind: "unknown",
+      reason:
+        oldest === undefined
+          ? "no earlier reading"
+          : `readings cover only ${hoursBetween(millisOf(oldest), now).toFixed(1)} h`,
+    };
   }
 
   return {
-    bytes: last.bytes - first.bytes,
-    hours:
-      (DateTime.toEpochMillis(last.at) - DateTime.toEpochMillis(first.at)) /
-      3_600_000,
-    volumes: last.volumes - first.volumes,
+    bytes: objects.bytes - baseline.bytes,
+    hours: hoursBetween(millisOf(baseline), now),
+    kind: "measured",
+    volumes: objects.volumes - baseline.volumes,
   };
 };
 
@@ -334,8 +365,15 @@ const growthFindings = (facts: HealthFacts, limits: GrowthLimits): string[] => {
   const growth = objectGrowth(facts);
   const collection = facts.storage.objects?.collection ?? "objects";
 
-  if (growth === null) {
+  if (
+    facts.storage.objects === null &&
+    "storage.objects" in facts.unavailable
+  ) {
     return [];
+  }
+
+  if (growth.kind === "unknown") {
+    return [`${collection} 24 h growth unknown: ${growth.reason}`];
   }
 
   const span = `${growth.hours.toFixed(1)} h`;
@@ -544,8 +582,8 @@ export const healthUnavailableSummary = (
 const growthSummary = (digest: HealthDigest) => {
   const growth = objectGrowth(digest);
 
-  return growth === null
-    ? []
+  return growth.kind === "unknown"
+    ? ["growth unknown"]
     : [
         `growth ${growth.hours.toFixed(1)}h +${growth.volumes} volumes +${gib(growth.bytes)}`,
       ];

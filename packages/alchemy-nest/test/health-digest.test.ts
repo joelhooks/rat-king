@@ -25,6 +25,10 @@ const at = (iso: string) => DateTime.makeUnsafe(iso);
 
 const observedAt = "2026-10-09T15:00:00.000Z";
 
+const dayEarlier = [
+  { at: at("2026-10-08T14:00:00.000Z"), bytes: 461_857_984, volumes: 9 },
+];
+
 const healthy: HealthFacts = {
   backup: {
     lastRun: {
@@ -44,6 +48,7 @@ const healthy: HealthFacts = {
   },
   health: { latencyMs: 10, status: 200 },
   listeners: { count: 10, expected: 10 },
+  objectHistory: dayEarlier,
   observedAt: at(observedAt),
   retention: {
     endedAt: at("2026-10-09T14:15:27.000Z"),
@@ -465,7 +470,10 @@ it.effect.prop(
         previousMemory
       ).pipe(Effect.provideService(HttpClient.HttpClient, client));
 
-      const verdict = assess(facts);
+      const verdict = assess({
+        ...facts,
+        objectHistory: dayEarlier,
+      });
 
       const growth =
         "seaweedfs pre-stop anonymous memory grew to 3290000000 bytes vs prior-night median 1550000000 bytes";

@@ -67,48 +67,135 @@ const volumeLimit = defaultGrowthLimits.volumes;
 
 const byteLimit = defaultGrowthLimits.bytes;
 
+const unknown = (reason: string) => [
+  `rat-king-cells 24 h growth unknown: ${reason}`,
+];
+
 it.prop(
-  "volume growth warns one volume over the limit within 24 h, not at the limit",
-  [epoch, integer(1, 1000), integer(1, 23)],
-  ([start, base, hours]) => {
-    const at150 = chain(start, [
+  "volume growth warns one volume over the limit against a baseline at least 24 h old, not at the limit",
+  [epoch, integer(1, 1000), integer(0, 600)],
+  ([start, base, extra]) => {
+    const now = 24 * hour + extra * minute;
+    const span = (now / hour).toFixed(1);
+
+    const atLimit = chain(start, [
       [0, base, 0],
-      [hours * hour, base + volumeLimit, 0],
+      [now, base + volumeLimit, 0],
     ]);
 
-    expect(at150.status).toBe("ok");
+    expect(atLimit.reasons).toEqual([]);
+    expect(atLimit.status).toBe("ok");
 
     const over = chain(start, [
       [0, base, 0],
-      [hours * hour, base + volumeLimit + 1, 0],
+      [now, base + volumeLimit + 1, 0],
     ]);
 
     expect(over.status).toBe("warn");
     expect(over.reasons).toEqual([
-      `rat-king-cells volumes +${volumeLimit + 1} in ${hours.toFixed(1)} h (limit ${volumeLimit}/24 h)`,
+      `rat-king-cells volumes +${volumeLimit + 1} in ${span} h (limit ${volumeLimit}/24 h)`,
     ]);
   }
 );
 
 it.prop(
-  "growth sums small steps across many readings back to the oldest sample in the window",
+  "in-window readings alone never pass: growth is unknown with the span they cover",
+  [epoch, integer(1, 1000), integer(1, 23)],
+  ([start, base, hours]) => {
+    const sparse = chain(start, [
+      [0, base, 0],
+      [hours * hour, base, 0],
+    ]);
+
+    expect(sparse.status).toBe("warn");
+    expect(sparse.reasons).toEqual(
+      unknown(`readings cover only ${hours.toFixed(1)} h`)
+    );
+    expect(summarize(sparse)).toContain("growth unknown");
+  }
+);
+
+it.prop(
+  "the first digest has no earlier reading and reports growth unknown",
   [epoch, integer(1, 1000)],
   ([start, base]) => {
-    const steps = Array.from({ length: 11 }, (_, index): Step => [
+    const first = chain(start, [[0, base, 0]]);
+
+    expect(first.status).toBe("warn");
+    expect(first.reasons).toEqual(unknown("no earlier reading"));
+  }
+);
+
+it.prop(
+  "a missing objects reading is unknown, never ok, and keeps the history",
+  [epoch, integer(1, 1000)],
+  ([start, base]) => {
+    const previous = chain(start, [[0, base, 0]]);
+
+    const blind = {
+      ...reading(start + 25 * hour, base, 0),
+      storage: { dataDirs: null, objects: null, slots: null },
+    };
+
+    const carried = withObjectHistory(blind, previous);
+
+    expect(assess(carried, previous)).toEqual({
+      reasons: ["objects 24 h growth unknown: no current objects reading"],
+      status: "warn",
+    });
+    expect(carried.objectHistory).toHaveLength(1);
+
+    const reported = {
+      ...carried,
+      unavailable: { "storage.objects": "timed out" },
+    };
+
+    expect(assess(reported, previous)).toEqual({
+      reasons: ["storage.objects unavailable: timed out"],
+      status: "warn",
+    });
+  }
+);
+
+it.prop(
+  "thinning keeps the newest reading older than the window as the baseline",
+  [epoch],
+  ([start]) => {
+    const digest = chain(start, [
+      [0, 1000, 0],
+      [hour / 2, 1000, 0],
+      [hour, 1100, 0],
+      [24 * hour + hour / 2, 1160, 0],
+    ]);
+
+    expect(digest.status).toBe("warn");
+    expect(digest.reasons).toEqual([
+      `rat-king-cells volumes +160 in 24.5 h (limit ${volumeLimit}/24 h)`,
+    ]);
+  }
+);
+
+it.prop(
+  "growth is measured from the newest reading at or before now minus 24 h",
+  [epoch, integer(1, 1000)],
+  ([start, base]) => {
+    const steps = Array.from({ length: 13 }, (_, index): Step => [
       (index + 1) * 2 * hour,
-      base + (index + 1) * 14,
+      base + (index + 1) * 13,
       0,
     ]);
 
     const digest = chain(start, [[0, base, 0], ...steps]);
 
     expect(digest.status).toBe("warn");
-    expect(digest.reasons[0]).toContain(`volumes +${11 * 14} in 22.0 h`);
+    expect(digest.reasons).toEqual([
+      `rat-king-cells volumes +${12 * 13} in 24.0 h (limit ${volumeLimit}/24 h)`,
+    ]);
   }
 );
 
 it.prop(
-  "growth older than 24 h drops out of the window",
+  "growth before the baseline drops out of the window",
   [epoch, integer(1, 1000)],
   ([start, base]) => {
     const digest = chain(start, [
@@ -117,8 +204,9 @@ it.prop(
       [27 * hour, base + volumeLimit + 60, 0],
     ]);
 
-    expect(digest.status).toBe("ok");
+    expect(digest.reasons).toEqual([]);
     expect(digest.objectHistory?.map((s) => s.volumes)).toEqual([
+      base + volumeLimit + 50,
       base + volumeLimit + 60,
     ]);
   }
@@ -126,29 +214,32 @@ it.prop(
 
 it.prop(
   "byte growth warns over the default 10 GB, and a configured limit replaces it",
-  [epoch, integer(1, 1000), integer(1, 23)],
-  ([start, volumes, hours]) => {
+  [epoch, integer(1, 1000), integer(0, 600)],
+  ([start, volumes, extra]) => {
+    const now = 24 * hour + extra * minute;
+    const span = (now / hour).toFixed(1);
+
     const steps = [
       [0, volumes, 50_000_000_000],
-      [hours * hour, volumes, 50_000_000_000 + byteLimit],
+      [now, volumes, 50_000_000_000 + byteLimit],
     ] as const;
 
     expect(chain(start, steps).status).toBe("ok");
 
     const over = chain(start, [
       steps[0],
-      [hours * hour, volumes, 50_000_000_000 + byteLimit + 1],
+      [now, volumes, 50_000_000_000 + byteLimit + 1],
     ]);
 
     expect(over.status).toBe("warn");
     expect(over.reasons).toEqual([
-      `rat-king-cells bytes +9.31 GiB in ${hours.toFixed(1)} h (limit 9.31 GiB/24 h)`,
+      `rat-king-cells bytes +9.31 GiB in ${span} h (limit 9.31 GiB/24 h)`,
     ]);
 
     const previous = chain(start, [steps[0]]);
 
     const facts = withObjectHistory(
-      reading(start + hours * hour, volumes, 50_000_000_000 + 2_000_000_000),
+      reading(start + now, volumes, 50_000_000_000 + 2_000_000_000),
       previous
     );
 
@@ -157,13 +248,13 @@ it.prop(
       assess(facts, previous, { ...defaultGrowthLimits, bytes: 1_000_000_000 })
         .reasons
     ).toEqual([
-      `rat-king-cells bytes +1.86 GiB in ${hours.toFixed(1)} h (limit 0.93 GiB/24 h)`,
+      `rat-king-cells bytes +1.86 GiB in ${span} h (limit 0.93 GiB/24 h)`,
     ]);
   }
 );
 
 it.prop(
-  "a digest written before history existed seeds the window from its own reading",
+  "a digest written before history existed seeds the baseline from its own reading",
   [epoch, integer(1, 1000)],
   ([start, base]) => {
     const legacy = reading(start, base, 0);
@@ -172,11 +263,14 @@ it.prop(
     expect(previous.objectHistory).toBeUndefined();
 
     const digest = digestOf(
-      reading(start + 3 * hour, base + volumeLimit + 1, 0),
+      reading(start + 25 * hour, base + volumeLimit + 1, 0),
       previous
     );
 
     expect(digest.status).toBe("warn");
+    expect(digest.reasons[0]).toContain(
+      `volumes +${volumeLimit + 1} in 25.0 h`
+    );
     expect(digest.objectHistory).toHaveLength(2);
   }
 );
@@ -185,7 +279,7 @@ it.prop(
   "frequent readings thin to one sample an hour, so the history stays bounded",
   [epoch, integer(1, 1000)],
   ([start, base]) => {
-    const steps = Array.from({ length: 24 * 6 }, (_, index): Step => [
+    const steps = Array.from({ length: 48 * 6 }, (_, index): Step => [
       (index + 1) * 10 * minute,
       base,
       0,
@@ -193,8 +287,29 @@ it.prop(
 
     const digest = chain(start, [[0, base, 0], ...steps]);
 
-    expect(digest.objectHistory?.length).toBeLessThanOrEqual(26);
-    expect(digest.objectHistory?.length).toBeGreaterThanOrEqual(24);
+    expect(digest.objectHistory?.length).toBeLessThanOrEqual(27);
+    expect(digest.objectHistory?.length).toBeGreaterThanOrEqual(25);
+    expect(digest.reasons).toEqual([]);
+  }
+);
+
+it.prop(
+  "a clock rollback keeps the newer samples and leaves them out of the window maths",
+  [epoch, integer(1, 1000)],
+  ([start, base]) => {
+    const ahead = chain(start, [
+      [0, base, 0],
+      [30 * hour, base + volumeLimit + 1, 0],
+    ]);
+
+    const rolled = digestOf(reading(start + 25 * hour, base + 5, 0), ahead);
+
+    expect(rolled.objectHistory?.map((s) => s.volumes)).toEqual([
+      base,
+      base + 5,
+      base + volumeLimit + 1,
+    ]);
+    expect(rolled.reasons).toEqual([]);
   }
 );
 
@@ -204,7 +319,7 @@ it.prop(
   ([start, base]) => {
     const digest = chain(start, [
       [0, base, 0],
-      [4 * hour, base + 7, 2 * 1024 ** 3],
+      [24 * hour, base + 7, 2 * 1024 ** 3],
     ]);
 
     const decoded = Schema.decodeSync(DigestJson)(
@@ -212,24 +327,6 @@ it.prop(
     );
 
     expect(decoded.objectHistory).toHaveLength(2);
-    expect(summarize(decoded)).toContain("growth 4.0h +7 volumes +2.00 GiB");
-  }
-);
-
-it.prop(
-  "no objects reading means no growth finding and no new sample",
-  [epoch, integer(1, 1000)],
-  ([start, base]) => {
-    const previous = chain(start, [[0, base, 0]]);
-
-    const blind = {
-      ...reading(start + hour, base, 0),
-      storage: { dataDirs: null, objects: null, slots: null },
-    };
-
-    const carried = withObjectHistory(blind, previous);
-
-    expect(assess(carried, previous)).toEqual({ reasons: [], status: "ok" });
-    expect(carried.objectHistory).toHaveLength(1);
+    expect(summarize(decoded)).toContain("growth 24.0h +7 volumes +2.00 GiB");
   }
 );
