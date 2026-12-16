@@ -30,6 +30,7 @@ export type HookRouteValue = typeof HookRoute.Type;
 export const HookSettings = Schema.Struct({
   identity: Schema.optionalKey(Text),
   journal: Text,
+  notify: AgentName,
   origin: Text,
   routes: Schema.Array(HookRoute).check(
     Schema.isMinLength(1),

@@ -3,10 +3,12 @@ import { it } from "@effect/vitest";
 import { Arbitrary, Effect, FileSystem, Path, Result, Schema } from "effect";
 import { expect } from "vitest";
 
+import { RelayFailure } from "../../stacks/nest/billing-failure.ts";
 import {
   acquireRelayLock,
   durableDirectory,
   LOCK_NAME,
+  noticeOnce,
 } from "../../stacks/nest/hook-journal.ts";
 
 const Segment = Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9-]{0,8}$/u));
@@ -111,6 +113,63 @@ it.effect.prop(
 
       expect(Result.isSuccess(second)).toBe(!holderAlive);
       expect(yield* fs.exists(lock)).toBe(holderAlive);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 20 } }
+);
+
+const Attempt = Schema.Struct({
+  day: Schema.Literals(["2026-12-16", "2026-12-17", "2026-12-18"]),
+  fails: Schema.Boolean,
+});
+
+it.effect.prop(
+  "a refusal notice goes out at most once per hook per day, and a failed send is retried",
+  {
+    attempts: Arbitrary.schema(
+      Schema.Array(Attempt).check(Schema.isMinLength(1), Schema.isMaxLength(12))
+    ),
+  },
+  ({ attempts }) =>
+    Effect.gen(function* noticeTest() {
+      const fs = yield* FileSystem.FileSystem;
+
+      const directory = yield* fs.makeTempDirectoryScoped({
+        prefix: "hook-notice-proof-",
+      });
+
+      const calls: string[] = [];
+      const expectedCalls: string[] = [];
+      const sentDays = new Set<string>();
+
+      for (const { day, fails } of attempts) {
+        const before = calls.length;
+        const due = !sentDays.has(day);
+
+        if (due) {
+          expectedCalls.push(day);
+
+          if (!fails) {
+            sentDays.add(day);
+          }
+        }
+
+        const outcome = yield* Effect.result(
+          noticeOnce(directory, day, () =>
+            Effect.suspend(() => {
+              calls.push(day);
+
+              return fails
+                ? Effect.fail(new RelayFailure({ operation: "simulated" }))
+                : Effect.void;
+            })
+          )
+        );
+
+        expect(calls.length - before).toBe(due ? 1 : 0);
+        expect(Result.isFailure(outcome)).toBe(due && fails);
+      }
+
+      expect(calls).toEqual(expectedCalls);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 20 } }
 );

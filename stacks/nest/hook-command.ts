@@ -38,7 +38,11 @@ import {
 import { RelayFailure } from "./billing-failure.ts";
 import { hookMail } from "./hook-alert.ts";
 import type { HookRouteValue, HookSettingsValue } from "./hook-config.ts";
-import { acquireRelayLock, durableDirectory } from "./hook-journal.ts";
+import {
+  acquireRelayLock,
+  durableDirectory,
+  noticeOnce,
+} from "./hook-journal.ts";
 import {
   HookJournalEntry,
   HookRelay,
@@ -108,6 +112,58 @@ const outcomeCode = (outcome: SendOutcome) =>
     Rejected: ({ error }) => (error.status === 409 ? 5 : 2),
     Uncertain: () => 3,
   });
+
+const pacificDay = new Intl.DateTimeFormat("en-CA", {
+  day: "2-digit",
+  month: "2-digit",
+  timeZone: "America/Los_Angeles",
+  year: "numeric",
+});
+
+const refusalNotice = Effect.fn("Nest.hookRefusalNotice")(
+  function* refusalNotice(
+    settings: HookSettingsValue,
+    route: HookRouteValue,
+    identity: string,
+    id: string,
+    code: number
+  ) {
+    const {
+      client: mailbox,
+      from,
+      primary,
+    } = yield* prepareScript({
+      as: identity,
+      cc: [],
+      to: settings.notify,
+    });
+
+    const payload: PayloadValue = {
+      body: `Hook ${route.id} refused alert ${id}: the mailbox send to ${route.to} exited ${code}. The relay recorded it as terminal in the journal and acked it, so it will not be resent. Later refusals for this hook today are journaled without another notice.`,
+      cc: [],
+      from,
+      kind: "message",
+      summary: `hook ${route.id}: alert refused (exit ${code}), recorded and acked`,
+      to: primary.name,
+    };
+
+    const envelope = yield* mailbox.seal(
+      primary.did,
+      (thread) => Schema.encodeSync(PayloadJson)({ ...payload, thread }),
+      { encrypt: false }
+    );
+
+    const outcome = yield* mailbox.send(envelope);
+
+    if (!SendOutcomes.$is("Accepted")(outcome)) {
+      return yield* new RelayFailure({
+        operation: "refusal-notice-not-accepted",
+      });
+    }
+
+    return yield* Effect.void;
+  }
+);
 
 const relayRoute = Effect.fn("Nest.hookRoute")(function* relayRoute(
   settings: HookSettingsValue,
@@ -195,9 +251,20 @@ const relayRoute = Effect.fn("Nest.hookRoute")(function* relayRoute(
 
         return reconcileCopies(entry, route.cc ?? []);
       }).pipe(Effect.mapError(failure("journal-load"))),
+    notice: (id, code) =>
+      Clock.currentTimeMillis.pipe(
+        Effect.flatMap((now) =>
+          noticeOnce(canonical, pacificDay.format(now), () =>
+            withMailbox(refusalNotice(settings, route, identity, id, code))
+          )
+        ),
+        Effect.asVoid,
+        Effect.provide(runtimeContext),
+        Effect.mapError(failure("refusal-notice"))
+      ),
     refused: (_id, to, code) =>
       Console.error(
-        `hook relay ${route.id}: send to ${to} exit ${code}${to === route.to ? "; not acked" : "; copy dropped"}`
+        `hook relay ${route.id}: send to ${to} exit ${code}${to === route.to ? "; recorded terminal, desk notified, acked" : "; copy dropped"}`
       ),
     save: (entry) =>
       Effect.scoped(

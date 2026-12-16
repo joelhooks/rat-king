@@ -21,7 +21,7 @@ import type { Sealed } from "../../stacks/nest/seal.ts";
 const Outcome = Schema.Literals(["success", "refused", "uncertain", "lost"]);
 
 const Pass = Schema.Struct({
-  crash: Schema.Literals(["none", "save", "ack"]),
+  crash: Schema.Literals(["none", "save", "ack", "notice"]),
   sends: Schema.Tuple([Outcome, Outcome, Outcome]),
 });
 
@@ -62,7 +62,7 @@ const sealedFor = (index: number): typeof Sealed.Type => {
 };
 
 it.effect.prop(
-  "models sends, copies and crash windows: one seal, copies after the primary, wake intent kept, a refused primary is terminal, ack only after delivery",
+  "models sends, copies and crash windows: one seal, copies after the primary, wake intent kept, a refused primary is recorded terminal, never resent, noticed once, then acked",
   { input: Arbitrary.schema(Input) },
   ({ input }) =>
     Effect.gen(function* modelTest() {
@@ -77,6 +77,8 @@ it.effect.prop(
       );
 
       let journal: HookJournalEntryValue | undefined;
+      const noticeDays = new Set<string>();
+      let notices = 0;
       let seals = 0;
       let acks = 0;
       const admitted = new Set<string>();
@@ -104,11 +106,20 @@ it.effect.prop(
             const outcomes = [...pass.sends];
             let saveCrashed = false;
             let primaryRefused = false;
+            let noticed = false;
             const beforeAcks = acks;
 
             const relay = HookRelay.of({
               ack: () => {
-                expect(journal?.deliveries[0]?.state).toBe("sent");
+                const primary = journal?.deliveries[0];
+
+                if (primary?.state === "refused") {
+                  expect(primary.code).toBe(exitCode.refused);
+                  expect(noticed).toBe(true);
+                } else {
+                  expect(primary?.state).toBe("sent");
+                }
+
                 expect(
                   journal?.deliveries.every(({ state }) => state !== "pending")
                 ).toBe(true);
@@ -124,6 +135,26 @@ it.effect.prop(
                 return Effect.void;
               },
               load: () => Effect.succeed(journal),
+              notice: (id, code) => {
+                expect(id).toBe(alert.id);
+                expect(code).toBe(exitCode.refused);
+                expect(journal?.deliveries[0]?.state).toBe("refused");
+
+                if (pass.crash === "notice") {
+                  return Effect.fail(
+                    new RelayFailure({ operation: "simulated-notice-crash" })
+                  );
+                }
+
+                if (!noticeDays.has("today")) {
+                  noticeDays.add("today");
+                  notices += 1;
+                }
+
+                noticed = true;
+
+                return Effect.void;
+              },
               refused: () => Effect.void,
               save: (entry) => {
                 const progressed = entry.deliveries.some(
@@ -191,7 +222,11 @@ it.effect.prop(
 
             if (acks > beforeAcks) {
               model.acked = true;
-              expect(Result.getOrUndefined(result)).toBe("acked");
+              expect(Result.getOrUndefined(result)).toBe(
+                journal?.deliveries[0]?.state === "refused"
+                  ? "refused"
+                  : "acked"
+              );
             }
 
             if (primaryRefused && !saveCrashed) {
@@ -202,17 +237,13 @@ it.effect.prop(
               model.refused = true;
             }
 
-            if (model.refused) {
-              expect(acks).toBe(beforeAcks);
-              expect(Result.getOrUndefined(result)).toBe("refused");
-            }
+            expect(notices).toBe(model.refused && noticeDays.size > 0 ? 1 : 0);
 
             if (
-              !model.refused &&
               pass.crash === "none" &&
               pass.sends
                 .slice(0, deliveries.length)
-                .every((s) => s === "success")
+                .every((s) => s === "success" || s === "refused")
             ) {
               expect(model.acked).toBe(true);
             }

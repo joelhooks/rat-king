@@ -293,6 +293,7 @@ it.prop(
   ({ route, twin }) => {
     const settings = (secret: string) => ({
       journal: "/example/journal",
+      notify: "example/desk",
       origin: "https://hooks.example.invalid",
       routes: [route, { ...twin, id: `${route.id.slice(0, 30)}-b`, secret }],
     });

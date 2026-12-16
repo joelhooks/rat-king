@@ -12,6 +12,7 @@ export const hookRelayMachine = createMachine({
   initial: "pending",
   states: {
     acked: { type: "final" },
+    closed: { type: "final" },
     delivered: { on: { ACK: { target: "acked" } } },
     delivering: {
       on: {
@@ -21,8 +22,9 @@ export const hookRelayMachine = createMachine({
       },
     },
     held: { type: "final" },
+    noticed: { on: { ACK: { target: "closed" } } },
     pending: { on: { SEALED: { target: "delivering" } } },
-    refused: { type: "final" },
+    refused: { on: { NOTICED: { target: "noticed" } } },
     sending: {
       on: {
         COPY_REFUSED: { target: "delivering" },
@@ -37,6 +39,7 @@ export const hookRelayMachine = createMachine({
 export const DeliveryRole = Schema.Literals(["to", "cc"]);
 
 export const HookDelivery = Schema.Struct({
+  code: Schema.optionalKey(Schema.Int),
   role: DeliveryRole,
   sealed: Sealed,
   state: Schema.Literals(["pending", "sent", "refused", "dropped"]),
@@ -115,6 +118,10 @@ export class HookRelay extends Context.Service<
       intent: WakeIntent
     ) => Effect.Effect<number, RelayFailure>;
     readonly ack: (id: string) => Effect.Effect<void, RelayFailure>;
+    readonly notice: (
+      id: string,
+      code: number
+    ) => Effect.Effect<void, RelayFailure>;
     readonly refused: (
       id: string,
       to: string,
@@ -145,12 +152,24 @@ export const relayHookAlert = Effect.fn("Hooks.relayAlert")(
 
     [state] = transition(hookRelayMachine, state, { type: "SEALED" });
 
-    if (entry.deliveries[0]?.state === "refused") {
+    const closeRefused = (code: number) =>
+      Effect.gen(function* noticeThenAck() {
+        yield* relay.notice(alert.id, code);
+        [state] = transition(hookRelayMachine, state, { type: "NOTICED" });
+        yield* relay.ack(alert.id);
+        [state] = transition(hookRelayMachine, state, { type: "ACK" });
+
+        return "refused" as const;
+      });
+
+    const [primary] = entry.deliveries;
+
+    if (primary?.state === "refused") {
       [state] = transition(hookRelayMachine, state, {
         type: "PRIMARY_REFUSED",
       });
 
-      return "refused";
+      return yield* closeRefused(primary.code ?? 2);
     }
 
     for (const [index, delivery] of entry.deliveries.entries()) {
@@ -179,17 +198,24 @@ export const relayHookAlert = Effect.fn("Hooks.relayAlert")(
 
       const settled: "sent" | "refused" = code === 0 ? "sent" : "refused";
       const deliveries: HookJournalEntryValue["deliveries"] = entry.deliveries;
+      const terminal = state.matches("refused");
 
       entry = {
         ...entry,
-        deliveries: deliveries.map((item, position) =>
-          position === index ? { ...item, state: settled } : item
-        ),
+        deliveries: deliveries.map((item, position) => {
+          if (position === index) {
+            return { ...item, code, state: settled };
+          }
+
+          return terminal && item.state === "pending"
+            ? { ...item, state: "dropped" as const }
+            : item;
+        }),
       };
       yield* relay.save(entry);
 
       if (state.matches("refused")) {
-        return "refused";
+        return yield* closeRefused(code);
       }
     }
 

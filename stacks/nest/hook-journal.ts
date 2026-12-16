@@ -34,6 +34,25 @@ export const durableDirectory = Effect.fn("Hooks.durableDirectory")(
   }
 );
 
+export const noticeOnce = Effect.fn("Hooks.noticeOnce")(function* noticeOnce<
+  E,
+  R,
+>(directory: string, day: string, send: () => Effect.Effect<void, E, R>) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const marker = path.join(directory, `refusal-notice-${day}`);
+
+  if (yield* io(fs.exists(marker))) {
+    return false;
+  }
+
+  yield* send();
+  yield* io(fs.writeFileString(marker, day, { mode: 0o600 }));
+  yield* io(syncDirectory(fs, directory));
+
+  return true;
+});
+
 export const LOCK_NAME = ".hook-relay.lock";
 
 export const acquireRelayLock = Effect.fn("Hooks.acquireRelayLock")(
