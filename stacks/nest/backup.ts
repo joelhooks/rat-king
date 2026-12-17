@@ -70,6 +70,8 @@ export const settleDelay = Duration.seconds(60);
 
 export const healthWait = Duration.minutes(5);
 
+export const publishWaitLimit = Duration.minutes(30);
+
 export const idleCommand = ["nice", "-n", "19", "ionice", "-c3"] as const;
 
 export const transferLimit = (bytes: number) =>
@@ -171,6 +173,35 @@ export const settle = (
       yield* Effect.sleep(delay);
     })
   );
+
+const publishGate = Effect.fn("Nest.backup.publishGate")(function* publishGate(
+  probe: Effect.Effect<string, HostError>
+) {
+  const [elapsed, timedOut] = yield* Effect.timed(
+    probe.pipe(
+      Effect.filterOrFail(
+        (line) => line.trim() === "BACKUP_QUIET",
+        () =>
+          new HostError({
+            operation: "publish-gate",
+            reason: "No quiet signal",
+          })
+      ),
+      Effect.retry({ schedule: Schedule.spaced(Duration.seconds(10)) }),
+      Effect.as(false),
+      Effect.timeoutOrElse({
+        duration: publishWaitLimit,
+        orElse: () => Effect.succeed(true),
+      })
+    )
+  );
+
+  const waitedMs = Math.round(Duration.toMillis(elapsed));
+  const receipt = `BACKUP_PUBLISH_GATE waitedMs=${waitedMs} timedOut=${timedOut}`;
+  yield* timedOut ? Effect.logWarning(receipt) : Effect.log(receipt);
+
+  return { timedOut, waitedMs };
+});
 
 export const runBackup = Effect.fn("Nest.backup")(function* runBackup(
   shell: Pick<Interface, "exec">,
@@ -345,7 +376,31 @@ export const runBackup = Effect.fn("Nest.backup")(function* runBackup(
           (yield* Clock.currentTimeMillis) - stoppedAt
         );
 
-        yield* settle(shell, input.healthUrl, settleFor);
+        const cells = input.target === "cells";
+
+        const gate = cells
+          ? yield* settle(shell, input.healthUrl, settleFor).pipe(
+              Effect.as(null)
+            )
+          : yield* phase(
+              "settle",
+              publishGate(
+                script("publish-gate", staging, input.healthUrl ?? "")
+              )
+            );
+
+        const stream = (action: string, ...args: readonly string[]) =>
+          script(
+            action,
+            staging,
+            ...args,
+            ...(cells ? [] : ["--guard-publish"])
+          );
+
+        const gzipTest = (step: string, path: string) =>
+          cells
+            ? must(shell, [...idleCommand, "gzip", "-t", path])
+            : stream(step, path);
 
         yield* Effect.gen(function* publish() {
           yield* memory("publish-start");
@@ -363,7 +418,7 @@ export const runBackup = Effect.fn("Nest.backup")(function* runBackup(
           );
 
           const bytes = yield* Schema.decodeEffect(ArchiveBytes)(
-            (yield* bounded("pack", pack, script("pack", staging))).trim()
+            (yield* bounded("pack", pack, stream("pack"))).trim()
           );
 
           const transfer = transferLimit(bytes);
@@ -371,12 +426,7 @@ export const runBackup = Effect.fn("Nest.backup")(function* runBackup(
           yield* bounded(
             "local-gzip-test",
             transfer,
-            must(shell, [
-              ...idleCommand,
-              "gzip",
-              "-t",
-              `${staging}/mailbox.tar.gz`,
-            ])
+            gzipTest("local-gzip-test", `${staging}/mailbox.tar.gz`)
           );
 
           const pending = yield* Schema.decodeEffect(PendingName)(
@@ -387,11 +437,7 @@ export const runBackup = Effect.fn("Nest.backup")(function* runBackup(
             )).trim()
           );
 
-          yield* bounded(
-            "share-copy",
-            transfer,
-            script("share-copy", staging, pending)
-          );
+          yield* bounded("share-copy", transfer, stream("share-copy", pending));
           yield* bounded(
             "share-manifest",
             stepLimit,
@@ -400,7 +446,8 @@ export const runBackup = Effect.fn("Nest.backup")(function* runBackup(
               staging,
               pending,
               input.version,
-              input.commit
+              input.commit,
+              ...(gate === null ? [] : [JSON.stringify(gate)])
             )
           );
 
@@ -416,17 +463,15 @@ export const runBackup = Effect.fn("Nest.backup")(function* runBackup(
           yield* bounded(
             "share-verify",
             transfer,
-            script("share-verify", staging, name)
+            stream("share-verify", name)
           );
           yield* bounded(
             "share-gzip-test",
             transfer,
-            must(shell, [
-              ...idleCommand,
-              "gzip",
-              "-t",
-              `${input.backupRoot}/${name}/mailbox.tar.gz`,
-            ])
+            gzipTest(
+              "share-gzip-test",
+              `${input.backupRoot}/${name}/mailbox.tar.gz`
+            )
           );
           yield* checkpoint("verified");
           yield* bounded(

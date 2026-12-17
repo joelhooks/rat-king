@@ -23,6 +23,7 @@ const bounded = new Set([
   "stage",
   "snapshot",
   "cgroup",
+  "publish-gate",
   "pack",
   "gzip local",
   "share-open",
@@ -41,6 +42,7 @@ const outputs = new Map([
     'BACKUP_PREFLIGHT_PASSED {"celld":{"bytes":2048},"seaweedfs":{"bytes":2048}}',
   ],
   ["cleanup", "BACKUP_CLEANED"],
+  ["publish-gate", "BACKUP_QUIET"],
   ["pack", "4096"],
   [
     "snapshot",
@@ -84,6 +86,10 @@ const labelOf = (argv: readonly string[]) => {
     return argv[7]?.startsWith(backupRoot) === true
       ? "gzip share"
       : "gzip local";
+  }
+
+  if (argv[3] === "local-gzip-test" || argv[3] === "share-gzip-test") {
+    return argv[3] === "local-gzip-test" ? "gzip local" : "gzip share";
   }
 
   return (argv[2] === backupScript ? argv[3] : undefined) ?? "unknown";
@@ -202,7 +208,7 @@ it.effect.prop(
 
       const clean =
         faulted === -1 ||
-        ["cgroup", "retention"].includes(calls[faulted] ?? "");
+        ["cgroup", "publish-gate", "retention"].includes(calls[faulted] ?? "");
 
       expect(Exit.isSuccess(exit)).toBe(clean);
 

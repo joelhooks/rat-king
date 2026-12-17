@@ -170,6 +170,7 @@ it.effect.prop(
               "preflight",
               'BACKUP_PREFLIGHT_PASSED {"celld":{"bytes":2048},"seaweedfs":{"bytes":2048}}',
             ],
+            ["publish-gate", "BACKUP_QUIET"],
             ["pack", "4096"],
             [
               "snapshot",

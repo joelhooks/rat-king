@@ -19,11 +19,10 @@ import {
   stopRestartLimit,
 } from "../../../stacks/nest/backup-limits.ts";
 import {
-  healthWait,
   packLimit,
   precopyLimit,
+  publishWaitLimit,
   runBackup,
-  settleDelay,
   snapshotLimit,
 } from "../../../stacks/nest/backup.ts";
 
@@ -68,8 +67,7 @@ it.prop(
 
     const preparation = [
       snapshotLimit,
-      healthWait,
-      settleDelay,
+      publishWaitLimit,
       stopRestartLimit,
     ].reduce(
       (total, limit) => total + Duration.toMillis(limit),
