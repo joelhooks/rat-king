@@ -11,7 +11,7 @@ def publish_events(unit):
         raise ValueError('Missing unit cgroup')
     root = pathlib.Path('/sys/fs/cgroup') / group.lstrip('/')
     events = dict(line.split() for line in (root / 'memory.events').read_text().splitlines())
-    return root, [root.stat().st_ino, int(events['high']), int(events['oom']), int(events['oom_kill'])]
+    return root, [root.stat().st_ino, int(events['high']), int(events['max']), int(events['oom']), int(events['oom_kill'])]
 
 def publish_errors():
     # celld coalesces failures, logging since_last at most once a second.
@@ -63,16 +63,20 @@ class PublishPressure:
         return pressure or ('unavailable' if unavailable else None)
 
     def wait(self, url):
-        probe = (['curl', '--fail', '--silent', '--output', '/dev/null', '--max-time', '5', url]
-                 if url else ['systemctl', '--user', 'is-active', '--quiet', 'rat-king-celld.service'])
+        probe = ['curl', '--fail', '--silent', '--output', '/dev/null', '--max-time', '5',
+                 '--write-out', '%{http_code}', '--url', url or 'http://127.0.0.1:18787/.well-known/celld/health']
         quiet_since = None
         last = time.monotonic()
         while True:
             try:
-                ready = subprocess.run(probe, capture_output=True, timeout=6).returncode == 0
+                response = subprocess.run(probe, capture_output=True, text=True, timeout=6)
+                ready = response.returncode == 0 and response.stdout == '200'
             except (OSError, subprocess.SubprocessError):
                 ready = False
-            quiet = ready and self.sample() is None
+            # The outer deadline interrupts this process, even if health never
+            # answers. Persist each completed sample before the next sleep.
+            quiet = self.sample() is None and ready
+            self.save()
             now = time.monotonic()
             if not quiet:
                 quiet_since = None

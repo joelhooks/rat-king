@@ -37,15 +37,27 @@ const withPublishWarnings = (handle: ChildProcessSpawner.ChildProcessHandle) =>
     ),
   });
 
-export const backupExec = localExec.pipe(
+const publishExec = localExec.pipe(
   Effect.updateService(ChildProcessSpawner.ChildProcessSpawner, (spawner) =>
     ChildProcessSpawner.make((command) =>
       spawner.spawn(command).pipe(Effect.map(withPublishWarnings))
     )
-  ),
-  Effect.map((shell) => ({
-    exec: Effect.fn("Nest.backup.exec")((argv: readonly string[]) =>
-      argv[0] === "systemctl" ? captureCommand(shell, argv) : shell.exec(argv)
-    ),
-  }))
+  )
 );
+
+export const backupExec = Effect.gen(function* backupExec() {
+  const shell = yield* localExec;
+  const publish = yield* publishExec;
+
+  return {
+    exec: Effect.fn("Nest.backup.exec")((argv: readonly string[]) => {
+      if (argv[0] === "systemctl") {
+        return captureCommand(shell, argv);
+      }
+
+      return argv[0] === "python3" && argv.at(-1) === "--guard-publish"
+        ? publish.exec(argv)
+        : shell.exec(argv);
+    }),
+  };
+});

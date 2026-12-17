@@ -11,7 +11,11 @@ import {
 } from "effect";
 import { expect } from "vitest";
 
-import { runBackup, settleDelay } from "../../../stacks/nest/backup.ts";
+import {
+  packLimit,
+  runBackup,
+  settleDelay,
+} from "../../../stacks/nest/backup.ts";
 import { publishReceiptFrom } from "../../../stacks/nest/health.ts";
 import { advanceClock } from "./backup-clock.ts";
 
@@ -127,6 +131,11 @@ it.effect.prop(
 it.effect.prop(
   "mailbox gates only after recovery disarms, records quiet or a bounded timeout, and never extends pack for pauses",
   {
+    bytes: Arbitrary.schema(
+      Schema.Int.check(
+        Schema.isBetween({ maximum: 300 * 1_073_741_824, minimum: 1 })
+      )
+    ),
     quietMs: Arbitrary.schema(
       Schema.Int.check(
         Schema.isBetween({ maximum: 1_799_999, minimum: 180_000 })
@@ -135,12 +144,13 @@ it.effect.prop(
     stuck: Arbitrary.schema(Schema.Boolean),
     timeout: Arbitrary.schema(Schema.Boolean),
   },
-  ({ quietMs, timeout, stuck }) =>
+  ({ bytes, quietMs, timeout, stuck }) =>
     Effect.gen(function* mailboxGate() {
       const journal: string[] = [];
       const calls: string[] = [];
       const guarded: string[] = [];
       const expectedMs = timeout ? 1_800_000 : quietMs;
+      let interruptedAt: number | undefined;
 
       const logger = Logger.layer([
         Logger.make(({ message }) => {
@@ -164,7 +174,10 @@ it.effect.prop(
           if (label === "snapshot") {
             return {
               code: 0,
-              stdout: '{"celld":{"bytes":1},"seaweedfs":{"bytes":1}}',
+              stdout: JSON.stringify({
+                celld: { bytes: 1 },
+                seaweedfs: { bytes: bytes - 1 },
+              }),
             };
           }
 
@@ -181,7 +194,13 @@ it.effect.prop(
             expect(yield* Clock.currentTimeMillis).toBe(expectedMs);
 
             if (stuck) {
-              return yield* Effect.never;
+              return yield* Effect.never.pipe(
+                Effect.onInterrupt(() =>
+                  Effect.gen(function* packInterrupted() {
+                    interruptedAt = yield* Clock.currentTimeMillis;
+                  })
+                )
+              );
             }
           }
 
@@ -228,6 +247,9 @@ it.effect.prop(
       });
 
       if (stuck) {
+        expect(interruptedAt).toBe(
+          expectedMs + Duration.toMillis(packLimit(bytes))
+        );
         expect(String(exit)).toContain("Backup step timed out");
         expect(calls).not.toContain("share-open");
       }

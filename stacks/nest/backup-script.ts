@@ -658,7 +658,6 @@ if operation not in {'snapshot', 'precopy', 'arm', 'disarm', 'pack', 'cgroup', '
 if operation == 'publish-gate':
     gate = PublishPressure(staging_path())
     gate.wait(sys.argv[5])
-    gate.save()
     print('BACKUP_QUIET')
 elif operation in gzip_tests:
     with pathlib.Path(sys.argv[5]).open('rb') as source, subprocess.Popen(['gzip', '-t'], stdin=subprocess.PIPE) as test:
