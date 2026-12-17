@@ -60,7 +60,11 @@ export const backupUnit = (input: {
   started: false,
 });
 
-export const backupTimer = (home: string, ready: string): UnitProps => ({
+export const backupTimer = (
+  home: string,
+  ready: string,
+  schedule?: { readonly calendar: string; readonly persistent: boolean }
+): UnitProps => ({
   home,
   name: "rat-king-mailbox-backup.timer",
   restartOn: [ready],
@@ -72,8 +76,8 @@ export const backupTimer = (home: string, ready: string): UnitProps => ({
     },
     {
       lines: [
-        ["OnCalendar", "*-*-* 10:00:00 UTC"],
-        ["Persistent", "true"],
+        ["OnCalendar", schedule?.calendar ?? "*-*-* 10:00:00 UTC"],
+        ["Persistent", String(schedule?.persistent ?? true)],
         ["Unit", "rat-king-mailbox-backup.service"],
       ],
       name: "Timer",

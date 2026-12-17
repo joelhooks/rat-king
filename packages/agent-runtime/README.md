@@ -62,7 +62,7 @@ The historical minified browser Worker bundle was **1,221,199 bytes**: **+221,71
 
 `src/mailbox-loop.ts` owns AgentMailbox, AgentJournal and AgentKeys contracts and the Effect drain. `src/hosted.ts` adapts one hosted agent DID to one DO and one pi-durable Harness. The mailbox composition Worker supplies local authenticated XRPC and static DID resolution. No provider implementation enters the loop contract.
 
-The XState lifecycle checkpoints pending → submitted → answered → sealed → replied → acked. An unanswered submission checkpoints unanswered → failed and records a terminal mailbox receipt with the public-safe detail `Agent harness settled unanswered`; its exact reason stays in the private agent journal. Each submission uses `requestId = senderDid/messageId`. The journal stores the submission ID and the exact sealed reply before sending. A retry reuses that ciphertext and sender/TID, rather than resealing a conflicting admission. Journal operations use the same queued SQLite facade as the Harness. A DO-owned Promise tail serializes whole drains. Completed drains and safe operation-only failures remain available through private evidence RPC.
+The XState lifecycle checkpoints pending → submitted → answered → sealed → replied → acked. An unanswered submission checkpoints unanswered → failed and records a terminal mailbox receipt with the public-safe detail `Agent harness settled unanswered`; its exact reason stays in the private agent journal. Each submission uses `requestId = senderDid/messageId`. The journal stores the submission ID and the exact sealed reply before sending. A retry reuses that ciphertext and sender/TID, rather than resealing a conflicting admission. The journal and Pi Durable use the same DO SQLite store. Pi Durable opens it with `openDurableObjectSqliteStorage(ctx.storage)`. A wake schedules an immediate alarm. The alarm arms recovery before draining and clears it only after success with no intervening wake. A failed drain leaves the retry armed. The 65-second guard allows a 60-second lease to expire; a later renewal may require another retry. Completed drains and safe operation-only failures remain available through private evidence RPC.
 
 The registry is empty: **no tools, no CodingTools, no tool-bearing extensions, no shell, filesystem or network tools**. Model input is text; settlement returns text. The agent adds no listener. In gateway mode its only outbound transport is the model gateway's configured origin. `src/model-egress.ts` passes an origin-checked fetch into both provider stream methods, rejects other origins with EgressRefused, and disables automatic redirects. The guarded provider exposes static chat models only, without discovery, refresh, deferred, image or classification network paths. Replies stay within the Worker through Mailbox stubs.
 
@@ -73,7 +73,13 @@ Worker configuration selects the same code path:
 - `HOSTED_AGENTS`: JSON array of agent DIDs only. No host inventory or addresses.
 - `AGENT_IDENTITIES_CREDENTIAL`: secret JSON array of `{ did, signing, agreement }` with private P-256 JWKs. It never enters tracked config or Alchemy state. The local proof generates it in a mode-600 OS-temp `.dev.vars`. celld v0.6.1 strips outer quotes but does not JSON-unescape them, so this binding contains raw one-line JSON, not a double-encoded JSON string.
 
-The hosted adapter wraps ModelAccess without changing `src/model-access.ts`. The workspace lockfile adds only the mailbox → runtime and runtime → envelope/lexicon/XState links; no external dependency version changed.
+The hosted adapter wraps ModelAccess without changing `src/model-access.ts`. The runtime pins pi-ai on both sides of the Harness boundary. A newer transitive copy has incompatible private stream and transcript types.
+
+### Hosted recovery proof
+
+In a disposable `celld dev`, bundle `apps/mailbox/src/hosted-worker.ts` with `hostedBindings`. Generate fresh sender, host and desk identities. Enroll the host and register the desk by name with the scratch issuer. Send one signed encrypted request with a synthetic challenge. Interpose a loopback gateway that holds the first request before forwarding. Kill only the dev process with SIGKILL while that request is open. Restart with the same project and storage. Do not resend or wake. Check the journal through a test-only wrapper, never a public route.
+
+The restarted object had one `submitted` entry. Its alarm retried through the model gateway (HTTP 200). The sender verified one answer with the original `replyTo` and expected challenge, the journal showed `acked` with the same submission ID, and the mailbox recorded the acknowledgment. This proves one interrupted turn, not exactly-once provider billing, cross-deployment delivery or recovery before a wake is accepted.
 
 ### Historical real-loop proof
 
@@ -90,7 +96,7 @@ original=acked; duplicate receipt=original; reply count=1; submission count=1; w
 
 The retired faux variant also passed locally without gateway calls. Retained local tests check same-origin dispatch, foreign-origin/port and userinfo refusals, and redirect suppression.
 
-Not tested for this loop: deployment or Cloudflare; multiple hosted agents or questions; the door-3 secret-file shortcut as a production key-delivery mechanism; real-key custody, rotation or DID resolution; crash at reply/ack boundaries; failed/unanswered receipt behavior end to end; gateway failures, revocation or rate limits; lease contention or takeover; pagination under concurrent admissions; expiry, pruning, sustained load, alarms or missed-wake recovery. Wakes are best-effort, not a durable scheduler. Failed drains do not automatically retry or claim success. Crypto remains unreviewed. No deployment, release or publication capability changed.
+Not tested in the historical run: deployment or Cloudflare; multiple hosted agents or questions; the door-3 secret-file shortcut as a production key-delivery mechanism; real-key custody, rotation or DID resolution; crash at reply/ack boundaries; failed/unanswered receipt behavior end to end; gateway failures, revocation or rate limits; lease contention or takeover; pagination under concurrent admissions; expiry, pruning, sustained load, alarms or missed-wake recovery. Admission-to-wake remains best-effort. The recovery guard starts only when the alarm runs. Crypto remains unreviewed. No deployment, release or publication capability changed.
 
 ## S3 memory baseline
 
@@ -107,6 +113,6 @@ Minified test Worker bundle: **651,979 bytes**. Loading the DO added 12,240 KiB 
 
 ## Upstream and limits
 
-Experimental upstream API, pinned exactly: `@earendil-works/pi-durable`, `@earendil-works/chord` and `@earendil-works/pi-ai` are all **1.0.2**. Each installed package manifest declares **MIT**. Installation needed no release-age exclusions. The stale 0.86.1 exclusions remain untouched.
+Experimental upstream API, pinned exactly: `@earendil-works/pi-durable`, `@earendil-works/chord` and `@earendil-works/pi-ai` are all **1.1.0** in this package. Each installed package manifest declares **MIT**. Installation needed no release-age exclusions. The stale 0.86.1 exclusions remain untouched.
 
 Not tested: Cloudflare, deployment, multiple production DOs, sustained load, cancellation, unsafe tools, schema upgrades, all SQLite conformance cases, rollback failure, or crash at every instruction boundary. A crash during an uncommitted faux stream may reissue the model request; faux deferred handles are process-local. This proof covers recovery after a committed tool-call response, not durable provider-side streaming or exactly-once external model requests.
