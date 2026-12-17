@@ -47,6 +47,12 @@ test.provider(
       expect(JSON.stringify(resources["backup-service"])).toContain(
         "/mnt/example/ml/example-cells"
       );
+      const service = JSON.stringify(resources["backup-service"]);
+      const timer = JSON.stringify(resources["backup-timer"]);
+      expect(service).toContain("rat-king-cells-backup.service");
+      expect(service).toContain("--cells");
+      expect(timer).toContain("rat-king-cells-backup.timer");
+      expect(timer).toContain('["Unit","rat-king-cells-backup.service"]');
       expect(JSON.stringify(resources["backup-timer"])).toContain(
         "12:00:00 UTC"
       );

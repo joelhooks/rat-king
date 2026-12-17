@@ -78,6 +78,7 @@ export const cellsStack = Effect.fn("Cells.stack")(function* cellsStack(input: {
       healthUrl: "http://127.0.0.1:18787/.well-known/celld/health",
       home: host.home,
       ready: commit,
+      target: "cells",
       version,
     }),
     restartOn: [backup.sha256, node.unit.sha256, lock.sha256],
@@ -87,6 +88,7 @@ export const cellsStack = Effect.fn("Cells.stack")(function* cellsStack(input: {
     ...backupTimer(host.home, commit, {
       calendar: "*-*-* 12:00:00 UTC",
       persistent: false,
+      target: "cells",
     }),
     restartOn: [service.sha256],
   });

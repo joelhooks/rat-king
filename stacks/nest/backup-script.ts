@@ -626,7 +626,9 @@ if operation == 'preflight':
         fail('Not enough local space for a staging snapshot')
     print('BACKUP_PREFLIGHT_PASSED ' + json.dumps(trees, sort_keys=True))
 elif operation == 'arm':
-    result = subprocess.run(['systemctl', '--user', 'show', 'rat-king-mailbox-backup.service', '--property=ExecMainStartTimestampMonotonic', '--value'], capture_output=True, text=True, check=True)
+    target = sys.argv[5] if len(sys.argv) > 5 else 'mailbox'
+    service = {'cells': 'rat-king-cells-backup.service', 'mailbox': 'rat-king-mailbox-backup.service'}[target]
+    result = subprocess.run(['systemctl', '--user', 'show', service, '--property=ExecMainStartTimestampMonotonic', '--value'], capture_output=True, text=True, check=True)
     started = int(result.stdout.strip())
     ready = staging_path() / 'precopy-ready.json'
     if not regular(ready):

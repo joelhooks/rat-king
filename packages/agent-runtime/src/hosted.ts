@@ -176,20 +176,21 @@ export const makeHostedAgent = <Env extends HostedBindings>(
       sql: this.ctx.storage.sql,
       transaction: (operation) => this.ctx.storage.transaction(operation),
     });
-    private readonly runtime = this.open();
+    private runtime: Awaited<ReturnType<HostedAgent["open"]>> | undefined;
+    private tail: Promise<void> = Promise.resolve();
     private wakes = 0;
 
     private async open() {
-      const storage = await openDurableObjectSqliteStorage(this.ctx.storage);
       this.ctx.storage.sql.exec(
         "CREATE TABLE IF NOT EXISTS agent_loop (request_id TEXT PRIMARY KEY, value TEXT NOT NULL)"
       );
       this.ctx.storage.sql.exec(
         "CREATE TABLE IF NOT EXISTS agent_loop_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
       );
+      const storage = await openDurableObjectSqliteStorage(this.ctx.storage);
       const { env } = this;
 
-      return ManagedRuntime.make(
+      const runtime = ManagedRuntime.make(
         Layer.unwrap(
           Effect.gen(function* hostedHarness() {
             const access = yield* ModelAccess;
@@ -216,6 +217,15 @@ export const makeHostedAgent = <Env extends HostedBindings>(
           Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown(env)))
         )
       );
+
+      try {
+        await runtime.context();
+
+        return runtime;
+      } catch (error) {
+        await runtime.dispose();
+        throw error;
+      }
     }
 
     private readonly keys = Effect.gen({ self: this }, function* agentKeys() {
@@ -275,7 +285,15 @@ export const makeHostedAgent = <Env extends HostedBindings>(
 
     private readonly journal = journalSqlite(this.database);
 
-    override async alarm(): Promise<void> {
+    override alarm(): Promise<void> {
+      this.tail = this.drain(this.tail);
+
+      return this.tail;
+    }
+
+    private async drain(previous: Promise<void>): Promise<void> {
+      await Promise.allSettled([previous]);
+
       const generation = this.wakes;
       const afterLeaseExpiryMs = 65_000;
       await this.ctx.storage.setAlarm(
@@ -283,8 +301,8 @@ export const makeHostedAgent = <Env extends HostedBindings>(
       );
 
       try {
-        const runtime = await this.runtime;
-        await runtime.runPromise(
+        this.runtime ??= await this.open();
+        await this.runtime.runPromise(
           Effect.gen({ self: this }, function* drain() {
             const keys = yield* this.keys;
 

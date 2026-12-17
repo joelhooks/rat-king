@@ -28,6 +28,7 @@ export const BackupInput = Schema.Struct({
   dataRoot: Schema.String,
   healthUrl: Schema.optional(Schema.String),
   home: Schema.String,
+  target: Schema.optional(Schema.Literals(["cells", "mailbox"])),
   version: Schema.String,
 });
 
@@ -284,6 +285,7 @@ export const runBackup = Effect.fn("Nest.backup")(function* runBackup(
             input.dataRoot,
             input.backupRoot,
             staging,
+            input.target ?? "mailbox",
           ])
         );
 

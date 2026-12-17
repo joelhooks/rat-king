@@ -15,10 +15,11 @@ export const backupUnit = (input: {
   readonly commit: string;
   readonly ready: string;
   readonly healthUrl?: string;
+  readonly target?: "cells";
 }): UnitProps => ({
   enabled: false,
   home: input.home,
-  name: "rat-king-mailbox-backup.service",
+  name: `rat-king-${input.target ?? "mailbox"}-backup.service`,
   restartOn: [input.ready],
   scope: "user",
   sections: [
@@ -26,7 +27,7 @@ export const backupUnit = (input: {
       lines: [
         [
           "Description",
-          "Rat King mailbox consistent backup and post-publish retention",
+          `Rat King ${input.target ?? "mailbox"} consistent backup and post-publish retention`,
         ],
       ],
       name: "Unit",
@@ -36,7 +37,7 @@ export const backupUnit = (input: {
         ["Type", "oneshot"],
         [
           "ExecStart",
-          `/usr/bin/flock --nonblock ${quote(backupLockPath(input.home))} /usr/local/bin/node ${quote(`${input.home}/.local/share/rat-king/bin/mailbox-backup.mjs`)} ${[input.dataRoot, input.backupRoot, input.version, input.commit, input.home, ...(input.healthUrl === undefined ? [] : [input.healthUrl])].map(quote).join(" ")}`,
+          `/usr/bin/flock --nonblock ${quote(backupLockPath(input.home))} /usr/local/bin/node ${quote(`${input.home}/.local/share/rat-king/bin/mailbox-backup.mjs`)} ${[...(input.target === "cells" ? ["--cells"] : []), input.dataRoot, input.backupRoot, input.version, input.commit, input.home, ...(input.healthUrl === undefined ? [] : [input.healthUrl])].map(quote).join(" ")}`,
         ],
         [
           "ExecStopPost",
@@ -63,22 +64,31 @@ export const backupUnit = (input: {
 export const backupTimer = (
   home: string,
   ready: string,
-  schedule?: { readonly calendar: string; readonly persistent: boolean }
+  schedule?: {
+    readonly target: "cells";
+    readonly calendar: string;
+    readonly persistent: boolean;
+  }
 ): UnitProps => ({
   home,
-  name: "rat-king-mailbox-backup.timer",
+  name: `rat-king-${schedule?.target ?? "mailbox"}-backup.timer`,
   restartOn: [ready],
   scope: "user",
   sections: [
     {
-      lines: [["Description", "Rat King nightly mailbox data backup"]],
+      lines: [
+        [
+          "Description",
+          `Rat King nightly ${schedule?.target ?? "mailbox"} data backup`,
+        ],
+      ],
       name: "Unit",
     },
     {
       lines: [
         ["OnCalendar", schedule?.calendar ?? "*-*-* 10:00:00 UTC"],
         ["Persistent", String(schedule?.persistent ?? true)],
-        ["Unit", "rat-king-mailbox-backup.service"],
+        ["Unit", `rat-king-${schedule?.target ?? "mailbox"}-backup.service`],
       ],
       name: "Timer",
     },
