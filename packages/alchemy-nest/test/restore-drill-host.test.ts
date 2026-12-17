@@ -24,7 +24,12 @@ assert '-p' in command and 'PrivateNetwork=yes' in command and 'KillMode=control
 io_properties=lambda argv: [val for key,val in zip(argv,argv[1:]) if key=='-p' and val.startswith('IO')]
 assert io_properties(command)==[], 'Manual drill limits changed'
 weekly={**config,'scratchParent':'/scratch dir'}
-assert io_properties(m['worker_command'](weekly,'restore-drill-example.service',pathlib.Path('/scratch/example'),weekly=True))==[
+scheduled=m['worker_command'](weekly,'restore-drill-example.service',pathlib.Path('/scratch/example'),weekly=True)
+for argv in (command,scheduled):
+ props=[val for key,val in zip(argv,argv[1:]) if key=='-p']
+ assert [p for p in props if p.startswith('MemoryMax=')]==['MemoryMax=6G'], 'Hard memory fence changed'
+ assert [p for p in props if p.startswith('MemoryHigh=')]==['MemoryHigh=4608M'], 'Reclaim must precede celld shedding'
+assert io_properties(scheduled)==[
  'IOReadBandwidthMax="/scratch dir" 150M', 'IOWriteBandwidthMax="/scratch dir" 150M']
 control=m['unit_control'](config)
 if scope=='user':

@@ -20,6 +20,7 @@ const Snapshot = Schema.Struct({
 const diskWordNotFailurePattern = /\bdisk\b/iu;
 
 const classes: readonly (readonly [RegExp, string])[] = [
+  [/shedding on the absolute memory cap/iu, "absolute memory cap reached"],
   [/connection refused/iu, "connection refused"],
   [/connection reset/iu, "connection reset"],
   [/timed? out|timeout/iu, "connection or operation timed out"],

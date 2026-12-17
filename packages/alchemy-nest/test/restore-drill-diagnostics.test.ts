@@ -28,6 +28,25 @@ it.prop(
 );
 
 it.prop(
+  "absolute-cap shedding survives redaction without any child log fields",
+  { charged: Arbitrary.schema(Schema.Int) },
+  ({ charged }) => {
+    const diagnostic = scrubChild(
+      {
+        argv: ["celld"],
+        env: {},
+        name: "celld",
+        stderr: "",
+        stdout: `shedding on the absolute memory cap cgroup_current_bytes=${charged}`,
+      },
+      null
+    );
+
+    expect(diagnostic.stdout).toBe("[diagnostic: absolute memory cap reached]");
+  }
+);
+
+it.prop(
   "timeout context retains only approved targets and operation kinds",
   {
     nonce: Arbitrary.schema(
