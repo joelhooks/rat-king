@@ -405,7 +405,11 @@ const program = Effect.gen(function* restoreProof() {
       const nameCursors = new Set<string>();
 
       do {
-        const params: NamePageParams = { all: "true", limit: "100" };
+        const params: NamePageParams = {
+          all: "true",
+          limit: "100",
+          match: knownName,
+        };
 
         if (nameCursor !== undefined) {
           params.cursor = nameCursor;

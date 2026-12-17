@@ -456,7 +456,10 @@ def worker_command(config, unit, root, *, weekly=False):
     return [*isolation, '--unit=' + unit, '--collect', '--wait',
             '-p', 'PrivateNetwork=yes', '-p', 'PrivateTmp=yes',
             '-p', 'RuntimeMaxSec=2400', '-p', 'TimeoutStopSec=45', '-p', 'KillMode=control-group',
-            '-p', 'MemoryMax=6G', '-p', 'TasksMax=1024', '-p', 'Nice=10',
+            # Weed shares this cgroup. Reclaim file cache before celld sheds
+            # requests at 95% of memory.max, even with a small working set.
+            '-p', 'MemoryHigh=4608M', '-p', 'MemoryMax=6G',
+            '-p', 'TasksMax=1024', '-p', 'Nice=10',
             *bandwidth,
             sys.executable, '-u', str(pathlib.Path(__file__).resolve()), 'worker', str(root)]
 
