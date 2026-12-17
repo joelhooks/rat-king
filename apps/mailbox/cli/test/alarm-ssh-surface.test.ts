@@ -74,7 +74,8 @@ const commands = [
     )
   ),
   exec("ss", "-H", "-ltnp", "--cgroup"),
-  exec("du", "-sb", `${data}/celld`, `${data}/seaweedfs`),
+  exec("df", "-B1", "--output=size,used,avail,itotal,iused,iavail", data),
+  exec("cat", `${login}/.config/rat-king/data-sizes.json`),
   exec(
     "/usr/bin/python3",
     `${login}/.local/share/rat-king/bin/storage-maintenance.py`,

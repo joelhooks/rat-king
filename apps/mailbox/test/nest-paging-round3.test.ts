@@ -203,7 +203,7 @@ const health = (now: number): HealthDigest => ({
   retention: null,
   services: { celld: null, seaweedfs: null },
   status: "ok",
-  storage: { dataDirs: null, objects: null, slots: null },
+  storage: { objects: null, slots: null },
   unavailable: {},
 });
 

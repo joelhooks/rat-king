@@ -44,7 +44,6 @@ const healthy = (now: number): HealthFacts => ({
   retention: null,
   services: { celld: null, seaweedfs: null },
   storage: {
-    dataDirs: null,
     objects: {
       bytes: 1,
       collection: "rat-king-cells",

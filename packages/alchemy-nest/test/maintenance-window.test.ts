@@ -305,7 +305,6 @@ const hostFacts = (now: number, start: number): HealthFacts => ({
   },
   stopMemory: { celld: { anon: null, current: null, max: null, peak: null } },
   storage: {
-    dataDirs: null,
     objects: {
       bytes: 1,
       collection: "rat-king-cells",

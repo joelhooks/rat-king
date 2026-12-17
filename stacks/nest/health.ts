@@ -62,6 +62,18 @@ export const plannedBackupStartGrace = Duration.minutes(2);
 
 export const remoteCommandLimit = Duration.seconds(20);
 
+export const filesystemFloors = { fail: 0.05, warn: 0.15 };
+
+export const staleSizesHours = 48;
+
+export const dataSizesFile = ".config/rat-king/data-sizes.json";
+
+const MeasuredSizes = Schema.Struct({
+  celld: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  measuredAt: Schema.Finite,
+  seaweedfs: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+});
+
 export const probeLimit = Duration.seconds(30);
 
 const Count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
@@ -147,7 +159,27 @@ export const Facts = Schema.Struct({
   }),
   stopMemory: Schema.optionalKey(Schema.NullOr(StopMemory)),
   storage: Schema.Struct({
-    dataDirs: Schema.NullOr(Schema.Struct({ celld: Count, seaweedfs: Count })),
+    dirSizes: Schema.optionalKey(
+      Schema.NullOr(
+        Schema.Struct({
+          ageHours: Schema.Finite,
+          celld: Count,
+          seaweedfs: Count,
+        })
+      )
+    ),
+    filesystem: Schema.optionalKey(
+      Schema.NullOr(
+        Schema.Struct({
+          availableBytes: Schema.Int,
+          inodesFree: Schema.NullOr(Count),
+          inodesTotal: Schema.NullOr(Count),
+          inodesUsed: Schema.NullOr(Count),
+          sizeBytes: Count,
+          usedBytes: Count,
+        })
+      )
+    ),
     objects: Schema.NullOr(
       Schema.Struct({
         bytes: Count,
@@ -437,6 +469,45 @@ const growthFindings = (facts: HealthFacts, limits: GrowthLimits): string[] => {
   ];
 };
 
+const dataFindings = (facts: HealthFacts) => {
+  const failures: string[] = [];
+  const warnings: string[] = [];
+  const { dirSizes, filesystem } = facts.storage;
+
+  const judge = (label: string, free: number, total: number) => {
+    if (total <= 0) {
+      return;
+    }
+
+    const share = free / total;
+    const text = `data filesystem ${(share * 100).toFixed(1)}% ${label} free`;
+
+    if (share < filesystemFloors.fail) {
+      failures.push(text);
+    } else if (share < filesystemFloors.warn) {
+      warnings.push(text);
+    }
+  };
+
+  if (filesystem !== undefined && filesystem !== null) {
+    judge("space", filesystem.availableBytes, filesystem.sizeBytes);
+
+    if (filesystem.inodesFree !== null && filesystem.inodesTotal !== null) {
+      judge("inodes", filesystem.inodesFree, filesystem.inodesTotal);
+    }
+  }
+
+  if (
+    dirSizes !== undefined &&
+    dirSizes !== null &&
+    dirSizes.ageHours > staleSizesHours
+  ) {
+    warnings.push(`directory sizes ${dirSizes.ageHours.toFixed(1)}h old`);
+  }
+
+  return { failures, warnings };
+};
+
 const storageFindings = (
   facts: HealthFacts,
   previous: HealthDigest | undefined,
@@ -460,6 +531,10 @@ const storageFindings = (
   if (slots !== null && slots.free < slots.max * freeSlotFloor) {
     warnings.push(`free volume slots ${slots.free}/${slots.max}`);
   }
+
+  const data = dataFindings(facts);
+  failures.push(...data.failures);
+  warnings.push(...data.warnings);
 
   const before = previous?.storage.objects?.fileCount ?? 0;
   const now = facts.storage.objects?.fileCount;
@@ -683,6 +758,54 @@ export const unixInstant = (value: string | undefined) => {
 
 const count = (value: string | undefined) =>
   /^\d+$/u.test(value ?? "") ? Number(value) : null;
+
+const signedCount = (value: string | undefined) =>
+  /^-?\d+$/u.test(value ?? "") ? Number(value) : null;
+
+interface DfReading {
+  readonly availableBytes: number;
+  readonly inodesFree: number | null;
+  readonly inodesTotal: number | null;
+  readonly inodesUsed: number | null;
+  readonly sizeBytes: number;
+  readonly usedBytes: number;
+}
+
+const parseDf = (text: string): DfReading | null => {
+  const lines = text.trim().split("\n");
+  const [header = "", row = ""] = lines.length === 2 ? lines : [];
+  const fields = row.trim().split(/\s+/u);
+  const sizeBytes = count(fields[0]);
+  const usedBytes = count(fields[1]);
+  const availableBytes = signedCount(fields[2]);
+
+  if (
+    fields.length !== 6 ||
+    !/\p{L}/u.test(header) ||
+    sizeBytes === null ||
+    usedBytes === null ||
+    availableBytes === null
+  ) {
+    return null;
+  }
+
+  const space = { availableBytes, sizeBytes, usedBytes };
+
+  if (fields.slice(3).every((column) => column === "-")) {
+    return { ...space, inodesFree: null, inodesTotal: null, inodesUsed: null };
+  }
+
+  const [total, used, free] = fields.slice(3).map(count);
+
+  return total === null ||
+    total === undefined ||
+    used === null ||
+    used === undefined ||
+    free === null ||
+    free === undefined
+    ? null
+    : { ...space, inodesFree: free, inodesTotal: total, inodesUsed: used };
+};
 
 interface ServiceLimits {
   mainPidPresent?: boolean;
@@ -945,25 +1068,35 @@ export const collectHealth = Effect.fn("Nest.health")(function* collectHealth(
     Effect.map((totals) => ({ ...totals, collection: input.bucket }))
   );
 
-  const dataDirs = stdout([
-    "du",
-    "-sb",
-    `${input.dataRoot}/celld`,
-    `${input.dataRoot}/seaweedfs`,
+  const filesystem = stdout([
+    "df",
+    "-B1",
+    "--output=size,used,avail,itotal,iused,iavail",
+    input.dataRoot,
   ]).pipe(
     Effect.flatMap((text) => {
-      const [celld, seaweedfs] = text
-        .trim()
-        .split("\n")
-        .map((line) => count(line.split("\t")[0]));
+      const parsed = parseDf(text);
 
-      return celld === null ||
-        celld === undefined ||
-        seaweedfs === null ||
-        seaweedfs === undefined
+      return parsed === null
         ? Effect.fail(unreadable("malformed"))
-        : Effect.succeed({ celld, seaweedfs });
+        : Effect.succeed(parsed);
     })
+  );
+
+  const dirSizes = bounded(["cat", `${input.home}/${dataSizesFile}`]).pipe(
+    Effect.flatMap((result) =>
+      result.code === 0
+        ? Schema.decodeEffect(Schema.fromJsonString(MeasuredSizes))(
+            result.stdout
+          ).pipe(Effect.mapError(() => unreadable("malformed")))
+        : Effect.fail(unreadable("not measured yet or unreadable"))
+    ),
+    Effect.map(({ celld, measuredAt, seaweedfs }) => ({
+      ageHours:
+        (DateTime.toEpochMillis(observedAt) - measuredAt * 1000) / 3_600_000,
+      celld,
+      seaweedfs,
+    }))
   );
 
   const lastRun = Effect.gen(function* backupRun() {
@@ -1033,7 +1166,8 @@ export const collectHealth = Effect.fn("Nest.health")(function* collectHealth(
   const facts = yield* Effect.all(
     {
       celld: field("services.celld", unitState(nodeService)),
-      dataDirs: field("storage.dataDirs", dataDirs),
+      dirSizes: field("storage.dirSizes", dirSizes),
+      filesystem: field("storage.filesystem", filesystem),
       health: field("health", health),
       lastRun: field("backup.lastRun", lastRun),
       listeners: field("listeners", listeners),
@@ -1089,7 +1223,8 @@ export const collectHealth = Effect.fn("Nest.health")(function* collectHealth(
         ? facts.stopMemory
         : { ...facts.stopMemory, preStopHistory },
     storage: {
-      dataDirs: facts.dataDirs,
+      dirSizes: facts.dirSizes,
+      filesystem: facts.filesystem,
       objects: facts.objects,
       slots: facts.slots,
     },
