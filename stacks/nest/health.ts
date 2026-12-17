@@ -172,9 +172,9 @@ export const Facts = Schema.Struct({
       Schema.NullOr(
         Schema.Struct({
           availableBytes: Schema.Int,
-          inodesFree: Count,
-          inodesTotal: Count,
-          inodesUsed: Count,
+          inodesFree: Schema.NullOr(Count),
+          inodesTotal: Schema.NullOr(Count),
+          inodesUsed: Schema.NullOr(Count),
           sizeBytes: Count,
           usedBytes: Count,
         })
@@ -491,7 +491,10 @@ const dataFindings = (facts: HealthFacts) => {
 
   if (filesystem !== undefined && filesystem !== null) {
     judge("space", filesystem.availableBytes, filesystem.sizeBytes);
-    judge("inodes", filesystem.inodesFree, filesystem.inodesTotal);
+
+    if (filesystem.inodesFree !== null && filesystem.inodesTotal !== null) {
+      judge("inodes", filesystem.inodesFree, filesystem.inodesTotal);
+    }
   }
 
   if (
@@ -758,6 +761,51 @@ const count = (value: string | undefined) =>
 
 const signedCount = (value: string | undefined) =>
   /^-?\d+$/u.test(value ?? "") ? Number(value) : null;
+
+interface DfReading {
+  readonly availableBytes: number;
+  readonly inodesFree: number | null;
+  readonly inodesTotal: number | null;
+  readonly inodesUsed: number | null;
+  readonly sizeBytes: number;
+  readonly usedBytes: number;
+}
+
+const parseDf = (text: string): DfReading | null => {
+  const lines = text.trim().split("\n");
+  const [header = "", row = ""] = lines.length === 2 ? lines : [];
+  const fields = row.trim().split(/\s+/u);
+  const sizeBytes = count(fields[0]);
+  const usedBytes = count(fields[1]);
+  const availableBytes = signedCount(fields[2]);
+
+  if (
+    fields.length !== 6 ||
+    !/\p{L}/u.test(header) ||
+    sizeBytes === null ||
+    usedBytes === null ||
+    availableBytes === null
+  ) {
+    return null;
+  }
+
+  const space = { availableBytes, sizeBytes, usedBytes };
+
+  if (fields.slice(3).every((column) => column === "-")) {
+    return { ...space, inodesFree: null, inodesTotal: null, inodesUsed: null };
+  }
+
+  const [total, used, free] = fields.slice(3).map(count);
+
+  return total === null ||
+    total === undefined ||
+    used === null ||
+    used === undefined ||
+    free === null ||
+    free === undefined
+    ? null
+    : { ...space, inodesFree: free, inodesTotal: total, inodesUsed: used };
+};
 
 interface ServiceLimits {
   mainPidPresent?: boolean;
@@ -1027,39 +1075,11 @@ export const collectHealth = Effect.fn("Nest.health")(function* collectHealth(
     input.dataRoot,
   ]).pipe(
     Effect.flatMap((text) => {
-      const lines = text.trim().split("\n");
-      const [header = "", row = ""] = lines.length === 2 ? lines : [];
-      const fields = row.trim().split(/\s+/u);
+      const parsed = parseDf(text);
 
-      const figures = fields.map((column, index) =>
-        index === 2 ? signedCount(column) : count(column)
-      );
-
-      const [sizeBytes, usedBytes, availableBytes, total, used, free] = figures;
-
-      return figures.length !== 6 ||
-        !/\p{L}/u.test(header) ||
-        sizeBytes === null ||
-        sizeBytes === undefined ||
-        usedBytes === null ||
-        usedBytes === undefined ||
-        availableBytes === null ||
-        availableBytes === undefined ||
-        total === null ||
-        total === undefined ||
-        used === null ||
-        used === undefined ||
-        free === null ||
-        free === undefined
+      return parsed === null
         ? Effect.fail(unreadable("malformed"))
-        : Effect.succeed({
-            availableBytes,
-            inodesFree: free,
-            inodesTotal: total,
-            inodesUsed: used,
-            sizeBytes,
-            usedBytes,
-          });
+        : Effect.succeed(parsed);
     })
   );
 

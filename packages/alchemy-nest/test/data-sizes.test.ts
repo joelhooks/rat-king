@@ -22,6 +22,9 @@ const Tree = Schema.Struct({
   ).check(Schema.isMaxLength(5)),
 });
 
+const partialDu =
+  "#!/bin/sh\nprintf '4096\\t%s\\n' \"$3\"\necho 'du: cannot read directory' >&2\nexit 1\n";
+
 const previous = '{"celld":1,"measuredAt":0,"seaweedfs":1}';
 
 const Sizes = Schema.Struct({
@@ -31,7 +34,7 @@ const Sizes = Schema.Struct({
 });
 
 it.live.prop(
-  "the once-a-day job writes the same byte counts du reports, with the time it measured, atomically and owner-only, and keeps the previous file when du reports a traversal error",
+  "the once-a-day job writes the same byte counts du reports, with the time it measured, atomically and owner-only, and keeps the previous file when du prints a total but exits with a traversal error",
   { broken: Arbitrary.schema(Schema.Boolean), tree: Arbitrary.schema(Tree) },
   ({ broken, tree }) =>
     Effect.gen(function* sizesJob() {
@@ -58,20 +61,30 @@ it.live.prop(
       yield* fs.writeFileString(script, renderDataSizesScript());
       yield* fs.writeFileString(out, previous);
 
-      const locked = `${data}/celld/locked`;
+      const fakeBin = `${root}/bin`;
 
-      if (broken) {
-        yield* fs.makeDirectory(`${locked}/inner`, { recursive: true });
-        yield* fs.chmod(locked, 0o000);
-      }
+      yield* fs.makeDirectory(fakeBin);
+      yield* fs.writeFileString(`${fakeBin}/du`, partialDu, { mode: 0o755 });
+
+      const fakeDu = yield* local.exec([`${fakeBin}/du`, "-sb", "--", data]);
+
+      expect(fakeDu.code).not.toBe(0);
+      expect(fakeDu.stdout).toMatch(/^\d+\t/u);
 
       const before = (yield* Clock.currentTimeMillis) / 1000;
-      const ran = yield* local.exec(["/usr/bin/python3", script, data, out]);
+
+      const ran = yield* local.exec([
+        "/usr/bin/env",
+        `PATH=${broken ? `${fakeBin}:` : ""}${process.env.PATH ?? ""}`,
+        "/usr/bin/python3",
+        script,
+        data,
+        out,
+      ]);
+
       const after = (yield* Clock.currentTimeMillis) / 1000;
 
       if (broken) {
-        yield* fs.chmod(locked, 0o755);
-
         expect(ran.code).not.toBe(0);
         expect(yield* fs.readFileString(out)).toBe(previous);
         expect(yield* fs.readDirectory(`${root}/config`)).toEqual([

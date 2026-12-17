@@ -824,7 +824,14 @@ const dfRow = (avail: number) =>
 it.effect.prop(
   "df must give exactly one header and one data row; a negative Avail, which GNU df prints when reserved space is in use, is kept and fails the digest",
   [
-    Schema.Literals(["one row", "two rows", "no header", "header only"]),
+    Schema.Literals([
+      "one row",
+      "unknown inodes",
+      "mixed inodes",
+      "two rows",
+      "no header",
+      "header only",
+    ]),
     SignedLevel,
   ],
   ([form, avail]) =>
@@ -838,6 +845,16 @@ it.effect.prop(
           "two rows",
           () =>
             `${dfHeader}\n${dfRow(availableBytes)}\n${dfRow(availableBytes)}\n`
+        ),
+        Match.when(
+          "unknown inodes",
+          () =>
+            `${dfHeader}\n1000000000000 400000000000 ${availableBytes} - - -\n`
+        ),
+        Match.when(
+          "mixed inodes",
+          () =>
+            `${dfHeader}\n1000000000000 400000000000 ${availableBytes} 6553600 - 4830289\n`
         ),
         Match.when(
           "no header",
@@ -861,7 +878,7 @@ it.effect.prop(
         Effect.provideService(HttpClient.HttpClient, okClient)
       );
 
-      if (form !== "one row") {
+      if (form !== "one row" && form !== "unknown inodes") {
         expect(facts.storage.filesystem).toBeNull();
         expect(facts.unavailable["storage.filesystem"]).toBe("malformed");
 
@@ -875,6 +892,9 @@ it.effect.prop(
       );
 
       expect(stored.storage.filesystem?.availableBytes).toBe(availableBytes);
+      expect(stored.storage.filesystem?.inodesTotal).toBe(
+        form === "unknown inodes" ? null : 6_553_600
+      );
 
       const { reasons, status } = assess(facts);
 
