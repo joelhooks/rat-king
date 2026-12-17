@@ -58,6 +58,8 @@ const BackupName = Schema.String.check(
 
 export const stepLimit = Duration.seconds(60);
 
+const preflightLimit = Duration.minutes(10);
+
 const stagingCleanupLimit = Duration.minutes(5);
 
 export const packLimit = (bytes: number) =>
@@ -219,8 +221,15 @@ export const runBackup = Effect.fn("Nest.backup")(function* runBackup(
       script("prune-staging")
     )).trim()
   );
-  const preflight = yield* bounded("preflight", stepLimit, script("preflight"));
-  yield* Effect.log(preflight.trim());
+
+  const [elapsed, preflight] = yield* Effect.timed(
+    bounded("preflight", preflightLimit, script("preflight"))
+  );
+
+  yield* Effect.log(
+    preflight.trim(),
+    `elapsedMs=${Duration.toMillis(elapsed)}`
+  );
 
   const trees = yield* Schema.decodeEffect(Snapshot)(
     preflight.trim().replace(/^BACKUP_PREFLIGHT_PASSED /u, "")

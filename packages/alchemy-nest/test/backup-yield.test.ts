@@ -47,7 +47,15 @@ with tempfile.TemporaryDirectory() as tmp:
         return real(self, *args, **kwargs)
     pathlib.Path.lstat = vanishing
     if phase == 'preflight':
-        assert run('preflight').startswith('BACKUP_PREFLIGHT_PASSED')
+        from unittest.mock import patch
+        with patch('shutil.disk_usage') as usage:
+            usage.return_value.free = 3
+            assert run('preflight').startswith('BACKUP_PREFLIGHT_PASSED')
+            usage.return_value.free = 2
+            try: run('preflight')
+            except RuntimeError as error:
+                assert str(error) == 'Not enough local space for a staging snapshot'
+            else: raise AssertionError('Preflight accepted insufficient space')
     else:
         staging = pathlib.Path(run('stage'))
         try: run('snapshot', str(staging))
@@ -61,7 +69,7 @@ const claims = ["idle", "preflight", "snapshot"] as const;
 const names = Schema.String.check(Schema.isPattern(/^[a-z]{1,8}$/u));
 
 it.effect.prop(
-  "pack yields at idle priority, the live walk skips a vanished file, and the stopped-tree walk still fails on one",
+  "pack yields at idle priority, preflight skips a vanished file but requires staging space, and the stopped-tree walk still fails on one",
   {
     claim: Arbitrary.schema(Schema.Literals(claims)),
     vanish: Arbitrary.schema(names),

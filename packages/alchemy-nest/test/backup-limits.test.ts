@@ -150,25 +150,34 @@ it.effect.prop(
       expect(calls).not.toContain("arm");
       expect(calls.some((call) => call.startsWith("stop "))).toBe(false);
       expect(calls.at(-1)).toBe("cleanup-staging");
+      expect(lines).toContainEqual(
+        expect.stringMatching(/^BACKUP_PREFLIGHT_PASSED .* elapsedMs=0$/u)
+      );
       expect(
         lines.some((line) => line.startsWith("BACKUP_PRECOPY_CAPACITY"))
       ).toBe(sourceBytes > 165 * gib);
     })
 );
 
-it.effect(
-  "a slow stale-staging prune gets five minutes without stopping mail",
-  () =>
-    Effect.gen(function* pruneTimeout() {
+it.effect.prop(
+  "pruning gets five minutes and preflight gets ten without stopping mail",
+  { step: Arbitrary.schema(Schema.Literals(["prune-staging", "preflight"])) },
+  ({ step }) =>
+    Effect.gen(function* preparationTimeout() {
       const entered = yield* Deferred.make<null>();
       const finished = yield* Deferred.make<null>();
       const calls: string[] = [];
 
       const shell = {
-        exec: Effect.fn("PruneLimit.exec")(function* exec(
+        exec: Effect.fn("PreparationLimit.exec")(function* exec(
           argv: readonly string[]
         ) {
           calls.push(argv[3] ?? "unknown");
+
+          if (argv[3] !== step) {
+            return { code: 0, stdout: "" };
+          }
+
           yield* Deferred.succeed(entered, null);
 
           return yield* Effect.never;
@@ -187,12 +196,17 @@ it.effect(
       );
 
       yield* Deferred.await(entered);
-      yield* TestClock.adjust(Duration.toMillis(Duration.minutes(5)) - 1);
+      const minutes = step === "preflight" ? 10 : 5;
+      yield* TestClock.adjust(Duration.toMillis(Duration.minutes(minutes)) - 1);
       expect(yield* Deferred.isDone(finished)).toBe(false);
       yield* TestClock.adjust(1);
       const exit = yield* Fiber.await(fiber);
       expect(Exit.isFailure(exit)).toBe(true);
       expect(String(exit)).toContain("Backup step timed out");
-      expect(calls).toEqual(["prune-staging"]);
+      expect(calls).toEqual(
+        step === "preflight"
+          ? ["prune-staging", "preflight"]
+          : ["prune-staging"]
+      );
     })
 );
