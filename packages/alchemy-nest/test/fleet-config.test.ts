@@ -1,6 +1,6 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { Arbitrary, ConfigProvider, Effect, Exit, Schema } from "effect";
+import { Arbitrary, ConfigProvider, Effect, Exit, Layer, Schema } from "effect";
 import { expect } from "vitest";
 
 import { configuration } from "../../../stacks/nest/config.ts";
@@ -43,6 +43,125 @@ it.effect.prop(
       const exact = `${15_360 + extra}M`;
       expect((yield* configure(exact)).memoryMax).toBe(exact);
     }).pipe(Effect.provide(NodeServices.layer))
+);
+
+const configureFleet = (celldMemoryMax?: string) =>
+  configuration(
+    celldMemoryMax === undefined ? node : { ...node, celldMemoryMax }
+  ).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({
+            RAT_KING_SLICE_MEMORY_MAX: "100T",
+            RAT_KING_STAGE: "fleet",
+          })
+        ),
+        NodeServices.layer
+      )
+    )
+  );
+
+const gibBytes = 2 ** 30;
+
+const exactGib = (bytes: number) => {
+  const digits = (BigInt(bytes) * 5n ** 30n).toString().padStart(31, "0");
+
+  return `${digits.slice(0, -30)}.${digits.slice(-30)}G`;
+};
+
+const Count = (minimum: number, maximum: number) =>
+  Arbitrary.schema(Schema.Int.check(Schema.isBetween({ maximum, minimum })));
+
+it.effect(
+  "fleet celld reclaims from 6G under the 7G default, the same mark a 7G override derives",
+  () =>
+    Effect.gen(function* celldDefault() {
+      const fallback = yield* configureFleet();
+
+      expect([fallback.nodeMemoryHigh, fallback.nodeMemoryMax]).toEqual([
+        "6G",
+        "7G",
+      ]);
+      expect((yield* configureFleet("7G")).nodeMemoryHigh).toBe("6G");
+    })
+);
+
+it.effect.prop(
+  "inventory celld caps in K, M, G and T derive a high mark exactly 1 GiB lower",
+  {
+    gib: Count(2, 64),
+    half: Arbitrary.schema(Schema.Literals(["0.5T", "0.25T"])),
+    high: Count(0, 1023),
+    rest: Count(1, 1023),
+    tib: Count(1, 4),
+  },
+  ({ gib, half, high, rest, tib }) =>
+    Effect.gen(function* celldOverrides() {
+      const cases = [
+        [`${1_048_576 + 1024 * high + rest}K`, `${1024 * high + rest}K`],
+        [`${1024 + 1024 * high + rest}M`, `${1024 * high + rest}M`],
+        [`${gib}G`, `${gib - 1}G`],
+        [`${gib}.5G`, `${(gib - 1) * 1024 + 512}M`],
+        [`${tib}T`, `${tib * 1024 - 1}G`],
+        [half, half === "0.5T" ? "511G" : "255G"],
+      ] as const;
+
+      for (const [cap, expected] of cases) {
+        const limits = yield* configureFleet(cap);
+
+        expect([limits.nodeMemoryHigh, limits.nodeMemoryMax]).toEqual([
+          expected,
+          cap,
+        ]);
+      }
+    })
+);
+
+it.effect.prop(
+  "fractional celld caps are read as exact bytes, so a high mark off a KiB boundary renders as bare bytes",
+  { kib: Count(0, 63 * 1_048_576), rest: Count(1, 1023) },
+  ({ kib, rest }) =>
+    Effect.gen(function* celldExact() {
+      const max = gibBytes + 1024 * kib + rest;
+
+      expect((yield* configureFleet(exactGib(max))).nodeMemoryHigh).toBe(
+        `${max - gibBytes}`
+      );
+      expect(
+        (yield* configureFleet("7.9999999999999998G")).nodeMemoryHigh
+      ).toBe(`${7 * gibBytes - 1}`);
+    })
+);
+
+it.effect.prop(
+  "celld caps at or below 1 GiB refuse, and the first bytes above it derive a high mark of those bytes",
+  {
+    above: Count(1, 1023),
+    tight: Arbitrary.schema(
+      Schema.Literals([
+        "0",
+        "0.0G",
+        "512M",
+        "0.5G",
+        "1G",
+        "1024M",
+        "1048576K",
+        "1073741824",
+        "1.0000000001G",
+      ])
+    ),
+  },
+  ({ above, tight }) =>
+    Effect.gen(function* celldCutoff() {
+      const refused = yield* configureFleet(tight).pipe(Effect.flip);
+
+      expect(refused._tag).toBe("FleetMemoryBudgetRefused");
+      expect(refused.message).toContain(`celldMemoryMax=${tight}`);
+      expect(
+        (yield* configureFleet(`${gibBytes + above}`)).nodeMemoryHigh
+      ).toBe(`${above}`);
+    })
 );
 
 it.effect.prop(

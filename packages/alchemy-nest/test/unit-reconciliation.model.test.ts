@@ -332,7 +332,7 @@ it.effect.prop(
         data: "/srv/example/celld",
         environment: "/opt/example/celld.env",
         host,
-        memoryMax: fleetMemoryLimits.celld,
+        ...fleetMemoryLimits.celld,
         restartOn: ["environment.invalid", "binary.invalid"],
       });
 

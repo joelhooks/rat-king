@@ -1,16 +1,18 @@
 import * as Test from "@alchemy.run/test/Vitest";
 import { NodePath } from "@effect/platform-node";
 import { offlineLayer } from "@rat-king/alchemy-nest/offline";
-import { Effect, Layer, Schema } from "effect";
+import { Effect, Layer, Result, Schema } from "effect";
 import { expect } from "vitest";
 
-import { celldMemoryMax } from "../../../stacks/nest/config.ts";
+import { celldMemoryLimits } from "../../../stacks/nest/config.ts";
 import { fleetMemoryLimits } from "../../../stacks/nest/stop-memory.ts";
+import { makeFakeShell } from "../src/fake-shell.ts";
 import { Celld, ObjectStore } from "../src/index.ts";
 import { NodeSchema } from "../src/inventory-schema.ts";
 import type { Node } from "../src/inventory-schema.ts";
 import { ReleaseSource } from "../src/release.ts";
 import { renderUnit, UnitSchema } from "../src/systemd.ts";
+import { assertDeclaredControlDropIns } from "../src/unit-control.ts";
 import { checkedStack } from "./checked-stack.ts";
 
 const host = {
@@ -45,7 +47,7 @@ const mailboxServices = (node: Node) =>
     return yield* Celld.Node("celld", {
       bucket,
       host: node,
-      memoryMax: celldMemoryMax(node),
+      ...celldMemoryLimits(node),
     });
   });
 
@@ -65,8 +67,8 @@ const { test } = Test.make({
 for (const privateView of [false, true]) {
   test.provider(
     privateView
-      ? "opt-in inventory scopes the celld cgroup and its 5G limit"
-      : "default inventory renders the 7G fleet celld plan",
+      ? "opt-in inventory scopes the celld cgroup and its 5G limit with reclaim from 4G"
+      : "default inventory renders the 7G fleet celld plan with reclaim from 6G",
     (scratch) =>
       Effect.gen(function* cgroupPlan() {
         const node = yield* Schema.decodeEffect(NodeSchema)(
@@ -90,12 +92,38 @@ for (const privateView of [false, true]) {
         expect(unit.includes("ProtectControlGroups=private\n")).toBe(
           privateView
         );
-        expect(unit).toContain(`MemoryMax=${privateView ? "5G" : "7G"}\n`);
+        expect(unit).toContain(
+          `MemoryHigh=${privateView ? "4G" : "6G"}\nMemoryMax=${privateView ? "5G" : "7G"}\n`
+        );
         expect(unit).toContain("Slice=rat-king.slice\n");
         expect(unit).not.toContain("PrivateUsers=");
         expect(unit).not.toContain("PrivateNetwork=");
-        expect(unit).not.toContain("MemoryHigh=");
         expect(unit).toMatchSnapshot();
+
+        const fake = yield* makeFakeShell();
+        const control = `/run/user/1000/systemd/user.control/${declaration.props.name}.d/50-MemoryHigh.conf`;
+
+        const guarded = yield* assertDeclaredControlDropIns(
+          {
+            ...fake.shell,
+            read: (path) =>
+              Effect.succeed(
+                path === control
+                  ? new TextEncoder().encode("[Service]\nMemoryHigh=6G\n")
+                  : undefined
+              ),
+          },
+          declaration.props,
+          [control]
+        ).pipe(Effect.result);
+
+        expect(Result.isFailure(guarded)).toBe(true);
+
+        if (Result.isFailure(guarded)) {
+          expect(guarded.failure.reason).toContain(
+            `${control}' overrides declared MemoryHigh`
+          );
+        }
       })
   );
 }
