@@ -31,7 +31,7 @@ const memoryBytes = (limit: string) => {
 };
 
 const checkFleetMemory = (slice: string, celld: string) => {
-  const storage = fleetMemoryLimits.seaweedfs.memoryMax;
+  const storage = fleetMemoryLimits.seaweedfs.memoryHigh;
   const available = memoryBytes(slice);
   const node = memoryBytes(celld);
   const store = memoryBytes(storage);
@@ -44,7 +44,7 @@ const checkFleetMemory = (slice: string, celld: string) => {
   ) {
     return Effect.fail(
       new FleetMemoryBudgetRefused({
-        message: `FleetMemoryBudgetRefused: RAT_KING_SLICE_MEMORY_MAX=${slice} must cover celld (${celld}) plus SeaweedFS (${storage}). Set an absolute byte or K/M/G/T limit that fits the guest before shipping.`,
+        message: `FleetMemoryBudgetRefused: RAT_KING_SLICE_MEMORY_MAX=${slice} must cover celld MemoryMax (${celld}) plus SeaweedFS MemoryHigh (${storage}). Set an absolute byte or K/M/G/T limit that fits the guest before shipping.`,
       })
     );
   }

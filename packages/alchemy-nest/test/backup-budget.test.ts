@@ -53,7 +53,7 @@ it.effect.prop(
         )
       );
 
-      expect(config.nodeMemoryMax).toBe(stage === "fleet" ? "6G" : "8G");
+      expect(config.nodeMemoryMax).toBe(stage === "fleet" ? "7G" : "8G");
       expect(config.storageCpuQuota).toBe(
         stage === "fleet" ? "300%" : undefined
       );
