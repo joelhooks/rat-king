@@ -51,6 +51,24 @@ const bodyOf = async (request: IncomingMessage) => {
   return Buffer.concat(bytes).toString("utf-8");
 };
 
+const containsKey = (value: Schema.Json, key: string): boolean => {
+  if (Schema.is(Schema.String)(value)) {
+    return value.includes(key);
+  }
+
+  if (
+    value === null ||
+    Predicate.isBoolean(value) ||
+    Predicate.isNumber(value)
+  ) {
+    return false;
+  }
+
+  return Object.entries<Schema.Json>(value).some(
+    ([name, item]) => name.includes(key) || containsKey(item, key)
+  );
+};
+
 const relay = async (
   upstream: Response,
   response: ServerResponse,
@@ -75,11 +93,13 @@ const relay = async (
         throw new Error("Invalid event");
       }
 
-      const { type } = Schema.decodeSync(Schema.fromJsonString(MessageEvent))(
+      const data = Schema.decodeSync(Schema.fromJsonString(Schema.Json))(
         frame.data
       );
 
-      if (type !== frame.event || complete) {
+      const { type } = Schema.decodeUnknownSync(MessageEvent)(data);
+
+      if (type !== frame.event || complete || containsKey(data, key)) {
         throw new Error("Invalid event");
       }
 
@@ -126,9 +146,13 @@ const forward = async (
 ) => {
   const sessionKey = request.headers["x-api-key"];
 
-  const model = Schema.is(Schema.String)(sessionKey)
-    ? sessions.get(sessionKey)
-    : undefined;
+  if (!Schema.is(Schema.String)(sessionKey)) {
+    response.writeHead(403).end();
+
+    return;
+  }
+
+  const model = sessions.get(sessionKey);
 
   if (
     model === undefined ||
@@ -177,6 +201,11 @@ const forward = async (
   await Effect.runPromise(
     Effect.gen(function* send() {
       const client = yield* HttpClient.HttpClient;
+
+      if (sessions.get(sessionKey) !== model) {
+        return yield* new SidecarFailure({ reason: "Messages request failed" });
+      }
+
       const upstream = yield* HttpClient.withScope(client).execute(outgoing);
       const web = HttpClientResponse.toWeb(upstream);
 
