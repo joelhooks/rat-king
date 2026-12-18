@@ -60,7 +60,7 @@ it.live.prop(
         });
         await mkdir(parent, { mode: credential === "key" ? 0o775 : 0o700 });
         await writeFile(key, secret, { mode: 0o600 });
-        await writeFile(endpoint, "http://127.0.0.1:1");
+        await writeFile(endpoint, "https://gateway.example.invalid/v1");
         await chmod(parent, credential === "key" ? 0o775 : 0o700);
       });
 
@@ -98,6 +98,44 @@ it.live.prop(
         event: "sidecar_credential_refusal",
       });
       expect(result.stderr).not.toContain(secret);
+
+      yield* Effect.promise(async () => {
+        await chmod(parent, 0o700);
+      });
+      const absent = path.join(directory, "example-model");
+
+      const missing = yield* Effect.callback<{
+        code: string | number | null | undefined;
+        stdout: string;
+        stderr: string;
+      }>((resume) => {
+        execFile(
+          process.execPath,
+          [bundle, "--sealed"],
+          {
+            env: {
+              CREDENTIALS_DIRECTORY: directory,
+              RAT_KING_CLAUDE_EXECUTABLE: "/invented/missing-claude",
+              RAT_KING_MODEL_GATEWAY_ENDPOINT_FILE: endpoint,
+              RAT_KING_MODEL_GATEWAY_KEY_FILE: key,
+              RAT_KING_SIDECAR_CREDENTIAL_ID: "example-model",
+              RAT_KING_SIDECAR_TOKEN_FILE: key,
+            },
+            timeout: 5000,
+          },
+          (error, stdout, stderr) => {
+            resume(Effect.succeed({ code: error?.code, stderr, stdout }));
+          }
+        );
+      });
+
+      expect(missing.code).toBe(1);
+      expect(missing.stdout).toBe("");
+      expect(JSON.parse(missing.stderr)).toEqual({
+        check: "read",
+        component: absent,
+        event: "sidecar_credential_refusal",
+      });
     }).pipe(Effect.scoped),
   { arbitrary: { runs: 4 }, timeout: 20_000 }
 );

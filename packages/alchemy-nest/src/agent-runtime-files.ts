@@ -86,7 +86,57 @@ export const validateRuntimeFiles = Effect.fn("AgentRuntimeFiles.validate")(
   }
 );
 
-export const sidecarUnit = (home: string, ready: string): UnitProps => ({
+const launch = (
+  home: string,
+  sealed: { readonly credentialId: string } | undefined
+): [string, string][] => {
+  const app = `${home}/.local/share/rat-king/claude-sidecar`;
+  const exec = `/usr/local/bin/node ${app}/sidecar.mjs`;
+
+  if (!sealed) {
+    return [
+      ["EnvironmentFile", `${app}/service.env`],
+      ["ExecStart", exec],
+    ];
+  }
+
+  const config = `${home}/.config/rat-king`;
+
+  const id = Schema.decodeUnknownSync(
+    Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9-]{0,62}$/u))
+  )(sealed.credentialId);
+
+  return [
+    ["LoadCredentialEncrypted", `${id}:${config}/credentials/${id}.cred`],
+    ["Environment", `RAT_KING_SIDECAR_CREDENTIAL_ID=${id}`],
+    ["Environment", `RAT_KING_SIDECAR_PORT=${sidecarListener.port}`],
+    [
+      "Environment",
+      `RAT_KING_CLAUDE_EXECUTABLE=${home}/.local/share/rat-king/claude-code/2.1.285/claude`,
+    ],
+    [
+      "Environment",
+      `RAT_KING_MODEL_GATEWAY_ENDPOINT_FILE=${config}/agent-runtime/endpoint`,
+    ],
+    [
+      "Environment",
+      `RAT_KING_SIDECAR_TOKEN_FILE=${config}/agent-runtime/bearer`,
+    ],
+    ["Environment", `RAT_KING_SIDECAR_TEMP_DIR=${app}/tmp`],
+    [
+      "UnsetEnvironment",
+      "NODE_OPTIONS NODE_DEBUG NODE_DEBUG_NATIVE NODE_EXTRA_CA_CERTS NODE_TLS_REJECT_UNAUTHORIZED NODE_USE_ENV_PROXY DEBUG OTEL_EXPORTER_OTLP_ENDPOINT",
+    ],
+    ["CoredumpFilter", "0x0"],
+    ["ExecStart", `${exec} --sealed`],
+  ];
+};
+
+export const sidecarUnit = (
+  home: string,
+  ready: string,
+  sealed?: { readonly credentialId: string }
+): UnitProps => ({
   home,
   name: sidecarListener.unit,
   restartOn: [ready],
@@ -100,14 +150,7 @@ export const sidecarUnit = (home: string, ready: string): UnitProps => ({
       lines: [
         ["Type", "simple"],
         ["Slice", "rat-king.slice"],
-        [
-          "EnvironmentFile",
-          `${home}/.local/share/rat-king/claude-sidecar/service.env`,
-        ],
-        [
-          "ExecStart",
-          `/usr/local/bin/node ${home}/.local/share/rat-king/claude-sidecar/sidecar.mjs`,
-        ],
+        ...launch(home, sealed),
         ["MemoryMax", "1536M"],
         ["MemorySwapMax", "0"],
         ["LimitCORE", "0"],

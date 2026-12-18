@@ -3,6 +3,10 @@ import { Context, Effect, Schema } from "effect";
 
 export const MODEL = "claude-opus-5-5";
 
+export const ASTRA = "gpt-6.3-astra";
+
+export const SidecarModel = Schema.Literals([MODEL, "claude-haiku-5-5", ASTRA]);
+
 export class SidecarFailure extends Schema.TaggedError<SidecarFailure>()(
   "SidecarFailure",
   {
@@ -69,7 +73,7 @@ export interface Turn {
 
 export const requireModel = Effect.fn("Sidecar.requireModel")(
   function* requireModel(model: string) {
-    if (model !== MODEL) {
+    if (!Schema.is(SidecarModel)(model)) {
       return yield* new SidecarFailure({
         reason: "Unsupported model",
       });

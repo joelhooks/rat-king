@@ -17,8 +17,11 @@ import {
 } from "pi-claude-bridge/src/prompt-stream.ts";
 import { createActor, createMachine } from "xstate";
 
+import { astraTurn } from "./astra.ts";
 import { failureMessage } from "./diagnostics.ts";
+import { messagesListener } from "./messages.ts";
 import {
+  ASTRA,
   MODEL,
   ModelDriver,
   requireModel,
@@ -46,6 +49,7 @@ const lifecycle = createMachine({
 export interface SdkGateway {
   readonly baseUrl: string;
   readonly apiKeyFile: string;
+  readonly sealed?: boolean;
   readonly temporaryRoot?: string;
   readonly observeChild?: (names: readonly string[]) => void;
 }
@@ -86,13 +90,22 @@ class Session {
   readonly cwd: string;
   readonly executable: string;
   readonly gateway: SdkGateway & { readonly configDirectory: string };
+  readonly transport:
+    | {
+        readonly baseUrl: string;
+        readonly token: string;
+        readonly revoke: () => boolean;
+      }
+    | undefined;
 
   constructor(
     request: ChatRequest,
     cwd: string,
     executable: string,
-    gateway: SdkGateway & { readonly configDirectory: string }
+    gateway: SdkGateway & { readonly configDirectory: string },
+    transport: Session["transport"]
   ) {
+    this.transport = transport;
     this.request = request;
     this.cwd = cwd;
     this.executable = executable;
@@ -100,6 +113,7 @@ class Session {
   }
 
   close() {
+    this.transport?.revoke();
     this.state.send({ type: "CLOSE" });
     clearTimeout(this.timeout);
     this.promptStream.fail(new Error("Sidecar closed"));
@@ -157,7 +171,10 @@ class Session {
           }),
         cwd: this.cwd,
         env: {
-          ANTHROPIC_BASE_URL: this.gateway.baseUrl,
+          ...(this.transport
+            ? { RAT_KING_SESSION_BEARER: this.transport.token }
+            : undefined),
+          ANTHROPIC_BASE_URL: this.transport?.baseUrl ?? this.gateway.baseUrl,
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
           CLAUDE_CONFIG_DIR: this.gateway.configDirectory,
           DISABLE_AUTOUPDATER: "1",
@@ -169,14 +186,16 @@ class Session {
         includePartialMessages: true,
         maxTurns: 8,
         mcpServers: { "durable-tools": server },
-        model: MODEL,
+        model: this.request.model,
         pathToClaudeCodeExecutable: this.executable,
         persistSession: false,
         settingSources: [],
         settings: {
-          apiKeyHelper: `/bin/cat ${shellQuote(this.gateway.apiKeyFile)}`,
+          apiKeyHelper: this.transport
+            ? "/usr/bin/printenv RAT_KING_SESSION_BEARER"
+            : `/bin/cat ${shellQuote(this.gateway.apiKeyFile)}`,
           autoMemoryEnabled: false,
-          availableModels: [MODEL],
+          availableModels: [this.request.model],
           claudeMdExcludes: ["**"],
           disableAllHooks: true,
           enforceAvailableModels: true,
@@ -230,7 +249,7 @@ class Session {
 
   validateInitialization(model: string, tools: readonly string[]) {
     if (
-      model !== MODEL ||
+      model !== this.request.model ||
       tools.some(
         (tool) =>
           !(this.request.tools ?? []).some(
@@ -252,7 +271,7 @@ class Session {
       }
 
       if (message.type === "assistant") {
-        if (message.message.model !== MODEL) {
+        if (message.message.model !== this.request.model) {
           throw new Error("Claude Code assistant returned an unexpected model");
         }
 
@@ -367,6 +386,11 @@ export const sdkLayer = (executable: string, gateway: SdkGateway) =>
     Effect.gen(function* makeDriver() {
       const sessions = new Set<Session>();
 
+      const issue =
+        gateway.sealed === true
+          ? yield* messagesListener(gateway.baseUrl, gateway.apiKeyFile)
+          : undefined;
+
       const temporaryRoot = gateway.temporaryRoot ?? tmpdir();
       yield* Effect.tryPromise({
         catch: () =>
@@ -413,6 +437,14 @@ export const sdkLayer = (executable: string, gateway: SdkGateway) =>
       ) {
         yield* requireModel(request.model);
 
+        if (gateway.sealed !== true && request.model !== MODEL) {
+          return yield* new SidecarFailure({ reason: "Unsupported model" });
+        }
+
+        if (request.model === ASTRA) {
+          return yield* astraTurn(gateway, request);
+        }
+
         return yield* Effect.tryPromise({
           catch: (cause) =>
             new SidecarFailure({ reason: failureMessage(cause) }),
@@ -426,7 +458,7 @@ export const sdkLayer = (executable: string, gateway: SdkGateway) =>
                   candidate.pending.has(last.tool_call_id)
               );
 
-              if (!session) {
+              if (!session || session.request.model !== request.model) {
                 throw new Error(
                   "Tool result has no live sidecar session; restart replay is not supported"
                 );
@@ -446,10 +478,16 @@ export const sdkLayer = (executable: string, gateway: SdkGateway) =>
               );
             }
 
-            const session = new Session(request, cwd, executable, {
-              ...gateway,
-              configDirectory,
-            });
+            const session = new Session(
+              request,
+              cwd,
+              executable,
+              {
+                ...gateway,
+                configDirectory,
+              },
+              issue?.(request.model)
+            );
 
             sessions.add(session);
             session.state.subscribe({
@@ -458,7 +496,12 @@ export const sdkLayer = (executable: string, gateway: SdkGateway) =>
               },
             });
 
-            return await session.start();
+            try {
+              return await session.start();
+            } catch (error) {
+              session.close();
+              throw error;
+            }
           },
         });
       });

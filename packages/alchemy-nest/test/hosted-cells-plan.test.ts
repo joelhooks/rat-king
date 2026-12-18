@@ -33,6 +33,10 @@ test.provider(
             secretKey: "example-secret",
           },
           host,
+          sealedSidecar: {
+            credentialId: "example-model",
+            revision: "fixture-release",
+          },
           version: "example",
         })
       );
@@ -46,6 +50,15 @@ test.provider(
       );
       expect(JSON.stringify(resources["backup-service"])).toContain(
         "/mnt/example/ml/example-cells"
+      );
+      const sidecar = JSON.stringify(resources["claude-sidecar"]);
+      expect(sidecar).toContain(
+        '["LoadCredentialEncrypted","example-model:/home/example/.config/rat-king/credentials/example-model.cred"]'
+      );
+      expect(sidecar).toContain("sidecar.mjs --sealed");
+      expect(sidecar).toContain('["LimitCORE","0"]');
+      expect(sidecar).not.toMatch(
+        /EnvironmentFile|MODEL_GATEWAY_(?:CREDENTIAL|KEY_FILE)/u
       );
       const service = JSON.stringify(resources["backup-service"]);
       const timer = JSON.stringify(resources["backup-timer"]);
