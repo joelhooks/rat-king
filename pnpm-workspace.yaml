@@ -4,6 +4,7 @@ packages:
   - "tools/grokbox"
 
 overrides:
+  "@earendil-works/pi-durable@1.1.0>@earendil-works/pi-ai": "1.1.0"
   "foldkit>effect": "4.1.4"
   "@effect/platform-browser": "4.1.4"
   "@effect/platform-node-shared": "4.1.4"

@@ -11,6 +11,7 @@ import {
   snapshotBudgetSeconds,
   stopRestartLimit,
 } from "./backup-limits.ts";
+import { publishPressureScript } from "./backup-pressure.ts";
 import { unitMemoryScript } from "./memory-script.ts";
 
 const backupFormatPath = fileURLToPath(
@@ -30,6 +31,7 @@ data, backup = pathlib.Path(data_arg), pathlib.Path(backup_arg)
 ${cacheIoScript}
 ${objectArchiveScript}
 ${unitMemoryScript}
+${publishPressureScript}
 ${backupRetentionScript}
 BACKUP_NAME = r'[0-9]{8}T[0-9]{6}\.[0-9]{6}Z-[0-9a-f]{32}'
 PUBLISH_PREFIX = '.mailbox-publish-'
@@ -43,7 +45,7 @@ SETTLE_NS = 2000000000
 TAIL_CHECK = 65536
 FICLONE = 0x40049409
 LEGACY_STAGING_FILES = {'objects.tar', 'celld.tar', 'objects.tar.gz', 'celld.tar.gz', 'objects.tar.sqlite', 'objects.tar.sqlite-journal', 'objects.tar.data'}
-STAGING_FILES = LEGACY_STAGING_FILES | {'snapshot.json', 'precopy.json', 'precopy-ready.json', 'entries.json', 'entries.sealed', 'archive.json', SNAPSHOT_ARCHIVE}
+STAGING_FILES = LEGACY_STAGING_FILES | {'snapshot.json', 'precopy.json', 'precopy-ready.json', 'entries.json', 'entries.sealed', 'archive.json', 'publish-pressure.json', 'publish-pressure.pending', SNAPSHOT_ARCHIVE}
 PUBLISH_FILES = {'objects.tar', 'celld.tar', 'objects.tar.gz', 'celld.tar.gz', SNAPSHOT_ARCHIVE, 'manifest.pending', 'manifest.json'}
 def regular(path):
     return path.is_file() and not path.is_symlink()
@@ -369,14 +371,21 @@ def entry_counts(entries):
     return counts
 def seal_pending(staging, entries):
     for key, value in entries.items():
+        if checkpoint is not None:
+            checkpoint()
         if value is not None and value[4] is None:
             value[4] = digest(staging / key, value[1])
 def verify_snapshot(staging, entries, trees):
-    actual = {}
+    remaining = set(entries)
     for root in SNAPSHOT_ROOTS:
         for directory, names, files in os.walk(staging / root):
             parent = pathlib.Path(directory)
-            actual[parent.relative_to(staging).as_posix()] = None
+            if checkpoint is not None:
+                checkpoint()
+            directory_key = parent.relative_to(staging).as_posix()
+            if directory_key not in remaining or entries[directory_key] is not None:
+                fail('Unexpected staged directory')
+            remaining.remove(directory_key)
             for name in files:
                 path = parent / name
                 info = path.lstat()
@@ -384,20 +393,23 @@ def verify_snapshot(staging, entries, trees):
                     fail('Special staged file refused')
                 key = path.relative_to(staging).as_posix()
                 expected = entries.get(key)
-                if expected is None:
+                if key not in remaining or expected is None:
                     fail('Unexpected staged entry')
+                if expected[1:3] != [info.st_size, info.st_mtime_ns]:
+                    fail('Full snapshot verification mismatch')
                 with path.open('rb') as stream:
                     if not content_matches(CacheReader(stream), expected[4]):
                         fail('Full snapshot content mismatch')
-                actual[key] = [info.st_size, info.st_mtime_ns]
+                remaining.remove(key)
             if any((parent / name).is_symlink() for name in names):
                 fail('Staged symlink refused')
-    expected = {key: None if value is None else [value[1], value[2]] for key, value in entries.items()}
-    if actual != expected or entry_counts(entries) != trees:
+    if remaining or entry_counts(entries) != trees:
         fail('Full snapshot verification mismatch')
 def add_tree(archive, root, name):
     archive.add(root, arcname=name, recursive=False)
     for directory, names, entries in os.walk(root):
+        if checkpoint is not None:
+            checkpoint()
         names.sort()
         parent = pathlib.Path(directory)
         for child in names:
@@ -614,19 +626,56 @@ def validate_celld(archive):
 def secured_member(member, destination):
     safe = tarfile.data_filter(member, destination)
     return safe.replace(mode=0o700 if safe.isdir() else 0o600)
+gzip_tests = {'local-gzip-test', 'share-gzip-test'}
+streams = {'pack', 'share-copy', 'share-verify'} | gzip_tests
+pressure = None
+checkpoint = None
 no_links(data)
-if operation in {'pack', 'share-copy', 'share-verify', 'snapshot-fetch', 'snapshot-verify'}:
+if operation in streams | {'snapshot-fetch', 'snapshot-verify'}:
     idle_priority()
-if operation not in {'snapshot', 'precopy', 'arm', 'disarm', 'pack', 'cgroup', 'snapshot-verify', 'snapshot-restore', 'snapshot-restore-locked', 'prune-staging', 'cleanup-staging', 'stage'}:
+if operation in streams and sys.argv[-1] == '--guard-publish':
+    # If demand outruns the next poll, prefer losing this disposable stream
+    # to losing a mail service. The adjustment expires with this subprocess.
+    try:
+        pathlib.Path('/proc/self/oom_score_adj').write_text('1000')
+    except OSError:
+        print('BACKUP_PUBLISH_OOM_BIAS_UNAVAILABLE', file=sys.stderr, flush=True)
+    pressure = PublishPressure(staging_path())
+    checkpoint = pressure.checkpoint
+    checkpoint()
+    # cache_copy and cache_tar resolve this module's reader at call time. Keep
+    # the shared reader (also embedded in the startup gate) unchanged.
+    class PublishReader(CacheReader):
+        def read(self, size=-1):
+            checkpoint()
+            return super().read(size)
+    CacheReader = PublishReader
+    CACHE_WINDOW = 2 * 1024 * 1024
+    COPY_CHUNK = 256 * 1024
+    PUBLISH_WINDOW = 8 * 1024 * 1024
+if operation not in {'snapshot', 'precopy', 'arm', 'disarm', 'pack', 'cgroup', 'snapshot-verify', 'snapshot-restore', 'snapshot-restore-locked', 'prune-staging', 'cleanup-staging', 'stage', 'publish-gate', 'local-gzip-test'}:
     mounted_share()
-if operation == 'preflight':
+if operation == 'publish-gate':
+    gate = PublishPressure(staging_path())
+    gate.wait(sys.argv[5])
+    print('BACKUP_QUIET')
+elif operation in gzip_tests:
+    with pathlib.Path(sys.argv[5]).open('rb') as source, subprocess.Popen(['gzip', '-t'], stdin=subprocess.PIPE) as test:
+        reader = CacheReader(source)
+        shutil.copyfileobj(reader, test.stdin, COPY_CHUNK)
+        reader.release()
+    if test.returncode != 0:
+        fail('Gzip integrity check failed')
+elif operation == 'preflight':
     trees = {name: tree_stats(data / name, key_names=name == 'celld', live=True) for name in SNAPSHOT_ROOTS}
     # Staging copy plus compressed archive must fit before anything stops.
     if shutil.disk_usage(data).free < 3 * sum(tree['bytes'] for tree in trees.values()):
         fail('Not enough local space for a staging snapshot')
     print('BACKUP_PREFLIGHT_PASSED ' + json.dumps(trees, sort_keys=True))
 elif operation == 'arm':
-    result = subprocess.run(['systemctl', '--user', 'show', 'rat-king-mailbox-backup.service', '--property=ExecMainStartTimestampMonotonic', '--value'], capture_output=True, text=True, check=True)
+    target = sys.argv[5] if len(sys.argv) > 5 else 'mailbox'
+    service = {'cells': 'rat-king-cells-backup.service', 'mailbox': 'rat-king-mailbox-backup.service'}[target]
+    result = subprocess.run(['systemctl', '--user', 'show', service, '--property=ExecMainStartTimestampMonotonic', '--value'], capture_output=True, text=True, check=True)
     started = int(result.stdout.strip())
     ready = staging_path() / 'precopy-ready.json'
     if not regular(ready):
@@ -718,7 +767,7 @@ elif operation == 'pack':
     target = staging / SNAPSHOT_ARCHIVE
     h = hashlib.sha256()
     with target.open('xb') as raw:
-        writer = CacheWriter(raw, digest=h)
+        writer = CacheWriter(raw, window=CACHE_WINDOW, digest=h)
         with gzip.GzipFile(filename='', fileobj=writer, mode='wb', compresslevel=1, mtime=0) as compressed:
             with tarfile.open(fileobj=compressed, mode='w|', format=tarfile.PAX_FORMAT) as archive:
                 for name in SNAPSHOT_ROOTS:
@@ -726,7 +775,7 @@ elif operation == 'pack':
         writer.sync()
     os.chmod(target, 0o600)
     size = target.stat().st_size
-    snapshot_members(target, trees, dict(entries))
+    snapshot_members(target, trees, entries)
     write_synced(staging / 'archive.json', {'bytes': size, 'sha256': h.hexdigest(), 'trees': trees})
     print(str(size))
 elif operation == 'share-open':
@@ -746,6 +795,8 @@ elif operation == 'share-manifest':
     staging, pending = staging_path(), publication_path(sys.argv[5])
     record = archive_record(staging)
     manifest = {'format': 4, 'createdAt': pending.name[len(PUBLISH_PREFIX):].split('-')[0], 'version': sys.argv[6], 'commit': sys.argv[7], 'sha256': {SNAPSHOT_ARCHIVE: record['sha256']}, 'bytes': {SNAPSHOT_ARCHIVE: record['bytes']}, 'trees': record['trees']}
+    if len(sys.argv) > 8:
+        manifest['publishGate'] = json.loads(sys.argv[8])
     write_synced(pending / 'manifest.pending', manifest)
     (pending / 'manifest.pending').rename(pending / 'manifest.json')
     sync_directory(pending)
@@ -1024,6 +1075,8 @@ elif operation in ['restore-preflight', 'restore']:
     print('BACKUP_RESTORED ' + source.name)
 else:
     fail('Unknown backup action')
+if pressure is not None:
+    pressure.save()
 `;
 
 export const portableBackupScript = Effect.gen(function* loadPortableBackup() {

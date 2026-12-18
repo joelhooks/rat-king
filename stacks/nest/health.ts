@@ -124,6 +124,9 @@ export const Facts = Schema.Struct({
         ...Run.fields,
         memoryPeak: Schema.NullOr(Count),
         precopyCapacity: Schema.optionalKey(Schema.Boolean),
+        publishPauses: Schema.optionalKey(Count),
+        publishTimedOut: Schema.optionalKey(Schema.Boolean),
+        publishWaitMs: Schema.optionalKey(Count),
         retentionRefused: Schema.optionalKey(Schema.Boolean),
         snapshotCapacity: Schema.optionalKey(Schema.Boolean),
         stopMs: Schema.NullOr(Count),
@@ -867,6 +870,24 @@ export const retentionRefusedFrom = (journal: string) => {
   );
 };
 
+export const publishReceiptFrom = (journal: string) => {
+  const gate =
+    /\bBACKUP_PUBLISH_GATE waitedMs=(?<ms>\d+) timedOut=(?<timeout>true|false)\b/u.exec(
+      journal
+    );
+
+  const publishWaitMs = count(gate?.groups?.ms);
+
+  return publishWaitMs === null
+    ? {}
+    : {
+        publishPauses: [...journal.matchAll(/\bBACKUP_PUBLISH_PAUSE step=/gu)]
+          .length,
+        publishTimedOut: gate?.groups?.timeout === "true",
+        publishWaitMs,
+      };
+};
+
 export const stopMsFrom = (journal: string) => {
   const values = [...journal.matchAll(/\bBACKUP_STOP_MS (?<ms>\d+)\b/gu)];
 
@@ -1135,6 +1156,7 @@ export const collectHealth = Effect.fn("Nest.health")(function* collectHealth(
         ...times,
         memoryPeak: count(props.get("MemoryPeak")),
         precopyCapacity: /\bBACKUP_PRECOPY_CAPACITY\b/u.test(journal),
+        ...publishReceiptFrom(journal),
         retentionRefused: retentionRefusedFrom(journal),
         snapshotCapacity: /\bBACKUP_SNAPSHOT_CAPACITY\b/u.test(journal),
         stopMs: stopMsFrom(journal),

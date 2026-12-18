@@ -31,12 +31,16 @@ Recovery covers the stopped window only. Any failure or interruption between the
 
 ## Publication
 
-Publication starts after both units are running.
+The mailbox waits for HTTP 200 from celld after recovery disarms. The fleet supplies the worker health URL. Without a URL the runner requests `http://127.0.0.1:18787/.well-known/celld/health`. It checks every 10 seconds for three continuous minutes of quiet. A failed health check, missing sample, changed cgroup, or growth in either service's `high`, `max`, `oom` or `oom_kill` counters restarts the window. So do rising shared-slice `max` or `oom` events where available. Five or more connection failures or timeouts in the last 20 seconds count as a spike. Celld batches failures, so we count `since_last`, not just journal lines.
 
-1. **Pack:** a streaming gzip level 1 tar (PAX) of `seaweedfs/` and `celld/` in staging. SHA-256 is computed over the compressed bytes as they are written. The writer fsyncs and drops cache every 8 MiB.
+After 30 minutes the runner warns and attempts publication anyway. Each poll saves its counters atomically in staging so the first pack read can detect changes since the last poll, even on timeout. `BACKUP_PUBLISH_GATE` and the mailbox manifest's `publishGate` record `waitedMs` and `timedOut`. The digest reports `publishWaitMs`, `publishTimedOut` and `publishPauses` when the invocation has a gate receipt. The separate cells target retains its health wait, one-minute settle and existing buffer sizes.
+
+During each mailbox archive pass, the reader checks pressure between chunks. A spike pauses reads for 10 seconds, logs `BACKUP_PUBLISH_PAUSE` and checks again. A missing probe gets one pause per outage per pass. Other probes still run. Sleep counts against that step's existing timeout. Each guarded subprocess raises its own OOM score adjustment to prefer losing the stream over killing a mail service, where permitted. Neither polling nor that preference guarantees protection against a sudden allocation.
+
+1. **Pack:** a streaming gzip level 1 tar (PAX) of `seaweedfs/` and `celld/` in staging. SHA-256 is computed over the compressed bytes as they are written. The mailbox writer fsyncs and drops cache every 2 MiB. Copies use 256 KiB chunks and a single stream.
 2. **Local `gzip -t`** of the archive.
 3. **Share open:** create the hidden `.mailbox-publish-<timestamp>-<hex>` directory.
-4. **Share copy:** copy with 32 MiB windows, hashing the bytes written, then compare with the local hash.
+4. **Share copy:** copy with 8 MiB mailbox windows, hashing the bytes written, then compare with the local hash.
 5. **Share manifest:** write and fsync a format-4 manifest, rename it into place and sync the directory.
 6. **Share commit:** rename the directory to its final dated name and sync the parent. The rename is the publication boundary. An occupied final name is refused.
 7. **Share verify:** read the published archive back over the share and compare its size and SHA-256 with the local archive.
@@ -45,7 +49,7 @@ Publication starts after both units are running.
 
 Every step that can touch the share runs as its own process under its own Effect timeout: 60 seconds for metadata steps, and 120 seconds plus one second per MiB for whole-archive passes. Interruption signals the child's process group and waits at most one second. A process stuck in uninterruptible CIFS I/O can outlive that wait, but the runner no longer waits for it.
 
-Pack allows 45 minutes plus one minute for each started GiB above 40 GiB, using the combined uncompressed bytes in the captured snapshot. `BACKUP_PACK_LIMIT` records those bytes and the limit in milliseconds. At 88.2 GiB this allows 94 minutes, above the observed 47–50 minute pack-to-publication runs. At 200 GiB it allows 205 minutes. Adding the 15-minute precopy, one-minute snapshot, five-minute health wait, one-minute settle and ten minutes reserved for metadata and unit control gives 237 minutes. These allowances fit inside the four-hour `TimeoutStartSec`; they do not guarantee completion. The four archive-pass limits are runaway guards, not cumulative budgets, and can individually exceed the unit timeout. The unit remains the outer cap. The backup worker uses `MemoryHigh=3G` and `MemoryMax=4G`.
+Pack allows 45 minutes plus one minute for each started GiB above 40 GiB, using the combined uncompressed bytes in the captured snapshot. `BACKUP_PACK_LIMIT` records those bytes and the limit in milliseconds. At 88.2 GiB this allows 94 minutes, above the observed 47–50 minute pack-to-publication runs. At 200 GiB it allows 205 minutes. The 30-minute mailbox gate precedes that budget. Both count toward the existing ten-hour `TimeoutStartSec` in [the backup service](backup-units.ts). The four archive-pass limits are runaway guards, not cumulative budgets, and can individually exceed the unit timeout. The unit remains the outer cap. The backup worker uses `MemoryHigh=3G` and `MemoryMax=4G`.
 
 A failure before the commit rename leaves only a hidden directory, which is never a restore candidate. A failure after the rename (a verification mismatch) leaves a dated directory with a manifest. Cleanup preserves it for operator inspection, and the job reports failure.
 

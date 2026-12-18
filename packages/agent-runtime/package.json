@@ -12,9 +12,9 @@
     "./hosted": "./src/hosted.ts"
   },
   "dependencies": {
-    "@earendil-works/chord": "1.0.2",
-    "@earendil-works/pi-ai": "1.0.2",
-    "@earendil-works/pi-durable": "1.0.2",
+    "@earendil-works/chord": "1.1.0",
+    "@earendil-works/pi-ai": "1.1.0",
+    "@earendil-works/pi-durable": "1.1.0",
     "@rat-king/envelope": "workspace:*",
     "@rat-king/lexicon": "workspace:*",
     "effect": "4.1.4",

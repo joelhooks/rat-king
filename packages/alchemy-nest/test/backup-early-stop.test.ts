@@ -15,6 +15,7 @@ import { localExec } from "../src/local-exec.ts";
 
 const fixture = String.raw`
 import contextlib, io, json, pathlib, subprocess, sys, tempfile, time
+target = sys.argv[7]
 script, completion, age, cross, cover, reserve = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4] == 'true', int(sys.argv[5]), int(sys.argv[6])
 started = 3000 * 1000000
 with tempfile.TemporaryDirectory() as tmp:
@@ -27,6 +28,8 @@ with tempfile.TemporaryDirectory() as tmp:
     def command(argv, **kwargs):
         calls.append(argv)
         assert argv[2] == 'show'
+        if '--property=ExecMainStartTimestampMonotonic' in argv:
+            assert argv[3] == f'rat-king-{target}-backup.service'
         text = str(started)+'\n' if '--property=ExecMainStartTimestampMonotonic' in argv else 'MemoryCurrent=0\nMemoryMax=8589934592\nMemoryPeak=0\n'
         return subprocess.CompletedProcess(argv, 0, text, '')
     subprocess.run = command
@@ -34,7 +37,7 @@ with tempfile.TemporaryDirectory() as tmp:
     valid = completion >= 0 and 0 <= age < 1200 and now + reserve <= cover
     readings = iter([(started + now*1000000)*1000, (started + ((completion+1200) if cross else now)*1000000)*1000])
     time.monotonic_ns = lambda: next(readings)
-    sys.argv = ['backup', 'arm', str(data), str(data/'unused-share'), str(staging)]
+    sys.argv = ['backup', 'arm', str(data), str(data/'unused-share'), str(staging), target]
     with contextlib.redirect_stdout(io.StringIO()):
         try: exec(script, {})
         except RuntimeError: assert not valid or cross
@@ -68,8 +71,9 @@ it.effect.prop(
       Schema.Literals([-1, 0, 5400, 6599, 6600, 6601])
     ),
     cross: Arbitrary.schema(Schema.Boolean),
+    target: Arbitrary.schema(Schema.Literals(["cells", "mailbox"])),
   },
-  ({ age, completion, cross }) =>
+  ({ age, completion, cross, target }) =>
     Effect.gen(function* earlyStopGuard() {
       const shell = yield* localExec;
 
@@ -83,6 +87,7 @@ it.effect.prop(
         String(cross),
         String(backupStopBudgetMs / 1000),
         String(Duration.toSeconds(stopRestartLimit)),
+        target,
       ]);
 
       expect(result.code).toBe(0);

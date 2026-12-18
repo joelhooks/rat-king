@@ -6,11 +6,12 @@ import {
   fauxProvider,
 } from "@earendil-works/pi-ai/providers/faux";
 import { createRegistry } from "@earendil-works/pi-durable";
-import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
+import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { cryptoOperation } from "@rat-king/envelope/webcrypto";
 import { DurableObject } from "cloudflare:workers";
 import {
   Cause,
+  Clock,
   Config,
   ConfigProvider,
   Effect,
@@ -175,20 +176,21 @@ export const makeHostedAgent = <Env extends HostedBindings>(
       sql: this.ctx.storage.sql,
       transaction: (operation) => this.ctx.storage.transaction(operation),
     });
-    private readonly runtime = this.open();
+    private runtime: Awaited<ReturnType<HostedAgent["open"]>> | undefined;
     private tail: Promise<void> = Promise.resolve();
+    private wakes = 0;
 
     private async open() {
-      const storage = await SqliteStorage.open(this.database);
       this.ctx.storage.sql.exec(
         "CREATE TABLE IF NOT EXISTS agent_loop (request_id TEXT PRIMARY KEY, value TEXT NOT NULL)"
       );
       this.ctx.storage.sql.exec(
         "CREATE TABLE IF NOT EXISTS agent_loop_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
       );
+      const storage = await openDurableObjectSqliteStorage(this.ctx.storage);
       const { env } = this;
 
-      return ManagedRuntime.make(
+      const runtime = ManagedRuntime.make(
         Layer.unwrap(
           Effect.gen(function* hostedHarness() {
             const access = yield* ModelAccess;
@@ -215,6 +217,15 @@ export const makeHostedAgent = <Env extends HostedBindings>(
           Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown(env)))
         )
       );
+
+      try {
+        await runtime.context();
+
+        return runtime;
+      } catch (error) {
+        await runtime.dispose();
+        throw error;
+      }
     }
 
     private readonly keys = Effect.gen({ self: this }, function* agentKeys() {
@@ -274,12 +285,24 @@ export const makeHostedAgent = <Env extends HostedBindings>(
 
     private readonly journal = journalSqlite(this.database);
 
+    override alarm(): Promise<void> {
+      this.tail = this.drain(this.tail);
+
+      return this.tail;
+    }
+
     private async drain(previous: Promise<void>): Promise<void> {
-      await previous;
+      await Promise.allSettled([previous]);
+
+      const generation = this.wakes;
+      const afterLeaseExpiryMs = 65_000;
+      await this.ctx.storage.setAlarm(
+        Effect.runSync(Clock.currentTimeMillis) + afterLeaseExpiryMs
+      );
 
       try {
-        const runtime = await this.runtime;
-        await runtime.runPromise(
+        this.runtime ??= await this.open();
+        await this.runtime.runPromise(
           Effect.gen({ self: this }, function* drain() {
             const keys = yield* this.keys;
 
@@ -324,6 +347,10 @@ export const makeHostedAgent = <Env extends HostedBindings>(
         this.ctx.storage.sql.exec(
           "INSERT INTO agent_loop_meta VALUES ('completed','1') ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT)"
         );
+
+        if (generation === this.wakes) {
+          await this.ctx.storage.deleteAlarm();
+        }
       } catch {
         this.ctx.storage.sql.exec(
           "INSERT INTO agent_loop_meta VALUES ('last_drain','failed') ON CONFLICT(key) DO UPDATE SET value='failed'"
@@ -332,10 +359,9 @@ export const makeHostedAgent = <Env extends HostedBindings>(
     }
 
     wake(): Promise<void> {
-      this.tail = this.drain(this.tail);
-      this.ctx.waitUntil(this.tail);
+      this.wakes += 1;
 
-      return Promise.resolve();
+      return this.ctx.storage.setAlarm(Effect.runSync(Clock.currentTimeMillis));
     }
 
     evidence() {

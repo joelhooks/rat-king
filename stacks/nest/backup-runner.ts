@@ -5,8 +5,10 @@ import { backupExec } from "./backup-exec.ts";
 import { BackupInput, runBackup } from "./backup.ts";
 
 export const program = Effect.gen(function* backupMain() {
+  const cells = process.argv[2] === "--cells";
+
   const [dataRoot, backupRoot, version, commit, home, healthUrl] =
-    process.argv.slice(2);
+    process.argv.slice(cells ? 3 : 2);
 
   const input = yield* Schema.decodeUnknownEffect(BackupInput)({
     backupRoot,
@@ -14,6 +16,7 @@ export const program = Effect.gen(function* backupMain() {
     dataRoot,
     healthUrl,
     home,
+    target: cells ? "cells" : "mailbox",
     version,
   });
 

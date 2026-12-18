@@ -93,6 +93,7 @@ const outputs = new Map([
     'BACKUP_PREFLIGHT_PASSED {"celld":{"bytes":2048},"seaweedfs":{"bytes":2048}}',
   ],
   ["stage", "/srv/example/.mailbox-backup-0123456789abcdef0123456789abcdef"],
+  ["publish-gate", "BACKUP_QUIET"],
   ["pack", "4096"],
   [
     "snapshot",
