@@ -12,7 +12,7 @@ const growthPolicy = {
 };
 
 export const fleetMemoryLimits = {
-  celld: "6G",
+  celld: "7G",
   seaweedfs: { memoryHigh: "8G", memoryMax: "9G" },
   slice: "15G",
 } as const;

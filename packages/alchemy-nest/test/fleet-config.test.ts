@@ -15,7 +15,7 @@ const node = {
 };
 
 it.effect.prop(
-  "the fleet floor follows the inventory cap, including fractional GiB",
+  "the fleet floor is the inventory celld cap plus the SeaweedFS high mark, including fractional GiB",
   {
     extra: Arbitrary.schema(
       Schema.Int.check(Schema.isBetween({ maximum: 2048, minimum: 1 }))
@@ -23,7 +23,7 @@ it.effect.prop(
   },
   ({ extra }) =>
     Effect.gen(function* fleetFloor() {
-      const host = { ...node, celldMemoryMax: `${6144 + extra}M` };
+      const host = { ...node, celldMemoryMax: `${7168 + extra}M` };
 
       const configure = (slice: string) =>
         configuration(host).pipe(
