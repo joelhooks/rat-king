@@ -36,7 +36,7 @@ const mailboxServices = (node: Node) =>
     const bucket = yield* ObjectStore.Bucket("store", {
       host: node,
       legacyRandomCredentials: true,
-      memoryMax: fleetMemoryLimits.seaweedfs,
+      ...fleetMemoryLimits.seaweedfs,
       name: "example-cells",
       slice: slice.sha256,
       volumeMax: 2048,
@@ -66,7 +66,7 @@ for (const privateView of [false, true]) {
   test.provider(
     privateView
       ? "opt-in inventory scopes the celld cgroup and its 5G limit"
-      : "default inventory preserves the existing 8G celld plan",
+      : "default inventory renders the 6G fleet celld plan",
     (scratch) =>
       Effect.gen(function* cgroupPlan() {
         const node = yield* Schema.decodeEffect(NodeSchema)(
@@ -90,7 +90,8 @@ for (const privateView of [false, true]) {
         expect(unit.includes("ProtectControlGroups=private\n")).toBe(
           privateView
         );
-        expect(unit).toContain(`MemoryMax=${privateView ? "5G" : "8G"}\n`);
+        expect(unit).toContain(`MemoryMax=${privateView ? "5G" : "6G"}\n`);
+        expect(unit).toContain("Slice=rat-king.slice\n");
         expect(unit).not.toContain("PrivateUsers=");
         expect(unit).not.toContain("PrivateNetwork=");
         expect(unit).not.toContain("MemoryHigh=");

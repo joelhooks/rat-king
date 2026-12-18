@@ -1,4 +1,4 @@
-import { Config, Effect, FileSystem, Schema } from "effect";
+import { Config, Data, Effect, FileSystem, Schema } from "effect";
 
 import type { Node } from "../../packages/alchemy-nest/src/inventory-schema.ts";
 import { fleetMemoryLimits } from "./stop-memory.ts";
@@ -10,6 +10,47 @@ export const stageName = Config.schema(
 
 export const celldMemoryMax = (node: Node): string =>
   node.celldMemoryMax ?? fleetMemoryLimits.celld;
+
+export class FleetMemoryBudgetRefused extends Data.TaggedError(
+  "FleetMemoryBudgetRefused"
+)<{ readonly message: string }> {}
+
+const memoryBytes = (limit: string) => {
+  const parts = /^(?<amount>[1-9]\d*(?:\.\d+)?)(?<unit>[KMGT]?)$/u.exec(
+    limit
+  )?.groups;
+
+  if (parts === undefined) {
+    return null;
+  }
+
+  const exponent = ["", "K", "M", "G", "T"].indexOf(parts.unit ?? "");
+  const bytes = Math.floor(Number(parts.amount) * 1024 ** exponent);
+
+  return Number.isSafeInteger(bytes) ? bytes : null;
+};
+
+const checkFleetMemory = (slice: string, celld: string) => {
+  const storage = fleetMemoryLimits.seaweedfs.memoryMax;
+  const available = memoryBytes(slice);
+  const node = memoryBytes(celld);
+  const store = memoryBytes(storage);
+
+  if (
+    available === null ||
+    node === null ||
+    store === null ||
+    available < node + store
+  ) {
+    return Effect.fail(
+      new FleetMemoryBudgetRefused({
+        message: `FleetMemoryBudgetRefused: RAT_KING_SLICE_MEMORY_MAX=${slice} must cover celld (${celld}) plus SeaweedFS (${storage}). Set an absolute byte or K/M/G/T limit that fits the guest before shipping.`,
+      })
+    );
+  }
+
+  return Effect.void;
+};
 
 export const workerIPv4 = (
   stage: "proof" | "pilot" | "fleet",
@@ -60,6 +101,13 @@ export const configuration = Effect.fn("Nest.configuration")(
       )
     );
 
+    const nodeMemoryMax =
+      stage === "fleet" ? celldMemoryMax(node) : (node.celldMemoryMax ?? "8G");
+
+    if (stage === "fleet") {
+      yield* checkFleetMemory(memoryMax, nodeMemoryMax);
+    }
+
     const fs = yield* FileSystem.FileSystem;
 
     return {
@@ -73,6 +121,7 @@ export const configuration = Effect.fn("Nest.configuration")(
       memoryMax,
       mode,
       model,
+      nodeMemoryMax,
       pilot,
       remoteAgent: mailboxOnly
         ? ""

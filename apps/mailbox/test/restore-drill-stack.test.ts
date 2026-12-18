@@ -6,7 +6,14 @@ import { deploy } from "alchemy/Deploy";
 import { layerNonInteractive } from "alchemy/Interaction";
 import * as Provider from "alchemy/Provider";
 import { InMemoryService, State } from "alchemy/State";
-import { ConfigProvider, Effect, FileSystem, Layer, Redacted } from "effect";
+import {
+  Cause,
+  ConfigProvider,
+  Effect,
+  FileSystem,
+  Layer,
+  Redacted,
+} from "effect";
 import { expect } from "vitest";
 
 import { RuntimeFiles } from "../../../packages/alchemy-nest/src/agent-runtime-files.ts";
@@ -138,7 +145,7 @@ it.effect(
 
       const stack = nestStack(undefined, payload, { providers, state });
 
-      const run = (enabled: boolean) =>
+      const run = (enabled: boolean, sliceMax?: string) =>
         deploy({ stack, stage: "fixture" }).pipe(
           Effect.provideService(
             ConfigProvider.ConfigProvider,
@@ -152,6 +159,7 @@ it.effect(
                 ? JSON.stringify(weekly)
                 : undefined,
               RAT_KING_SERVICE_DID: did,
+              RAT_KING_SLICE_MEMORY_MAX: sliceMax,
               RAT_KING_STAGE: "fleet",
             })
           ),
@@ -160,7 +168,17 @@ it.effect(
           Effect.orDie
         );
 
-      yield* run(false);
+      const refused = yield* run(false, "11G").pipe(
+        Effect.sandbox,
+        Effect.flip
+      );
+
+      expect(Cause.pretty(refused)).toContain(
+        "FleetMemoryBudgetRefused: RAT_KING_SLICE_MEMORY_MAX=11G"
+      );
+      expect(yield* host.calls()).toHaveLength(0);
+
+      yield* run(false, "15G");
 
       const unitText = (name: string) =>
         host.shell
@@ -171,25 +189,15 @@ it.effect(
 
       const slice = yield* unitText("rat-king.slice");
 
-      expect(weed).not.toContain("MemoryHigh=");
+      const backup = yield* unitText("rat-king-mailbox-backup.service");
 
-      expect(weed).toContain("MemoryMax=7680M\n");
+      expect(weed).toContain("Slice=rat-king.slice\n");
+      expect(backup).toContain("Slice=rat-king.slice\n");
 
-      expect(slice).toContain("MemoryMax=11G\n");
-
-      const weedMiB = Number(
-        /^MemoryMax=(?<mib>\d+)M$/mu.exec(weed)?.groups?.mib
-      );
-
-      const sliceGiB = Number(
-        /^MemoryMax=(?<gib>\d+)G$/mu.exec(slice)?.groups?.gib
-      );
-
-      const liveCelldGiB = 6;
-
-      const excessMiB = weedMiB + (liveCelldGiB - sliceGiB) * 1024;
-
-      expect(excessMiB).toBe(2560);
+      expect(weed).toContain("MemoryHigh=8G\n");
+      expect(weed).toContain("MemoryMax=9G\n");
+      expect(backup).toContain("MemoryMax=4G\n");
+      expect(slice).toContain("MemoryMax=15G\n");
 
       expect(
         yield* host.shell.stat(`${unitDirectory}/${service}`)
@@ -200,6 +208,7 @@ it.effect(
       ).toBeUndefined();
 
       yield* run(true);
+      expect(yield* unitText("rat-king-seaweedfs.service")).toBe(weed);
 
       const timerState = yield* readUnit(
         host.shell,

@@ -12,9 +12,9 @@ const growthPolicy = {
 };
 
 export const fleetMemoryLimits = {
-  celld: "8G",
-  seaweedfs: "7680M",
-  slice: "11G",
+  celld: "6G",
+  seaweedfs: { memoryHigh: "8G", memoryMax: "9G" },
+  slice: "15G",
 } as const;
 
 const Bytes = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
