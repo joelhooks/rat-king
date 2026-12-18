@@ -19,6 +19,7 @@ import { createActor, createMachine } from "xstate";
 
 import { astraTurn } from "./astra.ts";
 import { failureMessage } from "./diagnostics.ts";
+import { messagesListener } from "./messages.ts";
 import {
   ASTRA,
   MODEL,
@@ -89,13 +90,22 @@ class Session {
   readonly cwd: string;
   readonly executable: string;
   readonly gateway: SdkGateway & { readonly configDirectory: string };
+  readonly transport:
+    | {
+        readonly baseUrl: string;
+        readonly token: string;
+        readonly revoke: () => boolean;
+      }
+    | undefined;
 
   constructor(
     request: ChatRequest,
     cwd: string,
     executable: string,
-    gateway: SdkGateway & { readonly configDirectory: string }
+    gateway: SdkGateway & { readonly configDirectory: string },
+    transport: Session["transport"]
   ) {
+    this.transport = transport;
     this.request = request;
     this.cwd = cwd;
     this.executable = executable;
@@ -103,6 +113,7 @@ class Session {
   }
 
   close() {
+    this.transport?.revoke();
     this.state.send({ type: "CLOSE" });
     clearTimeout(this.timeout);
     this.promptStream.fail(new Error("Sidecar closed"));
@@ -160,7 +171,10 @@ class Session {
           }),
         cwd: this.cwd,
         env: {
-          ANTHROPIC_BASE_URL: this.gateway.baseUrl,
+          ...(this.transport
+            ? { RAT_KING_SESSION_BEARER: this.transport.token }
+            : undefined),
+          ANTHROPIC_BASE_URL: this.transport?.baseUrl ?? this.gateway.baseUrl,
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
           CLAUDE_CONFIG_DIR: this.gateway.configDirectory,
           DISABLE_AUTOUPDATER: "1",
@@ -177,7 +191,9 @@ class Session {
         persistSession: false,
         settingSources: [],
         settings: {
-          apiKeyHelper: `/bin/cat ${shellQuote(this.gateway.apiKeyFile)}`,
+          apiKeyHelper: this.transport
+            ? "/usr/bin/printenv RAT_KING_SESSION_BEARER"
+            : `/bin/cat ${shellQuote(this.gateway.apiKeyFile)}`,
           autoMemoryEnabled: false,
           availableModels: [this.request.model],
           claudeMdExcludes: ["**"],
@@ -370,6 +386,11 @@ export const sdkLayer = (executable: string, gateway: SdkGateway) =>
     Effect.gen(function* makeDriver() {
       const sessions = new Set<Session>();
 
+      const issue =
+        gateway.sealed === true
+          ? yield* messagesListener(gateway.baseUrl, gateway.apiKeyFile)
+          : undefined;
+
       const temporaryRoot = gateway.temporaryRoot ?? tmpdir();
       yield* Effect.tryPromise({
         catch: () =>
@@ -457,10 +478,16 @@ export const sdkLayer = (executable: string, gateway: SdkGateway) =>
               );
             }
 
-            const session = new Session(request, cwd, executable, {
-              ...gateway,
-              configDirectory,
-            });
+            const session = new Session(
+              request,
+              cwd,
+              executable,
+              {
+                ...gateway,
+                configDirectory,
+              },
+              issue?.(request.model)
+            );
 
             sessions.add(session);
             session.state.subscribe({
@@ -469,7 +496,12 @@ export const sdkLayer = (executable: string, gateway: SdkGateway) =>
               },
             });
 
-            return await session.start();
+            try {
+              return await session.start();
+            } catch (error) {
+              session.close();
+              throw error;
+            }
           },
         });
       });
