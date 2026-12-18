@@ -13,18 +13,25 @@ const units: readonly string[] = ["", "K", "M", "G", "T"];
 const gib = 1024 ** 3;
 
 const memoryBytes = (limit: string) => {
-  const parts = /^(?<amount>[1-9]\d*(?:\.\d+)?)(?<unit>[KMGT]?)$/u.exec(
-    limit
-  )?.groups;
+  const parts =
+    /^(?<whole>0|[1-9]\d*)(?:\.(?<fraction>\d+))?(?<unit>[KMGT]?)$/u.exec(
+      limit
+    )?.groups;
 
   if (parts === undefined) {
     return null;
   }
 
-  const exponent = units.indexOf(parts.unit ?? "");
-  const bytes = Math.floor(Number(parts.amount) * 1024 ** exponent);
+  const fraction = parts.fraction ?? "";
+  const exponent = BigInt(units.indexOf(parts.unit ?? ""));
 
-  return Number.isSafeInteger(bytes) ? bytes : null;
+  const bytes =
+    (BigInt(`${parts.whole ?? ""}${fraction}`) * 1024n ** exponent) /
+    10n ** BigInt(fraction.length);
+
+  return bytes > 0n && bytes <= BigInt(Number.MAX_SAFE_INTEGER)
+    ? Number(bytes)
+    : null;
 };
 
 const memoryLimit = (bytes: number) => {
