@@ -15,9 +15,40 @@ const node = {
 };
 
 it.effect.prop(
+  "the fleet floor follows the inventory cap, including fractional GiB",
+  {
+    extra: Arbitrary.schema(
+      Schema.Int.check(Schema.isBetween({ maximum: 2048, minimum: 1 }))
+    ),
+  },
+  ({ extra }) =>
+    Effect.gen(function* fleetFloor() {
+      const host = { ...node, celldMemoryMax: `${6144 + extra}M` };
+
+      const configure = (slice: string) =>
+        configuration(host).pipe(
+          Effect.provide(
+            ConfigProvider.layer(
+              ConfigProvider.fromUnknown({
+                RAT_KING_SLICE_MEMORY_MAX: slice,
+                RAT_KING_STAGE: "fleet",
+              })
+            )
+          )
+        );
+
+      const error = yield* configure("15G").pipe(Effect.flip);
+
+      expect(error._tag).toBe("FleetMemoryBudgetRefused");
+      const exact = `${15_360 + extra}M`;
+      expect((yield* configure(exact)).memoryMax).toBe(exact);
+    }).pipe(Effect.provide(NodeServices.layer))
+);
+
+it.effect.prop(
   "fleet refuses runtime/sidecar overrides, honours an explicit cap and projects its fixed mailbox host contract",
   {
-    memory: Arbitrary.schema(Schema.Literals(["8G", "1536M", "5632M"])),
+    memory: Arbitrary.schema(Schema.Literals(["15G", "15360M", "15.5G"])),
     mode: Arbitrary.schema(Schema.Literals(["faux", "gateway"])),
     sidecar: Arbitrary.schema(Schema.Boolean),
   },

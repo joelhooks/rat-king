@@ -25,7 +25,7 @@ import {
 import { backupTimer, backupUnit } from "./backup-units.ts";
 import { fleetCelldBinary } from "./celld-build.ts";
 import { mailboxCliEnvironment } from "./cli-environment.ts";
-import { celldMemoryMax, configuration, stageName } from "./config.ts";
+import { configuration, stageName } from "./config.ts";
 import { fleetStoreCredentials } from "./credentials.ts";
 import {
   dataSizesTimer,
@@ -146,6 +146,7 @@ export const nestStack = (
         mode,
         model,
         mailboxOnly,
+        nodeMemoryMax,
         remoteAgent,
         secretName,
         sidecar,
@@ -270,7 +271,7 @@ export const nestStack = (
         binary: fleetCelldBinary(node.home),
         bucket,
         host: node,
-        memoryMax: celldMemoryMax(node),
+        memoryMax: nodeMemoryMax,
         prepared: staged,
         purgeOnDelete: !recoverState,
         tuning: { CELLD_LTX_LOCAL_L0_KEEP: "32" },

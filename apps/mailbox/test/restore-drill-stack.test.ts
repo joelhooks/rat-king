@@ -6,7 +6,14 @@ import { deploy } from "alchemy/Deploy";
 import { layerNonInteractive } from "alchemy/Interaction";
 import * as Provider from "alchemy/Provider";
 import { InMemoryService, State } from "alchemy/State";
-import { ConfigProvider, Effect, FileSystem, Layer, Redacted } from "effect";
+import {
+  Cause,
+  ConfigProvider,
+  Effect,
+  FileSystem,
+  Layer,
+  Redacted,
+} from "effect";
 import { expect } from "vitest";
 
 import { RuntimeFiles } from "../../../packages/alchemy-nest/src/agent-runtime-files.ts";
@@ -91,7 +98,6 @@ it.effect(
           ips: ["192.0.2.1"],
           nodes: {
             example: {
-              celldMemoryMax: "6G",
               dataRoot: "/srv/example/data",
               home,
               ssh: "example.invalid",
@@ -162,7 +168,17 @@ it.effect(
           Effect.orDie
         );
 
-      yield* run(false);
+      const refused = yield* run(false, "11G").pipe(
+        Effect.sandbox,
+        Effect.flip
+      );
+
+      expect(Cause.pretty(refused)).toContain(
+        "FleetMemoryBudgetRefused: RAT_KING_SLICE_MEMORY_MAX=11G"
+      );
+      expect(yield* host.calls()).toHaveLength(0);
+
+      yield* run(false, "15G");
 
       const unitText = (name: string) =>
         host.shell
@@ -191,9 +207,7 @@ it.effect(
         yield* host.shell.stat(`${unitDirectory}/${timer}`)
       ).toBeUndefined();
 
-      yield* run(true, "8G");
-
-      expect(yield* unitText("rat-king.slice")).toContain("MemoryMax=8G\n");
+      yield* run(true);
       expect(yield* unitText("rat-king-seaweedfs.service")).toBe(weed);
 
       const timerState = yield* readUnit(

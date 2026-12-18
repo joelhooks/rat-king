@@ -122,7 +122,7 @@ const stage = (root: string): StageConfigValue => ({
     RAT_KING_OPERATOR_DIDS: ["did:web:operator.example.invalid"],
     RAT_KING_OPERATOR_IDENTITY: "fixture",
     RAT_KING_SERVICE_DID: "did:web:mail.example.invalid",
-    RAT_KING_SLICE_MEMORY_MAX: "256M",
+    RAT_KING_SLICE_MEMORY_MAX: "15G",
     RAT_KING_STAGE: "fleet",
     RAT_KING_START_APPROVED: true,
     RAT_KING_STATE_DIR: root,
