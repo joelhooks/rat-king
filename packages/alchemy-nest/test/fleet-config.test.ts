@@ -46,6 +46,55 @@ it.effect.prop(
 );
 
 it.effect.prop(
+  "fleet celld starts reclaim 1G below its hard cap, for the 7G default and any inventory override, and refuses an override with no room",
+  {
+    gib: Arbitrary.schema(
+      Schema.Int.check(Schema.isBetween({ maximum: 64, minimum: 2 }))
+    ),
+    half: Arbitrary.schema(Schema.Boolean),
+    tight: Arbitrary.schema(Schema.Literals(["1G", "1024M", "512M"])),
+  },
+  ({ gib, half, tight }) =>
+    Effect.gen(function* celldReclaim() {
+      const configure = (host: typeof node & { celldMemoryMax?: string }) =>
+        configuration(host).pipe(
+          Effect.provide(
+            ConfigProvider.layer(
+              ConfigProvider.fromUnknown({
+                RAT_KING_SLICE_MEMORY_MAX: "100G",
+                RAT_KING_STAGE: "fleet",
+              })
+            )
+          )
+        );
+
+      const fallback = yield* configure(node);
+      expect([fallback.nodeMemoryHigh, fallback.nodeMemoryMax]).toEqual([
+        "6G",
+        "7G",
+      ]);
+      expect(
+        (yield* configure({ ...node, celldMemoryMax: "7G" })).nodeMemoryHigh
+      ).toBe(fallback.nodeMemoryHigh);
+
+      const cap = half ? `${gib}.5G` : `${gib}G`;
+      const overridden = yield* configure({ ...node, celldMemoryMax: cap });
+      expect(overridden.nodeMemoryMax).toBe(cap);
+      expect(overridden.nodeMemoryHigh).toBe(
+        half ? `${(gib - 1) * 1024 + 512}M` : `${gib - 1}G`
+      );
+
+      const refused = yield* configure({
+        ...node,
+        celldMemoryMax: tight,
+      }).pipe(Effect.flip);
+
+      expect(refused._tag).toBe("FleetMemoryBudgetRefused");
+      expect(refused.message).toContain(`celldMemoryMax=${tight}`);
+    }).pipe(Effect.provide(NodeServices.layer))
+);
+
+it.effect.prop(
   "fleet refuses runtime/sidecar overrides, honours an explicit cap and projects its fixed mailbox host contract",
   {
     memory: Arbitrary.schema(Schema.Literals(["15G", "15360M", "15.5G"])),

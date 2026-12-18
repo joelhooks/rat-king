@@ -1,6 +1,6 @@
 // Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
 
-exports[`default inventory renders the 7G fleet celld plan 1`] = `
+exports[`default inventory renders the 7G fleet celld plan with reclaim from 6G 1`] = `
 "[Unit]
 Description=Rat King cell node
 Requires=rat-king-seaweedfs.service
@@ -18,6 +18,7 @@ Environment=CELLD_SHUTDOWN_TOTAL_MS=8000
 Environment=CELLD_TTL_MS=30000
 Environment="CELLD_TEST_DATA_DIR=/srv/example/mailbox/celld"
 Slice=rat-king.slice
+MemoryHigh=6G
 MemoryMax=7G
 MemorySwapMax=0
 CPUQuota=200%
@@ -33,7 +34,7 @@ WantedBy=default.target
 "
 `;
 
-exports[`opt-in inventory scopes the celld cgroup and its 5G limit 1`] = `
+exports[`opt-in inventory scopes the celld cgroup and its 5G limit with reclaim from 4G 1`] = `
 "[Unit]
 Description=Rat King cell node
 Requires=rat-king-seaweedfs.service
@@ -52,6 +53,7 @@ Environment=CELLD_TTL_MS=30000
 Environment="CELLD_TEST_DATA_DIR=/srv/example/mailbox/celld"
 Slice=rat-king.slice
 ProtectControlGroups=private
+MemoryHigh=4G
 MemoryMax=5G
 MemorySwapMax=0
 CPUQuota=200%

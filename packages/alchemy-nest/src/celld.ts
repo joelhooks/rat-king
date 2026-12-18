@@ -84,6 +84,7 @@ export const Node = (id: string, props: CelldProps) =>
 
     const declaration = instanceNodeUnit(host, layout, {
       cpuQuota: props.cpuQuota,
+      memoryHigh: props.memoryHigh,
       memoryMax: props.memoryMax,
       oomPolicy: props.oomPolicy,
       restartGate: bucket.restartGate !== undefined,

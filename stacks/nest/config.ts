@@ -8,12 +8,9 @@ export const stageName = Config.schema(
   "RAT_KING_STAGE"
 ).pipe(Config.withDefault("proof"));
 
-export const celldMemoryMax = (node: Node): string =>
-  node.celldMemoryMax ?? fleetMemoryLimits.celld;
+const units: readonly string[] = ["", "K", "M", "G", "T"];
 
-export class FleetMemoryBudgetRefused extends Data.TaggedError(
-  "FleetMemoryBudgetRefused"
-)<{ readonly message: string }> {}
+const gib = 1024 ** 3;
 
 const memoryBytes = (limit: string) => {
   const parts = /^(?<amount>[1-9]\d*(?:\.\d+)?)(?<unit>[KMGT]?)$/u.exec(
@@ -24,17 +21,55 @@ const memoryBytes = (limit: string) => {
     return null;
   }
 
-  const exponent = ["", "K", "M", "G", "T"].indexOf(parts.unit ?? "");
+  const exponent = units.indexOf(parts.unit ?? "");
   const bytes = Math.floor(Number(parts.amount) * 1024 ** exponent);
 
   return Number.isSafeInteger(bytes) ? bytes : null;
 };
 
-const checkFleetMemory = (slice: string, celld: string) => {
+const memoryLimit = (bytes: number) => {
+  const exponent = units.findLastIndex(
+    (_, index) => bytes % 1024 ** index === 0
+  );
+
+  return `${bytes / 1024 ** exponent}${units[exponent] ?? ""}`;
+};
+
+export interface CelldMemoryLimits {
+  readonly memoryHigh: string | undefined;
+  readonly memoryMax: string;
+}
+
+export const celldMemoryLimits = (node: Node): CelldMemoryLimits => {
+  if (node.celldMemoryMax === undefined) {
+    return fleetMemoryLimits.celld;
+  }
+
+  const max = memoryBytes(node.celldMemoryMax);
+
+  return {
+    memoryHigh: max === null || max <= gib ? undefined : memoryLimit(max - gib),
+    memoryMax: node.celldMemoryMax,
+  };
+};
+
+export class FleetMemoryBudgetRefused extends Data.TaggedError(
+  "FleetMemoryBudgetRefused"
+)<{ readonly message: string }> {}
+
+const checkFleetMemory = (slice: string, celld: CelldMemoryLimits) => {
   const storage = fleetMemoryLimits.seaweedfs.memoryHigh;
   const available = memoryBytes(slice);
-  const node = memoryBytes(celld);
+  const node = memoryBytes(celld.memoryMax);
   const store = memoryBytes(storage);
+
+  if (celld.memoryHigh === undefined) {
+    return Effect.fail(
+      new FleetMemoryBudgetRefused({
+        message: `FleetMemoryBudgetRefused: inventory celldMemoryMax=${celld.memoryMax} leaves no room for celld MemoryHigh 1G below it. Raise or remove the inventory celldMemoryMax before shipping.`,
+      })
+    );
+  }
 
   if (
     available === null ||
@@ -44,7 +79,7 @@ const checkFleetMemory = (slice: string, celld: string) => {
   ) {
     return Effect.fail(
       new FleetMemoryBudgetRefused({
-        message: `FleetMemoryBudgetRefused: RAT_KING_SLICE_MEMORY_MAX=${slice} must cover celld MemoryMax (${celld}) plus SeaweedFS MemoryHigh (${storage}). Set an absolute byte or K/M/G/T limit that fits the guest before shipping.`,
+        message: `FleetMemoryBudgetRefused: RAT_KING_SLICE_MEMORY_MAX=${slice} must cover celld MemoryMax (${celld.memoryMax}) plus SeaweedFS MemoryHigh (${storage}). Set an absolute byte or K/M/G/T limit that fits the guest before shipping.`,
       })
     );
   }
@@ -101,11 +136,13 @@ export const configuration = Effect.fn("Nest.configuration")(
       )
     );
 
-    const nodeMemoryMax =
-      stage === "fleet" ? celldMemoryMax(node) : (node.celldMemoryMax ?? "8G");
+    const nodeMemory: CelldMemoryLimits =
+      stage === "fleet"
+        ? celldMemoryLimits(node)
+        : { memoryHigh: undefined, memoryMax: node.celldMemoryMax ?? "8G" };
 
     if (stage === "fleet") {
-      yield* checkFleetMemory(memoryMax, nodeMemoryMax);
+      yield* checkFleetMemory(memoryMax, nodeMemory);
     }
 
     const fs = yield* FileSystem.FileSystem;
@@ -121,7 +158,8 @@ export const configuration = Effect.fn("Nest.configuration")(
       memoryMax,
       mode,
       model,
-      nodeMemoryMax,
+      nodeMemoryHigh: nodeMemory.memoryHigh,
+      nodeMemoryMax: nodeMemory.memoryMax,
       pilot,
       remoteAgent: mailboxOnly
         ? ""

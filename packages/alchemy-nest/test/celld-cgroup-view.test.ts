@@ -2,7 +2,7 @@ import { it } from "@effect/vitest";
 import { Arbitrary, Schema } from "effect";
 import { expect } from "vitest";
 
-import { celldMemoryMax } from "../../../stacks/nest/config.ts";
+import { celldMemoryLimits } from "../../../stacks/nest/config.ts";
 import { renderUnits } from "../src/instance-units.ts";
 import { NodeSchema } from "../src/inventory-schema.ts";
 
@@ -26,7 +26,7 @@ it.prop(
       privateCgroupView,
     });
 
-    const limits = { celld: { memoryMax: celldMemoryMax(configured) } };
+    const limits = { celld: celldMemoryLimits(configured) };
     const baseline = renderUnits(host, {}, limits);
     const actual = renderUnits(configured, {}, limits);
 

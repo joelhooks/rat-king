@@ -13,6 +13,7 @@ import {
   FileSystem,
   Layer,
   Redacted,
+  Schema,
 } from "effect";
 import { expect } from "vitest";
 
@@ -26,6 +27,8 @@ import { SecretSource } from "../../../packages/alchemy-nest/src/secret-source.t
 import {
   readUnit,
   reconcileUnit,
+  renderUnit,
+  UnitSchema,
 } from "../../../packages/alchemy-nest/src/systemd.ts";
 import { renderProviders } from "../../../packages/alchemy-nest/test/instance-render.ts";
 import { mailboxManifest } from "../../../stacks/nest/prepared-manifest.ts";
@@ -141,7 +144,8 @@ it.effect(
         })
       );
 
-      const state = Layer.succeed(State, InMemoryService({}));
+      const saved: Parameters<typeof InMemoryService>[0] = {};
+      const state = Layer.succeed(State, InMemoryService(saved));
 
       const stack = nestStack(undefined, payload, { providers, state });
 
@@ -196,6 +200,15 @@ it.effect(
 
       expect(weed).toContain("CPUQuota=300%\n");
       expect(slice).toContain("CPUQuota=500%\n");
+
+      const celld = Object.values(saved)
+        .flatMap((stages) => Object.values(stages))
+        .flatMap((resources) => Object.entries(resources))
+        .find(([fqn]) => fqn.endsWith("celld/node"))?.[1].props;
+
+      expect(
+        renderUnit(yield* Schema.decodeUnknownEffect(UnitSchema)(celld))
+      ).toContain("MemoryHigh=6G\nMemoryMax=7G\n");
       expect(weed).toContain("MemoryHigh=8G\n");
       expect(weed).toContain("MemoryMax=9G\n");
       expect(backup).toContain("MemoryMax=4G\n");

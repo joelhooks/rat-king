@@ -47,6 +47,7 @@ export const instanceNodeUnit = (
     environment: `${layout.configuration}/celld.env`,
     host,
     layout,
+    memoryHigh: limits.memoryHigh,
     memoryMax: limits.memoryMax,
     oomPolicy: limits.oomPolicy,
     restartGate:
