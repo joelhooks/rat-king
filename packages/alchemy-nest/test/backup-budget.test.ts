@@ -54,6 +54,12 @@ it.effect.prop(
       );
 
       expect(config.nodeMemoryMax).toBe(stage === "fleet" ? "6G" : "8G");
+      expect(config.storageCpuQuota).toBe(
+        stage === "fleet" ? "300%" : undefined
+      );
+      expect(config.cpuQuota).toBe(
+        { fleet: "500%", pilot: "150%", proof: "300%" }[stage]
+      );
       expect(
         renderUnit(sliceUnit(node.home, config.memoryMax, config.cpuQuota))
       ).toContain(

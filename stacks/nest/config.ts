@@ -111,7 +111,7 @@ export const configuration = Effect.fn("Nest.configuration")(
     const fs = yield* FileSystem.FileSystem;
 
     return {
-      cpuQuota: { fleet: "200%", pilot: "150%", proof: "300%" }[stage],
+      cpuQuota: { fleet: "500%", pilot: "150%", proof: "300%" }[stage],
       gatewayUrl:
         mode === "gateway"
           ? yield* Config.String("MODEL_GATEWAY_BASE_URL")
@@ -136,6 +136,7 @@ export const configuration = Effect.fn("Nest.configuration")(
             yield* Config.String("RAT_KING_SIDECAR_OUTPUT")
           )
         : "",
+      storageCpuQuota: stage === "fleet" ? "300%" : undefined,
       workerIPv4: workerIPv4(stage, node),
       workerUrl: workerUrl(stage, node),
     };
