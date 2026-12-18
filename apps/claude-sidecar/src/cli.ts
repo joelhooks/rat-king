@@ -31,37 +31,83 @@ const program = Effect.gen(function* launcher() {
     "RAT_KING_MODEL_GATEWAY_ENDPOINT_FILE"
   );
 
-  const keyFile = yield* Config.String("RAT_KING_MODEL_GATEWAY_KEY_FILE");
+  const sealed = process.argv.includes("--sealed");
 
-  const credentialDirectory = yield* Effect.acquireRelease(
-    Effect.tryPromise({
-      catch: () =>
-        new SidecarFailure({ reason: "Cannot create private key snapshot" }),
-      try: async () => await mkdtemp(path.join(tmpdir(), "rat-king-key-")),
-    }),
-    (directory) =>
-      Effect.promise(async () => {
-        await rm(directory, { force: true, recursive: true });
-      })
-  );
+  const directoryPath = sealed
+    ? yield* Config.String("CREDENTIALS_DIRECTORY")
+    : "";
+
+  const credentialId = sealed
+    ? yield* Config.schema(
+        Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9-]{0,62}$/u)),
+        "RAT_KING_SIDECAR_CREDENTIAL_ID"
+      )
+    : "";
+
+  const keyFile = sealed
+    ? path.join(directoryPath, credentialId)
+    : yield* Config.String("RAT_KING_MODEL_GATEWAY_KEY_FILE");
 
   const gateway = yield* Effect.tryPromise({
     catch: () => new SidecarFailure({ reason: "Invalid model gateway files" }),
     try: async () => {
-      const endpoint = await readFile(endpointFile, "utf-8");
+      const baseUrl = gatewayUrl(await readFile(endpointFile, "utf-8"));
+
+      if (
+        sealed &&
+        (!path.isAbsolute(directoryPath) ||
+          !baseUrl.startsWith("https://") ||
+          new URL(baseUrl).pathname !== "/")
+      ) {
+        throw new SidecarFailure({ reason: "Invalid sealed gateway" });
+      }
 
       const key = await readPrivateFile(keyFile).catch((error: unknown) => {
         logCredentialRefusal(error, keyFile);
         throw new SidecarFailure({ reason: "Gateway credential refused" });
       });
 
-      const baseUrl = gatewayUrl(endpoint);
-      const apiKeyFile = path.join(credentialDirectory, "key");
-      await writeFile(apiKeyFile, key, { flag: "wx", mode: 0o600 });
+      if (sealed && !/^[!-~]+$/u.test(key)) {
+        throw new SidecarFailure({ reason: "Gateway credential refused" });
+      }
 
-      return { apiKeyFile, baseUrl };
+      return { baseUrl, key: sealed ? "" : key };
     },
   });
+
+  const apiKeyFile = sealed
+    ? keyFile
+    : yield* Effect.acquireRelease(
+        Effect.tryPromise({
+          catch: () =>
+            new SidecarFailure({
+              reason: "Cannot create private key snapshot",
+            }),
+          try: async () => await mkdtemp(path.join(tmpdir(), "rat-king-key-")),
+        }),
+        (directory) =>
+          Effect.promise(async () => {
+            await rm(directory, { force: true, recursive: true });
+          })
+      ).pipe(
+        Effect.flatMap((directory) =>
+          Effect.tryPromise({
+            catch: () =>
+              new SidecarFailure({
+                reason: "Cannot write private key snapshot",
+              }),
+            try: async () => {
+              const snapshot = path.join(directory, "key");
+              await writeFile(snapshot, gateway.key, {
+                flag: "wx",
+                mode: 0o600,
+              });
+
+              return snapshot;
+            },
+          })
+        )
+      );
 
   const configuredPort = yield* Config.Int("RAT_KING_SIDECAR_PORT").pipe(
     Config.withDefault(0)
@@ -78,7 +124,7 @@ const program = Effect.gen(function* launcher() {
   const server = yield* serve(
     token,
     executable,
-    { ...gateway, temporaryRoot },
+    { apiKeyFile, baseUrl: gateway.baseUrl, sealed, temporaryRoot },
     port
   );
 

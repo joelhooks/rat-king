@@ -11,7 +11,6 @@ import { Effect, ManagedRuntime, Schema } from "effect";
 import { logHttpFailure } from "./diagnostics.ts";
 import {
   ChatRequest,
-  MODEL,
   ModelDriver,
   requireModel,
   SidecarFailure,
@@ -142,7 +141,7 @@ export const serve = (
         const common = {
           created: Math.floor(Date.now() / 1000),
           id,
-          model: MODEL,
+          model: chat.model,
           object: "chat.completion.chunk",
         };
 
@@ -193,8 +192,10 @@ export const serve = (
     );
 
     const port = yield* Effect.callback<number, SidecarFailure>((resume) => {
-      server.once("error", (cause) => {
-        resume(Effect.fail(new SidecarFailure({ reason: String(cause) })));
+      server.once("error", () => {
+        resume(
+          Effect.fail(new SidecarFailure({ reason: "Sidecar listener failed" }))
+        );
       });
       server.listen(configuredPort, "127.0.0.1", () => {
         const address = server.address();

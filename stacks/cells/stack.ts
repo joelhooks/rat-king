@@ -1,6 +1,7 @@
 import * as Output from "alchemy/Output";
 import { Effect, Path } from "effect";
 
+import { sidecarUnit } from "../../packages/alchemy-nest/src/agent-runtime-files.ts";
 import { Celld } from "../../packages/alchemy-nest/src/celld.ts";
 import type { Node } from "../../packages/alchemy-nest/src/inventory-schema.ts";
 import { ObjectStore } from "../../packages/alchemy-nest/src/object-store.ts";
@@ -21,6 +22,10 @@ export const cellsStack = Effect.fn("Cells.stack")(function* cellsStack(input: {
   readonly backupRoot: string;
   readonly commit: string;
   readonly version: string;
+  readonly sealedSidecar?: {
+    readonly credentialId: string;
+    readonly revision: string;
+  };
 }) {
   const { host, credentials, commit, version } = input;
   const path = yield* Path.Path;
@@ -92,6 +97,17 @@ export const cellsStack = Effect.fn("Cells.stack")(function* cellsStack(input: {
     }),
     restartOn: [service.sha256],
   });
+
+  if (input.sealedSidecar !== undefined) {
+    yield* SystemdUnit("claude-sidecar", {
+      ...sidecarUnit(
+        host.home,
+        input.sealedSidecar.revision,
+        input.sealedSidecar
+      ),
+      restartOn: [slice.sha256, input.sealedSidecar.revision],
+    });
+  }
 
   return node;
 });

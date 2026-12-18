@@ -17,8 +17,10 @@ import {
 } from "pi-claude-bridge/src/prompt-stream.ts";
 import { createActor, createMachine } from "xstate";
 
+import { astraTurn } from "./astra.ts";
 import { failureMessage } from "./diagnostics.ts";
 import {
+  ASTRA,
   MODEL,
   ModelDriver,
   requireModel,
@@ -46,6 +48,7 @@ const lifecycle = createMachine({
 export interface SdkGateway {
   readonly baseUrl: string;
   readonly apiKeyFile: string;
+  readonly sealed?: boolean;
   readonly temporaryRoot?: string;
   readonly observeChild?: (names: readonly string[]) => void;
 }
@@ -169,14 +172,14 @@ class Session {
         includePartialMessages: true,
         maxTurns: 8,
         mcpServers: { "durable-tools": server },
-        model: MODEL,
+        model: this.request.model,
         pathToClaudeCodeExecutable: this.executable,
         persistSession: false,
         settingSources: [],
         settings: {
           apiKeyHelper: `/bin/cat ${shellQuote(this.gateway.apiKeyFile)}`,
           autoMemoryEnabled: false,
-          availableModels: [MODEL],
+          availableModels: [this.request.model],
           claudeMdExcludes: ["**"],
           disableAllHooks: true,
           enforceAvailableModels: true,
@@ -230,7 +233,7 @@ class Session {
 
   validateInitialization(model: string, tools: readonly string[]) {
     if (
-      model !== MODEL ||
+      model !== this.request.model ||
       tools.some(
         (tool) =>
           !(this.request.tools ?? []).some(
@@ -252,7 +255,7 @@ class Session {
       }
 
       if (message.type === "assistant") {
-        if (message.message.model !== MODEL) {
+        if (message.message.model !== this.request.model) {
           throw new Error("Claude Code assistant returned an unexpected model");
         }
 
@@ -413,6 +416,14 @@ export const sdkLayer = (executable: string, gateway: SdkGateway) =>
       ) {
         yield* requireModel(request.model);
 
+        if (gateway.sealed !== true && request.model !== MODEL) {
+          return yield* new SidecarFailure({ reason: "Unsupported model" });
+        }
+
+        if (request.model === ASTRA) {
+          return yield* astraTurn(gateway, request);
+        }
+
         return yield* Effect.tryPromise({
           catch: (cause) =>
             new SidecarFailure({ reason: failureMessage(cause) }),
@@ -426,7 +437,7 @@ export const sdkLayer = (executable: string, gateway: SdkGateway) =>
                   candidate.pending.has(last.tool_call_id)
               );
 
-              if (!session) {
+              if (!session || session.request.model !== request.model) {
                 throw new Error(
                   "Tool result has no live sidecar session; restart replay is not supported"
                 );

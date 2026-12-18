@@ -12,6 +12,8 @@ export const AllowedModel = Schema.Literals([
   "gpt-6-sol",
   "gpt-6-luna",
   "claude-opus-5-5",
+  "claude-haiku-5-5",
+  "gpt-6.3-astra",
 ]);
 
 export class ModelAccess extends Context.Service<
@@ -34,18 +36,18 @@ export const modelGatewayLayer = () =>
         Effect.mapError(() => new ModelRefused({ model }))
       );
 
-      const isOpus = id === "claude-opus-5-5";
+      const viaSidecar = id !== "gpt-6-sol" && id !== "gpt-6-luna";
 
       const options = yield* Config.unwrap({
         apiKey: Config.Redacted(
-          isOpus ? "CLAUDE_SIDECAR_CREDENTIAL" : "MODEL_GATEWAY_CREDENTIAL"
+          viaSidecar ? "CLAUDE_SIDECAR_CREDENTIAL" : "MODEL_GATEWAY_CREDENTIAL"
         ),
         baseUrl: Config.String(
-          isOpus ? "CLAUDE_SIDECAR_BASE_URL" : "MODEL_GATEWAY_BASE_URL"
+          viaSidecar ? "CLAUDE_SIDECAR_BASE_URL" : "MODEL_GATEWAY_BASE_URL"
         ),
       });
 
-      if (isOpus) {
+      if (viaSidecar) {
         const url = yield* Effect.try({
           catch: () => new ModelRefused({ model }),
           try: () => new URL(options.baseUrl),
@@ -65,14 +67,14 @@ export const modelGatewayLayer = () =>
         }
       }
 
-      const provider = isOpus ? "claude-sidecar" : "model-gateway";
+      const provider = viaSidecar ? "claude-sidecar" : "model-gateway";
       const models = createModels();
       models.setProvider(
         createProvider({
           api: openAICompletionsApi(),
           auth: {
             apiKey: {
-              name: isOpus ? "Sidecar bearer" : "Rat King client key",
+              name: viaSidecar ? "Sidecar bearer" : "Rat King client key",
               resolve: () =>
                 Promise.resolve({
                   auth: {
@@ -91,8 +93,8 @@ export const modelGatewayLayer = () =>
               api: "openai-completions",
               baseUrl: options.baseUrl,
               compat: {
-                supportsDeveloperRole: !isOpus,
-                supportsReasoningEffort: !isOpus,
+                supportsDeveloperRole: !viaSidecar,
+                supportsReasoningEffort: !viaSidecar,
                 supportsStore: false,
               },
               contextWindow: 32_768,
@@ -102,7 +104,7 @@ export const modelGatewayLayer = () =>
               maxTokens: 1024,
               name: id,
               provider,
-              reasoning: !isOpus,
+              reasoning: !viaSidecar,
             },
           ],
         })

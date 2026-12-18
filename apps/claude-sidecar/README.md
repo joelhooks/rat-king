@@ -2,7 +2,7 @@
 
 A Node process turns a real Claude Code client into a loopback-only OpenAI chat-completions endpoint. pi-durable owns tool execution inside the celld Durable Object. The sidecar only hands declared tool calls out and passes their results back to the waiting Claude Code query.
 
-Only `claude-opus-5-5` is allowed. Other request IDs fail before SDK startup. The HTTP boundary rejects user messages starting with `/` after leading whitespace, both individually and after joining, before invoking the driver. Inline `availableModels: [MODEL]` and `enforceAvailableModels: true` also constrain the CLI's model selection. Sol and Luna keep their model-gateway route; the default remains `gpt-6-sol`.
+The legacy proof launcher accepts only `claude-opus-5-5`. Sealed mode also accepts `claude-haiku-5-5` and `gpt-6.3-astra`. Other IDs fail before any upstream call. The HTTP boundary rejects user messages starting with `/` after leading whitespace, both individually and after joining, before invoking the driver. Inline `availableModels: [request.model]` and `enforceAvailableModels: true` also constrain the CLI's model selection. Sol and Luna keep their model-gateway route; the default remains `gpt-6-sol`.
 
 ## Boundaries
 
@@ -12,7 +12,7 @@ The HTTP endpoint emits OpenAI SSE chunks at completed tool/answer boundaries, n
 
 Claude Code receives `tools: []`. Only the request's declared MCP names are allowed; the permission callback denies everything else. Initialization rejects unexpected model IDs or tool names. Every assistant message's reported model is checked before consuming content or handing off tools. A mismatched reply fails the HTTP request rather than being relabelled as Opus. The MCP handlers never run model tools on the host: they wait for the DO's results. The credential helper is the one deliberate exception to host command execution: Claude Code runs `/bin/cat` against the configured credential file for authentication. Its path is shell-quoted, and neither its path nor its contents are committed.
 
-The launcher accepts bearer and gateway-key files only as nonempty regular files owned by its uid, with permissions 600 or tighter and no execute or special bits. It walks every parent directory with no-follow descriptors, rejects writable-by-others or foreign-owned directories (except root-owned ancestors), and rejects symlinks anywhere in the path. File metadata and contents come from the same opened descriptor; nonblocking open prevents FIFO hangs. The helper reads a mode-600 snapshot in an owned mode-700 directory, not a later replacement of the gateway binding. Scoped shutdown removes the snapshot. Configured bearers must contain at least 32 UTF-8 bytes; proof bearers use 32 cryptographically random bytes encoded as hex.
+The launcher accepts bearer and gateway-key files only as nonempty regular files owned by its uid, with permissions 600 or tighter and no execute or special bits. It walks every parent directory with no-follow descriptors, rejects writable-by-others or foreign-owned directories (except root-owned ancestors), and rejects symlinks anywhere in the path. File metadata and contents come from the same opened descriptor; nonblocking open prevents FIFO hangs. In legacy mode the helper reads a mode-600 snapshot in an owned mode-700 directory, not a later replacement of the gateway binding. Scoped shutdown removes the snapshot. Configured bearers must contain at least 32 UTF-8 bytes; proof bearers use 32 cryptographically random bytes encoded as hex.
 
 Each HTTP route, including metrics, requires the per-instance bearer. The listener always binds `127.0.0.1`. Port `0` selects an ephemeral proof port; deployment must configure a fixed port. There is no public listener or remote fallback.
 
@@ -45,7 +45,8 @@ The bridge's `convert.ts` imports `skills.ts`, which imports pi-coding-agent at 
 | `RAT_KING_SIDECAR_PORT` | Fixed deployment port; default 0 for local proof |
 | `RAT_KING_SIDECAR_TEMP_DIR` | Parent for private config/working directories; default `/tmp` |
 | `RAT_KING_MODEL_GATEWAY_ENDPOINT_FILE` | Private gateway endpoint file |
-| `RAT_KING_MODEL_GATEWAY_KEY_FILE` | Owned private gateway credential file |
+| `RAT_KING_MODEL_GATEWAY_KEY_FILE` | Legacy proof only. Ignored with `--sealed`. |
+| `CREDENTIALS_DIRECTORY` | Supplied by systemd in sealed mode. Required; no fallback. |
 
 The agent-runtime Layer selects Opus with `MODEL_GATEWAY_MODEL=claude-opus-5-5`, `CLAUDE_SIDECAR_BASE_URL=http://127.0.0.1:<configured-port>/v1` and secret binding `CLAUDE_SIDECAR_CREDENTIAL`. It rejects non-loopback sidecar URLs. Sol and Luna continue using `MODEL_GATEWAY_BASE_URL` and `MODEL_GATEWAY_CREDENTIAL`. Missing sidecar bindings never fall back to direct Anthropic requests.
 
@@ -95,6 +96,14 @@ WantedBy=default.target
 The environment file selects port 18789, the dedicated executable, binding paths and a temp parent under the owned sidecar directory. No `trash` CLI is required. Every invocation still passes the exact SDK line `tools: [],` in `src/sdk-adapter.ts`; the hosted agent has no declared MCP tools either. The sidecar's 1536 MiB and 100% limits require an owner-approved budget alongside the other services. The nest stack accepts a separately approved parent slice cap; it does not raise the default 4 GiB cap silently. Linux cgroup kill semantics cover children too. No slice exists on macOS; the proof owns and stops exact PIDs instead.
 
 Destroy must stop and disable the owned unit, remove its unit file, dedicated installation, private config, generated binding and bearer, and trash any owned temporary config directories. It must not touch the user's ordinary Claude installation or config. These install, deploy and destroy operations require the owning infrastructure lane's authorization. Code readiness does not establish live Linux behavior.
+
+## Sealed cells (opt-in)
+
+The cells stack omits the unit unless given a `sealedSidecar` with a credential ID and revision. Stage the reviewed bundle, pinned Claude binary, HTTPS endpoint file, separate loopback bearer and private temp directory before enabling it. The service account owns `~/.config/rat-king/credentials/example-model.cred` (0600 in a 0700 directory). Provision it separately as a user-encrypted systemd credential named `example-model`. Change the revision to restart after rotation. Never run the legacy proof installer to populate these files: that path leases a direct gateway key and builds Worker bindings.
+
+For the example ID `example-model`, the sealed unit uses `LoadCredentialEncrypted=example-model:…` and `--sealed`, no environment file, zero core limit and an empty core memory filter. Its only gateway key file is `$CREDENTIALS_DIRECTORY/example-model`. Missing or invalid credentials prevent startup. The Claude helper reads the service-lifetime file directly. Astra uses the same file inside the sidecar, posts to `/v1/responses` with storage off, rejects redirects, disables HTTP tracing and accepts only a completed SSE response for the requested model. Failures never return the upstream body.
+
+HostedAgent gets only the loopback bearer for model access, never the gateway key. This protects the key from inclusion in the object store, not from processes sharing the same uid. Do not share this unit or key among principals. The cells stack does not install credentials or deploy the agent. No live model or cross-principal proof is implied.
 
 ## Local proof receipt
 
