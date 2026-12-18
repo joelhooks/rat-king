@@ -151,6 +151,7 @@ export const nestStack = (
         secretName,
         sidecar,
         sidecarBundle,
+        storageCpuQuota,
         workerIPv4,
         workerUrl,
       } = yield* configuration(node);
@@ -255,6 +256,7 @@ export const nestStack = (
 
       const bucket = yield* ObjectStore.Bucket("store", {
         ...(yield* fleetStoreCredentials()),
+        cpuQuota: storageCpuQuota,
         host: node,
         ...fleetMemoryLimits.seaweedfs,
         name: yield* Config.String("RAT_KING_BUCKET").pipe(

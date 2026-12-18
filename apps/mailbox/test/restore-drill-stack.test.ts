@@ -194,6 +194,8 @@ it.effect(
       expect(weed).toContain("Slice=rat-king.slice\n");
       expect(backup).toContain("Slice=rat-king.slice\n");
 
+      expect(weed).toContain("CPUQuota=300%\n");
+      expect(slice).toContain("CPUQuota=500%\n");
       expect(weed).toContain("MemoryHigh=8G\n");
       expect(weed).toContain("MemoryMax=9G\n");
       expect(backup).toContain("MemoryMax=4G\n");

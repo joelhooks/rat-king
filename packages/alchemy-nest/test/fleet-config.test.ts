@@ -87,7 +87,6 @@ it.effect.prop(
       );
 
       expect(slice).toContain(`MemoryMax=${memory}`);
-      expect(slice).toContain("CPUQuota=200%");
 
       const restartGate = {
         address: node.tailnetIPv4,
