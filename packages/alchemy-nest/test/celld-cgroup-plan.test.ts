@@ -36,7 +36,7 @@ const mailboxServices = (node: Node) =>
     const bucket = yield* ObjectStore.Bucket("store", {
       host: node,
       legacyRandomCredentials: true,
-      memoryMax: fleetMemoryLimits.seaweedfs,
+      ...fleetMemoryLimits.seaweedfs,
       name: "example-cells",
       slice: slice.sha256,
       volumeMax: 2048,
@@ -91,6 +91,7 @@ for (const privateView of [false, true]) {
           privateView
         );
         expect(unit).toContain(`MemoryMax=${privateView ? "5G" : "8G"}\n`);
+        expect(unit).toContain("Slice=rat-king.slice\n");
         expect(unit).not.toContain("PrivateUsers=");
         expect(unit).not.toContain("PrivateNetwork=");
         expect(unit).not.toContain("MemoryHigh=");

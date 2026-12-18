@@ -255,7 +255,7 @@ export const nestStack = (
       const bucket = yield* ObjectStore.Bucket("store", {
         ...(yield* fleetStoreCredentials()),
         host: node,
-        memoryMax: fleetMemoryLimits.seaweedfs,
+        ...fleetMemoryLimits.seaweedfs,
         name: yield* Config.String("RAT_KING_BUCKET").pipe(
           Config.withDefault("rat-king-cells")
         ),

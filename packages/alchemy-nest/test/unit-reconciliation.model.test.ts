@@ -314,7 +314,7 @@ it.effect.prop(
         config: "/opt/example/store.json",
         data: "/srv/example/seaweedfs",
         home: host.home,
-        memoryMax: fleetMemoryLimits.seaweedfs,
+        ...fleetMemoryLimits.seaweedfs,
         restartOn: ["identity.invalid", "binary.invalid"],
       });
 
