@@ -62,7 +62,7 @@ Besides `verdict`, `steps` and any `failure` and `cleanup`, the receipt carries 
 - `leakProof`: true only when the outage check measured heap and passed. A full receipt with `leakProof: false` proves nothing about retry leaks, even when `verdict` is `ok`. **The client roll must hold on it.**
 - `names`: the two throwaway names, present only once minting began.
 
-A failure carries `class` (`build`, `proof` or `mailbox-unavailable`), `step` and at most 300 bytes of detail. A mailbox version read that fails is `mailbox-unavailable`; so is a later proof failure when a second version read also fails. Exit `0` means ok, `75` means mailbox unavailable (retry later), and `1` means any other failure. Pass `--smoke` or nothing; any other argument exits `2`.
+A failure carries `class` (`build`, `proof` or `mailbox-unavailable`), `step` and at most 300 bytes of detail. A mailbox version read that fails is `mailbox-unavailable`. So is a proof failure on a later step when its cause is the issuer, auth or mailbox being unreachable, or when an authenticated recheck also fails: a directory read from the service issuer signed with the host identity, or a version read when no service issuer is configured. A health check alone can answer while the issuer behind it is still down. Exit `0` means ok, `75` means mailbox unavailable (retry later), and `1` means any other failure. Pass `--smoke` or nothing; any other argument exits `2`.
 
 ## Exit codes
 
@@ -177,6 +177,8 @@ Use fresh filenames for each run. This command resolves an explicitly selected l
 Human output follows the TUI kit grammar, `🐀 <verb> <party> · <short facts>`, callsign only. `--json` prints one JSON document, `{"command", "ok", ...}`. Errors print the literal prompt (`Tag: why`, `Accepted`, `Fix`, `Debug`), or `{"ok": false, "error": {tag, why, accepted, fix, debug}}` with `--json`.
 
 Exit codes: 0 done, 2 refused, 3 uncertain or partial (a resend can duplicate), 4 `LeaseHeld`.
+
+A send, ask or reply the mailbox could not confirm parks its sealed envelope in the name's outbox, prints `queued: will deliver when the mailbox is back` with the message id, and exits 0; do not resend it. The next send or `pending` from that name replays the outbox with the same id. `pending` and `doctor` show the queued count, the oldest age and anything that gave up after two hours.
 
 ## Run
 

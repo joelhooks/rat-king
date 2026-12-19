@@ -56,6 +56,7 @@ const Document = Schema.fromJsonString(
     key: Schema.optionalKey(Schema.Struct({ held: Schema.Boolean })),
     name: Schema.optionalKey(Schema.String),
     ok: Schema.Boolean,
+    queued: Schema.optionalKey(Schema.Struct({ id: Schema.String })),
   })
 );
 
@@ -559,7 +560,7 @@ it.effect.prop(
 );
 
 it.live.prop(
-  "an unconfirmed send keeps one review-only dead letter and every transport retry uses the original message ID",
+  "an unconfirmed send parks in the outbox with exit 0 and no dead letter, every retry and replay uses the original message ID, and the next CLI call delivers it once",
   [Arbitrary.schema(Hex), Arbitrary.schema(Slug)],
   ([hex, slug]) =>
     Effect.gen(function* lostAdmissionReceipt() {
@@ -574,11 +575,12 @@ it.live.prop(
       const who = yield* people;
 
       const mailbox = fakeMailbox([]);
+      let down = true;
 
       const http = HttpClient.make((request) => {
         const response = mailbox.http.execute(request);
 
-        return request.url.endsWith(".send")
+        return down && request.url.endsWith(".send")
           ? response.pipe(
               Effect.as(
                 HttpClientResponse.fromWeb(
@@ -601,30 +603,39 @@ it.live.prop(
         directory.record("peer", who.peerDocument)
       ).pipe(Effect.provide(wiring));
 
-      const out = yield* invoke(
-        wiring,
-        { HOME: home, T3CODE_THREAD_ID: thread },
-        root,
-        ["send", "--to", "peer", "--body", "keep me", "--json"]
-      );
+      const env = { HOME: home, T3CODE_THREAD_ID: thread };
 
-      expect(yield* exitCode).toBe(3);
+      const out = yield* invoke(wiring, env, root, [
+        "send",
+        "--to",
+        "peer",
+        "--body",
+        "keep me",
+        "--json",
+      ]);
 
-      expect(
-        new Set(mailbox.sends.map((envelope) => envelope.aad.messageId)).size
-      ).toBe(1);
+      expect(yield* exitCode).toBeUndefined();
 
-      expect(yield* readDeadLetter(home)).toMatchObject({
-        disposition: "review-only",
-        failure: "Uncertain",
-        send: { body: "keep me", thread, to: "peer" },
-      });
+      const ids = () =>
+        new Set(mailbox.sends.map((envelope) => envelope.aad.messageId));
 
       const document = yield* Schema.decodeEffect(Document)(
         out.stdout.join("\n")
       );
 
-      expect(document.error?.fix).toContain("Do not replay it");
+      expect([...ids()]).toEqual([document.queued?.id]);
+      expect(yield* fs.exists(letters(home))).toBe(false);
+
+      const attempts = mailbox.sends.length;
+
+      down = false;
+      yield* invoke(wiring, env, root, ["pending", "--json"]);
+      expect(yield* exitCode).toBeUndefined();
+      expect(mailbox.sends).toHaveLength(attempts + 1);
+
+      yield* invoke(wiring, env, root, ["pending", "--json"]);
+      expect(mailbox.sends).toHaveLength(attempts + 1);
+      expect([...ids()]).toEqual([document.queued?.id]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 3 }, timeout: 60_000 }
 );

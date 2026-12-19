@@ -37,6 +37,7 @@ import { issuerLayer } from "@rat-king/ratking-client/issuer";
 import { appendLog } from "@rat-king/ratking-client/log";
 import { canonicalName, isReserved } from "@rat-king/ratking-client/name";
 import type { ReservedValue } from "@rat-king/ratking-client/name";
+import { outboxNotices } from "@rat-king/ratking-client/outbox-view";
 import {
   importDeskSigningKey,
   makePassLauncher,
@@ -60,6 +61,7 @@ import {
   renderInbound,
 } from "@rat-king/ratking-client/payload";
 import type { Inbound, InboundRecord } from "@rat-king/ratking-client/payload";
+import { queuedText } from "@rat-king/ratking-client/queued";
 import {
   NotDelivered,
   Inbox,
@@ -1041,6 +1043,15 @@ const forwardSend = (request: typeof SendRequest.Type) =>
           reason: notDeliveredText(error),
           requestId: request.requestId,
           status: "not-delivered",
+        } as const),
+      Queued: (queued) =>
+        Effect.succeed({
+          code: queued.code,
+          id: queued.id,
+          reason: queuedText(queued),
+          requestId: request.requestId,
+          status: "queued",
+          to: queued.to,
         } as const),
       QuietAsk: (error) =>
         Effect.succeed({
@@ -2597,6 +2608,15 @@ export const ratkingExtension = (options: ExtensionOptions) =>
 
           const facts: SessionFacts = {
             ...collected,
+            onOutbox: (report) => {
+              if (!current()) {
+                return;
+              }
+
+              for (const line of outboxNotices(report)) {
+                start.warn(line);
+              }
+            },
             onState: (reader) => {
               if (!current()) {
                 return;

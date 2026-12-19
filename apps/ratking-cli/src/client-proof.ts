@@ -17,6 +17,7 @@ import {
   RECONNECT_MS,
   runProof,
   StepFailed,
+  unreachableCause,
 } from "@rat-king/ratking-client/client-proof";
 import type {
   ProofClassValue,
@@ -33,7 +34,7 @@ import { directoryLayer } from "@rat-king/ratking-client/directory";
 import { reasonOf } from "@rat-king/ratking-client/errors";
 import { ensureIdentity } from "@rat-king/ratking-client/identity";
 import type { SessionFacts } from "@rat-king/ratking-client/identity";
-import { issuerLayer } from "@rat-king/ratking-client/issuer";
+import { Issuer, issuerLayer } from "@rat-king/ratking-client/issuer";
 import { runCommand } from "@rat-king/ratking-client/process";
 import { Inbox, RatKing, ratKingLayer } from "@rat-king/ratking-client/ratking";
 import type { Deliver } from "@rat-king/ratking-client/ratking";
@@ -142,7 +143,11 @@ const proofFailure =
   (error: { readonly _tag: string }): StepFailed =>
     Schema.is(StepFailed)(error)
       ? error
-      : failure("proof", `${prefix}: ${reasonOf(error)}`);
+      : new StepFailed({
+          class: "proof",
+          detail: `${prefix}: ${reasonOf(error)}`,
+          unreachable: unreachableCause(error),
+        });
 
 const Version = Schema.Struct({ commit: Schema.String });
 
@@ -466,6 +471,29 @@ export const liveProofSteps = (context: ProofContext, observed: Observed) =>
         return yield* Effect.void;
       });
 
+      const recheck = Effect.gen(function* recheck() {
+        const base = yield* services;
+        const settings = Context.get(base, Settings);
+
+        if (!Option.exists(settings.issuer, Schema.is(ServiceIssuer))) {
+          return yield* health;
+        }
+
+        yield* Context.get(base, Issuer)
+          .directory({ limit: 1 })
+          .pipe(
+            Effect.timeout("10 seconds"),
+            Effect.mapError((error) =>
+              failure(
+                "mailbox-unavailable",
+                `authenticated issuer read failed: ${reasonOf(error)}`
+              )
+            )
+          );
+
+        return yield* Effect.void;
+      });
+
       const mint = Effect.gen(function* mint() {
         const base = yield* services;
 
@@ -539,6 +567,7 @@ export const liveProofSteps = (context: ProofContext, observed: Observed) =>
         const sent = yield* ratking
           .send(names.receiver, `client-proof nonce ${context.nonce}`, {
             encrypt: true,
+            queue: false,
             summary: "client-proof nonce",
           })
           .pipe(Effect.mapError(proofFailure("send")));
@@ -809,6 +838,7 @@ export const liveProofSteps = (context: ProofContext, observed: Observed) =>
         lease,
         mint,
         outage,
+        recheck,
         release,
         retire,
       });

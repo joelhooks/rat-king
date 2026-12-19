@@ -93,6 +93,9 @@ export {
   consumerMachine,
   heldRetryDelay,
   HELD_RETRY_JITTER_MS,
+  INTAKE_RETRY_CAP_MS,
+  INTAKE_RETRY_FIRST_MS,
+  intakeRetryDelay,
 } from "./consume.ts";
 
 export { readPendingPush, registerDevice } from "./device.ts";

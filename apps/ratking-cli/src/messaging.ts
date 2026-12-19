@@ -4,6 +4,11 @@ import {
   validateRecord,
 } from "@rat-king/ratking-client/agentgraph";
 import { sendingOptions } from "@rat-king/ratking-client/compose";
+import {
+  outboxLine,
+  outboxNotices,
+} from "@rat-king/ratking-client/outbox-view";
+import type { Queued } from "@rat-king/ratking-client/queued";
 import type {
   AskOptions,
   Attached,
@@ -17,6 +22,7 @@ import {
 } from "@rat-king/ratking-client/ratking";
 import { withSummaryLead } from "@rat-king/ratking-client/summary";
 import {
+  Clock,
   Effect,
   FileSystem,
   Option,
@@ -32,7 +38,13 @@ import { Usage } from "./faults.ts";
 import { locate } from "./inbox.ts";
 import { refuse, withField } from "./output.ts";
 import type { Report } from "./output.ts";
-import { pendingLines, recipientsOf, sentLine, short } from "./render.ts";
+import {
+  pendingLines,
+  queuedLines,
+  recipientsOf,
+  sentLine,
+  short,
+} from "./render.ts";
 import { recordSent } from "./sent.ts";
 import { commonFlags, groundOf, peeking, sending, toggle } from "./session.ts";
 import { deadLetter } from "./t3-dead-letter.ts";
@@ -98,6 +110,19 @@ const deliveredDocument = (delivered: Delivered) => {
     delivered.droppedCc
   );
 };
+
+const queuedReport = (verb: string) => (queued: Queued) =>
+  Effect.succeed({
+    document: {
+      queued: {
+        deliverBy: queued.deliverBy,
+        id: queued.id,
+        outbox: queued.outbox,
+        to: queued.to,
+      },
+    },
+    lines: queuedLines(verb, queued),
+  } satisfies Report);
 
 const deliveryNotes = (delivered: Delivered) => [
   ...recipientWarningLines(delivered),
@@ -262,7 +287,7 @@ export const sendCommand = Command.make(
             ...(clamp === undefined ? [] : [clamp.note]),
           ],
         } satisfies Report;
-      });
+      }).pipe(Effect.catchTag("Queued", queuedReport("queued for")));
 
     return Effect.gen(function* sendFromThreadOrShell() {
       const thread = yield* t3Thread;
@@ -406,7 +431,7 @@ export const askCommand = Command.make(
                     reply.body,
                   ],
           } satisfies Report;
-        }),
+        }).pipe(Effect.catchTag("Queued", queuedReport("ask queued for"))),
       args.wait
         ? Math.min(600_000, Math.max(1, args.timeout * 1000))
         : undefined
@@ -482,7 +507,7 @@ export const replyCommand = Command.make(
               replyMailboxLine(me.name, args.as),
             ],
           } satisfies Report;
-        })
+        }).pipe(Effect.catchTag("Queued", queuedReport("reply queued for")))
     )
 ).pipe(
   Command.withDescription(
@@ -498,7 +523,10 @@ export const pendingCommand = Command.make("pending", commonFlags, (args) =>
 
       yield* inbox.peek();
 
+      const flushed = yield* ratking.flush.pipe(Effect.option);
       const asks = yield* ratking.pending;
+      const { outbox } = yield* ratking.status;
+      const now = yield* Clock.currentTimeMillis;
 
       return {
         document: {
@@ -508,8 +536,24 @@ export const pendingCommand = Command.make("pending", commonFlags, (args) =>
             party: ask.outbound === undefined ? ask.from : ask.outbound.to,
             preview: ask.preview,
           })),
+          outbox: {
+            failed: outbox?.failed ?? 0,
+            oldestAt: Option.getOrNull(
+              outbox?.oldestAt ?? Option.none<number>()
+            ),
+            queued: outbox?.queued ?? 0,
+          },
         },
-        lines: pendingLines(asks),
+        lines: [
+          ...Option.match(flushed, {
+            onNone: () => [],
+            onSome: outboxNotices,
+          }),
+          ...(outbox === undefined
+            ? []
+            : Option.toArray(outboxLine(outbox, now))),
+          ...pendingLines(asks),
+        ],
       } satisfies Report;
     })
   )

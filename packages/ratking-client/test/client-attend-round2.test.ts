@@ -1,6 +1,6 @@
 import { it } from "@effect/vitest";
 import * as Prefs from "@rat-king/lexicon/attention.prefs";
-import { Duration, Option, Schema } from "effect";
+import { Duration, Effect, Option, Random, Schema } from "effect";
 import { expect } from "vitest";
 
 import {
@@ -14,7 +14,7 @@ import {
 } from "../src/attend.ts";
 import type { Arrival, Levers } from "../src/attend.ts";
 import { sendingOptions } from "../src/compose.ts";
-import { admissionBackoff, markVia } from "../src/ratking.ts";
+import { admissionBackoff, admissionCeiling, markVia } from "../src/ratking.ts";
 import { epoch, id, integer } from "./client-rule-inputs.ts";
 
 const levers = (fields: Partial<Prefs.MainValue> = {}): Levers => ({
@@ -290,20 +290,24 @@ it.prop(
   }
 );
 
-it.prop(
-  "admission retry delays grow geometrically until the ceiling",
-  [integer(1, 3)],
-  ([attempt]) => {
-    expect(Duration.toMillis(admissionBackoff(attempt + 1))).toBe(
-      2 * Duration.toMillis(admissionBackoff(attempt))
-    );
-  }
-);
+it.effect.prop(
+  "admission retries draw from the upper half of a ceiling that doubles from one second to fifteen, so senders spread out after a restart",
+  [Schema.String, integer(1, 50)],
+  ([seed, attempt]) =>
+    Effect.gen(function* spread() {
+      const ceiling = Math.min(1000 * 2 ** (attempt - 1), 15_000);
 
-it.prop(
-  "admission retries from the fifth attempt cannot exceed fifteen seconds",
-  [integer(5, 50)],
-  ([attempt]) => {
-    expect(Duration.toMillis(admissionBackoff(attempt))).toBe(15_000);
-  }
+      expect(admissionCeiling(attempt)).toBe(ceiling);
+
+      const delays = yield* Effect.forEach(Array.from({ length: 64 }), () =>
+        admissionBackoff(attempt).pipe(Effect.map(Duration.toMillis))
+      );
+
+      expect(
+        delays.every((delay) => delay >= ceiling / 2 && delay <= ceiling)
+      ).toBe(true);
+      expect(Math.max(...delays) - Math.min(...delays)).toBeGreaterThan(
+        ceiling / 4
+      );
+    }).pipe(Random.withSeed(seed))
 );

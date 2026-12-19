@@ -1,4 +1,6 @@
 import type { Inbound, InboundRecord } from "@rat-king/ratking-client/payload";
+import { QUEUED_LINE } from "@rat-king/ratking-client/queued";
+import type { Queued } from "@rat-king/ratking-client/queued";
 import type { Delivered, LeaseHolder } from "@rat-king/ratking-client/ratking";
 import type { ReceivedMail } from "@rat-king/ratking-client/received-mail";
 import type { Received } from "@rat-king/ratking-client/threads";
@@ -25,6 +27,11 @@ export const sentLine = (verb: string, delivered: Delivered) => {
     `seq ${delivered.seq}`,
   ].join(" · ");
 };
+
+export const queuedLines = (verb: string, queued: Queued) => [
+  `🐀 ${verb} ${queued.to} · ${short(queued.id)} · ${QUEUED_LINE}`,
+  `Do not resend: it replays with the same id, so it lands once. ${queued.outbox} in the outbox; gives up at ${queued.deliverBy}. ratking pending shows it.`,
+];
 
 export const isRecord = <Entry extends Inbound | InboundRecord>(
   received: Entry

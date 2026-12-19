@@ -46,6 +46,7 @@ import {
   Option,
   Path,
   Predicate,
+  Random,
   Ref,
   Result,
   Schedule,
@@ -104,6 +105,8 @@ import {
   provisionLabel,
   verifiedSender,
 } from "./name.ts";
+import * as Outbox from "./outbox.ts";
+import type { FlushReport, OutboxSummary, WakeIntentValue } from "./outbox.ts";
 import {
   COPY_BODY_MAX,
   decodePayload,
@@ -125,6 +128,7 @@ import { PRESENCE_TTL_MS, PresenceTimeout, presenceLine } from "./presence.ts";
 import type { PresenceValue } from "./presence.ts";
 import { quarantined, recover } from "./quarantine.ts";
 import type { Quarantined } from "./quarantine.ts";
+import { Queued, QUEUED_LINE } from "./queued.ts";
 import {
   blockedByAncestor,
   errorTag,
@@ -475,11 +479,72 @@ export class ReaderControl extends Context.Service<
 
 export const ADMISSION_TRIES = 10;
 
+export const QUEUE_TRIES = 3;
+
+export const OUTBOX_TICK_MS = 5000;
+
+export const OUTBOX_TICK_CAP_MS = 15_000;
+
+export interface OutboxTimingValue {
+  readonly holdMs: number;
+  readonly tickMs: number;
+  readonly tickCapMs: number;
+  readonly ttlMs: number;
+}
+
+export const OutboxTiming = Context.Reference<OutboxTimingValue>(
+  "RatKing.OutboxTiming",
+  {
+    defaultValue: () => ({
+      holdMs: Outbox.IN_FLIGHT_MS,
+      tickCapMs: OUTBOX_TICK_CAP_MS,
+      tickMs: OUTBOX_TICK_MS,
+      ttlMs: Outbox.OUTBOX_TTL_MS,
+    }),
+  }
+);
+
+const QUEUE_SETTLE_MARGIN_MS = 500;
+
+const settleBeforeCaller = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* settleAhead() {
+    const at = yield* Deadline.Deadline;
+    const left = yield* Deadline.remaining;
+
+    return yield* Number.isFinite(at)
+      ? effect.pipe(
+          Effect.provideService(
+            Deadline.Deadline,
+            at - Math.min(QUEUE_SETTLE_MARGIN_MS, Math.floor(left / 10))
+          )
+        )
+      : effect;
+  });
+
+interface Parked {
+  readonly entry: Outbox.OutboxEntryValue;
+  readonly file: string;
+  readonly id: string;
+  readonly to: string;
+}
+
+export const ADMISSION_CEILING_MS = 15_000;
+
+export const admissionCeiling = (count: number) =>
+  Math.min(
+    1000 * 2 ** Math.min(Math.max(count - 1, 0), 10),
+    ADMISSION_CEILING_MS
+  );
+
 export const admissionBackoff = (count: number) =>
-  Duration.seconds(Math.min(2 ** (count - 1), 15));
+  Random.nextBetween(0.5, 1).pipe(
+    Effect.map((share) =>
+      Duration.millis(Math.round(admissionCeiling(count) * share))
+    )
+  );
 
 export const AdmissionBackoff = Context.Reference<
-  (count: number) => Duration.Duration
+  (count: number) => Effect.Effect<Duration.Duration>
 >("RatKing.AdmissionBackoff", {
   defaultValue: () => admissionBackoff,
 });
@@ -546,13 +611,20 @@ export interface HandledAck {
 interface RecipientWarnings {
   readonly directoryUnchecked?: true;
   readonly droppedCc?: readonly string[];
+  readonly queuedCc?: readonly string[];
 }
 
 export const recipientWarningLines = ({
   directoryUnchecked,
   droppedCc = [],
+  queuedCc = [],
 }: RecipientWarnings) => [
   ...(droppedCc.length > 0 ? [`CC skipped: ${droppedCc.join(", ")}`] : []),
+  ...(queuedCc.length > 0
+    ? [
+        `CC queued: ${queuedCc.join(", ")} will deliver when the mailbox is back; do not resend`,
+      ]
+    : []),
   ...(directoryUnchecked === true
     ? [
         "Recipient directory check unavailable; continued with existing routing and keys where possible",
@@ -633,6 +705,7 @@ export interface SendOptions {
   readonly kind?: KindValue;
   readonly onDispatch?: Effect.Effect<void>;
   readonly onPhase?: (phase: SendPhase) => Effect.Effect<void>;
+  readonly queue?: boolean;
   readonly quiet?: true;
   readonly replyTo?: { readonly messageId: string; readonly senderDid: string };
   readonly summary?: string;
@@ -682,6 +755,7 @@ export type AskOptions = Pick<
   | "cc"
   | "onDispatch"
   | "onPhase"
+  | "queue"
   | "quiet"
   | "summary"
   | "thread"
@@ -717,6 +791,7 @@ export type Deliver = (
 
 export interface Status {
   readonly openAsks?: number;
+  readonly outbox?: OutboxSummary | undefined;
   readonly reader: ReaderState;
   readonly self: Option.Option<{ readonly name: string; readonly did: string }>;
   readonly endpoint: string;
@@ -736,13 +811,14 @@ export class RatKing extends Context.Service<
       to: string,
       body: string | LexiconRecordValue,
       options?: SendOptions
-    ) => Effect.Effect<Delivered, NotDelivered | QuietAsk>;
+    ) => Effect.Effect<Delivered, NotDelivered | QuietAsk | Queued>;
     readonly ask: (
       to: string,
       body: string,
       timeout?: Duration.Input,
       options?: AskOptions
-    ) => Effect.Effect<Asked, NotDelivered | AskFailed | QuietAsk>;
+    ) => Effect.Effect<Asked, NotDelivered | AskFailed | QuietAsk | Queued>;
+    readonly flush: Effect.Effect<FlushReport, NotDelivered>;
     readonly reply: (
       id: string,
       body: string | LexiconRecordValue,
@@ -754,13 +830,14 @@ export class RatKing extends Context.Service<
         | "kind"
         | "onDispatch"
         | "onPhase"
+        | "queue"
         | "quiet"
         | "summary"
       > & {
         readonly replyAll?: boolean;
         readonly to?: string | undefined;
       }
-    ) => Effect.Effect<Delivered, NotDelivered | AskFailed | QuietAsk>;
+    ) => Effect.Effect<Delivered, NotDelivered | AskFailed | QuietAsk | Queued>;
     readonly handled: (
       id: string
     ) => Effect.Effect<Delivered | HandledAck, NotDelivered | AskFailed>;
@@ -1007,6 +1084,16 @@ const lookupCause = (failure: { readonly _tag: string }) =>
   Schema.is(MailboxClientError)(failure) && failure.status !== undefined
     ? `${reasonOf(failure)} (HTTP ${failure.status})`
     : reasonOf(failure);
+
+const queuedFailure = (parked: Parked, outbox: number) =>
+  new Queued({
+    code: "Queued",
+    deliverBy: DateTime.formatIso(DateTime.makeUnsafe(parked.entry.deliverBy)),
+    id: parked.id,
+    outbox: Math.max(outbox, 1),
+    reason: `${QUEUED_LINE}. The mailbox did not confirm admission (${parked.entry.reason === "in flight" ? "caller deadline" : parked.entry.reason}); the sealed message waits in this name's outbox and replays with the same id, so it lands once. Do not resend`,
+    to: parked.to,
+  });
 
 export const makeRatKing = Effect.gen(function* makeRatKing() {
   const settings = yield* Settings;
@@ -2331,6 +2418,270 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     })
   );
 
+  const flushGate = yield* Semaphore.make(1);
+
+  const outboxOf = (name: string) =>
+    Outbox.outboxPaths(path, settings.state, provisionLabel(name));
+
+  const withFiles = <A, E>(
+    effect: Effect.Effect<A, E, FileSystem.FileSystem | Path.Path>
+  ) =>
+    effect.pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.provideService(Path.Path, path)
+    );
+
+  const outboxCount = (name: string) =>
+    Outbox.list(outboxOf(name)).pipe(
+      withFiles,
+      Effect.map((entries) => entries.length),
+      Effect.orElseSucceed(() => 1)
+    );
+
+  const outboxSummary = (name: string) =>
+    Outbox.summarize(outboxOf(name)).pipe(withFiles, Effect.option);
+
+  const writeAhead = (
+    own: Self,
+    to: string,
+    envelope: Defs.EncryptedEnvelopeValue,
+    intent: WakeIntentValue,
+    place: { readonly index: number; readonly stalled: Option.Option<string> }
+  ) =>
+    Effect.gen(function* writeAheadEntry() {
+      const now = yield* Clock.currentTimeMillis;
+      const timing = yield* OutboxTiming;
+
+      const entry: Outbox.OutboxEntryValue = {
+        deliverBy: now + timing.ttlMs,
+        envelope,
+        from: own.name,
+        heldUntil: Option.isSome(place.stalled) ? 0 : now + timing.holdMs,
+        intent,
+        messageId: envelope.aad.messageId,
+        queuedAt: now,
+        reason: Option.getOrElse(place.stalled, () => "in flight"),
+        senderDid: own.did,
+        to,
+        version: 1,
+      };
+
+      const file = yield* Outbox.enqueue(
+        outboxOf(own.name),
+        entry,
+        place.index
+      );
+
+      return Option.some<Parked>({ entry, file, id: entry.messageId, to });
+    }).pipe(
+      withFiles,
+      Effect.tapError((failure) =>
+        Effect.logWarning("Rat King outbox write failed; sending without it", {
+          reason: reasonOf(failure),
+        })
+      ),
+      Effect.orElseSucceed(() => Option.none<Parked>())
+    );
+
+  const parkEntry = (parked: Parked, reason: string) =>
+    Outbox.park(parked.file, parked.entry, reason).pipe(
+      withFiles,
+      Effect.tapError((failure) =>
+        Effect.logWarning(
+          "Rat King outbox park failed; flushes resume it later",
+          {
+            reason: reasonOf(failure),
+          }
+        )
+      ),
+      Effect.ignore
+    );
+
+  const settleEntry = (parked: Parked) =>
+    Outbox.settle(parked.file).pipe(
+      withFiles,
+      Effect.tapError((failure) =>
+        Effect.logWarning(
+          "Rat King outbox entry not cleared; a flush replays it",
+          {
+            reason: reasonOf(failure),
+          }
+        )
+      ),
+      Effect.ignore
+    );
+
+  const submitParked =
+    (client: Prepared, own: Self) =>
+    (entry: Outbox.OutboxEntryValue): Effect.Effect<SendOutcome> =>
+      Effect.gen(function* submitParkedEntry() {
+        const held = yield* Ref.get(fence);
+
+        const outcome = yield* client.sendSealed(
+          entry.envelope,
+          Option.getOrUndefined(held),
+          entry.intent
+        );
+
+        if (
+          Option.isSome(held) ||
+          !SendOutcomes.$is("Rejected")(outcome) ||
+          outcome.error.error !== "LeaseMismatch" ||
+          !(yield* Ref.get(adopting))
+        ) {
+          return outcome;
+        }
+
+        const resolved = yield* client
+          .resolveLease(own.did)
+          .pipe(Effect.option);
+
+        return Option.isNone(resolved)
+          ? outcome
+          : yield* client.sendSealed(
+              entry.envelope,
+              {
+                did: own.did,
+                generation: resolved.value.generation,
+                leaseId: resolved.value.leaseId,
+              },
+              entry.intent
+            );
+      }).pipe(
+        Deadline.timeoutOrElse({
+          duration: Deadline.REQUEST_MS,
+          orElse: () =>
+            Effect.succeed(
+              SendOutcomes.Uncertain({
+                error: new MailboxClientError({
+                  error: "MailboxUnavailable",
+                  reason: "Outbox replay timed out",
+                }),
+              })
+            ),
+        })
+      );
+
+  const flushOutbox = (own: Self): Effect.Effect<FlushReport> =>
+    flushGate
+      .withPermit(
+        Effect.gen(function* replay() {
+          const client = yield* prepare({
+            endpoint: settings.endpoint,
+            own: yield* ownIdentity(own.identity),
+            peers: [],
+            serviceDid: settings.serviceDid,
+          });
+
+          const report = yield* Outbox.flush(
+            outboxOf(own.name),
+            own.did,
+            submitParked(client, own)
+          );
+
+          yield* Effect.forEach(
+            report.failed,
+            (failure) =>
+              Effect.logError("Rat King outbox gave up on a message", {
+                code: failure.code,
+                id: failure.messageId,
+                reason: failure.reason,
+                to: failure.to,
+              }),
+            { discard: true }
+          );
+
+          if (report.delivered.length > 0) {
+            yield* Effect.logInfo("Rat King outbox delivered parked mail", {
+              count: report.delivered.length,
+              name: own.name,
+            });
+          }
+
+          return report;
+        }).pipe(
+          Effect.scoped,
+          Effect.provideService(HttpClient.HttpClient, http),
+          withFiles
+        )
+      )
+      .pipe(
+        Effect.tapError((failure) =>
+          Effect.logWarning("Rat King outbox flush failed", {
+            reason: reasonOf(failure),
+          })
+        ),
+        Effect.orElseSucceed(() => Outbox.emptyReport)
+      );
+
+  const backlogStall = (own: Self, queue: boolean) =>
+    queue
+      ? flushOutbox(own).pipe(Effect.map((report) => report.stalled))
+      : Effect.succeed(Option.none<string>());
+
+  const nothingAdmitted = (own: Self, queued: readonly Parked[]) =>
+    Effect.gen(function* nothingAdmittedFailure() {
+      const [waiting] = queued;
+
+      return yield* waiting === undefined
+        ? refused("NotAttempted")("No delivery")
+        : queuedFailure(waiting, yield* outboxCount(own.name));
+    });
+
+  const outboxTicker = (own: Self, facts: SessionFacts, deliver: Deliver) =>
+    Effect.gen(function* tickOutbox() {
+      const timing = yield* OutboxTiming;
+      let stalls = 0;
+
+      for (;;) {
+        const ceiling = Math.min(timing.tickCapMs, timing.tickMs * 2 ** stalls);
+
+        const share = yield* Random.nextBetween(0.5, 1);
+
+        yield* Effect.sleep(Duration.millis(Math.round(ceiling * share)));
+
+        if ((yield* outboxCount(own.name)) === 0) {
+          stalls = 0;
+
+          continue;
+        }
+
+        const report = yield* flushOutbox(own);
+
+        stalls = Option.isSome(report.stalled) ? Math.min(stalls + 1, 4) : 0;
+
+        yield* Effect.forEach(
+          report.failed,
+          (failure) =>
+            deliver(
+              {
+                body: `🐀 NOT DELIVERED: ${failure.code}. ${failure.reason}. Message ${failure.messageId.slice(0, 8)} to ${failure.to === "" ? "an unknown recipient" : failure.to} left the outbox undelivered; resend it if it still matters.`,
+                cc: false,
+                copy: true,
+                did:
+                  failure.recipientDid === "" ? own.did : failure.recipientDid,
+                from: failure.to === "" ? own.name : failure.to,
+                id: `outbox-failed:${failure.messageId}`,
+                kind: "message",
+                label: Option.none(),
+                noReply: true,
+                replyTo: Option.none(),
+                summary: Option.some(
+                  `NOT DELIVERED from the outbox: ${failure.code}`
+                ),
+                verified: true,
+              },
+              false
+            ),
+          { discard: true }
+        );
+
+        if (report.delivered.length > 0 || report.failed.length > 0) {
+          yield* Effect.sync(() => facts.onOutbox?.(report));
+        }
+      }
+    });
+
   const attention = yield* attentionReader(
     settings.attentionLevers === true,
     Effect.gen(function* attentionClient() {
@@ -2781,7 +3132,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       `${id}.json`
     );
 
-  const transmit = Effect.fn("RatKing.transmit")(function* transmit<B>(
+  const transmitQueued = Effect.fn("RatKing.transmit")(function* transmit<B>(
     to: string,
     body: string | LexiconRecordValue,
     options: SendOptions,
@@ -3019,6 +3370,10 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       }
     );
 
+    const queue = options.queue === true;
+    const queued: Parked[] = [];
+    const inFlight = new Map<string, Parked>();
+
     const warningsOf = (): RecipientWarnings => {
       const warnings = {};
 
@@ -3028,6 +3383,10 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
       if (droppedCc.length > 0) {
         Object.assign(warnings, { droppedCc });
+      }
+
+      if (queued.length > 0) {
+        Object.assign(warnings, { queuedCc: queued.map(({ to: row }) => row) });
       }
 
       return warnings;
@@ -3152,7 +3511,167 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       yield* reportPhase(options, SendPhase.Sending());
       yield* observed("dispatch", options.onDispatch);
 
-      for (const envelope of envelopes) {
+      let stalled = yield* backlogStall(own, queue);
+
+      const admitOne = (
+        envelope: Defs.EncryptedEnvelopeValue,
+        intent: WakeIntentValue,
+        index: number,
+        target: Target
+      ) =>
+        Effect.gen(function* admitEnvelope() {
+          const holderFence = (outcome: SendOutcome) =>
+            Effect.gen(function* adoptHolder() {
+              if (
+                !(
+                  SendOutcomes.$is("Rejected")(outcome) &&
+                  outcome.error.error === "LeaseMismatch"
+                ) ||
+                !(yield* Ref.get(adopting))
+              ) {
+                return outcome;
+              }
+
+              const resolved = yield* client
+                .resolveLease(own.did)
+                .pipe(Effect.option);
+
+              return Option.isNone(resolved)
+                ? outcome
+                : yield* retryMetric(own.name)("sendRetry").pipe(
+                    Effect.andThen(
+                      client.send(envelope, {
+                        ...intent,
+                        fence: {
+                          did: own.did,
+                          generation: resolved.value.generation,
+                          leaseId: resolved.value.leaseId,
+                        },
+                      })
+                    )
+                  );
+            });
+
+          const parked = queue
+            ? yield* writeAhead(own, targetRow(target), envelope, intent, {
+                index,
+                stalled,
+              })
+            : Option.none<Parked>();
+
+          if (Option.isSome(parked) && Option.isSome(stalled)) {
+            queued.push(parked.value);
+
+            return Option.none<SendOutcome>();
+          }
+
+          if (Option.isSome(parked)) {
+            inFlight.set(parked.value.file, parked.value);
+          }
+
+          const triesFor = (outcome: SendOutcome) =>
+            Option.isSome(parked) && SendOutcomes.$is("Uncertain")(outcome)
+              ? QUEUE_TRIES
+              : ADMISSION_TRIES;
+
+          const attempt = (count: number): Effect.Effect<SendOutcome> =>
+            Ref.get(fence).pipe(
+              Effect.flatMap((held) =>
+                Option.match(held, {
+                  onNone: () =>
+                    client
+                      .send(envelope, intent)
+                      .pipe(Effect.flatMap(holderFence)),
+                  onSome: (current) =>
+                    client.send(envelope, { ...intent, fence: current }),
+                })
+              ),
+              (sent) =>
+                Option.isNone(parked)
+                  ? sent
+                  : sent.pipe(
+                      Deadline.timeoutOrElse({
+                        duration: Deadline.REQUEST_MS,
+                        orElse: () =>
+                          Effect.succeed(
+                            SendOutcomes.Uncertain({
+                              error: new MailboxClientError({
+                                error: "MailboxUnavailable",
+                                reason:
+                                  "Mailbox did not answer within the request deadline",
+                              }),
+                            })
+                          ),
+                      })
+                    ),
+              Effect.flatMap((outcome) =>
+                (SendOutcomes.$is("Uncertain")(outcome) ||
+                  (SendOutcomes.$is("Rejected")(outcome) &&
+                    outcome.error.error === "LeaseMismatch")) &&
+                count < triesFor(outcome)
+                  ? Effect.gen(function* retryAdmission() {
+                      const delay = yield* AdmissionBackoff;
+
+                      const pause = yield* delay(count);
+
+                      if (
+                        !(yield* Deadline.canAttempt(
+                          Deadline.REQUEST_MS,
+                          Duration.toMillis(pause)
+                        ))
+                      ) {
+                        return outcome;
+                      }
+
+                      yield* reportPhase(
+                        options,
+                        SendPhase.Retrying({
+                          attempt: count + 1,
+                          reason: outcome.error.error ?? outcome._tag,
+                        })
+                      );
+                      yield* Effect.sleep(pause);
+
+                      if (!(yield* Deadline.canAttempt(Deadline.REQUEST_MS))) {
+                        return outcome;
+                      }
+
+                      yield* retryMetric(own.name)("sendRetry");
+
+                      return yield* attempt(count + 1);
+                    })
+                  : Effect.succeed(outcome)
+              )
+            );
+
+          const outcome = yield* attempt(1);
+
+          if (Option.isSome(parked)) {
+            inFlight.delete(parked.value.file);
+
+            if (SendOutcomes.$is("Uncertain")(outcome)) {
+              yield* parkEntry(parked.value, outcome.error.reason);
+              stalled = Option.some(outcome.error.reason);
+              queued.push(parked.value);
+
+              return Option.none<SendOutcome>();
+            }
+
+            yield* settleEntry(parked.value);
+          }
+
+          if (
+            !(yield* checkAdmission(own.identity, target, primary, outcome))
+          ) {
+            droppedCc.push(target.name);
+
+            return Option.none<SendOutcome>();
+          }
+
+          return Option.some(outcome);
+        });
+
+      for (const [index, envelope] of envelopes.entries()) {
         const target = deliverable.find(
           (entry) => entry.did === envelope.aad.recipientDid
         );
@@ -3176,97 +3695,13 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           Object.assign(intent, { critical: options.critical });
         }
 
-        const holderFence = (outcome: SendOutcome) =>
-          Effect.gen(function* adoptHolder() {
-            if (
-              !(
-                SendOutcomes.$is("Rejected")(outcome) &&
-                outcome.error.error === "LeaseMismatch"
-              ) ||
-              !(yield* Ref.get(adopting))
-            ) {
-              return outcome;
-            }
+        const admitted = yield* admitOne(envelope, intent, index, target);
 
-            const resolved = yield* client
-              .resolveLease(own.did)
-              .pipe(Effect.option);
-
-            return Option.isNone(resolved)
-              ? outcome
-              : yield* retryMetric(own.name)("sendRetry").pipe(
-                  Effect.andThen(
-                    client.send(envelope, {
-                      ...intent,
-                      fence: {
-                        did: own.did,
-                        generation: resolved.value.generation,
-                        leaseId: resolved.value.leaseId,
-                      },
-                    })
-                  )
-                );
-          });
-
-        const attempt = (count: number): Effect.Effect<SendOutcome> =>
-          Ref.get(fence).pipe(
-            Effect.flatMap((held) =>
-              Option.match(held, {
-                onNone: () =>
-                  client
-                    .send(envelope, intent)
-                    .pipe(Effect.flatMap(holderFence)),
-                onSome: (current) =>
-                  client.send(envelope, { ...intent, fence: current }),
-              })
-            ),
-            Effect.flatMap((outcome) =>
-              (SendOutcomes.$is("Uncertain")(outcome) ||
-                (SendOutcomes.$is("Rejected")(outcome) &&
-                  outcome.error.error === "LeaseMismatch")) &&
-              count < ADMISSION_TRIES
-                ? Effect.gen(function* retryAdmission() {
-                    const delay = yield* AdmissionBackoff;
-
-                    const pause = delay(count);
-
-                    if (
-                      !(yield* Deadline.canAttempt(
-                        Deadline.REQUEST_MS,
-                        Duration.toMillis(pause)
-                      ))
-                    ) {
-                      return outcome;
-                    }
-
-                    yield* reportPhase(
-                      options,
-                      SendPhase.Retrying({
-                        attempt: count + 1,
-                        reason: outcome.error.error ?? outcome._tag,
-                      })
-                    );
-                    yield* Effect.sleep(pause);
-
-                    if (!(yield* Deadline.canAttempt(Deadline.REQUEST_MS))) {
-                      return outcome;
-                    }
-
-                    yield* retryMetric(own.name)("sendRetry");
-
-                    return yield* attempt(count + 1);
-                  })
-                : Effect.succeed(outcome)
-            )
-          );
-
-        const outcome = yield* attempt(1);
-
-        if (!(yield* checkAdmission(own.identity, target, primary, outcome))) {
-          droppedCc.push(target.name);
-
+        if (Option.isNone(admitted)) {
           continue;
         }
+
+        const outcome = admitted.value;
 
         const delivered = yield* SendOutcomes.$match(outcome, {
           Accepted: ({ receipt }) =>
@@ -3317,7 +3752,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       const [admitted] = accepted;
 
       if (admitted === undefined) {
-        return yield* refused("NotAttempted")("No delivery");
+        return yield* nothingAdmitted(own, queued);
       }
 
       const now = yield* Clock.currentTimeMillis;
@@ -3372,6 +3807,21 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       Effect.provideService(HttpClient.HttpClient, http),
       foreground,
       Effect.mapError((error) => {
+        if (Schema.is(Queued)(error)) {
+          return error;
+        }
+
+        const [cut] = [...inFlight.values(), ...queued];
+
+        if (
+          cut !== undefined &&
+          accepted.length === 0 &&
+          Schema.is(NotDelivered)(error) &&
+          error.code === "Uncertain"
+        ) {
+          return queuedFailure(cut, inFlight.size + queued.length);
+        }
+
         if (accepted.length > 0) {
           return refused("Partial")(
             `Accepted by ${accepted.map((entry) => `${entry.to} (id ${entry.id})`).join(", ")}; remaining delivery failed: ${reasonOf(error)}. Do not resend to accepted recipients.`
@@ -3381,9 +3831,29 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         return Schema.is(NotDelivered)(error)
           ? error
           : refused("NotAttempted")(reasonOf(error));
-      })
+      }),
+      (sending) => (queue ? settleBeforeCaller(sending) : sending)
     );
   });
+
+  const transmit = <B>(
+    to: string,
+    body: string | LexiconRecordValue,
+    options: SendOptions,
+    before: (id: string, did: string) => Effect.Effect<B, NotDelivered>,
+    omitSelf = false
+  ) =>
+    transmitQueued(
+      to,
+      body,
+      { ...options, queue: false },
+      before,
+      omitSelf
+    ).pipe(
+      Effect.catchTag("Queued", (queued) =>
+        Effect.fail(refused("Uncertain")(queued.reason))
+      )
+    );
 
   const confirmHandled = Effect.fn("RatKing.confirmHandled")(
     function* confirmHandled(id: string) {
@@ -4150,6 +4620,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     yield* Deferred.succeed(asks, journal);
     yield* Ref.set(established, Option.some(own));
     yield* Deferred.succeed(self, own);
+    yield* outboxTicker(own, facts, deliver).pipe(Effect.forkScoped);
     yield* attention.refresh.pipe(
       Deadline.timeout("2 seconds"),
       Effect.catchCause((cause) =>
@@ -5266,7 +5737,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
   const awaitReader = currentReader.pipe(
     Effect.flatMap((reader) =>
-      ReaderState.$is("Live")(reader)
+      ReaderState.$is("Live")(reader) || ReaderState.$is("Retrying")(reader)
         ? Effect.void
         : Effect.fail(
             new AskFailed({
@@ -5390,10 +5861,10 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         const journal = yield* Deferred.await(asks);
 
         return yield* Effect.gen(function* askAndWait() {
-          const { delivered, extra, sent } = yield* transmit(
+          const { delivered, extra, sent } = yield* transmitQueued(
             to,
             body,
-            { ...options, kind: "ask" },
+            { queue: true, ...options, kind: "ask" },
             (id, did) =>
               Effect.gen(function* registerAsk() {
                 const entry: PendingAskValue = {
@@ -5556,6 +6027,10 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         Effect.mapError((error) => new IssuerError({ reason: String(error) }))
       );
     }),
+    flush: unlessBarred.pipe(
+      Effect.andThen(awaitSelf),
+      Effect.flatMap(flushOutbox)
+    ),
     handled: (id) =>
       unlessBarred.pipe(Effect.andThen(confirmHandled(id)), foreground),
     list: Effect.gen(function* list() {
@@ -5689,6 +6164,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       const originalId = record.value.originalId ?? id;
 
       const replyOptions: SendOptions = {
+        queue: true,
         ...options,
         ...inheritedThreadEncryption(record.value, options),
         cc: recipients.slice(1),
@@ -5700,7 +6176,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         thread: record.value.thread ?? originalId,
       };
 
-      const { delivered, sent } = yield* transmit(
+      const { delivered, sent } = yield* transmitQueued(
         target,
         body,
         replyOptions,
@@ -5828,10 +6304,10 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         return yield* quietAsk();
       }
 
-      const { delivered, sent } = yield* transmit(
+      const { delivered, sent } = yield* transmitQueued(
         to,
         body,
-        options ?? {},
+        { queue: true, ...options },
         () => Effect.void
       );
 
@@ -5856,11 +6332,17 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         ? yield* (yield* Deferred.await(asks)).pending
         : [];
 
+      const outbox = yield* Option.match(current, {
+        onNone: () => Effect.succeed(Option.none<OutboxSummary>()),
+        onSome: ({ name }) => outboxSummary(name),
+      });
+
       return {
         endpoint: settings.endpoint,
         openAsks: pendingAsks.filter(
           (ask) => ask.state === "pending" || ask.state === "nudged"
         ).length,
+        outbox: Option.getOrUndefined(outbox),
         quarantine: yield* Option.match(current, {
           onNone: () =>
             Effect.succeed<Quarantined>({ count: 0, latest: Option.none() }),

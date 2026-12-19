@@ -1,8 +1,9 @@
 import { Settings } from "@rat-king/ratking-client/config";
 import { Directory } from "@rat-king/ratking-client/directory";
-import { Inbox } from "@rat-king/ratking-client/ratking";
+import { outboxLine } from "@rat-king/ratking-client/outbox-view";
+import { Inbox, RatKing } from "@rat-king/ratking-client/ratking";
 import { SecretStore } from "@rat-king/ratking-client/secrets";
-import { Effect, Option, Result } from "effect";
+import { Clock, Effect, Option, Result } from "effect";
 import { Command } from "effect/cli";
 
 import { inheritedName } from "./harness.ts";
@@ -98,7 +99,19 @@ const nameChecks = Effect.fn("RatkingCli.nameChecks")(function* nameChecks(
     ? { check: "mailbox", detail: holderLine(reached.success), ok: true }
     : { check: "mailbox", detail: reached.failure.reason, ok: false };
 
-  return [key, mailbox];
+  const { outbox } = yield* RatKing.use((ratking) => ratking.status);
+  const now = yield* Clock.currentTimeMillis;
+
+  const parked: Check = {
+    check: "outbox",
+    detail:
+      outbox === undefined
+        ? "unreadable"
+        : Option.getOrElse(outboxLine(outbox, now), () => "empty"),
+    ok: outbox !== undefined && outbox.queued === 0,
+  };
+
+  return [key, mailbox, parked];
 });
 
 export const doctorCommand = Command.make("doctor", commonFlags, (args) =>

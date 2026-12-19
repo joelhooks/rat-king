@@ -189,7 +189,9 @@ Set `dueBy` to a Unix timestamp in milliseconds to request one quiet no-reply nu
 
 Journal writes are atomic and malformed journals fail closed. The mailbox and Pi display are not one transaction: an abrupt crash before admission can leave a pending entry with no accepted envelope, and a crash after checkpointing a nudge but before Pi queues it can lose that notice. Completed operations preserve pending state and suppress repeat nudges across restarts. Closed entries remain in the journal; compaction is not implemented.
 
-`handover`, `cancel`, `cwd` targeting and `openProjectPaneIfMissing` are refused with a clear error. A send the mailbox did not take returns `NOT DELIVERED: <code>`, with no fallback.
+`handover`, `cancel`, `cwd` targeting and `openProjectPaneIfMissing` are refused with a clear error. A send the mailbox refused returns `NOT DELIVERED: <code>`, with no fallback.
+
+A send, ask or reply the mailbox could not confirm (unreachable, 5xx, no answer within a request deadline) is not lost. Its sealed envelope (still encrypted when the send was) waits in `state/outbox/<name-label>/`, in 0600 files under a 0700 directory, and the tool says `queued: will deliver when the mailbox is back`. The reader replays the outbox in send order every 5 to 15 seconds, jittered, and every later send replays it first, using the same message id, so a send the mailbox took but never acknowledged lands once. New mail waits behind an outbox the mailbox still refuses. After two hours an envelope leaves the outbox as a loud `NOT DELIVERED: Uncertain` notice, and `status` and `pending` show the queued count, the oldest age and anything that gave up. Credential, validation and mailbox refusals never queue. An ask may park while the reader is retrying; its reply waits in the mailbox.
 
 ## Presence
 

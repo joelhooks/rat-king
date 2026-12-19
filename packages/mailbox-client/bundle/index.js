@@ -5009,6 +5009,15 @@ var RENEW_FLOOR_MS = 250;
 var LEASE_TTL_MS = 3e5;
 var HELD_RETRY_JITTER_MS = 2e3;
 var heldRetryDelay = (remaining3, jitter) => Math.max(1, Math.min(1e4 - HELD_RETRY_JITTER_MS, remaining3) + jitter);
+var INTAKE_RETRY_FIRST_MS = 250;
+var INTAKE_RETRY_CAP_MS = 8e3;
+var intakeRetryDelay = (attempt) => Random.nextBetween(
+  0,
+  Math.min(
+    INTAKE_RETRY_CAP_MS,
+    INTAKE_RETRY_FIRST_MS * 2 ** Math.min(Math.max(attempt, 0), 10)
+  )
+).pipe(Effect31.map((delay) => Duration3.millis(Math.max(1, delay))));
 var attemptTimedOut = (reason) => new MailboxClientError({ error: "MailboxUnavailable", reason });
 var TIMED_OUT = "Renewal attempt timed out";
 var unavailable = (error) => error.status === void 0 ? error.error === "MailboxUnavailable" || error.error === "SocketDisconnected" : error.status >= 500 && error.status < 600 || error.status === 429;
@@ -5318,11 +5327,18 @@ var consume = (mailbox, did, handler, options) => Effect31.scoped(
       Stream2.tap(() => recovered(false)),
       Stream2.tapError((error) => retrying(error, true)),
       Stream2.retry(
-        Schedule3.spaced("1 second").pipe(
+        Schedule3.spaced("0 millis").pipe(
+          Schedule3.setInputType(),
+          Schedule3.modifyDelay(
+            ({ attempt }) => intakeRetryDelay(attempt - 1)
+          ),
           Schedule3.while(
-            ({ input }) => Clock6.currentTimeMillis.pipe(
+            ({
+              input,
+              duration
+            }) => Clock6.currentTimeMillis.pipe(
               Effect31.map(
-                (now) => unavailable(input) && intakeFailureSince !== null && now - intakeFailureSince + 1e3 < LEASE_TTL_MS
+                (now) => unavailable(input) && intakeFailureSince !== null && now - intakeFailureSince + Duration3.toMillis(duration) < LEASE_TTL_MS
               )
             )
           )
@@ -6883,6 +6899,8 @@ export {
   Document,
   Documents,
   HELD_RETRY_JITTER_MS,
+  INTAKE_RETRY_CAP_MS,
+  INTAKE_RETRY_FIRST_MS,
   Identity2 as Identity,
   Kind,
   MailboxClientError,
@@ -6909,6 +6927,7 @@ export {
   heldRetryDelay,
   importAgreement,
   importSigning,
+  intakeRetryDelay,
   layer,
   listPage,
   lookupPresence,

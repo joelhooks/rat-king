@@ -49,13 +49,38 @@ export type ProofModeValue = typeof ProofMode.Type;
 export class StepFailed extends Schema.TaggedError<StepFailed>()("StepFailed", {
   class: ProofClass,
   detail: Schema.String,
+  unreachable: Schema.optionalKey(Schema.Boolean),
 }) {}
+
+const UNREACHABLE =
+  /\bunreachable\b|connection failed|MailboxUnavailable|\bHTTP 5\d\d\b|\(5\d\d\)/iu;
+
+export const unreachableDetail = (detail: string) => UNREACHABLE.test(detail);
+
+const Unreachable = Schema.Union([
+  Schema.Struct({ _tag: Schema.Literal("Queued") }),
+  Schema.Struct({
+    _tag: Schema.Literal("NotDelivered"),
+    code: Schema.Literal("Uncertain"),
+  }),
+  Schema.Struct({
+    _tag: Schema.Literal("MailboxClientError"),
+    error: Schema.Literal("MailboxUnavailable"),
+  }),
+]);
+
+const Reasoned = Schema.Struct({ reason: Schema.String });
+
+export const unreachableCause = (error: { readonly _tag: string }) =>
+  Schema.is(Unreachable)(error) ||
+  (Schema.is(Reasoned)(error) && unreachableDetail(error.reason));
 
 export class ProofSteps extends Context.Service<
   ProofSteps,
   {
     readonly importGraphs: Effect.Effect<void, StepFailed>;
     readonly health: Effect.Effect<void, StepFailed>;
+    readonly recheck: Effect.Effect<void, StepFailed>;
     readonly mint: Effect.Effect<void, StepFailed>;
     readonly lease: Effect.Effect<void, StepFailed>;
     readonly exchange: Effect.Effect<void, StepFailed>;
@@ -250,6 +275,32 @@ export const runProof = Effect.fn("ClientProof.run")(function* runProof(
       : Effect.void
   );
 
+  const reclassify = (failed: StepFailed, after: number) =>
+    Effect.gen(function* reclassifyProofFailure() {
+      if (failed.unreachable === true || unreachableDetail(failed.detail)) {
+        return new StepFailed({
+          class: "mailbox-unavailable",
+          detail: `issuer or mailbox unreachable mid-proof: ${failed.detail}`,
+        });
+      }
+
+      if (deadline - after < RECHECK_MS) {
+        return failed;
+      }
+
+      const mailbox = yield* guarded(steps.recheck).pipe(
+        Effect.timeout(RECHECK_MS),
+        Effect.result
+      );
+
+      return Result.isFailure(mailbox)
+        ? new StepFailed({
+            class: "mailbox-unavailable",
+            detail: `mailbox went away mid-proof: ${failed.detail}`,
+          })
+        : failed;
+    });
+
   return yield* Effect.gen(function* proofLoop() {
     const records: (typeof StepRecord.Type)[] = [];
     let failure: typeof ProofFailure.Type | undefined;
@@ -299,25 +350,10 @@ export const runProof = Effect.fn("ClientProof.run")(function* runProof(
         cleanup = settled(outcome);
         trace.cleanup = cleanup;
       } else if (Result.isFailure(outcome)) {
-        let failed = outcome.failure;
-
-        if (
-          failed.class === "proof" &&
-          recheckable.has(step) &&
-          deadline - after >= RECHECK_MS
-        ) {
-          const mailbox = yield* guarded(steps.health).pipe(
-            Effect.timeout(RECHECK_MS),
-            Effect.result
-          );
-
-          if (Result.isFailure(mailbox)) {
-            failed = new StepFailed({
-              class: "mailbox-unavailable",
-              detail: `mailbox went away mid-proof: ${failed.detail}`,
-            });
-          }
-        }
+        const failed =
+          outcome.failure.class === "proof" && recheckable.has(step)
+            ? yield* reclassify(outcome.failure, after)
+            : outcome.failure;
 
         failure = {
           class: failed.class,
