@@ -55,6 +55,10 @@ const clientCommands = [
   ["role list", false],
   ["envelope", true],
   ["envelope verify", true],
+  ["desk-wake", true],
+  ["desk-wake sleep", true],
+  ["desk-wake release", true],
+  ["desk-wake probe", true],
 ] as const;
 
 const mailboxCommands = [

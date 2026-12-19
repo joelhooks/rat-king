@@ -261,8 +261,11 @@ export const maintenanceStatusRows = Effect.fn("Maintenance.statusRows")(
   }
 );
 
-const readDirectory = Effect.fn("MaintenanceInbox.readDirectory")(
-  function* readDirectory({ alarmGid, inbox }: Inbox) {
+export const readInboxDirectory = Effect.fn("MaintenanceInbox.readDirectory")(
+  function* readInboxDirectory({
+    alarmGid,
+    inbox,
+  }: Pick<Inbox, "alarmGid" | "inbox">) {
     const fs = yield* FileSystem.FileSystem;
     const info = yield* fs.lstat(inbox.path);
 
@@ -286,12 +289,21 @@ const readDirectory = Effect.fn("MaintenanceInbox.readDirectory")(
   }
 );
 
-const inspectDrop = Effect.fn("MaintenanceInbox.inspectDrop")(
-  function* inspectDrop(file: string, uid: number, gid: number) {
+const decodeMaintenanceDrop = (text: string) =>
+  decodeDrop(text, { onExcessProperty: "error" });
+
+export const inspectInboxFile = Effect.fn("MaintenanceInbox.inspectFile")(
+  function* inspectInboxFile<A>(
+    file: string,
+    uid: number,
+    gid: number,
+    decode: (text: string) => Option.Option<A>,
+    limit: number
+  ) {
     const fs = yield* FileSystem.FileSystem;
     const listed = yield* fs.lstat(file);
 
-    if (listed.type !== "File" || listed.size > BigInt(maxBytes)) {
+    if (listed.type !== "File" || listed.size > BigInt(limit)) {
       return Result.fail("invalid request file or JSON");
     }
 
@@ -319,7 +331,7 @@ const inspectDrop = Effect.fn("MaintenanceInbox.inspectDrop")(
       return null;
     }
 
-    const bytes = yield* handle.readAlloc(maxBytes + 1);
+    const bytes = yield* handle.readAlloc(limit + 1);
     const content = Option.getOrElse(bytes, () => new Uint8Array());
 
     if (content.byteLength !== Number(stat.size)) {
@@ -334,7 +346,7 @@ const inspectDrop = Effect.fn("MaintenanceInbox.inspectDrop")(
       return Result.fail("invalid request file or JSON");
     }
 
-    const drop = decodeDrop(text.value, { onExcessProperty: "error" });
+    const drop = decode(text.value);
 
     return Option.isSome(drop)
       ? Result.succeed(drop.value)
@@ -459,7 +471,13 @@ const cancellationIndex = Effect.fn("MaintenanceInbox.ends")(
         continue;
       }
 
-      const drop = yield* inspectDrop(`${path}/${name}`, operatorUid, gid);
+      const drop = yield* inspectInboxFile(
+        `${path}/${name}`,
+        operatorUid,
+        gid,
+        decodeMaintenanceDrop,
+        maxBytes
+      );
 
       if (
         drop === null ||
@@ -590,7 +608,7 @@ const decide = Effect.fn("MaintenanceInbox.decide")(function* decide(
 export const ingestMaintenance = Effect.fn("MaintenanceInbox.ingest")(
   function* ingestMaintenance(config: Inbox) {
     const { document, state } = yield* readState(config.directory);
-    const { files: entriesOnDisk, gid } = yield* readDirectory(config);
+    const { files: entriesOnDisk, gid } = yield* readInboxDirectory(config);
     const files = new Set(entriesOnDisk);
     const now = yield* Clock.currentTimeMillis;
     const names = [...files].toSorted();
@@ -643,7 +661,13 @@ export const ingestMaintenance = Effect.fn("MaintenanceInbox.ingest")(
       const drop =
         ahead > 0
           ? Result.fail("request ID timestamp is more than five minutes ahead")
-          : yield* inspectDrop(`${path}/${name}`, operatorUid, gid);
+          : yield* inspectInboxFile(
+              `${path}/${name}`,
+              operatorUid,
+              gid,
+              decodeMaintenanceDrop,
+              maxBytes
+            );
 
       const decision = yield* decide(config, windows, id, drop, now, ends);
 

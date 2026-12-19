@@ -101,8 +101,12 @@ export const collectWakeHealth = Effect.fn("Alarm.collectWakeHealth")(
 );
 
 export const collectDeskWakeHealth = Effect.fn("Alarm.collectDeskWakeHealth")(
-  function* collectDeskWakeHealth(config: StageConfigValue) {
-    const desks = new Set(config.alarm?.wakeOnMail?.map(({ name }) => name));
+  function* collectDeskWakeHealth(
+    config: StageConfigValue,
+    names: readonly string[],
+    cycle?: number
+  ) {
+    const desks = new Set(names);
 
     if (desks.size === 0) {
       return [];
@@ -112,7 +116,9 @@ export const collectDeskWakeHealth = Effect.fn("Alarm.collectDeskWakeHealth")(
       config,
       [...desks],
       "",
-      true
+      true,
+      "desk-wake",
+      cycle
     );
 
     return yield* Effect.forEach(
@@ -138,7 +144,7 @@ export const collectDeskWakeHealth = Effect.fn("Alarm.collectDeskWakeHealth")(
   Effect.scoped,
   (effect) =>
     effect.pipe(
-      Effect.timeout("15 seconds"),
+      Effect.timeout("20 seconds"),
       Effect.orElseSucceed(() => null)
     )
 );

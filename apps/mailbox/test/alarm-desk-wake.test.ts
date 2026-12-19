@@ -142,7 +142,7 @@ const step = Effect.fn("Test.deskWakeTick")(function* step(
   real.journal = yield* runAlarmCycle(
     real.journal,
     Effect.succeed(healthy),
-    Effect.succeed([{ health: healthOf(tick.message, now), name: desk }]),
+    () => Effect.succeed([{ health: healthOf(tick.message, now), name: desk }]),
     tick.enabled ? optedIn : settings,
     {
       ...ports,
@@ -305,9 +305,10 @@ it.effect.prop(
         Effect.sync(() => {
           sweeping = true;
         }).pipe(Effect.andThen(Effect.never)),
-        Effect.sleep(delay).pipe(
-          Effect.as([{ health: healthOf(message, now), name: desk }])
-        ),
+        () =>
+          Effect.sleep(delay).pipe(
+            Effect.as([{ health: healthOf(message, now), name: desk }])
+          ),
         optedIn,
         {
           ...ports,
@@ -372,7 +373,7 @@ it.effect.prop(
       const journal = yield* runAlarmCycle(
         prior,
         Effect.succeed(healthy),
-        Effect.succeed(partial ? [{ health: null, name: desk }] : null),
+        () => Effect.succeed(partial ? [{ health: null, name: desk }] : null),
         optedIn,
         {
           ...ports,
@@ -389,7 +390,7 @@ it.effect.prop(
 
       const reason = "Desk wake nameHealth read unavailable";
 
-      expect(deskWakeReadings(reloaded, optedIn)[key]).toEqual({
+      expect(deskWakeReadings(reloaded)[key]).toEqual({
         evidence: reason,
         status: "unknown",
       });
@@ -420,11 +421,12 @@ it.effect.prop(
         yield* runAlarmCycle(
           emptyJournal,
           Effect.succeed(healthy),
-          Effect.succeed(
-            outcome === "read_unavailable"
-              ? null
-              : [{ health: healthOf(message, now), name: desk }]
-          ),
+          () =>
+            Effect.succeed(
+              outcome === "read_unavailable"
+                ? null
+                : [{ health: healthOf(message, now), name: desk }]
+            ),
           optedIn,
           {
             ...ports,

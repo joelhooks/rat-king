@@ -1,7 +1,10 @@
-import { Clock, Effect, FileSystem, Option, Path } from "effect";
+import { Clock, Effect, FileSystem, Option, Path, Schema } from "effect";
 
+import { DeskWakeStatus } from "../../packages/ratking-client/src/desk-wake.ts";
 import { alarmSourceMetadata } from "./alarm-config.ts";
 import type { AlarmSettingsValue } from "./alarm-config.ts";
+import { deskWakeStatus } from "./alarm-desk-wake.ts";
+import type { DeskWakeStateValue } from "./alarm-desk-wake.ts";
 import type { AlarmHeartbeat } from "./alarm-heartbeat-schema.ts";
 import { maintenanceStatusRows } from "./maintenance-inbox.ts";
 import { FleetError } from "./stage-config.ts";
@@ -96,22 +99,14 @@ const statusDirectory = Effect.fn("Maintenance.statusDirectory")(
   }
 );
 
-export const publishMaintenanceStatus = Effect.fn("Maintenance.publishStatus")(
-  function* publishMaintenanceStatus(
-    settings: AlarmSettingsValue,
-    stateDirectory: string,
-    heartbeat: typeof AlarmHeartbeat.Type
+const writeStatusFile = Effect.fn("Maintenance.writeStatusFile")(
+  function* writeStatusFile<E, R>(
+    file: string,
+    contents: Effect.Effect<Uint8Array, E, R>
   ) {
-    const file = settings.maintenanceStatusPath;
-
-    if (file === undefined) {
-      return;
-    }
-
     const fs = yield* FileSystem.FileSystem;
     const { directory, gid } = yield* statusDirectory(file);
-    const now = yield* Clock.currentTimeMillis;
-    const rows = yield* maintenanceStatusRows(stateDirectory, now);
+    const bytes = yield* contents;
 
     const temp = yield* fs.makeTempFileScoped({
       directory,
@@ -121,7 +116,7 @@ export const publishMaintenanceStatus = Effect.fn("Maintenance.publishStatus")(
     yield* fs.chmod(temp, 0o600);
 
     const handle = yield* fs.open(temp, { flag: "w", noFollow: true });
-    yield* handle.writeAll(encodeStatus(settings, now, heartbeat, rows));
+    yield* handle.writeAll(bytes);
 
     yield* handle.stat.pipe(
       Effect.filterOrFail(
@@ -134,6 +129,62 @@ export const publishMaintenanceStatus = Effect.fn("Maintenance.publishStatus")(
     yield* handle.sync;
     yield* fs.rename(temp, file);
   },
-  Effect.scoped,
+  Effect.scoped
+);
+
+export const publishMaintenanceStatus = Effect.fn("Maintenance.publishStatus")(
+  function* publishMaintenanceStatus(
+    settings: AlarmSettingsValue,
+    stateDirectory: string,
+    heartbeat: typeof AlarmHeartbeat.Type
+  ) {
+    const file = settings.maintenanceStatusPath;
+
+    if (file === undefined) {
+      return;
+    }
+
+    yield* writeStatusFile(
+      file,
+      Effect.gen(function* contents() {
+        const now = yield* Clock.currentTimeMillis;
+        const rows = yield* maintenanceStatusRows(stateDirectory, now);
+
+        return encodeStatus(settings, now, heartbeat, rows);
+      })
+    );
+  },
   Effect.mapError(unavailable)
+);
+
+export const DESK_WAKE_STATUS_FILE = "desk-wake.json";
+
+export const publishDeskWakeStatus = Effect.fn("Maintenance.publishDeskWake")(
+  function* publishDeskWakeStatus(
+    settings: AlarmSettingsValue,
+    state: DeskWakeStateValue | undefined
+  ) {
+    const file = settings.maintenanceStatusPath;
+
+    if (file === undefined) {
+      return;
+    }
+
+    const path = yield* Path.Path;
+    const now = yield* Clock.currentTimeMillis;
+
+    const status = deskWakeStatus(state, settings.wakeOnMail ?? [], now);
+
+    const text = yield* Schema.encodeEffect(
+      Schema.fromJsonString(DeskWakeStatus)
+    )(status);
+
+    yield* writeStatusFile(
+      path.join(path.dirname(file), DESK_WAKE_STATUS_FILE),
+      Effect.succeed(new TextEncoder().encode(`${text}\n`))
+    );
+  },
+  Effect.mapError(
+    () => new FleetError({ reason: "Desk wake status export unavailable" })
+  )
 );

@@ -30,11 +30,27 @@ const fixture = Effect.fn("Test.wakeObservation")(function* wakeFixture(
   ship: typeof ShipSettings.Type,
   n: number,
   body: typeof NameHealth.Output.Encoded = health,
-  fallback?: (name: string) => Response
+  fallback?: (name: string) => Response,
+  lookup: readonly string[] = []
 ) {
   const signer = yield* identity("did:web:operator.example.invalid");
   const target = yield* identity("did:web:target.example.invalid");
   const name = `target-${n}`;
+
+  const live = new Map(
+    yield* Effect.all(
+      lookup.map((entry) =>
+        Effect.gen(function* liveEntry() {
+          const found = yield* identity(`did:web:${entry}.example.invalid`);
+
+          return [
+            entry,
+            { did: found.did, document: yield* document(found), name: entry },
+          ] as const;
+        })
+      )
+    )
+  );
 
   const settings = {
     didTemplate: "did:web:example.invalid:{agent}",
@@ -94,7 +110,18 @@ const fixture = Effect.fn("Test.wakeObservation")(function* wakeFixture(
               return HttpClientResponse.fromWeb(request, fallback(name));
             }
 
-            expect(url.searchParams.get("name")).toBe(name);
+            if (url.pathname.endsWith("identity.listNames")) {
+              const row = live.get(url.searchParams.get("match") ?? "");
+
+              return HttpClientResponse.fromWeb(
+                request,
+                Response.json({ names: row === undefined ? [] : [row] })
+              );
+            }
+
+            expect([name, ...live.keys()]).toContain(
+              url.searchParams.get("name")
+            );
 
             return HttpClientResponse.fromWeb(request, Response.json(body));
           })
@@ -465,10 +492,10 @@ it.effect.prop(
       const desks = [{ name }, { name }];
       expect(
         yield* observe(
-          collectDeskWakeHealth({
-            ...config,
-            alarm: { ...config.alarm, wakeOnMail: desks },
-          })
+          collectDeskWakeHealth(
+            { ...config, alarm: { ...config.alarm, wakeOnMail: desks } },
+            [...new Set(desks.map((desk) => desk.name))]
+          )
         )
       ).toMatchObject([{ name }]);
       expect(seen).toHaveLength(1);
@@ -477,7 +504,7 @@ it.effect.prop(
 );
 
 it.effect.prop(
-  "an opted-in desk missing from the directory names the lookup failure without an HTTP request",
+  "a desk absent from the directory snapshot and the live lookup names the failure without a health read",
   cases,
   ([base, alarm, ship, n]) =>
     Effect.gen(function* unresolvedDesk() {
@@ -492,10 +519,10 @@ it.effect.prop(
       const reason = "Desk wake name not in the alarm directory";
 
       const sightings = yield* observe(
-        collectDeskWakeHealth({
-          ...config,
-          alarm: { ...config.alarm, wakeOnMail: desks },
-        })
+        collectDeskWakeHealth(
+          { ...config, alarm: { ...config.alarm, wakeOnMail: desks } },
+          [name]
+        )
       );
 
       const state = yield* collectDeskWake(
@@ -517,7 +544,7 @@ it.effect.prop(
         })
       );
 
-      expect(state.readings[`mail.wake/${name}`]).toEqual({
+      expect(state.readings?.[`mail.wake/${name}`]).toEqual({
         evidence: reason,
         status: "unknown",
       });
@@ -531,7 +558,38 @@ it.effect.prop(
         }),
       ]);
 
-      expect(seen).toEqual([]);
+      expect(seen.every((path) => path.endsWith("identity.listNames"))).toBe(
+        true
+      );
+    }),
+  options
+);
+
+it.effect.prop(
+  "a desk registered after the directory snapshot resolves through the live lookup and gets its health read",
+  cases,
+  ([base, alarm, ship, n]) =>
+    Effect.gen(function* liveLookup() {
+      const fresh = `fresh-${n}`;
+
+      const { config, observe, seen } = yield* fixture(
+        base,
+        alarm,
+        ship,
+        n,
+        health,
+        undefined,
+        [fresh]
+      );
+
+      const sightings = yield* observe(collectDeskWakeHealth(config, [fresh]));
+
+      expect(sightings).toMatchObject([
+        { health: { complete: true }, name: fresh },
+      ]);
+      expect(seen.some((path) => path.endsWith("mailbox.nameHealth"))).toBe(
+        true
+      );
     }),
   options
 );
