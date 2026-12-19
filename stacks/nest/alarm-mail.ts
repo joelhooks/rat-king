@@ -1,9 +1,10 @@
 import { NodeHttpClient } from "@effect/platform-node";
-import { Effect, Schema } from "effect";
+import { Clock, Effect, Schema } from "effect";
 import type { HttpClient } from "effect/http";
 
 import * as Wake from "../../packages/lexicon/src/desk.wake.ts";
 import { SendOutcomes } from "../../packages/mailbox-client/src/index.ts";
+import type { Resolved } from "../../packages/ratking-client/src/directory.ts";
 import { encodePayload } from "../../packages/ratking-client/src/payload.ts";
 import type { AlarmKeyValue } from "./alarm-config.ts";
 import type { PendingWake } from "./alarm-desk-wake.ts";
@@ -56,35 +57,60 @@ const completeMaintenanceTargets =
       return target === null ? targets : [...targets, target];
     });
 
-const DESK_LOOKUP_LIMIT = 16;
+export const DESK_LOOKUP_LIMIT = 64;
+
+export const lookupWindow = (
+  names: readonly string[],
+  cycle: number,
+  limit = DESK_LOOKUP_LIMIT
+) => {
+  const ordered = names.toSorted();
+
+  if (ordered.length <= limit) {
+    return ordered;
+  }
+
+  const start = (cycle * limit) % ordered.length;
+
+  return [...ordered.slice(start), ...ordered.slice(0, start)].slice(0, limit);
+};
 
 const completeDeskTargets =
   (
     config: StageConfigValue,
     names: readonly string[]
   ): CompleteNotificationTargets =>
-  (identity, targets, missingFromSnapshot) =>
+  (identity, targets) =>
     Effect.gen(function* complete() {
       const known = new Set(targets.map(({ name }) => name));
+      const now = yield* Clock.currentTimeMillis;
+      const found: Resolved[] = [];
 
-      const missing = yield* Effect.filter(
-        names.filter((name) => !known.has(name)).slice(0, DESK_LOOKUP_LIMIT),
-        missingFromSnapshot
-      );
-
-      const found = yield* Effect.forEach(
-        missing,
+      yield* Effect.forEach(
+        lookupWindow(
+          names.filter((name) => !known.has(name)),
+          Math.floor(now / 60_000)
+        ),
         (name) =>
           maintenanceRecipient(
             config.runtime.RAT_KING_ENDPOINT,
             config.runtime.RAT_KING_SERVICE_DID,
             identity,
             name
-          ).pipe(Effect.orElseSucceed(() => null)),
-        { concurrency: 4 }
-      );
+          ).pipe(
+            Effect.tap((target) =>
+              Effect.sync(() => {
+                if (target !== null) {
+                  found.push(target);
+                }
+              })
+            ),
+            Effect.ignore
+          ),
+        { concurrency: 8, discard: true }
+      ).pipe(Effect.timeoutOption("8 seconds"));
 
-      return [...targets, ...found.filter((target) => target !== null)];
+      return [...targets, ...found];
     });
 
 export const prepareAlarmMail = Effect.fn("Alarm.prepareMail")(
@@ -380,7 +406,7 @@ const sendCanaryProbe = Effect.fn("Alarm.sendCanaryProbe")(
       });
     }
 
-    return yield* Effect.void;
+    return envelope.aad.messageId;
   },
   Effect.scoped
 );

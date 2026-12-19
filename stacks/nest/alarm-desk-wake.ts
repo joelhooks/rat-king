@@ -22,6 +22,12 @@ export const CANARY_RESLEEP_GRACE_MS = 2 * 3_600_000;
 
 const DESK_MEMORY_MS = 7 * 86_400_000;
 
+export const SLEEP_ARM_MS = 24 * 3_600_000;
+
+export const WAKE_FAILING_MS = 60 * 60_000;
+
+export const SLEEP_TTL_MS = 7 * 86_400_000;
+
 const Pending = Schema.Struct({
   envelope: EncryptedEnvelope,
   recipient: Schema.String,
@@ -34,6 +40,7 @@ const Wait = Schema.Struct({
 
 const Desk = Schema.Struct({
   asleep: Schema.optionalKey(Schema.Literal(true)),
+  failed: Schema.optionalKey(Schema.Finite),
   lastSent: Schema.optionalKey(Schema.Finite),
   lastWanted: Schema.optionalKey(Schema.Finite),
   read: Schema.optionalKey(
@@ -47,10 +54,12 @@ type DeskValue = typeof Desk.Type;
 const Probe = Schema.Struct({
   at: Schema.Finite,
   broken: Schema.optionalKey(Schema.Literal(true)),
-  stage: Schema.Literals(["mailed", "wanted", "sent"]),
+  messageId: Schema.String,
+  stage: Schema.Literals(["mailed", "wanted", "sent", "restored"]),
 });
 
 const Canary = Schema.Struct({
+  firing: Schema.optionalKey(Schema.Literal(true)),
   lastOk: Schema.optionalKey(Schema.Finite),
   name: Schema.String,
   probe: Schema.optionalKey(Probe),
@@ -91,7 +100,7 @@ export interface DeskWakePorts<R> {
   readonly probe?: (
     name: string,
     text: string
-  ) => Effect.Effect<void, FleetError, R>;
+  ) => Effect.Effect<string, FleetError, R>;
 }
 
 type Configured = NonNullable<AlarmSettingsValue["wakeOnMail"]>;
@@ -146,7 +155,8 @@ type DeskWakeAction =
   | "canary_mailed"
   | "canary_failed"
   | "canary_ok"
-  | "canary_broken";
+  | "canary_broken"
+  | "expired";
 
 const logDeskWake = (action: DeskWakeAction, name: string, reason?: string) =>
   Console.log(JSON.stringify({ action, name, reason, source: "desk_wake" }));
@@ -278,6 +288,17 @@ export const readNames = (configured: Configured, state: State) => [
   ]),
 ];
 
+export const registrationExpiry = (desk: DeskValue) =>
+  desk.registered === undefined
+    ? null
+    : desk.registered + (desk.asleep === true ? SLEEP_TTL_MS : SLEEP_ARM_MS);
+
+const registrationExpired = (desk: DeskValue, now: number) => {
+  const expiry = registrationExpiry(desk);
+
+  return expiry !== null && now > expiry;
+};
+
 interface RegistrationStep {
   readonly desk: DeskValue;
   readonly log?: DeskWakeAction;
@@ -294,6 +315,10 @@ const observeRegistration = (
 
   if (health.retired === true) {
     return { desk: withoutRegistration(desk), log: "retired" };
+  }
+
+  if (registrationExpired(desk, now)) {
+    return { desk: withoutRegistration(desk), log: "expired" };
   }
 
   if (!leaseLive(health, now)) {
@@ -322,7 +347,10 @@ const unreadEvidence = (sighting: DeskWakeSighting | undefined) =>
     ? "Desk wake name not in the alarm directory"
     : "Desk wake nameHealth read unavailable";
 
-type Waking = { readonly waker: string | undefined } | null;
+type Waking = {
+  readonly configured: boolean;
+  readonly waker: string | undefined;
+} | null;
 
 const inspectDesk = (
   name: string,
@@ -366,7 +394,11 @@ const inspectDesk = (
   const wake = health.oldestWakeSinceAck ?? null;
   const id = wakeWanted(health, now);
 
-  if (waking === null || wake === null || id === undefined) {
+  const stillWaking =
+    waking !== null &&
+    (waking.configured || observed.desk.registered !== undefined);
+
+  if (!stillWaking || wake === null || id === undefined) {
     out.readings[`mail.wake/${name}`] = { status: "ok" };
 
     return;
@@ -378,7 +410,7 @@ const inspectDesk = (
     out.requests.set(id, {
       name,
       record: recordOf(name, wake),
-      waker: waking.waker ?? "mischief/worker",
+      waker: waking?.waker ?? "mischief/worker",
     });
   }
 };
@@ -418,7 +450,9 @@ const inspectDesks = (
   for (const name of names) {
     inspectDesk(
       name,
-      wakeSet.has(name) ? { waker: wakers.get(name) } : null,
+      wakeSet.has(name)
+        ? { configured: wakers.has(name), waker: wakers.get(name) }
+        : null,
       seen.get(name),
       state,
       now,
@@ -429,13 +463,22 @@ const inspectDesks = (
   return out;
 };
 
-const canaryEvidence: Record<typeof Probe.Type.stage, string> = {
+type Stage = typeof Probe.Type.stage;
+
+const canaryEvidence: Record<Stage, string> = {
   mailed:
-    "Wake canary mail never became a wanted wake: check the sleep registration and the alarm's health read",
-  sent: "desk.wake was sent but the canary did not wake and acknowledge: check the Mischief postbox, desk host and Muster restore",
+    "Wake canary probe never became a wanted wake: check the sleep registration and the alarm's health read",
+  restored:
+    "The canary was restored but did not acknowledge its probe: check the desk's reader and inbox",
+  sent: "desk.wake for the canary's probe was sent but the canary was not restored: check the Mischief postbox, desk host and Muster restore",
   wanted:
-    "The canary's wake was wanted but desk.wake was not sent: check the alarm's waker delivery",
+    "The canary's probe wake was wanted but desk.wake was not sent: check the alarm's waker delivery",
 };
+
+const stageOrder: readonly Stage[] = ["mailed", "wanted", "sent", "restored"];
+
+const furthest = (left: Stage, right: Stage) =>
+  stageOrder.indexOf(right) > stageOrder.indexOf(left) ? right : left;
 
 const withoutProbe = ({ probe: _probe, ...rest }: CanaryValue): CanaryValue =>
   rest;
@@ -446,33 +489,59 @@ interface ProbeStep {
   readonly reading: AlarmReadingValue;
 }
 
+export interface ProbeProgress {
+  readonly sent: ReadonlySet<string>;
+  readonly wanted: ReadonlySet<string>;
+}
+
+const probeStage = (
+  probe: typeof Probe.Type,
+  health: MailboxHealthValue | undefined,
+  progress: ProbeProgress,
+  now: number
+): Stage => {
+  let { stage } = probe;
+
+  if (progress.wanted.has(probe.messageId)) {
+    stage = furthest(stage, "wanted");
+  }
+
+  if (progress.sent.has(probe.messageId)) {
+    stage = furthest(stage, "sent");
+  }
+
+  if (stage === "sent" && health !== undefined && leaseLive(health, now)) {
+    stage = "restored";
+  }
+
+  return stage;
+};
+
+const probeAcknowledged = (
+  probe: typeof Probe.Type,
+  health: MailboxHealthValue | undefined
+) =>
+  health !== undefined &&
+  health.lastAck !== null &&
+  health.lastAck >= probe.at &&
+  health.oldestWake?.id !== probe.messageId &&
+  health.oldestWakeSinceAck?.id !== probe.messageId;
+
 const advanceProbe = (
   canary: CanaryValue,
   probe: typeof Probe.Type,
-  desk: DeskValue,
   health: MailboxHealthValue | undefined,
+  progress: ProbeProgress,
   now: number
 ): ProbeStep => {
-  if (
-    health?.lastAck !== null &&
-    health?.lastAck !== undefined &&
-    health.lastAck >= probe.at
-  ) {
+  const stage = probeStage(probe, health, progress, now);
+
+  if (stage === "restored" && probeAcknowledged(probe, health)) {
     return {
       canary: { ...withoutProbe(canary), lastOk: now },
       log: { action: "canary_ok", name: canary.name },
       reading: { status: "ok" },
     };
-  }
-
-  let { stage } = probe;
-
-  if ((desk.lastWanted ?? 0) >= probe.at && stage === "mailed") {
-    stage = "wanted";
-  }
-
-  if ((desk.lastSent ?? 0) >= probe.at) {
-    stage = "sent";
   }
 
   const next = { ...canary, probe: { ...probe, stage } };
@@ -515,20 +584,24 @@ export const canaryProbeDue = (
   (health.oldestWakeSinceAck ?? null) === null &&
   (canary.lastOk === undefined || now - canary.lastOk >= CANARY_INTERVAL_MS);
 
+const idleEvidence = (desk: DeskValue) => {
+  if (desk.registered === undefined) {
+    return "Wake canary has not been put back to sleep under a registration: check Muster sleep and ratking desk-wake sleep";
+  }
+
+  return desk.asleep === true
+    ? "Wake canary is asleep but never became eligible for a probe: an unacknowledged wake or unreadable health blocks it"
+    : "Wake canary is registered but its lease never lapsed: check that Muster let it sleep";
+};
+
 const idleCanaryReading = (
   canary: CanaryValue,
   desk: DeskValue,
   now: number
 ): AlarmReadingValue =>
-  desk.registered === undefined &&
   now - (canary.lastOk ?? canary.since) >
-    CANARY_INTERVAL_MS + CANARY_RESLEEP_GRACE_MS
-    ? {
-        evidence:
-          "Wake canary has not been put back to sleep under a registration: check Muster sleep and ratking desk-wake sleep",
-        severity: "warn",
-        status: "firing",
-      }
+  CANARY_INTERVAL_MS + CANARY_RESLEEP_GRACE_MS
+    ? { evidence: idleEvidence(desk), severity: "warn", status: "firing" }
     : { status: "ok" };
 
 const observeCanary = Effect.fn("Alarm.observeCanary")(function* observeCanary<
@@ -537,11 +610,12 @@ const observeCanary = Effect.fn("Alarm.observeCanary")(function* observeCanary<
   canary: CanaryValue,
   desk: DeskValue,
   health: MailboxHealthValue | undefined,
+  progress: ProbeProgress,
   now: number,
   ports: DeskWakePorts<R>
 ) {
   if (canary.probe !== undefined) {
-    return advanceProbe(canary, canary.probe, desk, health, now);
+    return advanceProbe(canary, canary.probe, health, progress, now);
   }
 
   if (ports.probe === undefined || !canaryProbeDue(canary, desk, health, now)) {
@@ -554,15 +628,22 @@ const observeCanary = Effect.fn("Alarm.observeCanary")(function* observeCanary<
     Effect.matchEffect({
       onFailure: (failure) =>
         logDeskWake("canary_failed", canary.name, failure.reason).pipe(
-          Effect.as(false)
+          Effect.as(Option.none<string>())
         ),
-      onSuccess: () => Effect.succeed(true),
+      onSuccess: (messageId) => Effect.succeed(Option.some(messageId)),
     })
   );
 
-  return mailed
+  return Option.isSome(mailed)
     ? {
-        canary: { ...canary, probe: { at: now, stage: "mailed" as const } },
+        canary: {
+          ...canary,
+          probe: {
+            at: now,
+            messageId: mailed.value,
+            stage: "mailed" as const,
+          },
+        },
         log: { action: "canary_mailed" as const, name: canary.name },
         reading: { status: "ok" as const },
       }
@@ -615,6 +696,12 @@ const sendRequests = Effect.fn("Alarm.sendDeskWakeRequests")(
       { concurrency: "unbounded" }
     );
 
+    for (const { delivery, name } of prepared) {
+      if (Option.isNone(delivery)) {
+        desks.set(name, { ...desks.get(name), failed: now });
+      }
+    }
+
     const attempts = prepared.flatMap(({ delivery, id, name }) =>
       Option.isSome(delivery) ? [{ delivery: delivery.value, id, name }] : []
     );
@@ -653,16 +740,29 @@ const sendRequests = Effect.fn("Alarm.sendDeskWakeRequests")(
     );
 
     for (const { id, name, ok } of outcomes) {
+      const { failed: _failed, ...desk } = desks.get(name) ?? {};
+
       if (ok) {
         sent.add(id);
         pending.delete(id);
-        desks.set(name, { ...desks.get(name), lastSent: now });
+        desks.set(name, { ...desk, lastSent: now });
+      } else {
+        desks.set(name, { ...desk, failed: now });
       }
     }
 
     return { pending, sent };
   }
 );
+
+const withFiring = (
+  canary: CanaryValue,
+  reading: AlarmReadingValue
+): CanaryValue => {
+  const { firing: _firing, ...rest } = canary;
+
+  return reading.status === "firing" ? { ...rest, firing: true } : rest;
+};
 
 const forgetIdle = (
   desks: Map<string, DeskValue>,
@@ -722,11 +822,15 @@ export const collectDeskWake = Effect.fn("Alarm.collectDeskWake")(
         canary,
         desks.get(canary.name) ?? {},
         inspection.health.get(canary.name),
+        {
+          sent,
+          wanted: new Set([...inspection.requests.keys(), ...pending.keys()]),
+        },
         now,
         ports
       );
 
-      ({ canary } = observed);
+      canary = withFiring(observed.canary, observed.reading);
 
       if ("log" in observed && observed.log !== undefined) {
         yield* writeLogs([observed.log]);
@@ -765,6 +869,7 @@ export const deskWakeStatus = (
   const names = new Set([...listed, ...Object.keys(current.desks ?? {})]);
 
   return {
+    canaryFiring: current.canary?.firing === true,
     desks: Object.fromEntries(
       [...names].toSorted().map((name) => {
         const desk = current.desks?.[name] ?? {};
@@ -776,11 +881,14 @@ export const deskWakeStatus = (
             ...(current.canary?.name === name
               ? { canary: true as const }
               : undefined),
+            expiresAt: registrationExpiry(desk),
             healthReadable:
               desk.read?.ok === true && now - desk.read.at <= READ_FRESH_MS,
             lastSent: desk.lastSent ?? null,
             lastWanted: desk.lastWanted ?? null,
             listed: listed.has(name),
+            wakeFailing:
+              desk.failed !== undefined && now - desk.failed <= WAKE_FAILING_MS,
           },
         ];
       })

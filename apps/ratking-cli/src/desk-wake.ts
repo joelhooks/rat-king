@@ -73,7 +73,7 @@ const sleepCommand = Command.make(
     )
 ).pipe(
   Command.withDescription(
-    "Register a desk the alarm must wake on mail. Run before letting it sleep, then wait for probe to show listed and healthReadable."
+    "Register a desk the alarm must wake on mail. Run every time Muster lets a desk sleep, including after a restore; it also renews the registration. Then wait for probe to show listed, healthReadable and chainOk."
   )
 );
 
@@ -106,7 +106,7 @@ const probeCommand = Command.make("probe", { name, status }, (args) =>
   )
 ).pipe(
   Command.withDescription(
-    "Read whether the alarm watches a desk and can read its health. Sleep only when listed and healthReadable are both true."
+    "Read whether the alarm watches a desk, can read its health and has a working wake chain. Sleep only when listed, healthReadable and chainOk are all true."
   )
 );
 

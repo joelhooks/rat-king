@@ -19,9 +19,16 @@ import { probeDesk } from "../../../packages/ratking-client/src/desk-wake.ts";
 import type { SleepDropReading } from "../../../stacks/nest/alarm-desk-sleep.ts";
 import {
   CANARY_DEADLINE_MS,
+  CANARY_INTERVAL_MS,
+  SLEEP_ARM_MS,
+  SLEEP_TTL_MS,
   deskWakeStatus,
 } from "../../../stacks/nest/alarm-desk-wake.ts";
-import type { DeskWakeSighting } from "../../../stacks/nest/alarm-desk-wake.ts";
+import type {
+  DeskWakePorts,
+  DeskWakeSighting,
+} from "../../../stacks/nest/alarm-desk-wake.ts";
+import { lookupWindow } from "../../../stacks/nest/alarm-mail.ts";
 import {
   AlarmJournal,
   deskWakeReadings,
@@ -266,6 +273,7 @@ const cycle = Effect.fn("Test.sleepCycle")(function* cycle(
 
     if (probe.listed) {
       expect(probe.healthReadable).toBe(true);
+      expect(probe.chainOk).toBe(true);
     }
   }
 
@@ -329,6 +337,11 @@ it.effect.prop(
         { desk: "alpha/desk", kind: "mail" },
         { desk: "alpha/desk", kind: "restore" },
         { desk: "alpha/desk", kind: "ack" },
+        { desk: "alpha/desk", kind: "sleep" },
+        { desk: "alpha/desk", kind: "exit" },
+        { desk: "alpha/desk", kind: "mail" },
+        { desk: "alpha/desk", kind: "restore" },
+        { desk: "alpha/desk", kind: "ack" },
       ];
 
       yield* Effect.promise(
@@ -341,38 +354,311 @@ it.effect.prop(
     }).pipe(Effect.scoped)
 );
 
-const Reached = Schema.Literals(["acked", "sent", "wanted", "lost"]);
+const probeId = tid(31 * 1024 + 31 * 32 + 31);
+
+interface CanaryWorld {
+  acked: number | null;
+  live: boolean;
+  oldest: string | null;
+  sinceAck: string | null;
+}
+
+const canaryHealth = (world: CanaryWorld, at: number): MailboxHealthValue => {
+  const wake = (id: string | null) =>
+    id === null ? null : { at, id, sender: "did:web:sender.invalid" };
+
+  return {
+    complete: true,
+    lastAck: world.acked,
+    lease: world.live
+      ? { expiresAt: at + 60_000, generation: 1, holder: "reader", pane: null }
+      : null,
+    oldestWake: wake(world.oldest),
+    oldestWakeSinceAck: wake(world.sinceAck),
+    quietUnacked: 0,
+  };
+};
+
+const canaryDrop = (serial: number): SleepDropReading => ({
+  drop: {
+    action: "sleep",
+    canary: true,
+    id: dropId(serial),
+    name: "canary/desk",
+  },
+  id: dropId(serial),
+});
+
+const canaryCycle = (
+  journal: AlarmJournalValue,
+  world: CanaryWorld,
+  at: number,
+  ports: Partial<DeskWakePorts<never>>
+) => {
+  const { ports: base } = recorder();
+
+  return runAlarmCycle(
+    journal,
+    Effect.succeed(healthy),
+    (names) =>
+      Effect.succeed(
+        names.map((name): DeskWakeSighting => ({
+          health: canaryHealth(world, at),
+          name,
+        }))
+      ),
+    settings,
+    {
+      ...base,
+      deskWake: {
+        drops: (seen) =>
+          Effect.succeed(seen.has(dropId(1)) ? [] : [canaryDrop(1)]),
+        prepare: (recipient, record) =>
+          Effect.succeed({ envelope: sealed(record.messageId), recipient }),
+        send: () => Effect.void,
+        ...ports,
+      },
+    }
+  ).pipe(quiet);
+};
+
+const Reached = Schema.Literals([
+  "acked",
+  "restored",
+  "sent",
+  "wanted",
+  "lost",
+  "unrelated",
+]);
 
 const evidence = {
   lost: "never became a wanted wake",
-  sent: "did not wake and acknowledge",
+  restored: "did not acknowledge its probe",
+  sent: "was not restored",
+  unrelated: "never became a wanted wake",
   wanted: "desk.wake was not sent",
 } as const;
 
 it.effect.prop(
-  "the wake canary mails a sleeping canary, clears when it acknowledges and names the broken link when it does not",
+  "the wake canary passes only when its own probe is wanted, sent, restored and acknowledged, and otherwise names the broken link",
   [Reached],
   ([reached]) =>
     Effect.gen(function* test() {
-      const canary = "canary/desk";
       const probes: string[] = [];
+      const sends: string[] = [];
       let at = start;
-      let acked: number | null = null;
-      let wake: number | null = null;
-      let live = false;
-      const { ports } = recorder();
 
-      const run = (journal: AlarmJournalValue) =>
-        runAlarmCycle(
+      const world: CanaryWorld = {
+        acked: null,
+        live: false,
+        oldest: null,
+        sinceAck: null,
+      };
+
+      const ports: Partial<DeskWakePorts<never>> = {
+        prepare: (recipient, record) =>
+          reached === "wanted" || reached === "unrelated"
+            ? Effect.fail(new FleetError({ reason: "Fixture refused" }))
+            : Effect.succeed({
+                envelope: sealed(record.messageId),
+                recipient,
+              }),
+        probe: (name) =>
+          Effect.sync(() => {
+            probes.push(name);
+
+            if (reached === "unrelated") {
+              world.oldest = probeId;
+              world.acked = at + 1;
+            } else if (reached !== "lost") {
+              world.oldest = probeId;
+              world.sinceAck = probeId;
+            }
+
+            return probeId;
+          }),
+        send: (delivery) =>
+          Effect.sync(() => {
+            sends.push(delivery.envelope.aad.messageId);
+            world.live = reached === "acked" || reached === "restored";
+          }),
+      };
+
+      yield* TestClock.setTime(at);
+
+      let journal = yield* canaryCycle(emptyJournal, world, at, ports);
+
+      expect(probes).toEqual(["canary/desk"]);
+
+      for (const minutes of [1, 2, 3, CANARY_DEADLINE_MS / 60_000 + 2]) {
+        at = start + minutes * 60_000;
+
+        if (reached === "acked" && minutes === 3) {
+          world.acked = at;
+          world.oldest = null;
+          world.sinceAck = null;
+        }
+
+        yield* TestClock.setTime(at);
+        journal = yield* canaryCycle(journal, world, at, ports);
+      }
+
+      const reading = deskWakeReadings(journal)["mail.wake/canary/desk"];
+      const status = deskWakeStatus(journal.wakeOnMail, [], at);
+
+      if (reached === "acked") {
+        expect(reading).toEqual({ status: "ok" });
+        expect(journal.wakeOnMail?.canary?.lastOk).toBe(start + 3 * 60_000);
+        expect(status.canaryFiring).toBe(false);
+      } else {
+        expect(reading?.status === "firing" && reading.evidence).toContain(
+          evidence[reached]
+        );
+        expect(status.canaryFiring).toBe(true);
+      }
+
+      expect(sends.every((id) => id === probeId)).toBe(true);
+      expect(probes).toEqual(["canary/desk"]);
+    })
+);
+
+it.effect.prop(
+  "a canary that stays registered but never becomes eligible for a probe warns",
+  [Schema.Literals(["awake", "blocked"])],
+  ([blocker]) =>
+    Effect.gen(function* test() {
+      const probes: string[] = [];
+
+      const world: CanaryWorld = {
+        acked: null,
+        live: blocker === "awake",
+        oldest: blocker === "blocked" ? tid(5) : null,
+        sinceAck: blocker === "blocked" ? tid(5) : null,
+      };
+
+      const ports: Partial<DeskWakePorts<never>> = {
+        prepare: () =>
+          Effect.fail(new FleetError({ reason: "Fixture refused" })),
+        probe: (name) =>
+          Effect.sync(() => {
+            probes.push(name);
+
+            return probeId;
+          }),
+      };
+
+      let journal = emptyJournal;
+
+      for (const at of [start, start + CANARY_INTERVAL_MS + 3 * 3_600_000]) {
+        yield* TestClock.setTime(at);
+        journal = yield* canaryCycle(journal, world, at, ports);
+      }
+
+      const reading = deskWakeReadings(journal)["mail.wake/canary/desk"];
+
+      expect(probes).toEqual([]);
+      expect(reading?.status === "firing" && reading.evidence).toContain(
+        blocker === "awake" ? "lease never lapsed" : "never became eligible"
+      );
+    })
+);
+
+const Expiry = Schema.Literals(["unslept", "asleep", "renewed"]);
+
+it.effect.prop(
+  "a registration expires when its desk never sleeps within a day or sleeps a week unrenewed, and a renewed one stays",
+  [Expiry],
+  ([kind]) =>
+    Effect.gen(function* test() {
+      const drops: SleepDropReading[] = [
+        {
+          drop: { action: "sleep", id: dropId(1), name: "alpha/desk" },
+          id: dropId(1),
+        },
+      ];
+
+      const woken: string[] = [];
+      let journal = emptyJournal;
+
+      const expiryCycle = (at: number, live: boolean, wake: number | null) => {
+        const { ports } = recorder();
+
+        return runAlarmCycle(
           journal,
           Effect.succeed(healthy),
           (names) =>
             Effect.succeed(
               names.map((name): DeskWakeSighting => ({
-                health: {
-                  ...healthOf({ live, retired: false, wake }, at),
-                  lastAck: acked,
-                },
+                health: healthOf({ live, retired: false, wake }, at),
+                name,
+              }))
+            ),
+          settings,
+          {
+            ...ports,
+            deskWake: {
+              drops: (seen) =>
+                Effect.succeed(drops.filter(({ id }) => !seen.has(id))),
+              prepare: (recipient, record) =>
+                Effect.succeed({
+                  envelope: sealed(record.messageId),
+                  recipient,
+                }),
+              send: (delivery) =>
+                Effect.sync(() => {
+                  woken.push(delivery.envelope.aad.messageId);
+                }),
+            },
+          }
+        ).pipe(quiet);
+      };
+
+      yield* TestClock.setTime(start);
+      journal = yield* expiryCycle(start, kind === "unslept", null);
+
+      const later =
+        start + (kind === "unslept" ? SLEEP_ARM_MS : SLEEP_TTL_MS) + 60_000;
+
+      if (kind === "renewed") {
+        drops.push({
+          drop: { action: "sleep", id: dropId(2), name: "alpha/desk" },
+          id: dropId(2),
+        });
+      }
+
+      yield* TestClock.setTime(later);
+      journal = yield* expiryCycle(later, false, 9);
+
+      const { listed } = probeDesk(
+        deskWakeStatus(journal.wakeOnMail, [], later),
+        "alpha/desk",
+        later
+      );
+
+      expect(listed).toBe(kind === "renewed");
+      expect(woken).toEqual(kind === "renewed" ? [tid(9)] : []);
+    })
+);
+
+it.effect.prop(
+  "a failed wake marks the desk's chain not ok until a later send succeeds",
+  [Schema.Literals(["prepare", "send"])],
+  ([stage]) =>
+    Effect.gen(function* test() {
+      let failing = true;
+      let journal = emptyJournal;
+
+      const run = (at: number, wake: number) => {
+        const { ports } = recorder();
+        const failure = new FleetError({ reason: "Fixture refused" });
+
+        return runAlarmCycle(
+          journal,
+          Effect.succeed(healthy),
+          (names) =>
+            Effect.succeed(
+              names.map((name): DeskWakeSighting => ({
+                health: healthOf({ live: false, retired: false, wake }, at),
                 name,
               }))
             ),
@@ -388,63 +674,68 @@ it.effect.prop(
                         {
                           drop: {
                             action: "sleep" as const,
-                            canary: true as const,
                             id: dropId(1),
-                            name: canary,
+                            name: "alpha/desk",
                           },
                           id: dropId(1),
                         },
                       ]
                 ),
               prepare: (recipient, record) =>
-                reached === "wanted"
-                  ? Effect.fail(new FleetError({ reason: "Fixture refused" }))
+                failing && stage === "prepare"
+                  ? Effect.fail(failure)
                   : Effect.succeed({
                       envelope: sealed(record.messageId),
                       recipient,
                     }),
-              probe: (name) =>
-                Effect.sync(() => {
-                  probes.push(name);
-                  wake = reached === "lost" ? null : 7;
-                }),
               send: () =>
-                Effect.sync(() => {
-                  if (reached === "acked") {
-                    live = true;
-                    acked = at;
-                    wake = null;
-                  }
-                }),
+                failing && stage === "send"
+                  ? Effect.fail(failure)
+                  : Effect.void,
             },
           }
         ).pipe(quiet);
+      };
 
-      yield* TestClock.setTime(at);
+      const chainOk = (at: number) =>
+        probeDesk(deskWakeStatus(journal.wakeOnMail, [], at), "alpha/desk", at)
+          .chainOk;
 
-      let journal = yield* run(emptyJournal);
+      yield* TestClock.setTime(start);
+      journal = yield* run(start, 3);
+      expect(chainOk(start)).toBe(false);
 
-      expect(probes).toEqual([canary]);
-
-      for (const minutes of [1, 2, 3, CANARY_DEADLINE_MS / 60_000 + 2]) {
-        at = start + minutes * 60_000;
-        yield* TestClock.setTime(at);
-        journal = yield* run(journal);
-      }
-
-      const reading = deskWakeReadings(journal)[`mail.wake/${canary}`];
-
-      if (reached === "acked") {
-        expect(reading).toEqual({ status: "ok" });
-        expect(journal.wakeOnMail?.canary?.lastOk).toBeDefined();
-        expect(journal.wakeOnMail?.canary?.probe).toBeUndefined();
-      } else {
-        expect(reading?.status).toBe("firing");
-        expect(reading?.status === "firing" && reading.evidence).toContain(
-          evidence[reached]
-        );
-      }
-
-      expect(probes).toEqual([canary]);
+      failing = false;
+      yield* TestClock.setTime(start + 60_000);
+      journal = yield* run(start + 60_000, 4);
+      expect(chainOk(start + 60_000)).toBe(true);
     })
+);
+
+it.prop(
+  "the live lookup window reaches every missing name within ceil(n / limit) cycles",
+  [
+    Schema.Array(Schema.String.check(Schema.isMinLength(1))).check(
+      Schema.isMaxLength(300)
+    ),
+    Schema.Int.check(Schema.isBetween({ maximum: 1_000_000, minimum: 0 })),
+    Schema.Int.check(Schema.isBetween({ maximum: 70, minimum: 1 })),
+  ],
+  ([raw, first, limit]) => {
+    const names = [...new Set(raw)];
+    const rounds = Math.max(1, Math.ceil(names.length / limit));
+    const covered = new Set<string>();
+
+    for (let round = first; round < first + rounds; round += 1) {
+      const window = lookupWindow(names, round, limit);
+
+      expect(window.length).toBeLessThanOrEqual(limit);
+
+      for (const name of window) {
+        covered.add(name);
+      }
+    }
+
+    expect(covered).toEqual(new Set(names));
+  }
 );

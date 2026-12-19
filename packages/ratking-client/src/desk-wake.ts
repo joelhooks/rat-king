@@ -39,13 +39,16 @@ export const sleepDropIssuedAt = (id: string) =>
 export const DeskWakeStatusDesk = Schema.Struct({
   asleep: Schema.Boolean,
   canary: Schema.optionalKey(Schema.Literal(true)),
+  expiresAt: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
   healthReadable: Schema.Boolean,
   lastSent: Schema.NullOr(Schema.Finite),
   lastWanted: Schema.NullOr(Schema.Finite),
   listed: Schema.Boolean,
+  wakeFailing: Schema.optionalKey(Schema.Boolean),
 });
 
 export const DeskWakeStatus = Schema.Struct({
+  canaryFiring: Schema.optionalKey(Schema.Boolean),
   desks: Schema.Record(Schema.String, DeskWakeStatusDesk),
   generatedAt: Schema.Finite,
   version: Schema.Literal(1),
@@ -54,6 +57,8 @@ export const DeskWakeStatus = Schema.Struct({
 export type DeskWakeStatusValue = typeof DeskWakeStatus.Type;
 
 export const DeskWakeProbe = Schema.Struct({
+  chainOk: Schema.Boolean,
+  expiresAt: Schema.NullOr(Schema.String),
   healthReadable: Schema.Boolean,
   lastSent: Schema.NullOr(Schema.String),
   lastWanted: Schema.NullOr(Schema.String),
@@ -81,6 +86,9 @@ export const probeDesk = (
     : undefined;
 
   return {
+    chainOk:
+      fresh && status.canaryFiring === false && desk?.wakeFailing === false,
+    expiresAt: iso(desk?.expiresAt),
     healthReadable: fresh && desk?.healthReadable === true,
     lastSent: iso(desk?.lastSent),
     lastWanted: iso(desk?.lastWanted),
