@@ -268,6 +268,7 @@ it.effect.prop(
         expect(row).toMatchObject({
           quiet: spec.quiet,
           role: spec.copy ? "copy" : "to",
+          seenAt: "1970-01-01T00:00:00.000Z",
           sender: "peer",
           summary: `line one line two ${index}`,
           threadId: SEAT.thread,

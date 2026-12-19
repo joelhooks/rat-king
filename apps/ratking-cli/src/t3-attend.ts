@@ -17,10 +17,6 @@ export type Received = Peeked["received"];
 
 export type VerdictTag = Verdict["_tag"];
 
-export const NEXT_BOUND_FACTOR = 4;
-
-export const nextBound = (quietMs: number) => quietMs * NEXT_BOUND_FACTOR;
-
 const held = (fact: "cc" | "quiet") =>
   Verdicts.Next({ reason: Reasons.intent({ facts: [fact] }) });
 
@@ -108,13 +104,9 @@ export const standing = (judged: Judged, now: number): Standing =>
     Now: (): Standing => (judged.urgent ? "urgent" : "wake"),
   });
 
-export const overdueAt = (judged: Judged, boundMs: number) =>
-  (judged.dueAt ?? judged.seenAt) + boundMs;
-
 export const wakePlan = <A>(
   items: readonly { readonly item: A; readonly judged: Judged }[],
-  now: number,
-  boundMs: number
+  now: number
 ) => {
   const by = (wanted: Standing) =>
     items.filter(({ judged }) => standing(judged, now) === wanted);
@@ -125,11 +117,9 @@ export const wakePlan = <A>(
 
   const wake = by("wake");
 
-  const overdue = ride.some(({ judged }) => overdueAt(judged, boundMs) <= now);
-
   return {
     ride: ride.map(({ item }) => item),
-    trigger: urgentItems.length > 0 || wake.length > 0 || overdue,
+    trigger: urgentItems.length > 0 || wake.length > 0,
     urgent: urgentItems.map(({ item }) => item),
     wake: wake.map(({ item }) => item),
   };

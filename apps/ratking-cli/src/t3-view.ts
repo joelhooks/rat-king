@@ -89,6 +89,7 @@ export const ViewRow = Schema.Struct({
   replyScope: Schema.optionalKey(Schema.Array(ReplyScope)),
   role: Schema.optionalKey(Schema.Literals(["to", "copy"])),
   runId: Schema.optionalKey(Schema.String),
+  seenAt: Schema.String,
   sender: Schema.optionalKey(Schema.String),
   summary: Schema.optionalKey(Schema.String),
   threadId: Schema.String,
@@ -117,6 +118,7 @@ export const viewRow = (
   const row = {
     mailId: stored.mailId,
     reason: stored.reason,
+    seenAt: iso(stored.seenAt),
     threadId,
     verdict: stored.verdict === "Later" && !later ? "Next" : stored.verdict,
   };

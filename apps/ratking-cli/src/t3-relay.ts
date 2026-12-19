@@ -44,14 +44,7 @@ import {
 } from "effect";
 
 import { clientLayer } from "./session.ts";
-import {
-  direct,
-  judge,
-  nextBound,
-  threadRefs,
-  urgent,
-  wakePlan,
-} from "./t3-attend.ts";
+import { direct, judge, threadRefs, urgent, wakePlan } from "./t3-attend.ts";
 import type { Judged } from "./t3-attend.ts";
 import { openJournal, openJournalReadOnly } from "./t3-journal.ts";
 import type { journal } from "./t3-journal.ts";
@@ -536,7 +529,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
     const quietMs = (config.quietMinutes ?? 15) * 60_000;
 
-    const plan = wakePlan(batch, now, nextBound(quietMs));
+    const plan = wakePlan(batch, now);
 
     if (!wakeEnabled(config, name) || !plan.trigger) {
       return true;

@@ -8,7 +8,6 @@ import { Arbitrary, Clock, Effect, Option, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
-import { NEXT_BOUND_FACTOR } from "../src/t3-attend.ts";
 import { journal } from "../src/t3-journal.ts";
 import { relaySeat } from "../src/t3-relay.ts";
 import { RelayFault } from "../src/t3-wake.ts";
@@ -275,33 +274,39 @@ it.effect.prop(
 );
 
 it.effect.prop(
-  "passive mail alone starts no turn until it has waited the Next bound, then delivers within one pass",
+  "passive mail never starts a turn at any age, and rides the first wake Now mail starts",
   [
     Arbitrary.schema(
       Schema.Int.check(Schema.isBetween({ maximum: 30, minimum: 1 }))
     ),
-    Arbitrary.schema(Schema.Literals(["cc", "quiet", "data"])),
+    Arbitrary.schema(
+      Schema.Int.check(Schema.isBetween({ maximum: 96, minimum: 1 }))
+    ),
+    Arbitrary.schema(Schema.Literals(["cc", "quiet", "data", "digest"])),
   ],
-  ([quietMinutes, form]) =>
-    Effect.gen(function* nextBound() {
+  ([quietMinutes, hours, form]) =>
+    Effect.gen(function* passiveForever() {
       const { add, state } = yield* rig(quietMinutes);
 
-      yield* add(1, {
-        ...ordinary,
-        kind: form === "data" ? "data" : "message",
-        quiet: form === "quiet",
-        role: form === "cc" ? "cc" : "to",
-      });
-      yield* tick;
-
-      const bound = quietMinutes * 60_000 * NEXT_BOUND_FACTOR;
-
-      yield* TestClock.adjust(bound - 30_000);
+      yield* add(
+        1,
+        {
+          ...ordinary,
+          digest: form === "digest",
+          kind: form === "data" ? "data" : "message",
+          quiet: form === "quiet",
+          role: form === "cc" || form === "digest" ? "cc" : "to",
+        },
+        1
+      );
+      yield* TestClock.adjust(hours * 3_600_000);
       expect(state.sent).toEqual([]);
+      expect(state.acked).toEqual([]);
 
-      yield* TestClock.adjust("30 seconds");
-      expect(state.sent).toEqual([[1]]);
-      expect(state.acked).toEqual([1]);
+      yield* add(2, ordinary);
+      yield* tick;
+      expect(state.sent).toEqual([[2, 1]]);
+      expect(state.acked).toEqual([2, 1]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 20 } }
 );
@@ -422,7 +427,7 @@ const RECORDED = [
 ];
 
 it.effect(
-  "replays the recorded 81-item Ratcode mix of fleet copies: no wake in the 18-minute window the old relay woke three times, then batch-capped flushes after the Next bound",
+  "replays the recorded 81-item Ratcode mix of fleet copies: no wake where the old relay woke three times, none a day later, then one Now wake carries the oldest copies",
   () =>
     Effect.gen(function* replay() {
       const { add, state } = yield* rig(15);
@@ -453,14 +458,14 @@ it.effect(
       expect(id).toBe(81);
       expect(state.sent).toEqual([]);
 
-      yield* TestClock.adjust("3 hours");
+      yield* TestClock.adjust("24 hours");
+      expect(state.sent).toEqual([]);
 
-      expect(state.sent.map((batch) => batch.length)).toEqual([32, 32, 17]);
-      expect(state.sent.flat()).toEqual(
-        Array.from({ length: 81 }, (_, index) => index + 1)
-      );
-      expect((state.sentAt[0] ?? 0) - start).toBeGreaterThanOrEqual(
-        15 * 60_000 * NEXT_BOUND_FACTOR
-      );
+      yield* add(82, ordinary);
+      yield* tick;
+
+      expect(state.sent).toEqual([
+        [82, ...Array.from({ length: 31 }, (_, index) => index + 1)],
+      ]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
