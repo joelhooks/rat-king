@@ -4,7 +4,7 @@ import { Arbitrary, Duration, Effect, Exit, FileSystem, Schema } from "effect";
 import { expect } from "vitest";
 
 import { backupScript } from "../../../stacks/nest/backup-script.ts";
-import { runBackup } from "../../../stacks/nest/backup.ts";
+import { localArchivePath, runBackup } from "../../../stacks/nest/backup.ts";
 import { localExec } from "../src/local-exec.ts";
 
 const labelOf = (argv: readonly string[]) => {
@@ -92,8 +92,21 @@ it.effect.prop(
 
 const published = "20000102T030405.123456Z-0123456789abcdef0123456789abcdef";
 
+const asSeparateMount = (script: string, archiveRoot: string) =>
+  [
+    "import os as _os",
+    "_stat = _os.stat",
+    `_archive = ${JSON.stringify(archiveRoot)}`,
+    "def _separate(path, *args, **kwargs):",
+    "    info = _stat(path, *args, **kwargs)",
+    "    return _os.stat_result([*list(info)[:2], info.st_dev + 1, *list(info)[3:]]) if str(path) == _archive else info",
+    "_os.stat = _separate",
+    "_os.path.ismount = lambda path: str(path) == _archive",
+    script,
+  ].join("\n");
+
 it.effect.prop(
-  "publication failures skip retention, retention errors preserve backup success, and every staged run cleans its own directory",
+  "publication failures skip retention, retention errors preserve backup success, and every staged run cleans its own directory and archive directory",
   {
     fault: Arbitrary.schema(
       Schema.Literals([
@@ -110,8 +123,9 @@ it.effect.prop(
         "share-gzip-test",
       ])
     ),
+    separate: Arbitrary.schema(Schema.Boolean),
   },
-  ({ fault }) =>
+  ({ fault, separate }) =>
     Effect.gen(function* failureContract() {
       const fs = yield* FileSystem.FileSystem;
 
@@ -119,8 +133,17 @@ it.effect.prop(
         .makeTempDirectoryScoped()
         .pipe(Effect.flatMap((path) => fs.realPath(path)));
 
+      const archiveRoot = separate
+        ? yield* fs
+            .makeTempDirectoryScoped()
+            .pipe(Effect.flatMap((path) => fs.realPath(path)))
+        : undefined;
+
       const real = yield* localExec;
       const calls: string[] = [];
+      const flags: boolean[] = [];
+      const gzipPaths: string[] = [];
+      let archiveMade = false;
 
       const units = new Map([
         ["rat-king-celld.service", true],
@@ -139,16 +162,39 @@ it.effect.prop(
 
           calls.push(label);
 
+          if (argv[0] === "python3") {
+            flags.push(argv.includes(`--archive-root=${archiveRoot}`));
+          }
+
+          if (label === "local-gzip-test") {
+            gzipPaths.push(argv[7] ?? "");
+          }
+
           if (label === fault) {
             return { code: 1, stdout: "injected failure" };
           }
 
           if (["prune-staging", "stage", "cleanup-staging"].includes(label)) {
-            const result = yield* real.exec(argv);
+            const result = yield* real.exec(
+              archiveRoot === undefined
+                ? argv
+                : argv.with(2, asSeparateMount(argv[2] ?? "", archiveRoot))
+            );
+
             expect(result.code, `Real backup ${label} failed`).toBe(0);
 
             if (label === "stage") {
               staging = result.stdout.trim();
+              archiveMade =
+                archiveRoot !== undefined &&
+                (yield* fs
+                  .exists(
+                    localArchivePath(staging, archiveRoot).replace(
+                      /\/mailbox\.tar\.gz$/u,
+                      ""
+                    )
+                  )
+                  .pipe(Effect.orDie));
               yield* fs
                 .writeFileString(`${staging}/partial`, "partial snapshot")
                 .pipe(Effect.orDie);
@@ -187,6 +233,7 @@ it.effect.prop(
       const exit = yield* runBackup(
         shell,
         {
+          archiveRoot,
           backupRoot: "/mnt/example",
           commit: "invented",
           dataRoot,
@@ -198,6 +245,20 @@ it.effect.prop(
 
       expect(Exit.isFailure(exit)).toBe(fault !== "retention");
       expect(staging).not.toBe("");
+      expect(staging.slice(0, staging.lastIndexOf("/"))).toBe(dataRoot);
+      expect(archiveMade).toBe(separate);
+      expect(
+        yield* fs.exists(
+          localArchivePath(staging, archiveRoot).replace(
+            /\/mailbox\.tar\.gz$/u,
+            ""
+          )
+        )
+      ).toBe(false);
+      expect(flags).toEqual(flags.map(() => separate));
+      expect(gzipPaths).toEqual(
+        gzipPaths.map(() => localArchivePath(staging, archiveRoot))
+      );
       expect(yield* fs.exists(staging)).toBe(false);
       expect([...units.values()]).toEqual([true, true, true, true]);
       expect(calls.indexOf("prune-staging")).toBeLessThan(

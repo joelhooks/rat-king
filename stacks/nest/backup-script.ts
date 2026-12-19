@@ -12,6 +12,7 @@ import {
   stopRestartLimit,
 } from "./backup-limits.ts";
 import { publishPressureScript } from "./backup-pressure.ts";
+import { archiveRootFlag } from "./backup-units.ts";
 import { unitMemoryScript } from "./memory-script.ts";
 
 const backupFormatPath = fileURLToPath(
@@ -22,12 +23,19 @@ const readerSlot = "snapshot_reader = None";
 
 export const backupScript = String.raw`
 import datetime, errno, gzip, hashlib, json, os, pathlib, re, shutil, signal, sqlite3, stat, subprocess, sys, tarfile, tempfile, time, uuid
+# The archive root travels as an option anywhere in argv, so positional arguments keep their places.
+ARCHIVE_FLAG = '${archiveRootFlag}'
+archive_args = [argument[len(ARCHIVE_FLAG):] for argument in sys.argv[1:] if argument.startswith(ARCHIVE_FLAG)]
+if len(archive_args) > 1:
+    raise RuntimeError('Expected at most one archive root')
+sys.argv = [sys.argv[0]] + [argument for argument in sys.argv[1:] if not argument.startswith(ARCHIVE_FLAG)]
 operation, data_arg, backup_arg = sys.argv[1:4]
 if operation == 'snapshot-reader-probe':
     print('SNAPSHOT_READER_TRANSPORT_OK')
     sys.exit(0)
 
 data, backup = pathlib.Path(data_arg), pathlib.Path(backup_arg)
+archive_root = pathlib.Path(archive_args[0]) if archive_args else None
 ${cacheIoScript}
 ${objectArchiveScript}
 ${unitMemoryScript}
@@ -43,6 +51,11 @@ STOP_RESTART_US = ${Duration.toMillis(stopRestartLimit) * 1000}
 STOP_COVER_US = ${backupStopBudgetMs * 1000}
 SETTLE_NS = 2000000000
 TAIL_CHECK = 65536
+GIB = 1024 ** 3
+STAGE_PREFIX = '.mailbox-backup-'
+# Per tree entry, on either side: tar framing (512-byte header, a PAX header and its block, up
+# to 511 bytes of padding), or its records in precopy.json, entries.json and entries.sealed.
+STAGING_ENTRY_BYTES = 4096
 FICLONE = 0x40049409
 LEGACY_STAGING_FILES = {'objects.tar', 'celld.tar', 'objects.tar.gz', 'celld.tar.gz', 'objects.tar.sqlite', 'objects.tar.sqlite-journal', 'objects.tar.data'}
 STAGING_FILES = LEGACY_STAGING_FILES | {'snapshot.json', 'precopy.json', 'precopy-ready.json', 'entries.json', 'entries.sealed', 'archive.json', 'publish-pressure.json', 'publish-pressure.pending', SNAPSHOT_ARCHIVE}
@@ -445,7 +458,33 @@ def snapshot_members(path, trees, entries=None):
             archive.members.clear()
     if counts != trees or entries:
         fail('Snapshot archive does not match its manifest')
-def staging_path(argument=4, prefix='.mailbox-backup-'):
+def check_archive_root():
+    no_links(archive_root)
+    if not archive_root.is_dir():
+        fail('Backup archive root is missing or not a directory; mount it or unset the archive root')
+    if archive_root == data or data in archive_root.parents:
+        fail('Backup archive root must not be inside the data root')
+    if os.stat(archive_root).st_dev == os.stat(data).st_dev:
+        fail('Backup archive root must be on a different filesystem from the data root')
+    # An absent mount leaves its empty mountpoint behind; the archive would fill the disk beneath it.
+    if not os.path.ismount(archive_root):
+        fail('Backup archive root is not a mounted filesystem; mount it or unset the archive root')
+def archive_dir(staging):
+    return staging if archive_root is None else archive_root / staging.name
+def archive_file(staging):
+    return archive_dir(staging) / SNAPSHOT_ARCHIVE
+def space_needs(trees):
+    size = sum(tree['bytes'] for tree in trees.values())
+    if archive_root is None:
+        # Staging copy plus archive share the data's disk while the data keeps growing.
+        return [(data, 3 * size)]
+    # The data disk holds the sparse staging copy (at most the logical bytes) and its JSON records;
+    # the archive root holds the gzip archive (at most the logical bytes plus tar framing). Each side
+    # keeps a 5% growth reserve with a 1 GiB floor, which also covers the restart marker.
+    entries = sum(tree['files'] + tree['directories'] for tree in trees.values())
+    side = size + STAGING_ENTRY_BYTES * entries + max(GIB, size // 20)
+    return [(data, side), (archive_root, side)]
+def staging_path(argument=4, prefix=STAGE_PREFIX):
     staging = pathlib.Path(sys.argv[argument])
     no_links(staging)
     if staging.parent != data or not re.fullmatch(re.escape(prefix) + '[0-9a-f]{32}', staging.name):
@@ -583,8 +622,11 @@ def remove_staging(candidate):
     no_links(candidate)
     if candidate.parent != data or not re.fullmatch(r'\.mailbox-backup-[0-9a-f]{32}', candidate.name):
         fail('Foreign staging path refused')
+    size = remove_archive_dir(candidate.name)
     if not candidate.exists():
-        return
+        return size
+    return size + remove_tree(candidate)
+def remove_tree(candidate):
     if not candidate.is_dir():
         fail('Staging directory required')
     size = 0
@@ -595,11 +637,24 @@ def remove_staging(candidate):
                 size += info.st_size
     shutil.rmtree(candidate)
     return size
+def remove_archive_dir(name):
+    if archive_root is None:
+        return 0
+    candidate = archive_root / name
+    no_links(candidate)
+    if not candidate.exists():
+        return 0
+    return remove_tree(candidate)
 def prune_staging():
     for candidate in data.iterdir():
         if re.fullmatch(r'\.mailbox-backup-[0-9a-f]{32}', candidate.name) and not candidate.is_symlink() and candidate.is_dir():
             size = remove_staging(candidate)
             print('BACKUP_STALE_STAGING_REMOVED ' + candidate.name + ' ' + str(size))
+    # Archive directories whose data-side staging is already gone.
+    for candidate in [] if archive_root is None else archive_root.iterdir():
+        if re.fullmatch(r'\.mailbox-backup-[0-9a-f]{32}', candidate.name) and not candidate.is_symlink() and candidate.is_dir():
+            size = remove_archive_dir(candidate.name)
+            print('BACKUP_STALE_ARCHIVE_REMOVED ' + candidate.name + ' ' + str(size))
 def cleanup_partials():
     # Only directories this job creates, with only names it writes. Never a dated backup with a manifest.
     for candidate in data.iterdir():
@@ -607,6 +662,9 @@ def cleanup_partials():
             remove(candidate)
         elif re.fullmatch(r'\.rk-backup-mem-[0-9]{8}\.log', candidate.name) and regular(candidate):
             candidate.unlink()
+    for candidate in [] if archive_root is None else archive_root.iterdir():
+        if re.fullmatch(r'\.mailbox-backup-[0-9a-f]{32}', candidate.name) and removable(candidate, {SNAPSHOT_ARCHIVE}):
+            remove(candidate)
     for candidate in backup.iterdir():
         hidden = re.fullmatch(re.escape(PUBLISH_PREFIX) + BACKUP_NAME, candidate.name)
         legacy = re.fullmatch(BACKUP_NAME, candidate.name) and not (candidate / 'manifest.json').exists() and not (candidate / 'manifest.json').is_symlink()
@@ -630,6 +688,9 @@ gzip_tests = {'local-gzip-test', 'share-gzip-test'}
 streams = {'pack', 'share-copy', 'share-verify'} | gzip_tests
 pressure = None
 checkpoint = None
+if archive_args:
+    no_links(data)
+    check_archive_root()
 no_links(data)
 if operation in streams | {'snapshot-fetch', 'snapshot-verify'}:
     idle_priority()
@@ -669,8 +730,10 @@ elif operation in gzip_tests:
 elif operation == 'preflight':
     trees = {name: tree_stats(data / name, key_names=name == 'celld', live=True) for name in SNAPSHOT_ROOTS}
     # Staging copy plus compressed archive must fit before anything stops.
-    if shutil.disk_usage(data).free < 3 * sum(tree['bytes'] for tree in trees.values()):
-        fail('Not enough local space for a staging snapshot')
+    for root, need in space_needs(trees):
+        free = shutil.disk_usage(root).free
+        if free < need:
+            fail('Not enough local space for a staging snapshot: ' + str(root) + ' has ' + str(free) + ' bytes free, needs ' + str(need))
     print('BACKUP_PREFLIGHT_PASSED ' + json.dumps(trees, sort_keys=True))
 elif operation == 'arm':
     target = sys.argv[5] if len(sys.argv) > 5 else 'mailbox'
@@ -706,8 +769,14 @@ elif operation == 'cleanup-staging':
     remove_staging(staging_path())
     print('BACKUP_STAGING_CLEANED')
 elif operation == 'stage':
-    staging = data / ('.mailbox-backup-' + uuid.uuid4().hex)
+    staging = data / (STAGE_PREFIX + uuid.uuid4().hex)
     staging.mkdir(mode=0o700)
+    if archive_root is not None:
+        try:
+            archive_dir(staging).mkdir(mode=0o700)
+        except BaseException:
+            staging.rmdir()
+            raise
     print(str(staging))
 elif operation == 'precopy':
     signal.signal(signal.SIGALRM, lambda *_: fail('Warm-up copy exceeded its budget'))
@@ -764,7 +833,7 @@ elif operation == 'pack':
     os.replace(staging / 'entries.sealed', staging / 'entries.json')
     sync_directory(staging)
     verify_snapshot(staging, entries, trees)
-    target = staging / SNAPSHOT_ARCHIVE
+    target = archive_file(staging)
     h = hashlib.sha256()
     with target.open('xb') as raw:
         writer = CacheWriter(raw, window=CACHE_WINDOW, digest=h)
@@ -786,7 +855,7 @@ elif operation == 'share-open':
 elif operation == 'share-copy':
     staging, pending = staging_path(), publication_path(sys.argv[5])
     record = archive_record(staging)
-    with (staging / SNAPSHOT_ARCHIVE).open('rb') as src, (pending / SNAPSHOT_ARCHIVE).open('xb') as dst:
+    with archive_file(staging).open('rb') as src, (pending / SNAPSHOT_ARCHIVE).open('xb') as dst:
         copied = cache_copy(src, dst, window=PUBLISH_WINDOW)
     if copied != record['sha256']:
         fail('Published stream checksum mismatch')

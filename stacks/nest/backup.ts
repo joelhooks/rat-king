@@ -19,10 +19,12 @@ import {
   snapshotWarningMs,
 } from "./backup-limits.ts";
 import { backupScript } from "./backup-script.ts";
+import { archiveRootFlag } from "./backup-units.ts";
 
 export { precopyLimit, snapshotLimit } from "./backup-limits.ts";
 
 export const BackupInput = Schema.Struct({
+  archiveRoot: Schema.optional(Schema.String),
   backupRoot: Schema.String,
   commit: Schema.String,
   dataRoot: Schema.String,
@@ -203,6 +205,14 @@ const publishGate = Effect.fn("Nest.backup.publishGate")(function* publishGate(
   return { timedOut, waitedMs };
 });
 
+export const localArchivePath = (
+  staging: string,
+  archiveRoot: string | undefined
+) =>
+  archiveRoot === undefined
+    ? `${staging}/mailbox.tar.gz`
+    : `${archiveRoot}/${staging.slice(staging.lastIndexOf("/") + 1)}/mailbox.tar.gz`;
+
 export const runBackup = Effect.fn("Nest.backup")(function* runBackup(
   shell: Pick<Interface, "exec">,
   input: typeof BackupInput.Type,
@@ -220,6 +230,11 @@ export const runBackup = Effect.fn("Nest.backup")(function* runBackup(
   const ctl = (action: string, unit: string) =>
     backupControl(shell, action, unit);
 
+  const staged =
+    input.archiveRoot === undefined
+      ? []
+      : [`${archiveRootFlag}${input.archiveRoot}`];
+
   const script = (action: string, ...args: readonly string[]) =>
     must(shell, [
       "python3",
@@ -229,6 +244,7 @@ export const runBackup = Effect.fn("Nest.backup")(function* runBackup(
       input.dataRoot,
       input.backupRoot,
       ...args,
+      ...staged,
     ]);
 
   const resume = startMailbox(shell).pipe(
@@ -317,6 +333,7 @@ export const runBackup = Effect.fn("Nest.backup")(function* runBackup(
             input.backupRoot,
             staging,
             input.target ?? "mailbox",
+            ...staged,
           ])
         );
 
@@ -426,7 +443,10 @@ export const runBackup = Effect.fn("Nest.backup")(function* runBackup(
           yield* bounded(
             "local-gzip-test",
             transfer,
-            gzipTest("local-gzip-test", `${staging}/mailbox.tar.gz`)
+            gzipTest(
+              "local-gzip-test",
+              localArchivePath(staging, input.archiveRoot)
+            )
           );
 
           const pending = yield* Schema.decodeEffect(PendingName)(
@@ -492,6 +512,7 @@ export const runBackup = Effect.fn("Nest.backup")(function* runBackup(
               input.dataRoot,
               input.backupRoot,
               name,
+              ...staged,
             ])
           ).pipe(
             Effect.catchTag("HostError", () =>
