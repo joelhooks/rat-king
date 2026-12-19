@@ -58,6 +58,7 @@ const PositiveInt = Schema.Int.check(Schema.isGreaterThan(0));
 
 const Policy = Schema.Struct({
   block: Schema.optionalKey(Schema.Array(AgentName)),
+  noticeDesk: Schema.optionalKey(AgentName),
   senders: Schema.optionalKey(Schema.Unknown),
   wake: Schema.optionalKey(Schema.Literals(["on", "off"])),
 });
@@ -88,6 +89,19 @@ const inHostScope = (name: string, list: readonly string[] = []) =>
 const wakeEnabled = (config: typeof RelayConfig.Type, name: string) =>
   config.threads?.[name]?.wake !== "off" &&
   inHostScope(name, config.threadAllowlist);
+
+const noticeDesks = (
+  config: typeof RelayConfig.Type,
+  name: string,
+  enrolled: string | undefined
+) => {
+  const override = config.threads?.[name]?.noticeDesk;
+
+  return {
+    alarm: override ?? enrolled ?? config.noticeDesk,
+    held: override ?? config.noticeDesk,
+  };
+};
 
 const postable = (
   mail: { readonly verified: boolean; readonly from: string },
@@ -203,10 +217,10 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 }: SeatOptions) {
   const { name } = record;
 
-  let fallbackDesk: string | undefined;
+  let alarmDesk = record.desk;
 
   const alarm = alarmOnce(receipts, name, (summary) => {
-    const desk = record.desk ?? fallbackDesk;
+    const desk = alarmDesk;
 
     return desk === undefined
       ? Effect.succeed(false)
@@ -466,7 +480,9 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
   const pass = Effect.gen(function* pass() {
     const config = yield* readConfig;
 
-    ({ noticeDesk: fallbackDesk } = config);
+    const desks = noticeDesks(config, name, record.desk);
+
+    alarmDesk = desks.alarm;
 
     const current = yield* adapter.projection(thread);
 
@@ -510,7 +526,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
     const { batch, heldCount } = yield* collect(
       policy?.block ?? [],
-      config.noticeDesk,
+      desks.held,
       now
     );
 
