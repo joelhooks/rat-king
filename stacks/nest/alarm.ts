@@ -1,4 +1,4 @@
-import { Clock, DateTime, Effect, Option, Schema } from "effect";
+import { Clock, Console, DateTime, Effect, Option, Schema } from "effect";
 
 import * as Defs from "../../packages/lexicon/src/defs.ts";
 import { AlarmKey, AlarmState, alarmKeys } from "./alarm-config.ts";
@@ -9,8 +9,18 @@ import type {
   AlarmStateValue,
   Severity,
 } from "./alarm-config.ts";
-import { DeskWakeState, collectDeskWake } from "./alarm-desk-wake.ts";
-import type { DeskWakePorts, DeskWakeSighting } from "./alarm-desk-wake.ts";
+import {
+  DeskWakeState,
+  applySleepDrops,
+  collectDeskWake,
+  emptyDeskWake,
+  readNames,
+} from "./alarm-desk-wake.ts";
+import type {
+  DeskWakePorts,
+  DeskWakeSighting,
+  DeskWakeStateValue,
+} from "./alarm-desk-wake.ts";
 import { advanceAlarm, emptyAlarm } from "./alarm-machine.ts";
 import { PushAttempts } from "./alarm-push-state.ts";
 import type { AlarmRefused } from "./alarm-refusal.ts";
@@ -491,48 +501,93 @@ const observedKeys = (
     .filter(Schema.is(AlarmKey))
     .filter((key) => key !== "wake.unacked");
 
-export const deskWakeReadings = (
-  journal: AlarmJournalValue,
-  settings: AlarmSettingsValue
-) =>
-  Object.fromEntries(
-    (settings.wakeOnMail ?? []).flatMap(({ name }) => {
-      const key = `mail.wake/${name}`;
-      const reading = journal.wakeOnMail?.readings?.[key];
+const isAlarmKey = Schema.is(AlarmKey);
 
-      return reading === undefined ? [] : [[key, reading] as const];
-    })
-  );
+export const deskWakeReadings = (journal: AlarmJournalValue) => {
+  const readings: Partial<Record<AlarmKeyValue, AlarmReadingValue>> = {};
+
+  for (const [key, reading] of Object.entries(
+    journal.wakeOnMail?.readings ?? {}
+  )) {
+    if (isAlarmKey(key)) {
+      readings[key] = reading;
+    }
+  }
+
+  return readings;
+};
+
+export type DeskHealthRead<R> = (
+  names: readonly string[]
+) => Effect.Effect<readonly DeskWakeSighting[] | null, never, R>;
+
+const saved = Effect.fn("Alarm.saveDeskWake")(function* saved<R>(
+  journal: AlarmJournalValue,
+  wakeOnMail: DeskWakeStateValue,
+  ports: AlarmPorts<R>
+) {
+  const next = { ...journal, wakeOnMail };
+
+  yield* ports.save(next);
+
+  return next;
+});
 
 const observeDeskWake = Effect.fn("Alarm.observeDeskWake")(
   function* observeDeskWake<R, R2>(
     journal: AlarmJournalValue,
-    read: Effect.Effect<readonly DeskWakeSighting[] | null, never, R2>,
+    read: DeskHealthRead<R2>,
     settings: AlarmSettingsValue,
     ports: AlarmPorts<R>
   ) {
     const configured = settings.wakeOnMail ?? [];
+    const { deskWake } = ports;
 
-    if (configured.length === 0 || ports.deskWake === undefined) {
+    if (deskWake === undefined) {
       return journal;
     }
 
-    const sightings = yield* read;
+    const now = yield* Clock.currentTimeMillis;
+    const prior = journal.wakeOnMail ?? emptyDeskWake;
+
+    const drops =
+      deskWake.drops === undefined
+        ? []
+        : yield* deskWake.drops(new Set(Object.keys(prior.seen ?? {})), now);
+
+    const registered = applySleepDrops(prior, drops, now);
+
+    yield* Effect.forEach(
+      registered.logs,
+      ({ action, name, reason }) =>
+        Console.log(
+          JSON.stringify({ action, name, reason, source: "desk_wake" })
+        ),
+      { discard: true }
+    );
+
+    const names = readNames(configured, registered.state);
+
+    if (
+      names.length === 0 &&
+      drops.length === 0 &&
+      journal.wakeOnMail === undefined
+    ) {
+      return journal;
+    }
+
+    const sightings = names.length === 0 ? [] : yield* read(names);
 
     const wakeOnMail = yield* collectDeskWake(
       configured,
       sightings,
-      journal.wakeOnMail,
-      yield* Clock.currentTimeMillis,
-      ports.deskWake,
+      registered.state,
+      now,
+      deskWake,
       (pending) => ports.save({ ...journal, wakeOnMail: pending })
     );
 
-    const next = { ...journal, wakeOnMail };
-
-    yield* ports.save(next);
-
-    return next;
+    return yield* saved(journal, wakeOnMail, ports);
   }
 );
 
@@ -613,7 +668,7 @@ export const alarmCycle = Effect.fn("Alarm.cycle")(function* alarmCycle<R>(
 
   const readings: Partial<Record<AlarmKeyValue, AlarmReadingValue>> = {
     ...observation.readings,
-    ...deskWakeReadings(current, settings),
+    ...deskWakeReadings(current),
   };
 
   yield* ports.save(current);
@@ -744,7 +799,7 @@ export const runAlarmCycle = Effect.fn("Alarm.runCycle")(
   function* runAlarmCycle<E, R, R2, R3>(
     prior: AlarmJournalValue,
     facts: Effect.Effect<typeof AlarmFacts.Type, E, R>,
-    deskHealth: Effect.Effect<readonly DeskWakeSighting[] | null, never, R2>,
+    deskHealth: DeskHealthRead<R2>,
     settings: AlarmSettingsValue,
     ports: AlarmPorts<R3>
   ) {

@@ -5,6 +5,7 @@ import { Command } from "effect/cli";
 
 import { isUsageError, refuseUsage } from "../../mailbox/cli/usage.ts";
 import { attentionCommand } from "./attention.ts";
+import { deskWakeCommand } from "./desk-wake.ts";
 import { cliLogger, ROOT_DESCRIPTION } from "./dispatch.ts";
 import { envelopeCommand } from "./envelope.ts";
 import { filterCommand } from "./filter.ts";
@@ -53,6 +54,7 @@ export const command = Command.make("ratking").pipe(
     resolveCommand,
     roleCommand,
     envelopeCommand,
+    deskWakeCommand,
   ])
 );
 

@@ -7,6 +7,7 @@ import type { ChildProcessSpawner } from "effect/process";
 import type { SecretStore } from "../../apps/mailbox/cli/secrets.ts";
 import { secretStoreLayer } from "../../apps/mailbox/cli/secrets.ts";
 import { collectAlarmFacts, withLiveness } from "./alarm-collector.ts";
+import { readSleepDrops } from "./alarm-desk-sleep.ts";
 import type { AlarmHeartbeat } from "./alarm-heartbeat.ts";
 import {
   alarmFailure,
@@ -54,7 +55,10 @@ import type { AlarmPorts, AlarmJournalValue } from "./alarm.ts";
 import type { HealthDigest } from "./health.ts";
 import { rotateLogs } from "./log-rotation.ts";
 import { deliverMaintenance, ingestMaintenance } from "./maintenance-inbox.ts";
-import { publishMaintenanceStatus } from "./maintenance-status.ts";
+import {
+  publishDeskWakeStatus,
+  publishMaintenanceStatus,
+} from "./maintenance-status.ts";
 import { execute, runnerDrift } from "./ship-command.ts";
 import { FleetError } from "./stage-config.ts";
 import type { StageConfigValue } from "./stage-config.ts";
@@ -270,7 +274,21 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
           | SecretStore
           | ChildProcessSpawner.ChildProcessSpawner
         > = {
-          deskWake: deskWakeMail(config),
+          deskWake:
+            maintenanceInbox === undefined
+              ? deskWakeMail(config)
+              : {
+                  ...deskWakeMail(config),
+                  drops: (seen, now) =>
+                    readSleepDrops(
+                      {
+                        alarmGid: process.getegid?.(),
+                        inbox: maintenanceInbox,
+                      },
+                      seen,
+                      now
+                    ),
+                },
           prepare: (key, to, text) =>
             prepareAlarmDeliveries(config, key, to, text).pipe(
               Effect.timeout("8 seconds"),
@@ -308,7 +326,7 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
         const main = runAlarmCycle(
           prior,
           facts,
-          collectDeskWakeHealth(config),
+          (names) => collectDeskWakeHealth(config, names),
           settings,
           pagePort === undefined ? ports : { ...ports, page: pagePort }
         );
@@ -389,6 +407,18 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
         )
       );
 
+      yield* readAlarmJournal(directory).pipe(
+        Effect.flatMap((journal) =>
+          publishDeskWakeStatus(settings, journal.wakeOnMail)
+        ),
+        Effect.timeout("2 seconds"),
+        Effect.catch(() =>
+          Console.error(
+            "Desk wake status export unavailable; input values withheld"
+          )
+        )
+      );
+
       yield* checkAlarmWorkerHealth(heartbeat);
 
       return true;
@@ -453,7 +483,7 @@ export const alarmReadings = Effect.fn("Alarm.readings")(
 
     return settings === undefined
       ? readings
-      : { ...readings, ...deskWakeReadings(prior, settings) };
+      : { ...readings, ...deskWakeReadings(prior) };
   },
   (effect) =>
     effect.pipe(Effect.provide([FetchHttpClient.layer, secretStoreLayer({})]))

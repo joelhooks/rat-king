@@ -56,13 +56,44 @@ const completeMaintenanceTargets =
       return target === null ? targets : [...targets, target];
     });
 
+const DESK_LOOKUP_LIMIT = 16;
+
+const completeDeskTargets =
+  (
+    config: StageConfigValue,
+    names: readonly string[]
+  ): CompleteNotificationTargets =>
+  (identity, targets, missingFromSnapshot) =>
+    Effect.gen(function* complete() {
+      const known = new Set(targets.map(({ name }) => name));
+
+      const missing = yield* Effect.filter(
+        names.filter((name) => !known.has(name)).slice(0, DESK_LOOKUP_LIMIT),
+        missingFromSnapshot
+      );
+
+      const found = yield* Effect.forEach(
+        missing,
+        (name) =>
+          maintenanceRecipient(
+            config.runtime.RAT_KING_ENDPOINT,
+            config.runtime.RAT_KING_SERVICE_DID,
+            identity,
+            name
+          ).pipe(Effect.orElseSucceed(() => null)),
+        { concurrency: 4 }
+      );
+
+      return [...targets, ...found.filter((target) => target !== null)];
+    });
+
 export const prepareAlarmMail = Effect.fn("Alarm.prepareMail")(
   function* prepareAlarmMail(
     config: StageConfigValue,
     names: readonly string[],
     text: string,
     skipUnknown?: boolean,
-    purpose?: "maintenance"
+    purpose?: "maintenance" | "desk-wake"
   ) {
     if (config.alarm === undefined || config.ship === undefined) {
       return yield* new FleetError({
@@ -88,13 +119,18 @@ export const prepareAlarmMail = Effect.fn("Alarm.prepareMail")(
 
     const desk = config.alarm.musterDesk;
 
-    const complete =
+    let complete: CompleteNotificationTargets | undefined;
+
+    if (purpose === "desk-wake") {
+      complete = completeDeskTargets(config, names);
+    } else if (
       purpose === "maintenance" &&
       config.alarm.maintenanceLookup === true &&
       names.length === 1 &&
       names[0] === desk
-        ? completeMaintenanceTargets(config, sender, desk)
-        : undefined;
+    ) {
+      complete = completeMaintenanceTargets(config, sender, desk);
+    }
 
     const prepared = yield* prepareShipNotification(
       { ...config, ship },
@@ -310,9 +346,61 @@ const withDeskWakeDeadline = <A, E, R>(
     })
   );
 
+const sendCanaryProbe = Effect.fn("Alarm.sendCanaryProbe")(
+  function* sendCanaryProbe(
+    config: StageConfigValue,
+    recipient: string,
+    text: string
+  ) {
+    const prepared = yield* prepareAlarmMail(
+      config,
+      [recipient],
+      text,
+      true,
+      "desk-wake"
+    );
+
+    const target = prepared.targets.find((item) => item.name === recipient);
+
+    if (target === undefined) {
+      return yield* new FleetError({
+        reason: "Wake canary could not be resolved",
+      });
+    }
+
+    const envelope = yield* prepared.client.seal(target.did, prepared.body, {
+      encrypt: false,
+    });
+
+    const result = yield* prepared.client.send(envelope);
+
+    if (!SendOutcomes.$is("Accepted")(result)) {
+      return yield* new FleetError({
+        reason: "Wake canary probe not accepted",
+      });
+    }
+
+    return yield* Effect.void;
+  },
+  Effect.scoped
+);
+
 export const deskWakeMail = (config: StageConfigValue) => ({
   prepare: (recipient: string, record: typeof Wake.Main.Encoded) =>
     withDeskWakeDeadline(prepareDeskWake(config, recipient, record), "prepare"),
+  probe: (recipient: string, text: string) =>
+    sendCanaryProbe(config, recipient, text).pipe(
+      Effect.mapError(
+        () => new FleetError({ reason: "Wake canary probe unavailable" })
+      ),
+      Effect.timeoutOrElse({
+        duration: "10 seconds",
+        orElse: () =>
+          Effect.fail(
+            new FleetError({ reason: "Wake canary probe timed out" })
+          ),
+      })
+    ),
   send: (delivery: PendingWake) =>
     withDeskWakeDeadline(sendDeskWake(config, delivery), "send"),
 });

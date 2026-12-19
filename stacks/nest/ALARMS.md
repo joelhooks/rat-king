@@ -91,6 +91,22 @@ Set `alarm.maintenanceLookup: true` to resolve an exact configured `musterDesk` 
 
 Set `alarm.maintenanceStatusPath` to a normalized absolute filename for a redacted JSON snapshot. The kit pre-creates its dedicated parent under trusted ancestors, owned by the alarm writer and operator read group, mode `2750`. The writer atomically publishes group-readable `0640` snapshots. There is no directory creation, path export, or change to the private journal's mode. The snapshot has `version: 1`, generation and heartbeat times in Unix milliseconds, the heartbeat outcome and age at generation, disabled `alarmSources`, windows still in effect (including grace), and recent decisions and notice delivery states keyed by request ID. Compute present heartbeat age from `heartbeat.at` and check `generatedAt` for stale exports. Legacy decisions without recorded outcomes are `unknown`, even if the notice was sent or dropped. Up to 64 windows and 128 requests fit, with a 64 KiB total byte cap and `truncated` marker. Status export failure leaves the last good file in place and logs no inputs. Both options are off when omitted.
 
+### Desk wake follows sleep
+
+The alarm wakes a desk on mail when the desk is listed. A name is listed when it is in `alarm.wakeOnMail` or holds a sleep registration. A registration is a drop in the `alarm.maintenanceInbox` directory, written by `ratking desk-wake sleep <name> --inbox <dir>`. The file is named `<id>.sleep`, where `<id>` has the maintenance request shape. It holds exactly `{ action: "sleep" | "release", id, name, canary? }`, at mode `0640`, under the same owner, group and no-follow checks as maintenance drops, and is at most 1024 bytes. The alarm reads each ID once and ignores drops older than four hours or more than five minutes in the future. It never deletes drops.
+
+The journal keeps the registration until the desk wakes, retires or is released. The desk wakes when the alarm sees its lease lapse after registration, then sees a live lease again. Release is `ratking desk-wake release <name>`. A woken desk that Muster lets sleep again must register again. Health for every listed name comes from `nameHealth`. A name missing from the alarm's directory snapshot is resolved through the signer's `identity.listNames` lookup, at most 16 names per cycle. The `mail.wake/<name>` key warns after three failed wake sends over 30 minutes, and is `unknown` while its health is unreadable. A deregistered name gets one final `ok`.
+
+When `alarm.maintenanceStatusPath` is set, the alarm also publishes `desk-wake.json` in the same directory: `{ version: 1, generatedAt, desks: { <name>: { listed, healthReadable, asleep, lastWanted, lastSent, canary? } } }`. Times are Unix milliseconds. `ratking desk-wake probe <name> --status <file>` prints `{ listed, healthReadable, lastWanted, lastSent }`, with ISO times or `null`. Both booleans are false when the file is more than three minutes old. Health is readable when the last read succeeded within five minutes. Muster lets a desk sleep only when both are true.
+
+A registration made with `--canary` marks that name as the wake canary. The marker lasts until a release for that name. While the canary is registered, asleep and has no unacknowledged wake, the alarm mails it a probe every six hours. If the canary has not acknowledged a probe within 20 minutes, `mail.wake/<canary>` warns and names the furthest link reached:
+
+- the mail never became a wanted wake (sleep registration or health read);
+- the wake was wanted but `desk.wake` was not sent (waker delivery);
+- `desk.wake` was sent but the canary did not wake and acknowledge (Mischief postbox, desk host or Muster restore).
+
+It also warns when the canary has gone eight hours since its last success, or since it was marked, without being put back to sleep under a registration.
+
 Set `doctor.secondary` only when that source is reachable from the alarm host. An omitted source isn't probed and adds no finding. `alarm-check` labels the omitted source `not configured`; if the entire doctor block is absent it reports `doctor.primary` as `missing` instead.
 
 Use `alarm.sources` to turn off a measurement the alarm host cannot make. Each key defaults to `true`: `doctor` controls `issuer.broken` and `doctor.unavailable`, and `receipts` controls `ship.failed` and `ship.churn`. For a host without those inputs:

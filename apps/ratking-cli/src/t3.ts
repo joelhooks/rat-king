@@ -153,6 +153,7 @@ const OPERATOR = new Set([
   "retired-import",
   "snapshot",
   "resolve",
+  "desk-wake",
 ]);
 
 const VALUED_GLOBALS = new Set(["--log-level", "--completions"]);

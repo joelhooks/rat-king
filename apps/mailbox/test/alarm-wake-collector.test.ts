@@ -190,13 +190,16 @@ it.effect.prop(
 
         expect(yield* collectWakeHealth(optedIn)).toBeNull();
 
-        const desk = yield* collectDeskWakeHealth({
-          ...optedIn,
-          alarm: {
-            ...optedIn.alarm,
-            wakeTargets: [{ name: "operator", owner: "owner" }],
+        const desk = yield* collectDeskWakeHealth(
+          {
+            ...optedIn,
+            alarm: {
+              ...optedIn.alarm,
+              wakeTargets: [{ name: "operator", owner: "owner" }],
+            },
           },
-        });
+          ["target"]
+        );
 
         expect(desk).toMatchObject([
           {
@@ -208,7 +211,7 @@ it.effect.prop(
 
         stall = true;
 
-        const pending = yield* collectDeskWakeHealth(optedIn).pipe(
+        const pending = yield* collectDeskWakeHealth(optedIn, ["target"]).pipe(
           Effect.forkChild
         );
 
