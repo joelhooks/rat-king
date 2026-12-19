@@ -369,8 +369,8 @@ export const nestStack = (
       if (bundles.backup !== undefined) {
         const backupRoot = yield* Config.String("RAT_KING_BACKUP_ROOT");
 
-        const stagingRoot = yield* Config.option(
-          Config.String("RAT_KING_BACKUP_STAGING_ROOT")
+        const archiveRoot = yield* Config.option(
+          Config.String("RAT_KING_BACKUP_ARCHIVE_ROOT")
         );
 
         const backup = yield* RemoteFile("mailbox-backup-runner", {
@@ -390,13 +390,13 @@ export const nestStack = (
           Output.all(backup.sha256, deployment.commit, backupLock.sha256).pipe(
             Output.map(([ready]) =>
               backupUnit({
+                archiveRoot: Option.getOrUndefined(archiveRoot),
                 backupRoot,
                 commit: prepared.commit,
                 dataRoot: node.dataRoot,
                 healthUrl: `${workerUrl}/.well-known/celld/health`,
                 home: node.home,
                 ready,
-                stagingRoot: Option.getOrUndefined(stagingRoot),
                 version: prepared.version,
               })
             )

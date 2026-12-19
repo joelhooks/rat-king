@@ -7,7 +7,7 @@ const quote = (value: string): string =>
 export const backupLockPath = (home: string) =>
   `${home}/.config/rat-king/mailbox-backup.lock`;
 
-export const stagingRootFlag = "--staging-root=";
+export const archiveRootFlag = "--archive-root=";
 
 export interface BackupUnitInput {
   readonly home: string;
@@ -17,7 +17,7 @@ export interface BackupUnitInput {
   readonly commit: string;
   readonly ready: string;
   readonly healthUrl?: string | undefined;
-  readonly stagingRoot?: string | undefined;
+  readonly archiveRoot?: string | undefined;
   readonly target?: "cells" | undefined;
 }
 
@@ -25,9 +25,9 @@ export const backupArguments = (
   input: Omit<BackupUnitInput, "ready">
 ): readonly string[] => [
   ...(input.target === "cells" ? ["--cells"] : []),
-  ...(input.stagingRoot === undefined
+  ...(input.archiveRoot === undefined
     ? []
-    : [`${stagingRootFlag}${input.stagingRoot}`]),
+    : [`${archiveRootFlag}${input.archiveRoot}`]),
   input.dataRoot,
   input.backupRoot,
   input.version,
