@@ -7,16 +7,36 @@ const quote = (value: string): string =>
 export const backupLockPath = (home: string) =>
   `${home}/.config/rat-king/mailbox-backup.lock`;
 
-export const backupUnit = (input: {
+export const stagingRootFlag = "--staging-root=";
+
+export interface BackupUnitInput {
   readonly home: string;
   readonly dataRoot: string;
   readonly backupRoot: string;
   readonly version: string;
   readonly commit: string;
   readonly ready: string;
-  readonly healthUrl?: string;
-  readonly target?: "cells";
-}): UnitProps => ({
+  readonly healthUrl?: string | undefined;
+  readonly stagingRoot?: string | undefined;
+  readonly target?: "cells" | undefined;
+}
+
+export const backupArguments = (
+  input: Omit<BackupUnitInput, "ready">
+): readonly string[] => [
+  ...(input.target === "cells" ? ["--cells"] : []),
+  ...(input.stagingRoot === undefined
+    ? []
+    : [`${stagingRootFlag}${input.stagingRoot}`]),
+  input.dataRoot,
+  input.backupRoot,
+  input.version,
+  input.commit,
+  input.home,
+  ...(input.healthUrl === undefined ? [] : [input.healthUrl]),
+];
+
+export const backupUnit = (input: BackupUnitInput): UnitProps => ({
   enabled: false,
   home: input.home,
   name: `rat-king-${input.target ?? "mailbox"}-backup.service`,
@@ -37,7 +57,7 @@ export const backupUnit = (input: {
         ["Type", "oneshot"],
         [
           "ExecStart",
-          `/usr/bin/flock --nonblock ${quote(backupLockPath(input.home))} /usr/local/bin/node ${quote(`${input.home}/.local/share/rat-king/bin/mailbox-backup.mjs`)} ${[...(input.target === "cells" ? ["--cells"] : []), input.dataRoot, input.backupRoot, input.version, input.commit, input.home, ...(input.healthUrl === undefined ? [] : [input.healthUrl])].map(quote).join(" ")}`,
+          `/usr/bin/flock --nonblock ${quote(backupLockPath(input.home))} /usr/local/bin/node ${quote(`${input.home}/.local/share/rat-king/bin/mailbox-backup.mjs`)} ${backupArguments(input).map(quote).join(" ")}`,
         ],
         [
           "ExecStopPost",

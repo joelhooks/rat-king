@@ -12,6 +12,7 @@ import {
   stopRestartLimit,
 } from "./backup-limits.ts";
 import { publishPressureScript } from "./backup-pressure.ts";
+import { stagingRootFlag } from "./backup-units.ts";
 import { unitMemoryScript } from "./memory-script.ts";
 
 const backupFormatPath = fileURLToPath(
@@ -22,12 +23,19 @@ const readerSlot = "snapshot_reader = None";
 
 export const backupScript = String.raw`
 import datetime, errno, gzip, hashlib, json, os, pathlib, re, shutil, signal, sqlite3, stat, subprocess, sys, tarfile, tempfile, time, uuid
+# The staging root travels as an option anywhere in argv, so positional arguments keep their places.
+STAGING_FLAG = '${stagingRootFlag}'
+staging_args = [argument[len(STAGING_FLAG):] for argument in sys.argv[1:] if argument.startswith(STAGING_FLAG)]
+if len(staging_args) > 1:
+    raise RuntimeError('Expected at most one staging root')
+sys.argv = [sys.argv[0]] + [argument for argument in sys.argv[1:] if not argument.startswith(STAGING_FLAG)]
 operation, data_arg, backup_arg = sys.argv[1:4]
 if operation == 'snapshot-reader-probe':
     print('SNAPSHOT_READER_TRANSPORT_OK')
     sys.exit(0)
 
 data, backup = pathlib.Path(data_arg), pathlib.Path(backup_arg)
+staging_root = pathlib.Path(staging_args[0]) if staging_args else data
 ${cacheIoScript}
 ${objectArchiveScript}
 ${unitMemoryScript}
@@ -43,6 +51,11 @@ STOP_RESTART_US = ${Duration.toMillis(stopRestartLimit) * 1000}
 STOP_COVER_US = ${backupStopBudgetMs * 1000}
 SETTLE_NS = 2000000000
 TAIL_CHECK = 65536
+GIB = 1024 ** 3
+STAGE_PREFIX = '.mailbox-backup-'
+# Per tree entry: tar framing (512-byte header, a PAX header and its block, up to 511 bytes
+# of padding) plus its records in precopy.json, entries.json and the transient entries.sealed.
+STAGING_ENTRY_BYTES = 4096
 FICLONE = 0x40049409
 LEGACY_STAGING_FILES = {'objects.tar', 'celld.tar', 'objects.tar.gz', 'celld.tar.gz', 'objects.tar.sqlite', 'objects.tar.sqlite-journal', 'objects.tar.data'}
 STAGING_FILES = LEGACY_STAGING_FILES | {'snapshot.json', 'precopy.json', 'precopy-ready.json', 'entries.json', 'entries.sealed', 'archive.json', 'publish-pressure.json', 'publish-pressure.pending', SNAPSHOT_ARCHIVE}
@@ -445,10 +458,35 @@ def snapshot_members(path, trees, entries=None):
             archive.members.clear()
     if counts != trees or entries:
         fail('Snapshot archive does not match its manifest')
-def staging_path(argument=4, prefix='.mailbox-backup-'):
+def same_filesystem(left, right):
+    return os.stat(left).st_dev == os.stat(right).st_dev
+def check_staging_root():
+    no_links(staging_root)
+    if not staging_root.is_dir():
+        fail('Backup staging root is missing or not a directory; mount it or unset the staging root')
+    if any(staging_root == data / name or data / name in staging_root.parents for name in SNAPSHOT_ROOTS):
+        fail('Backup staging root must not be inside a backed-up data tree')
+    # An absent mount leaves its empty mountpoint behind; staging there would fill the disk beneath it.
+    if not same_filesystem(staging_root, data) and not os.path.ismount(staging_root):
+        fail('Backup staging root is not a mounted filesystem; mount it or unset the staging root')
+def staging_roots():
+    # Sweep the data root too, so staging left there before a separate root was configured is reclaimed.
+    return [staging_root] if staging_root == data else [staging_root, data]
+def staging_need(trees, shared):
+    size = sum(tree['bytes'] for tree in trees.values())
+    if shared:
+        # Staging copy plus archive share the data's disk while the data keeps growing.
+        return 3 * size
+    # Staging copy (sparse, at most the logical bytes) plus the gzip archive (at most the
+    # logical bytes plus framing). Nothing else lands on the data disk. The 5% reserve covers
+    # growth between preflight and the stop, counted in both the copy and the archive.
+    entries = sum(tree['files'] + tree['directories'] for tree in trees.values())
+    return 2 * size + STAGING_ENTRY_BYTES * entries + max(GIB, size // 20)
+def staging_path(argument=4, prefix=STAGE_PREFIX):
     staging = pathlib.Path(sys.argv[argument])
     no_links(staging)
-    if staging.parent != data or not re.fullmatch(re.escape(prefix) + '[0-9a-f]{32}', staging.name):
+    parent = staging_root if prefix == STAGE_PREFIX else data
+    if staging.parent != parent or not re.fullmatch(re.escape(prefix) + '[0-9a-f]{32}', staging.name):
         fail('Foreign staging path refused')
     return staging
 
@@ -581,7 +619,7 @@ def remove(candidate):
 def remove_staging(candidate):
     # rmtree does not follow child symlinks; never accept a symlink root.
     no_links(candidate)
-    if candidate.parent != data or not re.fullmatch(r'\.mailbox-backup-[0-9a-f]{32}', candidate.name):
+    if candidate.parent not in staging_roots() or not re.fullmatch(r'\.mailbox-backup-[0-9a-f]{32}', candidate.name):
         fail('Foreign staging path refused')
     if not candidate.exists():
         return
@@ -596,16 +634,19 @@ def remove_staging(candidate):
     shutil.rmtree(candidate)
     return size
 def prune_staging():
-    for candidate in data.iterdir():
-        if re.fullmatch(r'\.mailbox-backup-[0-9a-f]{32}', candidate.name) and not candidate.is_symlink() and candidate.is_dir():
-            size = remove_staging(candidate)
-            print('BACKUP_STALE_STAGING_REMOVED ' + candidate.name + ' ' + str(size))
+    for root in staging_roots():
+        for candidate in root.iterdir():
+            if re.fullmatch(r'\.mailbox-backup-[0-9a-f]{32}', candidate.name) and not candidate.is_symlink() and candidate.is_dir():
+                size = remove_staging(candidate)
+                print('BACKUP_STALE_STAGING_REMOVED ' + candidate.name + ' ' + str(size))
 def cleanup_partials():
     # Only directories this job creates, with only names it writes. Never a dated backup with a manifest.
+    for root in staging_roots():
+        for candidate in root.iterdir():
+            if re.fullmatch(r'\.mailbox-backup-[0-9a-f]{32}', candidate.name) and removable(candidate, STAGING_FILES, SNAPSHOT_ROOTS):
+                remove(candidate)
     for candidate in data.iterdir():
-        if re.fullmatch(r'\.mailbox-backup-[0-9a-f]{32}', candidate.name) and removable(candidate, STAGING_FILES, SNAPSHOT_ROOTS):
-            remove(candidate)
-        elif re.fullmatch(r'\.rk-backup-mem-[0-9]{8}\.log', candidate.name) and regular(candidate):
+        if re.fullmatch(r'\.rk-backup-mem-[0-9]{8}\.log', candidate.name) and regular(candidate):
             candidate.unlink()
     for candidate in backup.iterdir():
         hidden = re.fullmatch(re.escape(PUBLISH_PREFIX) + BACKUP_NAME, candidate.name)
@@ -630,6 +671,9 @@ gzip_tests = {'local-gzip-test', 'share-gzip-test'}
 streams = {'pack', 'share-copy', 'share-verify'} | gzip_tests
 pressure = None
 checkpoint = None
+if staging_args:
+    no_links(data)
+    check_staging_root()
 no_links(data)
 if operation in streams | {'snapshot-fetch', 'snapshot-verify'}:
     idle_priority()
@@ -669,8 +713,10 @@ elif operation in gzip_tests:
 elif operation == 'preflight':
     trees = {name: tree_stats(data / name, key_names=name == 'celld', live=True) for name in SNAPSHOT_ROOTS}
     # Staging copy plus compressed archive must fit before anything stops.
-    if shutil.disk_usage(data).free < 3 * sum(tree['bytes'] for tree in trees.values()):
-        fail('Not enough local space for a staging snapshot')
+    free = shutil.disk_usage(staging_root).free
+    need = staging_need(trees, same_filesystem(staging_root, data))
+    if free < need:
+        fail('Not enough local space for a staging snapshot: ' + str(staging_root) + ' has ' + str(free) + ' bytes free, needs ' + str(need))
     print('BACKUP_PREFLIGHT_PASSED ' + json.dumps(trees, sort_keys=True))
 elif operation == 'arm':
     target = sys.argv[5] if len(sys.argv) > 5 else 'mailbox'
@@ -706,7 +752,7 @@ elif operation == 'cleanup-staging':
     remove_staging(staging_path())
     print('BACKUP_STAGING_CLEANED')
 elif operation == 'stage':
-    staging = data / ('.mailbox-backup-' + uuid.uuid4().hex)
+    staging = staging_root / (STAGE_PREFIX + uuid.uuid4().hex)
     staging.mkdir(mode=0o700)
     print(str(staging))
 elif operation == 'precopy':

@@ -369,6 +369,10 @@ export const nestStack = (
       if (bundles.backup !== undefined) {
         const backupRoot = yield* Config.String("RAT_KING_BACKUP_ROOT");
 
+        const stagingRoot = yield* Config.option(
+          Config.String("RAT_KING_BACKUP_STAGING_ROOT")
+        );
+
         const backup = yield* RemoteFile("mailbox-backup-runner", {
           content: bundles.backup,
           mode: 0o600,
@@ -392,6 +396,7 @@ export const nestStack = (
                 healthUrl: `${workerUrl}/.well-known/celld/health`,
                 home: node.home,
                 ready,
+                stagingRoot: Option.getOrUndefined(stagingRoot),
                 version: prepared.version,
               })
             )

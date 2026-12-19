@@ -93,7 +93,7 @@ it.effect.prop(
 const published = "20000102T030405.123456Z-0123456789abcdef0123456789abcdef";
 
 it.effect.prop(
-  "publication failures skip retention, retention errors preserve backup success, and every staged run cleans its own directory",
+  "publication failures skip retention, retention errors preserve backup success, and every staged run cleans its own directory under its staging root",
   {
     fault: Arbitrary.schema(
       Schema.Literals([
@@ -110,8 +110,9 @@ it.effect.prop(
         "share-gzip-test",
       ])
     ),
+    separate: Arbitrary.schema(Schema.Boolean),
   },
-  ({ fault }) =>
+  ({ fault, separate }) =>
     Effect.gen(function* failureContract() {
       const fs = yield* FileSystem.FileSystem;
 
@@ -119,8 +120,15 @@ it.effect.prop(
         .makeTempDirectoryScoped()
         .pipe(Effect.flatMap((path) => fs.realPath(path)));
 
+      const stagingRoot = separate
+        ? yield* fs
+            .makeTempDirectoryScoped()
+            .pipe(Effect.flatMap((path) => fs.realPath(path)))
+        : undefined;
+
       const real = yield* localExec;
       const calls: string[] = [];
+      const flags: boolean[] = [];
 
       const units = new Map([
         ["rat-king-celld.service", true],
@@ -138,6 +146,10 @@ it.effect.prop(
           const label = labelOf(argv);
 
           calls.push(label);
+
+          if (argv[0] === "python3") {
+            flags.push(argv.includes(`--staging-root=${stagingRoot}`));
+          }
 
           if (label === fault) {
             return { code: 1, stdout: "injected failure" };
@@ -191,6 +203,7 @@ it.effect.prop(
           commit: "invented",
           dataRoot,
           home: "/home/example",
+          stagingRoot,
           version: "invented",
         },
         Duration.zero
@@ -198,6 +211,10 @@ it.effect.prop(
 
       expect(Exit.isFailure(exit)).toBe(fault !== "retention");
       expect(staging).not.toBe("");
+      expect(staging.slice(0, staging.lastIndexOf("/"))).toBe(
+        stagingRoot ?? dataRoot
+      );
+      expect(flags).toEqual(flags.map(() => separate));
       expect(yield* fs.exists(staging)).toBe(false);
       expect([...units.values()]).toEqual([true, true, true, true]);
       expect(calls.indexOf("prune-staging")).toBeLessThan(

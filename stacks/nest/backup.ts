@@ -19,6 +19,7 @@ import {
   snapshotWarningMs,
 } from "./backup-limits.ts";
 import { backupScript } from "./backup-script.ts";
+import { stagingRootFlag } from "./backup-units.ts";
 
 export { precopyLimit, snapshotLimit } from "./backup-limits.ts";
 
@@ -28,6 +29,7 @@ export const BackupInput = Schema.Struct({
   dataRoot: Schema.String,
   healthUrl: Schema.optional(Schema.String),
   home: Schema.String,
+  stagingRoot: Schema.optional(Schema.String),
   target: Schema.optional(Schema.Literals(["cells", "mailbox"])),
   version: Schema.String,
 });
@@ -220,6 +222,11 @@ export const runBackup = Effect.fn("Nest.backup")(function* runBackup(
   const ctl = (action: string, unit: string) =>
     backupControl(shell, action, unit);
 
+  const staged =
+    input.stagingRoot === undefined
+      ? []
+      : [`${stagingRootFlag}${input.stagingRoot}`];
+
   const script = (action: string, ...args: readonly string[]) =>
     must(shell, [
       "python3",
@@ -229,6 +236,7 @@ export const runBackup = Effect.fn("Nest.backup")(function* runBackup(
       input.dataRoot,
       input.backupRoot,
       ...args,
+      ...staged,
     ]);
 
   const resume = startMailbox(shell).pipe(
@@ -317,6 +325,7 @@ export const runBackup = Effect.fn("Nest.backup")(function* runBackup(
             input.backupRoot,
             staging,
             input.target ?? "mailbox",
+            ...staged,
           ])
         );
 
@@ -492,6 +501,7 @@ export const runBackup = Effect.fn("Nest.backup")(function* runBackup(
               input.dataRoot,
               input.backupRoot,
               name,
+              ...staged,
             ])
           ).pipe(
             Effect.catchTag("HostError", () =>

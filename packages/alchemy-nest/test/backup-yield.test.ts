@@ -54,7 +54,7 @@ with tempfile.TemporaryDirectory() as tmp:
             usage.return_value.free = 2
             try: run('preflight')
             except RuntimeError as error:
-                assert str(error) == 'Not enough local space for a staging snapshot'
+                assert str(error).startswith('Not enough local space for a staging snapshot: ')
             else: raise AssertionError('Preflight accepted insufficient space')
     else:
         staging = pathlib.Path(run('stage'))
