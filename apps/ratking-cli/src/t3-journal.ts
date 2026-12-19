@@ -2,6 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 
 import { Effect, Schema } from "effect";
 
+import type { VerdictTag } from "./t3-attend.ts";
 import { local } from "./t3-wake.ts";
 import type { AcceptedWake, wakeCheck } from "./t3-wake.ts";
 
@@ -13,7 +14,93 @@ const Attempt = Schema.Struct({
   settle: Schema.String,
 });
 
+const Observed = Schema.Struct({
+  dueAt: Schema.NullOr(Schema.Int),
+  seenAt: Schema.Int,
+});
+
+const Text = Schema.NullOr(Schema.String);
+
+const Whole = Schema.NullOr(Schema.Int);
+
+export const StoredMail = Schema.Struct({
+  acceptedAt: Whole,
+  askExpiresAt: Text,
+  dueAt: Whole,
+  kind: Text,
+  mailId: Schema.String,
+  messageId: Text,
+  quiet: Whole,
+  reason: Schema.String,
+  replyAll: Text,
+  role: Schema.NullOr(Schema.Literals(["to", "copy"])),
+  runId: Text,
+  seenAt: Schema.Int,
+  sender: Text,
+  seq: Whole,
+  summary: Text,
+  verdict: Schema.Literals(["Now", "Next", "Later", "Never"]),
+});
+
+export interface MailRow {
+  readonly mailId: string;
+  readonly seq: number;
+  readonly sender: string;
+  readonly role: "to" | "copy";
+  readonly quiet: boolean;
+  readonly verdict: VerdictTag;
+  readonly reason: string;
+  readonly window?: number;
+  readonly summary: string;
+  readonly kind: string;
+  readonly askExpiresAt?: string;
+  readonly replyAll: readonly string[];
+}
+
+const upsertMail = `INSERT INTO t3_mail (name, mail_id, seq, seen_at, sender, role, quiet, verdict, reason,
+  digest_due_at, summary, kind, ask_expires_at, reply_all)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  ON CONFLICT(name, mail_id) DO UPDATE SET verdict = excluded.verdict, reason = excluded.reason,
+  digest_due_at = COALESCE(t3_mail.digest_due_at, excluded.digest_due_at)
+  WHERE t3_mail.run_id IS NULL`;
+
 export const journal = (db: DatabaseSync) => {
+  const writeMail = (name: string, row: MailRow, now: number) =>
+    db
+      .prepare(upsertMail)
+      .run(
+        name,
+        row.mailId,
+        row.seq,
+        now,
+        row.sender,
+        row.role,
+        row.quiet ? 1 : 0,
+        row.verdict,
+        row.reason,
+        row.window === undefined ? null : now + row.window,
+        row.summary,
+        row.kind,
+        row.askExpiresAt ?? null,
+        JSON.stringify(row.replyAll)
+      );
+
+  const transaction = <A>(run: () => A) => {
+    db.exec("BEGIN IMMEDIATE");
+
+    try {
+      const result = run();
+
+      db.exec("COMMIT");
+
+      return result;
+    } catch (error) {
+      db.exec("ROLLBACK");
+
+      throw error;
+    }
+  };
+
   const init = local("Could not initialize T3 delivery journal", () => {
     db.exec(`
       PRAGMA busy_timeout = 5000;
@@ -41,6 +128,18 @@ export const journal = (db: DatabaseSync) => {
       END;
       INSERT OR IGNORE INTO t3_seen SELECT name, value, 'accepted'
         FROM deliveries, json_each(deliveries.ids) WHERE receipt IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS t3_mail (
+        name TEXT NOT NULL, mail_id TEXT NOT NULL, seq INTEGER, seen_at INTEGER NOT NULL,
+        sender TEXT, role TEXT, quiet INTEGER, verdict TEXT NOT NULL, reason TEXT NOT NULL,
+        digest_due_at INTEGER, summary TEXT, kind TEXT, ask_expires_at TEXT, reply_all TEXT,
+        run_id TEXT, message_id TEXT, accepted_at INTEGER,
+        PRIMARY KEY(name, mail_id)
+      );
+      INSERT OR IGNORE INTO t3_mail (name, mail_id, seen_at, verdict, reason, run_id, message_id, accepted_at)
+        SELECT name, value, attempted, 'Now', 'legacy: relay woke on all held mail',
+          json_extract(receipt, '$.runId'), json_extract(receipt, '$.messageId'), attempted
+        FROM deliveries, json_each(deliveries.ids) WHERE receipt IS NOT NULL
+        ORDER BY attempted, json_each.key;
     `);
   });
 
@@ -119,6 +218,15 @@ export const journal = (db: DatabaseSync) => {
 
         return row === undefined ? 0 : (Integer("seq")(row).seq ?? 0);
       }),
+    dismiss: (name: string, row: MailRow, now: number) =>
+      local("Could not record dismissed T3 mail", () => {
+        transaction(() => {
+          writeMail(name, row, now);
+          db.prepare(
+            "INSERT OR IGNORE INTO t3_seen VALUES (?, ?, 'dismissed')"
+          ).run(name, row.mailId);
+        });
+      }),
     finish: (
       name: string,
       settle: string,
@@ -128,14 +236,42 @@ export const journal = (db: DatabaseSync) => {
             readonly runId: string;
             readonly threadId: string;
             readonly delivery: "reconciled";
-          }
+          },
+      acceptedAt: number
     ) =>
       local("Could not persist T3 acceptance", () => {
-        db.prepare(
-          "UPDATE deliveries SET receipt = ? WHERE name = ? AND settle = ? AND receipt IS NULL"
-        ).run(JSON.stringify(receipt), name, settle);
+        transaction(() => {
+          db.prepare(
+            `UPDATE t3_mail SET run_id = ?, message_id = ?, accepted_at = ?
+            WHERE name = ? AND run_id IS NULL AND mail_id IN (SELECT value FROM json_each(
+              (SELECT ids FROM deliveries WHERE name = ? AND settle = ? AND receipt IS NULL)))`
+          ).run(
+            receipt.runId,
+            "messageId" in receipt ? (receipt.messageId ?? null) : null,
+            acceptedAt,
+            name,
+            name,
+            settle
+          );
+          db.prepare(
+            "UPDATE deliveries SET receipt = ? WHERE name = ? AND settle = ? AND receipt IS NULL"
+          ).run(JSON.stringify(receipt), name, settle);
+        });
       }),
     init,
+    mail: (name: string) =>
+      local("Could not read T3 mail journal", () =>
+        Schema.decodeUnknownSync(Schema.Array(StoredMail))(
+          db
+            .prepare(
+              `SELECT mail_id AS mailId, seq, seen_at AS seenAt, sender, role, quiet, verdict, reason,
+              digest_due_at AS dueAt, summary, kind, ask_expires_at AS askExpiresAt, reply_all AS replyAll,
+              run_id AS runId, message_id AS messageId, accepted_at AS acceptedAt
+              FROM t3_mail WHERE name = ? ORDER BY seen_at, seq, rowid`
+            )
+            .all(name)
+        )
+      ),
     noted: (name: string, key: string) =>
       local("Could not write T3 alarm journal", () => {
         db.prepare("INSERT OR IGNORE INTO t3_notices VALUES (?, ?)").run(
@@ -151,6 +287,22 @@ export const journal = (db: DatabaseSync) => {
             .prepare("SELECT 1 FROM t3_notices WHERE name = ? AND notice = ?")
             .get(name, key) !== undefined
       ),
+    observe: (name: string, row: MailRow, now: number) =>
+      local("Could not record held T3 mail", () => {
+        writeMail(name, row, now);
+
+        const observed = Schema.decodeUnknownSync(Observed)(
+          db
+            .prepare(
+              "SELECT seen_at AS seenAt, digest_due_at AS dueAt FROM t3_mail WHERE name = ? AND mail_id = ?"
+            )
+            .get(name, row.mailId)
+        );
+
+        return observed.dueAt === null
+          ? { seenAt: observed.seenAt }
+          : { dueAt: observed.dueAt, seenAt: observed.seenAt };
+      }),
     quarantine: (name: string, id: string) =>
       local("Could not quarantine unverified T3 mail", () => {
         db.prepare(
@@ -167,7 +319,11 @@ export const journal = (db: DatabaseSync) => {
           ? null
           : Schema.decodeUnknownSync(
               Schema.Struct({
-                disposition: Schema.Literals(["accepted", "quarantined"]),
+                disposition: Schema.Literals([
+                  "accepted",
+                  "dismissed",
+                  "quarantined",
+                ]),
               })
             )(row).disposition;
       }),
@@ -218,6 +374,18 @@ export const openJournal = (state: string) =>
     local(
       "Could not open the T3 delivery journal",
       () => new DatabaseSync(`${state}/wake.sqlite`)
+    ),
+    (db) =>
+      Effect.sync(() => {
+        db.close();
+      })
+  ).pipe(Effect.map(journal));
+
+export const openJournalReadOnly = (state: string) =>
+  Effect.acquireRelease(
+    local(
+      "Could not open the T3 delivery journal",
+      () => new DatabaseSync(`${state}/wake.sqlite`, { readOnly: true })
     ),
     (db) =>
       Effect.sync(() => {

@@ -30,6 +30,7 @@ const Show = Schema.fromJsonString(Schema.Struct({ thread: ThreadView }));
 const Accepted = Schema.fromJsonString(
   Schema.Struct({
     delivery: Schema.Literals(["started", "queued"]),
+    messageId: Schema.optionalKey(Schema.NonEmptyString),
     runId: Schema.NonEmptyString,
     threadId: Schema.NonEmptyString,
   })
