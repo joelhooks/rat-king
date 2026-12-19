@@ -55,6 +55,7 @@ export const APNS_REASONS = [
   "BadCollapseId",
   "BadDeviceToken",
   "BadEnvironmentKeyIdInToken",
+  "BadEnvironmentKeyInToken",
   "BadExpirationDate",
   "BadMessageId",
   "BadPath",

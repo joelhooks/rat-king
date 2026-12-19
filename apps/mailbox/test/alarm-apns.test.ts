@@ -201,6 +201,32 @@ it.effect(
     })
 );
 
+it.effect(
+  "the wire spelling BadEnvironmentKeyInToken is logged as itself, not Unrecognized",
+  () =>
+    Effect.gen(function* environmentKey() {
+      const { port } = yield* server({
+        current: answer(
+          403,
+          { "apns-id": apnsId },
+          JSON.stringify({ reason: "BadEnvironmentKeyInToken" })
+        ),
+      });
+
+      const send = yield* senderAt(port);
+
+      expect(yield* send(yield* notice("sandbox"))).toStrictEqual({
+        cause: {
+          apnsId,
+          environment: "sandbox",
+          reason: "BadEnvironmentKeyInToken",
+          status: 403,
+        },
+        sent: false,
+      });
+    })
+);
+
 const documented: readonly string[] = APNS_REASONS;
 
 it.effect.prop(
