@@ -8,7 +8,7 @@ import { Console, Effect, Layer, References, Schema } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
 
 import { probeUnavailable, requestProbe } from "../src/t3-probe.ts";
-import { dryRun, reconcile, relay } from "../src/t3-relay.ts";
+import { dryRun, reconcile, relay, view } from "../src/t3-relay.ts";
 import { RelayFault } from "../src/t3-wake.ts";
 
 const reconcileCommand = Command.make(
@@ -23,6 +23,12 @@ const reconcileCommand = Command.make(
     thread: Argument.String("thread"),
   },
   ({ thread, notAccepted }) => reconcile(thread, notAccepted)
+);
+
+const viewCommand = Command.make(
+  "view",
+  { thread: Argument.String("thread") },
+  ({ thread }) => view(thread)
 );
 
 const probeCommand = Command.make(
@@ -74,7 +80,7 @@ const command = Command.make(
         )
       : relay;
   }
-).pipe(Command.withSubcommands([reconcileCommand, probeCommand]));
+).pipe(Command.withSubcommands([reconcileCommand, probeCommand, viewCommand]));
 
 NodeRuntime.runMain(
   Command.run(command, { version: "0.1.0" }).pipe(

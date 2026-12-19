@@ -1,0 +1,342 @@
+import { DatabaseSync } from "node:sqlite";
+
+import { NodeServices } from "@effect/platform-node";
+import { it } from "@effect/vitest";
+import { Reasons, Verdicts } from "@rat-king/ratking-client/attend";
+import type { Verdict } from "@rat-king/ratking-client/attend";
+import type { Peeked } from "@rat-king/ratking-client/ratking";
+import {
+  Arbitrary,
+  Effect,
+  Option,
+  Result,
+  Schema,
+  Sink,
+  Stream,
+} from "effect";
+import { ChildProcessSpawner } from "effect/process";
+import { expect } from "vitest";
+
+import { journal } from "../src/t3-journal.ts";
+import { mailRow, mailView } from "../src/t3-view.ts";
+import { t3 } from "../src/t3-wake.ts";
+
+const SEAT = { name: "project/t3-01234567", thread: "mcp:seat-thread" };
+
+const store = Effect.acquireRelease(
+  Effect.sync(() => new DatabaseSync(":memory:")),
+  (db) =>
+    Effect.sync(() => {
+      db.close();
+    })
+);
+
+const legacySchema = `CREATE TABLE deliveries (
+  name TEXT NOT NULL, settle TEXT NOT NULL, attempted INTEGER NOT NULL,
+  ids TEXT NOT NULL, checks TEXT NOT NULL, receipt TEXT,
+  PRIMARY KEY(name, settle)
+);
+CREATE TABLE t3_seen (
+  name TEXT NOT NULL, id TEXT NOT NULL, disposition TEXT NOT NULL, PRIMARY KEY(name, id)
+);`;
+
+const Legacy = Schema.Array(
+  Schema.Struct({
+    accepted: Schema.Boolean,
+    messageId: Schema.Boolean,
+    size: Schema.Int.check(Schema.isBetween({ maximum: 4, minimum: 1 })),
+  })
+).check(Schema.isMaxLength(6));
+
+it.effect.prop(
+  "migration keeps every legacy row and backfills one accepted view row per acknowledged mail, idempotently",
+  [Arbitrary.schema(Legacy)],
+  ([legacy]) =>
+    Effect.gen(function* migrate() {
+      const db = yield* store;
+
+      db.exec(legacySchema);
+
+      const insert = db.prepare(
+        "INSERT INTO deliveries VALUES (?, ?, ?, ?, '{}', ?)"
+      );
+
+      let next = 0;
+
+      const accepted: { id: string; run: string; message?: string }[] = [];
+
+      for (const [index, delivery] of legacy.entries()) {
+        const first = next;
+
+        next += delivery.size;
+
+        const ids = Array.from(
+          { length: delivery.size },
+          (_, offset) => `mail-${first + offset + 1}`
+        );
+
+        const receipt = delivery.accepted
+          ? {
+              delivery: "started",
+              runId: `run-${index}`,
+              threadId: SEAT.thread,
+            }
+          : null;
+
+        if (receipt !== null && delivery.messageId) {
+          Object.assign(receipt, { messageId: `message-${index}` });
+        }
+
+        insert.run(
+          SEAT.name,
+          `settle-${index}`,
+          1000 + index,
+          JSON.stringify(ids),
+          receipt === null ? null : JSON.stringify(receipt)
+        );
+
+        if (receipt !== null) {
+          accepted.push(
+            ...ids.map((id) =>
+              delivery.messageId
+                ? { id, message: `message-${index}`, run: `run-${index}` }
+                : { id, run: `run-${index}` }
+            )
+          );
+        }
+      }
+
+      const before = db.prepare("SELECT * FROM deliveries").all();
+
+      const receipts = journal(db);
+
+      yield* receipts.init;
+      yield* receipts.init;
+
+      expect(db.prepare("SELECT * FROM deliveries").all()).toEqual(before);
+
+      const rows = yield* mailView({
+        caller: Option.none(),
+        now: 0,
+        receipts,
+        seat: SEAT,
+      });
+
+      expect(
+        rows.map((row) => {
+          const seen = { id: row.mailId, run: row.runId };
+
+          if (row.messageId !== undefined) {
+            Object.assign(seen, { message: row.messageId });
+          }
+
+          return seen;
+        })
+      ).toEqual(accepted);
+      expect(rows.every((row) => row.verdict === "Now")).toBe(true);
+    }).pipe(Effect.scoped),
+  { arbitrary: { runs: 40 } }
+);
+
+const Mail = Schema.Struct({
+  accept: Schema.Boolean,
+  ask: Schema.Boolean,
+  cc: Schema.Array(Schema.Literals(["ann", "bob", SEAT.name])).check(
+    Schema.isMaxLength(3)
+  ),
+  copy: Schema.Boolean,
+  later: Schema.Boolean,
+  quiet: Schema.Boolean,
+});
+
+const received = (
+  index: number,
+  spec: typeof Mail.Type
+): Peeked["received"] => ({
+  body: `body-${index}`,
+  cc: spec.copy,
+  ccNames: spec.cc,
+  copy: spec.copy,
+  did: "did:example:peer",
+  from: "peer",
+  id: `mail-${index}`,
+  kind: spec.ask ? "ask" : "message",
+  label: Option.none(),
+  quiet: spec.quiet,
+  replyTo: Option.none(),
+  summary: Option.some(`line one\nline\u202Etwo ${index}`),
+  to: SEAT.name,
+  verified: true,
+});
+
+const verdictFor = (spec: typeof Mail.Type): Verdict =>
+  spec.later
+    ? Verdicts.Later({
+        reason: Reasons.intent({ facts: ["cc", "digest"] }),
+        window: 60_000,
+      })
+    : Verdicts.Next({ reason: Reasons.intent({ facts: ["cc"] }) });
+
+it.effect.prop(
+  "the view lists pending and accepted mail for its own seat only, with reply scopes and digest due times",
+  [
+    Arbitrary.schema(Schema.Array(Mail).check(Schema.isMaxLength(8))),
+    Arbitrary.schema(Schema.Literals(["none", "self", "other"])),
+  ],
+  ([mails, who]) =>
+    Effect.gen(function* view() {
+      const db = yield* store;
+
+      const receipts = journal(db);
+
+      yield* receipts.init;
+
+      for (const [index, spec] of mails.entries()) {
+        yield* receipts.observe(
+          SEAT.name,
+          mailRow(received(index, spec), index, verdictFor(spec), SEAT.name),
+          0
+        );
+      }
+
+      const accepted = mails.flatMap((spec, index) =>
+        spec.accept ? [`mail-${index}`] : []
+      );
+
+      if (accepted.length > 0) {
+        const checks = {
+          activeRunId: null,
+          checkedAt: 10,
+          pendingRequestCount: 0,
+          projectionSchema: 120,
+          quietMs: 0,
+          quietSince: 0,
+          settledRun: "settled",
+          status: "completed",
+        };
+
+        yield* receipts.begin(SEAT.name, checks, accepted, "marker");
+        yield* receipts.finish(
+          SEAT.name,
+          "settled",
+          {
+            delivery: "started",
+            messageId: "message-1",
+            runId: "run-1",
+            threadId: SEAT.thread,
+          },
+          20
+        );
+      }
+
+      const caller = {
+        none: Option.none<string>(),
+        other: Option.some("mcp:other-thread"),
+        self: Option.some(SEAT.thread),
+      }[who];
+
+      const early = yield* Effect.result(
+        mailView({ caller, now: 30_000, receipts, seat: SEAT })
+      );
+
+      if (who === "other") {
+        expect(Result.isFailure(early)).toBe(true);
+
+        return;
+      }
+
+      const rows = Result.getOrThrow(early);
+
+      const late = yield* mailView({
+        caller,
+        now: 60_000,
+        receipts,
+        seat: SEAT,
+      });
+
+      expect(rows.map(({ mailId }) => mailId)).toEqual(
+        mails.map((_, index) => `mail-${index}`)
+      );
+
+      for (const [index, spec] of mails.entries()) {
+        const row = rows[index];
+
+        const others = [...new Set(["peer", SEAT.name, ...spec.cc])].filter(
+          (name) => name !== SEAT.name
+        );
+
+        expect(row).toMatchObject({
+          quiet: spec.quiet,
+          role: spec.copy ? "copy" : "to",
+          sender: "peer",
+          summary: `line one line two ${index}`,
+          threadId: SEAT.thread,
+          verdict: spec.later ? "Later" : "Next",
+        });
+        expect(row?.replyScope).toEqual([
+          { scope: "sender", to: ["peer"] },
+          ...(others.length > 1 ? [{ scope: "all", to: others }] : []),
+        ]);
+        expect(row?.ask).toBe(spec.ask ? "open" : undefined);
+        expect(row?.digestDueAt).toBe(
+          spec.later ? "1970-01-01T00:01:00.000Z" : undefined
+        );
+        expect(late[index]?.verdict).toBe("Next");
+        expect(late[index]?.digestDueAt).toBeUndefined();
+        expect([row?.runId, row?.messageId, row?.acceptedAt]).toEqual(
+          spec.accept
+            ? ["run-1", "message-1", "1970-01-01T00:00:00.020Z"]
+            : [undefined, undefined, undefined]
+        );
+      }
+    }).pipe(Effect.scoped),
+  { arbitrary: { runs: 60 } }
+);
+
+const sendWith = (stdout: string) =>
+  t3("fake-t3", "/nonexistent")
+    .send("thread-1", "text")
+    .pipe(
+      Effect.provideService(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make(() => {
+          const out = Stream.succeed(new TextEncoder().encode(stdout));
+
+          return Effect.succeed(
+            ChildProcessSpawner.makeHandle({
+              all: out,
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              pid: ChildProcessSpawner.ProcessId(1),
+              stderr: Stream.empty,
+              stdin: Sink.drain,
+              stdout: out,
+              unref: Effect.succeed(Effect.void),
+            })
+          );
+        })
+      ),
+      Effect.provide(NodeServices.layer)
+    );
+
+it.effect.prop(
+  "T3 acceptance keeps messageId when T3 reports one and still decodes older output without it",
+  [Arbitrary.schema(Schema.Boolean)],
+  ([withMessage]) =>
+    Effect.gen(function* accepted() {
+      const receipt = {
+        delivery: "queued",
+        runId: "run-1",
+        threadId: "thread-1",
+      };
+
+      if (withMessage) {
+        Object.assign(receipt, { messageId: "message-1" });
+      }
+
+      expect(yield* sendWith(JSON.stringify(receipt))).toEqual(receipt);
+    })
+);
