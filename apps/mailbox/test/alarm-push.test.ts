@@ -114,6 +114,8 @@ const Answer = Schema.Literals([
   "TopicDisallowed",
   "InvalidProviderToken",
   "timeout",
+  "Unregistered400",
+  "ExpiredToken500",
 ]);
 
 const Step = Schema.Struct({
@@ -133,6 +135,17 @@ const outcomeOf = (
 
   if (answer === "timeout") {
     return { cause: { environment, transport: "timeout" }, sent: false };
+  }
+
+  if (answer === "Unregistered400" || answer === "ExpiredToken500") {
+    return {
+      cause: {
+        environment,
+        reason: answer.slice(0, -3),
+        status: Number(answer.slice(-3)),
+      },
+      sent: false,
+    };
   }
 
   return {
@@ -210,6 +223,10 @@ it.effect.prop(
                   Effect.provideService(Console.Console, {
                     ...console,
                     log: (line: string) => {
+                      if (line.includes("push.stale")) {
+                        expect(journal).toContain('"stale":true');
+                      }
+
                       lines.push(JSON.parse(line));
                     },
                   })
@@ -250,12 +267,12 @@ it.effect.prop(
 
             const failures = state.token === step.token ? state.failures : 0;
             const reason = outcome.cause.reason ?? "";
+            const dead = outcome.cause.status === 410 && deadAtOnce.has(reason);
 
-            if (deadAtOnce.has(reason) || reason === "BadDeviceToken") {
+            if (dead || reason === "BadDeviceToken") {
               Object.assign(state, {
                 failures: failures + 1,
-                stale:
-                  deadAtOnce.has(reason) || failures + 1 >= BAD_TOKEN_LIMIT,
+                stale: dead || failures + 1 >= BAD_TOKEN_LIMIT,
                 token: step.token,
               });
               expect(lines.slice(1)).toEqual(

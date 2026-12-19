@@ -49,7 +49,42 @@ const ApnsId = Schema.String.check(
   Schema.isPattern(/^[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$/u)
 );
 
-const Reason = Schema.String.check(Schema.isPattern(/^[A-Za-z]{1,64}$/u));
+export const APNS_REASONS = [
+  "BadCertificate",
+  "BadCertificateEnvironment",
+  "BadCollapseId",
+  "BadDeviceToken",
+  "BadEnvironmentKeyIdInToken",
+  "BadExpirationDate",
+  "BadMessageId",
+  "BadPath",
+  "BadPriority",
+  "BadTopic",
+  "DeviceTokenNotForTopic",
+  "DuplicateHeaders",
+  "ExpiredProviderToken",
+  "ExpiredToken",
+  "Forbidden",
+  "IdleTimeout",
+  "InternalServerError",
+  "InvalidProviderToken",
+  "InvalidPushType",
+  "MethodNotAllowed",
+  "MissingDeviceToken",
+  "MissingProviderToken",
+  "MissingTopic",
+  "PayloadEmpty",
+  "PayloadTooLarge",
+  "ServiceUnavailable",
+  "Shutdown",
+  "TooManyProviderTokenUpdates",
+  "TooManyRequests",
+  "TopicDisallowed",
+  "Unregistered",
+  "UnrelatedKeyIdInToken",
+] as const;
+
+const Reason = Schema.Literals(APNS_REASONS);
 
 const ReasonBody = Schema.fromJsonString(
   Schema.Struct({ reason: Schema.String })
@@ -108,7 +143,15 @@ const request = (
     };
 
     const broken = (error: Error) => {
-      finish(failed({ environment, transport: transportOf(error) }));
+      const transport = transportOf(error);
+
+      finish(
+        failed(
+          status === undefined
+            ? { environment, transport }
+            : { apnsId, environment, reason: reasonOf(body), status, transport }
+        )
+      );
     };
 
     client.once("error", broken);
@@ -131,6 +174,10 @@ const request = (
       apnsId = Option.getOrUndefined(
         Schema.decodeUnknownOption(ApnsId)(headers["apns-id"])
       );
+
+      if (status === 200) {
+        finish(apnsId === undefined ? { sent: true } : { apnsId, sent: true });
+      }
     });
     stream.on("data", (chunk: string) => {
       if (body.length < 4096) {
@@ -141,8 +188,6 @@ const request = (
     const settle = () => {
       if (status === undefined) {
         finish(failed({ environment, transport: "closed" }));
-      } else if (status === 200) {
-        finish(apnsId === undefined ? { sent: true } : { apnsId, sent: true });
       } else {
         finish(failed({ apnsId, environment, reason: reasonOf(body), status }));
       }

@@ -70,8 +70,9 @@ export const judgeToken = (
 
   const same = prior?.digest === digest ? prior : undefined;
   const reason = outcome.cause.reason ?? "";
+  const dead = outcome.cause.status === 410 && DEAD_AT_ONCE.has(reason);
 
-  if (reason !== "BadDeviceToken" && !DEAD_AT_ONCE.has(reason)) {
+  if (!dead && reason !== "BadDeviceToken") {
     return same;
   }
 
@@ -81,7 +82,7 @@ export const judgeToken = (
     digest,
     failures,
     reason,
-    stale: DEAD_AT_ONCE.has(reason) || failures >= BAD_TOKEN_LIMIT,
+    stale: dead || failures >= BAD_TOKEN_LIMIT,
   };
 };
 
@@ -241,6 +242,7 @@ export const dispatchPush = Effect.fn("Alarm.dispatchPush")(
     );
 
     let changed = false;
+    const parkedNow: { push: ReadyPush; stale: TokenHealthValue }[] = [];
 
     for (const { outcome, push } of outcomes) {
       const change = record(next, push, outcome);
@@ -248,16 +250,23 @@ export const dispatchPush = Effect.fn("Alarm.dispatchPush")(
       changed ||= change.changed;
 
       if (change.stale !== undefined) {
-        yield* fact("push.stale", push.name, {
-          environment: push.notice.environment,
-          failures: change.stale.failures,
-          reason: change.stale.reason,
-        });
+        parkedNow.push({ push, stale: change.stale });
       }
     }
 
     if (changed) {
       yield* save(Object.fromEntries(next));
     }
+
+    yield* Effect.forEach(
+      parkedNow,
+      ({ push, stale }) =>
+        fact("push.stale", push.name, {
+          environment: push.notice.environment,
+          failures: stale.failures,
+          reason: stale.reason,
+        }),
+      { discard: true }
+    );
   }
 );

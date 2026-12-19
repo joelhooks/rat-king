@@ -5,10 +5,10 @@ import { it } from "@effect/vitest";
 import * as Push from "@rat-king/lexicon/device.pendingPush";
 import { Effect, Fiber, Schema } from "effect";
 import { TestClock } from "effect/testing";
-import { expect } from "vitest";
+import { expect, vi } from "vitest";
 
 import { cryptoOperation } from "../../../packages/envelope/src/webcrypto.ts";
-import { apnsSender } from "../../../stacks/nest/alarm-apns.ts";
+import { APNS_REASONS, apnsSender } from "../../../stacks/nest/alarm-apns.ts";
 
 type Handler = (
   request: Http2ServerRequest,
@@ -117,7 +117,7 @@ it.effect.prop(
   "a refused push carries APNs status, reason, apns-id and environment, and never the device token or provider JWT",
   {
     environment: Schema.Literals(["sandbox", "production"]),
-    reason: Schema.String.check(Schema.isPattern(/^[A-Za-z]{1,64}$/u)),
+    reason: Schema.Literals(APNS_REASONS),
     status: Schema.Literals([400, 403, 404, 405, 410, 413, 429, 500, 503]),
     withId: Schema.Boolean,
   },
@@ -199,6 +199,111 @@ it.effect(
         sent: false,
       });
     })
+);
+
+const documented: readonly string[] = APNS_REASONS;
+
+it.effect.prop(
+  "a letters-only reason outside the documented APNs list is reported as Unrecognized",
+  { reason: Schema.String.check(Schema.isPattern(/^[A-Za-z]{1,64}$/u)) },
+  ({ reason }) =>
+    Effect.gen(function* undocumented() {
+      const { port } = yield* server({
+        current: answer(400, {}, JSON.stringify({ reason })),
+      });
+
+      const send = yield* senderAt(port);
+      const outcome = yield* send(yield* notice("production"));
+
+      expect(outcome.sent ? undefined : outcome.cause.reason).toBe(
+        documented.includes(reason) ? reason : "Unrecognized"
+      );
+    }),
+  { arbitrary: { runs: 20 } }
+);
+
+it.effect(
+  "a 200 is accepted when its headers arrive, even if the body never ends",
+  () =>
+    Effect.gen(function* acceptedEarly() {
+      const { port } = yield* server({
+        current: (request, response) => {
+          request.resume();
+          response.writeHead(200, { "apns-id": apnsId });
+          response.write("{");
+        },
+      });
+
+      const send = yield* senderAt(port);
+
+      expect(yield* send(yield* notice("production"))).toStrictEqual({
+        apnsId,
+        sent: true,
+      });
+    })
+);
+
+it.effect(
+  "a stream error while reading a refusal body keeps the status and apns-id",
+  () =>
+    Effect.gen(function* brokenBody() {
+      const { port } = yield* server({
+        current: (request, response) => {
+          request.resume();
+          response.writeHead(400, { "apns-id": apnsId });
+          response.write("{", () => {
+            request.stream.close(2);
+          });
+        },
+      });
+
+      const send = yield* senderAt(port);
+
+      expect(yield* send(yield* notice("sandbox"))).toStrictEqual({
+        cause: {
+          apnsId,
+          environment: "sandbox",
+          reason: undefined,
+          status: 400,
+          transport: "ERR_HTTP2_STREAM_ERROR",
+        },
+        sent: false,
+      });
+    })
+);
+
+it.effect("a provider JWT that fails to sign reports signing", () =>
+  Effect.gen(function* unsigned() {
+    let requests = 0;
+
+    const { port } = yield* server({
+      current: (request, response) => {
+        requests += 1;
+        answer(200, {}, "")(request, response);
+      },
+    });
+
+    const send = yield* senderAt(port);
+
+    const sign = yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        vi
+          .spyOn(crypto.subtle, "sign")
+          .mockRejectedValueOnce(new Error("sign refused"))
+      ),
+      (spy) =>
+        Effect.sync(() => {
+          spy.mockRestore();
+        })
+    );
+
+    expect(yield* send(yield* notice("production"))).toStrictEqual({
+      cause: { environment: "production", transport: "signing" },
+      sent: false,
+    });
+    expect(sign).toHaveBeenCalledTimes(1);
+    expect(requests).toBe(0);
+  })
 );
 
 it.effect("a refused connection reports its transport code", () =>
