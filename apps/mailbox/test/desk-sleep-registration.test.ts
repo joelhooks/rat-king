@@ -393,19 +393,24 @@ const canaryCycle = (
   journal: AlarmJournalValue,
   world: CanaryWorld,
   at: number,
-  ports: Partial<DeskWakePorts<never>>
+  ports: Partial<DeskWakePorts<never>>,
+  cycles: number[] = []
 ) => {
   const { ports: base } = recorder();
 
   return runAlarmCycle(
     journal,
     Effect.succeed(healthy),
-    (names) =>
-      Effect.succeed(
-        names.map((name): DeskWakeSighting => ({
-          health: canaryHealth(world, at),
-          name,
-        }))
+    (names, round) =>
+      Effect.sync(() => {
+        cycles.push(round);
+      }).pipe(
+        Effect.as(
+          names.map((name): DeskWakeSighting => ({
+            health: canaryHealth(world, at),
+            name,
+          }))
+        )
       ),
     settings,
     {
@@ -435,7 +440,7 @@ const evidence = {
   lost: "never became a wanted wake",
   restored: "did not acknowledge its probe",
   sent: "was not restored",
-  unrelated: "never became a wanted wake",
+  unrelated: "did not acknowledge its probe",
   wanted: "desk.wake was not sent",
 } as const;
 
@@ -457,7 +462,7 @@ it.effect.prop(
 
       const ports: Partial<DeskWakePorts<never>> = {
         prepare: (recipient, record) =>
-          reached === "wanted" || reached === "unrelated"
+          reached === "wanted"
             ? Effect.fail(new FleetError({ reason: "Fixture refused" }))
             : Effect.succeed({
                 envelope: sealed(record.messageId),
@@ -467,10 +472,7 @@ it.effect.prop(
           Effect.sync(() => {
             probes.push(name);
 
-            if (reached === "unrelated") {
-              world.oldest = probeId;
-              world.acked = at + 1;
-            } else if (reached !== "lost") {
+            if (reached !== "lost") {
               world.oldest = probeId;
               world.sinceAck = probeId;
             }
@@ -480,7 +482,7 @@ it.effect.prop(
         send: (delivery) =>
           Effect.sync(() => {
             sends.push(delivery.envelope.aad.messageId);
-            world.live = reached === "acked" || reached === "restored";
+            world.live = ["acked", "restored", "unrelated"].includes(reached);
           }),
       };
 
@@ -497,6 +499,12 @@ it.effect.prop(
           world.acked = at;
           world.oldest = null;
           world.sinceAck = null;
+        }
+
+        if (reached === "unrelated" && minutes === 3) {
+          world.acked = at;
+          world.oldest = tid(5);
+          world.sinceAck = tid(6);
         }
 
         yield* TestClock.setTime(at);
@@ -738,4 +746,86 @@ it.prop(
 
     expect(covered).toEqual(new Set(names));
   }
+);
+
+it.effect.prop(
+  "a journal with an in-flight canary probe written before probes carried a message id decodes, and the canary starts a fresh probe",
+  [Schema.Literals(["mailed", "wanted", "sent"])],
+  ([stage]) =>
+    Effect.gen(function* test() {
+      const probes: string[] = [];
+      const encoded = yield* Schema.encodeEffect(AlarmJournal)(emptyJournal);
+
+      const journal = yield* Schema.decodeUnknownEffect(AlarmJournal)({
+        ...encoded,
+        wakeOnMail: {
+          canary: {
+            name: "canary/desk",
+            probe: { at: start - 2 * 3_600_000, stage },
+            since: start - 3 * 3_600_000,
+          },
+          desks: {
+            "canary/desk": {
+              asleep: true,
+              registered: start - 3 * 3_600_000,
+            },
+          },
+          pending: {},
+          seen: { [dropId(1)]: start - 3 * 3_600_000 },
+          sent: [],
+          waiting: {},
+        },
+      });
+
+      yield* TestClock.setTime(start);
+
+      const next = yield* canaryCycle(
+        journal,
+        { acked: null, live: false, oldest: null, sinceAck: null },
+        start,
+        {
+          probe: (name) =>
+            Effect.sync(() => {
+              probes.push(name);
+
+              return probeId;
+            }),
+        }
+      );
+
+      expect(probes).toEqual(["canary/desk"]);
+      expect(next.wakeOnMail?.canary?.probe).toEqual({
+        at: start,
+        messageId: probeId,
+        stage: "mailed",
+      });
+    })
+);
+
+it.effect.prop(
+  "each desk-wake collection reads the next lookup window, however close together the collections run",
+  [Schema.Int.check(Schema.isBetween({ maximum: 6, minimum: 1 }))],
+  ([count]) =>
+    Effect.gen(function* test() {
+      const cycles: number[] = [];
+
+      const world: CanaryWorld = {
+        acked: null,
+        live: true,
+        oldest: null,
+        sinceAck: null,
+      };
+
+      let journal = emptyJournal;
+
+      yield* TestClock.setTime(start);
+
+      for (let index = 0; index < count; index += 1) {
+        journal = yield* canaryCycle(journal, world, start, {}, cycles);
+      }
+
+      expect(cycles).toEqual(
+        Array.from({ length: count }, (_, index) => index)
+      );
+    })
 );

@@ -518,7 +518,8 @@ export const deskWakeReadings = (journal: AlarmJournalValue) => {
 };
 
 export type DeskHealthRead<R> = (
-  names: readonly string[]
+  names: readonly string[],
+  cycle: number
 ) => Effect.Effect<readonly DeskWakeSighting[] | null, never, R>;
 
 const saved = Effect.fn("Alarm.saveDeskWake")(function* saved<R>(
@@ -576,12 +577,15 @@ const observeDeskWake = Effect.fn("Alarm.observeDeskWake")(
       return journal;
     }
 
-    const sightings = names.length === 0 ? [] : yield* read(names);
+    const cycle = registered.state.lookups ?? 0;
+    const sightings = names.length === 0 ? [] : yield* read(names, cycle);
 
     const wakeOnMail = yield* collectDeskWake(
       configured,
       sightings,
-      registered.state,
+      names.length === 0
+        ? registered.state
+        : { ...registered.state, lookups: (cycle + 1) % 1_000_000_000 },
       now,
       deskWake,
       (pending) => ports.save({ ...journal, wakeOnMail: pending })

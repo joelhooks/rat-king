@@ -103,7 +103,8 @@ export const collectWakeHealth = Effect.fn("Alarm.collectWakeHealth")(
 export const collectDeskWakeHealth = Effect.fn("Alarm.collectDeskWakeHealth")(
   function* collectDeskWakeHealth(
     config: StageConfigValue,
-    names: readonly string[]
+    names: readonly string[],
+    cycle?: number
   ) {
     const desks = new Set(names);
 
@@ -116,7 +117,8 @@ export const collectDeskWakeHealth = Effect.fn("Alarm.collectDeskWakeHealth")(
       [...desks],
       "",
       true,
-      "desk-wake"
+      "desk-wake",
+      cycle
     );
 
     return yield* Effect.forEach(

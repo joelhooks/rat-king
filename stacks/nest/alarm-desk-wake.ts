@@ -54,7 +54,7 @@ type DeskValue = typeof Desk.Type;
 const Probe = Schema.Struct({
   at: Schema.Finite,
   broken: Schema.optionalKey(Schema.Literal(true)),
-  messageId: Schema.String,
+  messageId: Schema.optionalKey(Schema.String),
   stage: Schema.Literals(["mailed", "wanted", "sent", "restored"]),
 });
 
@@ -72,6 +72,9 @@ export const DeskWakeState = Schema.Struct({
   canary: Schema.optionalKey(Canary),
   clear: Schema.optionalKey(Schema.Array(Schema.String)),
   desks: Schema.optionalKey(Schema.Record(Schema.String, Desk)),
+  lookups: Schema.optionalKey(
+    Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))
+  ),
   pending: Schema.Record(Schema.String, Pending),
   readings: Schema.optionalKey(Schema.Record(Schema.String, AlarmReading)),
   seen: Schema.optionalKey(Schema.Record(Schema.String, Schema.Finite)),
@@ -483,6 +486,8 @@ const furthest = (left: Stage, right: Stage) =>
 const withoutProbe = ({ probe: _probe, ...rest }: CanaryValue): CanaryValue =>
   rest;
 
+type TrackedProbe = typeof Probe.Type & { readonly messageId: string };
+
 interface ProbeStep {
   readonly canary: CanaryValue;
   readonly log?: Log;
@@ -495,7 +500,7 @@ export interface ProbeProgress {
 }
 
 const probeStage = (
-  probe: typeof Probe.Type,
+  probe: TrackedProbe,
   health: MailboxHealthValue | undefined,
   progress: ProbeProgress,
   now: number
@@ -518,18 +523,17 @@ const probeStage = (
 };
 
 const probeAcknowledged = (
-  probe: typeof Probe.Type,
+  probe: TrackedProbe,
   health: MailboxHealthValue | undefined
 ) =>
   health !== undefined &&
   health.lastAck !== null &&
   health.lastAck >= probe.at &&
-  health.oldestWake?.id !== probe.messageId &&
-  health.oldestWakeSinceAck?.id !== probe.messageId;
+  (health.oldestWakeSinceAck ?? null) === null;
 
 const advanceProbe = (
   canary: CanaryValue,
-  probe: typeof Probe.Type,
+  probe: TrackedProbe,
   health: MailboxHealthValue | undefined,
   progress: ProbeProgress,
   now: number
@@ -607,16 +611,26 @@ const idleCanaryReading = (
 const observeCanary = Effect.fn("Alarm.observeCanary")(function* observeCanary<
   R,
 >(
-  canary: CanaryValue,
+  current: CanaryValue,
   desk: DeskValue,
   health: MailboxHealthValue | undefined,
   progress: ProbeProgress,
   now: number,
   ports: DeskWakePorts<R>
 ) {
-  if (canary.probe !== undefined) {
-    return advanceProbe(canary, canary.probe, health, progress, now);
+  const { probe } = current;
+
+  if (probe?.messageId !== undefined) {
+    return advanceProbe(
+      current,
+      { ...probe, messageId: probe.messageId },
+      health,
+      progress,
+      now
+    );
   }
+
+  const canary = probe === undefined ? current : withoutProbe(current);
 
   if (ports.probe === undefined || !canaryProbeDue(canary, desk, health, now)) {
     return { canary, reading: idleCanaryReading(canary, desk, now) };

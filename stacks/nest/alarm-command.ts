@@ -326,7 +326,7 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
         const main = runAlarmCycle(
           prior,
           facts,
-          (names) => collectDeskWakeHealth(config, names),
+          (names, round) => collectDeskWakeHealth(config, names, round),
           settings,
           pagePort === undefined ? ports : { ...ports, page: pagePort }
         );
