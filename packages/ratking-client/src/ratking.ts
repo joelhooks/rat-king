@@ -126,6 +126,7 @@ import type {
 } from "./payload.ts";
 import { PRESENCE_TTL_MS, PresenceTimeout, presenceLine } from "./presence.ts";
 import type { PresenceValue } from "./presence.ts";
+import { ProcessProbe } from "./process-probe.ts";
 import { quarantined, recover } from "./quarantine.ts";
 import type { Quarantined } from "./quarantine.ts";
 import { Queued, QUEUED_LINE } from "./queued.ts";
@@ -489,6 +490,7 @@ export interface OutboxTimingValue {
   readonly holdMs: number;
   readonly tickMs: number;
   readonly tickCapMs: number;
+  readonly flushFloorMs: number;
   readonly ttlMs: number;
 }
 
@@ -496,6 +498,7 @@ export const OutboxTiming = Context.Reference<OutboxTimingValue>(
   "RatKing.OutboxTiming",
   {
     defaultValue: () => ({
+      flushFloorMs: OUTBOX_TICK_MS,
       holdMs: Outbox.IN_FLIGHT_MS,
       tickCapMs: OUTBOX_TICK_CAP_MS,
       tickMs: OUTBOX_TICK_MS,
@@ -792,6 +795,7 @@ export type Deliver = (
 export interface Status {
   readonly openAsks?: number;
   readonly outbox?: OutboxSummary | undefined;
+  readonly outboxUnreadable?: string | undefined;
   readonly reader: ReaderState;
   readonly self: Option.Option<{ readonly name: string; readonly did: string }>;
   readonly endpoint: string;
@@ -2432,14 +2436,17 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     );
 
   const outboxCount = (name: string) =>
-    Outbox.list(outboxOf(name)).pipe(
+    Outbox.count(outboxOf(name)).pipe(
       withFiles,
-      Effect.map((entries) => entries.length),
       Effect.orElseSucceed(() => 1)
     );
 
   const outboxSummary = (name: string) =>
-    Outbox.summarize(outboxOf(name)).pipe(withFiles, Effect.option);
+    Outbox.summarize(outboxOf(name)).pipe(
+      withFiles,
+      Effect.mapError(reasonOf),
+      Effect.result
+    );
 
   const writeAhead = (
     own: Self,
@@ -2498,11 +2505,11 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     );
 
   const settleEntry = (parked: Parked) =>
-    Outbox.settle(parked.file).pipe(
+    Outbox.retire(outboxOf(parked.entry.from), parked.file).pipe(
       withFiles,
       Effect.tapError((failure) =>
-        Effect.logWarning(
-          "Rat King outbox entry not cleared; a flush replays it",
+        Effect.logError(
+          "Rat King outbox entry neither cleared nor marked settled; a flush may replay it",
           {
             reason: reasonOf(failure),
           }
@@ -2576,6 +2583,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           const report = yield* Outbox.flush(
             outboxOf(own.name),
             own.did,
+            yield* ProcessProbe,
             submitParked(client, own)
           );
 
@@ -2615,9 +2623,32 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       );
 
   const backlogStall = (own: Self, queue: boolean) =>
-    queue
-      ? flushOutbox(own).pipe(Effect.map((report) => report.stalled))
-      : Effect.succeed(Option.none<string>());
+    Effect.gen(function* backlogStallReason() {
+      if (!queue) {
+        return Option.none<string>();
+      }
+
+      const paths = outboxOf(own.name);
+      const timing = yield* OutboxTiming;
+
+      const waiting = yield* Outbox.backlog(paths).pipe(
+        withFiles,
+        Effect.orElseSucceed(() => false)
+      );
+
+      if (!waiting) {
+        return Option.none<string>();
+      }
+
+      const open = yield* Outbox.gateOpen(paths, timing.flushFloorMs).pipe(
+        withFiles,
+        Effect.orElseSucceed(() => true)
+      );
+
+      return open
+        ? (yield* flushOutbox(own)).stalled
+        : Option.some("waiting behind earlier parked mail");
+    });
 
   const nothingAdmitted = (own: Self, queued: readonly Parked[]) =>
     Effect.gen(function* nothingAdmittedFailure() {
@@ -2645,6 +2676,10 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
           continue;
         }
+
+        yield* Outbox.markFlushed(outboxOf(own.name), timing.flushFloorMs).pipe(
+          withFiles
+        );
 
         const report = yield* flushOutbox(own);
 
@@ -6333,8 +6368,9 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         : [];
 
       const outbox = yield* Option.match(current, {
-        onNone: () => Effect.succeed(Option.none<OutboxSummary>()),
-        onSome: ({ name }) => outboxSummary(name),
+        onNone: () =>
+          Effect.succeed(Option.none<Result.Result<OutboxSummary, string>>()),
+        onSome: ({ name }) => outboxSummary(name).pipe(Effect.map(Option.some)),
       });
 
       return {
@@ -6342,7 +6378,14 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         openAsks: pendingAsks.filter(
           (ask) => ask.state === "pending" || ask.state === "nudged"
         ).length,
-        outbox: Option.getOrUndefined(outbox),
+        outbox: outbox.pipe(
+          Option.flatMap(Result.getSuccess),
+          Option.getOrUndefined
+        ),
+        outboxUnreadable: outbox.pipe(
+          Option.flatMap(Result.getFailure),
+          Option.getOrUndefined
+        ),
         quarantine: yield* Option.match(current, {
           onNone: () =>
             Effect.succeed<Quarantined>({ count: 0, latest: Option.none() }),

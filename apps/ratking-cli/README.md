@@ -62,7 +62,7 @@ Besides `verdict`, `steps` and any `failure` and `cleanup`, the receipt carries 
 - `leakProof`: true only when the outage check measured heap and passed. A full receipt with `leakProof: false` proves nothing about retry leaks, even when `verdict` is `ok`. **The client roll must hold on it.**
 - `names`: the two throwaway names, present only once minting began.
 
-A failure carries `class` (`build`, `proof` or `mailbox-unavailable`), `step` and at most 300 bytes of detail. A mailbox version read that fails is `mailbox-unavailable`. So is a proof failure on a later step when its cause is the issuer, auth or mailbox being unreachable, or when an authenticated recheck also fails: a directory read from the service issuer signed with the host identity, or a version read when no service issuer is configured. A health check alone can answer while the issuer behind it is still down. Exit `0` means ok, `75` means mailbox unavailable (retry later), and `1` means any other failure. Pass `--smoke` or nothing; any other argument exits `2`.
+A failure carries `class` (`build`, `proof` or `mailbox-unavailable`), `step` and at most 300 bytes of detail. A mailbox version read that fails is `mailbox-unavailable`. So is a proof failure on a later step when its typed cause says the issuer, auth or mailbox never answered (a transport failure or a 5xx), or when an authenticated recheck fails the same way: a directory read from the service issuer signed with the host identity, or a version read when no service issuer is configured. A health check alone can answer while the issuer behind it is still down. Reason text never decides the class. A recheck the issuer refuses, such as a credential refusal, leaves the failure a `proof` failure. Exit `0` means ok, `75` means mailbox unavailable (retry later), and `1` means any other failure. Pass `--smoke` or nothing; any other argument exits `2`.
 
 ## Exit codes
 
@@ -178,7 +178,7 @@ Human output follows the TUI kit grammar, `🐀 <verb> <party> · <short facts>`
 
 Exit codes: 0 done, 2 refused, 3 uncertain or partial (a resend can duplicate), 4 `LeaseHeld`.
 
-A send, ask or reply the mailbox could not confirm parks its sealed envelope in the name's outbox, prints `queued: will deliver when the mailbox is back` with the message id, and exits 0; do not resend it. The next send or `pending` from that name replays the outbox with the same id. `pending` and `doctor` show the queued count, the oldest age and anything that gave up after two hours.
+A send, ask or reply the mailbox could not confirm parks in the name's outbox only when a live reader for that name runs on this host (a fresh `Live` or `Retrying` heartbeat from a running process), because that reader replays and expires it. Then it prints `queued: will deliver when the mailbox is back` with the message id and exits 0; do not resend it. Without such a reader, and always for a T3 relay send, it stays exit 3 as before, and a T3 relay send keeps its review-only dead letter. `pending` replays the outbox with the same id. `pending` and `doctor` show the queued count, the oldest age, anything that gave up after two hours, or `outbox unreadable` when it cannot be read.
 
 ## Run
 

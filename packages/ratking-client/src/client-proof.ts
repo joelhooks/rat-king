@@ -52,11 +52,6 @@ export class StepFailed extends Schema.TaggedError<StepFailed>()("StepFailed", {
   unreachable: Schema.optionalKey(Schema.Boolean),
 }) {}
 
-const UNREACHABLE =
-  /\bunreachable\b|connection failed|MailboxUnavailable|\bHTTP 5\d\d\b|\(5\d\d\)/iu;
-
-export const unreachableDetail = (detail: string) => UNREACHABLE.test(detail);
-
 const Unreachable = Schema.Union([
   Schema.Struct({ _tag: Schema.Literal("Queued") }),
   Schema.Struct({
@@ -67,13 +62,18 @@ const Unreachable = Schema.Union([
     _tag: Schema.Literal("MailboxClientError"),
     error: Schema.Literal("MailboxUnavailable"),
   }),
+  Schema.Struct({
+    _tag: Schema.Literal("IssuerError"),
+    unreachable: Schema.Literal(true),
+  }),
+  Schema.Struct({
+    _tag: Schema.Literal("StepFailed"),
+    unreachable: Schema.Literal(true),
+  }),
 ]);
 
-const Reasoned = Schema.Struct({ reason: Schema.String });
-
 export const unreachableCause = (error: { readonly _tag: string }) =>
-  Schema.is(Unreachable)(error) ||
-  (Schema.is(Reasoned)(error) && unreachableDetail(error.reason));
+  Schema.is(Unreachable)(error);
 
 export class ProofSteps extends Context.Service<
   ProofSteps,
@@ -277,7 +277,7 @@ export const runProof = Effect.fn("ClientProof.run")(function* runProof(
 
   const reclassify = (failed: StepFailed, after: number) =>
     Effect.gen(function* reclassifyProofFailure() {
-      if (failed.unreachable === true || unreachableDetail(failed.detail)) {
+      if (failed.unreachable === true) {
         return new StepFailed({
           class: "mailbox-unavailable",
           detail: `issuer or mailbox unreachable mid-proof: ${failed.detail}`,
@@ -293,7 +293,9 @@ export const runProof = Effect.fn("ClientProof.run")(function* runProof(
         Effect.result
       );
 
-      return Result.isFailure(mailbox)
+      return Result.isFailure(mailbox) &&
+        Schema.is(StepFailed)(mailbox.failure) &&
+        mailbox.failure.class === "mailbox-unavailable"
         ? new StepFailed({
             class: "mailbox-unavailable",
             detail: `mailbox went away mid-proof: ${failed.detail}`,

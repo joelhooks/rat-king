@@ -19,7 +19,7 @@ import type { RecipientLevelValue } from "@rat-king/ratking-client/delivery";
 import { listView, rolesView } from "@rat-king/ratking-client/directory-view";
 import type { QuietAsk } from "@rat-king/ratking-client/errors";
 import { IssuerError } from "@rat-king/ratking-client/issuer";
-import { outboxLine } from "@rat-king/ratking-client/outbox-view";
+import { outboxStatusLine } from "@rat-king/ratking-client/outbox-view";
 import { LexiconRecord } from "@rat-king/ratking-client/payload";
 import { literalPrompt } from "@rat-king/ratking-client/prompt";
 import { queuedText } from "@rat-king/ratking-client/queued";
@@ -499,9 +499,12 @@ export const readerFooter = (reader: ReaderState) =>
     : footerText(reader);
 
 const outboxLineOf = (status: Status, now: number) =>
-  status.outbox === undefined
-    ? Option.none<string>()
-    : outboxLine(status.outbox, now);
+  outboxStatusLine(status, now);
+
+const queuedOf = (status: Status) =>
+  status.outboxUnreadable === undefined
+    ? (status.outbox?.queued ?? 0)
+    : "unreadable";
 
 export const statusText = (_tool: string, status: Status) => {
   const self = Option.match(status.self, {
@@ -833,7 +836,7 @@ export const runAction = Effect.fn("RatKing.runAction")(function* runAction(
                       "No unresolved inbound or outbound asks.",
                       ...Option.toArray(outboxLineOf(status, now)),
                     ].join("\n"),
-                    { queued: status.outbox?.queued ?? 0 }
+                    { queued: queuedOf(status) }
                   )
                 : ok(
                     [
@@ -853,7 +856,7 @@ export const runAction = Effect.fn("RatKing.runAction")(function* runAction(
                             ]
                       ),
                     ].join("\n"),
-                    { pending: asks.length, queued: status.outbox?.queued ?? 0 }
+                    { pending: asks.length, queued: queuedOf(status) }
                   )
             )
           )

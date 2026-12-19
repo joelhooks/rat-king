@@ -1,5 +1,6 @@
 import { it } from "@effect/vitest";
 import { ephemeralName } from "@rat-king/ratking-client/directory-view";
+import { IssuerError } from "@rat-king/ratking-client/issuer";
 import { AgentName } from "@rat-king/ratking-client/name";
 import { Schema } from "effect";
 import { describe, expect } from "vitest";
@@ -7,8 +8,24 @@ import { describe, expect } from "vitest";
 import {
   exitCodeOf,
   proofNames,
+  recheckFailure,
   scrubbedEnvironment,
 } from "../src/client-proof.ts";
+
+it.prop(
+  "an authenticated recheck fails as mailbox-unavailable only when the issuer never answered; a refusal holds as a proof failure whatever its text",
+  [Schema.Boolean, Schema.String],
+  ([unreachable, text]) => {
+    const failed = recheckFailure(
+      new IssuerError({
+        reason: `${text} Issuer service is unreachable (HTTP 503)`,
+        unreachable,
+      })
+    );
+
+    expect(failed.class).toBe(unreachable ? "mailbox-unavailable" : "proof");
+  }
+);
 
 const EnvKey = Schema.Literals([
   "HOME",

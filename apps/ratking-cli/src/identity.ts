@@ -1,6 +1,9 @@
 import { Settings } from "@rat-king/ratking-client/config";
 import { Directory } from "@rat-king/ratking-client/directory";
-import { outboxLine } from "@rat-king/ratking-client/outbox-view";
+import {
+  outboxLine,
+  unreadableLine,
+} from "@rat-king/ratking-client/outbox-view";
 import { Inbox, RatKing } from "@rat-king/ratking-client/ratking";
 import { SecretStore } from "@rat-king/ratking-client/secrets";
 import { Clock, Effect, Option, Result } from "effect";
@@ -99,14 +102,17 @@ const nameChecks = Effect.fn("RatkingCli.nameChecks")(function* nameChecks(
     ? { check: "mailbox", detail: holderLine(reached.success), ok: true }
     : { check: "mailbox", detail: reached.failure.reason, ok: false };
 
-  const { outbox } = yield* RatKing.use((ratking) => ratking.status);
+  const { outbox, outboxUnreadable } = yield* RatKing.use(
+    (ratking) => ratking.status
+  );
+
   const now = yield* Clock.currentTimeMillis;
 
   const parked: Check = {
     check: "outbox",
     detail:
       outbox === undefined
-        ? "unreadable"
+        ? unreadableLine(outboxUnreadable ?? "no outbox state for this name")
         : Option.getOrElse(outboxLine(outbox, now), () => "empty"),
     ok: outbox !== undefined && outbox.queued === 0,
   };

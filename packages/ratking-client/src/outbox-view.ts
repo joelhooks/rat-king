@@ -58,3 +58,22 @@ export const outboxLine = (summary: OutboxSummary, now: number) => {
     ? Option.none<string>()
     : Option.some(`📮 outbox: ${parts.join("; ")}`);
 };
+
+export const unreadableLine = (reason: string) =>
+  `📮 outbox unreadable: ${reason}; queued mail cannot be counted`;
+
+export const outboxStatusLine = (
+  status: {
+    readonly outbox?: OutboxSummary | undefined;
+    readonly outboxUnreadable?: string | undefined;
+  },
+  now: number
+) => {
+  if (status.outboxUnreadable !== undefined) {
+    return Option.some(unreadableLine(status.outboxUnreadable));
+  }
+
+  return status.outbox === undefined
+    ? Option.none<string>()
+    : outboxLine(status.outbox, now);
+};

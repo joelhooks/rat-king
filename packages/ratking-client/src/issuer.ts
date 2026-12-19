@@ -29,7 +29,7 @@ import { SecretStore } from "./secrets.ts";
 
 export class IssuerError extends Schema.TaggedError<IssuerError>()(
   "IssuerError",
-  { reason: Schema.String }
+  { reason: Schema.String, unreachable: Schema.optionalKey(Schema.Boolean) }
 ) {}
 
 export class Issuer extends Context.Service<
@@ -136,7 +136,13 @@ export const issuerLayer = Layer.effect(
           )
         ),
         Effect.provideService(HttpClient.HttpClient, http),
-        Effect.mapError(fail("Issuer service is unreachable"))
+        Effect.mapError(
+          () =>
+            new IssuerError({
+              reason: "Issuer service is unreachable",
+              unreachable: true,
+            })
+        )
       );
 
       if (response.status !== 200) {
@@ -153,6 +159,7 @@ export const issuerLayer = Layer.effect(
                   : `${body.error}: ${body.message}`,
             }
           )})`,
+          unreachable: response.status >= 500,
         });
       }
 

@@ -8,12 +8,15 @@ import {
   Option,
   Path,
   Predicate,
+  Random,
   Result,
   Schema,
 } from "effect";
+import type { PlatformError } from "effect/PlatformError";
 
 import { writePrivateJson } from "./directory.ts";
 import { reasonOf } from "./errors.ts";
+import type { ProcessProbeValue } from "./process-probe.ts";
 
 export const OUTBOX_TTL_MS = 2 * 60 * 60 * 1000;
 
@@ -72,11 +75,19 @@ const FailedJson = Schema.fromJsonString(FailedEntry);
 export interface OutboxPaths {
   readonly queue: string;
   readonly failed: string;
+  readonly settled: string;
+  readonly gate: string;
 }
 
-export const outboxPaths = (path: Path.Path, state: string, label: string) => ({
+export const outboxPaths = (
+  path: Path.Path,
+  state: string,
+  label: string
+): OutboxPaths => ({
   failed: path.join(state, "outbox-failed", label),
+  gate: path.join(state, "outbox-gate", `${label}.json`),
   queue: path.join(state, "outbox", label),
+  settled: path.join(state, "outbox-settled", label),
 });
 
 const pad = (value: number, width: number) =>
@@ -85,26 +96,58 @@ const pad = (value: number, width: number) =>
 export const entryName = (entry: OutboxEntryValue, index: number) =>
   `${pad(entry.queuedAt, 15)}-${pad(index, 3)}-${entry.messageId}.json`;
 
+const CLAIM = ".inflight.";
+
 const visible = (name: string) =>
   name.endsWith(".json") && !name.startsWith(".");
 
-const names = (directory: string) =>
-  Effect.gen(function* listNames() {
+interface Claim {
+  readonly base: string;
+  readonly pid: number;
+  readonly at: number;
+}
+
+const claimOf = (name: string): Claim | undefined => {
+  const at = name.indexOf(CLAIM);
+
+  if (at <= 0) {
+    return undefined;
+  }
+
+  const base = name.slice(0, at);
+  const [pid, claimedAt] = name.slice(at + CLAIM.length).split(".");
+
+  return visible(base)
+    ? { at: Number(claimedAt), base, pid: Number(pid) }
+    : undefined;
+};
+
+const entries = (directory: string) =>
+  Effect.gen(function* listEntries() {
     const fs = yield* FileSystem.FileSystem;
 
     if (!(yield* fs.exists(directory))) {
       return [];
     }
 
-    return (yield* fs.readDirectory(directory)).filter(visible).toSorted();
+    return (yield* fs.readDirectory(directory)).toSorted();
   });
+
+const names = (directory: string) =>
+  entries(directory).pipe(Effect.map((listed) => listed.filter(visible)));
+
+const claimedNames = (directory: string) =>
+  entries(directory).pipe(
+    Effect.map((listed) => listed.filter((name) => claimOf(name) !== undefined))
+  );
+
+const missing = (failure: PlatformError) =>
+  Predicate.isTagged(failure.reason, "NotFound");
 
 const removeQuietly = (file: string) =>
   FileSystem.FileSystem.use((fs) => fs.remove(file)).pipe(
     Effect.catchTag("PlatformError", (failure) =>
-      Predicate.isTagged(failure.reason, "NotFound")
-        ? Effect.void
-        : Effect.fail(failure)
+      missing(failure) ? Effect.void : Effect.fail(failure)
     )
   );
 
@@ -129,7 +172,45 @@ export const enqueue = Effect.fn("Outbox.enqueue")(function* enqueue(
 export const park = (file: string, entry: OutboxEntryValue, reason: string) =>
   writeEntry(file, { ...entry, heldUntil: 0, reason });
 
-export const settle = removeQuietly;
+const markerOf = (path: Path.Path, paths: OutboxPaths, base: string) =>
+  path.join(paths.settled, path.basename(base));
+
+export const retire = Effect.fn("Outbox.retire")(function* retire(
+  paths: OutboxPaths,
+  base: string,
+  current: string = base
+) {
+  const path = yield* Path.Path;
+  const removed = yield* removeQuietly(current).pipe(Effect.result);
+
+  if (Result.isFailure(removed)) {
+    yield* writePrivateJson(
+      markerOf(path, paths, base),
+      JSON.stringify({ settled: true })
+    );
+  }
+});
+
+const settledMarker = Effect.fn("Outbox.settledMarker")(function* settled(
+  paths: OutboxPaths,
+  base: string
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const marker = markerOf(path, paths, base);
+
+  if (!(yield* fs.exists(marker))) {
+    return false;
+  }
+
+  const removed = yield* removeQuietly(base).pipe(Effect.result);
+
+  if (Result.isSuccess(removed)) {
+    yield* removeQuietly(marker).pipe(Effect.ignore);
+  }
+
+  return true;
+});
 
 const trimFailed = Effect.fn("Outbox.trimFailed")(function* trimFailed(
   directory: string
@@ -146,16 +227,17 @@ const trimFailed = Effect.fn("Outbox.trimFailed")(function* trimFailed(
 
 const failEntry = Effect.fn("Outbox.fail")(function* failEntry(
   paths: OutboxPaths,
-  file: string,
+  base: string,
+  current: string,
   record: FailedEntryValue
 ) {
   const path = yield* Path.Path;
 
   yield* writePrivateJson(
-    path.join(paths.failed, path.basename(file)),
+    path.join(paths.failed, path.basename(base)),
     yield* Schema.encodeEffect(FailedJson)(record)
   );
-  yield* removeQuietly(file);
+  yield* retire(paths, base, current);
   yield* trimFailed(paths.failed);
 
   return record;
@@ -166,28 +248,97 @@ export interface Listed {
   readonly entry: Result.Result<OutboxEntryValue, string>;
 }
 
+const readAll = (directory: string, listed: readonly string[]) =>
+  Effect.gen(function* readEntries() {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+
+    const read = (name: string): Effect.Effect<Listed> => {
+      const file = path.join(directory, name);
+
+      return fs.readFileString(file).pipe(
+        Effect.flatMap(Schema.decodeEffect(EntryJson)),
+        Effect.match({
+          onFailure: (failure) => ({
+            entry: Result.fail(reasonOf(failure)),
+            file,
+          }),
+          onSuccess: (entry) => ({ entry: Result.succeed(entry), file }),
+        })
+      );
+    };
+
+    return yield* Effect.all(listed.map(read));
+  });
+
 export const list = Effect.fn("Outbox.list")(function* list(
   paths: OutboxPaths
 ) {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
+  return yield* readAll(paths.queue, yield* names(paths.queue));
+});
 
-  const read = (name: string): Effect.Effect<Listed> => {
-    const file = path.join(paths.queue, name);
+const claimed = Effect.fn("Outbox.claimed")(function* claimed(
+  paths: OutboxPaths
+) {
+  return yield* readAll(paths.queue, yield* claimedNames(paths.queue));
+});
 
-    return fs.readFileString(file).pipe(
-      Effect.flatMap(Schema.decodeEffect(EntryJson)),
-      Effect.match({
-        onFailure: (failure) => ({
-          entry: Result.fail(reasonOf(failure)),
-          file,
-        }),
-        onSuccess: (entry) => ({ entry: Result.succeed(entry), file }),
+export const count = Effect.fn("Outbox.count")(function* count(
+  paths: OutboxPaths
+) {
+  return (yield* entries(paths.queue)).filter(
+    (name) => visible(name) || claimOf(name) !== undefined
+  ).length;
+});
+
+export const backlog = Effect.fn("Outbox.backlog")(function* backlog(
+  paths: OutboxPaths
+) {
+  const now = yield* Clock.currentTimeMillis;
+
+  if ((yield* claimedNames(paths.queue)).length > 0) {
+    return true;
+  }
+
+  return (yield* list(paths)).some(
+    ({ entry }) => Result.isFailure(entry) || entry.success.heldUntil <= now
+  );
+});
+
+const Gate = Schema.fromJsonString(Schema.Struct({ nextAt: Schema.Int }));
+
+export const markFlushed = Effect.fn("Outbox.markFlushed")(
+  function* markFlushed(paths: OutboxPaths, floorMs: number) {
+    const now = yield* Clock.currentTimeMillis;
+    const share = yield* Random.nextBetween(0.5, 1);
+
+    yield* writePrivateJson(
+      paths.gate,
+      yield* Schema.encodeEffect(Gate)({
+        nextAt: now + Math.round(floorMs * share),
       })
-    );
-  };
+    ).pipe(Effect.ignore);
+  }
+);
 
-  return yield* Effect.all((yield* names(paths.queue)).map(read));
+export const gateOpen = Effect.fn("Outbox.gateOpen")(function* gateOpen(
+  paths: OutboxPaths,
+  floorMs: number
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const now = yield* Clock.currentTimeMillis;
+
+  const gate = yield* fs
+    .readFileString(paths.gate)
+    .pipe(Effect.flatMap(Schema.decodeEffect(Gate)), Effect.option);
+
+  if (Option.exists(gate, ({ nextAt }) => now < nextAt)) {
+    return false;
+  }
+
+  yield* markFlushed(paths, floorMs);
+
+  return true;
 });
 
 export interface OutboxSummary {
@@ -202,7 +353,7 @@ export const summarize = Effect.fn("Outbox.summarize")(function* summarize(
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const queued = yield* list(paths);
+  const queued = [...(yield* list(paths)), ...(yield* claimed(paths))];
   const failedNames = yield* names(paths.failed);
   const lastName = failedNames.at(-1);
 
@@ -242,11 +393,91 @@ export const emptyReport: FlushReport = {
 
 const minutes = (ms: number) => Math.round(ms / 60_000);
 
+const terminalOf = (
+  entry: OutboxEntryValue,
+  senderDid: string,
+  now: number,
+  record: (code: FailedEntryValue["code"], reason: string) => FailedEntryValue
+) => {
+  if (entry.senderDid !== senderDid) {
+    return Option.some(
+      record(
+        "NotAttempted",
+        "The sender's identity changed since this message was queued; nothing was sent"
+      )
+    );
+  }
+
+  return now >= entry.deliverBy
+    ? Option.some(
+        record(
+          "Uncertain",
+          `Admission not confirmed within ${minutes(entry.deliverBy - entry.queuedAt)} minutes in the outbox: ${entry.reason}`
+        )
+      )
+    : Option.none<FailedEntryValue>();
+};
+
+export const reclaimStale = Effect.fn("Outbox.reclaimStale")(
+  function* reclaimStale(paths: OutboxPaths, claimant: ProcessProbeValue) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const now = yield* Clock.currentTimeMillis;
+
+    for (const name of yield* claimedNames(paths.queue)) {
+      const owner = claimOf(name);
+
+      if (
+        owner === undefined ||
+        (claimant.alive(owner.pid) &&
+          Number.isFinite(owner.at) &&
+          now - owner.at <= IN_FLIGHT_MS)
+      ) {
+        continue;
+      }
+
+      yield* fs
+        .rename(
+          path.join(paths.queue, name),
+          path.join(paths.queue, owner.base)
+        )
+        .pipe(
+          Effect.catchTag("PlatformError", (failure) =>
+            missing(failure) ? Effect.void : Effect.fail(failure)
+          )
+        );
+    }
+  }
+);
+
+const claim = Effect.fn("Outbox.claim")(function* claim(
+  file: string,
+  claimant: ProcessProbeValue
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const now = yield* Clock.currentTimeMillis;
+  const target = `${file}${CLAIM}${claimant.pid}.${now}`;
+
+  return yield* fs.rename(file, target).pipe(
+    Effect.as(Option.some(target)),
+    Effect.catchTag("PlatformError", (failure) =>
+      missing(failure)
+        ? Effect.succeed(Option.none<string>())
+        : Effect.fail(failure)
+    )
+  );
+});
+
 export const flush = Effect.fn("Outbox.flush")(function* flush(
   paths: OutboxPaths,
   senderDid: string,
+  claimant: ProcessProbeValue,
   submit: (entry: OutboxEntryValue) => Effect.Effect<SendOutcome>
 ) {
+  const fs = yield* FileSystem.FileSystem;
+
+  yield* reclaimStale(paths, claimant);
+
   const listed = yield* list(paths);
   const delivered: OutboxEntryValue[] = [];
   const failed: FailedEntryValue[] = [];
@@ -256,19 +487,27 @@ export const flush = Effect.fn("Outbox.flush")(function* flush(
   for (const { entry: read, file } of listed) {
     const now = yield* Clock.currentTimeMillis;
 
+    if (yield* settledMarker(paths, file)) {
+      continue;
+    }
+
     if (Result.isFailure(read)) {
-      failed.push(
-        yield* failEntry(paths, file, {
-          code: "NotAttempted",
-          failedAt: now,
-          from: "",
-          messageId: file,
-          queuedAt: now,
-          reason: `Outbox entry is unreadable: ${read.failure}`,
-          recipientDid: "",
-          to: "",
-        })
-      );
+      const taken = yield* claim(file, claimant);
+
+      if (Option.isSome(taken)) {
+        failed.push(
+          yield* failEntry(paths, file, taken.value, {
+            code: "NotAttempted",
+            failedAt: now,
+            from: "",
+            messageId: file,
+            queuedAt: now,
+            reason: `Outbox entry is unreadable: ${read.failure}`,
+            recipientDid: "",
+            to: "",
+          })
+        );
+      }
 
       continue;
     }
@@ -295,38 +534,22 @@ export const flush = Effect.fn("Outbox.flush")(function* flush(
       continue;
     }
 
-    if (entry.senderDid !== senderDid) {
-      failed.push(
-        yield* failEntry(
-          paths,
-          file,
-          record(
-            "NotAttempted",
-            "The sender's identity changed since this message was queued; nothing was sent"
-          )
-        )
-      );
+    const terminal = terminalOf(entry, senderDid, now, record);
 
-      continue;
-    }
-
-    if (now >= entry.deliverBy) {
-      failed.push(
-        yield* failEntry(
-          paths,
-          file,
-          record(
-            "Uncertain",
-            `Admission not confirmed within ${minutes(entry.deliverBy - entry.queuedAt)} minutes in the outbox: ${entry.reason}`
-          )
-        )
-      );
-
-      continue;
-    }
-
-    if (Option.isSome(stalled)) {
+    if (Option.isNone(terminal) && Option.isSome(stalled)) {
       remaining += 1;
+
+      continue;
+    }
+
+    const taken = yield* claim(file, claimant);
+
+    if (Option.isNone(taken)) {
+      continue;
+    }
+
+    if (Option.isSome(terminal)) {
+      failed.push(yield* failEntry(paths, file, taken.value, terminal.value));
 
       continue;
     }
@@ -334,9 +557,10 @@ export const flush = Effect.fn("Outbox.flush")(function* flush(
     const outcome = yield* submit(entry);
 
     if (SendOutcomes.$is("Accepted")(outcome)) {
-      yield* settle(file);
+      yield* retire(paths, file, taken.value);
       delivered.push(entry);
     } else if (SendOutcomes.$is("Uncertain")(outcome)) {
+      yield* fs.rename(taken.value, file).pipe(Effect.ignore);
       stalled = Option.some(outcome.error.reason);
       remaining += 1;
     } else {
@@ -344,6 +568,7 @@ export const flush = Effect.fn("Outbox.flush")(function* flush(
         yield* failEntry(
           paths,
           file,
+          taken.value,
           SendOutcomes.$is("Rejected")(outcome)
             ? record(
                 "Rejected",

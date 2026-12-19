@@ -1,4 +1,5 @@
 /* oxlint-disable effect-tests/no-manual-effect-runtime-in-tests -- fast-check commands bridge back into the owning Effect context. */
+
 // @effect-diagnostics asyncFunction:off -- fast-check commands are the Promise boundary under test.
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
@@ -10,6 +11,7 @@ import type { FlushReport } from "@rat-king/ratking-client/outbox";
 import type { Inbound, InboundRecord } from "@rat-king/ratking-client/payload";
 import { QUEUED_LINE } from "@rat-king/ratking-client/queued";
 import {
+  ADMISSION_TRIES,
   OutboxTiming,
   QUEUE_TRIES,
   RatKing,
@@ -46,6 +48,8 @@ interface Admission {
 interface Wire {
   mode: WireMode;
   readonly admitted: Admission[];
+  sends: number;
+  onSend: Effect.Effect<void>;
 }
 
 const SendInput = Schema.Struct({
@@ -70,10 +74,20 @@ const dropped = (request: HttpClientRequest.HttpClientRequest) =>
   });
 
 const flakyMailbox = () => {
-  const wire: Wire = { admitted: [], mode: "up" };
+  const wire: Wire = {
+    admitted: [],
+    mode: "up",
+    onSend: Effect.void,
+    sends: 0,
+  };
 
   const http = HttpClient.make((request) =>
     Effect.gen(function* mailbox() {
+      if (request.url.endsWith("sh.mschf.ratking.mailbox.send")) {
+        wire.sends += 1;
+        yield* wire.onSend;
+      }
+
       if (wire.mode === "down") {
         return yield* Effect.fail(dropped(request));
       }
@@ -160,6 +174,7 @@ const flakyMailbox = () => {
 const ME = "tester";
 
 const QUIET_TICKS: OutboxTimingValue = {
+  flushFloorMs: 0,
   holdMs: 120_000,
   tickCapMs: 1e9,
   tickMs: 1e9,
@@ -765,6 +780,126 @@ it.live(
 
         expect(sent.queued).toBe(true);
         expect(attempts).toBe(QUEUE_TRIES);
+      }).pipe(withPeer, Effect.provide(harness(state, http)));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { timeout: 60_000 }
+);
+
+it.live(
+  "when the outbox cannot be written, an unconfirmed send is a loud NOT DELIVERED: Uncertain, never queued, and status says the outbox is unreadable",
+  () =>
+    Effect.gen(function* unwritable() {
+      const fs = yield* FileSystem.FileSystem;
+      const state = yield* fs.makeTempDirectoryScoped();
+      const { http, wire } = flakyMailbox();
+
+      yield* fs.writeFileString(`${state}/outbox`, "not a directory");
+
+      yield* Effect.gen(function* drive() {
+        const ratking = yield* RatKing;
+
+        yield* ratking
+          .run(facts(), () => Effect.void)
+          .pipe(Effect.provideService(OutboxTiming, QUIET_TICKS));
+
+        wire.mode = "down";
+
+        const failure = yield* ratking.send("peer", "hello").pipe(Effect.flip);
+
+        expect([failure._tag, "code" in failure ? failure.code : ""]).toEqual([
+          "NotDelivered",
+          "Uncertain",
+        ]);
+        expect(wire.sends).toBe(ADMISSION_TRIES);
+
+        const status = yield* runAction("ratking", 600, { action: "status" });
+
+        expect(status.text).toContain("📮 outbox unreadable");
+        expect(status.text).not.toContain(QUEUED_LINE);
+      }).pipe(withPeer, Effect.provide(harness(state, http)));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { timeout: 120_000 }
+);
+
+it.live(
+  "a send the mailbox rejected never replays, even when its outbox file cannot be removed",
+  () =>
+    Effect.gen(function* rejected() {
+      const fs = yield* FileSystem.FileSystem;
+      const state = yield* fs.makeTempDirectoryScoped();
+      const { http, wire } = flakyMailbox();
+      const queue = `${state}/outbox/${provisionLabel(ME)}`;
+
+      yield* Effect.gen(function* drive() {
+        const ratking = yield* RatKing;
+
+        yield* ratking
+          .run(facts(), () => Effect.void)
+          .pipe(Effect.provideService(OutboxTiming, QUIET_TICKS));
+
+        wire.mode = "refuse";
+        wire.onSend = fs.chmod(queue, 0o500).pipe(Effect.orDie);
+
+        const failure = yield* ratking.send("peer", "hello").pipe(Effect.flip);
+
+        yield* fs.chmod(queue, 0o700);
+        wire.onSend = Effect.void;
+
+        expect([failure._tag, "code" in failure ? failure.code : ""]).toEqual([
+          "NotDelivered",
+          "Rejected",
+        ]);
+
+        const before = wire.sends;
+
+        wire.mode = "up";
+        yield* ratking.flush;
+        yield* ratking.flush;
+
+        expect(wire.sends).toBe(before);
+        expect(wire.admitted).toEqual([]);
+        expect(yield* parkedIds(state)).toEqual([]);
+      }).pipe(withPeer, Effect.provide(harness(state, http)));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { timeout: 60_000 }
+);
+
+it.live(
+  "repeated sends during an outage replay the parked backlog at most once per flush floor, not once per send",
+  () =>
+    Effect.gen(function* gated() {
+      const fs = yield* FileSystem.FileSystem;
+      const state = yield* fs.makeTempDirectoryScoped();
+      const { http, wire } = flakyMailbox();
+
+      yield* Effect.gen(function* drive() {
+        const ratking = yield* RatKing;
+
+        yield* ratking
+          .run(facts(), () => Effect.void)
+          .pipe(Effect.provideService(OutboxTiming, QUIET_TICKS));
+
+        wire.mode = "down";
+
+        const timing = { ...QUIET_TICKS, flushFloorMs: 600_000 };
+        const ids: string[] = [];
+
+        for (let index = 0; index < 6; index += 1) {
+          const sent = yield* sendId(`burst ${index}`).pipe(
+            Effect.provideService(OutboxTiming, timing)
+          );
+
+          expect(sent.queued).toBe(true);
+          ids.push(sent.id);
+        }
+
+        expect(wire.sends).toBeLessThanOrEqual(QUEUE_TRIES + 1);
+        expect(yield* parkedIds(state)).toEqual(ids);
+
+        wire.mode = "up";
+        yield* ratking.flush;
+
+        expect(admittedIds(wire)).toEqual(ids);
       }).pipe(withPeer, Effect.provide(harness(state, http)));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { timeout: 60_000 }

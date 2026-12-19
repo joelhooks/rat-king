@@ -4,8 +4,9 @@ import {
   validateRecord,
 } from "@rat-king/ratking-client/agentgraph";
 import { sendingOptions } from "@rat-king/ratking-client/compose";
+import { hostReaderRunning } from "@rat-king/ratking-client/host-reader";
 import {
-  outboxLine,
+  outboxStatusLine,
   outboxNotices,
 } from "@rat-king/ratking-client/outbox-view";
 import type { Queued } from "@rat-king/ratking-client/queued";
@@ -231,69 +232,76 @@ export const sendCommand = Command.make(
     type: Flag.String("type").pipe(Flag.optional),
   },
   (args) => {
-    const deliver = (me: Attached, prepared: PreparedSend) =>
-      Effect.gen(function* send() {
-        const ratking = yield* RatKing;
+    const deliverVia =
+      (relay: boolean) => (me: Attached, prepared: PreparedSend) =>
+        Effect.gen(function* send() {
+          const ratking = yield* RatKing;
+          const queue = !relay && (yield* hostReaderRunning(me.name));
 
-        const { clamp, options } = sendingOptions({
-          allowSecret: args.allowSecret ? true : undefined,
-          ccOnPurpose: args.ccOnPurpose ? true : undefined,
-          encrypt: args.encrypt ? true : undefined,
-          quiet: args.quiet ? true : undefined,
-          summary: Option.getOrUndefined(args.summary),
-        });
+          const { clamp, options } = sendingOptions({
+            allowSecret: args.allowSecret ? true : undefined,
+            ccOnPurpose: args.ccOnPurpose ? true : undefined,
+            encrypt: args.encrypt ? true : undefined,
+            quiet: args.quiet ? true : undefined,
+            summary: Option.getOrUndefined(args.summary),
+          });
 
-        const withCc: SendOptions = { ...options, cc: args.cc };
+          const withCc: SendOptions = { ...options, cc: args.cc, queue };
 
-        const text =
-          prepared.kind === "message"
-            ? (withSummaryLead(clamp?.full, prepared.text) ?? "")
-            : "";
+          const text =
+            prepared.kind === "message"
+              ? (withSummaryLead(clamp?.full, prepared.text) ?? "")
+              : "";
 
-        const delivered = yield* prepared.kind === "message"
-          ? ratking.send(args.to.trim(), text, withCc)
-          : ratking.send(args.to.trim(), JSON.stringify(prepared.value), {
-              ...withCc,
-              kind: "data",
-              summary: Option.getOrElse(args.summary, () =>
-                recordSummary(prepared.value)
+          const delivered = yield* prepared.kind === "message"
+            ? ratking.send(args.to.trim(), text, withCc)
+            : ratking.send(args.to.trim(), JSON.stringify(prepared.value), {
+                ...withCc,
+                kind: "data",
+                summary: Option.getOrElse(args.summary, () =>
+                  recordSummary(prepared.value)
+                ),
+              });
+
+          yield* recordSent({
+            body: text,
+            from: me.name,
+            id: delivered.id,
+            seq: delivered.seq,
+            summary: Option.getOrElse(args.summary, () => text),
+            thread: delivered.id,
+            to: delivered.to,
+          });
+
+          return {
+            document: withField(
+              withField(
+                { delivered: deliveredDocument(delivered) },
+                "hint",
+                delivered.hint
               ),
-            });
-
-        yield* recordSent({
-          body: text,
-          from: me.name,
-          id: delivered.id,
-          seq: delivered.seq,
-          summary: Option.getOrElse(args.summary, () => text),
-          thread: delivered.id,
-          to: delivered.to,
-        });
-
-        return {
-          document: withField(
-            withField(
-              { delivered: deliveredDocument(delivered) },
-              "hint",
-              delivered.hint
+              "note",
+              clamp?.note
             ),
-            "note",
-            clamp?.note
-          ),
-          lines: [
-            sentLine("sent", delivered),
-            ...deliveryNotes(delivered),
-            ...(delivered.hint === undefined ? [] : [delivered.hint]),
-            ...(clamp === undefined ? [] : [clamp.note]),
-          ],
-        } satisfies Report;
-      }).pipe(Effect.catchTag("Queued", queuedReport("queued for")));
+            lines: [
+              sentLine("sent", delivered),
+              ...deliveryNotes(delivered),
+              ...(delivered.hint === undefined ? [] : [delivered.hint]),
+              ...(clamp === undefined ? [] : [clamp.note]),
+            ],
+          } satisfies Report;
+        }).pipe(Effect.catchTag("Queued", queuedReport("queued for")));
 
     return Effect.gen(function* sendFromThreadOrShell() {
       const thread = yield* t3Thread;
 
       if (Option.isNone(thread)) {
-        return yield* sending("send", args, preflightSend(args), deliver);
+        return yield* sending(
+          "send",
+          args,
+          preflightSend(args),
+          deliverVia(false)
+        );
       }
 
       const prepared = yield* Effect.result(preflightSend(args));
@@ -313,7 +321,7 @@ export const sendCommand = Command.make(
         "send",
         args,
         Effect.succeed(payload),
-        deliver,
+        deliverVia(true),
         undefined,
         (fault) =>
           deadLetter(
@@ -377,7 +385,12 @@ export const askCommand = Command.make(
           });
 
           const message = withSummaryLead(clamp?.full, text) ?? "";
-          const asking: AskOptions = { ...options, cc: args.cc };
+
+          const asking: AskOptions = {
+            ...options,
+            cc: args.cc,
+            queue: yield* hostReaderRunning(me.name),
+          };
 
           if (Option.isSome(args.dueBy)) {
             Object.assign(asking, { dueBy: args.dueBy.value });
@@ -480,6 +493,7 @@ export const replyCommand = Command.make(
 
           const delivered = yield* ratking.reply(parent, message, {
             ...options,
+            queue: yield* hostReaderRunning(me.name),
             replyAll: !args.onlySender,
             to: Option.getOrUndefined(args.to),
           });
@@ -525,7 +539,8 @@ export const pendingCommand = Command.make("pending", commonFlags, (args) =>
 
       const flushed = yield* ratking.flush.pipe(Effect.option);
       const asks = yield* ratking.pending;
-      const { outbox } = yield* ratking.status;
+      const status = yield* ratking.status;
+      const { outbox } = status;
       const now = yield* Clock.currentTimeMillis;
 
       return {
@@ -542,6 +557,7 @@ export const pendingCommand = Command.make("pending", commonFlags, (args) =>
               outbox?.oldestAt ?? Option.none<number>()
             ),
             queued: outbox?.queued ?? 0,
+            unreadable: status.outboxUnreadable ?? null,
           },
         },
         lines: [
@@ -549,9 +565,7 @@ export const pendingCommand = Command.make("pending", commonFlags, (args) =>
             onNone: () => [],
             onSome: outboxNotices,
           }),
-          ...(outbox === undefined
-            ? []
-            : Option.toArray(outboxLine(outbox, now))),
+          ...Option.toArray(outboxStatusLine(status, now)),
           ...pendingLines(asks),
         ],
       } satisfies Report;

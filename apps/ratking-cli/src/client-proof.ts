@@ -149,6 +149,12 @@ const proofFailure =
           unreachable: unreachableCause(error),
         });
 
+export const recheckFailure = (error: { readonly _tag: string }) =>
+  failure(
+    unreachableCause(error) ? "mailbox-unavailable" : "proof",
+    `authenticated issuer read failed: ${reasonOf(error)}`
+  );
+
 const Version = Schema.Struct({ commit: Schema.String });
 
 const isReceiptEvent = Schema.is(Defs.ReceiptEvent);
@@ -481,15 +487,7 @@ export const liveProofSteps = (context: ProofContext, observed: Observed) =>
 
         yield* Context.get(base, Issuer)
           .directory({ limit: 1 })
-          .pipe(
-            Effect.timeout("10 seconds"),
-            Effect.mapError((error) =>
-              failure(
-                "mailbox-unavailable",
-                `authenticated issuer read failed: ${reasonOf(error)}`
-              )
-            )
-          );
+          .pipe(Effect.timeout("10 seconds"), Effect.mapError(recheckFailure));
 
         return yield* Effect.void;
       });

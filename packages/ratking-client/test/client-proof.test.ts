@@ -44,7 +44,7 @@ const Plan = Schema.Struct({
     "retire",
   ]),
   kind: Schema.Literals(["proof", "build", "mailbox-unavailable", "defect"]),
-  recheck: Schema.Literals(["up", "down"]),
+  recheck: Schema.Literals(["up", "down", "refused"]),
 });
 
 type PlanValue = typeof Plan.Type;
@@ -99,8 +99,12 @@ const fakeSteps = (plan: PlanValue, calls: Called[]) => {
       lease: step("lease", () => outcomeOf(plan, "lease")),
       mint: step("mint", () => outcomeOf(plan, "mint")),
       outage: step("outage", () => outcomeOf(plan, "outage")),
-      recheck: step("recheck", () =>
-        plan.recheck === "up" ? "ok" : "mailbox-unavailable"
+      recheck: step(
+        "recheck",
+        () =>
+          (
+            { down: "mailbox-unavailable", refused: "proof", up: "ok" } as const
+          )[plan.recheck]
       ),
       release: step("release", () => outcomeOf(plan, "release")),
       retire: step("retire", () => outcomeOf(plan, "retire")),
@@ -186,7 +190,7 @@ const expected = (plan: PlanValue, mode: typeof ProofMode.Type): Expected => {
 
 describe("client-proof step machine", () => {
   it.effect.prop(
-    "runs steps in order, stops at the first failure or defect, retires minted names once, and classes an unreachable cause or a failed authenticated recheck as mailbox-unavailable",
+    "runs steps in order, stops at the first failure or defect, retires minted names once, and classes a typed unreachable cause or an unreachable authenticated recheck as mailbox-unavailable, while a refused recheck holds",
     [Plan, ProofMode],
     ([plan, mode]) =>
       Effect.gen(function* proof() {
@@ -450,55 +454,42 @@ describe("client-proof step machine", () => {
   );
 
   it.prop(
-    "a cause that never reached the issuer, auth or mailbox is unreachable; a refusal from a reachable service is not",
+    "only a typed transport or unreachable cause counts as unreachable; no reason text does, however alarming",
     [
       Schema.Literals([
-        "issuer-down",
-        "issuer-5xx",
+        "connection",
         "uncertain",
         "queued",
-        "connection",
-        "issuer-refused",
-        "rejected",
-        "bad-identity",
+        "issuer-text",
+        "rejected-text",
+        "proof-text",
       ]),
+      Schema.String,
     ],
-    ([kind]) => {
+    ([kind, text]) => {
+      const reason = `${text} Issuer service is unreachable; Mailbox connection failed (HTTP 503; MailboxUnavailable)`;
+
       const errors = {
-        "bad-identity": new IssuerError({
-          reason: "Identity secret is malformed",
-        }),
         connection: new MailboxClientError({
           error: "MailboxUnavailable",
-          reason: "Mailbox connection failed",
+          reason,
         }),
-        "issuer-5xx": new IssuerError({
-          reason:
-            "Issuer refused identity.ensure (HTTP 503; MailboxUnavailable)",
-        }),
-        "issuer-down": new IssuerError({
-          reason: "Issuer service is unreachable",
-        }),
-        "issuer-refused": new IssuerError({
-          reason: "Issuer refused identity.ensure (HTTP 409; Conflict)",
-        }),
+        "issuer-text": new IssuerError({ reason }),
+        "proof-text": new StepFailed({ class: "proof", detail: reason }),
         queued: new Queued({
           code: "Queued",
           deliverBy: "2026-12-19T00:00:00.000Z",
           id: "x",
           outbox: 1,
-          reason: "x",
+          reason,
           to: "x",
         }),
-        rejected: new NotDelivered({
-          code: "Rejected",
-          reason: "Conflict (409): x",
-        }),
-        uncertain: new NotDelivered({ code: "Uncertain", reason: "x" }),
+        "rejected-text": new NotDelivered({ code: "Rejected", reason }),
+        uncertain: new NotDelivered({ code: "Uncertain", reason }),
       } as const;
 
       expect(unreachableCause(errors[kind])).toBe(
-        !["issuer-refused", "rejected", "bad-identity"].includes(kind)
+        ["connection", "uncertain", "queued"].includes(kind)
       );
     }
   );
