@@ -129,6 +129,7 @@ interface State {
   allowlist?: readonly string[];
   ready: boolean;
   noticeDesk?: string;
+  threadDesk?: string | undefined;
   settle: string;
   status: string;
   wake: "on" | "off";
@@ -288,15 +289,17 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
       }
 
       if (state.noPolicy !== true) {
-        Object.assign(config, {
-          threads: {
-            [record.name]: {
-              block: ["other"],
-              senders: ["other"],
-              wake: state.wake,
-            },
-          },
-        });
+        const policy = {
+          block: ["other"],
+          senders: ["other"],
+          wake: state.wake,
+        };
+
+        if (state.threadDesk !== undefined) {
+          Object.assign(policy, { noticeDesk: state.threadDesk });
+        }
+
+        Object.assign(config, { threads: { [record.name]: policy } });
       }
 
       return config;
@@ -478,6 +481,63 @@ it.effect.prop(
       expect(yield* receipts.notice(record.name, key)).toBe(true);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 6 } }
+);
+
+const quarantined = "T3 relay quarantined mail with an unverified signature";
+
+const holding = "T3 relay is holding 1 unsigned or unknown-sender message(s)";
+
+it.effect.prop(
+  "a thread noticeDesk takes alarms and held notices; without one they fall back as before",
+  [Arbitrary.schema(Schema.Literals(["none", "switchboard", "example/desk"]))],
+  ([choice]) =>
+    Effect.gen(function* override() {
+      const { actual, add, loop, state } = yield* modelRig();
+
+      state.noticeDesk = "example/fleet-desk";
+      state.threadDesk = choice === "none" ? undefined : choice;
+
+      yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* add(1, "forged", "invalid");
+      yield* add(2, "unknown", "unknown");
+      yield* tick;
+
+      expect(actual.routed).toEqual([
+        { desk: state.threadDesk ?? record.desk, summary: quarantined },
+        { desk: state.threadDesk ?? state.noticeDesk, summary: holding },
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 6 } }
+);
+
+it.effect(
+  "a thread noticeDesk change between passes moves the alarm recipient",
+  () =>
+    Effect.gen(function* moved() {
+      const { actual, add, loop, state } = yield* modelRig();
+
+      state.threadDesk = "switchboard";
+
+      yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* add(1, "forged", "invalid");
+      yield* tick;
+
+      state.threadDesk = undefined;
+      yield* add(2, "forged", "invalid");
+      yield* tick;
+
+      state.threadDesk = "example/desk";
+      yield* add(3, "forged", "invalid");
+      yield* tick;
+
+      expect(actual.routed.map(({ desk }) => desk)).toEqual([
+        "switchboard",
+        record.desk,
+        "example/desk",
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
 it.effect.prop(
