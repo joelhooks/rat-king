@@ -20,29 +20,141 @@ const Credential = Schema.fromJsonString(
   })
 );
 
-export type SendPush = (notice: Push.NoticeValue) => Effect.Effect<boolean>;
+export interface PushCause {
+  readonly apnsId?: string | undefined;
+  readonly environment: Push.NoticeValue["environment"];
+  readonly reason?: string | undefined;
+  readonly status?: number | undefined;
+  readonly transport?: string | undefined;
+}
+
+export type PushOutcome =
+  | { readonly apnsId?: string; readonly sent: true }
+  | { readonly cause: PushCause; readonly sent: false };
+
+export type SendPush = (notice: Push.NoticeValue) => Effect.Effect<PushOutcome>;
+
+export type ApnsOrigins = Readonly<
+  Record<Push.NoticeValue["environment"], string>
+>;
+
+const appleOrigins: ApnsOrigins = {
+  production: "https://api.push.apple.com",
+  sandbox: "https://api.sandbox.push.apple.com",
+};
 
 const part = (value: string) => base64url(new TextEncoder().encode(value));
 
-const request = (notice: Push.NoticeValue, token: string, topic: string) =>
-  Effect.callback<boolean>((resume) => {
-    const host =
-      notice.environment === "sandbox"
-        ? "https://api.sandbox.push.apple.com"
-        : "https://api.push.apple.com";
+const ApnsId = Schema.String.check(
+  Schema.isPattern(/^[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$/u)
+);
 
-    const client = connect(host);
+export const APNS_REASONS = [
+  "BadCertificate",
+  "BadCertificateEnvironment",
+  "BadCollapseId",
+  "BadDeviceToken",
+  "BadEnvironmentKeyIdInToken",
+  "BadExpirationDate",
+  "BadMessageId",
+  "BadPath",
+  "BadPriority",
+  "BadTopic",
+  "DeviceTokenNotForTopic",
+  "DuplicateHeaders",
+  "ExpiredProviderToken",
+  "ExpiredToken",
+  "Forbidden",
+  "IdleTimeout",
+  "InternalServerError",
+  "InvalidProviderToken",
+  "InvalidPushType",
+  "MethodNotAllowed",
+  "MissingDeviceToken",
+  "MissingProviderToken",
+  "MissingTopic",
+  "PayloadEmpty",
+  "PayloadTooLarge",
+  "ServiceUnavailable",
+  "Shutdown",
+  "TooManyProviderTokenUpdates",
+  "TooManyRequests",
+  "TopicDisallowed",
+  "Unregistered",
+  "UnrelatedKeyIdInToken",
+] as const;
 
-    const finish = (sent: boolean) => {
+const Reason = Schema.Literals(APNS_REASONS);
+
+const ReasonBody = Schema.fromJsonString(
+  Schema.Struct({ reason: Schema.String })
+);
+
+const Coded = Schema.Struct({
+  code: Schema.String.check(Schema.isPattern(/^[A-Z0-9_]{1,64}$/u)),
+});
+
+const Caused = Schema.Struct({ cause: Coded });
+
+const reasonOf = (body: string) =>
+  Option.getOrUndefined(
+    Option.map(Schema.decodeOption(ReasonBody)(body), ({ reason }) =>
+      Schema.is(Reason)(reason) ? reason : "Unrecognized"
+    )
+  );
+
+const transportOf = (error: Error) =>
+  Option.getOrElse(
+    Option.orElse(
+      Option.map(
+        Schema.decodeUnknownOption(Caused)(error),
+        ({ cause }) => cause.code
+      ),
+      () =>
+        Option.map(Schema.decodeUnknownOption(Coded)(error), ({ code }) => code)
+    ),
+    () => "error"
+  );
+
+const failed = (cause: PushCause): PushOutcome => ({ cause, sent: false });
+
+const request = (
+  notice: Push.NoticeValue,
+  token: string,
+  topic: string,
+  origins: ApnsOrigins
+) =>
+  Effect.callback<PushOutcome>((resume) => {
+    const { environment } = notice;
+    const client = connect(origins[environment]);
+    let done = false;
+    let status: number | undefined;
+    let apnsId: string | undefined;
+    let body = "";
+
+    const finish = (outcome: PushOutcome) => {
+      if (done) {
+        return;
+      }
+
+      done = true;
       client.destroy();
-      resume(Effect.succeed(sent));
+      resume(Effect.succeed(outcome));
     };
 
-    const fail = () => {
-      finish(false);
+    const broken = (error: Error) => {
+      const transport = transportOf(error);
+
+      finish(
+        failed(
+          status === undefined
+            ? { environment, transport }
+            : { apnsId, environment, reason: reasonOf(body), status, transport }
+        )
+      );
     };
 
-    client.once("error", fail);
+    client.once("error", broken);
 
     const stream = client.request({
       ":method": "POST",
@@ -55,12 +167,34 @@ const request = (notice: Push.NoticeValue, token: string, topic: string) =>
       "content-type": "application/json",
     });
 
-    stream.once("error", fail);
-    stream.once("end", fail);
+    stream.setEncoding("utf-8");
+    stream.once("error", broken);
     stream.once("response", (headers) => {
-      finish(headers[":status"] === 200);
+      status = Number(headers[":status"]);
+      apnsId = Option.getOrUndefined(
+        Schema.decodeUnknownOption(ApnsId)(headers["apns-id"])
+      );
+
+      if (status === 200) {
+        finish(apnsId === undefined ? { sent: true } : { apnsId, sent: true });
+      }
     });
-    stream.resume();
+    stream.on("data", (chunk: string) => {
+      if (body.length < 4096) {
+        body += chunk;
+      }
+    });
+
+    const settle = () => {
+      if (status === undefined) {
+        finish(failed({ environment, transport: "closed" }));
+      } else {
+        finish(failed({ apnsId, environment, reason: reasonOf(body), status }));
+      }
+    };
+
+    stream.once("end", settle);
+    stream.once("close", settle);
     stream.end(
       JSON.stringify({
         admissionSeq: notice.admissionSeq,
@@ -70,12 +204,16 @@ const request = (notice: Push.NoticeValue, token: string, topic: string) =>
     );
 
     return Effect.sync(() => {
+      done = true;
       client.destroy();
     });
   }).pipe(
     Effect.timeoutOrElse({
       duration: "5 seconds",
-      orElse: () => Effect.succeed(false),
+      orElse: () =>
+        Effect.succeed(
+          failed({ environment: notice.environment, transport: "timeout" })
+        ),
     })
   );
 
@@ -103,7 +241,8 @@ const importKey = (pem: string) =>
   );
 
 export const apnsSender = Effect.fn("Alarm.apnsSender")(function* apnsSender(
-  raw: string
+  raw: string,
+  origins: ApnsOrigins = appleOrigins
 ) {
   const config = Option.getOrUndefined(Schema.decodeOption(Credential)(raw));
 
@@ -150,9 +289,16 @@ export const apnsSender = Effect.fn("Alarm.apnsSender")(function* apnsSender(
         };
       }
 
-      return yield* request(notice, cached.token, config.bundleId);
+      return yield* request(notice, cached.token, config.bundleId, origins);
     },
-    (effect) => effect.pipe(Effect.catchCause(() => Effect.succeed(false)))
+    (effect, notice) =>
+      effect.pipe(
+        Effect.catchCause(() =>
+          Effect.succeed(
+            failed({ environment: notice.environment, transport: "signing" })
+          )
+        )
+      )
   );
 
   return send;
