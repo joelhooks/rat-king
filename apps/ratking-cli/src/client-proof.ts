@@ -151,7 +151,9 @@ const proofFailure =
 
 export const recheckFailure = (error: { readonly _tag: string }) =>
   failure(
-    unreachableCause(error) ? "mailbox-unavailable" : "proof",
+    Cause.isTimeoutError(error) || unreachableCause(error)
+      ? "mailbox-unavailable"
+      : "proof",
     `authenticated issuer read failed: ${reasonOf(error)}`
   );
 

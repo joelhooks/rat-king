@@ -2,8 +2,18 @@ import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import * as Defs from "@rat-king/lexicon/defs";
 import * as Send from "@rat-king/lexicon/mailbox.send";
-import { SendOutcomes } from "@rat-king/mailbox-client";
-import { Clock, Effect, FileSystem, Path, Random, Schema } from "effect";
+import { MailboxClientError, SendOutcomes } from "@rat-king/mailbox-client";
+import {
+  Clock,
+  Effect,
+  FileSystem,
+  Path,
+  Random,
+  Result,
+  Schema,
+} from "effect";
+import type { PlatformError } from "effect/PlatformError";
+import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
 import * as Outbox from "../src/outbox.ts";
@@ -57,21 +67,39 @@ const parked = (paths: Outbox.OutboxPaths, count: number) =>
     return ids;
   });
 
+const acceptedFor = (entry: Outbox.OutboxEntryValue, seq: number) =>
+  Schema.decodeUnknownEffect(Send.Output)({
+    receipt: {
+      message: { messageId: entry.messageId, senderDid: SENDER },
+      recipientDid: entry.envelope.aad.recipientDid,
+      seq,
+      state: "accepted",
+    },
+  }).pipe(
+    Effect.orDie,
+    Effect.map(({ receipt }) => SendOutcomes.Accepted({ receipt }))
+  );
+
 const accepting = (submits: string[]) => (entry: Outbox.OutboxEntryValue) =>
   Effect.gen(function* accept() {
     yield* Effect.sleep(yield* Random.nextIntBetween(0, 15));
     submits.push(entry.messageId);
 
-    const { receipt } = yield* Schema.decodeUnknownEffect(Send.Output)({
-      receipt: {
-        message: { messageId: entry.messageId, senderDid: SENDER },
-        recipientDid: entry.envelope.aad.recipientDid,
-        seq: submits.length,
-        state: "accepted",
-      },
-    }).pipe(Effect.orDie);
+    return yield* acceptedFor(entry, submits.length);
+  });
 
-    return SendOutcomes.Accepted({ receipt });
+const standalone = <A, E>(
+  effect: Effect.Effect<A, E, FileSystem.FileSystem | Path.Path>
+) =>
+  Effect.gen(function* standaloneEffect() {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+
+    return () =>
+      Effect.orDie(effect).pipe(
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(Path.Path, path)
+      );
   });
 
 const pathsIn = Effect.gen(function* pathsIn() {
@@ -157,4 +185,143 @@ it.live.prop(
       expect(yield* Outbox.count(paths)).toBe(owner === "live-fresh" ? 1 : 0);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 6 }, timeout: 30_000 }
+);
+
+it.live(
+  "a flusher whose read of an entry fails because another process holds the claim never retires it; after the owner returns it from an uncertain submit, it delivers exactly once",
+  () =>
+    Effect.gen(function* interleaved() {
+      const fs = yield* FileSystem.FileSystem;
+      const paths = yield* pathsIn;
+      const [id] = yield* parked(paths, 1);
+      const submits: string[] = [];
+      let raced = false;
+      let base = "";
+      let read: Result.Result<string, PlatformError> = Result.succeed("");
+
+      const uncertain =
+        (seen: (result: Result.Result<string, PlatformError>) => void) =>
+        (entry: Outbox.OutboxEntryValue) =>
+          Effect.gen(function* ownerSubmit() {
+            submits.push(entry.messageId);
+            seen(yield* fs.readFileString(base).pipe(Effect.result));
+
+            return SendOutcomes.Uncertain({
+              error: new MailboxClientError({ reason: "lost response" }),
+            });
+          });
+
+      const owner = yield* standalone(
+        Effect.suspend(() =>
+          Outbox.flush(
+            paths,
+            SENDER,
+            { alive: () => true, pid: 1 },
+            uncertain((seen) => {
+              read = seen;
+            })
+          )
+        )
+      );
+
+      const racing: typeof fs = {
+        ...fs,
+        readFileString: (file, encoding) =>
+          raced || file.includes(".inflight.")
+            ? fs.readFileString(file, encoding)
+            : Effect.gen(function* racedRead() {
+                raced = true;
+                base = file;
+                yield* owner();
+
+                return Result.isFailure(read)
+                  ? yield* Effect.fail(read.failure)
+                  : read.success;
+              }),
+      };
+
+      const report = yield* Outbox.flush(
+        paths,
+        SENDER,
+        { alive: () => true, pid: 2 },
+        accepting(submits)
+      ).pipe(Effect.provideService(FileSystem.FileSystem, racing));
+
+      expect(raced).toBe(true);
+      expect(submits).toEqual([id, id]);
+      expect(report.delivered.map((entry) => entry.messageId)).toEqual([id]);
+      expect(report.failed).toEqual([]);
+      expect(yield* Outbox.count(paths)).toBe(0);
+      expect(yield* fs.exists(paths.failed)).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.live.prop(
+  "an entry unreadable under the flusher's own claim is moved aside for review with a failure record, never deleted and never submitted",
+  [Schema.String.check(Schema.isPattern(/^[ -~]*$/u))],
+  ([garbage]) =>
+    Effect.gen(function* unreadable() {
+      const fs = yield* FileSystem.FileSystem;
+      const paths = yield* pathsIn;
+      const submits: string[] = [];
+      const content = `{${garbage}`;
+
+      yield* fs.makeDirectory(paths.queue, { recursive: true });
+      yield* fs.writeFileString(`${paths.queue}/0000-garbage.json`, content);
+
+      const report = yield* Outbox.flush(
+        paths,
+        SENDER,
+        { alive: () => true, pid: 1 },
+        accepting(submits)
+      );
+
+      expect(submits).toEqual([]);
+      expect(report.failed.map((failed) => failed.code)).toEqual([
+        "NotAttempted",
+      ]);
+      expect(yield* Outbox.count(paths)).toBe(0);
+      const kept = `${paths.failed}/0000-garbage.json.unreadable`;
+
+      expect(yield* fs.exists(kept)).toBe(true);
+      expect(yield* fs.readFileString(kept)).toBe(content);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 10 }, timeout: 30_000 }
+);
+
+it.effect(
+  "a live owner slower than the in-flight window loses its claim to a second flusher, and a mailbox that dedupes like the server shows the recipient one message",
+  () =>
+    Effect.gen(function* slowOwner() {
+      const paths = yield* pathsIn;
+      const [id] = yield* parked(paths, 1);
+      const inbox = new Set<string>();
+      let submits = 0;
+
+      const server = (entry: Outbox.OutboxEntryValue) =>
+        Effect.gen(function* serve() {
+          submits += 1;
+          inbox.add(entry.messageId);
+
+          return yield* acceptedFor(entry, inbox.size);
+        });
+
+      const second = yield* standalone(
+        Outbox.flush(paths, SENDER, { alive: () => true, pid: 2 }, server)
+      );
+
+      const slow = (entry: Outbox.OutboxEntryValue) =>
+        Effect.gen(function* slowSubmit() {
+          yield* TestClock.adjust(Outbox.IN_FLIGHT_MS + 1000);
+          yield* second();
+
+          return yield* server(entry);
+        });
+
+      yield* Outbox.flush(paths, SENDER, { alive: () => true, pid: 1 }, slow);
+
+      expect(submits).toBe(2);
+      expect([...inbox]).toEqual([id]);
+      expect(yield* Outbox.count(paths)).toBe(0);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );

@@ -468,6 +468,73 @@ const claim = Effect.fn("Outbox.claim")(function* claim(
   );
 });
 
+const waits = (
+  entry: OutboxEntryValue,
+  senderDid: string,
+  now: number,
+  stalled: Option.Option<string>
+) =>
+  entry.heldUntil > now ||
+  (Option.isSome(stalled) &&
+    entry.senderDid === senderDid &&
+    now < entry.deliverBy);
+
+const readClaimed = Effect.fn("Outbox.readClaimed")(function* readClaimed(
+  file: string
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const raw = yield* fs.readFileString(file).pipe(Effect.result);
+
+  if (Result.isFailure(raw)) {
+    return missing(raw.failure)
+      ? Result.fail(Option.none<string>())
+      : Result.fail(Option.some(reasonOf(raw.failure)));
+  }
+
+  return yield* Schema.decodeEffect(EntryJson)(raw.success).pipe(
+    Effect.match({
+      onFailure: (failure) => Result.fail(Option.some(reasonOf(failure))),
+      onSuccess: (entry) => Result.succeed(entry),
+    })
+  );
+});
+
+const quarantine = Effect.fn("Outbox.quarantine")(function* quarantine(
+  paths: OutboxPaths,
+  base: string,
+  current: string,
+  now: number,
+  reason: string
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const kept = path.join(paths.failed, `${path.basename(base)}.unreadable`);
+
+  const record: FailedEntryValue = {
+    code: "NotAttempted",
+    failedAt: now,
+    from: "",
+    messageId: path.basename(base),
+    queuedAt: now,
+    reason: `Outbox entry is unreadable; kept for review at ${kept}: ${reason}`,
+    recipientDid: "",
+    to: "",
+  };
+
+  yield* fs.makeDirectory(paths.failed, { recursive: true });
+  yield* fs.rename(current, kept);
+  yield* writePrivateJson(
+    path.join(paths.failed, path.basename(base)),
+    yield* Schema.encodeEffect(FailedJson)(record)
+  );
+  yield* Effect.logError("Rat King outbox entry is unreadable; moved aside", {
+    kept,
+    reason,
+  });
+
+  return record;
+});
+
 export const flush = Effect.fn("Outbox.flush")(function* flush(
   paths: OutboxPaths,
   senderDid: string,
@@ -484,28 +551,34 @@ export const flush = Effect.fn("Outbox.flush")(function* flush(
   let remaining = 0;
   let stalled = Option.none<string>();
 
-  for (const { entry: read, file } of listed) {
+  for (const { entry: peek, file } of listed) {
     const now = yield* Clock.currentTimeMillis;
 
     if (yield* settledMarker(paths, file)) {
       continue;
     }
 
-    if (Result.isFailure(read)) {
-      const taken = yield* claim(file, claimant);
+    if (
+      Result.isSuccess(peek) &&
+      waits(peek.success, senderDid, now, stalled)
+    ) {
+      remaining += 1;
 
-      if (Option.isSome(taken)) {
+      continue;
+    }
+
+    const taken = yield* claim(file, claimant);
+
+    if (Option.isNone(taken)) {
+      continue;
+    }
+
+    const read = yield* readClaimed(taken.value);
+
+    if (Result.isFailure(read)) {
+      if (Option.isSome(read.failure)) {
         failed.push(
-          yield* failEntry(paths, file, taken.value, {
-            code: "NotAttempted",
-            failedAt: now,
-            from: "",
-            messageId: file,
-            queuedAt: now,
-            reason: `Outbox entry is unreadable: ${read.failure}`,
-            recipientDid: "",
-            to: "",
-          })
+          yield* quarantine(paths, file, taken.value, now, read.failure.value)
         );
       }
 
@@ -513,6 +586,13 @@ export const flush = Effect.fn("Outbox.flush")(function* flush(
     }
 
     const entry = read.success;
+
+    if (waits(entry, senderDid, now, stalled)) {
+      yield* fs.rename(taken.value, file).pipe(Effect.ignore);
+      remaining += 1;
+
+      continue;
+    }
 
     const record = (
       code: FailedEntryValue["code"],
@@ -528,25 +608,7 @@ export const flush = Effect.fn("Outbox.flush")(function* flush(
       to: entry.to,
     });
 
-    if (entry.heldUntil > now) {
-      remaining += 1;
-
-      continue;
-    }
-
     const terminal = terminalOf(entry, senderDid, now, record);
-
-    if (Option.isNone(terminal) && Option.isSome(stalled)) {
-      remaining += 1;
-
-      continue;
-    }
-
-    const taken = yield* claim(file, claimant);
-
-    if (Option.isNone(taken)) {
-      continue;
-    }
 
     if (Option.isSome(terminal)) {
       failed.push(yield* failEntry(paths, file, taken.value, terminal.value));
