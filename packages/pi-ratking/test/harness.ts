@@ -67,7 +67,9 @@ export const harness = (
   filesystem?: FileSystem.FileSystem
 ) =>
   ratKingLayer.pipe(
-    Layer.provideMerge(Layer.succeed(AdmissionBackoff, () => Duration.zero)),
+    Layer.provideMerge(
+      Layer.succeed(AdmissionBackoff, () => Effect.succeed(Duration.zero))
+    ),
     Layer.provideMerge(issuer),
     Layer.provideMerge(
       overrides.secretLayer ??

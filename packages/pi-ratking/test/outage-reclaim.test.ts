@@ -3,7 +3,7 @@ import { it } from "@effect/vitest";
 import * as Acquire from "@rat-king/lexicon/runtime.acquireLease";
 import * as Release from "@rat-king/lexicon/runtime.releaseLease";
 import * as Renew from "@rat-king/lexicon/runtime.renewLease";
-import { WebSocketPort } from "@rat-king/mailbox-client";
+import { INTAKE_RETRY_CAP_MS, WebSocketPort } from "@rat-king/mailbox-client";
 import { RatKing, ReaderState } from "@rat-king/ratking-client/ratking";
 import {
   Arbitrary,
@@ -300,7 +300,7 @@ it.effect.prop(
   "after reconnect exhaustion during an outage, an unexpired lease can be resumed using its fence",
   {
     duration: Schema.Int.check(
-      Schema.isBetween({ maximum: 24_000, minimum: 20_000 })
+      Schema.isBetween({ maximum: 48_000, minimum: 40_000 })
     ),
   },
   ({ duration }) =>
@@ -349,7 +349,7 @@ it.effect.prop(
 
         const expiry = yield* Deferred.await(outageStarted);
 
-        yield* advance(duration + 10_000);
+        yield* advance(duration + 10_000 + INTAKE_RETRY_CAP_MS);
         expect(yield* Deferred.isDone(drained)).toBe(true);
         expect(server.serial).toBe(1);
         expect(server.until).toBeGreaterThan(expiry);
@@ -465,7 +465,7 @@ for (const fault of Reconnect.literals) {
             () => ({ model: { phase: 0 }, real: {} }),
             [
               Effect.gen(function* observeFault() {
-                for (let tries = 0; tries < 16 && !first(); tries += 1) {
+                for (let tries = 0; tries < 48 && !first(); tries += 1) {
                   yield* advance(1000);
                 }
 
@@ -473,7 +473,7 @@ for (const fault of Reconnect.literals) {
                 expect(generation).toBe(1);
               }),
               Effect.gen(function* recover() {
-                const seconds = { exhaust: 20, hang: 36, silent: 66 }[fault];
+                const seconds = { exhaust: 60, hang: 80, silent: 66 }[fault];
 
                 for (let tries = 0; tries < seconds; tries += 1) {
                   if (drained) {

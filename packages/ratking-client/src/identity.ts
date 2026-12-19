@@ -32,6 +32,7 @@ import {
   scriptSecretName,
 } from "./name.ts";
 import type { OwnName } from "./name.ts";
+import type { FlushReport } from "./outbox.ts";
 import type { ReaderState } from "./ratking.ts";
 import { locateIdentitySecret, SecretStore } from "./secrets.ts";
 
@@ -63,6 +64,7 @@ export interface SessionFacts {
   readonly owner?: Option.Option<string>;
   readonly restartGate?: string | undefined;
   readonly onState?: (reader: ReaderState) => void;
+  readonly onOutbox?: (report: FlushReport) => void;
 }
 
 const Claims = Schema.Record(

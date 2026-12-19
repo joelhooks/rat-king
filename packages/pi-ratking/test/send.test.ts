@@ -1,7 +1,11 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import { Directory } from "@rat-king/ratking-client/directory";
-import { ADMISSION_TRIES, RatKing } from "@rat-king/ratking-client/ratking";
+import {
+  ADMISSION_TRIES,
+  QUEUE_TRIES,
+  RatKing,
+} from "@rat-king/ratking-client/ratking";
 import {
   Arbitrary,
   Effect,
@@ -22,7 +26,7 @@ const Status = Schema.Literals([400, 403, 409, 500, 503]);
 const Reason = Schema.Literals(["Conflict", "LeaseMismatch"]);
 
 it.live.prop(
-  "a send the mailbox does not take is a typed NOT DELIVERED after retrying only uncertain admission or a lease that moved under it, and an unknown name never reaches admission",
+  "a send the mailbox refuses is a typed NOT DELIVERED after retrying only a lease that moved under it, a send it cannot confirm parks as Queued after its queue tries, and an unknown name never reaches admission",
   [Arbitrary.schema(Status), Arbitrary.schema(Reason)],
   ([status, reason]) =>
     Effect.gen(function* loudFailure() {
@@ -85,10 +89,14 @@ it.live.prop(
 
         const refused = yield* ratking.send("peer", "hello").pipe(Effect.flip);
 
-        expect(refused.code).toBe(status < 500 ? "Rejected" : "Uncertain");
-        expect(submitted.length).toBe(
-          status < 500 && reason === "Conflict" ? 1 : ADMISSION_TRIES
-        );
+        expect(refused.code).toBe(status < 500 ? "Rejected" : "Queued");
+
+        const tries = {
+          Conflict: status >= 500 ? QUEUE_TRIES : 1,
+          LeaseMismatch: status >= 500 ? QUEUE_TRIES : ADMISSION_TRIES,
+        }[reason];
+
+        expect(submitted.length).toBe(tries);
         expect(new Set(submitted).size).toBe(1);
       }).pipe(Effect.provide(harness(state, http)));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),

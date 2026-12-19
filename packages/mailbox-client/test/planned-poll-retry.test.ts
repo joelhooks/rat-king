@@ -13,7 +13,7 @@ import {
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
-import { consume } from "../src/consume.ts";
+import { consume, INTAKE_RETRY_CAP_MS } from "../src/consume.ts";
 import { MailboxClientError } from "../src/error.ts";
 import { RatKingMailbox } from "../src/mailbox.ts";
 
@@ -107,7 +107,7 @@ it.effect.prop(
       }).pipe(Effect.forkScoped);
 
       yield* Deferred.await(acquired);
-      yield* TestClock.adjust(duration + 1000);
+      yield* TestClock.adjust(duration + INTAKE_RETRY_CAP_MS + 1000);
       yield* Deferred.await(resumed);
       expect(states).toContain("Retrying");
       expect(states.at(-1)).toBe("Live");

@@ -82,6 +82,19 @@ export const HELD_RETRY_JITTER_MS = 2000;
 export const heldRetryDelay = (remaining: number, jitter: number) =>
   Math.max(1, Math.min(10_000 - HELD_RETRY_JITTER_MS, remaining) + jitter);
 
+export const INTAKE_RETRY_FIRST_MS = 250;
+
+export const INTAKE_RETRY_CAP_MS = 8000;
+
+export const intakeRetryDelay = (attempt: number) =>
+  Random.nextBetween(
+    0,
+    Math.min(
+      INTAKE_RETRY_CAP_MS,
+      INTAKE_RETRY_FIRST_MS * 2 ** Math.min(Math.max(attempt, 0), 10)
+    )
+  ).pipe(Effect.map((delay) => Duration.millis(Math.max(1, delay))));
+
 const attemptTimedOut = (reason: string) =>
   new MailboxClientError({ error: "MailboxUnavailable", reason });
 
@@ -561,15 +574,23 @@ export const consume = <E, R>(
         Stream.tap(() => recovered(false)),
         Stream.tapError((error) => retrying(error, true)),
         Stream.retry(
-          Schedule.spaced("1 second").pipe(
+          Schedule.spaced("0 millis").pipe(
+            Schedule.setInputType<MailboxClientError>(),
+            Schedule.modifyDelay(({ attempt }) =>
+              intakeRetryDelay(attempt - 1)
+            ),
             Schedule.while(
-              ({ input }: { readonly input: MailboxClientError }) =>
+              ({
+                input,
+                duration,
+              }: Schedule.Metadata<unknown, MailboxClientError>) =>
                 Clock.currentTimeMillis.pipe(
                   Effect.map(
                     (now) =>
                       unavailable(input) &&
                       intakeFailureSince !== null &&
-                      now - intakeFailureSince + 1000 < LEASE_TTL_MS
+                      now - intakeFailureSince + Duration.toMillis(duration) <
+                        LEASE_TTL_MS
                   )
                 )
             )

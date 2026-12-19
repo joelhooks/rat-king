@@ -70,6 +70,7 @@ const harness = () => {
       }),
     attention: () => Effect.die("Unexpected attention call"),
     directory: () => unavailable,
+    flush: unavailable,
     handled: () => unavailable,
     list: unavailable,
     pending: Effect.succeed([]),

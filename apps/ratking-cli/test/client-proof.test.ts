@@ -1,14 +1,35 @@
 import { it } from "@effect/vitest";
 import { ephemeralName } from "@rat-king/ratking-client/directory-view";
+import { IssuerError } from "@rat-king/ratking-client/issuer";
 import { AgentName } from "@rat-king/ratking-client/name";
-import { Schema } from "effect";
+import { Cause, Schema } from "effect";
 import { describe, expect } from "vitest";
 
 import {
   exitCodeOf,
   proofNames,
+  recheckFailure,
   scrubbedEnvironment,
 } from "../src/client-proof.ts";
+
+it.prop(
+  "an authenticated recheck fails as mailbox-unavailable when the issuer never answered or the recheck timed out; a refusal holds as a proof failure whatever its text",
+  [Schema.Literals(["unreachable", "timeout", "refused"]), Schema.String],
+  ([cause, text]) => {
+    const failed = recheckFailure(
+      cause === "timeout"
+        ? new Cause.TimeoutError(`${text} recheck`)
+        : new IssuerError({
+            reason: `${text} Issuer service is unreachable (HTTP 503)`,
+            unreachable: cause === "unreachable",
+          })
+    );
+
+    expect(failed.class).toBe(
+      cause === "refused" ? "proof" : "mailbox-unavailable"
+    );
+  }
+);
 
 const EnvKey = Schema.Literals([
   "HOME",

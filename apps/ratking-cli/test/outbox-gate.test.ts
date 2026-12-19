@@ -1,0 +1,142 @@
+import { NodeServices } from "@effect/platform-node";
+import { it } from "@effect/vitest";
+import { Directory } from "@rat-king/ratking-client/directory";
+import * as Outbox from "@rat-king/ratking-client/outbox";
+import { ProcessProbe } from "@rat-king/ratking-client/process-probe";
+import { HeartbeatJson } from "@rat-king/ratking-client/reader-health";
+import {
+  ConfigProvider,
+  Console,
+  DateTime,
+  Effect,
+  FileSystem,
+  Path,
+  Schema,
+} from "effect";
+import { HttpClient, HttpClientResponse } from "effect/http";
+import { expect } from "vitest";
+
+import { harness } from "../../../packages/pi-ratking/test/harness.ts";
+import { cliLogger, runRatking } from "../src/main.ts";
+import { Wiring } from "../src/session.ts";
+import { captured, fakeMailbox, people, seeded } from "./fixture.ts";
+
+const LIVE_PID = 4242;
+
+const DEAD_PID = 4343;
+
+const Reader = Schema.Literals(["none", "live", "dead"]);
+
+it.live.prop(
+  "a CLI send the mailbox cannot confirm queues only when a live reader for that name runs on this host, and pending then delivers it once under the same id; otherwise it stays a loud exit 3 with nothing parked",
+  [Reader],
+  ([reader]) =>
+    Effect.gen(function* gate() {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const state = yield* fs.makeTempDirectoryScoped();
+      const home = yield* fs.makeTempDirectoryScoped();
+      const who = yield* people;
+      const mailbox = fakeMailbox([]);
+      let down = true;
+
+      const http = HttpClient.make((request) =>
+        down && request.url.endsWith(".send")
+          ? mailbox.http
+              .execute(request)
+              .pipe(
+                Effect.as(
+                  HttpClientResponse.fromWeb(
+                    request,
+                    Response.json(
+                      { error: "MailboxUnavailable" },
+                      { status: 503 }
+                    )
+                  )
+                )
+              )
+          : mailbox.http.execute(request)
+      );
+
+      const wiring = harness(state, http, [], { secrets: seeded(who) });
+
+      yield* Directory.use((directory) =>
+        directory.record("peer", who.peerDocument)
+      ).pipe(Effect.provide(wiring));
+
+      if (reader !== "none") {
+        const now = DateTime.nowUnsafe();
+
+        yield* fs.makeDirectory(path.join(state, "readers"), {
+          recursive: true,
+        });
+        yield* fs.writeFileString(
+          path.join(state, "readers", "tester.json"),
+          yield* Schema.encodeEffect(HeartbeatJson)({
+            lastConsumeOk: now,
+            lastError: null,
+            leaseHeldSince: now,
+            name: "tester",
+            pid: reader === "live" ? LIVE_PID : DEAD_PID,
+            startedAt: now,
+            state: "Live",
+            updatedAt: now,
+          })
+        );
+      }
+
+      const output = captured();
+
+      const cli = (args: readonly string[]) =>
+        runRatking([...args, "--as", "tester", "--json"]).pipe(
+          Effect.provide(cliLogger),
+          Effect.provideService(Console.Console, output.console),
+          Effect.provideService(Wiring, wiring),
+          Effect.provideService(ProcessProbe, {
+            alive: (pid) => pid === LIVE_PID,
+            pid: 1,
+          }),
+          Effect.provide(
+            ConfigProvider.layer(
+              ConfigProvider.fromEnv({ env: { HOME: home } })
+            )
+          )
+        );
+
+      yield* cli(["send", "--to", "peer", "--body", "hello"]);
+
+      const { exitCode } = process;
+      process.exitCode = undefined;
+
+      const parked = yield* Outbox.count(
+        Outbox.outboxPaths(path, state, "tester")
+      );
+
+      expect(exitCode).toBe(reader === "live" ? undefined : 3);
+      expect(parked).toBe(reader === "live" ? 1 : 0);
+      expect(output.stdout.join("\n")).toContain(
+        reader === "live" ? "queued" : "Uncertain"
+      );
+
+      const ids = new Set(
+        mailbox.sends.map((envelope) => envelope.aad.messageId)
+      );
+
+      const attempts = mailbox.sends.length;
+      down = false;
+      yield* cli(["pending"]);
+      yield* cli(["pending"]);
+      process.exitCode = undefined;
+
+      expect(mailbox.sends).toHaveLength(
+        attempts + (reader === "live" ? 1 : 0)
+      );
+      expect(
+        new Set(mailbox.sends.map((envelope) => envelope.aad.messageId))
+      ).toEqual(ids);
+      expect(
+        yield* Outbox.count(Outbox.outboxPaths(path, state, "tester"))
+      ).toBe(0);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 6 }, timeout: 60_000 }
+);

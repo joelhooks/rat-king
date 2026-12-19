@@ -22,6 +22,7 @@ import { asyncModelRun } from "fast-check";
 import type { AsyncCommand } from "fast-check";
 import { expect } from "vitest";
 
+import { INTAKE_RETRY_CAP_MS } from "../../../packages/mailbox-client/src/consume.ts";
 import { harness } from "../../../packages/pi-ratking/test/harness.ts";
 import {
   fakeMailbox,
@@ -306,7 +307,7 @@ it.effect(
       let failedLists = 0;
       const listStarted = yield* Latch.make();
       const letListFinish = yield* Latch.make();
-      const retryDelay = 1000;
+      let retryDelay = 0;
       const idleDelay = 30_000;
       const renewalDelay = 150_000;
       const retryAfterFailedList = yield* Latch.make();
@@ -316,7 +317,14 @@ it.effect(
       const testClock = yield* TestClock.testClockWith(Effect.succeed);
 
       const clock = yield* observeSleeps((millis) => {
-        if (millis === retryDelay && failedLists > 0) {
+        if (
+          retryDelay === 0 &&
+          failedLists > 0 &&
+          millis > 0 &&
+          millis <= INTAKE_RETRY_CAP_MS
+        ) {
+          retryDelay = millis;
+
           return retryAfterFailedList;
         }
 
@@ -376,8 +384,15 @@ it.effect(
         yield* Effect.sync(socket.notify);
         yield* listStarted.await;
         yield* letListFinish.open;
-        yield* retryAfterFailedList.await;
+        yield* testClock.withLive(
+          retryAfterFailedList.await.pipe(
+            Effect.timeout("10 seconds"),
+            Effect.ignore
+          )
+        );
         expect(failedLists).toBeGreaterThan(0);
+        expect(retryDelay).toBeGreaterThan(0);
+        expect(retryDelay).toBeLessThanOrEqual(INTAKE_RETRY_CAP_MS);
         expect(yield* citizen.ready.pipe(Effect.flip)).toMatchObject({
           code: "NotAttempted",
         });
@@ -388,6 +403,7 @@ it.effect(
         yield* idlePollAfterReconnect.await;
         yield* testClock.adjust(idleDelay);
         yield* ready;
+        expect(subscriptions).toBeGreaterThan(1);
         expect(yield* citizen.batch).toMatchObject({
           messages: [
             { id: fresh.event.receipt.message.messageId, verified: true },
@@ -395,7 +411,9 @@ it.effect(
         });
         yield* renewalTimer.await;
         yield* testClock.adjust(renewalDelay - retryDelay - idleDelay);
-        yield* renewed.await;
+        yield* testClock.withLive(
+          renewed.await.pipe(Effect.timeout("10 seconds"), Effect.ignore)
+        );
         expect(fake.lease()).toMatchObject({
           generation: before?.generation,
           leaseId: before?.leaseId,

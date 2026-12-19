@@ -145,3 +145,84 @@ it.effect.prop(
       }
     }).pipe(Random.withSeed(seed), Effect.scoped)
 );
+
+it.effect.prop(
+  "a mailbox restart that drops every reader's intake brings them back spread across the first quarter second, not in one tick",
+  [Schema.String],
+  ([seed]) =>
+    Effect.gen(function* herd() {
+      const base = yield* Clock.currentTimeMillis;
+      const reconnects: number[] = [];
+
+      const harness = {
+        $type: "sh.mschf.ratking.runtime.lease#pi" as const,
+        sessionId: "test",
+      };
+
+      const lease = (expiresAt: number) =>
+        Schema.decodeUnknownSync(Lease.Main)({
+          did: "did:web:agent.example.invalid",
+          expiresAt: DateTime.formatIso(DateTime.makeUnsafe(expiresAt)),
+          generation: 1,
+          harness,
+          leaseId: "3mxcx45mn7sex",
+        });
+
+      yield* Effect.forEach(
+        Array.from({ length: 64 }),
+        () =>
+          Effect.gen(function* reader() {
+            let watches = 0;
+
+            const watch = () =>
+              Stream.unwrap(
+                Effect.gen(function* watchOnce() {
+                  watches += 1;
+
+                  if (watches === 1) {
+                    return Stream.fail(
+                      new MailboxClientError({
+                        error: "MailboxUnavailable",
+                        reason: "simulated restart",
+                      })
+                    );
+                  }
+
+                  reconnects.push((yield* Clock.currentTimeMillis) - base);
+
+                  return Stream.never;
+                })
+              );
+
+            const mailbox = yield* RatKingMailbox.pipe(
+              Effect.provide(
+                Layer.mock(RatKingMailbox, {
+                  lease: {
+                    acquire: () => Effect.succeed(lease(base + 60_000)),
+                    release: () => Effect.void,
+                    renew: () => Effect.never,
+                    resolve: () => Effect.succeed(lease(base + 60_000)),
+                  },
+                  watch,
+                })
+              )
+            );
+
+            yield* consume(
+              mailbox,
+              "did:web:agent.example.invalid",
+              () => Effect.void,
+              { harness }
+            ).pipe(Effect.forkScoped);
+          }),
+        { discard: true }
+      );
+
+      yield* TestClock.adjust(260);
+
+      expect(reconnects).toHaveLength(64);
+      expect(reconnects.every((delay) => delay <= 250)).toBe(true);
+      expect(Math.min(...reconnects)).toBeLessThan(62);
+      expect(Math.max(...reconnects)).toBeGreaterThan(187);
+    }).pipe(Random.withSeed(seed), Effect.scoped)
+);

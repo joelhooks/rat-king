@@ -157,6 +157,9 @@ export interface MessageMeta {
 }
 export declare const HELD_RETRY_JITTER_MS = 2000;
 export declare const heldRetryDelay: (remaining: number, jitter: number) => number;
+export declare const INTAKE_RETRY_FIRST_MS = 250;
+export declare const INTAKE_RETRY_CAP_MS = 8000;
+export declare const intakeRetryDelay: (attempt: number) => Effect.Effect<Duration.Duration, never, never>;
 export interface Skipped {
     readonly messageId: string;
     readonly reason: "expired" | "settled" | "unopenable";

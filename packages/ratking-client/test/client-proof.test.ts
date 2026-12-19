@@ -1,4 +1,5 @@
 import { it } from "@effect/vitest";
+import { MailboxClientError } from "@rat-king/mailbox-client";
 import { Deferred, Effect, Fiber, Layer, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import { describe, expect } from "vitest";
@@ -15,16 +16,21 @@ import {
   RECHECK_MS,
   runProof,
   StepFailed,
+  unreachableCause,
 } from "../src/client-proof.ts";
 import type {
   ProofClassValue,
   ProofStepValue,
   ProofTrace,
 } from "../src/client-proof.ts";
+import { IssuerError } from "../src/issuer.ts";
+import { Queued } from "../src/queued.ts";
+import { NotDelivered } from "../src/ratking.ts";
 
 type OutcomeValue = "ok" | "defect" | ProofClassValue;
 
 const Plan = Schema.Struct({
+  cause: Schema.Literals(["plain", "unreachable"]),
   cleanup: Schema.Literals(["ok", "proof", "defect"]),
   failAt: Schema.Literals([
     "none",
@@ -38,7 +44,7 @@ const Plan = Schema.Struct({
     "retire",
   ]),
   kind: Schema.Literals(["proof", "build", "mailbox-unavailable", "defect"]),
-  recheck: Schema.Literals(["up", "down"]),
+  recheck: Schema.Literals(["up", "down", "refused"]),
 });
 
 type PlanValue = typeof Plan.Type;
@@ -54,6 +60,7 @@ const outcomeOf = (plan: PlanValue, step: Called): OutcomeValue => {
 type Called =
   | "import"
   | "health"
+  | "recheck"
   | "mint"
   | "lease"
   | "exchange"
@@ -62,8 +69,6 @@ type Called =
   | "retire";
 
 const fakeSteps = (plan: PlanValue, calls: Called[]) => {
-  let healthReads = 0;
-
   const step = (name: Called, outcome: () => OutcomeValue) =>
     Effect.suspend(() => {
       calls.push(name);
@@ -77,7 +82,11 @@ const fakeSteps = (plan: PlanValue, calls: Called[]) => {
       return result === "ok"
         ? Effect.void
         : Effect.fail(
-            new StepFailed({ class: result, detail: `${name} ${result}` })
+            new StepFailed({
+              class: result,
+              detail: `${name} ${result}`,
+              unreachable: plan.cause === "unreachable",
+            })
           );
     });
 
@@ -85,26 +94,25 @@ const fakeSteps = (plan: PlanValue, calls: Called[]) => {
     ProofSteps,
     ProofSteps.of({
       exchange: step("exchange", () => outcomeOf(plan, "exchange")),
-      health: step("health", () => {
-        healthReads += 1;
-
-        if (healthReads === 1) {
-          return outcomeOf(plan, "health");
-        }
-
-        return plan.recheck === "up" ? "ok" : "mailbox-unavailable";
-      }),
+      health: step("health", () => outcomeOf(plan, "health")),
       importGraphs: step("import", () => outcomeOf(plan, "import")),
       lease: step("lease", () => outcomeOf(plan, "lease")),
       mint: step("mint", () => outcomeOf(plan, "mint")),
       outage: step("outage", () => outcomeOf(plan, "outage")),
+      recheck: step(
+        "recheck",
+        () =>
+          (
+            { down: "mailbox-unavailable", refused: "proof", up: "ok" } as const
+          )[plan.recheck]
+      ),
       release: step("release", () => outcomeOf(plan, "release")),
       retire: step("retire", () => outcomeOf(plan, "retire")),
     })
   );
 };
 
-const order: readonly Exclude<Called, "health">[] = [
+const order: readonly Exclude<Called, "health" | "recheck">[] = [
   "mint",
   "lease",
   "exchange",
@@ -132,7 +140,7 @@ interface Expected {
 }
 
 const expected = (plan: PlanValue, mode: typeof ProofMode.Type): Expected => {
-  const steps: readonly Called[] =
+  const steps: readonly Exclude<Called, "recheck">[] =
     mode === "smoke" ? ["import"] : ["import", "health", ...order];
 
   const calls: Called[] = [];
@@ -151,10 +159,14 @@ const expected = (plan: PlanValue, mode: typeof ProofMode.Type): Expected => {
     let kind: ProofClassValue = outcome === "defect" ? "proof" : outcome;
 
     if (kind === "proof" && step !== "import" && step !== "health") {
-      calls.push("health");
-
-      if (plan.recheck === "down") {
+      if (outcome === "proof" && plan.cause === "unreachable") {
         kind = "mailbox-unavailable";
+      } else {
+        calls.push("recheck");
+
+        if (plan.recheck === "down") {
+          kind = "mailbox-unavailable";
+        }
       }
     }
 
@@ -178,7 +190,7 @@ const expected = (plan: PlanValue, mode: typeof ProofMode.Type): Expected => {
 
 describe("client-proof step machine", () => {
   it.effect.prop(
-    "runs steps in order, stops at the first failure or defect, retires minted names once, and classes the failure",
+    "runs steps in order, stops at the first failure or defect, retires minted names once, and classes a typed unreachable cause or an unreachable authenticated recheck as mailbox-unavailable, while a refused recheck holds",
     [Plan, ProofMode],
     ([plan, mode]) =>
       Effect.gen(function* proof() {
@@ -227,6 +239,9 @@ describe("client-proof step machine", () => {
             lease: Effect.void,
             mint: Effect.void,
             outage: Effect.void,
+            recheck: Effect.sync(() => {
+              calls.push("recheck");
+            }),
             release: Effect.void,
             retire: Effect.sync(() => {
               calls.push("retire");
@@ -302,6 +317,7 @@ describe("client-proof step machine", () => {
             lease: step("lease"),
             mint: step("mint"),
             outage: step("outage"),
+            recheck: step("recheck"),
             release: step("release"),
             retire: step("retire"),
           })
@@ -348,6 +364,7 @@ describe("client-proof step machine", () => {
           ),
           mint: Effect.void,
           outage: Effect.void,
+          recheck: Effect.void,
           release: Effect.void,
           retire: Effect.never,
         })
@@ -388,22 +405,21 @@ describe("client-proof step machine", () => {
                 Effect.fail(new StepFailed({ class: "proof", detail: "late" }))
               )
             ),
-            health: Effect.suspend(() => {
-              reads += 1;
-
-              return reads === 1
-                ? Effect.void
-                : Effect.fail(
-                    new StepFailed({
-                      class: "mailbox-unavailable",
-                      detail: "down",
-                    })
-                  );
-            }),
+            health: Effect.void,
             importGraphs: Effect.void,
             lease: Effect.void,
             mint: Effect.void,
             outage: Effect.void,
+            recheck: Effect.suspend(() => {
+              reads += 1;
+
+              return Effect.fail(
+                new StepFailed({
+                  class: "mailbox-unavailable",
+                  detail: "down",
+                })
+              );
+            }),
             release: Effect.void,
             retire: Effect.void,
           })
@@ -418,7 +434,7 @@ describe("client-proof step machine", () => {
 
         const verdict = yield* Fiber.join(fiber);
 
-        expect(reads).toBe(2);
+        expect(reads).toBe(1);
         expect(verdict.failure?.class).toBe("mailbox-unavailable");
       })
   );
@@ -434,6 +450,47 @@ describe("client-proof step machine", () => {
       const failed = outageFailure({ after: start + growth, mid, start });
 
       expect(failed === undefined).toBe(growth <= HEAP_GROWTH_LIMIT_BYTES);
+    }
+  );
+
+  it.prop(
+    "only a typed transport or unreachable cause counts as unreachable; no reason text does, however alarming",
+    [
+      Schema.Literals([
+        "connection",
+        "uncertain",
+        "queued",
+        "issuer-text",
+        "rejected-text",
+        "proof-text",
+      ]),
+      Schema.String,
+    ],
+    ([kind, text]) => {
+      const reason = `${text} Issuer service is unreachable; Mailbox connection failed (HTTP 503; MailboxUnavailable)`;
+
+      const errors = {
+        connection: new MailboxClientError({
+          error: "MailboxUnavailable",
+          reason,
+        }),
+        "issuer-text": new IssuerError({ reason }),
+        "proof-text": new StepFailed({ class: "proof", detail: reason }),
+        queued: new Queued({
+          code: "Queued",
+          deliverBy: "2026-12-19T00:00:00.000Z",
+          id: "x",
+          outbox: 1,
+          reason,
+          to: "x",
+        }),
+        "rejected-text": new NotDelivered({ code: "Rejected", reason }),
+        uncertain: new NotDelivered({ code: "Uncertain", reason }),
+      } as const;
+
+      expect(unreachableCause(errors[kind])).toBe(
+        ["connection", "uncertain", "queued"].includes(kind)
+      );
     }
   );
 

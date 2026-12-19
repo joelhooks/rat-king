@@ -19,8 +19,11 @@ import type { RecipientLevelValue } from "@rat-king/ratking-client/delivery";
 import { listView, rolesView } from "@rat-king/ratking-client/directory-view";
 import type { QuietAsk } from "@rat-king/ratking-client/errors";
 import { IssuerError } from "@rat-king/ratking-client/issuer";
+import { outboxStatusLine } from "@rat-king/ratking-client/outbox-view";
 import { LexiconRecord } from "@rat-king/ratking-client/payload";
 import { literalPrompt } from "@rat-king/ratking-client/prompt";
+import { queuedText } from "@rat-king/ratking-client/queued";
+import type { Queued } from "@rat-king/ratking-client/queued";
 import {
   RatKing,
   ClaimOutcome,
@@ -393,7 +396,13 @@ export const receiptText = (lead: string, delivered: Delivered) =>
     "\n"
   );
 
-export const notDeliveredText = (error: NotDelivered | QuietAsk) =>
+export const queuedResult = (queued: Queued): ToolText => ({
+  details: { code: queued.code, id: queued.id, queued: true, to: queued.to },
+  isError: false,
+  text: queuedText(queued),
+});
+
+const notDeliveredLine = (error: NotDelivered | QuietAsk) =>
   Match.value(error.code).pipe(
     Match.whenOr("ReaderCannotRender", "AskAimedAtCc", () => error.reason),
     Match.when("Partial", () => `PARTIAL DELIVERY: ${error.reason}`),
@@ -401,6 +410,12 @@ export const notDeliveredText = (error: NotDelivered | QuietAsk) =>
       () =>
         `NOT DELIVERED: ${error.code}. ${error.reason}. No fallback; nothing reached the recipient.`
     )
+  );
+
+export const notDeliveredText = (error: NotDelivered | QuietAsk | Queued) =>
+  Match.value(error).pipe(
+    Match.tag("Queued", queuedText),
+    Match.orElse(notDeliveredLine)
   );
 
 export const summarySubjectGuidance =
@@ -482,6 +497,14 @@ export const readerFooter = (reader: ReaderState) =>
   ReaderState.$is("Live")(reader) || ReaderState.$is("SendOnly")(reader)
     ? undefined
     : footerText(reader);
+
+const outboxLineOf = (status: Status, now: number) =>
+  outboxStatusLine(status, now);
+
+const queuedOf = (status: Status) =>
+  status.outboxUnreadable === undefined
+    ? (status.outbox?.queued ?? 0)
+    : "unreadable";
 
 export const statusText = (_tool: string, status: Status) => {
   const self = Option.match(status.self, {
@@ -672,12 +695,17 @@ export const runAction = Effect.fn("RatKing.runAction")(function* runAction(
       )
     ),
     Match.when("status", () =>
-      ratking.status.pipe(
-        Effect.map((status) =>
-          ReaderState.$is("Refused")(status.reader)
-            ? loud(statusText(tool, status))
-            : ok(statusText(tool, status))
-        )
+      Effect.all([ratking.status, Clock.currentTimeMillis]).pipe(
+        Effect.map(([status, now]) => {
+          const text = [
+            statusText(tool, status),
+            ...Option.toArray(outboxLineOf(status, now)),
+          ].join("\n");
+
+          return ReaderState.$is("Refused")(status.reader)
+            ? loud(text)
+            : ok(text);
+        })
       )
     ),
     Match.whenOr("list", "list-cwd", () =>
@@ -800,12 +828,19 @@ export const runAction = Effect.fn("RatKing.runAction")(function* runAction(
     Match.when("pending", () =>
       ratking.pending.pipe(
         Effect.flatMap((asks) =>
-          Clock.currentTimeMillis.pipe(
-            Effect.map((now) =>
+          Effect.all([Clock.currentTimeMillis, ratking.status]).pipe(
+            Effect.map(([now, status]) =>
               asks.length === 0
-                ? ok("No unresolved inbound or outbound asks.")
+                ? ok(
+                    [
+                      "No unresolved inbound or outbound asks.",
+                      ...Option.toArray(outboxLineOf(status, now)),
+                    ].join("\n"),
+                    { queued: queuedOf(status) }
+                  )
                 : ok(
                     [
+                      ...Option.toArray(outboxLineOf(status, now)),
                       "**Inbound unanswered asks:**",
                       ...asks
                         .filter((ask) => ask.outbound === undefined)
@@ -821,7 +856,7 @@ export const runAction = Effect.fn("RatKing.runAction")(function* runAction(
                             ]
                       ),
                     ].join("\n"),
-                    { pending: asks.length }
+                    { pending: asks.length, queued: queuedOf(status) }
                   )
             )
           )
@@ -1133,6 +1168,7 @@ export const runAction = Effect.fn("RatKing.runAction")(function* runAction(
             { code: error.code }
           )
         ),
+      Queued: (queued) => Effect.succeed(queuedResult(queued)),
       QuietAsk: (error) =>
         Effect.succeed(
           loud(
