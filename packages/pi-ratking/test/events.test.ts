@@ -1540,3 +1540,84 @@ it.live.prop(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 3 }, timeout: 60_000 }
 );
+
+it.live.prop(
+  "a ratking/send desk record without encrypt is refused as DeskRecordNeedsEncrypt before any request; with encrypt it is attempted",
+  [Arbitrary.schema(Schema.Literals(["item", "answer", "update"]))],
+  ([kind]) =>
+    Effect.gen(function* deskOverBus() {
+      const { lifecycle, pi } = host();
+      const fs = yield* FileSystem.FileSystem;
+      const state = yield* fs.makeTempDirectoryScoped();
+      const urls: string[] = [];
+
+      const http = HttpClient.make((request) => {
+        urls.push(request.url);
+
+        return Effect.die(`Unexpected request ${request.url}`);
+      });
+
+      yield* Effect.promise(async () => {
+        await ratkingExtension({
+          facts,
+          layer: harness(state, http),
+          tool: Effect.succeed("ratking"),
+        })(pi);
+      });
+      yield* Effect.promise(async () => {
+        await startSession(lifecycle.start, {
+          session: "desk-over-bus",
+          warn: () => {},
+        });
+      });
+
+      const answers = yield* Queue.unbounded<unknown>();
+      pi.events.on(SEND_RESULT_EVENT, (data) => {
+        Queue.offerUnsafe(answers, data);
+      });
+      const record = { $type: `sh.mschf.ratking.desk.${kind}` };
+
+      yield* Effect.gen(function* exchange() {
+        pi.events.emit(SEND_EVENT, {
+          record,
+          requestId: "plain",
+          to: "tester",
+        });
+
+        const refused = yield* Queue.take(answers).pipe(
+          Effect.timeout("5 seconds")
+        );
+
+        expect(refused).toMatchObject({
+          code: "NotAttempted",
+          requestId: "plain",
+          status: "not-delivered",
+        });
+        expect(JSON.stringify(refused)).toContain("DeskRecordNeedsEncrypt");
+        expect(urls.filter((url) => url.includes("mailbox.send"))).toEqual([]);
+
+        pi.events.emit(SEND_EVENT, {
+          encrypt: true,
+          record,
+          requestId: "sealed",
+          to: "tester",
+        });
+
+        const attempted = yield* Queue.take(answers).pipe(
+          Effect.timeout("5 seconds")
+        );
+
+        expect(attempted).toMatchObject({ requestId: "sealed" });
+        expect(JSON.stringify(attempted)).not.toContain(
+          "DeskRecordNeedsEncrypt"
+        );
+      }).pipe(
+        Effect.ensuring(
+          Effect.promise(async () => {
+            await lifecycle.end();
+          })
+        )
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 3 }, timeout: 60_000 }
+);

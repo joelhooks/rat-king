@@ -30,6 +30,10 @@ import {
   toolName,
 } from "@rat-king/ratking-client/config";
 import { deliveryReason, injects } from "@rat-king/ratking-client/delivery";
+import {
+  deskRecordNeedsEncryptText,
+  requireDeskEncryption,
+} from "@rat-king/ratking-client/desk-encrypt";
 import { directoryLayer } from "@rat-king/ratking-client/directory";
 import { claimName, ensureIdentity } from "@rat-king/ratking-client/identity";
 import type { SessionFacts } from "@rat-king/ratking-client/identity";
@@ -967,6 +971,18 @@ const notRunning = (cause: Cause.Cause<NotConfigured>) =>
 const forwardSend = (request: typeof SendRequest.Type) =>
   Effect.gen(function* forward() {
     const ratking = yield* RatKing;
+
+    if (request.record !== undefined) {
+      yield* requireDeskEncryption(request.record.$type, request.encrypt).pipe(
+        Effect.mapError(
+          (error) =>
+            new NotDelivered({
+              code: "NotAttempted",
+              reason: deskRecordNeedsEncryptText(error),
+            })
+        )
+      );
+    }
 
     const body = request.record ?? request.body;
 
