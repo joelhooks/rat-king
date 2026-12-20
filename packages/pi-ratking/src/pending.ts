@@ -384,11 +384,21 @@ export const inbox = (host: MailHost) => {
         digested.add(mail.id);
       }
 
-      host.digest(
-        ready.toReversed(),
-        ready.every((mail) => mail.wake === true) ? "wake" : "cc",
-        ready.some(ruleDigest) ? DIGEST_WAKE_DELIVERY : DISPLAY_ONLY
-      );
+      const quiet = ready.filter((mail) => !ruleDigest(mail));
+      const waking = ready.filter(ruleDigest);
+
+      for (const [batch, delivery] of [
+        [quiet, DISPLAY_ONLY],
+        [waking, DIGEST_WAKE_DELIVERY],
+      ] as const) {
+        if (batch.length > 0) {
+          host.digest(
+            batch.toReversed(),
+            batch.every((mail) => mail.wake === true) ? "wake" : "cc",
+            delivery
+          );
+        }
+      }
     },
     withdraw: (watch: string, sender: string): readonly string[] => {
       const ids = [...pending.values()].flatMap((mail) =>

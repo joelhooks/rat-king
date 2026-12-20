@@ -7,6 +7,7 @@ import {
   defaultStatus,
 } from "../../mailbox-client/src/attention.ts";
 import { MailboxClientError } from "../../mailbox-client/src/error.ts";
+import { Reasons, Verdicts } from "../src/attend.ts";
 import { attentionReader } from "../src/attention.ts";
 import { recordRuleVerdict } from "../src/record-visibility.ts";
 
@@ -91,7 +92,7 @@ it.live(
 );
 
 it.prop(
-  "a record's digest rule matches the sender resolved from its DID, not its claimed from",
+  "on the real record path, a digest rule matches the sender resolved from the record's DID, not its claimed from",
   [Schema.Boolean],
   ([verified]) => {
     const verdict = recordRuleVerdict(
@@ -104,7 +105,12 @@ it.prop(
           prefs: {
             ...defaultPreferences(),
             rules: [
-              { id: "bridge", match: { from: "imessage/mini" }, route: "wake" },
+              {
+                id: "bridge",
+                match: { from: "imessage/mini" },
+                minutes: 2,
+                route: "digest",
+              },
             ],
           },
         },
@@ -116,6 +122,11 @@ it.prop(
       0
     );
 
-    expect(verdict?._tag).toBe("Now");
+    expect(verdict).toEqual(
+      Verdicts.Later({
+        reason: Reasons.lever({ facts: ["digest"], rule: "bridge" }),
+        window: 120_000,
+      })
+    );
   }
 );
