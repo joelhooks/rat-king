@@ -199,6 +199,17 @@ export const DISPLAY_ONLY: FlushDelivery = {
   triggerTurn: false,
 };
 
+export const DIGEST_WAKE_DELIVERY: FlushDelivery = {
+  deliverAs: "followUp",
+  triggerTurn: true,
+};
+
+const ruleDigest = (mail: PendingMail) =>
+  mail.reason !== undefined &&
+  Reasons.$is("lever")(mail.reason) &&
+  mail.reason.rule !== undefined &&
+  mail.reason.facts.includes("digest");
+
 export interface MailHost {
   readonly digest: (
     mails: readonly PendingMail[],
@@ -376,7 +387,7 @@ export const inbox = (host: MailHost) => {
       host.digest(
         ready.toReversed(),
         ready.every((mail) => mail.wake === true) ? "wake" : "cc",
-        DISPLAY_ONLY
+        ready.some(ruleDigest) ? DIGEST_WAKE_DELIVERY : DISPLAY_ONLY
       );
     },
     withdraw: (watch: string, sender: string): readonly string[] => {
