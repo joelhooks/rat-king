@@ -1542,7 +1542,7 @@ it.live.prop(
 );
 
 it.live.prop(
-  "a ratking/send desk record without encrypt is refused as DeskRecordNeedsEncrypt before any request; with encrypt it is attempted",
+  "a ratking/send desk record without encrypt is or with encrypt false is refused as DeskRecordNeedsEncrypt before any request; encrypted desk and non-desk records go on to send",
   [Arbitrary.schema(Schema.Literals(["item", "answer", "update"]))],
   ([kind]) =>
     Effect.gen(function* deskOverBus() {
@@ -1578,6 +1578,8 @@ it.live.prop(
       const record = { $type: `sh.mschf.ratking.desk.${kind}` };
 
       yield* Effect.gen(function* exchange() {
+        const before = urls.length;
+
         pi.events.emit(SEND_EVENT, {
           record,
           requestId: "plain",
@@ -1594,23 +1596,46 @@ it.live.prop(
           status: "not-delivered",
         });
         expect(JSON.stringify(refused)).toContain("DeskRecordNeedsEncrypt");
-        expect(urls.filter((url) => url.includes("mailbox.send"))).toEqual([]);
+        expect(urls.length).toBe(before);
 
         pi.events.emit(SEND_EVENT, {
-          encrypt: true,
+          encrypt: false,
           record,
-          requestId: "sealed",
+          requestId: "declined",
           to: "tester",
         });
 
-        const attempted = yield* Queue.take(answers).pipe(
+        const declined = yield* Queue.take(answers).pipe(
           Effect.timeout("5 seconds")
         );
 
-        expect(attempted).toMatchObject({ requestId: "sealed" });
-        expect(JSON.stringify(attempted)).not.toContain(
-          "DeskRecordNeedsEncrypt"
-        );
+        expect(declined).toMatchObject({
+          code: "NotAttempted",
+          requestId: "declined",
+          status: "not-delivered",
+        });
+        expect(JSON.stringify(declined)).toContain("DeskRecordNeedsEncrypt");
+        expect(urls.length).toBe(before);
+
+        for (const [requestId, sent] of [
+          ["sealed", { encrypt: true, record }],
+          ["other", { record: { $type: "sh.mschf.agentgraph.checkin" } }],
+        ] as const) {
+          pi.events.emit(SEND_EVENT, { ...sent, requestId, to: "tester" });
+
+          const attempted = yield* Queue.take(answers).pipe(
+            Effect.timeout("5 seconds")
+          );
+
+          expect(attempted).toMatchObject({
+            code: "NotConfigured",
+            requestId,
+            status: "not-delivered",
+          });
+          expect(JSON.stringify(attempted)).not.toContain(
+            "DeskRecordNeedsEncrypt"
+          );
+        }
       }).pipe(
         Effect.ensuring(
           Effect.promise(async () => {
