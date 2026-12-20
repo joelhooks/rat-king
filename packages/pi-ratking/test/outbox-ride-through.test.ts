@@ -371,6 +371,7 @@ it.live.prop(
 
           return await Effect.runPromiseWith(inner)(
             sendId(`message ${count}`).pipe(
+              Effect.provideService(OutboxTiming, QUIET_TICKS),
               Effect.orDie,
               Effect.flatMap((sent) => observe(sent))
             )
