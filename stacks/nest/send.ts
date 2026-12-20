@@ -30,6 +30,10 @@ import {
   validateRecord,
 } from "../../packages/ratking-client/src/agentgraph.ts";
 import { Settings } from "../../packages/ratking-client/src/config.ts";
+import {
+  deskRecordNeedsEncryptReason,
+  requireDeskEncryption,
+} from "../../packages/ratking-client/src/desk-encrypt.ts";
 import { Directory } from "../../packages/ratking-client/src/directory.ts";
 import type { Resolved } from "../../packages/ratking-client/src/directory.ts";
 import { reasonOf } from "../../packages/ratking-client/src/errors.ts";
@@ -112,7 +116,9 @@ export const render = (verdict: Verdict) =>
     Refused: ({ code, reason }) => ({
       code: 2,
       stderr:
-        code === "InvalidRecord" || code === "ReaderCannotRender"
+        code === "InvalidRecord" ||
+        code === "ReaderCannotRender" ||
+        code === "DeskRecordNeedsEncrypt"
           ? `NOT SENT: ${code}. ${reason}`
           : `NOT DELIVERED: ${code}. ${oneLine(reason)}`,
       stdout: undefined,
@@ -561,6 +567,12 @@ export const resolveSendRecord = Effect.fn("Nest.resolveSendRecord")(
 
     const value = yield* validateRecord(request.type, json).pipe(
       Effect.mapError((error) => refused("InvalidRecord", error.reason))
+    );
+
+    yield* requireDeskEncryption(value.$type, request.encrypt).pipe(
+      Effect.mapError((error) =>
+        refused(error._tag, deskRecordNeedsEncryptReason(error))
+      )
     );
 
     return {

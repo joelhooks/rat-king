@@ -158,18 +158,15 @@ export const recordSummary = (record: AgentGraphRecordValue) => {
     }
 
     case "sh.mschf.ratking.desk.item": {
-      return `desk ${record.kind}: ${record.title}`.slice(0, 280);
+      return "desk item";
     }
 
     case "sh.mschf.ratking.desk.answer": {
-      return `desk answer: ${record.project} ${record.itemId}`.slice(0, 280);
+      return "desk answer";
     }
 
     case "sh.mschf.ratking.desk.update": {
-      return `desk ${record.state}: ${record.project} ${record.itemId}`.slice(
-        0,
-        280
-      );
+      return "desk update";
     }
 
     case "sh.mschf.agentgraph.outcome": {

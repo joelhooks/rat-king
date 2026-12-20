@@ -4,6 +4,10 @@ import {
   validateRecord,
 } from "@rat-king/ratking-client/agentgraph";
 import { sendingOptions } from "@rat-king/ratking-client/compose";
+import {
+  deskRecordNeedsEncryptReason,
+  requireDeskEncryption,
+} from "@rat-king/ratking-client/desk-encrypt";
 import { hostReaderRunning } from "@rat-king/ratking-client/host-reader";
 import {
   outboxStatusLine,
@@ -182,6 +186,7 @@ const prepareRecord = Effect.fn("RatkingCli.prepareRecord")(
 
 interface SendInput {
   readonly body: Option.Option<string>;
+  readonly encrypt: boolean;
   readonly record: Option.Option<string>;
   readonly type: Option.Option<string>;
   readonly to: string;
@@ -201,10 +206,19 @@ const preflightSend = Effect.fn("RatkingCli.preflightSend")(
     }
 
     if (Option.isSome(args.record) && Option.isSome(args.type)) {
-      return {
-        kind: "record" as const,
-        value: yield* prepareRecord(args.record.value, args.type.value),
-      };
+      const recordFile = args.record.value;
+      const value = yield* prepareRecord(recordFile, args.type.value);
+
+      yield* requireDeskEncryption(value.$type, args.encrypt).pipe(
+        Effect.mapError((error) =>
+          usage(
+            deskRecordNeedsEncryptReason(error),
+            `ratking send --to ${args.to.trim()} --record ${recordFile} --type ${value.$type} --encrypt`
+          )
+        )
+      );
+
+      return { kind: "record" as const, value };
     }
 
     return {
