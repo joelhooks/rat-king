@@ -747,7 +747,7 @@ it.effect.prop(
             check: (model: Readonly<{ phase: number }>) =>
               model.phase === phase,
             run: (model: { phase: number }) =>
-              advance(millis, Effect.yieldNow).pipe(
+              advance(millis).pipe(
                 Effect.andThen(invariant),
                 Effect.tap(() =>
                   Effect.sync(() => {

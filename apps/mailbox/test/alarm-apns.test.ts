@@ -3,7 +3,7 @@ import type { Http2ServerRequest, Http2ServerResponse } from "node:http2";
 
 import { it } from "@effect/vitest";
 import * as Push from "@rat-king/lexicon/device.pendingPush";
-import { Effect, Fiber, Schema } from "effect";
+import { Deferred, Effect, Fiber, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import { expect, vi } from "vitest";
 
@@ -385,9 +385,12 @@ it.effect("a stream closed cleanly before any response reports closed", () =>
 
 it.effect("a push with no answer in five seconds reports timeout", () =>
   Effect.gen(function* silent() {
+    const received = yield* Deferred.make<boolean>();
+
     const { port } = yield* server({
       current: (request) => {
         request.resume();
+        Deferred.doneUnsafe(received, Effect.succeed(true));
       },
     });
 
@@ -397,6 +400,7 @@ it.effect("a push with no answer in five seconds reports timeout", () =>
       startImmediately: true,
     });
 
+    yield* Deferred.await(received);
     yield* TestClock.adjust("5 seconds");
 
     expect(yield* Fiber.join(fiber)).toStrictEqual({
