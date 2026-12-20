@@ -1161,7 +1161,7 @@ const parameters = Type.Object({
   note: Type.Optional(Type.String({ maxLength: 120 })),
   offset: Type.Optional(Type.Integer({ minimum: 0 })),
   op: Type.Optional(
-    Type.Union(["add", "remove", "list"].map((op) => Type.Literal(op)))
+    Type.Union(["add", "remove", "list", "test"].map((op) => Type.Literal(op)))
   ),
   openProjectPaneIfMissing: Type.Optional(
     Type.Boolean({ description: "Not available on Rat King." })

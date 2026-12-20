@@ -1,3 +1,5 @@
+import type * as Prefs from "@rat-king/lexicon/attention.prefs";
+import { recordType } from "@rat-king/mailbox-client";
 import * as Deadline from "@rat-king/mailbox-client/deadline";
 import {
   invalidRecordText,
@@ -5,6 +7,13 @@ import {
   validateRecord,
 } from "@rat-king/ratking-client/agentgraph";
 import { askAge } from "@rat-king/ratking-client/asks";
+import { filterTrace, Verdicts } from "@rat-king/ratking-client/attend";
+import type {
+  Arrival,
+  FilterTrace,
+  RuleTrace,
+  Verdict,
+} from "@rat-king/ratking-client/attend";
 import {
   decimalPreferences,
   FilterInput,
@@ -127,7 +136,9 @@ export const ToolParams = Schema.Struct({
   offset: Schema.optionalKey(
     Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))
   ),
-  op: Schema.optionalKey(FilterInput.fields.op),
+  op: Schema.optionalKey(
+    Schema.Literals([...FilterInput.fields.op.literals, "test"])
+  ),
   openProjectPaneIfMissing: Schema.optionalKey(Schema.Boolean),
   prefs: Schema.optionalKey(Schema.Json),
   quiet: Schema.optionalKey(Schema.Boolean),
@@ -441,7 +452,7 @@ ${summarySubjectGuidance}
 
 thread-claim, thread-release, thread-escalate and thread-handback take to: router name and thread: conversation root or explicit key. A first reply to a forwarded thread also claims it. Release removes only your subscription; handback also wakes the router to re-dispatch. Escalate wakes the router without releasing ownership. Use message for the reason and encrypt: true for private text.
 
-filter add|remove|list changes receiver wake and display rules only; operator mail and direct asks bypass filters.
+filter add|remove|list changes receiver wake and display rules only; operator mail and direct asks bypass filters. filter test with id: a received message id is a dry run: it shows the sender name the rules compare, each rule in order with match or no match, and the verdict, and changes nothing.
 
 A name held by another reader stays send-only, without background acquisition. claim retries that name once. RATKING_NAME=off disables name claims and leases. Forks mint their own derived names; they never inherit a parent's reader.
 
@@ -585,6 +596,111 @@ const needTo = (params: ToolParamsValue) =>
         )
       )
     : Effect.succeed(params.to.trim());
+
+const verdictText = (verdict: Verdict): string =>
+  Verdicts.$match(verdict, {
+    Later: ({ window }) => `digest ${String(Math.round(window / 60_000))}m`,
+    Never: () => "hide",
+    Next: () => "quiet, next turn",
+    Now: () => "wake",
+  });
+
+const ruleState = (rule: RuleTrace, fired: boolean): string => {
+  if (!rule.matched) {
+    return rule.expired ? "no match (expired)" : "no match";
+  }
+
+  return fired ? "match" : "match (not reached)";
+};
+
+const verdictLine = (trace: FilterTrace, enabled: boolean): string => {
+  if (!enabled) {
+    return "verdict: no rule runs; attention levers are off on this Pi";
+  }
+
+  if (trace.bypass !== undefined) {
+    return `verdict: no rule runs; ${trace.bypass === "operator" ? "operator mail" : "a direct ask"} bypasses filters`;
+  }
+
+  return trace.verdict === undefined || trace.fired === undefined
+    ? "verdict: no rule fires; normal delivery decides"
+    : `verdict: ${trace.fired} fires → ${verdictText(trace.verdict)}`;
+};
+
+export const filterTestLines = (
+  id: string,
+  source: "journal" | "mailbox",
+  arrival: Arrival,
+  rules: readonly Prefs.RuleValue[] | undefined,
+  enabled: boolean,
+  now: number
+): readonly string[] => {
+  const trace = filterTrace(arrival, rules, now);
+  const first = trace.rules.findIndex((rule) => rule.matched);
+
+  return [
+    `filter test ${id} · from the ${source} · dry run, nothing changed`,
+    `sender compared: ${trace.sender ?? "none (unverified, no resolved name)"} · claimed ${arrival.from ?? "none"} · ${arrival.verified === true ? "verified" : "unverified"}`,
+    ...(trace.rules.length === 0 ? ["no rules"] : []),
+    ...trace.rules.map(
+      (rule, index) =>
+        `${String(index + 1)}. ${rule.id} · ${rule.route} · ${ruleState(rule, index === first)}`
+    ),
+    verdictLine(trace, enabled),
+  ];
+};
+
+const filterTest = Effect.fn("RatKing.filterTest")(function* filterTest(
+  id: string | undefined
+) {
+  if (id === undefined || id.trim() === "") {
+    return loud("filter test needs id: the received message id");
+  }
+
+  const inbox = yield* Effect.serviceOption(Inbox);
+
+  if (Option.isNone(inbox)) {
+    return loud("Local received mail is unavailable in this runtime");
+  }
+
+  const found = yield* inbox.value.filterArrival(id.trim());
+
+  if (Option.isNone(found)) {
+    return loud(
+      `No message ${id} found in the local journal or the mailbox. It may have expired.`
+    );
+  }
+
+  const levers = yield* inbox.value.levers;
+  const now = yield* Clock.currentTimeMillis;
+  const { received, sender, source } = found.value;
+
+  const arrival: Arrival =
+    "record" in received
+      ? {
+          from: received.from,
+          kind: "data",
+          type: received.record.$type,
+          verified: received.verified,
+        }
+      : {
+          ...received,
+          sender,
+          type:
+            received.kind === "data" ? recordType(received.body) : "message",
+        };
+
+  return ok(
+    filterTestLines(
+      id.trim(),
+      source,
+      arrival,
+      levers.prefs.rules,
+      levers.enabled,
+      now
+    ).join("\n")
+  );
+});
 
 const readMail = Effect.fn("RatKing.readMail")(function* readMail(
   id: string | undefined
@@ -777,8 +893,17 @@ export const runAction = Effect.fn("RatKing.runAction")(function* runAction(
     ),
     Match.when("filter", () =>
       Effect.gen(function* filter() {
+        if (params.op === "test") {
+          return yield* filterTest(params.id);
+        }
+
         const input = yield* Schema.decodeUnknownEffect(FilterInput)(params);
-        const rules = yield* filterRules(ratking.attention, input);
+
+        const rules = yield* filterRules(
+          { change: ratking.attention, editPrefs: ratking.editPreferences },
+          input
+        );
+
         const hits = yield* localHits;
 
         return ok(

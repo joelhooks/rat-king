@@ -3,6 +3,24 @@ import type * as Status from "@rat-king/lexicon/attention.status";
 import { Data, Match, Option } from "effect";
 
 import type { KindValue } from "../../mailbox-client/src/payload.ts";
+import { nameFor } from "./name.ts";
+import type { ReservedValue } from "./name.ts";
+
+export const senderName = (input: {
+  readonly template: string;
+  readonly reserved: ReservedValue;
+  readonly known: Option.Option<string>;
+  readonly claimed: string;
+  readonly did: string;
+  readonly verified: boolean;
+}): string =>
+  input.known.pipe(
+    Option.orElse(() => nameFor(input.template, input.reserved, input.did)),
+    Option.orElse(() =>
+      input.verified ? Option.some(input.claimed) : Option.none()
+    ),
+    Option.getOrElse(() => input.did)
+  );
 
 export interface Arrival {
   readonly routedCopy?: boolean;
@@ -143,6 +161,57 @@ export const ruleVerdict = (
       return undefined;
     }
   }
+};
+
+export interface RuleTrace {
+  readonly id: string;
+  readonly expired: boolean;
+  readonly matched: boolean;
+  readonly route: Prefs.RuleValue["route"];
+}
+
+export interface FilterTrace {
+  readonly sender: string | undefined;
+  readonly bypass: "operator" | "ask" | undefined;
+  readonly rules: readonly RuleTrace[];
+  readonly fired: string | undefined;
+  readonly verdict: Verdict | undefined;
+}
+
+const bypassOf = (arrival: Arrival): FilterTrace["bypass"] => {
+  if (isOperator(arrival)) {
+    return "operator";
+  }
+
+  return arrival.kind === "ask" && arrival.copy !== true ? "ask" : undefined;
+};
+
+export const filterTrace = (
+  arrival: Arrival,
+  rules: readonly Prefs.RuleValue[] | undefined,
+  now: number
+): FilterTrace => {
+  const traced = (rules ?? []).map((rule) => ({
+    expired: rule.until !== undefined && Date.parse(rule.until) <= now,
+    id: rule.id,
+    matched: matchesRule(arrival, rule, now),
+    route: rule.route,
+  }));
+
+  const bypass = bypassOf(arrival);
+
+  const verdict = ruleVerdict(arrival, rules, now);
+
+  return {
+    bypass,
+    fired:
+      bypass === undefined
+        ? traced.find((rule) => rule.matched)?.id
+        : undefined,
+    rules: traced,
+    sender: senderOf(arrival),
+    verdict,
+  };
 };
 
 const leverVerdict = (

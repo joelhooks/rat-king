@@ -40,6 +40,7 @@ it.effect.prop(
           }),
         attention: () => Effect.die("Unexpected attention call"),
         directory: () => unavailable,
+        editPreferences: () => Effect.die("Unexpected preferences edit"),
         flush: unavailable,
         handled: () => unavailable,
         list: unavailable,

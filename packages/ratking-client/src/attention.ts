@@ -43,6 +43,12 @@ export interface AttentionApi {
     NotDelivered | MailboxClientError | Schema.SchemaError
   >;
   readonly refresh: Effect.Effect<void, NotDelivered | MailboxClientError>;
+  readonly editPrefs: <E>(
+    edit: (current: Prefs.MainValue) => Effect.Effect<Prefs.MainValue, E>
+  ) => Effect.Effect<
+    AttentionValue,
+    E | NotDelivered | MailboxClientError | Schema.SchemaError
+  >;
 }
 
 export const decimalPreferences = (prefs: Prefs.MainValue) => {
@@ -128,6 +134,8 @@ export class FilterError extends Schema.TaggedError<FilterError>()(
 
 const filterLock = Semaphore.makeUnsafe(1);
 
+const prefsLock = Semaphore.makeUnsafe(1);
+
 export const FILTER_HIT_HISTORY = 1024;
 
 export const nextFilterHits = (
@@ -207,14 +215,11 @@ export const countFilterHit = Effect.fn("Attention.countFilterHit")(
 
 export const filterRules = Effect.fn("Attention.filterRules")(
   function* filterRules(
-    change: AttentionApi["change"],
+    attention: Pick<AttentionApi, "change" | "editPrefs">,
     input: FilterInputValue
   ) {
-    const current = yield* change({});
-    const rules = current.prefs.rules ?? [];
-
     if (input.op === "list") {
-      return rules;
+      return (yield* attention.change({})).prefs.rules ?? [];
     }
 
     if (input.op === "add" && input.rule === undefined) {
@@ -225,17 +230,19 @@ export const filterRules = Effect.fn("Attention.filterRules")(
       return yield* new FilterError({ reason: "remove requires id" });
     }
 
-    const next =
-      input.op === "remove"
-        ? rules.filter((rule) => rule.id !== input.id)
-        : [...rules.filter((rule) => rule.id !== input.rule?.id), input.rule];
+    const value = yield* attention.editPrefs((current) => {
+      const rules = current.rules ?? [];
 
-    const prefs = yield* Schema.decodeUnknownEffect(Prefs.Main)({
-      ...current.prefs,
-      rules: next,
+      const next =
+        input.op === "remove"
+          ? rules.filter((rule) => rule.id !== input.id)
+          : [...rules.filter((rule) => rule.id !== input.rule?.id), input.rule];
+
+      return Schema.decodeUnknownEffect(Prefs.Main)({
+        ...current,
+        rules: next,
+      });
     });
-
-    const value = yield* change({ prefs: decimalPreferences(prefs) });
 
     return value.prefs.rules ?? [];
   }
@@ -271,24 +278,42 @@ export const attentionReader = Effect.fn("Attention.reader")(
       yield* Ref.set(snapshot, { enabled, prefs, status });
     });
 
+    const editPrefs = <E>(
+      edit: (current: Prefs.MainValue) => Effect.Effect<Prefs.MainValue, E>
+    ) =>
+      prefsLock.withPermits(1)(
+        Effect.gen(function* lockedEdit() {
+          const port = yield* client;
+          const current = yield* port.getPreferences();
+          const prefs = yield* port.putPreferences(yield* edit(current));
+          const status = yield* port.getStatus();
+
+          yield* Ref.set(snapshot, { enabled, prefs, status });
+
+          return { prefs, status } satisfies AttentionValue;
+        })
+      );
+
     return {
       change: Effect.fn("Attention.change")(function* change(input) {
         const port = yield* client;
-        let prefs = yield* port.getPreferences();
-        let status = yield* port.getStatus();
 
-        if (input.prefs !== undefined) {
-          prefs = yield* port.putPreferences(
-            yield* Schema.decodeUnknownEffect(Prefs.Main)(
-              wirePreferences(
-                yield* Schema.decodeUnknownEffect(ToolPreferences)(
-                  input.prefs,
-                  { onExcessProperty: "error" }
+        const prefs =
+          input.prefs === undefined
+            ? yield* port.getPreferences()
+            : (yield* editPrefs(() =>
+                Schema.decodeUnknownEffect(ToolPreferences)(input.prefs, {
+                  onExcessProperty: "error",
+                }).pipe(
+                  Effect.flatMap((value) =>
+                    Schema.decodeUnknownEffect(Prefs.Main)(
+                      wirePreferences(value)
+                    )
+                  )
                 )
-              )
-            )
-          );
-        }
+              )).prefs;
+
+        let status = yield* port.getStatus();
 
         if (
           input.delegate !== undefined ||
@@ -330,6 +355,7 @@ export const attentionReader = Effect.fn("Attention.reader")(
 
         return { prefs, status };
       }),
+      editPrefs,
       levers: Ref.get(snapshot),
       refresh,
     } satisfies AttentionApi;

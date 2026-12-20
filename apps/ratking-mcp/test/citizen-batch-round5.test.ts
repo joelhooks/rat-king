@@ -53,6 +53,8 @@ const withCitizen = (options: {
           secret: "fixture-secret",
         }),
       change: unreachable,
+      editPrefs: unreachable,
+      filterArrival: unreachable,
       follow: (deliver, follow) =>
         Effect.gen(function* feed() {
           for (let j = 0; j < options.count; j += 1) {

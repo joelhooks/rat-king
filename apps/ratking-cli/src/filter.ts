@@ -24,7 +24,12 @@ const runFilter = (input: FilterRequest) =>
   Effect.gen(function* runFilterOperation() {
     const inbox = yield* Inbox;
     const decoded = yield* Schema.decodeUnknownEffect(FilterInput)(input);
-    const rules = yield* filterRules(inbox.change, decoded);
+
+    const rules = yield* filterRules(
+      { change: inbox.change, editPrefs: inbox.editPrefs },
+      decoded
+    );
+
     const hits = yield* filterHits;
 
     return { document: { hits, rules }, lines: filterLines(rules, hits) };

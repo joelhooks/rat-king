@@ -251,6 +251,7 @@ it.effect.prop(
         ask: () => unavailable,
         attention: () => unavailable,
         directory: () => unavailable,
+        editPreferences: () => unavailable,
         flush: unavailable,
         handled: () => unavailable,
         list: unavailable,

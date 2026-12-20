@@ -59,7 +59,7 @@ import { HttpClient, HttpClientError } from "effect/http";
 import type { RetryEvent } from "../../mailbox-client/src/retry-metrics.ts";
 import { AskJournal, askAge, openAsks } from "./asks.ts";
 import type { AskPorts, AsksApi, PendingAskValue } from "./asks.ts";
-import { forwardNames } from "./attend.ts";
+import { forwardNames, senderName } from "./attend.ts";
 import type { Levers } from "./attend.ts";
 import { attentionReader } from "./attention.ts";
 import type {
@@ -380,6 +380,12 @@ export interface LeaseHolder {
   readonly harness: string;
   readonly live: boolean;
   readonly session: string;
+}
+
+export interface FilterArrival {
+  readonly received: Inbound | InboundRecord;
+  readonly sender: string;
+  readonly source: "journal" | "mailbox";
 }
 
 export interface PeekOptions {
@@ -806,6 +812,7 @@ export class RatKing extends Context.Service<
   RatKing,
   {
     readonly attention: AttentionApi["change"];
+    readonly editPreferences: AttentionApi["editPrefs"];
     readonly run: (
       facts: SessionFacts,
       deliver: Deliver,
@@ -902,6 +909,9 @@ export class Inbox extends Context.Service<
     readonly change: (
       change: AttentionChange
     ) => Effect.Effect<AttentionValue, NotDelivered>;
+    readonly editPrefs: <E>(
+      edit: (current: Prefs.MainValue) => Effect.Effect<Prefs.MainValue, E>
+    ) => Effect.Effect<AttentionValue, E | NotDelivered | Schema.SchemaError>;
     readonly levers: Effect.Effect<AttentionSnapshot, NotDelivered>;
     readonly locate: (name: string) => Effect.Effect<Located, NotDelivered>;
     readonly peek: (options?: PeekOptions) => Effect.Effect<Peek, NotDelivered>;
@@ -914,6 +924,9 @@ export class Inbox extends Context.Service<
     readonly readReceived: (
       id: string
     ) => Effect.Effect<Option.Option<ReceivedMail>, NotDelivered>;
+    readonly filterArrival: (
+      id: string
+    ) => Effect.Effect<Option.Option<FilterArrival>, NotDelivered>;
     readonly sentBySelf: (id: string) => Effect.Effect<boolean, NotDelivered>;
     readonly statusOf: (
       name: string
@@ -1768,9 +1781,14 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
       if (settings.attentionLevers === true) {
         Object.assign(inbound, {
-          sender: Option.getOrElse(known, () =>
-            verified ? claimed : message.senderDid
-          ),
+          sender: senderName({
+            claimed,
+            did: message.via?.deskDid ?? message.senderDid,
+            known,
+            reserved: settings.reserved,
+            template: settings.didTemplate,
+            verified,
+          }),
         });
       }
 
@@ -5725,6 +5743,19 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         )
       );
 
+  const editPrefs = <E>(
+    edit: (current: Prefs.MainValue) => Effect.Effect<Prefs.MainValue, E>
+  ) =>
+    attention
+      .editPrefs(edit)
+      .pipe(
+        Effect.mapError((failure) =>
+          Schema.is(MailboxClientError)(failure)
+            ? unreachable(failure)
+            : failure
+        )
+      );
+
   const levers = Effect.gen(function* currentLevers() {
     yield* attention.refresh;
 
@@ -6062,6 +6093,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         Effect.mapError((error) => new IssuerError({ reason: String(error) }))
       );
     }),
+    editPreferences: (edit) => attention.editPrefs(edit).pipe(foreground),
     flush: unlessBarred.pipe(
       Effect.andThen(awaitSelf),
       Effect.flatMap(flushOutbox)
@@ -6434,6 +6466,59 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         admitted,
         attach,
         change,
+        editPrefs,
+        filterArrival: Effect.fn("RatKing.filterArrival")(
+          function* filterArrival(id) {
+            const own = yield* awaitSelf;
+
+            const journal = yield* (yield* localMail(own.name))
+              .find(id)
+              .pipe(Effect.orElseSucceed(() => Option.none<ReceivedMail>()));
+
+            const found: Option.Option<{
+              readonly received: Inbound | InboundRecord;
+              readonly source: FilterArrival["source"];
+            }> = Option.isSome(journal)
+              ? Option.some({
+                  received: journal.value.received,
+                  source: "journal",
+                })
+              : Option.map(
+                  Option.fromNullishOr(
+                    (yield* peek({ all: true })).messages.find(
+                      ({ received }) => received.id === id
+                    )
+                  ),
+                  ({ received }) => ({ received, source: "mailbox" })
+                );
+
+            if (Option.isNone(found)) {
+              return Option.none<FilterArrival>();
+            }
+
+            const { received, source } = found.value;
+
+            const did =
+              "via" in received && received.via !== undefined
+                ? received.via.deskDid
+                : received.did;
+
+            const known = yield* directory.nameOf(did);
+
+            return Option.some({
+              received,
+              sender: senderName({
+                claimed: received.from,
+                did,
+                known,
+                reserved: settings.reserved,
+                template: settings.didTemplate,
+                verified: received.verified,
+              }),
+              source,
+            });
+          }
+        ),
         follow,
         hold,
         holder,
