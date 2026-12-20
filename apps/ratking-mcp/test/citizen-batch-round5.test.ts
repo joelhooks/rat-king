@@ -55,6 +55,7 @@ const withCitizen = (options: {
       change: unreachable,
       editPrefs: unreachable,
       filterArrival: unreachable,
+      filterLevers: unreachable(),
       follow: (deliver, follow) =>
         Effect.gen(function* feed() {
           for (let j = 0; j < options.count; j += 1) {

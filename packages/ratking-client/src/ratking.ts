@@ -124,6 +124,7 @@ import type {
   LexiconRecordValue,
   PayloadValue,
 } from "./payload.ts";
+import type { PrefsEditReentered } from "./prefs-lock.ts";
 import { PRESENCE_TTL_MS, PresenceTimeout, presenceLine } from "./presence.ts";
 import type { PresenceValue } from "./presence.ts";
 import { ProcessProbe } from "./process-probe.ts";
@@ -911,8 +912,15 @@ export class Inbox extends Context.Service<
     ) => Effect.Effect<AttentionValue, NotDelivered>;
     readonly editPrefs: <E>(
       edit: (current: Prefs.MainValue) => Effect.Effect<Prefs.MainValue, E>
-    ) => Effect.Effect<AttentionValue, E | NotDelivered | Schema.SchemaError>;
+    ) => Effect.Effect<
+      AttentionValue,
+      E | NotDelivered | Schema.SchemaError | PrefsEditReentered
+    >;
     readonly levers: Effect.Effect<AttentionSnapshot, NotDelivered>;
+    readonly filterLevers: Effect.Effect<
+      { readonly enabled: boolean; readonly prefs: Prefs.MainValue },
+      NotDelivered
+    >;
     readonly locate: (name: string) => Effect.Effect<Located, NotDelivered>;
     readonly peek: (options?: PeekOptions) => Effect.Effect<Peek, NotDelivered>;
     readonly peerDocument: (
@@ -1901,6 +1909,10 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
               replyTo: inbound.replyTo,
               verified: inbound.verified,
             };
+
+            if (inbound.sender !== undefined) {
+              Object.assign(direct, { sender: inbound.sender });
+            }
 
             if (message.expiresAt !== undefined) {
               Object.assign(direct, { expiresAt: message.expiresAt });
@@ -4937,6 +4949,10 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       verified: inbound.verified,
     };
 
+    if (inbound.sender !== undefined) {
+      Object.assign(direct, { sender: inbound.sender });
+    }
+
     if (message.expiresAt !== undefined) {
       Object.assign(direct, { expiresAt: message.expiresAt });
     }
@@ -6518,6 +6534,15 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
               source,
             });
           }
+        ),
+        filterLevers: attention.fetchPrefs.pipe(
+          Effect.map((prefs) => ({
+            enabled: settings.attentionLevers === true,
+            prefs,
+          })),
+          Effect.mapError((failure) =>
+            Schema.is(NotDelivered)(failure) ? failure : unreachable(failure)
+          )
         ),
         follow,
         hold,

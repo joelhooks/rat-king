@@ -19,6 +19,7 @@ import {
   Layer,
   Option,
   Predicate,
+  Queue,
   Schema,
 } from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
@@ -68,9 +69,9 @@ it.live.prop(
 
       const sockets: EventTarget[] = [];
       const events: (typeof TaggedMessageEvent.Type)[] = [];
-      const delivered = yield* Deferred.make<Inbound>();
+      const delivered = yield* Queue.unbounded<Inbound>();
       const live = yield* Deferred.make<boolean>();
-      const prefs = { ...defaultPreferences(), rules };
+      let prefs = { ...defaultPreferences(), rules };
       let puts = 0;
 
       const socket = Layer.succeed(WebSocketPort, {
@@ -164,7 +165,10 @@ it.live.prop(
 
             case "sh.mschf.ratking.mailbox.deliver":
             case "sh.mschf.ratking.mailbox.ack": {
-              const [event] = events;
+              const event =
+                events.find((candidate) =>
+                  body.includes(candidate.receipt.message.messageId)
+                ) ?? events[0];
 
               if (event === undefined) {
                 return yield* Effect.die("No message to receipt");
@@ -207,7 +211,7 @@ it.live.prop(
           (inbound) =>
             "record" in inbound
               ? Effect.void
-              : Deferred.succeed(delivered, inbound).pipe(Effect.asVoid)
+              : Queue.offer(delivered, inbound).pipe(Effect.asVoid)
         );
         yield* Deferred.await(live).pipe(Effect.timeout("7 seconds"));
 
@@ -221,49 +225,53 @@ it.live.prop(
           serviceDid,
         });
 
-        const envelope = yield* sending.seal(
-          tester.did,
-          (id) =>
-            payloadDecodes
-              ? Schema.encodeSync(PayloadJson)({
-                  body: text,
-                  cc: [],
-                  from: "imessage/mini",
-                  kind: "message",
-                  summary: "iMessage from Joel",
-                  thread: id,
-                  to: "tester",
-                })
-              : `not a payload: ${text}`,
-          { encrypt: true }
-        );
-
-        events.push(
-          yield* Schema.decodeUnknownEffect(Schema.toType(TaggedMessageEvent))({
-            $type: "sh.mschf.ratking.defs#messageEvent",
-            envelope,
-            receipt: {
-              message: {
-                messageId: envelope.aad.messageId,
-                senderDid: bridgeDid,
-              },
-              recipientDid: tester.did,
-              seq: 1,
-              state: "accepted",
-            },
-            seq: 1,
-          })
-        );
-
-        for (const target of sockets) {
-          target.dispatchEvent(
-            new MessageEvent("message", { data: JSON.stringify({ seq: 1 }) })
+        const relay = Effect.fn("relay")(function* relay(seq: number) {
+          const envelope = yield* sending.seal(
+            tester.did,
+            (id) =>
+              payloadDecodes
+                ? Schema.encodeSync(PayloadJson)({
+                    body: text,
+                    cc: [],
+                    from: "imessage/mini",
+                    kind: "message",
+                    summary: "iMessage from Joel",
+                    thread: id,
+                    to: "tester",
+                  })
+                : `not a payload: ${text}`,
+            { encrypt: true }
           );
-        }
 
-        const inbound = yield* Deferred.await(delivered).pipe(
-          Effect.timeout("6 seconds")
-        );
+          events.push(
+            yield* Schema.decodeUnknownEffect(
+              Schema.toType(TaggedMessageEvent)
+            )({
+              $type: "sh.mschf.ratking.defs#messageEvent",
+              envelope,
+              receipt: {
+                message: {
+                  messageId: envelope.aad.messageId,
+                  senderDid: bridgeDid,
+                },
+                recipientDid: tester.did,
+                seq,
+                state: "accepted",
+              },
+              seq,
+            })
+          );
+
+          for (const target of sockets) {
+            target.dispatchEvent(
+              new MessageEvent("message", { data: JSON.stringify({ seq }) })
+            );
+          }
+
+          return yield* Queue.take(delivered).pipe(Effect.timeout("6 seconds"));
+        });
+
+        const inbound = yield* relay(1);
 
         expect(inbound.sender).toBe("imessage/mini");
 
@@ -271,6 +279,14 @@ it.live.prop(
 
         expect(trace.fired).toBe("joel-texts");
         expect(trace.verdict?._tag).toBe("Now");
+
+        prefs = {
+          ...prefs,
+          rules: [
+            { id: "server-only", match: { from: "nobody" }, route: "hide" },
+            ...rules,
+          ],
+        };
 
         const tested = yield* runAction("ratking", 1000, {
           action: "filter",
@@ -280,13 +296,20 @@ it.live.prop(
 
         expect(tested.details.error).not.toBe(true);
         expect(tested.text).toContain("sender compared: imessage/mini");
-        expect(tested.text).toContain("1. joel-texts · wake · match");
+        expect(tested.text).toContain("1. server-only · hide · no match");
+        expect(tested.text).toContain("2. joel-texts · wake · match");
         expect(tested.text).toContain(
-          "2. desk-batch · digest · match (not reached)"
+          "3. desk-batch · digest · match (not reached)"
         );
         expect(tested.text).toContain("verdict: joel-texts fires → wake");
         expect(puts).toBe(0);
         expect(yield* fs.exists(`${state}/filters/hits.json`)).toBe(false);
+
+        const next = yield* relay(2);
+
+        expect(next.levers?.prefs?.rules?.map((rule) => rule.id)).toEqual(
+          rules.map((rule) => rule.id)
+        );
       }).pipe(
         Effect.provide(
           Layer.merge(

@@ -18,6 +18,8 @@ import type { AttentionClient } from "../../mailbox-client/src/attention.ts";
 import type { MailboxClientError } from "../../mailbox-client/src/error.ts";
 import type { Levers, Verdict } from "./attend.ts";
 import { Settings } from "./config.ts";
+import { withPrefsLock } from "./prefs-lock.ts";
+import type { PrefsEditReentered } from "./prefs-lock.ts";
 import type { NotDelivered } from "./ratking.ts";
 
 export interface AttentionChange {
@@ -36,18 +38,26 @@ export interface AttentionValue {
 
 export interface AttentionApi {
   readonly levers: Effect.Effect<Levers>;
+  readonly fetchPrefs: Effect.Effect<
+    Prefs.MainValue,
+    NotDelivered | MailboxClientError
+  >;
   readonly change: (
     change: AttentionChange
   ) => Effect.Effect<
     AttentionValue,
-    NotDelivered | MailboxClientError | Schema.SchemaError
+    NotDelivered | MailboxClientError | Schema.SchemaError | PrefsEditReentered
   >;
   readonly refresh: Effect.Effect<void, NotDelivered | MailboxClientError>;
   readonly editPrefs: <E>(
     edit: (current: Prefs.MainValue) => Effect.Effect<Prefs.MainValue, E>
   ) => Effect.Effect<
     AttentionValue,
-    E | NotDelivered | MailboxClientError | Schema.SchemaError
+    | E
+    | NotDelivered
+    | MailboxClientError
+    | Schema.SchemaError
+    | PrefsEditReentered
   >;
 }
 
@@ -133,8 +143,6 @@ export class FilterError extends Schema.TaggedError<FilterError>()(
 ) {}
 
 const filterLock = Semaphore.makeUnsafe(1);
-
-const prefsLock = Semaphore.makeUnsafe(1);
 
 export const FILTER_HIT_HISTORY = 1024;
 
@@ -281,14 +289,21 @@ export const attentionReader = Effect.fn("Attention.reader")(
     const editPrefs = <E>(
       edit: (current: Prefs.MainValue) => Effect.Effect<Prefs.MainValue, E>
     ) =>
-      prefsLock.withPermits(1)(
+      withPrefsLock(
         Effect.gen(function* lockedEdit() {
           const port = yield* client;
           const current = yield* port.getPreferences();
           const prefs = yield* port.putPreferences(yield* edit(current));
+
+          yield* Ref.update(snapshot, (levers) => ({
+            ...levers,
+            enabled,
+            prefs,
+          }));
+
           const status = yield* port.getStatus();
 
-          yield* Ref.set(snapshot, { enabled, prefs, status });
+          yield* Ref.update(snapshot, (levers) => ({ ...levers, status }));
 
           return { prefs, status } satisfies AttentionValue;
         })
@@ -356,6 +371,7 @@ export const attentionReader = Effect.fn("Attention.reader")(
         return { prefs, status };
       }),
       editPrefs,
+      fetchPrefs: client.pipe(Effect.flatMap((port) => port.getPreferences())),
       levers: Ref.get(snapshot),
       refresh,
     } satisfies AttentionApi;

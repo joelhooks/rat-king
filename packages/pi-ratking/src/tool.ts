@@ -671,7 +671,7 @@ const filterTest = Effect.fn("RatKing.filterTest")(function* filterTest(
     );
   }
 
-  const levers = yield* inbox.value.levers;
+  const levers = yield* inbox.value.filterLevers;
   const now = yield* Clock.currentTimeMillis;
   const { received, sender, source } = found.value;
 
@@ -680,6 +680,7 @@ const filterTest = Effect.fn("RatKing.filterTest")(function* filterTest(
       ? {
           from: received.from,
           kind: "data",
+          sender,
           type: received.record.$type,
           verified: received.verified,
         }
