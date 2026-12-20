@@ -11,9 +11,14 @@ export const deskRecordNeedsEncryptReason = (error: DeskRecordNeedsEncrypt) =>
 export const deskRecordNeedsEncryptText = (error: DeskRecordNeedsEncrypt) =>
   `NOT SENT: DeskRecordNeedsEncrypt. ${deskRecordNeedsEncryptReason(error)}`;
 
+const deskPrefix = "sh.mschf.ratking.desk.";
+
+export const deskRecordSummary = (type: string) =>
+  `desk ${type.slice(deskPrefix.length)}`;
+
 export const requireDeskEncryption = Effect.fn("RatKing.requireDeskEncryption")(
   function* requireDeskEncryption(type: string, encrypt: boolean | undefined) {
-    if (type.startsWith("sh.mschf.ratking.desk.") && encrypt !== true) {
+    if (type.startsWith(deskPrefix) && encrypt !== true) {
       return yield* new DeskRecordNeedsEncrypt({ type });
     }
 

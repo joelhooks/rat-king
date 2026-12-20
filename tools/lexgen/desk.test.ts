@@ -24,6 +24,7 @@ const validators = new Lexicons(
 
 for (const [name, codec] of [
   ["item", Item.Main],
+  ["answer", Answer.Main],
   ["update", Update.Main],
 ] as const) {
   it(`desk ${name} shared fixture round-trips through both codecs`, () => {
@@ -231,20 +232,74 @@ it.prop(
   }
 );
 
+const WellFormed = Schema.String.check(
+  Schema.makeFilter(
+    (text) => new TextDecoder().decode(new TextEncoder().encode(text)) === text
+  )
+);
+
 it.effect.prop(
-  "specificsHash is SHA-256 of the UTF-8 specifics and the answer codec accepts it",
-  [Arbitrary.schema(Schema.String)],
+  "specificsHash is SHA-256 of the NFC UTF-8 specifics and the answer codec accepts it",
+  [Arbitrary.schema(WellFormed)],
   ([specifics]) =>
     Effect.gen(function* hashes() {
       const specificsHash = yield* DeskGuard.specificsHash(specifics);
 
       expect(specificsHash).toBe(
-        createHash("sha256").update(specifics, "utf-8").digest("hex")
+        createHash("sha256")
+          .update(specifics.normalize("NFC"), "utf-8")
+          .digest("hex")
       );
 
       const raw = { ...answer, specificsHash };
       const decoded = yield* Schema.decodeUnknownEffect(Answer.Main)(raw);
 
       expect(yield* Schema.encodeEffect(Answer.Main)(decoded)).toEqual(raw);
+    })
+);
+
+const Composable = Schema.Array(
+  Schema.Union([
+    WellFormed,
+    Schema.Literals([
+      "\u00E9",
+      "e\u0301",
+      "\u00C5",
+      "A\u030A",
+      "\u1E69",
+      "s\u0323\u0307",
+    ]),
+  ])
+);
+
+it.effect.prop(
+  "canonically equal NFC and NFD spellings of specifics hash the same",
+  [Arbitrary.schema(Composable)],
+  ([pieces]) =>
+    Effect.gen(function* canonical() {
+      const text = pieces.join("");
+
+      expect(yield* DeskGuard.specificsHash(text.normalize("NFD"))).toBe(
+        yield* DeskGuard.specificsHash(text.normalize("NFC"))
+      );
+    })
+);
+
+it.effect.prop(
+  "specifics with a lone UTF-16 surrogate are refused before hashing",
+  [
+    Arbitrary.schema(WellFormed),
+    Arbitrary.schema(
+      Schema.Int.check(Schema.isBetween({ maximum: 0xdf_ff, minimum: 0xd8_00 }))
+    ),
+    Arbitrary.schema(WellFormed),
+  ],
+  ([before, unit, after]) =>
+    Effect.gen(function* lone() {
+      const error = yield* DeskGuard.specificsHash(
+        before + String.fromCodePoint(unit) + after
+      ).pipe(Effect.flip);
+
+      expect(error._tag).toBe("SpecificsIllFormed");
     })
 );

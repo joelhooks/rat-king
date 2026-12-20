@@ -11,6 +11,8 @@ import * as RuleGardenFinding from "@rat-king/lexicon/rulegarden.finding";
 import { Turn } from "@rat-king/lexicon/turns";
 import { Effect, Option, Result, Schema } from "effect";
 
+import { deskRecordSummary } from "./desk-encrypt.ts";
+
 export const AgentGraphRecord = Schema.Union([
   CheckIn.Main,
   Plan.Main,
@@ -157,16 +159,10 @@ export const recordSummary = (record: AgentGraphRecordValue) => {
       return `event ${record.kind} ${record.findingId.slice(0, 8)}`;
     }
 
-    case "sh.mschf.ratking.desk.item": {
-      return "desk item";
-    }
-
-    case "sh.mschf.ratking.desk.answer": {
-      return "desk answer";
-    }
-
+    case "sh.mschf.ratking.desk.item":
+    case "sh.mschf.ratking.desk.answer":
     case "sh.mschf.ratking.desk.update": {
-      return "desk update";
+      return deskRecordSummary(record.$type);
     }
 
     case "sh.mschf.agentgraph.outcome": {

@@ -15,7 +15,7 @@ export const Main = Schema.StructWithRest(
     specificsHash: Schema.optionalKey(
       Runtime.lexString({
         description:
-          "Lowercase hex SHA-256 of the UTF-8 bytes of the answered item's guard.specifics.",
+          "Lowercase hex SHA-256 of the UTF-8 bytes of the answered item's guard.specifics after NFC normalisation. Specifics with a lone UTF-16 surrogate have no hash.",
         type: "string",
       }).check(Schema.isPattern(/^[0-9a-f]{64}$/u))
     ),
