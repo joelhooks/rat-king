@@ -278,7 +278,10 @@ export const nestStack = (
         memoryMax: nodeMemoryMax,
         prepared: staged,
         purgeOnDelete: !recoverState,
-        tuning: { CELLD_LTX_LOCAL_L0_KEEP: "32" },
+        tuning: {
+          CELLD_LTX_LOCAL_L0_KEEP: "32",
+          CELLD_LTX_PAGED_HANDOFF_SNAPSHOT: "1",
+        },
         workerIPv4,
       });
 
