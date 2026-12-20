@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import type { StatementSync } from "node:sqlite";
 
 import { Effect, Schema } from "effect";
 
@@ -57,6 +58,12 @@ export interface MailRow {
   readonly replyAll: readonly string[];
 }
 
+const decodeDisposition = Schema.decodeUnknownSync(
+  Schema.Struct({
+    disposition: Schema.Literals(["accepted", "dismissed", "quarantined"]),
+  })
+);
+
 const upsertMail = `INSERT INTO t3_mail (name, mail_id, seq, seen_at, sender, role, quiet, verdict, reason,
   digest_due_at, summary, kind, ask_expires_at, reply_all)
   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -65,25 +72,39 @@ const upsertMail = `INSERT INTO t3_mail (name, mail_id, seq, seen_at, sender, ro
   WHERE t3_mail.run_id IS NULL`;
 
 export const journal = (db: DatabaseSync) => {
+  const statements = new Map<string, StatementSync>();
+
+  const prepare = (sql: string) => {
+    const cached = statements.get(sql);
+
+    if (cached !== undefined) {
+      return cached;
+    }
+
+    const fresh = db.prepare(sql);
+
+    statements.set(sql, fresh);
+
+    return fresh;
+  };
+
   const writeMail = (name: string, row: MailRow, now: number) =>
-    db
-      .prepare(upsertMail)
-      .run(
-        name,
-        row.mailId,
-        row.seq,
-        now,
-        row.sender,
-        row.role,
-        row.quiet ? 1 : 0,
-        row.verdict,
-        row.reason,
-        row.window === undefined ? null : now + row.window,
-        row.summary,
-        row.kind,
-        row.askExpiresAt ?? null,
-        JSON.stringify(row.replyAll)
-      );
+    prepare(upsertMail).run(
+      name,
+      row.mailId,
+      row.seq,
+      now,
+      row.sender,
+      row.role,
+      row.quiet ? 1 : 0,
+      row.verdict,
+      row.reason,
+      row.window === undefined ? null : now + row.window,
+      row.summary,
+      row.kind,
+      row.askExpiresAt ?? null,
+      JSON.stringify(row.replyAll)
+    );
 
   const transaction = <A>(run: () => A) => {
     db.exec("BEGIN IMMEDIATE");
@@ -149,23 +170,21 @@ export const journal = (db: DatabaseSync) => {
         db.exec("BEGIN IMMEDIATE");
 
         try {
-          const streak = db
-            .prepare(
-              `INSERT INTO t3_backoff_streak VALUES (?, 1) ON CONFLICT(name) DO UPDATE SET count = count + 1 RETURNING count`
-            )
-            .get(name);
+          const streak = prepare(
+            `INSERT INTO t3_backoff_streak VALUES (?, 1) ON CONFLICT(name) DO UPDATE SET count = count + 1 RETURNING count`
+          ).get(name);
 
           const count = Integer("count")(streak).count ?? 1;
 
-          db.prepare("INSERT INTO t3_backoffs VALUES (?, ?, ?)").run(
+          prepare("INSERT INTO t3_backoffs VALUES (?, ?, ?)").run(
             name,
             now,
             now + Math.min(900_000, 15_000 * 2 ** (count - 1))
           );
-          db.prepare(
+          prepare(
             "DELETE FROM deliveries WHERE name = ? AND settle = ? AND receipt IS NULL"
           ).run(name, settle);
-          db.prepare("DELETE FROM t3_backoffs WHERE attempted <= ?").run(
+          prepare("DELETE FROM t3_backoffs WHERE attempted <= ?").run(
             now - 3_600_000
           );
           db.exec("COMMIT");
@@ -186,35 +205,33 @@ export const journal = (db: DatabaseSync) => {
       local(
         "Could not write T3 attempt",
         () =>
-          db
-            .prepare(
-              "INSERT OR IGNORE INTO deliveries VALUES (?, ?, ?, ?, ?, NULL)"
-            )
-            .run(
-              name,
-              checks.settledRun,
-              checks.checkedAt,
-              JSON.stringify(ids),
-              JSON.stringify({ ...checks, marker })
-            ).changes === 1
+          prepare(
+            "INSERT OR IGNORE INTO deliveries VALUES (?, ?, ?, ?, ?, NULL)"
+          ).run(
+            name,
+            checks.settledRun,
+            checks.checkedAt,
+            JSON.stringify(ids),
+            JSON.stringify({ ...checks, marker })
+          ).changes === 1
       ),
     checkpoint: (name: string, seq: number) =>
       local("Could not persist T3 reader cursor", () => {
-        db.prepare(
+        prepare(
           "INSERT INTO t3_cursor VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET seq = MAX(seq, excluded.seq)"
         ).run(name, seq);
       }),
     clear: (name: string, settle: string) =>
       local("Could not clear reviewed T3 attempt", () => {
-        db.prepare(
+        prepare(
           "DELETE FROM deliveries WHERE name = ? AND settle = ? AND receipt IS NULL"
         ).run(name, settle);
       }),
     cursor: (name: string) =>
       local("Could not read T3 reader cursor", () => {
-        const row = db
-          .prepare("SELECT seq FROM t3_cursor WHERE name = ?")
-          .get(name);
+        const row = prepare("SELECT seq FROM t3_cursor WHERE name = ?").get(
+          name
+        );
 
         return row === undefined ? 0 : (Integer("seq")(row).seq ?? 0);
       }),
@@ -222,7 +239,7 @@ export const journal = (db: DatabaseSync) => {
       local("Could not record dismissed T3 mail", () => {
         transaction(() => {
           writeMail(name, row, now);
-          db.prepare(
+          prepare(
             "INSERT OR IGNORE INTO t3_seen VALUES (?, ?, 'dismissed')"
           ).run(name, row.mailId);
         });
@@ -241,7 +258,7 @@ export const journal = (db: DatabaseSync) => {
     ) =>
       local("Could not persist T3 acceptance", () => {
         transaction(() => {
-          db.prepare(
+          prepare(
             `UPDATE t3_mail SET run_id = ?, message_id = ?, accepted_at = ?
             WHERE name = ? AND run_id IS NULL AND mail_id IN (SELECT value FROM json_each(
               (SELECT ids FROM deliveries WHERE name = ? AND settle = ? AND receipt IS NULL)))`
@@ -253,7 +270,7 @@ export const journal = (db: DatabaseSync) => {
             name,
             settle
           );
-          db.prepare(
+          prepare(
             "UPDATE deliveries SET receipt = ? WHERE name = ? AND settle = ? AND receipt IS NULL"
           ).run(JSON.stringify(receipt), name, settle);
         });
@@ -262,19 +279,17 @@ export const journal = (db: DatabaseSync) => {
     mail: (name: string) =>
       local("Could not read T3 mail journal", () =>
         Schema.decodeUnknownSync(Schema.Array(StoredMail))(
-          db
-            .prepare(
-              `SELECT mail_id AS mailId, seq, seen_at AS seenAt, sender, role, quiet, verdict, reason,
+          prepare(
+            `SELECT mail_id AS mailId, seq, seen_at AS seenAt, sender, role, quiet, verdict, reason,
               digest_due_at AS dueAt, summary, kind, ask_expires_at AS askExpiresAt, reply_all AS replyAll,
               run_id AS runId, message_id AS messageId, accepted_at AS acceptedAt
               FROM t3_mail WHERE name = ? ORDER BY seen_at, seq, rowid`
-            )
-            .all(name)
+          ).all(name)
         )
       ),
     noted: (name: string, key: string) =>
       local("Could not write T3 alarm journal", () => {
-        db.prepare("INSERT OR IGNORE INTO t3_notices VALUES (?, ?)").run(
+        prepare("INSERT OR IGNORE INTO t3_notices VALUES (?, ?)").run(
           name,
           key
         );
@@ -283,20 +298,19 @@ export const journal = (db: DatabaseSync) => {
       local(
         "Could not read T3 alarm journal",
         () =>
-          db
-            .prepare("SELECT 1 FROM t3_notices WHERE name = ? AND notice = ?")
-            .get(name, key) !== undefined
+          prepare("SELECT 1 FROM t3_notices WHERE name = ? AND notice = ?").get(
+            name,
+            key
+          ) !== undefined
       ),
     observe: (name: string, row: MailRow, now: number) =>
       local("Could not record held T3 mail", () => {
         writeMail(name, row, now);
 
         const observed = Schema.decodeUnknownSync(Observed)(
-          db
-            .prepare(
-              "SELECT seen_at AS seenAt, digest_due_at AS dueAt FROM t3_mail WHERE name = ? AND mail_id = ?"
-            )
-            .get(name, row.mailId)
+          prepare(
+            "SELECT seen_at AS seenAt, digest_due_at AS dueAt FROM t3_mail WHERE name = ? AND mail_id = ?"
+          ).get(name, row.mailId)
         );
 
         return observed.dueAt === null
@@ -305,48 +319,37 @@ export const journal = (db: DatabaseSync) => {
       }),
     quarantine: (name: string, id: string) =>
       local("Could not quarantine unverified T3 mail", () => {
-        db.prepare(
+        prepare(
           "INSERT OR IGNORE INTO t3_seen VALUES (?, ?, 'quarantined')"
         ).run(name, id);
       }),
     seen: (name: string, id: string) =>
       local("Could not read T3 mail disposition", () => {
-        const row = db
-          .prepare("SELECT disposition FROM t3_seen WHERE name = ? AND id = ?")
-          .get(name, id);
+        const row = prepare(
+          "SELECT disposition FROM t3_seen WHERE name = ? AND id = ?"
+        ).get(name, id);
 
-        return row === undefined
-          ? null
-          : Schema.decodeUnknownSync(
-              Schema.Struct({
-                disposition: Schema.Literals([
-                  "accepted",
-                  "dismissed",
-                  "quarantined",
-                ]),
-              })
-            )(row).disposition;
+        return row === undefined ? null : decodeDisposition(row).disposition;
       }),
     state: (name: string, now: number) =>
       local("Could not read T3 delivery journal", () => {
         const uncertain =
-          db
-            .prepare(
-              "SELECT 1 FROM deliveries WHERE name = ? AND receipt IS NULL LIMIT 1"
-            )
-            .get(name) !== undefined;
+          prepare(
+            "SELECT 1 FROM deliveries WHERE name = ? AND receipt IS NULL LIMIT 1"
+          ).get(name) !== undefined;
 
-        const recent = db
-          .prepare(`SELECT
+        const recent = prepare(`SELECT
         (SELECT COUNT(*) FROM deliveries WHERE name = ? AND attempted > ?) +
-        (SELECT COUNT(*) FROM t3_backoffs WHERE name = ? AND attempted > ?) AS count`)
-          .get(name, now - 3_600_000, name, now - 3_600_000);
+        (SELECT COUNT(*) FROM t3_backoffs WHERE name = ? AND attempted > ?) AS count`).get(
+          name,
+          now - 3_600_000,
+          name,
+          now - 3_600_000
+        );
 
-        const deadline = db
-          .prepare(
-            "SELECT COALESCE(MAX(until_ms), 0) AS deadline FROM t3_backoffs WHERE name = ?"
-          )
-          .get(name);
+        const deadline = prepare(
+          "SELECT COALESCE(MAX(until_ms), 0) AS deadline FROM t3_backoffs WHERE name = ?"
+        ).get(name);
 
         return {
           deadline: Integer("deadline")(deadline).deadline ?? 0,
@@ -356,11 +359,9 @@ export const journal = (db: DatabaseSync) => {
       }),
     uncertain: (name: string) =>
       local("Could not read unresolved T3 attempt", () => {
-        const row = db
-          .prepare(
-            "SELECT settle, json_extract(checks, '$.marker') AS marker FROM deliveries WHERE name = ? AND receipt IS NULL LIMIT 1"
-          )
-          .get(name);
+        const row = prepare(
+          "SELECT settle, json_extract(checks, '$.marker') AS marker FROM deliveries WHERE name = ? AND receipt IS NULL LIMIT 1"
+        ).get(name);
 
         return row === undefined
           ? null
