@@ -1,6 +1,8 @@
 import type { InvalidRecord } from "@rat-king/ratking-client/agentgraph";
 import { ccRefusalFields } from "@rat-king/ratking-client/cc-lint";
 import type { NotConfigured } from "@rat-king/ratking-client/config";
+import { deskRecordNeedsEncryptReason } from "@rat-king/ratking-client/desk-encrypt";
+import type { DeskRecordNeedsEncrypt } from "@rat-king/ratking-client/desk-encrypt";
 import type { QuietAsk } from "@rat-king/ratking-client/errors";
 import { literalPrompt } from "@rat-king/ratking-client/prompt";
 import type { PromptInput } from "@rat-king/ratking-client/prompt";
@@ -25,6 +27,7 @@ export class Usage extends Schema.TaggedError<Usage>()("Usage", {
 
 export type Fault =
   | AskFailed
+  | DeskRecordNeedsEncrypt
   | InvalidRecord
   | LeaseHeld
   | NotConfigured
@@ -259,6 +262,13 @@ const promptOf = (fault: Fault, ground: Ground): PromptInput =>
       fix: "write that file with endpoint, serviceDid and didTemplate, then rerun the same command",
       tag: "NotConfigured",
       why: failure.reason,
+    })),
+    Match.tag("DeskRecordNeedsEncrypt", (failure) => ({
+      accepted: "a desk record sent with --encrypt",
+      debug: `ratking send${asFlag(ground)} --help`,
+      fix: `ratking send${asFlag(ground)} --to ${ground.to ?? "<name>"} --record <file.json> --type ${failure.type} --encrypt`,
+      tag: "DeskRecordNeedsEncrypt",
+      why: deskRecordNeedsEncryptReason(failure),
     })),
     Match.tag("InvalidRecord", (failure) => ({
       accepted:

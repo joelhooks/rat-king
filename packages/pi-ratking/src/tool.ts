@@ -16,6 +16,10 @@ import { sendingOptions } from "@rat-king/ratking-client/compose";
 import type { NotConfigured } from "@rat-king/ratking-client/config";
 import { recipientLines } from "@rat-king/ratking-client/delivery";
 import type { RecipientLevelValue } from "@rat-king/ratking-client/delivery";
+import {
+  deskRecordNeedsEncryptText,
+  requireDeskEncryption,
+} from "@rat-king/ratking-client/desk-encrypt";
 import { listView, rolesView } from "@rat-king/ratking-client/directory-view";
 import type { QuietAsk } from "@rat-king/ratking-client/errors";
 import { IssuerError } from "@rat-king/ratking-client/issuer";
@@ -979,6 +983,10 @@ export const runAction = Effect.fn("RatKing.runAction")(function* runAction(
       Effect.gen(function* record() {
         const value = yield* validateRecord(params.type, params.record).pipe(
           Effect.mapError((error) => loud(invalidRecordText(error)))
+        );
+
+        yield* requireDeskEncryption(value.$type, encryption.encrypt).pipe(
+          Effect.mapError((error) => loud(deskRecordNeedsEncryptText(error)))
         );
 
         const to = yield* needTo(params);

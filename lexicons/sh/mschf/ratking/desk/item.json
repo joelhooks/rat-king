@@ -68,6 +68,55 @@
           },
           "supersedes": {
             "type": "string"
+          },
+          "asker": {
+            "type": "ref",
+            "ref": "#asker"
+          },
+          "dueBy": {
+            "type": "string",
+            "format": "datetime"
+          },
+          "urgency": {
+            "type": "string",
+            "enum": [
+              "now",
+              "today",
+              "later"
+            ]
+          },
+          "default": {
+            "type": "string",
+            "description": "Key of the option taken when the item lapses unanswered. Absent means later: defer, never act. A choice's suggest is a label only and never becomes a default."
+          },
+          "guard": {
+            "type": "ref",
+            "ref": "#guard"
+          },
+          "audience": {
+            "type": "string",
+            "enum": [
+              "joel-only",
+              "family-ok"
+            ],
+            "description": "Who may see the item. Absent means joel-only."
+          },
+          "stakes": {
+            "type": "string",
+            "description": "One line: the cost of getting it wrong.",
+            "x-pattern": "^[^\\r\\n]*$"
+          },
+          "reversible": {
+            "type": "ref",
+            "ref": "#reversible"
+          },
+          "assumes": {
+            "type": "array",
+            "maxLength": 8,
+            "description": "Assumptions the item rests on.",
+            "items": {
+              "type": "string"
+            }
           }
         }
       }
@@ -159,6 +208,59 @@
             "type": "ref",
             "ref": "#row"
           }
+        }
+      }
+    },
+    "asker": {
+      "type": "object",
+      "description": "The Rat King ask an answer must reply to.",
+      "required": [
+        "name",
+        "messageId"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "messageId": {
+          "type": "string"
+        }
+      }
+    },
+    "guard": {
+      "type": "object",
+      "description": "A view must show specifics verbatim before a short answer can resolve the item. For outward it is the full message text, sign-off included.",
+      "required": [
+        "class",
+        "specifics"
+      ],
+      "properties": {
+        "class": {
+          "type": "string",
+          "enum": [
+            "money",
+            "signature",
+            "outward"
+          ]
+        },
+        "specifics": {
+          "type": "string"
+        }
+      }
+    },
+    "reversible": {
+      "type": "object",
+      "description": "value false makes a view show a can't-be-undone badge.",
+      "required": [
+        "value",
+        "why"
+      ],
+      "properties": {
+        "value": {
+          "type": "boolean"
+        },
+        "why": {
+          "type": "string"
         }
       }
     }
