@@ -35,6 +35,15 @@
           },
           "note": {
             "type": "string"
+          },
+          "specificsHash": {
+            "type": "string",
+            "description": "Lowercase hex SHA-256 of the UTF-8 bytes of the answered item's guard.specifics.",
+            "x-pattern": "^[0-9a-f]{64}$"
+          },
+          "text": {
+            "type": "string",
+            "description": "The answer as agent-readable text: per item a '### Q1. <title>' heading, then one of 'Answer: <label>' (suffixed ' (your recommendation)' when it matches suggest), 'Other: <text>', 'Skipped' or 'Note: <text>'. values stays the source of truth."
           }
         }
       }

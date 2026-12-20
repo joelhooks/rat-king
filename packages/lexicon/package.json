@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     ".": "./src/mailbox-client.ts",
+    "./desk-guard": "./desk-guard.ts",
     "./env-report": "./env-report.ts",
     "./passes": "./passes.ts",
     "./pass-request": "./pass-request.ts",

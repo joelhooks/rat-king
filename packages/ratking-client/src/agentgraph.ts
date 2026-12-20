@@ -3,6 +3,9 @@ import * as Friction from "@rat-king/lexicon/agentgraph.friction";
 import * as Outcome from "@rat-king/lexicon/agentgraph.outcome";
 import * as Plan from "@rat-king/lexicon/agentgraph.plan";
 import * as Wake from "@rat-king/lexicon/agentgraph.wake";
+import * as DeskAnswer from "@rat-king/lexicon/desk.answer";
+import * as DeskItem from "@rat-king/lexicon/desk.item";
+import * as DeskUpdate from "@rat-king/lexicon/desk.update";
 import * as RuleGardenEvent from "@rat-king/lexicon/rulegarden.event";
 import * as RuleGardenFinding from "@rat-king/lexicon/rulegarden.finding";
 import { Turn } from "@rat-king/lexicon/turns";
@@ -16,6 +19,9 @@ export const AgentGraphRecord = Schema.Union([
 
 const OutboundRecord = Schema.Union([
   AgentGraphRecord,
+  DeskAnswer.Main,
+  DeskItem.Main,
+  DeskUpdate.Main,
   Friction.Main,
   RuleGardenEvent.Main,
   RuleGardenFinding.Main,
@@ -39,6 +45,9 @@ const allowedKeys = new Map([
   ["sh.mschf.agentgraph.turn", Object.keys(Turn.schema.fields)],
   ["sh.mschf.agentgraph.friction", Object.keys(Friction.Main.schema.fields)],
   ["sh.mschf.agentgraph.wake", Object.keys(Wake.Main.schema.fields)],
+  ["sh.mschf.ratking.desk.item", Object.keys(DeskItem.Main.schema.fields)],
+  ["sh.mschf.ratking.desk.answer", Object.keys(DeskAnswer.Main.schema.fields)],
+  ["sh.mschf.ratking.desk.update", Object.keys(DeskUpdate.Main.schema.fields)],
   [
     "sh.mschf.rulegarden.finding",
     Object.keys(RuleGardenFinding.Main.schema.fields),
@@ -146,6 +155,21 @@ export const recordSummary = (record: AgentGraphRecordValue) => {
 
     case "sh.mschf.rulegarden.event": {
       return `event ${record.kind} ${record.findingId.slice(0, 8)}`;
+    }
+
+    case "sh.mschf.ratking.desk.item": {
+      return `desk ${record.kind}: ${record.title}`.slice(0, 280);
+    }
+
+    case "sh.mschf.ratking.desk.answer": {
+      return `desk answer: ${record.project} ${record.itemId}`.slice(0, 280);
+    }
+
+    case "sh.mschf.ratking.desk.update": {
+      return `desk ${record.state}: ${record.project} ${record.itemId}`.slice(
+        0,
+        280
+      );
     }
 
     case "sh.mschf.agentgraph.outcome": {

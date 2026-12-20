@@ -7,6 +7,8 @@ export declare const Main: Schema.StructWithRest<Schema.Struct<{
     readonly note: Schema.optionalKey<Schema.String>;
     readonly project: Schema.String;
     readonly rows: Schema.optionalKey<Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>>;
+    readonly specificsHash: Schema.optionalKey<Schema.String>;
+    readonly text: Schema.optionalKey<Schema.String>;
     readonly values: Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>;
 }>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>;
 export type MainValue = typeof Main.Type;
