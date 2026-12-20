@@ -3682,16 +3682,16 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           const outcome = yield* attempt(1);
 
           if (Option.isSome(parked)) {
-            inFlight.delete(parked.value.file);
-
             if (SendOutcomes.$is("Uncertain")(outcome)) {
               yield* parkEntry(parked.value, outcome.error.reason);
               stalled = Option.some(outcome.error.reason);
               queued.push(parked.value);
+              inFlight.delete(parked.value.file);
 
               return Option.none<SendOutcome>();
             }
 
+            inFlight.delete(parked.value.file);
             yield* settleEntry(parked.value);
           }
 
