@@ -27,13 +27,17 @@ export const recordRuleVerdict = (
     return undefined;
   }
 
+  const arrival = {
+    from: inbound.from,
+    kind: "data" as const,
+    type: inbound.record.$type,
+    verified: inbound.verified,
+  };
+
   return ruleVerdict(
-    {
-      from: inbound.from,
-      kind: "data",
-      type: inbound.record.$type,
-      verified: inbound.verified,
-    },
+    inbound.sender === undefined
+      ? arrival
+      : { ...arrival, sender: inbound.sender },
     levers.value.prefs?.rules,
     now
   );

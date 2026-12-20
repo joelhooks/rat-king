@@ -35,6 +35,7 @@ export interface InboundRecord {
   readonly from: string;
   readonly verified: boolean;
   readonly record: LexiconRecordValue;
+  readonly sender?: string;
   readonly reply?: ReplyRefValue;
   readonly replyTo: Option.Option<string>;
   readonly thread?: string;

@@ -52,7 +52,10 @@ it.effect.prop(
           state,
           HttpClient.make(() => Effect.die("Unexpected HTTP"))
         ),
-        Layer.mock(RatKing, { attention: reader.change })
+        Layer.mock(RatKing, {
+          attention: reader.change,
+          editPreferences: reader.editPrefs,
+        })
       );
 
       const rule = {
