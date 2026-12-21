@@ -109,7 +109,9 @@ Run `pnpm test packages/remembers-host/test/removal.test.ts` for the local L6 ex
 3. Disconnect the launch service, worker triggers, queue, subscription, timer, routes and bindings. In the host composition omit `RemembersHost`, its worker build, executable entries and the `@rat-king/remembers-host` dependency. There is no replacement scheduler. The instance operator retains the directory, configuration and worker state. Recall reopens the same control and project databases read-only. Recovery owns the notice ledger and report handoffs. Speaks retains its receipts.
 4. Typecheck and bundle the retained consumer outside the workspace. A fresh process must return the same recall hit and receipt and expose no host actions or resources. A stale job, obsolete route, subscription and two days of clock advancement must cause zero model calls, polls, wakes or sends. Reattaching the original provision must not send another notice.
 
-This is not a live shutdown procedure. Removing a declaration alone does not stop a retained launch service or worker. The experiment neither authorizes nor verifies resource destruction.
+The cold build proves that recall compiles and runs without the host. It rejects writes on both databases and reads the report and alarm sequences from the synthetic recipient. The removal gate, resource registrations, late alarm and effect counters belong to the fixture. They do not prove the production service refuses unsafe removal or stops sending.
+
+No real unit, trigger or Durable Object binding was disconnected. Removing a declaration alone does not stop a retained launch service or worker. The experiment neither authorizes nor verifies resource destruction.
 
 ## Qualification and rollout
 

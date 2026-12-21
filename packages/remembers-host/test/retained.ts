@@ -5,8 +5,8 @@ import { Failure, SliceSource } from "@rat-king/remembers";
 import { nodeCells } from "@rat-king/remembers/node-sqlite";
 import { sha256 } from "@rat-king/remembers/pipeline";
 import { search } from "@rat-king/remembers/recall";
-import { sqliteLayer } from "@rat-king/remembers/sqlite";
-import { Effect, Layer, Schema } from "effect";
+import { SqlCells, sqliteLayer } from "@rat-king/remembers/sqlite";
+import { Effect, Layer, Result, Schema } from "effect";
 
 const unavailable = () =>
   Effect.fail(new Failure({ code: "unavailable", operation: "fixture" }));
@@ -25,7 +25,9 @@ export const deliver = (root: string, wire: string) => {
   );
   db.prepare("INSERT OR IGNORE INTO receipts(wire) VALUES (?)").run(wire);
 
-  return db.prepare("SELECT seq FROM receipts WHERE wire=?").get(wire)?.seq;
+  return Schema.decodeUnknownSync(Schema.Int)(
+    db.prepare("SELECT seq FROM receipts WHERE wire=?").get(wire)?.seq
+  );
 };
 
 export const replay = Effect.fn("Fixture.replay")(function* replay(
@@ -36,10 +38,42 @@ export const replay = Effect.fn("Fixture.replay")(function* replay(
   const project = `${directory}/project-${yield* sha256("orchid")}.sqlite`;
   const cells = nodeCells(control, new Map([["orchid", project]]), true);
 
-  const hits = yield* search({ project: "orchid", text: "fixture" }).pipe(
+  const hits = yield* Effect.gen(function* recall() {
+    const opened = yield* SqlCells;
+
+    for (const sql of [
+      yield* opened.control(),
+      yield* opened.project("orchid"),
+    ]) {
+      const write = yield* Effect.result(
+        sql.execute("CREATE TABLE read_only_probe(id INTEGER)", [])
+      );
+
+      if (Result.isSuccess(write)) {
+        return yield* new Failure({
+          code: "writable_cell",
+          operation: "recall",
+        });
+      }
+
+      if (write.failure.code !== "sqlite") {
+        return yield* write.failure;
+      }
+    }
+
+    return yield* search({ project: "orchid", text: "fixture" });
+  }).pipe(
     Effect.provideService(SliceSource, source),
-    Effect.provide(sqliteLayer(false).pipe(Layer.provide(cells)))
+    Effect.provide(sqliteLayer(false).pipe(Layer.provideMerge(cells)))
   );
+
+  using recipient = new DatabaseSync(`${root}/mail.sqlite`, { readOnly: true });
+
+  const notices = recipient
+    .prepare(
+      "SELECT wire, seq FROM receipts WHERE wire <> 'retained-message' ORDER BY seq"
+    )
+    .all();
 
   const mail = yield* Schema.decodeUnknownEffect(Output)({
     receipt: {
@@ -53,6 +87,7 @@ export const replay = Effect.fn("Fixture.replay")(function* replay(
   return {
     hits: hits.map(({ quotes, record }) => ({ quotes, record })),
     mail,
+    notices,
     owners: { recall: [control, project], speaks: [`${root}/mail.sqlite`] },
   };
 });

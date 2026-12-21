@@ -188,7 +188,7 @@ const install = (
 };
 
 it.effect(
-  "off audits debt; a cold consumer retains recall and receipts without the host or late alarms",
+  "off audits debt; a host-free build reopens recall and the fixture recipient’s notice receipts",
   () =>
     Effect.gen(function* removal() {
       const fs = yield* FileSystem.FileSystem;
@@ -209,7 +209,6 @@ it.effect(
               attempts.push(wire);
               app.effects.send += 1;
               const seq = deliver(root, wire);
-              expect(seq).toBeTypeOf("number");
               expect(seq).toBe(receipts.get(wire) ?? seq);
               receipts.set(wire, seq);
 
@@ -277,7 +276,9 @@ it.effect(
         subscription: "absent",
         timers: 0,
       });
-      yield* rebuild(root, retained);
+      const notices = [...receipts].map(([wire, seq]) => ({ seq, wire }));
+      expect(retained.notices).toEqual([{ seq: 1, wire: "report:done" }]);
+      yield* rebuild(root, { ...retained, notices });
 
       const attached = install(app, config, transport);
       yield* attached.audit;
@@ -287,5 +288,5 @@ it.effect(
         yield* Store.use((store) => store.cursor()).pipe(Effect.provide(host))
       ).toBe("cursor");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  30_000
+  60_000
 );

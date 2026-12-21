@@ -7,6 +7,8 @@ import { expect } from "vitest";
 
 import type { replay } from "./retained.ts";
 
+const workspace = `${import.meta.dirname}/../../..`;
+
 const compile = (directory: string, contents: string) =>
   Effect.try(() =>
     buildSync({
@@ -64,12 +66,15 @@ export const rebuild = Effect.fn("Fixture.rebuild")(function* rebuild(
   for (const name of ["lexicon", "remembers"]) {
     const dest = `${modules}/@rat-king/${name}`;
     yield* fs.makeDirectory(dest, { recursive: true });
-    yield* fs.copy(`packages/${name}/package.json`, `${dest}/package.json`);
-    yield* fs.copy(`packages/${name}/src`, `${dest}/src`);
+    yield* fs.copy(
+      `${workspace}/packages/${name}/package.json`,
+      `${dest}/package.json`
+    );
+    yield* fs.copy(`${workspace}/packages/${name}/src`, `${dest}/src`);
   }
 
   yield* fs.copy(
-    "packages/remembers/adapters",
+    `${workspace}/packages/remembers/adapters`,
     `${modules}/@rat-king/remembers/adapters`
   );
   yield* fs.makeDirectory(`${modules}/@effect`);
@@ -81,17 +86,17 @@ export const rebuild = Effect.fn("Fixture.rebuild")(function* rebuild(
     ["@effect/platform-node", "node_modules/@effect/platform-node"],
     ["@atproto", "packages/lexicon/node_modules/@atproto"],
   ] as const) {
-    yield* fs.symlink(yield* fs.realPath(path), `${modules}/${dep}`);
+    yield* fs.symlink(
+      yield* fs.realPath(`${workspace}/${path}`),
+      `${modules}/${dep}`
+    );
   }
 
   yield* fs.copy(
-    "packages/remembers-host/test/retained.ts",
+    `${import.meta.dirname}/retained.ts`,
     `${directory}/retained.ts`
   );
-  yield* fs.copy(
-    "packages/remembers-host/test/cold.ts",
-    `${directory}/cold.ts`
-  );
+  yield* fs.copy(`${import.meta.dirname}/cold.ts`, `${directory}/cold.ts`);
 
   const manifest = Schema.decodeEffect(
     Schema.fromJsonString(Schema.Struct({ version: Schema.String }))
@@ -121,7 +126,7 @@ export const rebuild = Effect.fn("Fixture.rebuild")(function* rebuild(
   );
 
   yield* runNode(directory, [
-    yield* fs.realPath("node_modules/typescript/bin/tsc"),
+    yield* fs.realPath(`${workspace}/node_modules/typescript/bin/tsc`),
     "--ignoreConfig",
     "--noEmit",
     "--strict",
