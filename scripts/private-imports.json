@@ -34,77 +34,54 @@
     "@rat-king/ratking-client/clip-detail"
   ],
   "apps/ratking-cli/bin/ratking-t3-relay.ts": [
-    "@rat-king/ratking-client/name",
     "@rat-king/ratking-client/t3-enrollment"
   ],
   "apps/ratking-cli/src/attention.ts": [
     "@rat-king/ratking-client/attend",
-    "@rat-king/ratking-client/attention",
-    "@rat-king/ratking-client/ratking"
+    "@rat-king/ratking-client/attention"
   ],
   "apps/ratking-cli/src/client-proof.ts": [
     "@rat-king/ratking-client/client-proof",
-    "@rat-king/ratking-client/config",
     "@rat-king/ratking-client/directory",
     "@rat-king/ratking-client/errors",
     "@rat-king/ratking-client/identity",
     "@rat-king/ratking-client/issuer",
     "@rat-king/ratking-client/process",
-    "@rat-king/ratking-client/ratking",
     "@rat-king/ratking-client/secrets"
   ],
-  "apps/ratking-cli/src/desk-wake.ts": [
-    "@rat-king/ratking-client/desk-wake",
-    "@rat-king/ratking-client/name"
-  ],
+  "apps/ratking-cli/src/desk-wake.ts": ["@rat-king/ratking-client/desk-wake"],
   "apps/ratking-cli/src/dispatch.ts": ["../../mailbox/cli/usage.ts"],
   "apps/ratking-cli/src/entries.ts": [
     "@rat-king/ratking-client/payload",
     "@rat-king/ratking-client/received-mail"
   ],
-  "apps/ratking-cli/src/envelope.ts": ["@rat-king/ratking-client/ratking"],
   "apps/ratking-cli/src/faults.ts": [
     "@rat-king/ratking-client/agentgraph",
     "@rat-king/ratking-client/cc-lint",
-    "@rat-king/ratking-client/config",
     "@rat-king/ratking-client/desk-encrypt",
     "@rat-king/ratking-client/errors",
     "@rat-king/ratking-client/prompt",
-    "@rat-king/ratking-client/ratking",
     "@rat-king/ratking-client/retirement",
     "@rat-king/ratking-client/secret-guard"
   ],
-  "apps/ratking-cli/src/filter.ts": [
-    "@rat-king/ratking-client/attention",
-    "@rat-king/ratking-client/ratking"
-  ],
+  "apps/ratking-cli/src/filter.ts": ["@rat-king/ratking-client/attention"],
   "apps/ratking-cli/src/harness.ts": [
-    "../../../packages/pi-ratking/src/shell-identity.ts",
-    "@rat-king/ratking-client/config",
-    "@rat-king/ratking-client/name"
+    "../../../packages/pi-ratking/src/shell-identity.ts"
   ],
   "apps/ratking-cli/src/health.ts": [
     "../../../packages/pi-ratking/src/ui/header.ts",
     "../../../packages/pi-ratking/src/ui/party.ts",
     "../../../packages/pi-ratking/src/ui/text.ts",
-    "@rat-king/ratking-client/config",
-    "@rat-king/ratking-client/name",
     "@rat-king/ratking-client/process",
-    "@rat-king/ratking-client/ratking",
     "@rat-king/ratking-client/reader-health",
     "@rat-king/ratking-client/secrets"
   ],
   "apps/ratking-cli/src/identity.ts": [
-    "@rat-king/ratking-client/config",
     "@rat-king/ratking-client/directory",
     "@rat-king/ratking-client/outbox-view",
-    "@rat-king/ratking-client/ratking",
     "@rat-king/ratking-client/secrets"
   ],
-  "apps/ratking-cli/src/inbox.ts": [
-    "@rat-king/ratking-client/ratking",
-    "@rat-king/ratking-client/received-mail"
-  ],
+  "apps/ratking-cli/src/inbox.ts": ["@rat-king/ratking-client/received-mail"],
   "apps/ratking-cli/src/main.ts": ["../../mailbox/cli/usage.ts"],
   "apps/ratking-cli/src/messaging.ts": [
     "@rat-king/ratking-client/agentgraph",
@@ -113,19 +90,14 @@
     "@rat-king/ratking-client/host-reader",
     "@rat-king/ratking-client/outbox-view",
     "@rat-king/ratking-client/queued",
-    "@rat-king/ratking-client/ratking",
     "@rat-king/ratking-client/summary"
   ],
-  "apps/ratking-cli/src/operator-config.ts": [
-    "../../mailbox/cli/secrets.ts",
-    "@rat-king/ratking-client/config"
-  ],
+  "apps/ratking-cli/src/operator-config.ts": ["../../mailbox/cli/secrets.ts"],
   "apps/ratking-cli/src/operator.ts": [
     "../../mailbox/cli/identity.ts",
     "../../mailbox/cli/main.ts",
     "../../mailbox/cli/retire.ts",
     "../../mailbox/cli/secrets.ts",
-    "@rat-king/ratking-client/config",
     "@rat-king/ratking-client/directory",
     "@rat-king/ratking-client/retirement",
     "@rat-king/ratking-client/secrets"
@@ -133,38 +105,30 @@
   "apps/ratking-cli/src/render.ts": [
     "@rat-king/ratking-client/payload",
     "@rat-king/ratking-client/queued",
-    "@rat-king/ratking-client/ratking",
     "@rat-king/ratking-client/received-mail",
     "@rat-king/ratking-client/threads"
   ],
   "apps/ratking-cli/src/resolve-command.ts": [
     "../../mailbox/cli/secrets.ts",
-    "@rat-king/ratking-client/config",
     "@rat-king/ratking-client/directory",
     "@rat-king/ratking-client/resolve"
   ],
   "apps/ratking-cli/src/resolve.ts": ["@rat-king/ratking-client/resolve"],
   "apps/ratking-cli/src/retired-import.ts": [
-    "@rat-king/ratking-client/config",
     "@rat-king/ratking-client/directory"
   ],
-  "apps/ratking-cli/src/roles.ts": ["@rat-king/ratking-client/ratking"],
   "apps/ratking-cli/src/seed-name-state.ts": [
     "../../mailbox/cli/secrets.ts",
     "../../mailbox/src/name-state-seed.ts"
   ],
   "apps/ratking-cli/src/sent.ts": [
-    "@rat-king/ratking-client/config",
     "@rat-king/ratking-client/lock",
-    "@rat-king/ratking-client/log",
-    "@rat-king/ratking-client/name"
+    "@rat-king/ratking-client/log"
   ],
   "apps/ratking-cli/src/session.ts": [
-    "@rat-king/ratking-client/config",
     "@rat-king/ratking-client/directory",
     "@rat-king/ratking-client/identity",
     "@rat-king/ratking-client/issuer",
-    "@rat-king/ratking-client/ratking",
     "@rat-king/ratking-client/secrets"
   ],
   "apps/ratking-cli/src/snapshot-command.ts": ["../../mailbox/cli/secrets.ts"],
@@ -172,24 +136,19 @@
     "@rat-king/ratking-client/agentgraph",
     "@rat-king/ratking-client/attend",
     "@rat-king/ratking-client/delivery",
-    "@rat-king/ratking-client/ratking",
     "@rat-king/ratking-client/record-visibility"
   ],
   "apps/ratking-cli/src/t3-dead-letter.ts": [
     "@rat-king/ratking-client/secret-guard"
   ],
   "apps/ratking-cli/src/t3-probe.ts": [
-    "@rat-king/ratking-client/name",
-    "@rat-king/ratking-client/ratking",
     "@rat-king/ratking-client/t3-enrollment",
     "@rat-king/ratking-client/t3-projection"
   ],
   "apps/ratking-cli/src/t3-relay.ts": [
     "@rat-king/ratking-client/attend",
     "@rat-king/ratking-client/errors",
-    "@rat-king/ratking-client/name",
     "@rat-king/ratking-client/quoted-mail",
-    "@rat-king/ratking-client/ratking",
     "@rat-king/ratking-client/secrets",
     "@rat-king/ratking-client/t3-enrollment",
     "@rat-king/ratking-client/t3-projection"
@@ -199,69 +158,47 @@
     "@rat-king/ratking-client/process",
     "@rat-king/ratking-client/t3-projection"
   ],
-  "apps/ratking-cli/src/t3.ts": [
-    "@rat-king/ratking-client/config",
-    "@rat-king/ratking-client/name",
-    "@rat-king/ratking-client/ratking",
-    "@rat-king/ratking-client/t3-enrollment"
-  ],
-  "apps/ratking-mcp/bin/ratking-citizen.ts": ["@rat-king/ratking-client/name"],
-  "apps/ratking-mcp/bin/ratking-mcp-admin.ts": [
-    "@rat-king/ratking-client/name"
-  ],
-  "apps/ratking-mcp/bin/ratking-mcp.ts": ["@rat-king/ratking-client/name"],
-  "apps/ratking-mcp/src/citizen.ts": ["@rat-king/ratking-client/ratking"],
+  "apps/ratking-cli/src/t3.ts": ["@rat-king/ratking-client/t3-enrollment"],
   "apps/ratking-mcp/src/hosted/main.ts": ["@rat-king/ratking-client/secrets"],
   "apps/ratking-mcp/src/main.ts": [
-    "@rat-king/ratking-client/config",
     "@rat-king/ratking-client/directory",
     "@rat-king/ratking-client/issuer",
-    "@rat-king/ratking-client/ratking",
     "@rat-king/ratking-client/secrets"
   ],
   "apps/ratking-mcp/src/tools.ts": [
     "@rat-king/ratking-client/compose",
-    "@rat-king/ratking-client/config",
     "@rat-king/ratking-client/directory",
     "@rat-king/ratking-client/quoted-mail",
-    "@rat-king/ratking-client/ratking",
     "@rat-king/ratking-client/summary"
   ],
   "packages/pi-ratking/src/directory-page.ts": [
-    "@rat-king/ratking-client/directory-view",
-    "@rat-king/ratking-client/ratking"
+    "@rat-king/ratking-client/directory-view"
   ],
   "packages/pi-ratking/src/extension.ts": [
     "@rat-king/ratking-client/agentgraph",
     "@rat-king/ratking-client/attend",
     "@rat-king/ratking-client/attention",
-    "@rat-king/ratking-client/config",
     "@rat-king/ratking-client/delivery",
     "@rat-king/ratking-client/desk-encrypt",
     "@rat-king/ratking-client/directory",
     "@rat-king/ratking-client/identity",
     "@rat-king/ratking-client/issuer",
     "@rat-king/ratking-client/log",
-    "@rat-king/ratking-client/name",
     "@rat-king/ratking-client/outbox-view",
     "@rat-king/ratking-client/pass-launcher",
     "@rat-king/ratking-client/pass-registry",
     "@rat-king/ratking-client/pass-socket",
     "@rat-king/ratking-client/payload",
     "@rat-king/ratking-client/queued",
-    "@rat-king/ratking-client/ratking",
     "@rat-king/ratking-client/recent",
     "@rat-king/ratking-client/record-visibility",
     "@rat-king/ratking-client/secrets"
   ],
   "packages/pi-ratking/src/herdr.ts": ["@rat-king/ratking-client/process"],
   "packages/pi-ratking/src/index.ts": [
-    "@rat-king/ratking-client/config",
     "@rat-king/ratking-client/directory",
     "@rat-king/ratking-client/issuer",
-    "@rat-king/ratking-client/name",
     "@rat-king/ratking-client/payload",
-    "@rat-king/ratking-client/ratking",
     "@rat-king/ratking-client/reader-health",
     "@rat-king/ratking-client/relay"
   ],
@@ -275,8 +212,6 @@
   "packages/pi-ratking/src/name.ts": [
     "@rat-king/ratking-client/fork",
     "@rat-king/ratking-client/identity",
-    "@rat-king/ratking-client/name",
-    "@rat-king/ratking-client/ratking",
     "@rat-king/ratking-client/reader-health"
   ],
   "packages/pi-ratking/src/notice-view.ts": [
@@ -288,12 +223,7 @@
     "@rat-king/ratking-client/digest"
   ],
   "packages/pi-ratking/src/pi-settings.ts": [
-    "@rat-king/ratking-client/config",
     "@rat-king/ratking-client/systemd-credentials"
-  ],
-  "packages/pi-ratking/src/retire.ts": [
-    "@rat-king/ratking-client/name",
-    "@rat-king/ratking-client/ratking"
   ],
   "packages/pi-ratking/src/t3-enrollment.ts": [
     "@rat-king/ratking-client/t3-enrollment"
@@ -306,7 +236,6 @@
     "@rat-king/ratking-client/attention",
     "@rat-king/ratking-client/cc-lint",
     "@rat-king/ratking-client/compose",
-    "@rat-king/ratking-client/config",
     "@rat-king/ratking-client/delivery",
     "@rat-king/ratking-client/desk-encrypt",
     "@rat-king/ratking-client/directory-view",
@@ -316,16 +245,13 @@
     "@rat-king/ratking-client/payload",
     "@rat-king/ratking-client/prompt",
     "@rat-king/ratking-client/queued",
-    "@rat-king/ratking-client/ratking",
     "@rat-king/ratking-client/secret-guard",
     "@rat-king/ratking-client/summary",
     "@rat-king/ratking-client/thread-routing"
   ],
   "packages/pi-ratking/src/turn-record.ts": [
-    "@rat-king/ratking-client/config",
     "@rat-king/ratking-client/identity",
-    "@rat-king/ratking-client/payload",
-    "@rat-king/ratking-client/ratking"
+    "@rat-king/ratking-client/payload"
   ],
   "packages/pi-ratking/src/ui/mail-party.ts": [
     "@rat-king/ratking-client/attend"
@@ -336,11 +262,9 @@
     "../../ratking-client/src/record-visibility.ts"
   ],
   "packages/pi-t3-door/scripts/phone-preview-ask.ts": [
-    "@rat-king/ratking-client/config",
     "@rat-king/ratking-client/desk-signer-client",
     "@rat-king/ratking-client/directory",
     "@rat-king/ratking-client/identity",
-    "@rat-king/ratking-client/name",
     "@rat-king/ratking-client/secrets"
   ],
   "packages/ratking-client/src/attention.ts": [
