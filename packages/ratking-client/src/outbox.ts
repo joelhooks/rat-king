@@ -248,7 +248,11 @@ export interface Listed {
   readonly entry: Result.Result<OutboxEntryValue, string>;
 }
 
-const readAll = (directory: string, listed: readonly string[]) =>
+const readAll = (
+  directory: string,
+  listed: readonly string[],
+  concurrency = 1
+) =>
   Effect.gen(function* readEntries() {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -268,19 +272,13 @@ const readAll = (directory: string, listed: readonly string[]) =>
       );
     };
 
-    return yield* Effect.all(listed.map(read));
+    return yield* Effect.forEach(listed, read, { concurrency });
   });
 
 export const list = Effect.fn("Outbox.list")(function* list(
   paths: OutboxPaths
 ) {
   return yield* readAll(paths.queue, yield* names(paths.queue));
-});
-
-const claimed = Effect.fn("Outbox.claimed")(function* claimed(
-  paths: OutboxPaths
-) {
-  return yield* readAll(paths.queue, yield* claimedNames(paths.queue));
 });
 
 export const count = Effect.fn("Outbox.count")(function* count(
@@ -353,7 +351,12 @@ export const summarize = Effect.fn("Outbox.summarize")(function* summarize(
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const queued = [...(yield* list(paths)), ...(yield* claimed(paths))];
+
+  const files = (yield* entries(paths.queue)).filter(
+    (name) => visible(name) || claimOf(name) !== undefined
+  );
+
+  const queued = yield* readAll(paths.queue, files, 8);
   const failedNames = yield* names(paths.failed);
   const lastName = failedNames.at(-1);
 

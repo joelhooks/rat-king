@@ -7,6 +7,7 @@ import {
   Clock,
   Effect,
   FileSystem,
+  Option,
   Path,
   Random,
   Result,
@@ -112,6 +113,37 @@ const pathsIn = Effect.gen(function* pathsIn() {
     "tester"
   );
 });
+
+it.live.prop(
+  "summary counts queued and claimed files but takes age only from valid contents",
+  [Schema.Int.check(Schema.isBetween({ maximum: 16, minimum: 1 }))],
+  ([count]) =>
+    Effect.gen(function* summaryProof() {
+      const paths = yield* pathsIn;
+      const fs = yield* FileSystem.FileSystem;
+      yield* parked(paths, count);
+
+      const listed = yield* Outbox.list(paths);
+      const times: number[] = [];
+
+      for (const [index, { entry, file }] of listed.entries()) {
+        if (index % 3 === 0) {
+          yield* fs.writeFileString(file, "{");
+        } else if (Result.isSuccess(entry)) {
+          times.push(entry.success.queuedAt);
+        }
+
+        if (index % 2 === 1) {
+          yield* fs.rename(file, `${file}.inflight.123.456`);
+        }
+      }
+
+      const summary = yield* Outbox.summarize(paths);
+      expect(summary.queued).toBe(count);
+      expect(summary.oldestAt).toEqual(Option.fromNullishOr(times[0]));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 10 } }
+);
 
 it.live.prop(
   "processes flushing one outbox at once submit every parked message exactly once and leave nothing behind",
