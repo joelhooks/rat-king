@@ -174,6 +174,7 @@ const reasons = [
   "Stale or conflicting replica head",
   "Snapshot schema mismatch",
   "Divergent replica",
+  "Rehearsal requires a fresh seed",
   "Wrong replica cell",
   "Wrong mailbox recipient",
   "Corrupt queue",

@@ -3,7 +3,7 @@ import { expect, it } from "@effect/vitest";
 import { Effect, FileSystem, Path, Schema, Stream } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-import { pendingKey } from "../../apps/mailbox/src/replica.ts";
+import { pendingKey, tables } from "../../apps/mailbox/src/replica.ts";
 import { Inventory } from "./feed.ts";
 
 const standin = `#!/usr/bin/env node
@@ -16,11 +16,16 @@ if(path.basename(process.argv[1])==='rclone'){
  fs.cpSync(map(src),map(dst),{recursive:op==='copy'});
 }else{
  const [source,out,base,previous]=process.argv.slice(2);
- const n=base?Number(path.basename(source).slice(0,16)):1;
+ const n=base?Number(path.basename(source).slice(0,16)):Number(process.env.SEED_MARK||1);
  if(base && Number(previous.split(':')[1])+1!==n)process.exit(2);
  const db=new DatabaseSync(out);
+ if(process.env.MAILBOX){
+ for(const table of ${JSON.stringify(tables.MAILBOX)}){
+ db.exec(table==='traffic'?'CREATE TABLE traffic(seq INTEGER PRIMARY KEY AUTOINCREMENT)':'CREATE TABLE '+table+'(key TEXT PRIMARY KEY,value TEXT)');}
+ db.prepare("INSERT INTO metadata VALUES('recipient',?)").run(process.env.MAILBOX);db.close();
+ }else{
  db.exec('CREATE TABLE tokens (issuer TEXT NOT NULL,jti TEXT NOT NULL,exp INTEGER NOT NULL,PRIMARY KEY(issuer,jti))');
- db.prepare('INSERT INTO tokens VALUES(?,?,?)').run('sample',String(n),100);db.close();
+ db.prepare('INSERT INTO tokens VALUES(?,?,?)').run('sample',String(n),100);db.close();}
  console.log('0000000000000001:'+String(n).padStart(16,'0'));
 }`;
 
@@ -111,7 +116,12 @@ it.live.prop(
           yield* fs.writeFileString(path.join(source, object(n)), "fixture");
         }
 
-        const run = (mode: string, steps: number[], interrupt = "") =>
+        const run = (
+          mode: string,
+          steps: number[],
+          interrupt = "",
+          mailbox = ""
+        ) =>
           spawner.exitCode(
             ChildProcess.make(
               process.execPath,
@@ -120,10 +130,12 @@ it.live.prop(
                 cwd: import.meta.dirname,
                 env: {
                   INTERRUPT: interrupt,
+                  MAILBOX: mailbox,
                   PATH: `${dir}:${process.env.PATH}`,
                   REPLICA_FEED_APPROVED: "true",
                   REPLICA_INVENTORY: inventory,
                   REPLICA_SCRATCH: root,
+                  SEED_MARK: mode === "reseed" ? "2" : "1",
                 },
                 stderr: "inherit",
                 stdin: Stream.succeed(
@@ -163,6 +175,37 @@ it.live.prop(
         );
 
         expect(keys.toSorted()).toEqual(expected.toSorted());
+
+        if (phase === "cursor") {
+          const mailbox = {
+            binding: "MAILBOX",
+            name: "did:web:cfpreview-reseed.test.invalid",
+            scope: "Mailbox:abc",
+          } as const;
+
+          yield* fs.writeFileString(inventory, JSON.stringify([mailbox]));
+          yield* fs.makeDirectory(
+            path.join(root, "source:faux-cells/cells/Mailbox:abc/ltx"),
+            { recursive: true }
+          );
+          expect(yield* run("seed", [], "", mailbox.name)).toBe(0);
+          const cold = path.join(target, "cold", mailbox.name);
+          const baseline = yield* fs.readFileString(cold);
+          expect(yield* run("reseed", [], "pointer", mailbox.name)).toBe(77);
+          expect(yield* run("seed", [], "", mailbox.name)).toBe(0);
+
+          const key = pendingKey({
+            ...mailbox,
+            previous: null,
+            watermark: mark(2),
+          });
+
+          const envelope = yield* fs.readFileString(path.join(target, key));
+          expect(envelope).toContain(
+            JSON.stringify('"previous":null').slice(1, -1)
+          );
+          expect(yield* fs.readFileString(cold)).toBe(baseline);
+        }
       }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 1 }, timeout: 120_000 }

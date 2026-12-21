@@ -108,6 +108,7 @@ export const runFeed = (
     const Journal = Schema.fromJsonString(
       Schema.Struct({
         previous: Snapshot.fields.previous,
+        reseed: Schema.optional(Schema.Boolean),
         sampled: Schema.Int,
         watermark: Snapshot.fields.watermark,
       })
@@ -139,9 +140,14 @@ export const runFeed = (
         return yield* Effect.void;
       }
 
-      const { previous, watermark, sampled } = yield* Schema.decodeEffect(
-        Journal
-      )(yield* fs.readFileString(journal));
+      const {
+        previous,
+        watermark,
+        sampled,
+        reseed = false,
+      } = yield* Schema.decodeEffect(Journal)(
+        yield* fs.readFileString(journal)
+      );
 
       if (
         (old !== previous && old !== watermark) ||
@@ -159,14 +165,18 @@ export const runFeed = (
 
       const { body, head } = yield* Effect.try({
         catch: () => refuse("Invalid cell export"),
-        try: () => exportCell(cell, watermark, file, base),
+        try: () => exportCell(cell, watermark, file, reseed ? undefined : base),
       });
 
       const cold = cell.binding === "MAILBOX" && previous === null;
 
       const key = cold
         ? `cold/${cell.name}`
-        : pendingKey({ ...cell, previous, watermark });
+        : pendingKey({
+            ...cell,
+            previous: reseed ? null : previous,
+            watermark,
+          });
 
       const snapshot = yield* fs.makeTempFileScoped({ directory: root });
       yield* fs.writeFileString(
@@ -222,6 +232,8 @@ export const runFeed = (
       yield* publish(cell, remote);
     }
 
+    const reseed = process.argv[2] === "reseed";
+
     const relay = (cell: Entry, sampled: number, cuts?: readonly Cut[]) =>
       Effect.scoped(
         Effect.gen(function* relayCell() {
@@ -235,7 +247,11 @@ export const runFeed = (
               )
             : null;
 
-          if (cuts === undefined && prior !== null) {
+          if (reseed && prior === null) {
+            return yield* refuse("Reseed requires a published baseline");
+          }
+
+          if (!reseed && cuts === undefined && prior !== null) {
             return yield* Effect.void;
           }
 
@@ -312,6 +328,10 @@ export const runFeed = (
 
           const { file, watermark: mark } = latest;
 
+          if (prior !== null && mark <= prior) {
+            return yield* refuse("Advance the fenced source before reseeding");
+          }
+
           yield* Effect.log("REPLICA_IMAGE", {
             binding: cell.binding,
             imageBytes: Number((yield* fs.stat(file)).size),
@@ -323,7 +343,12 @@ export const runFeed = (
           yield* after("image");
           yield* commit(
             path.join(cache, "outbox"),
-            JSON.stringify({ previous: prior, sampled, watermark: mark })
+            JSON.stringify({
+              previous: prior,
+              reseed,
+              sampled,
+              watermark: mark,
+            })
           );
 
           yield* after("journal");
@@ -332,7 +357,7 @@ export const runFeed = (
         })
       );
 
-    if (process.argv[2] === "seed") {
+    if (process.argv[2] === "seed" || reseed) {
       for (const cell of inventory) {
         yield* relay(cell, yield* Clock.currentTimeMillis);
       }
@@ -341,7 +366,7 @@ export const runFeed = (
     }
 
     if (process.argv[2] !== "tail") {
-      return yield* refuse("Expected seed or tail");
+      return yield* refuse("Expected seed, reseed or tail");
     }
 
     const stdio = yield* Stdio.Stdio;

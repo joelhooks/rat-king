@@ -3,6 +3,24 @@ import { Schema } from "effect";
 import { fauxCell, Snapshot, tables } from "./replica.ts";
 import type { Cell } from "./replica.ts";
 
+const ensureMarker = (ctx: DurableObjectState) => {
+  ctx.storage.sql.exec(
+    "CREATE TABLE IF NOT EXISTS replica_diverged (id INTEGER PRIMARY KEY)"
+  );
+};
+
+export const diverge = (ctx: DurableObjectState) => {
+  ensureMarker(ctx);
+  ctx.storage.sql.exec("INSERT OR IGNORE INTO replica_diverged VALUES(1)");
+};
+
+const requiresSeed = (
+  snapshot: typeof Snapshot.Type,
+  current: { watermark: string } | undefined
+) =>
+  snapshot.previous !== null ||
+  (current !== undefined && current.watermark >= snapshot.watermark);
+
 export const restore = (
   ctx: DurableObjectState,
   binding: typeof Cell.Type.binding,
@@ -31,6 +49,13 @@ export const restore = (
     const [current] = sql.exec<{ watermark: string; digest: string }>(
       "SELECT watermark,digest FROM replica_head WHERE id=1"
     );
+
+    ensureMarker(ctx);
+    const [dirty] = sql.exec("SELECT id FROM replica_diverged");
+
+    if (dirty !== undefined && requiresSeed(snapshot, current)) {
+      throw new Error("Rehearsal requires a fresh seed");
+    }
 
     if (current !== undefined && current.watermark >= snapshot.watermark) {
       if (
@@ -102,6 +127,10 @@ export const restore = (
       snapshot.watermark,
       digest
     );
+
+    if (dirty !== undefined) {
+      sql.exec("DELETE FROM replica_diverged");
+    }
 
     return true;
   });

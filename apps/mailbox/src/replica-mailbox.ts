@@ -10,7 +10,8 @@ import { fauxCell } from "./replica.ts";
 export class Mailbox extends Hosted.Mailbox {
   constructor(
     ctx: DurableObjectState,
-    env: Bindings & { readonly REPLICA: ObjectReader }
+    env: Bindings & { readonly REPLICA: ObjectReader },
+    activated?: (ctx: DurableObjectState) => void
   ) {
     super(ctx, env);
     const { name } = ctx.id;
@@ -20,10 +21,12 @@ export class Mailbox extends Hosted.Mailbox {
     }
 
     const [stored] = ctx.storage.sql.exec(
-      "SELECT name FROM sqlite_schema WHERE type='table' AND name='replica_head'"
+      "SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('replica_head','replica_diverged')"
     );
 
     if (stored !== undefined) {
+      activated?.(ctx);
+
       return;
     }
 
@@ -34,6 +37,8 @@ export class Mailbox extends Hosted.Mailbox {
         if (seed !== null) {
           restore(ctx, "MAILBOX", seed.body, seed.digest);
         }
+
+        activated?.(ctx);
       }).pipe(Effect.catchCause(() => Effect.fail("COLD_RESTORE_FAILED")));
 
     void ctx.blockConcurrencyWhile(flow(hydrate, Effect.runPromise));
