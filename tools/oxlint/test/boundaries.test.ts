@@ -88,7 +88,7 @@ it.effect(
 );
 
 it.effect(
-  "requires explicit exports except for lexicon and envelope module names",
+  "requires explicit workspace exports, including lexicon and envelope",
   () =>
     Effect.gen(function* exports() {
       const file = "stacks/billing/fixture.ts";
@@ -102,6 +102,8 @@ it.effect(
 
       const denied = [
         "@rat-king/ratking-client/payload",
+        "@rat-king/lexicon/unlisted",
+        "@rat-king/envelope/unlisted",
         "@rat-king/lexicon/src/defs",
         "@rat-king/envelope/adapters",
         "@rat-king/lexicon/../ratking-client/payload",
