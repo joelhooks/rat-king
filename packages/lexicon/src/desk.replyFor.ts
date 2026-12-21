@@ -4,14 +4,13 @@ import * as Schema from "effect/Schema";
 import * as Query from "./query.ts";
 import * as Runtime from "./runtime.ts";
 
-export const Params = Schema.StructWithRest(
+export const Params = Runtime.lexObject(
   Schema.Struct({
     desk: Runtime.lexString({ format: "did", type: "string" }).pipe(
       Schema.brand("Lexicon:did")
     ),
     uri: Runtime.lexString({ maxLength: 512, type: "string" }),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type ParamsValue = typeof Params.Type;
@@ -20,21 +19,19 @@ export const Input = Schema.Undefined;
 
 export type InputValue = typeof Input.Type;
 
-export const Output = Schema.StructWithRest(
+export const Output = Runtime.lexObject(
   Schema.Struct({
     messageId: Schema.optionalKey(
       Runtime.lexString({ maxLength: 64, type: "string" })
     ),
     uri: Runtime.lexString({ maxLength: 512, type: "string" }),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type OutputValue = typeof Output.Type;
 
-export const ParamsFromQuery = Schema.StructWithRest(
-  Schema.Struct({ desk: Schema.String, uri: Schema.String }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+export const ParamsFromQuery = Runtime.lexObject(
+  Schema.Struct({ desk: Schema.String, uri: Schema.String })
 ).pipe(Schema.decodeTo(Params));
 
 export const encodeParams = Effect.fn("lexicon.encodeParams")(

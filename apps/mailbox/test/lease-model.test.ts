@@ -24,6 +24,7 @@ import * as fc from "fast-check";
 import { expect } from "vitest";
 
 import {
+  payload,
   sealed,
   recipientDid,
 } from "../../../packages/envelope/test/helpers.ts";
@@ -54,6 +55,7 @@ interface Real {
   handlers: MailboxInterface;
   message: Parameters<MailboxInterface["ack"]>[0]["message"];
   envelope: Parameters<MailboxInterface["send"]>[0]["envelope"];
+  fresh: Parameters<MailboxInterface["send"]>[0]["envelope"];
   tx: <A>(operation: (tx: Transaction) => A) => Effect.Effect<A, XrpcFailure>;
   run: <A, E>(effect: Effect.Effect<A, E>) => Promise<A>;
 }
@@ -106,7 +108,7 @@ const checkModel = async (model: Model, real: Real) => {
   if (current) {
     expect(await real.run(real.leases.resolve(recipientDid))).toEqual(current);
     await real.run(
-      refused(real.handlers.send({ envelope: real.envelope }), "LeaseMismatch")
+      refused(real.handlers.send({ envelope: real.fresh }), "LeaseMismatch")
     );
 
     const admitted = await real.run(
@@ -308,16 +310,25 @@ class Command implements fc.AsyncCommand<Model, Real> {
 
         await real.run(refused(real.handlers.deliver(input), "LeaseMismatch"));
         await real.run(refused(real.handlers.ack(input), "LeaseMismatch"));
+
+        const oldFence = {
+          generation: stale.generation,
+          leaseId: stale.leaseId,
+        };
+
         await real.run(
           refused(
-            real.handlers.send({
-              envelope: real.envelope,
-              generation: stale.generation,
-              leaseId: stale.leaseId,
-            }),
+            real.handlers.send({ envelope: real.fresh, ...oldFence }),
             "LeaseMismatch"
           )
         );
+
+        const replay = await real.run(
+          real.handlers.send({ envelope: real.envelope, ...oldFence })
+        );
+
+        expect(replay.receipt.message).toEqual(real.message);
+        expect(replay.receipt.state).toBe("accepted");
         expect(
           await real.run(
             real.tx((tx) => ({ lease: tx.lease(), seq: tx.watermark() }))
@@ -358,7 +369,7 @@ const CommandSpec = Schema.Struct({
 });
 
 it.effect.prop(
-  "exclusive monotonic lease model refuses every stale fence without state change",
+  "stale fences cannot mutate state but the sender can still recover a prior admission",
   [Arbitrary.array(Arbitrary.schema(CommandSpec), { maxLength: 30 })],
   ([commands]) =>
     Effect.gen(function* modelProof() {
@@ -412,6 +423,13 @@ it.effect.prop(
 
       const real: Real = {
         envelope,
+        fresh: {
+          ...envelope,
+          aad: {
+            ...envelope.aad,
+            messageId: payload("3m7x2ka4xv22b").aad.messageId,
+          },
+        },
         handlers,
         leases,
         message,

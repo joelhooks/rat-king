@@ -10,7 +10,7 @@ import { base64url } from "./auth.ts";
 import { failure } from "./failure.ts";
 import { redeliver } from "./redelivery.ts";
 import { MailboxStore } from "./store.ts";
-import type { LeaseValue, Transaction } from "./store.ts";
+import type { LeaseValue, ReadTransaction } from "./store.ts";
 import { tid } from "./tid.ts";
 
 export interface Fence {
@@ -18,7 +18,7 @@ export interface Fence {
   readonly generation: number;
 }
 
-export const validLease = (tx: Transaction, fence: Fence, now: number) => {
+export const validLease = (tx: ReadTransaction, fence: Fence, now: number) => {
   const lease = tx.lease();
 
   if (
@@ -241,13 +241,13 @@ const makeLeases = (store: typeof MailboxStore.Service): LeaseInterface =>
     }),
     check: Effect.fn("Lease.check")(function* check(fence) {
       const now = yield* Clock.currentTimeMillis;
-      yield* store.transaction((tx) => {
+      yield* store.readTransaction((tx) => {
         validLease(tx, fence, now);
       });
     }),
     checkSend: Effect.fn("Lease.checkSend")(function* checkSend(fence) {
       const now = yield* Clock.currentTimeMillis;
-      yield* store.transaction((tx) => {
+      yield* store.readTransaction((tx) => {
         const lease = tx.lease();
 
         if (
@@ -304,7 +304,7 @@ const makeLeases = (store: typeof MailboxStore.Service): LeaseInterface =>
     resolve: Effect.fn("Lease.resolve")(function* resolve(did) {
       const now = yield* Clock.currentTimeMillis;
 
-      return yield* store.transaction((tx) => {
+      return yield* store.readTransaction((tx) => {
         if (did !== tx.recipient()) {
           throw failure("Forbidden", 403);
         }

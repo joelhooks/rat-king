@@ -8,50 +8,44 @@ export declare const AskWitness: Schema.Struct<{
 export type AskWitnessValue = typeof AskWitness.Type;
 export declare const sealWitnessedAsk: (request: SealRequest) => Effect.Effect<{
     envelope: {
-        readonly [x: string]: import("../lexicon/runtime.js").LexValue;
         readonly aad: {
-            readonly [x: string]: import("../lexicon/runtime.js").LexValue;
             readonly expiresAt?: string & import("effect/Brand").Brand<"Lexicon:datetime">;
             readonly messageId: string & import("effect/Brand").Brand<"Lexicon:tid">;
             readonly recipientDid: string & import("effect/Brand").Brand<"Lexicon:did">;
             readonly recipientKeyId: string & import("effect/Brand").Brand<"Lexicon:uri">;
             readonly senderDid: string & import("effect/Brand").Brand<"Lexicon:did">;
-        };
+        } & import("../lexicon/runtime.js").LexMap;
         readonly ciphertext: Uint8Array<ArrayBufferLike>;
         readonly enc: Uint8Array<ArrayBufferLike>;
         readonly suite: {
-            readonly [x: string]: import("../lexicon/runtime.js").LexValue;
             readonly aeadId: number;
             readonly kdfId: number;
             readonly kemId: number;
-        };
+        } & import("../lexicon/runtime.js").LexMap;
         readonly version: number;
-    };
+    } & import("../lexicon/runtime.js").LexMap;
     witness: {
         inner: Uint8Array<ArrayBufferLike>;
         seed: Uint8Array<ArrayBuffer>;
     };
 }, EnvelopeFailure | Schema.SchemaError, never>;
 export declare const witnessedInner: (envelope: {
-    readonly [x: string]: import("../lexicon/runtime.js").LexValue;
     readonly aad: {
-        readonly [x: string]: import("../lexicon/runtime.js").LexValue;
         readonly expiresAt?: string & import("effect/Brand").Brand<"Lexicon:datetime">;
         readonly messageId: string & import("effect/Brand").Brand<"Lexicon:tid">;
         readonly recipientDid: string & import("effect/Brand").Brand<"Lexicon:did">;
         readonly recipientKeyId: string & import("effect/Brand").Brand<"Lexicon:uri">;
         readonly senderDid: string & import("effect/Brand").Brand<"Lexicon:did">;
-    };
+    } & import("../lexicon/runtime.js").LexMap;
     readonly ciphertext: Uint8Array<ArrayBufferLike>;
     readonly enc: Uint8Array<ArrayBufferLike>;
     readonly suite: {
-        readonly [x: string]: import("../lexicon/runtime.js").LexValue;
         readonly aeadId: number;
         readonly kdfId: number;
         readonly kemId: number;
-    };
+    } & import("../lexicon/runtime.js").LexMap;
     readonly version: number;
-}, recipient: CryptoKey, raw: {
+} & import("../lexicon/runtime.js").LexMap, recipient: CryptoKey, raw: {
     readonly inner: Uint8Array<ArrayBufferLike>;
     readonly seed: Uint8Array<ArrayBufferLike>;
 }) => Effect.Effect<Uint8Array<ArrayBufferLike>, EnvelopeFailure | Schema.SchemaError, never>;

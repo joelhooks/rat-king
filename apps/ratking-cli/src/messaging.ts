@@ -37,7 +37,7 @@ import { Argument, Command, Flag } from "effect/cli";
 
 import { threadOf } from "./entries.ts";
 import { Usage } from "./faults.ts";
-import { locate } from "./inbox.ts";
+import { locateReply } from "./inbox.ts";
 import { refuse, withField } from "./output.ts";
 import type { Report } from "./output.ts";
 import {
@@ -58,7 +58,7 @@ const replyMailboxLine = (name: string, as: Option.Option<string>) =>
   `Replies go to ${name}: ratking inbox${Option.isSome(as) ? ` --as ${name}` : ""}`;
 
 export const ALLOW_SECRET_HELP =
-  "Deliberately send a credential, sealed. Requires --encrypt; the use is logged without the value, but your own local sent record still keeps the plaintext. Prefer a secret reference (its secret-store name, sc fetch).";
+  "Deliberately send a credential, sealed. Requires --encrypt; the use is logged without the value, but CLI thread history can retain the plaintext. Prefer a secret reference (its secret-store name, sc fetch).";
 
 const allowSecretFlag = toggle("allow-secret").pipe(
   Flag.withDescription(ALLOW_SECRET_HELP)
@@ -491,7 +491,7 @@ export const replyCommand = Command.make(
 
           const message = withSummaryLead(clamp?.full, text) ?? "";
 
-          const { entry } = yield* locate(args.id);
+          const entry = yield* locateReply(args.id);
           const parent = entry.received.id;
 
           const delivered = yield* ratking.reply(parent, message, {
@@ -560,6 +560,7 @@ export const pendingCommand = Command.make("pending", commonFlags, (args) =>
               outbox?.oldestAt ?? Option.none<number>()
             ),
             queued: outbox?.queued ?? 0,
+            receiptRepairs: outbox?.receiptRepairs ?? 0,
             unreadable: status.outboxUnreadable ?? null,
           },
         },

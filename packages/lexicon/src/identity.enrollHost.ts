@@ -7,20 +7,18 @@ export const Params = Schema.Undefined;
 
 export type ParamsValue = typeof Params.Type;
 
-export const Input = Schema.StructWithRest(
-  Schema.Struct({ document: Defs.DidDocument }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+export const Input = Runtime.lexObject(
+  Schema.Struct({ document: Defs.DidDocument })
 );
 
 export type InputValue = typeof Input.Type;
 
-export const Output = Schema.StructWithRest(
+export const Output = Runtime.lexObject(
   Schema.Struct({
     did: Runtime.lexString({ format: "did", type: "string" }).pipe(
       Schema.brand("Lexicon:did")
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type OutputValue = typeof Output.Type;

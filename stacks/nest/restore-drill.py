@@ -51,15 +51,16 @@ def canonical(path):
     return path
 
 
-def select_archive(share):
+def select_archive(share, archive_id=None):
     canonical(share)
     candidates = sorted((p for p in share.iterdir() if BACKUP_NAME.fullmatch(p.name)
+                         and (archive_id is None or p.name == archive_id)
                          and not p.is_symlink() and p.is_dir()
                          and (p/'manifest.json').is_file() and not (p/'manifest.json').is_symlink()), reverse=True)
-    require(candidates, 'No published mailbox backup')
+    require(candidates, 'No published mailbox backup' if archive_id is None else 'Named mailbox backup not found')
     newest = candidates[0]
     require(((newest/'mailbox.tar.gz').is_file() and not (newest/'mailbox.tar.gz').is_symlink())
-            or snapshot_support()['tree_snapshot_shape'](newest), 'Newest publication is incomplete; refusing fallback')
+            or snapshot_support()['tree_snapshot_shape'](newest), 'Selected publication is incomplete; refusing fallback')
     return newest
 
 
@@ -750,7 +751,7 @@ def run_drill(config, receipt_path, backup_lock, owned, deadline, run_id):
                     'Private diagnostics overlap scratch parent')
         config = {**config, 'volumeMax': volume_max(config)}
         group = unit_cgroup(config, unit)
-        source = select_archive(share)
+        source = select_archive(share, config.get('archiveId') if backup_lock is None else None)
         receipt['archiveId'] = source.name
         root, identity = create_root(parent, run_id)
         receipt['scratchRoot'] = str(root)
@@ -886,6 +887,8 @@ def main():
     lock_fd = os.open(str(receipt_path) + '.lock', os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
     with os.fdopen(lock_fd, 'w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.backup_lock is None and config.get('archiveId') is not None:
+            receipt_path = canonical(str(receipt_path) + '.named')
         return orchestrate(config, receipt_path, backup_lock=args.backup_lock)
 
 

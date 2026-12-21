@@ -7,28 +7,32 @@ import {
   Clock,
   Effect,
   FileSystem,
+  Metric,
   Option,
   Path,
   Random,
   Result,
   Schema,
 } from "effect";
+import { systemError } from "effect/PlatformError";
 import type { PlatformError } from "effect/PlatformError";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
+import { tid } from "../../mailbox-client/src/tid.ts";
+import { outboxNotices } from "../src/outbox-view.ts";
 import * as Outbox from "../src/outbox.ts";
+import { readReceipts } from "../src/receipt-ledger.ts";
 
 const SENDER = "did:web:sender.invalid";
 
-const ID_CHARS = "abcdefghijklmnop";
-
-const idOf = (index: number) => `222222222222${ID_CHARS[index] ?? "z"}`;
+let batch = 0;
 
 const parked = (paths: Outbox.OutboxPaths, count: number) =>
   Effect.gen(function* writeParked() {
     const now = yield* Clock.currentTimeMillis;
-    const ids = Array.from({ length: count }, (_, index) => idOf(index));
+    batch += 1;
+    const ids = Array.from({ length: count }, (_, index) => tid(batch, index));
 
     for (const [index, id] of ids.entries()) {
       const envelope = yield* Schema.decodeUnknownEffect(
@@ -178,6 +182,249 @@ it.live.prop(
       expect(yield* Outbox.count(paths)).toBe(0);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 20 }, timeout: 60_000 }
+);
+
+const full = Effect.fail(
+  systemError(
+    Schema.TaggedStruct("Unknown", {
+      cause: Schema.Struct({ code: Schema.String }),
+      method: Schema.String,
+      module: Schema.String,
+    }).make({
+      cause: { code: "ENOSPC" },
+      method: "write",
+      module: "FileSystem",
+    })
+  )
+);
+
+const claimant = { alive: () => true, pid: 1 };
+
+it.effect.prop(
+  "a failed expiry, rejection or quarantine write keeps just that entry for retry and never starves the next send",
+  [
+    Schema.Literals(["expired", "rejected", "unreadable"]),
+    Schema.Literals(["directory", "write", "rename"]),
+  ],
+  ([kind, step]) =>
+    Effect.gen(function* isolateFailure() {
+      const fs = yield* FileSystem.FileSystem;
+      const paths = yield* pathsIn;
+      const [id, next] = yield* parked(paths, 2);
+
+      const first = Option.getOrThrow(
+        Option.fromNullishOr((yield* Outbox.list(paths))[0])
+      );
+
+      if (kind === "unreadable") {
+        yield* fs.writeFileString(first.file, "{");
+      } else if (kind === "expired") {
+        yield* Outbox.writeEntry(first.file, {
+          ...Result.getOrThrow(first.entry),
+          deliverBy: 0,
+        });
+      }
+
+      const disk: FileSystem.FileSystem = {
+        ...fs,
+        makeDirectory: (directory, options) =>
+          step === "directory" && directory === paths.failed
+            ? full
+            : fs.makeDirectory(directory, options),
+        rename: (from, to) =>
+          step === "rename" &&
+          to.startsWith(paths.failed) &&
+          (kind !== "unreadable" || to.endsWith(".unreadable"))
+            ? full
+            : fs.rename(from, to),
+        writeFileString: (file, text, options) =>
+          step === "write" && file.startsWith(paths.failed)
+            ? full
+            : fs.writeFileString(file, text, options),
+      };
+
+      const submits: string[] = [];
+
+      const flush = Outbox.flush(paths, SENDER, claimant, (entry) => {
+        submits.push(entry.messageId);
+
+        return entry.messageId === id
+          ? Effect.succeed(
+              SendOutcomes.Rejected({
+                error: new MailboxClientError({
+                  reason: "refused",
+                  status: 403,
+                }),
+              })
+            )
+          : acceptedFor(entry, 1);
+      });
+
+      const report = yield* flush.pipe(
+        Effect.provideService(FileSystem.FileSystem, disk)
+      );
+
+      expect(report.delivered.map((entry) => entry.messageId)).toEqual([next]);
+      expect(report.failed).toEqual([]);
+      expect(report.remaining).toBe(1);
+      expect(submits).toEqual(kind === "rejected" ? [id, next] : [next]);
+      expect((yield* Outbox.list(paths)).map(({ file }) => file)).toEqual([
+        first.file,
+      ]);
+      expect((yield* Outbox.summarize(paths)).failed).toBe(0);
+      yield* TestClock.adjust("1 second");
+      const recovered = yield* flush;
+      expect(recovered.failed).toHaveLength(1);
+      expect(recovered.delivered).toEqual([]);
+      expect(yield* Outbox.count(paths)).toBe(0);
+      expect((yield* Outbox.summarize(paths)).failed).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 24 }, timeout: 30_000 }
+);
+
+const firstReceipt = (paths: Outbox.OutboxPaths, session: string) =>
+  Effect.gen(function* defer() {
+    const [first] = yield* Outbox.list(paths);
+
+    if (first === undefined) {
+      return yield* Effect.die("Missing fixture entry");
+    }
+
+    const entry = Result.getOrThrow(first.entry);
+    yield* Outbox.deferReceipt(first.file, entry, {
+      acceptedAt: 0,
+      ackedAt: 12,
+      from: entry.from,
+      id: entry.messageId,
+      recipientGeneration: 4,
+      senderSession: session,
+      seq: 1,
+      to: entry.to,
+    });
+
+    return first.file;
+  });
+
+it.effect.prop(
+  "when both writes fail, a rename preserves acceptance past expiry; with no writable marker expiry cannot imply non-delivery",
+  [Schema.Boolean, Schema.Boolean],
+  ([renameFails, direct]) =>
+    Effect.gen(function* fullVolume() {
+      const fs = yield* FileSystem.FileSystem;
+      const paths = yield* pathsIn;
+      const [id] = yield* parked(paths, 1);
+
+      const disk: FileSystem.FileSystem = {
+        ...fs,
+        open: (file, options) =>
+          file.startsWith(`${paths.state}/receipts/`)
+            ? full
+            : fs.open(file, options),
+        rename: (from, to) =>
+          renameFails && to.includes(".accepted.") ? full : fs.rename(from, to),
+        writeFileString: () => full,
+      };
+
+      const before = yield* Metric.value(Outbox.repairAlarms);
+
+      if (direct) {
+        yield* firstReceipt(paths, "unknown").pipe(
+          Effect.provideService(FileSystem.FileSystem, disk)
+        );
+      } else {
+        const first = yield* Outbox.flush(paths, SENDER, claimant, (entry) =>
+          acceptedFor(entry, 1)
+        ).pipe(Effect.provideService(FileSystem.FileSystem, disk));
+
+        expect(first.delivered.map((entry) => entry.messageId)).toEqual([id]);
+        expect(first.remaining).toBe(1);
+      }
+
+      if (renameFails) {
+        yield* Effect.repeat(
+          firstReceipt(paths, "unknown").pipe(
+            Effect.provideService(FileSystem.FileSystem, disk)
+          ),
+          { times: 4 }
+        );
+      }
+
+      expect(yield* Outbox.count(paths)).toBe(1);
+      yield* TestClock.adjust("3 hours");
+
+      const report = yield* Outbox.flush(paths, SENDER, claimant, () =>
+        Effect.die("accepted mail must not be submitted again")
+      );
+
+      expect(yield* Outbox.count(paths)).toBe(0);
+
+      if (renameFails) {
+        expect((yield* Metric.value(Outbox.repairAlarms)).count).toBe(
+          before.count + 1
+        );
+        expect(outboxNotices(report).join(" ")).toContain(
+          "DELIVERY UNCONFIRMED"
+        );
+        expect(outboxNotices(report).join(" ")).not.toContain("NOT DELIVERED");
+      } else {
+        expect(report.failed).toEqual([]);
+        expect(yield* readReceipts(paths.state, { from: "tester" })).toEqual([
+          expect.objectContaining({
+            ackedAt: direct ? 12 : "unknown",
+            id,
+            recipientGeneration: direct ? 4 : "unknown",
+            seq: 1,
+          }),
+        ]);
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 10 }, timeout: 30_000 }
+);
+
+it.effect.prop(
+  "a stuck receipt alarms once across repeated repairs without losing a claim or stopping later mail when release fails",
+  [Schema.Int.check(Schema.isBetween({ maximum: 5, minimum: 2 }))],
+  ([count]) =>
+    Effect.gen(function* stuck() {
+      const fs = yield* FileSystem.FileSystem;
+      const paths = yield* pathsIn;
+      const ids = yield* parked(paths, count);
+      const file = yield* firstReceipt(paths, "x".repeat(4096));
+      yield* TestClock.adjust("6 minutes");
+      const before = yield* Metric.value(Outbox.repairAlarms);
+
+      yield* Effect.repeat(Outbox.repairReceipts(paths, claimant), {
+        times: 4,
+      });
+
+      const report = yield* Outbox.flush(paths, SENDER, claimant, (entry) =>
+        acceptedFor(entry, 1)
+      ).pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          rename: (from, to) => (to === file ? full : fs.rename(from, to)),
+        })
+      );
+
+      expect((yield* Metric.value(Outbox.repairAlarms)).count).toBe(
+        before.count + 1
+      );
+      expect(report.delivered.map((item) => item.messageId)).toEqual(
+        ids.slice(1)
+      );
+      expect(report.remaining).toBe(1);
+      expect(report.failed).toEqual([]);
+      expect(yield* Outbox.summarize(paths)).toMatchObject({
+        queued: 0,
+        receiptRepairs: 1,
+      });
+      yield* TestClock.adjust("3 minutes");
+      yield* Outbox.reclaimStale(paths, claimant);
+      expect((yield* Outbox.list(paths)).map((item) => item.file)).toEqual([
+        file,
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 4 }, timeout: 30_000 }
 );
 
 const Owner = Schema.Literals(["dead", "live-fresh", "live-stale"]);

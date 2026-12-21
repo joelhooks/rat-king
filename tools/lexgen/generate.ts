@@ -160,7 +160,23 @@ const stringExpression = (field: LexString) => {
     checks.push(`Schema.isMaxLength(${extra["x-maxCodeUnits"]})`);
   }
 
-  const base = `Runtime.lexString(${sortedString(field)})${checks.length === 0 ? "" : `.check(${checks.join(", ")})`}`;
+  const hasDefinition = [
+    field.description,
+    field.knownValues,
+    field.format,
+    field.minLength,
+    field.maxLength,
+    field.minGraphemes,
+    field.maxGraphemes,
+    field.enum,
+    field.const,
+  ].some((value) => value !== undefined);
+
+  const string = hasDefinition
+    ? `Runtime.lexString(${sortedString(field)})`
+    : "Schema.String";
+
+  const base = `${string}${checks.length === 0 ? "" : `.check(${checks.join(", ")})`}`;
 
   if (field.const !== undefined) {
     return `${base}.pipe(Schema.decodeTo(Schema.Literal(${quote(field.const)})))`;
@@ -235,16 +251,8 @@ const objectExpression = (
 
   const extra = Schema.decodeUnknownSync(Extensions)(field);
 
-  const keys = [
-    ...Object.keys(field.properties),
-    ...(tag === undefined ? [] : ["$type"]),
-  ].toSorted();
-
-  let result = `Schema.StructWithRest(Schema.Struct({${extra["x-strict"] === true ? fields.toSorted().join(",\n") : fields.join(",\n")}}), [Schema.Record(Schema.String, Runtime.Data)])`;
-
-  if (extra["x-strict"] === true) {
-    result += `.check(Schema.makeFilter((value) => Object.keys(value).every((key) => ${JSON.stringify(keys)}.includes(key)), { expected: ${quote(`only allowed keys: ${keys.join(", ")}`)} }))`;
-  }
+  const strict = extra["x-strict"] === true;
+  let result = `Runtime.lexObject(Schema.Struct({${(strict ? fields.toSorted() : fields).join(",\n")}})${strict ? ", true" : ""})`;
 
   const requiredWhen = extra["x-requiredWhen"];
 
@@ -471,7 +479,7 @@ const queryDeclarations = (parameters: LexXrpcParameters | undefined) => {
       return `${quote(key)}: ${schema}`;
     });
 
-  return `export const ParamsFromQuery = Schema.StructWithRest(Schema.Struct({ ${fields.join(",")} }), [Schema.Record(Schema.String, Runtime.Data)]).pipe(Schema.decodeTo(Params));
+  return `export const ParamsFromQuery = Runtime.lexObject(Schema.Struct({ ${fields.join(",")} })).pipe(Schema.decodeTo(Params));
 export const encodeParams = Effect.fn("lexicon.encodeParams")(function* encodeParams(params: ParamsValue) {
   return Query.entries(yield* Schema.decodeUnknownEffect(Query.Params)(yield* Schema.encodeEffect(ParamsFromQuery)(params)));
 });
@@ -774,12 +782,50 @@ export const generate = Effect.fn("lexgen.generate")(function* generate({
     );
   }
 
+  const destination = path.join(root, "packages/lexicon");
+
+  const metadata = yield* Schema.decodeEffect(
+    Schema.fromJsonString(Schema.JsonObject)
+  )(yield* fs.readFileString(path.join(destination, "package.json")));
+
+  const entrypoints = new Map([
+    [".", "./src/mailbox-client.ts"],
+    ["./desk-guard", "./desk-guard.ts"],
+    ["./env-report", "./env-report.ts"],
+    ["./passes", "./passes.ts"],
+    ["./pass-request", "./pass-request.ts"],
+    ["./pass-webcrypto", "./adapters/pass-webcrypto.ts"],
+    ["./turns", "./turns.ts"],
+    ["./trust", "./trust.ts"],
+    ["./webcrypto", "./adapters/webcrypto.ts"],
+  ]);
+
+  for (const name of [...outputs.keys()].toSorted()) {
+    const subpath = `./${path.basename(name, ".ts")}`;
+
+    if (entrypoints.has(subpath)) {
+      return yield* new GenerationError({
+        reason: `Duplicate Lexicon export: ${subpath}`,
+      });
+    }
+
+    entrypoints.set(subpath, `./${name}`);
+  }
+
+  outputs.set(
+    "package.json",
+    JSON.stringify(
+      { ...metadata, exports: Object.fromEntries(entrypoints) },
+      null,
+      2
+    )
+  );
+
   outputs.set(
     "manifest.json",
     `${JSON.stringify({ effect: manifest.devDependencies.effect, generatorVersion: version, sourceDigest: digest.digest("hex"), sources: sources.map((source) => path.relative(root, source).split(path.sep).join("/")) }, null, 2)}\n`
   );
   const expected = new Set(outputs.keys());
-  const destination = path.join(root, "packages/lexicon");
   const src = path.join(destination, "src");
 
   if (yield* fs.exists(src)) {

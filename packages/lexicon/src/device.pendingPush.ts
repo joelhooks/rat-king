@@ -4,7 +4,7 @@ import * as Schema from "effect/Schema";
 import * as Query from "./query.ts";
 import * as Runtime from "./runtime.ts";
 
-export const Notice = Schema.StructWithRest(
+export const Notice = Runtime.lexObject(
   Schema.Struct({
     admissionSeq: Schema.Int.check(
       Schema.isGreaterThanOrEqualTo(1),
@@ -20,19 +20,17 @@ export const Notice = Schema.StructWithRest(
     ),
     title: Runtime.lexString({ maxLength: 128, type: "string" }),
     token: Runtime.lexString({ maxLength: 512, minLength: 2, type: "string" }),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type NoticeValue = typeof Notice.Type;
 
-export const Params = Schema.StructWithRest(
+export const Params = Runtime.lexObject(
   Schema.Struct({
     recipientDid: Runtime.lexString({ format: "did", type: "string" }).pipe(
       Schema.brand("Lexicon:did")
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type ParamsValue = typeof Params.Type;
@@ -41,16 +39,14 @@ export const Input = Schema.Undefined;
 
 export type InputValue = typeof Input.Type;
 
-export const Output = Schema.StructWithRest(
-  Schema.Struct({ notice: Schema.optionalKey(Notice) }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+export const Output = Runtime.lexObject(
+  Schema.Struct({ notice: Schema.optionalKey(Notice) })
 );
 
 export type OutputValue = typeof Output.Type;
 
-export const ParamsFromQuery = Schema.StructWithRest(
-  Schema.Struct({ recipientDid: Schema.String }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+export const ParamsFromQuery = Runtime.lexObject(
+  Schema.Struct({ recipientDid: Schema.String })
 ).pipe(Schema.decodeTo(Params));
 
 export const encodeParams = Effect.fn("lexicon.encodeParams")(

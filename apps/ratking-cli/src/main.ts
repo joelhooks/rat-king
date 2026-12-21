@@ -24,6 +24,7 @@ import { resolveCommand } from "./resolve-command.ts";
 import { retiredImportCommand } from "./retired-import.ts";
 import { roleCommand } from "./roles.ts";
 import { seedNameStateCommand } from "./seed-name-state.ts";
+import { sentCommand } from "./sent-command.ts";
 import { snapshotCommand } from "./snapshot-command.ts";
 import {
   operatorInThread,
@@ -36,6 +37,7 @@ export const command = Command.make("ratking").pipe(
   Command.withDescription(ROOT_DESCRIPTION),
   Command.withSubcommands([
     sendCommand,
+    sentCommand,
     askCommand,
     replyCommand,
     inboxCommand,

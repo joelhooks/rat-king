@@ -232,6 +232,9 @@ importers:
       '@oxlint/plugins':
         specifier: 1.88.0
         version: 1.88.0
+      '@rat-king/alchemy-nest':
+        specifier: workspace:*
+        version: link:packages/alchemy-nest
       '@types/node':
         specifier: 24.19.2
         version: 24.19.2
@@ -604,12 +607,18 @@ importers:
       '@atproto/lexicon':
         specifier: 0.7.16
         version: 0.7.16
+      '@atproto/syntax':
+        specifier: 0.7.6
+        version: 0.7.6
       '@ipld/dag-cbor':
         specifier: 10.0.2
         version: 10.0.2
       effect:
         specifier: 4.1.4
         version: 4.1.4
+      multiformats:
+        specifier: 13.4.2
+        version: 13.4.2
 
   packages/mailbox-client:
     dependencies:
@@ -810,6 +819,9 @@ importers:
       '@effect/vitest':
         specifier: 4.1.4
         version: 4.1.4(effect@4.1.4)(vitest@5.1.2(@types/node@24.19.2)(vite@8.3.4(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)))
+      esbuild:
+        specifier: 0.28.2
+        version: 0.28.2
 
   packages/work-domain:
     dependencies:

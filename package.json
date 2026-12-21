@@ -29,6 +29,7 @@
     "@effect/tsgo": "0.54.0",
     "@effect/vitest": "4.1.4",
     "@oxlint/plugins": "1.88.0",
+    "@rat-king/alchemy-nest": "workspace:*",
     "@types/node": "24.19.2",
     "@xstate/effect": "1.0.0-beta.4",
     "@xstate/test": "2.0.0-beta.6",

@@ -17,6 +17,14 @@ const effect = fileURLToPath(
   new URL("../anti-slop/effect/index.ts", import.meta.url)
 );
 
+const plugins = {
+  "anti-slop": generic,
+  "anti-slop-effect": effect,
+  "rat-stack-boundaries": fileURLToPath(
+    new URL("../../../scripts/oxlint-plugin-boundaries.ts", import.meta.url)
+  ),
+};
+
 const LintOutput = Schema.fromJsonString(
   Schema.Struct({
     diagnostics: Schema.Array(Schema.Struct({ code: Schema.String })),
@@ -34,7 +42,7 @@ export const spelling = Schema.Struct({
 });
 
 export const diagnostics = (
-  category: "anti-slop" | "anti-slop-effect",
+  category: keyof typeof plugins,
   rule: string,
   source: string,
   count: number,
@@ -54,12 +62,13 @@ export const diagnostics = (
         jsPlugins: [
           {
             name: category,
-            specifier: category === "anti-slop" ? generic : effect,
+            specifier: plugins[category],
           },
         ],
         rules: { [`${category}/${rule}`]: "error" },
       })
     );
+    yield* fs.makeDirectory(path.dirname(file), { recursive: true });
     yield* fs.writeFileString(file, source);
 
     const child = yield* processSpawner.spawn(

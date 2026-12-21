@@ -10,6 +10,7 @@ import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
 import {
+  payload,
   recipientDid,
   sealed,
   senderDid,
@@ -21,6 +22,7 @@ import {
   LeaseAuthority,
   leaseLayer,
 } from "../src/mailbox.ts";
+import { MailboxStore } from "../src/store.ts";
 import { documents, testStore, unleasedSender } from "./helpers.ts";
 
 it.effect.prop(
@@ -29,8 +31,9 @@ it.effect.prop(
     Arbitrary.schema(
       Schema.Int.check(Schema.isBetween({ maximum: 100, minimum: 1 }))
     ),
+    Schema.Literals(["aad", "suite", "enc", "ciphertext", "version"]),
   ],
-  ([elapsed]) =>
+  ([elapsed, field]) =>
     Effect.gen(function* mailboxProof() {
       const sample = yield* sealed();
 
@@ -72,17 +75,51 @@ it.effect.prop(
       expect(first.receipt.recordedAt).toBe("2026-10-11T00:00:00.000Z");
       yield* TestClock.adjust(elapsed);
       expect(yield* sender.send({ envelope: sample.envelope })).toEqual(first);
+
+      const afterRotation = yield* MailboxHandlers.pipe(
+        Effect.provide(
+          handlersLayer.pipe(
+            Layer.provide(unleasedSender),
+            Layer.provide(storage.layer),
+            Layer.provide(staticResolver([])),
+            Layer.provide(Layer.succeed(Caller, { did: senderDid }))
+          )
+        )
+      );
+
+      const { envelope } = sample;
+
+      const fresh = {
+        ...envelope,
+        aad: {
+          ...envelope.aad,
+          messageId: payload("3m7x2ka4xv22b").aad.messageId,
+        },
+      };
+
+      const changes = {
+        aad: { ...envelope.aad, extra: elapsed },
+        ciphertext: Uint8Array.of(...envelope.ciphertext, elapsed),
+        enc: Uint8Array.of(...envelope.enc, elapsed),
+        suite: { ...envelope.suite, aeadId: envelope.suite.aeadId + elapsed },
+        version: envelope.version + elapsed,
+      };
+
+      expect(yield* afterRotation.send({ envelope })).toEqual(first);
       expect(
-        (yield* sender
-          .send({
-            envelope: { ...sample.envelope, ciphertext: new Uint8Array([1]) },
+        yield* Effect.flip(
+          afterRotation.send({
+            envelope: { ...envelope, [field]: changes[field] },
           })
-          .pipe(Effect.exit))._tag
-      ).toBe("Failure");
+        )
+      ).toMatchObject({ error: "Conflict", status: 409 });
       expect(
-        (yield* recipient.send({ envelope: sample.envelope }).pipe(Effect.exit))
-          ._tag
-      ).toBe("Failure");
+        yield* Effect.flip(afterRotation.send({ envelope: fresh }))
+      ).toMatchObject({ error: "Forbidden", status: 403 });
+      expect(yield* Effect.flip(recipient.send({ envelope }))).toMatchObject({
+        error: "Forbidden",
+        status: 403,
+      });
 
       const params = yield* Schema.decodeUnknownEffect(List.Params)({
         limit: 1,
@@ -204,5 +241,25 @@ it.effect.prop(
           )
           .pipe(Effect.exit))._tag
       ).toBe("Failure");
+
+      const store = yield* MailboxStore.pipe(Effect.provide(storage.layer));
+      const retiredAt = yield* Clock.currentTimeMillis;
+
+      const watermark = yield* store.transaction((tx) => {
+        tx.setRetirement({ by: recipientDid, name: "recipient", retiredAt });
+
+        return tx.watermark();
+      });
+
+      expect(yield* afterRotation.send({ envelope })).toEqual(first);
+      expect(
+        yield* Effect.flip(sender.send({ envelope: fresh }))
+      ).toMatchObject({
+        error: "Retired",
+        status: 410,
+      });
+      expect(yield* store.readTransaction((tx) => tx.watermark())).toBe(
+        watermark
+      );
     }).pipe(Effect.scoped)
 );

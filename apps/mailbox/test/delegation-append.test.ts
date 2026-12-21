@@ -151,15 +151,20 @@ it.effect.prop(
 
       let attempts = 0;
       const copied: string[] = [];
+      const wakeReceipts: Defs.ReceiptValue[] = [];
 
       const transport = Layer.succeed(DelegationTransport, {
         append: (_did, copy) =>
           Effect.gen(function* appendCopy() {
             attempts += 1;
 
-            yield* acceptDelegated(copy).pipe(
+            const admission = yield* acceptDelegated(copy).pipe(
               Effect.provide(delegateStorage.layer)
             );
+
+            if (Option.isSome(admission)) {
+              wakeReceipts.push(admission.value);
+            }
 
             if (attempts === 1) {
               return yield* failure("MailboxUnavailable", 503);
@@ -284,6 +289,9 @@ it.effect.prop(
         const copyEvent = yield* Schema.decodeUnknownEffect(
           Schema.toType(Defs.MessageEvent)
         )(copy);
+
+        expect(attempts).toBe(2);
+        expect(wakeReceipts).toEqual([copyEvent.receipt]);
 
         yield* delegateStore.transaction((tx) => {
           tx.setLease({

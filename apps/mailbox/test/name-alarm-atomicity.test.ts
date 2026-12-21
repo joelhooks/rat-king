@@ -23,7 +23,6 @@ it.effect(
         () => {
           committed += 1;
         },
-        Effect.void,
         false,
         {
           transaction: (operation, staged) => {
@@ -56,7 +55,11 @@ it.effect(
       expect(committed).toBe(0);
       expect(wasStaged).toBe(true);
       expect(pendingNameState(sql)).toBeUndefined();
-      const state = yield* store.transaction((tx) => standingState(sql, tx));
+
+      const state = yield* store.readTransaction((tx) =>
+        standingState(sql, tx)
+      );
+
       expect(state.version).toBe(0);
       expect(state.retirement).toBeNull();
     }).pipe(Effect.scoped)

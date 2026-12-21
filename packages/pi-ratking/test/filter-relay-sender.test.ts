@@ -3,6 +3,7 @@ import { it } from "@effect/vitest";
 import * as AttentionStatus from "@rat-king/lexicon/attention.status";
 import * as Defs from "@rat-king/lexicon/defs";
 import * as List from "@rat-king/lexicon/mailbox.list";
+import * as Page from "@rat-king/lexicon/mailbox.listPage";
 import type { LexMap } from "@rat-king/lexicon/runtime";
 import { ownIdentity, prepare } from "@rat-king/mailbox-client";
 import { filterTrace } from "@rat-king/ratking-client/attend";
@@ -150,6 +151,27 @@ it.live.prop(
                   leaseId: "3mxjs56afmy5a",
                 },
               };
+              break;
+            }
+
+            case Page.Method.nsid: {
+              const { id: matchedId } = yield* Schema.decodeUnknownEffect(
+                Page.Params
+              )({
+                id: url.searchParams.get("id"),
+                recipientDid: url.searchParams.get("recipientDid"),
+              });
+
+              output = yield* Schema.encodeEffect(Page.Output)({
+                events: [],
+                latestSeq: events.length,
+                ...(matchedId === undefined ? undefined : { matchedId }),
+                messages: events.flatMap(({ envelope, receipt, seq }) =>
+                  envelope.aad.messageId === matchedId
+                    ? [{ admissionSeq: seq, envelope, receipt }]
+                    : []
+                ),
+              });
               break;
             }
 

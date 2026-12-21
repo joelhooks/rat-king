@@ -56,8 +56,8 @@ export interface CursorRequest {
   readonly watermark: number;
 }
 
-export const decodeCursor = Effect.fn("Mailbox.decodeCursor")(
-  function* decodeCursor(request: CursorRequest) {
+export const authenticateCursor = Effect.fn("Mailbox.authenticateCursor")(
+  function* authenticateCursor(request: Omit<CursorRequest, "watermark">) {
     const [payload = "", signature = "", extra] = request.token.split(".");
 
     if (!payload || !signature || extra !== undefined) {
@@ -112,7 +112,6 @@ export const decodeCursor = Effect.fn("Mailbox.decodeCursor")(
     }
 
     if (
-      cursor.throughSeq > request.watermark ||
       cursor.lastSeq > cursor.throughSeq ||
       cursor.lastSeq < request.afterSeq ||
       cursor.throughSeq < request.afterSeq
@@ -127,4 +126,20 @@ export const decodeCursor = Effect.fn("Mailbox.decodeCursor")(
   Effect.mapError((error) =>
     Schema.is(XrpcFailure)(error) ? error : failure("InvalidCursor")
   )
+);
+
+export const decodeCursor = Effect.fn("Mailbox.decodeCursor")(
+  function* decodeCursor(request: CursorRequest) {
+    const cursor = yield* authenticateCursor(request);
+
+    if (cursor.throughSeq > request.watermark) {
+      return yield* failure(
+        "InvalidCursor",
+        400,
+        "Cursor position outside snapshot"
+      );
+    }
+
+    return cursor;
+  }
 );

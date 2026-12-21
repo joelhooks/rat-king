@@ -70,7 +70,7 @@ const fixture = (entry: string) => {
 };
 
 it.effect(
-  "participants can read the original opaque admission across send, deliver, ack and resend through authenticated HTTP",
+  "authenticated HTTP preserves opaque admission across send, deliver, ack and resend without a second hosted wake",
   fixture("admission-read-worker")
 );
 

@@ -47,5 +47,6 @@ export const Outcome = Schema.Union([
 export const AlarmHeartbeat = Schema.Struct({
   at: Schema.Finite,
   consecutiveFailures: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  degradedSince: Schema.optionalKey(Schema.Finite),
   outcome: Outcome,
 });

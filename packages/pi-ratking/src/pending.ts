@@ -148,19 +148,39 @@ interface Carried {
   readonly details?: unknown;
 }
 
-const shownIn = (value: Carried): readonly string[] =>
-  Option.match(Schema.decodeUnknownOption(ShownMail)(value), {
-    onNone: () =>
-      Option.match(Schema.decodeUnknownOption(ShownDigest)(value), {
-        onNone: () =>
-          Option.match(Schema.decodeUnknownOption(ShownArbited)(value), {
-            onNone: () => [],
-            onSome: (arbited) => arbited.details.receipt.ids,
-          }),
-        onSome: (digest) => digest.details.ids,
-      }),
-    onSome: (mail) => [mail.details.id],
-  });
+const decodeMail = Schema.decodeUnknownOption(ShownMail);
+
+const decodeDigest = Schema.decodeUnknownOption(ShownDigest);
+
+const decodeArbited = Schema.decodeUnknownOption(ShownArbited);
+
+const shownIn = (value: Carried): readonly string[] => {
+  switch (value.customType) {
+    case MAIL_MESSAGE:
+    case "ratking_record_notice": {
+      const mail = decodeMail(value);
+
+      return Option.isSome(mail) ? [mail.value.details.id] : [];
+    }
+
+    case DIGEST_MESSAGE:
+    case WAKE_MESSAGE: {
+      const digest = decodeDigest(value);
+
+      if (Option.isSome(digest)) {
+        return digest.value.details.ids;
+      }
+
+      const arbited = decodeArbited(value);
+
+      return Option.isSome(arbited) ? arbited.value.details.receipt.ids : [];
+    }
+
+    default: {
+      return [];
+    }
+  }
+};
 
 export const shownIds = (message: SessionMessage): readonly string[] =>
   message.role === "custom" && message.customType !== undefined
@@ -183,6 +203,74 @@ export const shownInHistory = (
         : []
     )
   );
+
+class ShownIndex extends Set<string> {
+  readonly order = new Map<string, number>();
+
+  record(id: string) {
+    if (!this.has(id)) {
+      this.order.set(id, this.size);
+      this.add(id);
+    }
+  }
+}
+
+export const shownCursor = () => {
+  let index = new ShownIndex();
+  let through = 0;
+  let tail: HistoryEntry | undefined;
+
+  return (entries: readonly HistoryEntry[]): ReadonlySet<string> => {
+    if (through > 0 && entries[through - 1] !== tail) {
+      index = new ShownIndex();
+      through = 0;
+    }
+
+    for (; through < entries.length; through += 1) {
+      const entry = entries[through];
+
+      if (entry?.type === "custom_message" && entry.customType !== undefined) {
+        for (const id of shownIn({
+          customType: entry.customType,
+          details: entry.details,
+        })) {
+          index.record(id);
+        }
+      }
+    }
+
+    tail = entries.at(-1);
+
+    return index;
+  };
+};
+
+export const shownPending = (
+  shown: ReadonlySet<string>,
+  sources: readonly Iterable<string>[]
+) => {
+  const matches = new Set<string>();
+
+  for (const source of sources) {
+    for (const id of source) {
+      if (shown.has(id)) {
+        matches.add(id);
+      }
+    }
+  }
+
+  if (matches.size < 2) {
+    return matches;
+  }
+
+  if (shown instanceof ShownIndex) {
+    return [...matches].toSorted(
+      (a, b) => (shown.order.get(a) ?? 0) - (shown.order.get(b) ?? 0)
+    );
+  }
+
+  return [...shown].filter((id) => matches.has(id));
+};
 
 export interface FlushDelivery {
   readonly deliverAs: DeliverAs;
@@ -296,6 +384,10 @@ export const inbox = (host: MailHost) => {
           digested.add(mail.id);
         }
       }
+    },
+    ids: function* ids() {
+      yield* pending.keys();
+      yield* digested;
     },
     shown: (id: string) => {
       pending.delete(id);

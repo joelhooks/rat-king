@@ -4,29 +4,23 @@ import * as Schema from "effect/Schema";
 import * as Query from "./query.ts";
 import * as Runtime from "./runtime.ts";
 
-export const Auth = Schema.StructWithRest(
-  Schema.Struct({ token: Runtime.lexString({ type: "string" }) }),
-  [Schema.Record(Schema.String, Runtime.Data)]
-);
+export const Auth = Runtime.lexObject(Schema.Struct({ token: Schema.String }));
 
 export type AuthValue = typeof Auth.Type;
 
-export const Params = Schema.StructWithRest(Schema.Struct({}), [
-  Schema.Record(Schema.String, Runtime.Data),
-]);
+export const Params = Runtime.lexObject(Schema.Struct({}));
 
 export type ParamsValue = typeof Params.Type;
 
 export const Message = Schema.Union([
-  Schema.StructWithRest(
+  Runtime.lexObject(
     Schema.Struct({
       $type: Schema.Literal("sh.mschf.ratking.mailbox.subscribeTraffic#notice"),
       seq: Schema.Int.check(
         Schema.isGreaterThanOrEqualTo(0),
         Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
       ),
-    }),
-    [Schema.Record(Schema.String, Runtime.Data)]
+    })
   ),
   Runtime.TaggedMap.check(
     Schema.makeFilter(
@@ -41,9 +35,9 @@ export const Message = Schema.Union([
 
 export type MessageValue = typeof Message.Type;
 
-export const ParamsFromQuery = Schema.StructWithRest(Schema.Struct({}), [
-  Schema.Record(Schema.String, Runtime.Data),
-]).pipe(Schema.decodeTo(Params));
+export const ParamsFromQuery = Runtime.lexObject(Schema.Struct({})).pipe(
+  Schema.decodeTo(Params)
+);
 
 export const encodeParams = Effect.fn("lexicon.encodeParams")(
   function* encodeParams(params: ParamsValue) {
@@ -80,14 +74,13 @@ export const Method = {
   path: "/xrpc/sh.mschf.ratking.mailbox.subscribeTraffic",
 } as const;
 
-export const Notice = Schema.StructWithRest(
+export const Notice = Runtime.lexObject(
   Schema.Struct({
     seq: Schema.Int.check(
       Schema.isGreaterThanOrEqualTo(0),
       Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type NoticeValue = typeof Notice.Type;

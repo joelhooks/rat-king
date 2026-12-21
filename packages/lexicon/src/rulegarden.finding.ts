@@ -2,25 +2,18 @@ import * as Schema from "effect/Schema";
 
 import * as Runtime from "./runtime.ts";
 
-export const Quote = Schema.StructWithRest(
+export const Quote = Runtime.lexObject(
   Schema.Struct({
-    source: Runtime.lexString({ type: "string" }).check(
-      Schema.isMinLength(1),
-      Schema.isMaxLength(300)
-    ),
-    text: Runtime.lexString({ type: "string" }).check(
-      Schema.isMinLength(1),
-      Schema.isMaxLength(600)
-    ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+    source: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(300)),
+    text: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(600)),
+  })
 );
 
 export type QuoteValue = typeof Quote.Type;
 
-export const Source = Schema.StructWithRest(
+export const Source = Runtime.lexObject(
   Schema.Struct({
-    host: Runtime.lexString({ type: "string" }).check(
+    host: Schema.String.check(
       Schema.isPattern(/^[a-z0-9-]+$/u),
       Schema.isMinLength(1),
       Schema.isMaxLength(64)
@@ -29,24 +22,15 @@ export const Source = Schema.StructWithRest(
       Schema.isGreaterThanOrEqualTo(1),
       Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
     ),
-    path: Runtime.lexString({ type: "string" }).check(
-      Schema.isMinLength(1),
-      Schema.isMaxLength(512)
-    ),
-    quote: Runtime.lexString({ type: "string" }).check(
-      Schema.isMinLength(1),
-      Schema.isMaxLength(1200)
-    ),
-    sha256: Runtime.lexString({ type: "string" }).check(
-      Schema.isPattern(/^[a-f0-9]{64}$/u)
-    ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+    path: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(512)),
+    quote: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1200)),
+    sha256: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u)),
+  })
 );
 
 export type SourceValue = typeof Source.Type;
 
-export const Main = Schema.StructWithRest(
+export const Main = Runtime.lexObject(
   Schema.Struct({
     $type: Schema.Literal("sh.mschf.rulegarden.finding"),
     action: Runtime.lexString({
@@ -82,19 +66,11 @@ export const Main = Schema.StructWithRest(
         Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
       )
     ),
-    claim: Runtime.lexString({ type: "string" }).check(
-      Schema.isMinLength(1),
-      Schema.isMaxLength(1200)
-    ),
+    claim: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1200)),
     evidence: Schema.Array(
-      Runtime.lexString({ type: "string" }).check(
-        Schema.isMinLength(1),
-        Schema.isMaxLength(600)
-      )
+      Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(600))
     ).check(Schema.isMinLength(0), Schema.isMaxLength(9_007_199_254_740_991)),
-    id: Runtime.lexString({ type: "string" }).check(
-      Schema.isPattern(/^[a-f0-9]{64}$/u)
-    ),
+    id: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u)),
     joelQuote: Schema.NullOr(Quote),
     kind: Runtime.lexString({
       enum: ["principle", "contradiction", "bloat", "stale"],
@@ -110,21 +86,12 @@ export const Main = Schema.StructWithRest(
     }).pipe(
       Schema.decodeTo(Schema.Literals(["always", "skill-trigger", "on-demand"]))
     ),
-    owner: Runtime.lexString({ type: "string" }).check(
-      Schema.isMinLength(1),
-      Schema.isMaxLength(200)
-    ),
-    peon: Runtime.lexString({ type: "string" }).check(
-      Schema.isMinLength(1),
-      Schema.isMaxLength(200)
-    ),
+    owner: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200)),
+    peon: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200)),
     principles: Schema.Array(
-      Runtime.lexString({ type: "string" }).check(
-        Schema.isMinLength(1),
-        Schema.isMaxLength(300)
-      )
+      Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(300))
     ).check(Schema.isMinLength(0), Schema.isMaxLength(9_007_199_254_740_991)),
-    proposal: Runtime.lexString({ type: "string" }).check(
+    proposal: Schema.String.check(
       Schema.isMinLength(1),
       Schema.isMaxLength(1600)
     ),
@@ -137,47 +104,14 @@ export const Main = Schema.StructWithRest(
       Schema.isMaxLength(9_007_199_254_740_991)
     ),
     staleRefs: Schema.Array(
-      Runtime.lexString({ type: "string" }).check(
-        Schema.isMinLength(1),
-        Schema.isMaxLength(200)
-      )
+      Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200))
     ).check(Schema.isMinLength(0), Schema.isMaxLength(9_007_199_254_740_991)),
     wave: Schema.Int.check(
       Schema.isGreaterThanOrEqualTo(0),
       Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
     ),
   }),
-  [Schema.Record(Schema.String, Runtime.Data)]
-).check(
-  Schema.makeFilter(
-    (value) =>
-      Object.keys(value).every((key) =>
-        [
-          "$type",
-          "action",
-          "at",
-          "bytesSaved",
-          "claim",
-          "evidence",
-          "id",
-          "joelQuote",
-          "kind",
-          "load",
-          "owner",
-          "peon",
-          "principles",
-          "proposal",
-          "severity",
-          "spans",
-          "staleRefs",
-          "wave",
-        ].includes(key)
-      ),
-    {
-      expected:
-        "only allowed keys: $type, action, at, bytesSaved, claim, evidence, id, joelQuote, kind, load, owner, peon, principles, proposal, severity, spans, staleRefs, wave",
-    }
-  )
+  true
 );
 
 export type MainValue = typeof Main.Type;
