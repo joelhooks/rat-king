@@ -1,9 +1,6 @@
 import { HarnessFailure } from "@rat-king/agent-runtime";
 import { AgentMailbox } from "@rat-king/agent-runtime/mailbox-loop";
-import type {
-  LoopMailbox,
-  PendingMail,
-} from "@rat-king/agent-runtime/mailbox-loop";
+import type { LoopMailbox } from "@rat-king/agent-runtime/mailbox-loop";
 // @effect-diagnostics asyncFunction:off -- Local response.json Promise interface.
 /* oxlint-disable typescript/promise-function-async, promise/prefer-await-to-callbacks -- Local DO RPC and Request parsing adapters. */
 import { EnvelopeFailure } from "@rat-king/envelope";
@@ -18,6 +15,7 @@ import * as Renew from "@rat-king/lexicon/runtime.renewLease";
 import { base64url, DidResolver, serviceToken } from "@rat-king/mailbox-client";
 import { Clock, DateTime, Effect, Schema } from "effect";
 
+import { pendingSnapshot } from "./agent-snapshot.ts";
 import type { Bindings } from "./bindings.ts";
 import { documentsLayer } from "./documents.ts";
 import { fetchRequest } from "./worker.ts";
@@ -35,22 +33,6 @@ export const resolveAgentKey =
         () => new EnvelopeFailure({ reason: "Unauthorized agent envelope key" })
       )
     );
-
-const matchesSnapshot = (
-  receipt: Defs.ReceiptValue,
-  seq: number,
-  did: string
-) =>
-  receipt.seq === seq &&
-  Defs.isDeliveryStateKnown(receipt.state) &&
-  receipt.recipientDid === did;
-
-const matchesAdmission = ({ envelope, receipt }: Defs.MessageEventValue) =>
-  envelope.aad.senderDid === receipt.message.senderDid &&
-  envelope.aad.messageId ===
-    (receipt.delegatedFor === undefined
-      ? receipt.message.messageId
-      : receipt.originalId);
 
 interface LocalListParams {
   recipientDid: string;
@@ -256,112 +238,16 @@ export const agentMailbox = (env: Bindings, did: string, signing: CryptoKey) =>
 
         return yield* Effect.void;
       }),
-      pending: Effect.fn("AgentMailbox.pending")(
-        function* pending() {
-          const messages = new Map<string, PendingMail & { state: string }>();
-
-          let cursor: string | undefined;
-          let through: number | undefined;
-          let seen = 0;
-
-          const incomplete = new HarnessFailure({
-            operation: "list",
-            reason: "Incomplete mailbox snapshot",
-          });
-
-          do {
-            const params: LocalListParams = { recipientDid: did };
-
-            if (cursor !== undefined) {
-              params.cursor = cursor;
-            }
-
-            const page = yield* xrpc(List.Method.nsid, undefined, params).pipe(
-              Effect.flatMap(Schema.decodeUnknownEffect(List.Output))
-            );
-
-            through ??= page.throughSeq;
-
-            if (
-              page.throughSeq !== through ||
-              (page.cursor !== undefined &&
-                (page.cursor === "" || page.events.length === 0))
-            ) {
-              return yield* incomplete;
-            }
-
-            for (const raw of page.events) {
-              seen += 1;
-
-              if (raw.seq !== seen || seen > through) {
-                return yield* incomplete;
-              }
-
-              if (raw.$type === "sh.mschf.ratking.attention.receipt") {
-                continue;
-              }
-
-              if (
-                raw.$type !== "sh.mschf.ratking.defs#messageEvent" &&
-                raw.$type !== "sh.mschf.ratking.defs#receiptEvent"
-              ) {
-                return yield* incomplete;
-              }
-
-              const event = yield* Schema.decodeUnknownEffect(
-                Schema.toType(
-                  Schema.Union([Defs.MessageEvent, Defs.ReceiptEvent])
-                )
-              )(raw);
-
-              if (!matchesSnapshot(event.receipt, raw.seq, did)) {
-                return yield* incomplete;
-              }
-
-              const key = `${event.receipt.message.senderDid}/${event.receipt.message.messageId}`;
-
-              if (Schema.is(Defs.MessageEvent)(event)) {
-                if (messages.has(key) || !matchesAdmission(event)) {
-                  return yield* incomplete;
-                }
-
-                messages.set(key, {
-                  admittedAt: event.receipt.recordedAt,
-                  envelope: event.envelope,
-                  state: event.receipt.state,
-                });
-              } else {
-                const item = messages.get(key);
-
-                if (item === undefined) {
-                  return yield* incomplete;
-                }
-
-                item.state = event.receipt.state;
-              }
-            }
-
-            ({ cursor } = page);
-          } while (cursor !== undefined);
-
-          if (seen !== through) {
-            return yield* incomplete;
-          }
-
-          return [...messages.values()].flatMap((item) =>
-            ["accepted", "queued", "delivered"].includes(item.state)
-              ? [item]
-              : []
-          );
-        },
-        Effect.mapError(
-          () =>
-            new HarnessFailure({
-              operation: "list",
-              reason: "Cannot read mailbox snapshot",
-            })
-        )
-      ),
+      pending: () =>
+        pendingSnapshot(did, (cursor) =>
+          xrpc(
+            List.Method.nsid,
+            undefined,
+            cursor === undefined
+              ? { recipientDid: did }
+              : { cursor, recipientDid: did }
+          )
+        ),
       send: Effect.fn("AgentMailbox.send")(
         function* send(envelope) {
           yield* renew();

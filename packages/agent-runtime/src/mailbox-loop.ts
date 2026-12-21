@@ -141,8 +141,9 @@ export const drainMailbox = Effect.fn("Agent.drainMailbox")(
       processed += 1;
 
       if (
-        admittedAt === undefined ||
-        !(Date.parse(admittedAt) >= policy.wakeSince)
+        stored === undefined &&
+        (admittedAt === undefined ||
+          !(Date.parse(admittedAt) >= policy.wakeSince))
       ) {
         yield* journal.write(
           requestId,

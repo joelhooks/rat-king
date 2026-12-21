@@ -1,12 +1,14 @@
 import { it } from "@effect/vitest";
 import * as Defs from "@rat-king/lexicon/defs";
 import { MailboxHandlers } from "@rat-king/lexicon/mailbox-handlers";
+import * as List from "@rat-king/lexicon/mailbox.list";
 import * as Page from "@rat-king/lexicon/mailbox.listPage";
 import { assertTestCoverage, testPaths } from "@xstate/test/paths";
 import { Effect, FiberSet, Layer, Result, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
+import { pendingSnapshot } from "../src/agent-snapshot.ts";
 import { staticResolver } from "../src/auth.ts";
 import { pendingPush, registerDevice } from "../src/device.ts";
 import { listPage } from "../src/inbox-page.ts";
@@ -447,6 +449,214 @@ it.effect.prop(
         { receipt: message.current, seq: n + 1 },
       ]);
     }).pipe(Effect.scoped)
+);
+
+const deliveryLog = Effect.fnUntraced(function* deliveryLog(
+  at: number,
+  repeats: number
+) {
+  const storage = yield* store;
+  const service = yield* MailboxStore.pipe(Effect.provide(storage.layer));
+  const admitted = fixture("accepted", at, 1);
+  const { messageId } = admitted.envelope.aad;
+
+  const log = yield* service.transaction((tx) => {
+    put(tx, admitted);
+
+    for (let n = 1; n <= repeats; n += 1) {
+      deliverMessage(tx, sender, messageId, at + n);
+      redeliver(tx, at + n + 1);
+    }
+
+    const throughSeq = tx.watermark();
+
+    return { events: tx.events(0, throughSeq, 100), throughSeq };
+  });
+
+  return { admitted, ...(yield* Schema.encodeEffect(List.Output)(log)) };
+});
+
+it.effect.prop(
+  "a complete paged SQLite log folds repeated deliveries once at the original admission time",
+  [epoch, integer(1, 8), serial],
+  ([at, repeats, split]) =>
+    Effect.gen(function* complete() {
+      const { admitted, events, throughSeq } = yield* deliveryLog(at, repeats);
+      const cut = 1 + (split % (events.length - 1));
+
+      const pending = yield* pendingSnapshot(recipient, (cursor) =>
+        Effect.succeed(
+          cursor === undefined
+            ? { cursor: "next", events: events.slice(0, cut), throughSeq }
+            : { events: events.slice(cut), throughSeq }
+        )
+      );
+
+      expect(pending).toMatchObject([
+        { admittedAt: iso(at), envelope: admitted.envelope },
+      ]);
+    }).pipe(Effect.scoped),
+  { arbitrary: { runs: 20 } }
+);
+
+it.effect.prop(
+  "a gap in the SQLite log cannot authorize reconciliation",
+  [epoch, integer(1, 8), serial],
+  ([at, repeats, offset]) =>
+    Effect.gen(function* gap() {
+      const { events, throughSeq } = yield* deliveryLog(at, repeats);
+      const missing = offset % (events.length - 1);
+      expect(
+        yield* pendingSnapshot(recipient, () =>
+          Effect.succeed({
+            events: events.filter((_, index) => index !== missing),
+            throughSeq,
+          })
+        ).pipe(Effect.flip)
+      ).toMatchObject({ operation: "list" });
+    }).pipe(Effect.scoped),
+  { arbitrary: { runs: 12 } }
+);
+
+it.effect.prop(
+  "a wrong event or receipt number invalidates an otherwise full snapshot",
+  [epoch, Schema.Boolean],
+  ([at, changeEvent]) =>
+    Effect.gen(function* wrongSequence() {
+      const { events, throughSeq } = yield* deliveryLog(at, 2);
+
+      const queued = yield* Schema.decodeUnknownEffect(Defs.ReceiptEvent)(
+        events[1]
+      );
+
+      const wrong = yield* Schema.encodeEffect(Defs.ReceiptEvent)({
+        ...queued,
+        receipt: { ...queued.receipt, seq: queued.seq - 1 },
+      });
+
+      const rows = changeEvent
+        ? events.map((row, index) =>
+            index === events.length - 1 ? { ...row, seq: throughSeq - 1 } : row
+          )
+        : events.with(1, {
+            ...wrong,
+            $type: "sh.mschf.ratking.defs#receiptEvent",
+          });
+
+      const page = { events: rows, throughSeq };
+      yield* Schema.decodeUnknownEffect(List.Output)(page);
+      expect(
+        yield* pendingSnapshot(recipient, () => Effect.succeed(page)).pipe(
+          Effect.flip
+        )
+      ).toMatchObject({ operation: "list" });
+    }).pipe(Effect.scoped),
+  { arbitrary: { runs: 10 } }
+);
+
+it.effect.prop(
+  "a truncated final page cannot authorize reconciliation even when every visible row is valid",
+  [epoch, integer(1, 8), serial],
+  ([at, repeats, offset]) =>
+    Effect.gen(function* truncated() {
+      const { events, throughSeq } = yield* deliveryLog(at, repeats);
+      const cut = offset % events.length;
+      expect(
+        yield* pendingSnapshot(recipient, () =>
+          Effect.succeed({ events: events.slice(0, cut), throughSeq })
+        ).pipe(Effect.flip)
+      ).toMatchObject({ operation: "list" });
+    }).pipe(Effect.scoped),
+  { arbitrary: { runs: 12 } }
+);
+
+it.effect.prop(
+  "pages must retain the first watermark even if all events through it are present",
+  [epoch, integer(1, 8)],
+  ([at, repeats]) =>
+    Effect.gen(function* drift() {
+      const { events, throughSeq } = yield* deliveryLog(at, repeats);
+      expect(
+        yield* pendingSnapshot(recipient, (cursor) =>
+          Effect.succeed(
+            cursor === undefined
+              ? { cursor: "next", events: events.slice(0, 1), throughSeq }
+              : { events: events.slice(1), throughSeq: throughSeq + 1 }
+          )
+        ).pipe(Effect.flip)
+      ).toMatchObject({ operation: "list" });
+    }).pipe(Effect.scoped),
+  { arbitrary: { runs: 8 } }
+);
+
+it.effect.prop(
+  "an unknown event at the next sequence is not an ignorable attention receipt",
+  [epoch],
+  ([at]) =>
+    Effect.gen(function* unknown() {
+      const { events, throughSeq } = yield* deliveryLog(at, 1);
+
+      const page = {
+        events: [
+          ...events,
+          { $type: "example.future.event", seq: throughSeq + 1 },
+        ],
+        throughSeq: throughSeq + 1,
+      };
+
+      yield* Schema.decodeUnknownEffect(List.Output)(page);
+      expect(
+        yield* pendingSnapshot(recipient, () => Effect.succeed(page)).pipe(
+          Effect.flip
+        )
+      ).toMatchObject({ operation: "list" });
+    }).pipe(Effect.scoped),
+  { arbitrary: { runs: 6 } }
+);
+
+it.effect.prop(
+  "a repeated admission must echo the delivered receipt and the entire envelope",
+  [epoch, Schema.Literals(["receipt", "envelope", "sequence", "fresh"])],
+  ([at, change]) =>
+    Effect.gen(function* altered() {
+      const { events, throughSeq } = yield* deliveryLog(at, 2);
+
+      const last = yield* Schema.decodeUnknownEffect(Defs.MessageEvent)(
+        events.at(-1)
+      );
+
+      const replacement = {
+        ...last,
+        envelope:
+          change === "envelope"
+            ? { ...last.envelope, ciphertext: Uint8Array.of(99) }
+            : last.envelope,
+        receipt: {
+          ...last.receipt,
+          recordedAt:
+            change === "receipt" ? iso(at + 100) : last.receipt.recordedAt,
+          seq: {
+            envelope: last.receipt.seq,
+            fresh: throughSeq,
+            receipt: last.receipt.seq,
+            sequence: last.receipt.seq - 1,
+          }[change],
+        },
+      };
+
+      const wire = yield* Schema.encodeUnknownEffect(Defs.MessageEvent)(
+        replacement
+      );
+
+      const page = { events: [...events.slice(0, -1), wire], throughSeq };
+      yield* Schema.decodeUnknownEffect(List.Output)(page);
+      expect(
+        yield* pendingSnapshot(recipient, () => Effect.succeed(page)).pipe(
+          Effect.flip
+        )
+      ).toMatchObject({ operation: "list" });
+    }).pipe(Effect.scoped),
+  { arbitrary: { runs: 20 } }
 );
 
 it.effect.prop(

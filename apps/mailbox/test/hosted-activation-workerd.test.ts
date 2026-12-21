@@ -46,7 +46,7 @@ const worker :Workerd.Worker = (
 );`;
 
 it.effect(
-  "hosted activation bounds a real faux agent, keeps skipped mail readable, prevents reply loops and logs lost wake evidence",
+  "hosted activation recovers delivery without ack across restart, bounds work and keeps skipped mail readable",
   () =>
     Effect.gen(function* hostedActivation() {
       const fs = yield* FileSystem.FileSystem;

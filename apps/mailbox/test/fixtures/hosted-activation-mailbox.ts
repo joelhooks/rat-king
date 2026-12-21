@@ -20,6 +20,14 @@ export class Mailbox extends ProductionMailbox {
     super.recordWake(sender, tid, outcome);
   }
 
+  redeliveries() {
+    return [
+      ...this.ctx.storage.sql.exec(
+        "SELECT seq FROM events WHERE json_type(value,'$.envelope')='object' AND json_extract(value,'$.receipt.seq') < seq"
+      ),
+    ].length;
+  }
+
   breakSnapshot() {
     this.ctx.storage.sql.exec(
       "UPDATE events SET value=json_set(value, '$.seq', 3) WHERE seq=2"

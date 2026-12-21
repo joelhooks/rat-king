@@ -242,7 +242,9 @@ const interruptedInput = Effect.gen(function* interruptedInput() {
 
   const replies: string[] = [];
 
-  const services = (snapshot: "failed" | "eligible" | "settled" | "unowned") =>
+  const services = (
+    snapshot: "failed" | "eligible" | "settled" | "unowned" | "mismatch"
+  ) =>
     Layer.mergeAll(
       Layer.succeed(AgentKeys, {
         agreement: keys.recipient.privateKey,
@@ -259,7 +261,10 @@ const interruptedInput = Effect.gen(function* interruptedInput() {
         read: (requestId) =>
           Effect.succeed(
             requestId === abandoned && snapshot !== "unowned"
-              ? Journal.cases.submitted.make({ id, replyId: "3m7x2ka4xv22c" })
+              ? Journal.cases.submitted.make({
+                  id: snapshot === "mismatch" ? SubmissionId.make(id + 1) : id,
+                  replyId: "3m7x2ka4xv22c",
+                })
               : undefined
           ),
         replyId: () => Effect.succeed("3m7x2ka4xv22d"),
@@ -295,8 +300,8 @@ const interruptedInput = Effect.gen(function* interruptedInput() {
     id,
     layer: piDurableLayer(reopened, options, model, agent, true),
     replies,
-    run: (snapshot: Parameters<typeof services>[0]) =>
-      drainMailbox({ wakeSince: 0 }).pipe(Effect.provide(services(snapshot))),
+    run: (snapshot: Parameters<typeof services>[0], wakeSince = 0) =>
+      drainMailbox({ wakeSince }).pipe(Effect.provide(services(snapshot))),
   };
 });
 
@@ -318,6 +323,53 @@ it.live(
     })
 );
 
+it.live(
+  "moving the cutoff past a submitted question still completes its reply and unblocks the next question",
+  () =>
+    Effect.gen(function* movedCutoff() {
+      const fixture = yield* interruptedInput;
+      yield* Effect.gen(function* restart() {
+        yield* fixture.run("eligible", Date.parse("2026-02-01T00:00:00Z"));
+        expect(fixture.replies).toEqual(["3m7x2ka4xv22c"]);
+        yield* fixture.run("settled");
+        expect(fixture.replies).toEqual(["3m7x2ka4xv22c", "3m7x2ka4xv22d"]);
+      }).pipe(Effect.provide(fixture.layer));
+      expect(fixture.calls).toHaveLength(2);
+    })
+);
+
+it.live(
+  "reconciliation refuses to withdraw an input from a running scheduler",
+  () =>
+    Effect.gen(function* running() {
+      const executor = yield* restartStorage;
+
+      const storage = yield* Effect.promise(() =>
+        SqliteStorage.open(executor())
+      );
+
+      const started = yield* Deferred.make<boolean>();
+
+      const options = runtime((_context, stream) =>
+        hold(started, stream?.signal)
+      );
+
+      yield* Effect.gen(function* attempt() {
+        const harness = yield* AgentHarness;
+        yield* harness.submit({ content: "running", requestId: next });
+        yield* Deferred.await(started);
+        expect(
+          yield* harness.reconcile(() => Effect.succeed(true)).pipe(Effect.flip)
+        ).toMatchObject({
+          operation: "reconcile",
+          reason: "Cannot withdraw work while the scheduler is running",
+        });
+      }).pipe(
+        Effect.provide(piDurableLayer(storage, options, model, agent, true))
+      );
+    })
+);
+
 it.live("a failed snapshot cannot abort or resume a still-eligible input", () =>
   Effect.gen(function* incomplete() {
     const fixture = yield* interruptedInput;
@@ -327,9 +379,13 @@ it.live("a failed snapshot cannot abort or resume a still-eligible input", () =>
         operation: "list",
       });
       expect(fixture.calls).toHaveLength(0);
-      expect(yield* fixture.run("unowned").pipe(Effect.flip)).toMatchObject({
-        operation: "resume",
-      });
+
+      for (const snapshot of ["unowned", "mismatch"] as const) {
+        expect(yield* fixture.run(snapshot).pipe(Effect.flip)).toMatchObject({
+          operation: "resume",
+        });
+      }
+
       yield* fixture.run("eligible");
       expect(yield* harness.wait(fixture.id)).toMatchObject({
         answer: "Faux agent answer.",
