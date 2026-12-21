@@ -14,6 +14,7 @@
   "dependencies": {
     "@effect/platform-node": "4.1.4",
     "@modelcontextprotocol/sdk": "1.29.0",
+    "@rat-king/capability": "workspace:*",
     "@rat-king/ratking-client": "workspace:*",
     "effect": "4.1.4",
     "express": "5.2.1",

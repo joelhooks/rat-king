@@ -32,6 +32,7 @@ import {
 import { listView, rolesView } from "@rat-king/ratking-client/directory-view";
 import type { QuietAsk } from "@rat-king/ratking-client/errors";
 import { IssuerError } from "@rat-king/ratking-client/issuer";
+import { Ask, Whoami } from "@rat-king/ratking-client/operations";
 import { outboxStatusLine } from "@rat-king/ratking-client/outbox-view";
 import { LexiconRecord } from "@rat-king/ratking-client/payload";
 import { literalPrompt } from "@rat-king/ratking-client/prompt";
@@ -83,13 +84,13 @@ export const Action = Schema.Literals([
   "list-cwd",
   "send",
   "record",
-  "ask",
+  Ask.name,
   "handover",
   "reply",
   "read",
   "pending",
   "handled",
-  "status",
+  Whoami.piAction,
   "cancel",
   "claim",
   "connect",
@@ -118,7 +119,7 @@ export const ToolParams = Schema.Struct({
   cursor: Schema.optionalKey(Schema.String),
   cwd: Schema.optionalKey(Schema.String),
   delegate: Schema.optionalKey(Schema.String),
-  dueBy: Schema.optionalKey(Schema.Finite),
+  dueBy: Ask.timing.fields.dueBy,
   encrypt: Schema.optionalKey(Schema.Boolean),
   exempt: Schema.optionalKey(
     Schema.Array(Schema.String).check(Schema.isMaxLength(16))
@@ -164,7 +165,7 @@ export const ToolParams = Schema.Struct({
   to: Schema.optionalKey(Schema.String),
   type: Schema.optionalKey(Schema.String),
   until: Schema.optionalKey(Schema.String),
-  wait: Schema.optionalKey(Schema.Boolean),
+  wait: Ask.timing.fields.wait,
 });
 
 const AttentionParams = Schema.Struct({
@@ -815,7 +816,7 @@ export const runAction = Effect.fn("RatKing.runAction")(function* runAction(
         )
       )
     ),
-    Match.when("status", () =>
+    Match.when(Whoami.piAction, () =>
       Effect.all([ratking.status, Clock.currentTimeMillis]).pipe(
         Effect.map(([status, now]) => {
           const text = [
@@ -1171,7 +1172,7 @@ export const runAction = Effect.fn("RatKing.runAction")(function* runAction(
         );
       })
     ),
-    Match.when("ask", () =>
+    Match.when(Ask.name, () =>
       Effect.gen(function* ask() {
         const to = yield* needTo(params);
         const message = yield* needMessage(params, lead);
@@ -1182,27 +1183,21 @@ export const runAction = Effect.fn("RatKing.runAction")(function* runAction(
           onPhase
         );
 
-        if (params.dueBy !== undefined) {
-          Object.assign(askOptions, { dueBy: params.dueBy });
-        }
-
-        if (params.wait !== undefined) {
-          Object.assign(askOptions, { wait: params.wait });
-        }
-
         if (params.wait === true && dispatch !== undefined) {
           Object.assign(askOptions, {
             onDelivered: Ref.set(dispatch, "delivered"),
           });
         }
 
-        const { delivered, reply } = yield* ratking.ask(
+        const { delivered, reply } = yield* Ask.invoke(
+          ratking,
           to,
           message,
+          askOptions,
+          params,
           params.wait === true
             ? `${params.timeoutSeconds ?? 600} seconds`
-            : askTimeout,
-          askOptions
+            : askTimeout
         );
 
         if (reply === undefined) {

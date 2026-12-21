@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     ".": "./src/ratking.ts",
+    "./operations": "./src/operations.ts",
     "./*": "./src/*.ts"
   },
   "dependencies": {

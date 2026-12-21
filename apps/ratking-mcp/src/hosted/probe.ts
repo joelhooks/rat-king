@@ -6,6 +6,7 @@ import {
   OAuthProtectedResourceMetadataSchema,
   OAuthTokensSchema,
 } from "@modelcontextprotocol/sdk/shared/auth.js";
+import { Whoami } from "@rat-king/ratking-client/operations";
 import { Clock, Effect, Option, Schema } from "effect";
 
 import { PROBE_CLIENT_ID } from "./grants.ts";
@@ -36,8 +37,6 @@ const json = async (response: Response) => {
 
   return parsed;
 };
-
-const Identity = Schema.Struct({ did: Schema.String, name: Schema.String });
 
 const Refused = Schema.Struct({ failed: Schema.String });
 
@@ -146,7 +145,7 @@ export const probe = Effect.fn("RatkingMcp.probe")(function* probe(input: {
   );
 
   const name = yield* step(
-    "whoami",
+    Whoami.name,
     async () => {
       const client = new Client({
         name: "ratking-mcp-probe",
@@ -165,10 +164,10 @@ export const probe = Effect.fn("RatkingMcp.probe")(function* probe(input: {
 
         const result = await client.callTool({
           arguments: {},
-          name: "whoami",
+          name: Whoami.name,
         });
 
-        const listed = Schema.decodeUnknownOption(Identity)(
+        const listed = Schema.decodeUnknownOption(Whoami.success)(
           result.structuredContent
         );
 

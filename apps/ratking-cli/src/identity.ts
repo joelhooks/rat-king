@@ -1,5 +1,6 @@
 import { Settings } from "@rat-king/ratking-client/config";
 import { Directory } from "@rat-king/ratking-client/directory";
+import { Whoami } from "@rat-king/ratking-client/operations";
 import {
   outboxLine,
   unreadableLine,
@@ -15,14 +16,14 @@ import { holderLine } from "./render.ts";
 import { conclude, commonFlags, resolveSigner } from "./session.ts";
 import { pendingLine, t3Thread } from "./t3.ts";
 
-export const whoamiCommand = Command.make("whoami", commonFlags, (args) =>
+export const whoamiCommand = Command.make(Whoami.name, commonFlags, (args) =>
   conclude(
-    "whoami",
+    Whoami.name,
     args,
     Effect.gen(function* whoami() {
       const inbox = yield* Inbox;
 
-      const { name } = yield* resolveSigner(args.as, "whoami");
+      const { name } = yield* resolveSigner(args.as, Whoami.name);
 
       const located = yield* inbox.locate(name);
 
@@ -38,10 +39,7 @@ export const whoamiCommand = Command.make("whoami", commonFlags, (args) =>
         yield* pendingLine(located.name);
       }
 
-      const did = Option.match(me, {
-        onNone: () => located.did,
-        onSome: (value) => value.did,
-      });
+      const { did } = Whoami.project(Option.getOrElse(me, () => located));
 
       return {
         document: {
