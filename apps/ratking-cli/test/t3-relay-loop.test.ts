@@ -341,6 +341,36 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
 const tick = TestClock.adjust("15 seconds");
 
 it.effect.prop(
+  "after an empty drain three consecutive live batches each wake at arrival without reconnecting",
+  [
+    Arbitrary.schema(
+      Schema.Int.check(Schema.isBetween({ maximum: 4000, minimum: 1 }))
+    ),
+  ],
+  ([gap]) =>
+    Effect.gen(function* steadyReader() {
+      const { actual, add, drain, loop, sentAt, state } = yield* modelRig();
+
+      state.ready = true;
+      state.wake = "on";
+      yield* Effect.forkScoped(loop);
+      yield* TestClock.adjust(1);
+      yield* drain();
+
+      for (const id of [1, 2, 3]) {
+        state.settle = `settled-${id}`;
+        yield* add(id);
+        yield* TestClock.adjust(gap);
+        expect(sentAt.at(id - 1)).toBe(1 + (id - 1) * gap);
+      }
+
+      expect(actual.sent).toEqual([[1], [2], [3]]);
+      expect(actual.acked).toEqual([1, 2, 3]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 8 } }
+);
+
+it.effect.prop(
   "a drained arrival wakes immediately, reconnect replay only acks and missed readiness waits for the watchdog",
   [
     Arbitrary.schema(

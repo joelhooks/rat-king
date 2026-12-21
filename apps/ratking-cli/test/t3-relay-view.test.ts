@@ -103,6 +103,49 @@ it.live.prop(
   { arbitrary: { runs: 3 } }
 );
 
+it.effect.prop(
+  "a nullable journal fixture repairs a missing verdict or reason without resetting the original observation",
+  [Arbitrary.schema(Schema.Literals(["verdict", "reason"]))],
+  ([missing]) =>
+    Effect.gen(function* repair() {
+      const db = yield* store;
+      const receipts = journal(db);
+
+      yield* receipts.init;
+      db.exec(`CREATE TABLE nullable_mail AS SELECT * FROM t3_mail;
+      DROP TABLE t3_mail;
+      ALTER TABLE nullable_mail RENAME TO t3_mail;
+      CREATE UNIQUE INDEX mail_key ON t3_mail(name, mail_id);`);
+      db.prepare(
+        `INSERT INTO t3_mail (name, mail_id, seen_at, verdict, reason) VALUES (?, 'held', 10, ?, ?)`
+      ).run(
+        SEAT.name,
+        missing === "verdict" ? null : "Now",
+        missing === "reason" ? null : "urgent"
+      );
+      yield* receipts.observe(
+        SEAT.name,
+        {
+          kind: "message",
+          mailId: "held",
+          quiet: false,
+          reason: "urgent",
+          replyAll: [],
+          role: "to",
+          sender: "sender",
+          seq: 1,
+          summary: "held",
+          verdict: "Now",
+        },
+        20
+      );
+      expect(
+        db.prepare("SELECT verdict, reason, seen_at FROM t3_mail").get()
+      ).toEqual({ reason: "urgent", seen_at: 10, verdict: "Now" });
+    }).pipe(Effect.scoped),
+  { arbitrary: { runs: 8 } }
+);
+
 const legacySchema = `CREATE TABLE deliveries (
   name TEXT NOT NULL, settle TEXT NOT NULL, attempted INTEGER NOT NULL,
   ids TEXT NOT NULL, checks TEXT NOT NULL, receipt TEXT,

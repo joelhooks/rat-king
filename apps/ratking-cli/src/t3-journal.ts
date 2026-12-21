@@ -69,8 +69,8 @@ const upsertMail = `INSERT INTO t3_mail (name, mail_id, seq, seen_at, sender, ro
   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   ON CONFLICT(name, mail_id) DO UPDATE SET verdict = excluded.verdict, reason = excluded.reason,
   digest_due_at = COALESCE(t3_mail.digest_due_at, excluded.digest_due_at)
-  WHERE t3_mail.run_id IS NULL AND (t3_mail.verdict <> excluded.verdict
-    OR t3_mail.reason <> excluded.reason
+  WHERE t3_mail.run_id IS NULL AND (t3_mail.verdict IS NOT excluded.verdict
+    OR t3_mail.reason IS NOT excluded.reason
     OR (t3_mail.digest_due_at IS NULL AND excluded.digest_due_at IS NOT NULL))`;
 
 export const journal = (db: DatabaseSync) => {
