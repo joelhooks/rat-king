@@ -11,7 +11,9 @@ import {
   Dispositions,
   expiresDuringHold,
   MAIL_MESSAGE,
+  shownCursor,
   shownIds,
+  shownPending,
   shownInHistory,
   verdictToHold,
   WAKE_MESSAGE,
@@ -23,6 +25,56 @@ const n = Schema.Int.check(Schema.isBetween({ maximum: 5000, minimum: 1 }));
 const ids = Schema.Array(Schema.String).check(
   Schema.isMinLength(1),
   Schema.isMaxLength(12)
+);
+
+it.prop(
+  "session cursor settles held and acked IDs in full-history order across gaps, appends and replacement",
+  [
+    Schema.Array(
+      Schema.Struct({
+        acked: Schema.Boolean,
+        gap: Schema.Boolean,
+        held: Schema.Boolean,
+        id: Schema.String,
+        replace: Schema.Boolean,
+        single: Schema.Boolean,
+      })
+    ),
+  ],
+  ([steps]) => {
+    const read = shownCursor();
+    const held = new Set<string>();
+    const awaiting = new Set<string>();
+    const entries = [];
+
+    for (const step of steps) {
+      if (step.replace) {
+        entries.splice(0);
+      }
+
+      if (step.held) {
+        held.add(step.id);
+      }
+
+      if (!step.acked) {
+        awaiting.add(step.id);
+      }
+
+      entries.push({
+        customType: step.single ? MAIL_MESSAGE : DIGEST_MESSAGE,
+        details: step.single
+          ? { id: step.id }
+          : { ids: [step.id, "duplicate"] },
+        type: step.gap ? "message" : "custom_message",
+      });
+      const full = [...shownInHistory(entries)];
+      const index = read([...entries]);
+      expect([...index]).toEqual(full);
+      expect([...shownPending(index, [awaiting, held])]).toEqual(
+        full.filter((id) => held.has(id) || awaiting.has(id))
+      );
+    }
+  }
 );
 
 const mail = (id: string) => ({ content: id, details: null, id });
