@@ -88,8 +88,22 @@ export const piDurableLayer = (
       }
 
       return AgentHarness.of({
-        resume: Effect.fn("AgentHarness.resume")(() =>
-          Effect.try({
+        resume: Effect.fn("AgentHarness.resume")(function* resume(requestId) {
+          const pending = yield* operation("inspect-resume", () =>
+            harness.inspect(BACKGROUND_CONTEXT)
+          );
+
+          if (
+            pending.submissions.some((item) => item.requestId !== requestId) ||
+            (pending.tasks.length > 0 && pending.submissions.length === 0)
+          ) {
+            return yield* new HarnessFailure({
+              operation: "resume",
+              reason: "Unrelated work requires reconciliation before resume",
+            });
+          }
+
+          return yield* Effect.try({
             catch: (cause) =>
               new HarnessFailure({
                 operation: "resume",
@@ -98,8 +112,8 @@ export const piDurableLayer = (
             try: () => {
               harness.resume();
             },
-          })
-        ),
+          });
+        }),
         submit: Effect.fn("AgentHarness.submit")(function* submit(input) {
           const submission = yield* operation("submit", () =>
             root.submit(

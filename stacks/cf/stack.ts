@@ -47,6 +47,9 @@ export const preview = Stack(
           model: "faux",
           serviceDid: yield* Config.String("RAT_KING_SERVICE_DID"),
           sidecar: false,
+          wakeSince: yield* Config.String("RAT_KING_AGENT_WAKE_SINCE").pipe(
+            Config.withDefault("")
+          ),
         }),
         version: yield* Config.String("RAT_KING_VERSION"),
       }

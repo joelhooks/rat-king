@@ -180,6 +180,9 @@ export const nestStack = (
             model: mode,
             serviceDid,
             sidecar,
+            wakeSince: yield* Config.String("RAT_KING_AGENT_WAKE_SINCE").pipe(
+              Config.withDefault("")
+            ),
           });
 
       const operators = yield* Config.schema(

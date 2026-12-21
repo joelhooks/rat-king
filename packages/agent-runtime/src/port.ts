@@ -38,7 +38,9 @@ export class AgentHarness extends Context.Service<
     readonly wait: (
       id: SubmissionIdValue
     ) => Effect.Effect<SettlementValue, HarnessFailure>;
-    readonly resume: () => Effect.Effect<void, HarnessFailure>;
+    readonly resume: (
+      requestId: RequestIdValue
+    ) => Effect.Effect<void, HarnessFailure>;
   }
 >()("@rat-king/AgentHarness") {}
 

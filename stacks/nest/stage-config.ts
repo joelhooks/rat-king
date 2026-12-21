@@ -34,6 +34,7 @@ export const RuntimeConfig = Schema.Struct({
   RATS_NEST_INSTANCE: Text,
   RAT_KING_AGENT_MODEL: Schema.Literals(["faux", "gateway"]),
   RAT_KING_AGENT_SECRET_TEMPLATE: Text.check(Schema.isPattern(/\{agent\}/u)),
+  RAT_KING_AGENT_WAKE_SINCE: OptionalText,
   RAT_KING_BACKUP_ARCHIVE_ROOT: OptionalText,
   RAT_KING_BACKUP_ROOT: Text,
   RAT_KING_BUCKET: OptionalText,

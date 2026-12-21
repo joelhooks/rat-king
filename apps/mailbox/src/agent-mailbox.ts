@@ -1,6 +1,9 @@
 import { HarnessFailure } from "@rat-king/agent-runtime";
 import { AgentMailbox } from "@rat-king/agent-runtime/mailbox-loop";
-import type { LoopMailbox } from "@rat-king/agent-runtime/mailbox-loop";
+import type {
+  LoopMailbox,
+  PendingMail,
+} from "@rat-king/agent-runtime/mailbox-loop";
 // @effect-diagnostics asyncFunction:off -- Local response.json Promise interface.
 /* oxlint-disable typescript/promise-function-async, promise/prefer-await-to-callbacks -- Local DO RPC and Request parsing adapters. */
 import { EnvelopeFailure } from "@rat-king/envelope";
@@ -239,10 +242,7 @@ export const agentMailbox = (env: Bindings, did: string, signing: CryptoKey) =>
       }),
       pending: Effect.fn("AgentMailbox.pending")(
         function* pending() {
-          const messages = new Map<
-            string,
-            { envelope: Defs.EncryptedEnvelopeValue; state: string }
-          >();
+          const messages = new Map<string, PendingMail & { state: string }>();
 
           let cursor: string | undefined;
 
@@ -275,6 +275,7 @@ export const agentMailbox = (env: Bindings, did: string, signing: CryptoKey) =>
 
               if (Schema.is(Defs.MessageEvent)(event)) {
                 messages.set(key, {
+                  admittedAt: event.receipt.recordedAt,
                   envelope: event.envelope,
                   state: event.receipt.state,
                 });
@@ -292,7 +293,7 @@ export const agentMailbox = (env: Bindings, did: string, signing: CryptoKey) =>
 
           return [...messages.values()].flatMap((item) =>
             ["accepted", "queued", "delivered"].includes(item.state)
-              ? [item.envelope]
+              ? [item]
               : []
           );
         },

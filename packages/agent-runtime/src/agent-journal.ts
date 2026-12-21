@@ -12,6 +12,7 @@ export const Journal = Schema.TaggedUnion({
   pending: { replyId: Schema.String },
   replied: {},
   sealed: { envelope: Defs.EncryptedEnvelope },
+  skipped: { reason: Schema.Literals(["before-activation", "auto-reply"]) },
   submitted: { id: SubmissionId, replyId: Schema.String },
   unanswered: { reason: Schema.String },
 });

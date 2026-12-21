@@ -59,7 +59,7 @@ it.effect.prop(
         })
       );
 
-      yield* drainMailbox().pipe(
+      yield* drainMailbox({ wakeSince: 0 }).pipe(
         Effect.provide(
           Layer.mergeAll(
             Layer.succeed(AgentJournal, {
@@ -91,7 +91,13 @@ it.effect.prop(
                   failures.push(message.messageId);
                 }),
               inject: () => Effect.void,
-              pending: () => Effect.succeed(envelopes),
+              pending: () =>
+                Effect.succeed(
+                  envelopes.map((envelope) => ({
+                    admittedAt: "2026-01-01T00:00:00Z",
+                    envelope,
+                  }))
+                ),
               send: (envelope) =>
                 Effect.sync(() => {
                   replies.push(envelope.aad.recipientDid);

@@ -64,7 +64,13 @@ export const wakeHosted = Effect.fn("Mailbox.wakeHosted")(function* wakeHosted(
           admitted.receipt.message.messageId,
           outcome
         ),
-    });
+    }).pipe(
+      Effect.tapError(() =>
+        Effect.logWarning("Hosted wake attempt could not be recorded", {
+          outcome,
+        })
+      )
+    );
   });
 
   if (context === undefined) {
