@@ -3,7 +3,12 @@ import { it } from "@effect/vitest";
 import { Arbitrary, ConfigProvider, Effect, Exit, Layer, Schema } from "effect";
 import { expect } from "vitest";
 
-import { configuration } from "../../../stacks/nest/config.ts";
+import {
+  checkGuestCapacity,
+  configuration,
+  verifyFleetGuest,
+} from "../../../stacks/nest/config.ts";
+import { localExec } from "../src/local-exec.ts";
 import { nodeUnit, sliceUnit, storeUnit } from "../src/service-units.ts";
 import { renderUnit } from "../src/systemd.ts";
 
@@ -37,10 +42,10 @@ it.effect.prop(
           )
         );
 
-      const error = yield* configure("15G").pipe(Effect.flip);
+      const error = yield* configure("17G").pipe(Effect.flip);
 
       expect(error._tag).toBe("FleetMemoryBudgetRefused");
-      const exact = `${15_360 + extra}M`;
+      const exact = `${17_408 + extra}M`;
       expect((yield* configure(exact)).memoryMax).toBe(exact);
     }).pipe(Effect.provide(NodeServices.layer))
 );
@@ -64,6 +69,59 @@ const configureFleet = (celldMemoryMax?: string) =>
 
 const gibBytes = 2 ** 30;
 
+it.effect.prop(
+  "the target needs a declared 32 GiB plus usable headroom; firmware can reduce MemTotal",
+  {
+    short: Arbitrary.schema(
+      Schema.Int.check(Schema.isBetween({ maximum: 1024, minimum: 1 }))
+    ),
+  },
+  ({ short }) =>
+    Effect.gen(function* guestBudget() {
+      const limit = 32 * gibBytes;
+      const total = 31.5 * gibBytes;
+
+      yield* checkGuestCapacity("28G", `${limit} ${total}\n`);
+
+      for (const reading of [
+        `${limit - short} ${total}`,
+        `${limit} ${31 * gibBytes - short}`,
+        `${16 * gibBytes} ${total}`,
+        `max ${total}`,
+        "",
+      ]) {
+        expect(
+          (yield* checkGuestCapacity("28G", reading).pipe(Effect.flip))._tag
+        ).toBe("FleetMemoryBudgetRefused");
+      }
+
+      yield* checkGuestCapacity(
+        String(28 * gibBytes + short),
+        `${limit} ${limit}`
+      ).pipe(Effect.flip);
+    })
+);
+
+it.effect("the target shell reads guest root limit and MemTotal in bytes", () =>
+  Effect.gen(function* guestShell() {
+    const shell = yield* localExec;
+
+    yield* verifyFleetGuest({
+      exec: (argv) =>
+        shell.exec([
+          ...argv.slice(0, 2),
+          `from unittest.mock import patch
+def read(path):
+    return {'/sys/fs/cgroup/memory.max':'34359738368\\n','/proc/meminfo':'MemTotal: 33030144 kB\\n'}[str(path)]
+with patch('pathlib.Path.read_text',read):
+    exec(${JSON.stringify(argv[2])})`,
+        ]),
+    }).pipe(
+      Effect.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({})))
+    );
+  }).pipe(Effect.provide(NodeServices.layer))
+);
+
 const exactGib = (bytes: number) => {
   const digits = (BigInt(bytes) * 5n ** 30n).toString().padStart(31, "0");
 
@@ -74,14 +132,14 @@ const Count = (minimum: number, maximum: number) =>
   Arbitrary.schema(Schema.Int.check(Schema.isBetween({ maximum, minimum })));
 
 it.effect(
-  "fleet celld reclaims from 6G under the 7G default, the same mark a 7G override derives",
+  "fleet celld leaves 2G for bursts by default and honours smaller overrides",
   () =>
     Effect.gen(function* celldDefault() {
       const fallback = yield* configureFleet();
 
       expect([fallback.nodeMemoryHigh, fallback.nodeMemoryMax]).toEqual([
-        "6G",
-        "7G",
+        "16G",
+        "18G",
       ]);
       expect((yield* configureFleet("7G")).nodeMemoryHigh).toBe("6G");
     })
@@ -167,7 +225,9 @@ it.effect.prop(
 it.effect.prop(
   "fleet refuses runtime/sidecar overrides, honours an explicit cap and projects its fixed mailbox host contract",
   {
-    memory: Arbitrary.schema(Schema.Literals(["15G", "15360M", "15.5G"])),
+    memory: Arbitrary.schema(
+      Schema.Literals(["28G", "28672M", "27.99999999999999999G"])
+    ),
     mode: Arbitrary.schema(Schema.Literals(["faux", "gateway"])),
     sidecar: Arbitrary.schema(Schema.Boolean),
   },
@@ -187,7 +247,9 @@ it.effect.prop(
         Effect.exit
       );
 
-      const permitted = mode === "faux" && !sidecar;
+      const permitted =
+        mode === "faux" && !sidecar && memory !== "27.99999999999999999G";
+
       expect(Exit.isSuccess(result)).toBe(permitted);
 
       if (!Exit.isSuccess(result)) {

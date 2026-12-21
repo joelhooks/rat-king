@@ -122,7 +122,7 @@ const stage = (root: string): StageConfigValue => ({
     RAT_KING_OPERATOR_DIDS: ["did:web:operator.example.invalid"],
     RAT_KING_OPERATOR_IDENTITY: "fixture",
     RAT_KING_SERVICE_DID: "did:web:mail.example.invalid",
-    RAT_KING_SLICE_MEMORY_MAX: "15G",
+    RAT_KING_SLICE_MEMORY_MAX: "28G",
     RAT_KING_STAGE: "fleet",
     RAT_KING_START_APPROVED: true,
     RAT_KING_STATE_DIR: root,
@@ -238,9 +238,14 @@ it.effect.prop(
         { mode: 0o600 }
       );
 
-      const run = (args: readonly string[], secretSource = "systemd") =>
+      const run = (
+        args: readonly string[],
+        secretSource = "systemd",
+        guest = "34359738368 33822867456"
+      ) =>
         preparedApply(args, {
           beforeDeploy: () => Effect.void,
+          guestCapacity: () => Effect.succeed(guest),
           listener: () => Effect.succeed("fixture ready"),
           providers: (trusted) => {
             const fake = fakeProviders(applied);
@@ -307,6 +312,15 @@ it.effect.prop(
           Schema.is(FleetError)(mismatch.failure) &&
           mismatch.failure.reason
       ).toBe("Process and stage credential sources disagree");
+      expect(applied).toHaveLength(0);
+
+      const undersized = yield* run(
+        [bundleFile, sha, digest(bytes)],
+        "systemd",
+        "17179869184 17000000000"
+      ).pipe(Effect.result);
+
+      expect(Result.isFailure(undersized)).toBe(true);
       expect(applied).toHaveLength(0);
       yield* run([bundleFile, sha, digest(bytes)]);
       expect(applied).toHaveLength(1);

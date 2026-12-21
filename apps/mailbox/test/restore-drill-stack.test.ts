@@ -172,17 +172,17 @@ it.effect(
           Effect.orDie
         );
 
-      const refused = yield* run(false, "11G").pipe(
+      const refused = yield* run(false, "30064771071").pipe(
         Effect.sandbox,
         Effect.flip
       );
 
       expect(Cause.pretty(refused)).toContain(
-        "FleetMemoryBudgetRefused: RAT_KING_SLICE_MEMORY_MAX=11G"
+        "FleetMemoryBudgetRefused: RAT_KING_SLICE_MEMORY_MAX=30064771071"
       );
       expect(yield* host.calls()).toHaveLength(0);
 
-      yield* run(false, "15G");
+      yield* run(false, "28G");
 
       const unitText = (name: string) =>
         host.shell
@@ -208,11 +208,11 @@ it.effect(
 
       expect(
         renderUnit(yield* Schema.decodeUnknownEffect(UnitSchema)(celld))
-      ).toContain("MemoryHigh=6G\nMemoryMax=7G\n");
-      expect(weed).toContain("MemoryHigh=8G\n");
-      expect(weed).toContain("MemoryMax=9G\n");
+      ).toContain("MemoryHigh=16G\nMemoryMax=18G\n");
+      expect(weed).toContain("MemoryHigh=10G\n");
+      expect(weed).toContain("MemoryMax=12G\n");
       expect(backup).toContain("MemoryMax=4G\n");
-      expect(slice).toContain("MemoryMax=15G\n");
+      expect(slice).toContain("MemoryMax=28G\n");
 
       expect(
         yield* host.shell.stat(`${unitDirectory}/${service}`)

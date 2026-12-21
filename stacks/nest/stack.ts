@@ -122,6 +122,9 @@ const scheduleRestoreDrill = Effect.fn("Nest.scheduleRestoreDrill")(
   }
 );
 
+const storageLimits = (fleet: boolean) =>
+  fleet ? fleetMemoryLimits.seaweedfs : { memoryHigh: "8G", memoryMax: "9G" };
+
 export const nestStack = (
   restore?: RestoreRequest,
   payload?: PreparedFleetPayload,
@@ -259,7 +262,7 @@ export const nestStack = (
         ...(yield* fleetStoreCredentials()),
         cpuQuota: storageCpuQuota,
         host: node,
-        ...fleetMemoryLimits.seaweedfs,
+        ...storageLimits(fleet),
         name: yield* Config.String("RAT_KING_BUCKET").pipe(
           Config.withDefault("rat-king-cells")
         ),

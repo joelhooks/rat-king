@@ -34,7 +34,13 @@ import { withAlarmHeartbeat } from "./alarm-heartbeat.ts";
 import { DeployMarker } from "./alarm-sources.ts";
 import type { WindowReceipt } from "./alarm-sources.ts";
 import { readWindowReceipts } from "./alarm-windows.ts";
-import { stageName, workerIPv4, workerUrl } from "./config.ts";
+import {
+  verifyFleetGuest,
+  stageName,
+  workerIPv4,
+  workerUrl,
+} from "./config.ts";
+import type { guestCapacity } from "./config.ts";
 import {
   collectHealth,
   defaultGrowthLimits,
@@ -209,6 +215,7 @@ const beforeShipDeploy = Effect.fn("Ship.beforeDeploy")(
 
 export interface PreparedRuntimePorts {
   readonly beforeDeploy?: typeof beforeShipDeploy;
+  readonly guestCapacity?: typeof guestCapacity;
   readonly providers?: (
     trusted: ReturnType<typeof nestProviders>
   ) => ReturnType<typeof nestProviders>;
@@ -272,6 +279,10 @@ const deployNest = Effect.fn("Nest.deploy")(function* deployNest(
     ))
   ) {
     return yield* refuse("Prepare must record Claude mtimes before deploy");
+  }
+
+  if (stage === "fleet") {
+    yield* verifyFleetGuest(yield* HostShell, ports.guestCapacity);
   }
 
   const stack = yield* deploymentStack(action, stage, payload, ports);
@@ -554,6 +565,15 @@ export const run = (
     }
 
     if (action === "plan") {
+      if (
+        stage === "fleet" &&
+        !(yield* Config.Boolean("RAT_KING_OFFLINE_PLAN").pipe(
+          Config.withDefault(false)
+        ))
+      ) {
+        yield* verifyFleetGuest(yield* HostShell, ports.guestCapacity);
+      }
+
       const plan = yield* evalStack(nest, (stack) => Plan.make(stack), {
         stage,
       }).pipe(adopt(true));

@@ -1,5 +1,7 @@
 import { Config, Data, Effect, FileSystem, Schema } from "effect";
 
+import type { Interface } from "../../packages/alchemy-nest/src/host-shell.ts";
+import { must } from "../../packages/alchemy-nest/src/host-shell.ts";
 import type { Node } from "../../packages/alchemy-nest/src/inventory-schema.ts";
 import { fleetMemoryLimits } from "./stop-memory.ts";
 
@@ -64,11 +66,62 @@ export class FleetMemoryBudgetRefused extends Data.TaggedError(
   "FleetMemoryBudgetRefused"
 )<{ readonly message: string }> {}
 
+const guestCapacityScript = String.raw`
+import pathlib
+limit=pathlib.Path('/sys/fs/cgroup/memory.max').read_text().strip()
+total=next(line for line in pathlib.Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemTotal:'))
+_,amount,unit=total.split()
+if unit!='kB':
+    raise ValueError('Unexpected MemTotal unit')
+print(limit,int(amount)*1024)
+`;
+
+export const guestCapacity = (shell: Pick<Interface, "exec">) =>
+  must(shell, ["python3", "-c", guestCapacityScript]);
+
+export const checkGuestCapacity = (slice: string, reading: string) => {
+  const match = /^(?<limit>\d+) (?<total>\d+)$/u.exec(reading.trim())?.groups;
+  const limit = memoryBytes(match?.limit ?? "");
+  const total = memoryBytes(match?.total ?? "");
+  const cap = memoryBytes(slice);
+  const declared = 32 * gib;
+
+  if (
+    limit === null ||
+    total === null ||
+    cap === null ||
+    limit < declared ||
+    cap + 4 * gib > declared ||
+    total < cap + 3 * gib
+  ) {
+    return Effect.fail(
+      new FleetMemoryBudgetRefused({
+        message: `FleetMemoryBudgetRefused: require a finite guest root memory.max of at least 32 GiB, 4 GiB outside the slice in the declared guest and 3 GiB outside it in MemTotal; slice=${slice}. Check the target cgroup and guest size before shipping.`,
+      })
+    );
+  }
+
+  return Effect.void;
+};
+
+export const verifyFleetGuest = Effect.fn("Nest.verifyFleetGuest")(
+  function* verifyFleetGuest(
+    shell: Pick<Interface, "exec">,
+    read: typeof guestCapacity = guestCapacity
+  ) {
+    const slice = yield* Config.String("RAT_KING_SLICE_MEMORY_MAX").pipe(
+      Config.withDefault(fleetMemoryLimits.slice)
+    );
+
+    const reading = yield* read(shell);
+
+    yield* checkGuestCapacity(slice, reading);
+  }
+);
+
 const checkFleetMemory = (slice: string, celld: CelldMemoryLimits) => {
   const storage = fleetMemoryLimits.seaweedfs.memoryHigh;
   const available = memoryBytes(slice);
-  const node = memoryBytes(celld.memoryMax);
-  const store = memoryBytes(storage);
 
   if (celld.memoryHigh === undefined) {
     return Effect.fail(
@@ -77,6 +130,9 @@ const checkFleetMemory = (slice: string, celld: CelldMemoryLimits) => {
       })
     );
   }
+
+  const node = memoryBytes(celld.memoryMax);
+  const store = memoryBytes(storage);
 
   if (
     available === null ||
