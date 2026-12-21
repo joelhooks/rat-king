@@ -35,6 +35,7 @@ import { DeployMarker } from "./alarm-sources.ts";
 import type { WindowReceipt } from "./alarm-sources.ts";
 import { readWindowReceipts } from "./alarm-windows.ts";
 import {
+  configuration,
   verifyFleetGuest,
   stageName,
   workerIPv4,
@@ -47,6 +48,7 @@ import {
   digestFrom,
   DigestJson,
 } from "./health.ts";
+import { recordMemory, transitionMemory } from "./memory-transition.ts";
 import { nestProviders } from "./nest-providers.ts";
 import { qualifyPlanActions } from "./plan-guard.ts";
 import type { PreparedFleetPayload } from "./prepared-payload.ts";
@@ -142,6 +144,18 @@ const restoreBeforeGate = Effect.fn("Nest.restoreBeforeGate")(
   }
 );
 
+const prepareFleetMemory = Effect.fn("Ship.prepareFleetMemory")(
+  function* prepareFleetMemory(events: string) {
+    const target = yield* (yield* Host).node(
+      yield* Config.String("RAT_KING_LIVE_NODE")
+    );
+
+    yield* configuration(target);
+
+    return yield* transitionMemory(yield* HostShell, target.home, events);
+  }
+);
+
 const beforeShipDeploy = Effect.fn("Ship.beforeDeploy")(
   function* beforeShipDeploy(
     action: Action,
@@ -157,25 +171,6 @@ const beforeShipDeploy = Effect.fn("Ship.beforeDeploy")(
       return yield* Effect.void;
     }
 
-    const planned = yield* evalStack(stack, (spec) => Plan.make(spec), {
-      stage,
-    }).pipe(adopt(true));
-
-    const restarting = Plan.describePlan(planned).resources.some(
-      (resource) =>
-        resource.action !== "noop" &&
-        (resource.resourceType === "Celld.Node" ||
-          (resource.resourceType === "RatsNest.SystemdUnit" &&
-            resource.fqn.endsWith("/store/server")))
-    );
-
-    if (!restarting) {
-      return yield* Effect.void;
-    }
-
-    const shell = yield* HostShell;
-    yield* guardRestartPlan(shell, true);
-
     const config = yield* Config.schema(
       Schema.fromJsonString(StageConfig),
       "RAT_KING_SHIP_CONFIG"
@@ -186,6 +181,46 @@ const beforeShipDeploy = Effect.fn("Ship.beforeDeploy")(
     if (attempt === undefined) {
       return yield* refuse("Restart plan has no ship attempt");
     }
+
+    const memory =
+      stage === "fleet" ? yield* prepareFleetMemory(attempt.events) : undefined;
+
+    const planned = yield* evalStack(stack, (spec) => Plan.make(spec), {
+      stage,
+    }).pipe(adopt(true));
+
+    const changes = Plan.describePlan(planned).resources.filter(
+      (resource) => resource.action !== "noop"
+    );
+
+    const storage = changes.some(
+      (resource) =>
+        resource.resourceType === "RatsNest.SystemdUnit" &&
+        resource.fqn.endsWith("/store/server")
+    );
+
+    const celld =
+      storage ||
+      changes.some((resource) => resource.resourceType === "Celld.Node");
+
+    if (memory !== undefined) {
+      yield* recordMemory(attempt.events, {
+        ...memory,
+        expectedRestarts: { celld, seaweedfs: storage },
+      });
+    }
+
+    yield* Effect.log("FLEET_RELEASE_PLAN", {
+      expectedRestarts: { celld, seaweedfs: storage },
+      memory,
+    });
+
+    if (!celld) {
+      return yield* Effect.void;
+    }
+
+    const shell = yield* HostShell;
+    yield* guardRestartPlan(shell, true);
 
     yield* announceRestart(attempt, (text) =>
       sendShipNotification(config, text, false).pipe(

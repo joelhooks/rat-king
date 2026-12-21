@@ -46,7 +46,9 @@ The earlier fixed-headroom refusal is removed. Its 2 GiB charged-memory cutoff c
 
 The desk owns deployment and the planned restart notice. Refresh the backup runner and the operator bundle used for health and alarms. No shared lifecycle policy changes or new flags are introduced.
 
-Expect changes to celld, storage and the slice together. Inspect all effective control drop-ins before the ship, including any runtime celld high mark. Coordinate service restarts and check the effective values afterwards.
+Fleet ship checks capacity and inventory first. Before the normal provider plan it recognizes exactly five runtime memory controls on the managed slice, storage and celld fragments. It writes the approved memory directives without changing other lines, preserves those five files with a `.before-memory` suffix and reloads the user manager. Unexpected controls refuse the transition. No blanket revert runs. An interrupted transition needs inspection of all fragments and preserved controls before retry.
+
+Read `FLEET_MEMORY_TRANSITION` for fragment hashes, unchanged invocation IDs and effective limits. Storage cache and high events can spike during reclaim. The transition refuses anonymous storage charge at or above 90% of its new high mark or an increase in OOM kills. A second run against matching live units verifies without a write or reload. The provider guard still applies after the transition. `FLEET_RELEASE_PLAN` reports expected follow-on restarts separately; a storage change can restart celld too.
 
 For the SeaweedFS and slice limits, expect a slice update and a SeaweedFS unit update. Reconciliation reloads the slice without restarting it. The slice hash is a readiness dependency, not a storage restart fingerprint. The SeaweedFS unit text changes, so the ship restarts SeaweedFS. Systemd also restarts celld through `Requires=`, even when celld's unit is unchanged. Confirm the actual plan against the saved state; unrelated drift can change it.
 
@@ -56,7 +58,7 @@ Resource declarations also require exclusive control of declared resource direct
 
 Before disabling drop-ins, inspect the underlying files and current memory use. Removing the live SeaweedFS overrides and reloading brings back the old unit limits until the ship rewrites the unit. If the old file has `MemoryHigh=4G` and `MemoryMax=4608M`, the reload can bring back throttling or OOM under load. Check the total charge and how much is reclaimable, not just anonymous memory. Only proceed when the old limits can hold current demand and the candidate is ready to plan and apply. Do not edit the managed unit in place.
 
-Disable both the SeaweedFS `MemoryHigh` and `MemoryMax` overrides, including any shadowed runtime copy. Inspect the slice for any `MemoryMax` override as well. Then reload the manager, check effective drop-ins again, and run a fresh plan. Reload can reveal another override and does not restart services.
+Do not manually remove the five expected controls ahead of the automated transition. If other controls block it, inspect their owner and purpose first. A reload can reveal a shadowed control.
 
 After the planned restart, confirm the candidate version, mailbox health, both units' effective limits and the slice cap. At the next authorized backup, inspect `BACKUP_STOP_MEMORY`, `Result=success` and the verified archive. Record the post-restart peaks and memory events for SeaweedFS and the slice.
 
