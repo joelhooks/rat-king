@@ -160,7 +160,23 @@ const stringExpression = (field: LexString) => {
     checks.push(`Schema.isMaxLength(${extra["x-maxCodeUnits"]})`);
   }
 
-  const base = `Runtime.lexString(${sortedString(field)})${checks.length === 0 ? "" : `.check(${checks.join(", ")})`}`;
+  const hasDefinition = [
+    field.description,
+    field.knownValues,
+    field.format,
+    field.minLength,
+    field.maxLength,
+    field.minGraphemes,
+    field.maxGraphemes,
+    field.enum,
+    field.const,
+  ].some((value) => value !== undefined);
+
+  const string = hasDefinition
+    ? `Runtime.lexString(${sortedString(field)})`
+    : "Schema.String";
+
+  const base = `${string}${checks.length === 0 ? "" : `.check(${checks.join(", ")})`}`;
 
   if (field.const !== undefined) {
     return `${base}.pipe(Schema.decodeTo(Schema.Literal(${quote(field.const)})))`;
@@ -235,16 +251,8 @@ const objectExpression = (
 
   const extra = Schema.decodeUnknownSync(Extensions)(field);
 
-  const keys = [
-    ...Object.keys(field.properties),
-    ...(tag === undefined ? [] : ["$type"]),
-  ].toSorted();
-
-  let result = `Schema.StructWithRest(Schema.Struct({${extra["x-strict"] === true ? fields.toSorted().join(",\n") : fields.join(",\n")}}), [Schema.Record(Schema.String, Runtime.Data)])`;
-
-  if (extra["x-strict"] === true) {
-    result += `.check(Schema.makeFilter((value) => Object.keys(value).every((key) => ${JSON.stringify(keys)}.includes(key)), { expected: ${quote(`only allowed keys: ${keys.join(", ")}`)} }))`;
-  }
+  const strict = extra["x-strict"] === true;
+  let result = `Runtime.lexObject(Schema.Struct({${(strict ? fields.toSorted() : fields).join(",\n")}})${strict ? ", true" : ""})`;
 
   const requiredWhen = extra["x-requiredWhen"];
 
@@ -471,7 +479,7 @@ const queryDeclarations = (parameters: LexXrpcParameters | undefined) => {
       return `${quote(key)}: ${schema}`;
     });
 
-  return `export const ParamsFromQuery = Schema.StructWithRest(Schema.Struct({ ${fields.join(",")} }), [Schema.Record(Schema.String, Runtime.Data)]).pipe(Schema.decodeTo(Params));
+  return `export const ParamsFromQuery = Runtime.lexObject(Schema.Struct({ ${fields.join(",")} })).pipe(Schema.decodeTo(Params));
 export const encodeParams = Effect.fn("lexicon.encodeParams")(function* encodeParams(params: ParamsValue) {
   return Query.entries(yield* Schema.decodeUnknownEffect(Query.Params)(yield* Schema.encodeEffect(ParamsFromQuery)(params)));
 });

@@ -101,7 +101,9 @@
   "dependencies": {
     "@atproto/lex-data": "0.1.8",
     "@atproto/lexicon": "0.7.16",
+    "@atproto/syntax": "0.7.6",
     "@ipld/dag-cbor": "10.0.2",
-    "effect": "4.1.4"
+    "effect": "4.1.4",
+    "multiformats": "13.4.2"
   }
 }

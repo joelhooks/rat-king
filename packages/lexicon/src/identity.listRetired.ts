@@ -5,7 +5,7 @@ import * as IdentityRetireName from "./identity.retireName.ts";
 import * as Query from "./query.ts";
 import * as Runtime from "./runtime.ts";
 
-export const Params = Schema.StructWithRest(
+export const Params = Runtime.lexObject(
   Schema.Struct({
     cursor: Schema.optionalKey(
       Runtime.lexString({ maxLength: 128, type: "string" })
@@ -17,8 +17,7 @@ export const Params = Schema.StructWithRest(
       )
     ),
     snapshot: Schema.optionalKey(Schema.Boolean),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type ParamsValue = typeof Params.Type;
@@ -27,7 +26,7 @@ export const Input = Schema.Undefined;
 
 export type InputValue = typeof Input.Type;
 
-export const Output = Schema.StructWithRest(
+export const Output = Runtime.lexObject(
   Schema.Struct({
     cursor: Schema.optionalKey(
       Runtime.lexString({ maxLength: 128, type: "string" })
@@ -36,19 +35,17 @@ export const Output = Schema.StructWithRest(
       Schema.isMinLength(0),
       Schema.isMaxLength(100)
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type OutputValue = typeof Output.Type;
 
-export const ParamsFromQuery = Schema.StructWithRest(
+export const ParamsFromQuery = Runtime.lexObject(
   Schema.Struct({
     cursor: Schema.optionalKey(Schema.String),
     limit: Schema.optionalKey(Schema.FiniteFromString),
     snapshot: Schema.optionalKey(Query.BooleanFromQuery),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 ).pipe(Schema.decodeTo(Params));
 
 export const encodeParams = Effect.fn("lexicon.encodeParams")(
