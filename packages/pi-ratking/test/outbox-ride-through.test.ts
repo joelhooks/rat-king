@@ -744,7 +744,7 @@ const awaitTrue = (condition: () => boolean) =>
   );
 
 it.live(
-  "the reader's own flush delivers parked mail once the mailbox is back, and an envelope past its cap leaves the outbox as a loud NOT DELIVERED",
+  "the reader's own flush delivers parked mail once the mailbox is back, and expiry leaves admission explicitly unconfirmed",
   () =>
     Effect.gen(function* reader() {
       const fs = yield* FileSystem.FileSystem;
@@ -796,7 +796,7 @@ it.live(
 
         expect(
           notice !== undefined && "body" in notice ? notice.body : ""
-        ).toContain("NOT DELIVERED: Uncertain");
+        ).toContain("DELIVERY UNCONFIRMED: Uncertain");
         expect(admittedIds(wire)).not.toContain(doomed.id);
 
         wire.mode = "up";

@@ -1,10 +1,13 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Deadline from "@rat-king/mailbox-client/deadline";
-import { settingsLayer } from "@rat-king/ratking-client/config";
+import { Settings, settingsLayer } from "@rat-king/ratking-client/config";
 import type { NotConfigured } from "@rat-king/ratking-client/config";
 import { directoryLayer } from "@rat-king/ratking-client/directory";
 import { ensureIdentity } from "@rat-king/ratking-client/identity";
 import { issuerLayer } from "@rat-king/ratking-client/issuer";
+import { provisionLabel } from "@rat-king/ratking-client/name";
+import * as Outbox from "@rat-king/ratking-client/outbox";
+import { ProcessProbe } from "@rat-king/ratking-client/process-probe";
 import {
   Inbox,
   NotDelivered,
@@ -13,8 +16,8 @@ import {
 import type { Attached } from "@rat-king/ratking-client/ratking";
 import { senderSession } from "@rat-king/ratking-client/receipt-ledger";
 import { secretStoreLayer } from "@rat-king/ratking-client/secrets";
-import { Context, Effect, Layer, Option } from "effect";
-import type { Duration, FileSystem, Path } from "effect";
+import { Context, Effect, Layer, Option, Path } from "effect";
+import type { Duration, FileSystem } from "effect";
 import { Flag } from "effect/cli";
 import { FetchHttpClient } from "effect/http";
 
@@ -192,6 +195,19 @@ const attachedAs = <A>(
       }
 
       const me = yield* inbox.attach(name);
+
+      if (use === "send") {
+        const paths = Outbox.outboxPaths(
+          yield* Path.Path,
+          (yield* Settings).state,
+          provisionLabel(me.name)
+        );
+
+        yield* Outbox.repairReceipts(paths, yield* ProcessProbe).pipe(
+          Deadline.timeoutOption("1 second"),
+          Effect.ignore
+        );
+      }
 
       const thread = yield* t3Thread;
 

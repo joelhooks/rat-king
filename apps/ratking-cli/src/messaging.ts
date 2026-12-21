@@ -560,6 +560,7 @@ export const pendingCommand = Command.make("pending", commonFlags, (args) =>
               outbox?.oldestAt ?? Option.none<number>()
             ),
             queued: outbox?.queued ?? 0,
+            receiptRepairs: outbox?.receiptRepairs ?? 0,
             unreadable: status.outboxUnreadable ?? null,
           },
         },

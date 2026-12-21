@@ -188,7 +188,7 @@ Human output follows the TUI kit grammar, `🐀 <verb> <party> · <short facts>`
 
 Exit codes: 0 done, 2 refused, 3 uncertain or partial (a resend can duplicate), 4 `LeaseHeld`.
 
-A send, ask or reply the mailbox could not confirm parks in the name's outbox only when a live reader for that name runs on this host (a fresh `Live` or `Retrying` heartbeat from a running process), because that reader replays and expires it. Then it prints `queued: will deliver when the mailbox is back` with the message id and exits 0; do not resend it. Without such a reader, and always for a T3 relay send, it stays exit 3 as before, and a T3 relay send keeps its review-only dead letter. `pending` replays the outbox with the same id. `pending` and `doctor` show the queued count, the oldest age, anything that gave up after two hours, or `outbox unreadable` when it cannot be read.
+A send, ask or reply the mailbox could not confirm parks in the name's outbox only when a live reader for that name runs on this host (a fresh `Live` or `Retrying` heartbeat from a running process), because that reader replays and expires it. Then it prints `queued: will deliver when the mailbox is back` with the message id and exits 0; do not resend it. Without such a reader, and always for a T3 relay send, it stays exit 3 as before, and a T3 relay send keeps its review-only dead letter. `pending` replays the outbox with the same id. A new CLI send also retries existing local receipt writes for up to one second without needing a reader or resubmitting those messages. `pending` and `doctor` distinguish accepted mail awaiting receipt repair from the delivery queue. Expiry after two hours means delivery is unconfirmed. Check the mailbox before resending.
 
 ## Run
 

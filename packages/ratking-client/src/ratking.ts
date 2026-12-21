@@ -105,6 +105,7 @@ import {
   provisionLabel,
   verifiedSender,
 } from "./name.ts";
+import { failureNotice, failureTitle } from "./outbox-view.ts";
 import * as Outbox from "./outbox.ts";
 import type { FlushReport, OutboxSummary, WakeIntentValue } from "./outbox.ts";
 import {
@@ -2741,7 +2742,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           (failure) =>
             deliver(
               {
-                body: `🐀 NOT DELIVERED: ${failure.code}. ${failure.reason}. Message ${failure.messageId.slice(0, 8)} to ${failure.to === "" ? "an unknown recipient" : failure.to} left the outbox undelivered; resend it if it still matters.`,
+                body: `🐀 ${failureNotice(failure)}`,
                 cc: false,
                 copy: true,
                 did:
@@ -2753,7 +2754,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
                 noReply: true,
                 replyTo: Option.none(),
                 summary: Option.some(
-                  `NOT DELIVERED from the outbox: ${failure.code}`
+                  `${failureTitle(failure)} from the outbox: ${failure.code}`
                 ),
                 verified: true,
               },
@@ -3753,7 +3754,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
                 parked.value.file,
                 parked.value.entry,
                 row
-              ).pipe(withFiles, Effect.ignore);
+              ).pipe(withFiles);
               inFlight.delete(parked.value.file);
 
               return Option.some(outcome);
