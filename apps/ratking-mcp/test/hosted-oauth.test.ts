@@ -1086,14 +1086,31 @@ it.live(
         expect(refused).toContain("may not read or watch the inbox");
       }
 
-      const sent = yield* refusedCall(() =>
+      const listed = yield* Effect.promise(() => client.listTools());
+      expect(listed.tools.map(({ name }) => name)).toEqual(["whoami"]);
+
+      const write = { message: "x", summary: "x", to: "peer" };
+
+      for (const name of ["send", "ask"]) {
+        const denied = yield* refusedCall(() =>
+          client.callTool({ arguments: write, name })
+        );
+
+        expect(denied).toContain("may only call whoami");
+      }
+
+      const indirect = yield* refusedCall(() =>
         client.callTool({
-          arguments: { message: "x", summary: "x", to: "peer" },
-          name: "send",
+          arguments: { ...write, action: "ask" },
+          name: "whoami",
         })
       );
 
-      expect(sent).toContain("may only call whoami");
+      expect(indirect).toContain("Invalid parameters for tool 'whoami'");
+      expect(server.fake.sends).toEqual([]);
+      expect(server.fake.calls.some(({ nsid }) => nsid.endsWith(".send"))).toBe(
+        false
+      );
 
       const pending = yield* refusedCall(() =>
         client.callTool({ arguments: {}, name: "pending" })
