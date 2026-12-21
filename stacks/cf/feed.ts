@@ -24,9 +24,10 @@ import type { Cut } from "./events.ts";
 import { exportCell } from "./export.ts";
 import { externalFile } from "./inputs.ts";
 
-const Inventory = Schema.NonEmptyArray(
+export const Inventory = Schema.NonEmptyArray(
   Schema.Struct({
     ...Cell.fields,
+    binding: Schema.Literals(["MAILBOX", "AGENT", "DESK", "AUTH_TOKENS"]),
     scope: Schema.String.check(Schema.isPattern(/^[a-zA-Z0-9:_-]+$/u)),
   })
 );

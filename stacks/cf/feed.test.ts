@@ -4,6 +4,7 @@ import { Effect, FileSystem, Path, Schema, Stream } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { pendingKey } from "../../apps/mailbox/src/replica.ts";
+import { Inventory } from "./feed.ts";
 
 const standin = `#!/usr/bin/env node
 const fs=require('node:fs'),path=require('node:path'),{DatabaseSync}=require('node:sqlite');
@@ -41,6 +42,22 @@ const cell = {
   name: "did:web:cfpreview-service.test.invalid",
   scope: "AuthTokens:abc",
 } as const;
+
+it.prop(
+  "the relay refuses an inventory containing a prunable issuer before processing any cells",
+  { position: Schema.Boolean },
+  ({ position }) => {
+    const issuer = {
+      binding: "ISSUER",
+      name: "issuer",
+      scope: "Issuer:issuer",
+    };
+
+    expect(
+      Schema.is(Inventory)(position ? [cell, issuer] : [issuer, cell])
+    ).toBe(false);
+  }
+);
 
 const phases = [
   "image",
