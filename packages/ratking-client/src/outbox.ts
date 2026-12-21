@@ -17,6 +17,7 @@ import type { PlatformError } from "effect/PlatformError";
 import { writePrivateJson } from "./directory.ts";
 import { reasonOf } from "./errors.ts";
 import type { ProcessProbeValue } from "./process-probe.ts";
+import * as Ledger from "./receipt-ledger.ts";
 
 export const OUTBOX_TTL_MS = 2 * 60 * 60 * 1000;
 
@@ -40,6 +41,7 @@ export const OutboxEntry = Schema.Struct({
   heldUntil: Schema.Int,
   intent: WakeIntent,
   messageId: Schema.String,
+  pendingReceipt: Schema.optionalKey(Ledger.Receipt),
   queuedAt: Schema.Int,
   reason: Schema.String,
   senderDid: Schema.String,
@@ -74,6 +76,7 @@ export type FailedEntryValue = typeof FailedEntry.Type;
 const FailedJson = Schema.fromJsonString(FailedEntry);
 
 export interface OutboxPaths {
+  readonly state: string;
   readonly queue: string;
   readonly failed: string;
   readonly settled: string;
@@ -89,6 +92,7 @@ export const outboxPaths = (
   gate: path.join(state, "outbox-gate", `${label}.json`),
   queue: path.join(state, "outbox", label),
   settled: path.join(state, "outbox-settled", label),
+  state,
 });
 
 const pad = (value: number, width: number) =>
@@ -172,6 +176,13 @@ export const enqueue = Effect.fn("Outbox.enqueue")(function* enqueue(
 
 export const park = (file: string, entry: OutboxEntryValue, reason: string) =>
   writeEntry(file, { ...entry, heldUntil: 0, reason });
+
+export const deferReceipt = (
+  file: string,
+  entry: OutboxEntryValue,
+  pendingReceipt: Ledger.ReceiptRow
+) =>
+  park(file, { ...entry, pendingReceipt }, "Accepted; local receipt pending");
 
 const markerOf = (path: Path.Path, paths: OutboxPaths, base: string) =>
   path.join(paths.settled, path.basename(base));
@@ -302,7 +313,10 @@ export const backlog = Effect.fn("Outbox.backlog")(function* backlog(
   }
 
   return (yield* list(paths)).some(
-    ({ entry }) => Result.isFailure(entry) || entry.success.heldUntil <= now
+    ({ entry }) =>
+      Result.isFailure(entry) ||
+      (entry.success.pendingReceipt === undefined &&
+        entry.success.heldUntil <= now)
   );
 });
 
@@ -476,7 +490,8 @@ const waits = (
   stalled: Option.Option<string>
 ) =>
   entry.heldUntil > now ||
-  (Option.isSome(stalled) &&
+  (entry.pendingReceipt === undefined &&
+    Option.isSome(stalled) &&
     entry.senderDid === senderDid &&
     now < entry.deliverBy);
 
@@ -609,6 +624,23 @@ export const flush = Effect.fn("Outbox.flush")(function* flush(
       to: entry.to,
     });
 
+    if (entry.pendingReceipt !== undefined) {
+      if (
+        yield* Ledger.recordReceipt(
+          paths.state,
+          entry.pendingReceipt,
+          entry.queuedAt
+        )
+      ) {
+        yield* retire(paths, file, taken.value);
+      } else {
+        yield* fs.rename(taken.value, file);
+        remaining += 1;
+      }
+
+      continue;
+    }
+
     const terminal = terminalOf(entry, senderDid, now, record);
 
     if (Option.isSome(terminal)) {
@@ -620,7 +652,24 @@ export const flush = Effect.fn("Outbox.flush")(function* flush(
     const outcome = yield* submit(entry);
 
     if (SendOutcomes.$is("Accepted")(outcome)) {
-      yield* retire(paths, file, taken.value);
+      const row = Ledger.admission(
+        {
+          from: entry.from,
+          senderSession: entry.senderSession ?? "unknown",
+          to: entry.to,
+        },
+        outcome.receipt,
+        yield* Clock.currentTimeMillis
+      );
+
+      if (yield* Ledger.recordReceipt(paths.state, row, entry.queuedAt)) {
+        yield* retire(paths, file, taken.value);
+      } else {
+        yield* deferReceipt(taken.value, entry, row).pipe(Effect.ignore);
+        yield* fs.rename(taken.value, file);
+        remaining += 1;
+      }
+
       delivered.push(entry);
     } else if (SendOutcomes.$is("Uncertain")(outcome)) {
       yield* fs.rename(taken.value, file).pipe(Effect.ignore);

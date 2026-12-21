@@ -2476,30 +2476,6 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       : Option.getOrElse(yield* Ledger.senderSession, () => clientSession);
   });
 
-  const recordAdmission = Effect.fn("RatKing.recordAdmission")(
-    function* recordAdmission(
-      outcome: SendOutcome,
-      destination: {
-        readonly from: string;
-        readonly to: string;
-        readonly senderSession: string;
-      },
-      queuedAt?: number
-    ) {
-      if (SendOutcomes.$is("Accepted")(outcome)) {
-        const row = Ledger.admission(
-          destination,
-          outcome.receipt,
-          yield* Clock.currentTimeMillis
-        );
-
-        yield* Ledger.recordReceipt(settings.state, row, queuedAt).pipe(
-          withFiles
-        );
-      }
-    }
-  );
-
   const outboxCount = (name: string) =>
     Outbox.count(outboxOf(name)).pipe(
       withFiles,
@@ -2632,18 +2608,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
                 }),
               })
             ),
-        }),
-        Effect.tap((outcome) =>
-          recordAdmission(
-            outcome,
-            {
-              from: entry.from,
-              senderSession: entry.senderSession ?? "unknown",
-              to: entry.to,
-            },
-            entry.queuedAt
-          )
-        )
+        })
       );
 
   const flushOutbox = (own: Self): Effect.Effect<FlushReport> =>
@@ -3766,11 +3731,34 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
             );
 
           const outcome = yield* attempt(1);
-          yield* recordAdmission(outcome, {
-            from: own.name,
-            senderSession: yield* originatingSession,
-            to: targetRow(target),
-          });
+
+          if (SendOutcomes.$is("Accepted")(outcome)) {
+            const row = Ledger.admission(
+              {
+                from: own.name,
+                senderSession: yield* originatingSession,
+                to: targetRow(target),
+              },
+              outcome.receipt,
+              yield* Clock.currentTimeMillis
+            );
+
+            const recorded = yield* Ledger.recordReceipt(
+              settings.state,
+              row
+            ).pipe(withFiles);
+
+            if (!recorded && Option.isSome(parked)) {
+              yield* Outbox.deferReceipt(
+                parked.value.file,
+                parked.value.entry,
+                row
+              ).pipe(withFiles, Effect.ignore);
+              inFlight.delete(parked.value.file);
+
+              return Option.some(outcome);
+            }
+          }
 
           if (Option.isSome(parked)) {
             if (SendOutcomes.$is("Uncertain")(outcome)) {

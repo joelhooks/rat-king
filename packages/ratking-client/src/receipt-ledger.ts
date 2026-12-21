@@ -7,11 +7,10 @@ import {
   Metric,
   Option,
   Path,
+  Predicate,
   Schema,
 } from "effect";
-import { forEach } from "effect/Effect";
-
-import { withLock } from "./lock.ts";
+import type { PlatformError } from "effect/PlatformError";
 
 const DAY = 86_400_000;
 
@@ -30,7 +29,7 @@ export const writeGaps = Metric.counter("ratking_receipt_write_gaps_total", {
   incremental: true,
 });
 
-const Receipt = Schema.Struct({
+export const Receipt = Schema.Struct({
   acceptedAt: Schema.Int,
   ackedAt: Schema.Union([Schema.Int, Schema.Literal("unknown")]),
   from: Schema.String,
@@ -45,9 +44,15 @@ export type ReceiptRow = typeof Receipt.Type;
 
 const json = Schema.fromJsonString(Receipt);
 
-const decode = Schema.decodeUnknownEffect(json);
+const decode = Schema.decodeOption(json);
 
 const encode = Schema.encodeEffect(json);
+
+const frame = (line: string) => {
+  const start = line.lastIndexOf("\t");
+
+  return { row: decode(start > 0 ? line.slice(start) : line), torn: start > 0 };
+};
 
 interface Destination {
   readonly from: string;
@@ -87,57 +92,86 @@ interface Segment {
   readonly file: string;
 }
 
-const privateLedger = <A, E, R>(
-  state: string,
-  use: (
-    directory: string,
-    segments: Segment[],
-    day: number
-  ) => Effect.Effect<A, E, R>,
+const missing = (error: PlatformError) =>
+  Predicate.isTagged(error.reason, "NotFound");
+
+const list = Effect.fn("ReceiptLedger.list")(function* list(directory: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const segments: Segment[] = [];
+
+  const names = yield* fs
+    .readDirectory(directory)
+    .pipe(Effect.catchIf(missing, () => Effect.succeed([])));
+
+  for (const name of names) {
+    const match = SEGMENT.exec(name)?.groups;
+
+    if (match !== undefined && Number.isSafeInteger(Number(match.index))) {
+      segments.push({
+        day: Number(match.day),
+        file: path.join(directory, name),
+        index: Number(match.index),
+      });
+    }
+  }
+
+  return segments.toSorted((a, b) => b.day - a.day || b.index - a.index);
+});
+
+const prune = Effect.fn("ReceiptLedger.prune")(function* prune(
+  segments: readonly Segment[],
+  day: number,
   limits: typeof retention
-) =>
-  Effect.gen(function* ledger() {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const directory = path.join(state, "receipts");
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const kept: Segment[] = [];
+  let bytes = 0;
+  const cap = limits.segmentBytes * limits.segments;
 
-    return yield* withLock(
-      directory,
-      "ledger",
-      Effect.gen(function* locked() {
-        yield* fs.chmod(directory, 0o700);
-        const day = Math.floor((yield* Clock.currentTimeMillis) / DAY);
-        const segments: Segment[] = [];
-
-        for (const name of yield* fs.readDirectory(directory)) {
-          const match = SEGMENT.exec(name)?.groups;
-
-          if (match === undefined) {
-            continue;
-          }
-
-          const file = path.join(directory, name);
-          const created = Number(match.day);
-
-          if (created <= day - limits.days) {
-            yield* fs.remove(file);
-          } else {
-            segments.push({ day: created, file, index: Number(match.index) });
-          }
-        }
-
-        segments.sort((a, b) => a.day - b.day || a.index - b.index);
-
-        return yield* use(directory, segments, day);
-      }),
-      { retryMs: 5, waitMs: 500 }
+  for (const segment of segments) {
+    const size = yield* fs.stat(segment.file).pipe(
+      Effect.map((info) => Number(info.size)),
+      Effect.catchIf(missing, () => Effect.succeed(-1))
     );
-  });
+
+    if (size < 0) {
+      continue;
+    }
+
+    bytes += size;
+
+    if (
+      segment.day <= day - limits.days ||
+      kept.length >= limits.segments ||
+      (bytes > cap && kept.length > 0)
+    ) {
+      yield* fs
+        .remove(segment.file)
+        .pipe(Effect.catchIf(missing, () => Effect.void));
+    } else {
+      kept.push(segment);
+    }
+  }
+
+  return kept;
+});
 
 const same = (a: ReceiptRow, b: ReceiptRow) =>
   a.id === b.id && a.from === b.from && a.to === b.to;
 
-const committedLines = (text: string) => text.split("\n").slice(0, -1);
+const contents = (fs: FileSystem.FileSystem, file: string) =>
+  fs
+    .readFileString(file)
+    .pipe(Effect.catchIf(missing, () => Effect.succeed("")));
+
+const syncFile = Effect.fn("ReceiptLedger.syncFile")(function* syncFile(
+  file: string
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const handle = yield* fs.open(file);
+  yield* handle.sync;
+}, Effect.scoped);
 
 const alreadyRecorded = Effect.fn("ReceiptLedger.alreadyRecorded")(
   function* alreadyRecorded(
@@ -147,18 +181,25 @@ const alreadyRecorded = Effect.fn("ReceiptLedger.alreadyRecorded")(
   ) {
     const fs = yield* FileSystem.FileSystem;
 
-    for (const segment of segments.toReversed()) {
+    for (const segment of segments) {
       if (segment.day < Math.floor(queuedAt / DAY)) {
         break;
       }
 
-      const text = yield* fs.readFileString(segment.file);
+      const text = yield* contents(fs, segment.file);
 
-      if (text.includes(row.id)) {
-        for (const line of committedLines(text)) {
-          if (line.includes(row.id) && same(yield* decode(line), row)) {
-            return true;
-          }
+      if (!text.includes(row.id)) {
+        continue;
+      }
+
+      for (const line of text.split("\n").slice(0, -1)) {
+        if (
+          line.includes(row.id) &&
+          Option.exists(frame(line).row, (prior) => same(prior, row))
+        ) {
+          yield* syncFile(segment.file);
+
+          return true;
         }
       }
     }
@@ -168,54 +209,44 @@ const alreadyRecorded = Effect.fn("ReceiptLedger.alreadyRecorded")(
 );
 
 const append = Effect.fn("ReceiptLedger.append")(function* append(
-  directory: string,
-  segments: Segment[],
-  day: number,
+  file: string,
   bytes: Uint8Array,
-  limits: typeof retention
+  limit: number
 ) {
   const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const today = segments.findLast((segment) => segment.day === day);
+  const handle = yield* fs.open(file, { flag: "a+", mode: 0o600 });
+  const info = yield* handle.stat;
+  const size = Number(info.size);
 
-  const size =
-    today === undefined ? 0 : Number((yield* fs.stat(today.file)).size);
-
-  const rotate =
-    today === undefined || size + bytes.length > limits.segmentBytes;
-
-  const file = rotate
-    ? path.join(directory, `${day}-${(today?.index ?? -1) + 1}.jsonl`)
-    : today.file;
-
-  if (rotate) {
-    for (const expired of segments.slice(
-      0,
-      Math.max(0, segments.length + 1 - limits.segments)
-    )) {
-      yield* fs.remove(expired.file);
-    }
+  if (size + bytes.length > limit) {
+    return false;
   }
 
-  const handle = yield* fs.open(file, { flag: "a+", mode: 0o600 });
-  yield* fs.chmod(file, 0o600);
-
-  if (!rotate && size > 0) {
+  if (size > 0) {
     const tail = yield* handle.readAlloc(1, { position: BigInt(size - 1) });
 
-    if (Option.isSome(tail) && tail.value[0] !== 10) {
-      const torn = yield* fs.readFile(file);
-      yield* handle.truncate(torn.lastIndexOf(10) + 1);
+    if (Option.isNone(tail) || tail.value[0] !== 10) {
+      return false;
     }
   }
 
-  yield* handle.writeAll(bytes);
+  if (info.mode % 0o1000 !== 0o600) {
+    yield* fs.chmod(file, 0o600);
+  }
+
+  const written = yield* handle.write(bytes);
+
+  if (written !== bytes.length) {
+    return yield* new LedgerError({ reason: "Short receipt write" });
+  }
+
   yield* handle.sync;
 
-  if (rotate) {
-    const parent = yield* fs.open(directory);
-    yield* parent.sync;
+  if (Option.contains((yield* handle.stat).nlink, 0n)) {
+    return yield* new LedgerError({ reason: "Segment evicted during append" });
   }
+
+  return true;
 }, Effect.scoped);
 
 export const recordReceipt = (
@@ -224,29 +255,53 @@ export const recordReceipt = (
   queuedAt?: number,
   limits = retention
 ) =>
-  privateLedger(
-    state,
-    (directory, segments, day) =>
-      Effect.gen(function* record() {
-        const bytes = encoder.encode(`${yield* encode(row)}\n`);
+  Effect.gen(function* record() {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = path.join(state, "receipts");
+    const day = Math.floor((yield* Clock.currentTimeMillis) / DAY);
+    const bytes = encoder.encode(`\t${yield* encode(row)}\n`);
 
-        if (bytes.length > limits.segmentBytes) {
-          return yield* new LedgerError({
-            reason: "Receipt exceeds segment capacity",
-          });
-        }
+    if (bytes.length > Math.min(4096, limits.segmentBytes)) {
+      return yield* new LedgerError({ reason: "Receipt exceeds row capacity" });
+    }
 
-        if (
-          queuedAt !== undefined &&
-          (yield* alreadyRecorded(segments, row, queuedAt))
-        ) {
-          return yield* Effect.void;
-        }
+    yield* fs.makeDirectory(directory, { mode: 0o700, recursive: true });
+    yield* fs.chmod(directory, 0o700);
+    const segments = yield* list(directory);
 
-        return yield* append(directory, segments, day, bytes, limits);
-      }),
-    limits
-  ).pipe(
+    if (
+      queuedAt !== undefined &&
+      (yield* alreadyRecorded(segments, row, queuedAt))
+    ) {
+      yield* syncFile(directory);
+
+      return true;
+    }
+
+    const today = segments.find((segment) => segment.day === day);
+    let index = today?.index ?? 0;
+
+    while (
+      !(yield* append(
+        path.join(directory, `${day}-${index}.jsonl`),
+        bytes,
+        limits.segmentBytes
+      ))
+    ) {
+      if (!Number.isSafeInteger(index + 1)) {
+        return yield* new LedgerError({ reason: "Invalid segment index" });
+      }
+
+      index += 1;
+    }
+
+    const current = index === today?.index ? segments : yield* list(directory);
+    yield* prune(current, day, limits);
+    yield* syncFile(directory);
+
+    return true;
+  }).pipe(
     Effect.tapError((failure) =>
       Effect.gen(function* gap() {
         yield* Metric.update(writeGaps, 1);
@@ -259,7 +314,7 @@ export const recordReceipt = (
         });
       })
     ),
-    Effect.ignore
+    Effect.orElseSucceed(() => false)
   );
 
 interface Query {
@@ -268,21 +323,40 @@ interface Query {
   readonly to?: string | undefined;
 }
 
-export const readReceipts = (state: string, query: Query, limits = retention) =>
-  Effect.gen(function* read() {
+export const scanReceipts = Effect.fn("ReceiptLedger.scan")(
+  function* scanReceipts(
+    state: string,
+    query: Query,
+    limits: typeof retention = retention
+  ) {
     const fs = yield* FileSystem.FileSystem;
-
-    const snapshot = yield* privateLedger(
-      state,
-      (_, segments) => forEach(segments, ({ file }) => fs.readFileString(file)),
-      limits
-    );
-
+    const path = yield* Path.Path;
+    const directory = path.join(state, "receipts");
+    const day = Math.floor((yield* Clock.currentTimeMillis) / DAY);
+    const segments = yield* prune(yield* list(directory), day, limits);
     const rows = new Map<string, ReceiptRow>();
+    let skipped = 0;
 
-    for (const segment of snapshot) {
-      for (const line of committedLines(segment)) {
-        const row = yield* decode(line);
+    for (const segment of segments.toReversed()) {
+      const lines = (yield* contents(fs, segment.file)).split("\n");
+
+      if (lines.pop() !== "") {
+        skipped += 1;
+      }
+
+      for (const line of lines) {
+        const { row: decoded, torn } = frame(line);
+
+        if (torn) {
+          skipped += 1;
+        }
+
+        if (Option.isNone(decoded)) {
+          skipped += 1;
+          continue;
+        }
+
+        const row = decoded.value;
 
         if (
           row.from !== query.from ||
@@ -299,5 +373,11 @@ export const readReceipts = (state: string, query: Query, limits = retention) =>
       }
     }
 
-    return [...rows.values()];
-  });
+    return { receipts: [...rows.values()], skipped };
+  }
+);
+
+export const readReceipts = (state: string, query: Query, limits = retention) =>
+  scanReceipts(state, query, limits).pipe(
+    Effect.map(({ receipts }) => receipts)
+  );

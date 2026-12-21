@@ -48,7 +48,7 @@ T3 keeps first priority. Next come Claude Code, Codex (thread before root), Open
 ratking sent --as example/writer --since 2026-01-01T00:00:00Z --to example/reader --json
 ```
 
-Read the [shared client ledger](../../packages/ratking-client/README.md#acceptance-receipts) without contacting the mailbox. Omit `--to` to include every recipient, including quiet copies. Use the resolved name, not a role. The optional `--since` filter includes the specified instant. JSON returns `from` and `receipts` with millisecond timestamps. An acceptance is not a delivery or an ack. An empty result means there is no matching local evidence in retention.
+Read the [shared client ledger](../../packages/ratking-client/README.md#acceptance-receipts) without contacting the mailbox. Omit `--to` to include every recipient, including quiet copies. Local aliases work. For a role, use the recipient name at the time of the send. The optional `--since` filter includes the specified instant. JSON returns `from`, `receipts` with millisecond timestamps and `skipped`, the number of corrupt or incomplete rows across the files scanned. An acceptance is not a delivery or an ack. An empty result means there is no matching local evidence in retention.
 
 The CLI also keeps a separate plaintext history for `ratking thread`, even for encrypted sends. The receipt ledger never copies those bodies or summaries.
 

@@ -1,7 +1,7 @@
 import { Settings } from "@rat-king/ratking-client/config";
 import { canonicalName } from "@rat-king/ratking-client/name";
 import { NotDelivered } from "@rat-king/ratking-client/ratking";
-import { readReceipts } from "@rat-king/ratking-client/receipt-ledger";
+import { scanReceipts } from "@rat-king/ratking-client/receipt-ledger";
 import { DateTime, Effect, Option } from "effect";
 import { Command, Flag } from "effect/cli";
 
@@ -25,10 +25,12 @@ export const sentCommand = Command.make(
         const signer = yield* resolveSigner(args.as, "inspect");
         const from = canonicalName(settings.reserved, signer.name);
 
-        const receipts = yield* readReceipts(settings.state, {
+        const { receipts, skipped } = yield* scanReceipts(settings.state, {
           from,
           since: Option.getOrUndefined(args.since)?.getTime(),
-          to: Option.getOrUndefined(args.to),
+          to: Option.isSome(args.to)
+            ? canonicalName(settings.reserved, args.to.value.trim())
+            : undefined,
         }).pipe(
           Effect.mapError(
             () =>
@@ -41,9 +43,14 @@ export const sentCommand = Command.make(
         );
 
         return {
-          document: { from, receipts },
+          document: { from, receipts, skipped },
           lines: [
             `${from}: ${receipts.length} local acceptance receipts`,
+            ...(skipped === 0
+              ? []
+              : [
+                  `Skipped ${skipped} corrupt or incomplete ledger rows; history is partial.`,
+                ]),
             ...receipts.map(
               (row) =>
                 `${iso(row.acceptedAt)} ${row.id} → ${row.to} seq=${row.seq} generation=${row.recipientGeneration} ack=${row.ackedAt === "unknown" ? "unknown" : iso(row.ackedAt)} session=${row.senderSession}`

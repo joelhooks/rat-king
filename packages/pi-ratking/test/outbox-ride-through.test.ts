@@ -551,10 +551,10 @@ it.live.prop(
 );
 
 it.live.prop(
-  "ENOSPC at receipt creation counts one gap without rejecting or replaying an accepted send",
-  [Schema.Boolean],
-  ([encrypt]) =>
-    Effect.gen(function* fullDisk() {
+  "ENOSPC on direct or replay acceptance retains the receipt for local repair without resending",
+  [Schema.Boolean, Schema.Boolean],
+  ([encrypt, replay]) =>
+    Effect.gen(function* recoverReceipt() {
       const fs = yield* FileSystem.FileSystem;
       const state = yield* fs.makeTempDirectoryScoped();
       const { http, wire } = flakyMailbox();
@@ -569,10 +569,12 @@ it.live.prop(
         module: "FileSystem",
       });
 
+      let fullDisk = true;
+
       const disk: FileSystem.FileSystem = {
         ...fs,
         open: (file, options) =>
-          file.startsWith(`${state}/receipts/`)
+          fullDisk && file.startsWith(`${state}/receipts/`)
             ? Effect.fail(PlatformError.systemError(full))
             : fs.open(file, options),
       };
@@ -581,14 +583,31 @@ it.live.prop(
         const client = yield* RatKing;
         yield* client.run(facts(), () => Effect.void);
         const before = yield* Metric.value(writeGaps);
+        wire.mode = replay ? "down" : "up";
         const sent = yield* sendId("private", { encrypt });
-        expect(sent.queued).toBe(false);
+        expect(sent.queued).toBe(replay);
+
+        if (replay) {
+          wire.mode = "up";
+          const report = yield* client.flush;
+          expect(report.remaining).toBe(1);
+        }
+
         expect(admittedIds(wire)).toEqual([sent.id]);
         expect((yield* Metric.value(writeGaps)).count).toBe(before.count + 1);
+        expect(yield* parkedIds(state)).toEqual([sent.id]);
+        const { sends } = wire;
+        wire.mode = "down";
+        expect((yield* client.flush).remaining).toBe(1);
+        fullDisk = false;
+        yield* client.flush;
         expect(yield* parkedIds(state)).toEqual([]);
+        expect(wire.sends).toBe(sends);
+        const rows = yield* readReceipts(state, { from: ME });
+        expect(rows.map((row) => row.id)).toEqual([sent.id]);
       }).pipe(withPeer, Effect.provide(harness(state, http, [], {}, disk)));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  { arbitrary: { runs: 4 }, timeout: 60_000 }
+  { arbitrary: { runs: 10 }, timeout: 60_000 }
 );
 
 it.live(

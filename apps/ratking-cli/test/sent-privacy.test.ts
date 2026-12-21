@@ -30,6 +30,7 @@ it.live.prop(
       }
 
       const wiring = harness(state, fakeMailbox([]).http, [], {
+        reserved: { other: { aliases: ["alias"], did: who.other.did } },
         secrets: seeded(who),
       });
 
@@ -68,6 +69,13 @@ it.live.prop(
         "other",
         "peer",
       ]);
+      const [segment] = yield* fs.readDirectory(`${state}/receipts`);
+      const ledger = yield* fs.readFileString(`${state}/receipts/${segment}`);
+      const split = ledger.indexOf("\n") + 1;
+      yield* fs.writeFileString(
+        `${state}/receipts/${segment}`,
+        `${ledger.slice(0, split)}bad\n${ledger.slice(split)}torn`
+      );
       const output = captured();
 
       yield* runRatking([
@@ -77,7 +85,7 @@ it.live.prop(
         "--since",
         "2000-01-01T00:00:00Z",
         "--to",
-        "other",
+        "alias",
         "--json",
       ]).pipe(
         Effect.provideService(Console.Console, output.console),
@@ -93,10 +101,9 @@ it.live.prop(
         from: "tester",
         ok: true,
         receipts: receipts.filter((row) => row.to === "other"),
+        skipped: 2,
       });
 
-      const [segment] = yield* fs.readDirectory(`${state}/receipts`);
-      const ledger = yield* fs.readFileString(`${state}/receipts/${segment}`);
       expect(ledger).not.toContain("secret body");
       expect(ledger).not.toContain("private summary");
       expect(ledger).not.toMatch(/body|ciphertext|attachments|summary/iu);
