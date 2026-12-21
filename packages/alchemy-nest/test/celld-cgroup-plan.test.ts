@@ -68,7 +68,7 @@ for (const privateView of [false, true]) {
   test.provider(
     privateView
       ? "opt-in inventory scopes the celld cgroup and its 5G limit with reclaim from 4G"
-      : "default inventory renders the 7G fleet celld plan with reclaim from 6G",
+      : "default inventory renders the 18G fleet celld plan with reclaim from 16G",
     (scratch) =>
       Effect.gen(function* cgroupPlan() {
         const node = yield* Schema.decodeEffect(NodeSchema)(
@@ -93,7 +93,7 @@ for (const privateView of [false, true]) {
           privateView
         );
         expect(unit).toContain(
-          `MemoryHigh=${privateView ? "4G" : "6G"}\nMemoryMax=${privateView ? "5G" : "7G"}\n`
+          `MemoryHigh=${privateView ? "4G" : "16G"}\nMemoryMax=${privateView ? "5G" : "18G"}\n`
         );
         expect(unit).toContain("Slice=rat-king.slice\n");
         expect(unit).not.toContain("PrivateUsers=");

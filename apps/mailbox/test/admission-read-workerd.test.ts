@@ -31,9 +31,10 @@ const worker :Workerd.Worker = (
   durableObjectStorage = (localDisk = "storage"),
 );`;
 
-it.effect(
-  "participants can read the original opaque admission across send, deliver, ack and resend through authenticated HTTP",
-  () =>
+const fixture = (entry: string) => {
+  const entryPoint = `apps/mailbox/test/fixtures/${entry}.ts`;
+
+  return () =>
     Effect.gen(function* admissionReadTest() {
       const fs = yield* FileSystem.FileSystem;
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -47,7 +48,7 @@ it.effect(
             __BUNDLE_COMMIT__: '"fixture"',
             __BUNDLE_VERSION__: '"fixture"',
           },
-          entryPoints: ["apps/mailbox/test/fixtures/admission-read-worker.ts"],
+          entryPoints: [entryPoint],
           external: ["cloudflare:workers", "node:*"],
           format: "esm",
           outfile: `${root}/worker.mjs`,
@@ -65,5 +66,20 @@ it.effect(
       );
 
       expect(Number(code)).toBe(0);
-    }).pipe(Effect.provide(NodeServices.layer))
+    }).pipe(Effect.provide(NodeServices.layer));
+};
+
+it.effect(
+  "authenticated HTTP preserves opaque admission across send, deliver, ack and resend without a second hosted wake",
+  fixture("admission-read-worker")
+);
+
+it.effect(
+  "attention reads reach a real mailbox through authenticated XRPC",
+  fixture("attention-rpc-worker")
+);
+
+it.effect(
+  "active peer lookup forwards ordinary mailbox RPCs with their receiver",
+  fixture("lookup-rpc-worker")
 );

@@ -1,6 +1,6 @@
 import { Duration } from "effect";
 
-export const snapshotBudgetSeconds = 150;
+export const snapshotBudgetSeconds = 240;
 
 export const snapshotWarningMs = snapshotBudgetSeconds * 1000 * 0.75;
 

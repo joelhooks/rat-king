@@ -149,7 +149,8 @@ import {
   MAIL_MESSAGE,
   NEXT_TURN_DELIVERY,
   shownIds,
-  shownInHistory,
+  shownCursor,
+  shownPending,
   verdictToHold,
   WAKE_MESSAGE,
   WAKE_REASON,
@@ -796,6 +797,7 @@ const noEntries = (): readonly HistoryEntry[] => [];
 
 export const piHost = (pi: ExtensionAPI): PiHost => {
   let history = noEntries;
+  let shown = shownCursor();
 
   return {
     events: pi.events,
@@ -836,12 +838,14 @@ export const piHost = (pi: ExtensionAPI): PiHost => {
     onSessionStart: (handler) => {
       pi.on("session_start", async (_event, ctx) => {
         history = () => ctx.sessionManager.getEntries();
+        shown = shownCursor();
+        const entries = ctx.sessionManager.getEntries();
 
         const Counter = Schema.Struct({ n: Schema.Int });
 
         let turnCount = 0;
 
-        for (const entry of ctx.sessionManager.getEntries()) {
+        for (const entry of entries) {
           if (entry.type === "custom" && entry.customType === "ratking.turn") {
             const data = Schema.decodeUnknownOption(Counter)(entry.data);
 
@@ -857,7 +861,7 @@ export const piHost = (pi: ExtensionAPI): PiHost => {
           interactive: interactiveSession(ctx),
           isIdle: () => ctx.isIdle(),
           mode: ctx.mode,
-          names: parseNameEntries(ctx.sessionManager.getEntries()),
+          names: parseNameEntries(entries),
           parentSession: await Effect.runPromise(
             parentSessionId(ctx.sessionManager.getHeader()?.parentSession).pipe(
               Effect.provide(NodeServices.layer),
@@ -924,7 +928,7 @@ export const piHost = (pi: ExtensionAPI): PiHost => {
     sendMessage: (message, delivery) => {
       pi.sendMessage(message, delivery);
     },
-    shownInSession: () => shownInHistory(history()),
+    shownInSession: () => shown(history()),
     toolRegistered: (name) => {
       try {
         return pi.getAllTools().some((registered) => registered.name === name);
@@ -1093,7 +1097,7 @@ const parameters = Type.Object({
   allowSecret: Type.Optional(
     Type.Boolean({
       description:
-        "Deliberately send a credential, sealed. Requires encrypt: true; the use is logged without the value, but your own local sent record still keeps the plaintext. Prefer a secret reference (its secret-store name, sc fetch).",
+        "Deliberately send a credential, sealed. Requires encrypt: true; the use is logged without the value, but your session transcript can retain the plaintext. Prefer a secret reference (its secret-store name, sc fetch).",
     })
   ),
   attachments: Type.Optional(
@@ -1576,8 +1580,20 @@ export const ratkingExtension = (options: ExtensionOptions) =>
     const inSession = () => pi.shownInSession?.() ?? new Set<string>();
 
     const sweep = () => {
-      for (const id of inSession()) {
+      const shown = inSession();
+
+      for (const id of shownPending(shown, [
+        acknowledgments.keys(),
+        controlRecords.keys(),
+        mail.ids(),
+        wakes.ids(),
+        turnMail.ids(),
+      ])) {
         markShown(id);
+      }
+
+      if (shown.size > 0) {
+        drain?.check();
       }
     };
 

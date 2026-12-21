@@ -1,11 +1,11 @@
 import * as Defs from "@rat-king/lexicon/defs";
-import { Effect, Option, Schema } from "effect";
-
-import { PayloadJson } from "../../mailbox-client/src/payload.ts";
+import { PayloadJson } from "@rat-king/mailbox-client/payload";
 import type {
   KindValue,
   ReplyRefValue,
-} from "../../mailbox-client/src/payload.ts";
+} from "@rat-king/mailbox-client/payload";
+import { Effect, Option, Schema } from "effect";
+
 import { renderRecordBody } from "./agentgraph.ts";
 import { formatReason } from "./attend.ts";
 import type { Levers } from "./attend.ts";
@@ -50,12 +50,9 @@ export {
   SUMMARY_HARD_MAX,
   SUMMARY_MAX,
   SUMMARY_WIRE_MAX,
-} from "../../mailbox-client/src/payload.ts";
+} from "@rat-king/mailbox-client/payload";
 
-export type {
-  KindValue,
-  PayloadValue,
-} from "../../mailbox-client/src/payload.ts";
+export type { KindValue, PayloadValue } from "@rat-king/mailbox-client/payload";
 
 export const replyRef = (parent: string, root = parent): ReplyRefValue => ({
   parent,

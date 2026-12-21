@@ -1,6 +1,6 @@
 import * as Schema from "effect/Schema";
 import * as Runtime from "./runtime.js";
-export declare const Main: Schema.StructWithRest<Schema.Struct<{
+export declare const Main: Runtime.LexObject<Schema.Struct<{
     readonly $type: Schema.Literal<"sh.mschf.agentgraph.wake">;
     readonly code: Schema.optionalKey<Schema.String>;
     readonly failure: Schema.optionalKey<Schema.String>;
@@ -17,7 +17,7 @@ export declare const Main: Schema.StructWithRest<Schema.Struct<{
     readonly targetTerminalId: Schema.optionalKey<Schema.String>;
     readonly text: Schema.String;
     readonly watch: Schema.String;
-}>, readonly [Schema.$Record<Schema.String, Schema.Codec<Runtime.LexValue, Runtime.LexJson, never, never>>]>;
+}>>;
 export type MainValue = typeof Main.Type;
 export declare const RecordMetadata: {
     readonly collection: "sh.mschf.agentgraph.wake";

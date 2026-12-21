@@ -15,7 +15,7 @@ import type {
 } from "./name-state.ts";
 import { markRetired, repointRetirement } from "./retirement.ts";
 import type { Sql } from "./sqlite.ts";
-import type { Transaction } from "./store.ts";
+import type { ReadTransaction, Transaction } from "./store.ts";
 
 const Row = Schema.Struct({ value: Schema.String });
 
@@ -37,7 +37,10 @@ export const cellNameTables = (sql: Sql) => {
 
 const Revision = Schema.Struct({ observedAt: Schema.Int, version: Schema.Int });
 
-export const standingState = (sql: Sql, tx: Transaction): NameStateValue => {
+export const standingState = (
+  sql: Sql,
+  tx: ReadTransaction
+): NameStateValue => {
   const [row] = sql.exec(
     "SELECT version, observed_at AS observedAt FROM name_revision WHERE singleton=1"
   );

@@ -5,13 +5,12 @@ import * as Query from "./query.ts";
 import * as RuntimeLease from "./runtime.lease.ts";
 import * as Runtime from "./runtime.ts";
 
-export const Params = Schema.StructWithRest(
+export const Params = Runtime.lexObject(
   Schema.Struct({
     did: Runtime.lexString({ format: "did", type: "string" }).pipe(
       Schema.brand("Lexicon:did")
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type ParamsValue = typeof Params.Type;
@@ -20,16 +19,14 @@ export const Input = Schema.Undefined;
 
 export type InputValue = typeof Input.Type;
 
-export const Output = Schema.StructWithRest(
-  Schema.Struct({ lease: RuntimeLease.Main }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+export const Output = Runtime.lexObject(
+  Schema.Struct({ lease: RuntimeLease.Main })
 );
 
 export type OutputValue = typeof Output.Type;
 
-export const ParamsFromQuery = Schema.StructWithRest(
-  Schema.Struct({ did: Schema.String }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+export const ParamsFromQuery = Runtime.lexObject(
+  Schema.Struct({ did: Schema.String })
 ).pipe(Schema.decodeTo(Params));
 
 export const encodeParams = Effect.fn("lexicon.encodeParams")(

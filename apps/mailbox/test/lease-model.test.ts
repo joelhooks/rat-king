@@ -24,6 +24,7 @@ import * as fc from "fast-check";
 import { expect } from "vitest";
 
 import {
+  payload,
   sealed,
   recipientDid,
 } from "../../../packages/envelope/test/helpers.ts";
@@ -36,6 +37,7 @@ import {
   leaseLayer,
 } from "../src/mailbox.ts";
 import { SenderFence } from "../src/sender-fence.ts";
+import { sqliteStore } from "../src/sqlite.ts";
 import { MailboxStore } from "../src/store.ts";
 import type { Transaction } from "../src/store.ts";
 import { TestFailure } from "./celld.ts";
@@ -53,6 +55,7 @@ interface Real {
   handlers: MailboxInterface;
   message: Parameters<MailboxInterface["ack"]>[0]["message"];
   envelope: Parameters<MailboxInterface["send"]>[0]["envelope"];
+  fresh: Parameters<MailboxInterface["send"]>[0]["envelope"];
   tx: <A>(operation: (tx: Transaction) => A) => Effect.Effect<A, XrpcFailure>;
   run: <A, E>(effect: Effect.Effect<A, E>) => Promise<A>;
 }
@@ -105,7 +108,7 @@ const checkModel = async (model: Model, real: Real) => {
   if (current) {
     expect(await real.run(real.leases.resolve(recipientDid))).toEqual(current);
     await real.run(
-      refused(real.handlers.send({ envelope: real.envelope }), "LeaseMismatch")
+      refused(real.handlers.send({ envelope: real.fresh }), "LeaseMismatch")
     );
 
     const admitted = await real.run(
@@ -307,16 +310,25 @@ class Command implements fc.AsyncCommand<Model, Real> {
 
         await real.run(refused(real.handlers.deliver(input), "LeaseMismatch"));
         await real.run(refused(real.handlers.ack(input), "LeaseMismatch"));
+
+        const oldFence = {
+          generation: stale.generation,
+          leaseId: stale.leaseId,
+        };
+
         await real.run(
           refused(
-            real.handlers.send({
-              envelope: real.envelope,
-              generation: stale.generation,
-              leaseId: stale.leaseId,
-            }),
+            real.handlers.send({ envelope: real.fresh, ...oldFence }),
             "LeaseMismatch"
           )
         );
+
+        const replay = await real.run(
+          real.handlers.send({ envelope: real.envelope, ...oldFence })
+        );
+
+        expect(replay.receipt.message).toEqual(real.message);
+        expect(replay.receipt.state).toBe("accepted");
         expect(
           await real.run(
             real.tx((tx) => ({ lease: tx.lease(), seq: tx.watermark() }))
@@ -357,7 +369,7 @@ const CommandSpec = Schema.Struct({
 });
 
 it.effect.prop(
-  "exclusive monotonic lease model refuses every stale fence without state change",
+  "stale fences cannot mutate state but the sender can still recover a prior admission",
   [Arbitrary.array(Arbitrary.schema(CommandSpec), { maxLength: 30 })],
   ([commands]) =>
     Effect.gen(function* modelProof() {
@@ -411,6 +423,13 @@ it.effect.prop(
 
       const real: Real = {
         envelope,
+        fresh: {
+          ...envelope,
+          aad: {
+            ...envelope.aad,
+            messageId: payload("3m7x2ka4xv22b").aad.messageId,
+          },
+        },
         handlers,
         leases,
         message,
@@ -596,6 +615,114 @@ it.effect(
       const admitted = yield* Fiber.join(inFlight);
       expect(admitted.receipt.state).toBe("accepted");
     }).pipe(Effect.scoped)
+);
+
+it.effect.prop(
+  "a lost lease row fences the dead reader; a failed replacement never reports success and retry recovers exactly one grant",
+  [
+    Schema.Boolean,
+    Schema.Int.check(Schema.isBetween({ maximum: 1000, minimum: 1 })),
+  ],
+  ([committed, downtime]) =>
+    Effect.gen(function* interruptedGrant() {
+      const { sql, layer } = yield* testStore;
+
+      const authority = (store: typeof layer) =>
+        LeaseAuthority.pipe(
+          Effect.provide(leaseLayer.pipe(Layer.provide(store)))
+        );
+
+      const leases = yield* authority(layer);
+      const request = acquireInput(yield* Clock.currentTimeMillis, 10_000);
+      const dead = fenceInput(yield* leases.acquire(request));
+      yield* leases.check(dead);
+      yield* TestClock.adjust(downtime);
+      sql.exec("DELETE FROM lease WHERE singleton=1");
+      yield* refused(leases.check(dead), "LeaseMismatch");
+      yield* refused(leases.resolve(request.did), "LeaseNotFound");
+      const failure = new TestFailure({ message: "store 500" });
+
+      const broken = yield* authority(
+        sqliteStore(
+          {
+            ...sql,
+            transaction: (operation) => {
+              sql.transaction(() => {
+                operation();
+
+                if (!committed) {
+                  throw failure;
+                }
+              });
+              throw failure;
+            },
+          },
+          recipientDid
+        )
+      );
+
+      const replacement = {
+        ...request,
+        attempt: "a".repeat(32),
+        harness: { ...request.harness, sessionId: "replacement" },
+      };
+
+      expect(yield* Effect.flip(broken.acquire(replacement))).toMatchObject({
+        error: "MailboxUnavailable",
+        status: 503,
+      });
+      const before = yield* Effect.result(leases.resolve(request.did));
+
+      if (committed) {
+        expect(Result.isSuccess(before)).toBe(true);
+      } else {
+        expect(before).toMatchObject({ failure: { error: "LeaseNotFound" } });
+      }
+
+      yield* TestClock.adjust(1);
+      const grant = yield* leases.acquire(replacement);
+
+      if (Result.isSuccess(before)) {
+        expect(grant).toEqual(before.success);
+      }
+
+      yield* leases.check(fenceInput(grant));
+      yield* refused(leases.release(dead), "LeaseMismatch");
+      yield* refused(
+        leases.renew({ ...dead, expiresAt: request.expiresAt }),
+        "LeaseMismatch"
+      );
+      expect(yield* leases.resolve(request.did)).toEqual(grant);
+    }).pipe(Effect.scoped),
+  { arbitrary: { runs: 12 } }
+);
+
+it.effect.prop(
+  "incomplete reader identities and malformed attempts never create a lease",
+  [Schema.Literals(["pi", "claude", "opencode", "codex"])],
+  ([kind]) =>
+    Effect.gen(function* invalidReader() {
+      const storage = yield* testStore;
+
+      const leases = yield* LeaseAuthority.pipe(
+        Effect.provide(leaseLayer.pipe(Layer.provide(storage.layer)))
+      );
+
+      const request = acquireInput(yield* Clock.currentTimeMillis, 10_000);
+      yield* refused(
+        leases.acquire({ ...request, attempt: "not-an-attempt" }),
+        "InvalidRequest"
+      );
+
+      const { harness } = yield* Schema.decodeUnknownEffect(Acquire.Input)({
+        ...request,
+        harness: { $type: `sh.mschf.ratking.runtime.lease#${kind}` },
+      });
+
+      yield* refused(leases.acquire({ ...request, harness }), "InvalidRequest");
+      yield* refused(leases.resolve(request.did), "LeaseNotFound");
+    }).pipe(Effect.scoped),
+  { arbitrary: { runs: 8 } }
 );
 
 it.effect("legacy lease row expands without resetting generation", () =>

@@ -3,13 +3,13 @@ import { EnvelopeFailure } from "@rat-king/envelope/failure";
 import { openPlaintext } from "@rat-king/envelope/signed";
 import * as Defs from "@rat-king/lexicon/defs";
 import { MailboxHandlers } from "@rat-king/lexicon/mailbox-handlers";
-import { Clock, DateTime, Effect, Layer, Option, Schema } from "effect";
+import { Clock, DateTime, Effect, Layer, Option, Result, Schema } from "effect";
 
 import { AttentionDirectory, delegates } from "./attention-directory.ts";
 import { attentionHandlers } from "./attention.ts";
 import { base64url, DidResolver, Document } from "./auth.ts";
 import { Caller } from "./caller.ts";
-import { decodeCursor, encodeCursor } from "./cursor.ts";
+import { authenticateCursor, encodeCursor } from "./cursor.ts";
 import { DelegationTransport, prepareDelegation } from "./delegation.ts";
 import { failure } from "./failure.ts";
 import { LeaseAuthority, leaseLayer, validLease } from "./lease.ts";
@@ -19,7 +19,7 @@ import type { DeliveryCommand } from "./lifecycle.ts";
 import { refuseRetired } from "./retirement.ts";
 import { SenderFence } from "./sender-fence.ts";
 import { MailboxStore } from "./store.ts";
-import type { Message, Transaction } from "./store.ts";
+import type { Message, ReadTransaction, Transaction } from "./store.ts";
 
 const nextSeq = (tx: Transaction) => {
   const next = tx.watermark() + 1;
@@ -75,6 +75,30 @@ export const transitionMessage = (
   tx.put({ ...message, current: receipt });
 
   return receipt;
+};
+
+const replayed = (receipt: Defs.ReceiptValue, onReplay?: () => void) => {
+  onReplay?.();
+
+  return { receipt };
+};
+
+const priorAdmission = (
+  tx: ReadTransaction,
+  aad: Defs.AadValue,
+  bytes: string
+) => {
+  if (tx.recipient() !== aad.recipientDid) {
+    throw failure("Forbidden", 403);
+  }
+
+  const existing = tx.get(aad.senderDid, aad.messageId);
+
+  if (existing && existing.canonicalBytes !== bytes) {
+    throw failure("Conflict", 409);
+  }
+
+  return existing?.admission;
 };
 
 const findMessage = (tx: Transaction, sender: string, messageId: string) => {
@@ -149,7 +173,7 @@ export const storeDocument = (
   }
 };
 
-export const mailboxHandlers = (policy: MailboxPolicy) =>
+export const mailboxHandlers = (policy: MailboxPolicy, onReplay?: () => void) =>
   Layer.effect(
     MailboxHandlers,
     Effect.gen(function* handlersLayer() {
@@ -258,32 +282,60 @@ export const mailboxHandlers = (policy: MailboxPolicy) =>
             canonical({ ...query, afterSeq, limit })
           );
 
-          const snapshot = yield* store.transaction((tx) => {
-            if (tx.recipient() !== params.recipientDid) {
-              throw failure("Forbidden", 403);
-            }
+          const secret = store.cursorSecret();
 
-            if (afterSeq > tx.watermark()) {
-              throw failure("InvalidCursor", 400, "Future position");
-            }
-
-            return { secret: tx.cursorSecret(), watermark: tx.watermark() };
-          });
-
-          const cursor =
+          const verified =
             token !== undefined && token !== ""
-              ? yield* decodeCursor({
+              ? yield* authenticateCursor({
                   afterSeq,
                   fingerprint,
                   recipient: params.recipientDid,
-                  secret: snapshot.secret,
+                  secret,
                   token,
-                  watermark: snapshot.watermark,
-                })
-              : { lastSeq: afterSeq, throughSeq: snapshot.watermark };
+                }).pipe(Effect.result)
+              : undefined;
 
-          const events = yield* store.transaction((tx) =>
-            tx.events(cursor.lastSeq, cursor.throughSeq, limit)
+          const { cursor, events, more } = yield* store.readTransaction(
+            (tx) => {
+              if (tx.recipient() !== params.recipientDid) {
+                throw failure("Forbidden", 403);
+              }
+
+              const watermark = tx.watermark();
+
+              if (afterSeq > watermark) {
+                throw failure("InvalidCursor", 400, "Future position");
+              }
+
+              if (verified !== undefined && Result.isFailure(verified)) {
+                throw verified.failure;
+              }
+
+              const position = verified?.success ?? {
+                lastSeq: afterSeq,
+                throughSeq: watermark,
+              };
+
+              if (position.throughSeq > watermark) {
+                throw failure(
+                  "InvalidCursor",
+                  400,
+                  "Cursor position outside snapshot"
+                );
+              }
+
+              const rows = tx.events(
+                position.lastSeq,
+                position.throughSeq,
+                limit + 1
+              );
+
+              return {
+                cursor: position,
+                events: rows.slice(0, limit),
+                more: rows.length > limit,
+              };
+            }
           );
 
           const lastSeq = events.length
@@ -291,10 +343,6 @@ export const mailboxHandlers = (policy: MailboxPolicy) =>
                 events.at(-1)?.seq
               ).pipe(Effect.mapError(() => failure("MailboxUnavailable", 503)))
             : cursor.lastSeq;
-
-          const more = yield* store.transaction(
-            (tx) => tx.events(lastSeq, cursor.throughSeq, 1).length > 0
-          );
 
           if (more) {
             const nextCursor = yield* encodeCursor(
@@ -305,7 +353,7 @@ export const mailboxHandlers = (policy: MailboxPolicy) =>
                 throughSeq: cursor.throughSeq,
                 version: 1,
               },
-              snapshot.secret
+              secret
             ).pipe(Effect.mapError(() => failure("MailboxUnavailable", 503)));
 
             return {
@@ -371,6 +419,16 @@ export const mailboxHandlers = (policy: MailboxPolicy) =>
             return yield* Effect.fail(failure("Forbidden", 403));
           }
 
+          const bytes = base64url(canonical(envelope));
+
+          const replay = yield* store.readTransaction((tx) =>
+            priorAdmission(tx, envelope.aad, bytes)
+          );
+
+          if (replay) {
+            return replayed(replay, onReplay);
+          }
+
           yield* senderFence.check(caller.did, input);
 
           if (!supported(envelope)) {
@@ -385,7 +443,7 @@ export const mailboxHandlers = (policy: MailboxPolicy) =>
             )
             .pipe(
               Effect.tapError(() =>
-                store.transaction((tx) => {
+                store.readTransaction((tx) => {
                   refuseRetired(tx);
                 })
               )
@@ -414,23 +472,6 @@ export const mailboxHandlers = (policy: MailboxPolicy) =>
             return yield* failure("MailboxUnavailable", 503);
           }
 
-          const bytes = base64url(canonical(envelope));
-
-          const replay =
-            policy.delegation === true
-              ? yield* store.transaction((tx) =>
-                  tx.get(envelope.aad.senderDid, envelope.aad.messageId)
-                )
-              : undefined;
-
-          if (replay !== undefined) {
-            if (replay.canonicalBytes !== bytes) {
-              return yield* failure("Conflict", 409);
-            }
-
-            return { receipt: replay.admission };
-          }
-
           const plan =
             policy.delegation === true
               ? yield* Option.match(directory, {
@@ -454,21 +495,10 @@ export const mailboxHandlers = (policy: MailboxPolicy) =>
           const now = yield* Clock.currentTimeMillis;
 
           return yield* store.transaction((tx) => {
-            if (tx.recipient() !== envelope.aad.recipientDid) {
-              throw failure("Forbidden", 403);
-            }
-
-            const existing = tx.get(
-              envelope.aad.senderDid,
-              envelope.aad.messageId
-            );
+            const existing = priorAdmission(tx, envelope.aad, bytes);
 
             if (existing) {
-              if (existing.canonicalBytes !== bytes) {
-                throw failure("Conflict", 409);
-              }
-
-              return { receipt: existing.admission };
+              return replayed(existing, onReplay);
             }
 
             refuseRetired(tx);

@@ -2,29 +2,23 @@ import * as Schema from "effect/Schema";
 
 import * as Runtime from "./runtime.ts";
 
-export const CleanupItem = Schema.StructWithRest(
+export const CleanupItem = Runtime.lexObject(
   Schema.Struct({
-    owner: Runtime.lexString({ type: "string" }).check(Schema.isMinLength(1)),
-    what: Runtime.lexString({ type: "string" }).check(Schema.isMinLength(1)),
+    owner: Schema.String.check(Schema.isMinLength(1)),
+    what: Schema.String.check(Schema.isMinLength(1)),
   }),
-  [Schema.Record(Schema.String, Runtime.Data)]
-).check(
-  Schema.makeFilter(
-    (value) =>
-      Object.keys(value).every((key) => ["owner", "what"].includes(key)),
-    { expected: "only allowed keys: owner, what" }
-  )
+  true
 );
 
 export type CleanupItemValue = typeof CleanupItem.Type;
 
-export const PacketsItem = Schema.StructWithRest(
+export const PacketsItem = Runtime.lexObject(
   Schema.Struct({
-    gates: Schema.Array(Runtime.lexString({ type: "string" })).check(
+    gates: Schema.Array(Schema.String).check(
       Schema.isMinLength(1),
       Schema.isMaxLength(9_007_199_254_740_991)
     ),
-    model: Runtime.lexString({ type: "string" }).check(
+    model: Schema.String.check(
       Schema.isPattern(/^[a-z0-9][a-z0-9._-]*(?:\/[a-z0-9][a-z0-9._-]*)?$/u)
     ),
     order: Schema.Finite.check(
@@ -66,46 +60,26 @@ export const PacketsItem = Schema.StructWithRest(
         ])
       )
     ),
-    writeScope: Schema.Array(Runtime.lexString({ type: "string" })).check(
+    writeScope: Schema.Array(Schema.String).check(
       Schema.isMinLength(0),
       Schema.isMaxLength(9_007_199_254_740_991)
     ),
-    writer: Runtime.lexString({ type: "string" }),
+    writer: Schema.String,
   }),
-  [Schema.Record(Schema.String, Runtime.Data)]
-).check(
-  Schema.makeFilter(
-    (value) =>
-      Object.keys(value).every((key) =>
-        [
-          "gates",
-          "model",
-          "order",
-          "parallelWith",
-          "thinking",
-          "workType",
-          "writeScope",
-          "writer",
-        ].includes(key)
-      ),
-    {
-      expected:
-        "only allowed keys: gates, model, order, parallelWith, thinking, workType, writeScope, writer",
-    }
-  )
+  true
 );
 
 export type PacketsItemValue = typeof PacketsItem.Type;
 
-export const Main = Schema.StructWithRest(
+export const Main = Runtime.lexObject(
   Schema.Struct({
     $type: Schema.Literal("sh.mschf.agentgraph.plan"),
-    checkIn: Runtime.lexString({ type: "string" }),
+    checkIn: Schema.String,
     cleanup: Schema.Array(CleanupItem).check(
       Schema.isMinLength(1),
       Schema.isMaxLength(9_007_199_254_740_991)
     ),
-    constraints: Schema.Array(Runtime.lexString({ type: "string" })).check(
+    constraints: Schema.Array(Schema.String).check(
       Schema.isMinLength(0),
       Schema.isMaxLength(9_007_199_254_740_991)
     ),
@@ -113,9 +87,7 @@ export const Main = Schema.StructWithRest(
       Schema.isMinLength(1),
       Schema.isMaxLength(9_007_199_254_740_991)
     ),
-    releaseWhen: Schema.optionalKey(
-      Runtime.lexString({ type: "string" }).check(Schema.isMinLength(1))
-    ),
+    releaseWhen: Schema.optionalKey(Schema.String.check(Schema.isMinLength(1))),
     verdict: Runtime.lexString({
       enum: ["go-as-proposed", "go-with-changes", "hold"],
       type: "string",
@@ -127,32 +99,10 @@ export const Main = Schema.StructWithRest(
     version: Runtime.lexString({ enum: ["0.2"], type: "string" }).pipe(
       Schema.decodeTo(Schema.Literals(["0.2"]))
     ),
-    why: Runtime.lexString({ type: "string" }).check(Schema.isMinLength(1)),
+    why: Schema.String.check(Schema.isMinLength(1)),
   }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  true
 )
-  .check(
-    Schema.makeFilter(
-      (value) =>
-        Object.keys(value).every((key) =>
-          [
-            "$type",
-            "checkIn",
-            "cleanup",
-            "constraints",
-            "packets",
-            "releaseWhen",
-            "verdict",
-            "version",
-            "why",
-          ].includes(key)
-        ),
-      {
-        expected:
-          "only allowed keys: $type, checkIn, cleanup, constraints, packets, releaseWhen, verdict, version, why",
-      }
-    )
-  )
   .check(
     Schema.makeFilter(
       (value) => value.verdict !== "hold" || value.releaseWhen !== undefined,

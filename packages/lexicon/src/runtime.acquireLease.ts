@@ -7,7 +7,7 @@ export const Params = Schema.Undefined;
 
 export type ParamsValue = typeof Params.Type;
 
-export const Input = Schema.StructWithRest(
+export const Input = Runtime.lexObject(
   Schema.Struct({
     attempt: Schema.optionalKey(
       Runtime.lexString({
@@ -31,7 +31,7 @@ export const Input = Schema.StructWithRest(
       )
     ),
     harness: Schema.Union([
-      Schema.StructWithRest(
+      Runtime.lexObject(
         Schema.Struct({
           $type: Schema.Literal("sh.mschf.ratking.runtime.lease#pi"),
           executionId: Schema.optionalKey(
@@ -54,10 +54,9 @@ export const Input = Schema.StructWithRest(
               type: "string",
             })
           ),
-        }),
-        [Schema.Record(Schema.String, Runtime.Data)]
+        })
       ),
-      Schema.StructWithRest(
+      Runtime.lexObject(
         Schema.Struct({
           $type: Schema.Literal("sh.mschf.ratking.runtime.lease#claude"),
           executionId: Schema.optionalKey(
@@ -80,10 +79,9 @@ export const Input = Schema.StructWithRest(
               type: "string",
             })
           ),
-        }),
-        [Schema.Record(Schema.String, Runtime.Data)]
+        })
       ),
-      Schema.StructWithRest(
+      Runtime.lexObject(
         Schema.Struct({
           $type: Schema.Literal("sh.mschf.ratking.runtime.lease#codex"),
           executionId: Schema.optionalKey(
@@ -106,10 +104,9 @@ export const Input = Schema.StructWithRest(
               type: "string",
             })
           ),
-        }),
-        [Schema.Record(Schema.String, Runtime.Data)]
+        })
       ),
-      Schema.StructWithRest(
+      Runtime.lexObject(
         Schema.Struct({
           $type: Schema.Literal("sh.mschf.ratking.runtime.lease#opencode"),
           executionId: Schema.optionalKey(
@@ -132,10 +129,9 @@ export const Input = Schema.StructWithRest(
               type: "string",
             })
           ),
-        }),
-        [Schema.Record(Schema.String, Runtime.Data)]
+        })
       ),
-      Schema.StructWithRest(
+      Runtime.lexObject(
         Schema.Struct({
           $type: Schema.Literal("sh.mschf.ratking.runtime.lease#other"),
           executionId: Schema.optionalKey(
@@ -162,8 +158,7 @@ export const Input = Schema.StructWithRest(
               type: "string",
             })
           ),
-        }),
-        [Schema.Record(Schema.String, Runtime.Data)]
+        })
       ),
       Runtime.TaggedMap.check(
         Schema.makeFilter(
@@ -185,20 +180,18 @@ export const Input = Schema.StructWithRest(
       )
     ),
     renders: Schema.optionalKey(
-      Schema.Array(Runtime.lexString({ type: "string" })).check(
+      Schema.Array(Schema.String).check(
         Schema.isMinLength(0),
         Schema.isMaxLength(9_007_199_254_740_991)
       )
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type InputValue = typeof Input.Type;
 
-export const Output = Schema.StructWithRest(
-  Schema.Struct({ lease: RuntimeLease.Main }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+export const Output = Runtime.lexObject(
+  Schema.Struct({ lease: RuntimeLease.Main })
 );
 
 export type OutputValue = typeof Output.Type;

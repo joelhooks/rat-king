@@ -10,6 +10,7 @@
     "@atproto/pds": "0.5.65"
   },
   "devDependencies": {
+    "@atproto/lexicon": "0.7.22",
     "@did-plc/lib": "0.0.4"
   }
 }

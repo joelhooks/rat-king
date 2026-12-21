@@ -42,6 +42,7 @@ import {
 } from "./restore-drill-units.ts";
 import type { RestoreRequest } from "./restore.ts";
 import { fleetMemoryLimits } from "./stop-memory.ts";
+import { storageDurability } from "./storage-durability.ts";
 
 export { connection } from "./nest-providers.ts";
 
@@ -121,6 +122,9 @@ const scheduleRestoreDrill = Effect.fn("Nest.scheduleRestoreDrill")(
     );
   }
 );
+
+const storageLimits = (fleet: boolean) =>
+  fleet ? fleetMemoryLimits.seaweedfs : { memoryHigh: "8G", memoryMax: "9G" };
 
 export const nestStack = (
   restore?: RestoreRequest,
@@ -259,7 +263,7 @@ export const nestStack = (
         ...(yield* fleetStoreCredentials()),
         cpuQuota: storageCpuQuota,
         host: node,
-        ...fleetMemoryLimits.seaweedfs,
+        ...storageLimits(fleet),
         name: yield* Config.String("RAT_KING_BUCKET").pipe(
           Config.withDefault("rat-king-cells")
         ),
@@ -446,6 +450,7 @@ export const nestStack = (
         );
 
         if (fleet) {
+          yield* storageDurability(node.home, bucket, backupRoot);
           yield* scheduleRestoreDrill(node.home, backupLock.sha256);
         }
       }

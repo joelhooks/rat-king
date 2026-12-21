@@ -7,10 +7,16 @@ import {
   Option,
   Path,
   Predicate,
+  Schema,
 } from "effect";
 import { SecureRandom } from "effect/crypto";
 
 import type { Fault } from "./faults.ts";
+
+class UnsafeDeadLetterDirectory extends Schema.TaggedError<UnsafeDeadLetterDirectory>()(
+  "UnsafeDeadLetterDirectory",
+  {}
+) {}
 
 export interface FailedSend {
   readonly body: string;
@@ -42,7 +48,7 @@ const save = Effect.fn("RatkingCli.t3DeadLetter")(function* save(
   const info = yield* fs.lstat(folder);
 
   if (info.type !== "Directory" || info.mode % 0o100 !== 0) {
-    return yield* Effect.fail("Dead letter directory is not private");
+    return yield* new UnsafeDeadLetterDirectory();
   }
 
   const id = yield* SecureRandom.SecureRandom.use((random) =>

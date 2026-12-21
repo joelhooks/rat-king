@@ -25,6 +25,10 @@ export type SentRecordValue = typeof SentRecord.Type;
 
 export const SENT_RESULT_LIMIT = 2000;
 
+const decodeSent = Schema.decodeUnknownOption(
+  Schema.fromJsonString(SentRecord)
+);
+
 const fileFor = Effect.fn("RatkingCli.sentFile")(function* fileFor(
   name: string
 ) {
@@ -66,7 +70,7 @@ const readSent = Effect.fn("RatkingCli.sentBy")(function* readSent(
     path.join(path.dirname(file), "locks"),
     "client-log",
     Effect.gen(function* read() {
-      const text = (yield* forEach(
+      const archives = yield* forEach(
         Array.from({ length: LOG_ARCHIVES + 1 }, (_, index) => {
           const archive = LOG_ARCHIVES - index;
 
@@ -82,17 +86,25 @@ const readSent = Effect.fn("RatkingCli.sentBy")(function* readSent(
                   : Effect.fail(error)
               )
             )
-      )).join("\n");
+      );
 
-      return text
-        .split("\n")
-        .flatMap((line) =>
-          Option.match(
-            Schema.decodeUnknownOption(Schema.fromJsonString(SentRecord))(line),
-            { onNone: () => [], onSome: (record) => [record] }
-          )
-        )
-        .slice(-SENT_RESULT_LIMIT);
+      const records: SentRecordValue[] = [];
+
+      for (const archive of archives.toReversed()) {
+        for (const line of archive.split("\n").toReversed()) {
+          const record = decodeSent(line);
+
+          if (Option.isSome(record)) {
+            records.push(record.value);
+
+            if (records.length === SENT_RESULT_LIMIT) {
+              return records.toReversed();
+            }
+          }
+        }
+      }
+
+      return records.toReversed();
     })
   );
 });

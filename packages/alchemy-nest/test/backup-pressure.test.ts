@@ -100,6 +100,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (staging/'snapshot.json').write_text(json.dumps(trees))
     size = int(run('pack', staging, guard))
     assert size > 0 and slept == [10]*bursts, slept
+    assert int(run('pack-pauses', staging)) == bursts
     assert (root/'score').read_text() == '1000'
     run('local-gzip-test', staging, staging/'mailbox.tar.gz', guard)
     pending = run('share-open')

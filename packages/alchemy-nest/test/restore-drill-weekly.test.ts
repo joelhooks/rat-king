@@ -11,7 +11,10 @@ import {
   restoreDrillService,
   restoreDrillTimer,
 } from "../../../stacks/nest/restore-drill-units.ts";
-import { restoreDrill } from "../../../stacks/nest/restore-drill.ts";
+import {
+  namedDrill,
+  restoreDrill,
+} from "../../../stacks/nest/restore-drill.ts";
 import { StageConfig } from "../../../stacks/nest/stage-config.ts";
 import { localExec } from "../src/local-exec.ts";
 import { renderUnit } from "../src/systemd.ts";
@@ -68,6 +71,27 @@ it.effect.prop(
   [StageConfig],
   ([base]) =>
     Effect.gen(function* scheduled() {
+      const valid = {
+        ...base.runtime,
+        RAT_KING_BUCKET_FSYNC: true,
+        RAT_KING_CELLS_MIRROR: "seed",
+        RAT_KING_MIRROR_ROOT: "/srv/example/mirror",
+      };
+
+      expect(Schema.is(StageConfig)({ ...base, runtime: valid })).toBe(true);
+      expect(
+        Schema.is(StageConfig)({
+          ...base,
+          runtime: { ...valid, RAT_KING_BUCKET_FSYNC: "false" },
+        })
+      ).toBe(false);
+      expect(
+        Schema.is(StageConfig)({
+          ...base,
+          runtime: { ...valid, RAT_KING_CELLS_MIRROR: "invalid" },
+        })
+      ).toBe(false);
+
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
       const config = {
@@ -90,6 +114,18 @@ it.effect.prop(
         },
         runtime: { ...base.runtime, RAT_KING_STAGE: "fleet" as const },
       };
+
+      const archive = `20260102T000000.000000Z-${"b".repeat(32)}`;
+
+      expect(namedDrill("restore-drill", ["--archive", archive])).toBe(true);
+
+      for (const flags of [
+        ["--archive"],
+        ["--archive", `../${archive}`],
+        ["--archive", archive, "extra"],
+      ]) {
+        expect(namedDrill("restore-drill", flags)).toBe(false);
+      }
 
       const backup = renderUnit(
         backupUnit({
@@ -156,6 +192,15 @@ with tempfile.TemporaryDirectory() as directory:
         assert str(error) == 'PROVIDED_HELPER_REACHED'
     else:
         raise AssertionError('restore did not use provided helper')
+    assert 'archiveId' not in json.loads(settings)
+    def verify(config,receipt,backup_lock):
+        assert receipt==root/'receipt.jsonl.named' and backup_lock is None
+        assert (root/'receipt.jsonl.lock').is_file() and config['archiveId']==identifier
+        return 0
+    identifier='20260102T000000.000000Z-'+'b'*32
+    drill['orchestrate']=verify
+    sys.argv=[str(isolated),json.dumps({**json.loads(settings),'archiveId':identifier}),str(root/'receipt.jsonl')]
+    assert main()==0
     drill['SNAPSHOT'] = None
     drill['worker'] = lambda config, worker_root: None
     (root/'config.json').write_text(settings)
@@ -179,7 +224,25 @@ sys.exit(42)
           );
       });
 
-      const result = yield* restoreDrill(config, "weekly").pipe(
+      const manual = ChildProcessSpawner.make((command) => {
+        if (!ChildProcess.isStandardCommand(command)) {
+          return Effect.die("expected a standard command");
+        }
+
+        expect(command.args).not.toContain("--backup-lock");
+        expect(command.args[1]).toContain(`"archiveId":"${archive}"`);
+
+        return spawner.spawn(
+          ChildProcess.make("python3", ["-c", "import sys; sys.exit(42)"])
+        );
+      });
+
+      yield* restoreDrill(config, "manual", archive).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, manual),
+        Effect.flip
+      );
+
+      const result = yield* restoreDrill(config, "weekly", archive).pipe(
         Effect.provideService(
           ChildProcessSpawner.ChildProcessSpawner,
           boundary

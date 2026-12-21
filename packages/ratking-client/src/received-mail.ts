@@ -1,6 +1,6 @@
+import { ReplyRef } from "@rat-king/mailbox-client/payload";
 import { Clock, Data, Effect, FileSystem, Option, Path, Schema } from "effect";
 
-import { ReplyRef } from "../../mailbox-client/src/payload.ts";
 import { writePrivateJson } from "./directory.ts";
 import { withLock } from "./lock.ts";
 import { provisionLabel } from "./name.ts";
