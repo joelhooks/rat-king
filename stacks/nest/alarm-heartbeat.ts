@@ -64,7 +64,9 @@ export const nextAlarmHeartbeat = (
 ): typeof AlarmHeartbeat.Type => ({
   at,
   consecutiveFailures:
-    outcome === "ok" ? 0 : (previous?.consecutiveFailures ?? 0) + 1,
+    outcome === "ok" || outcome === "Alarm notifications unavailable"
+      ? 0
+      : (previous?.consecutiveFailures ?? 0) + 1,
   outcome,
 });
 

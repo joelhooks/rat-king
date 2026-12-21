@@ -301,6 +301,16 @@ export const sendAlarmDelivery = Effect.fn("Alarm.sendDelivery")(
       }
     }
 
+    if (
+      SendOutcomes.$is("Uncertain")(result) ||
+      (SendOutcomes.$is("Rejected")(result) &&
+        result.error.error === "MailboxUnavailable")
+    ) {
+      return yield* new FleetError({
+        reason: "Alarm notifications unavailable",
+      });
+    }
+
     if (!SendOutcomes.$is("Accepted")(result)) {
       return yield* new FleetError({
         reason: "Alarm message delivery not accepted",

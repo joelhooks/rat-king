@@ -28,6 +28,7 @@ import {
 import {
   ALARM_INTERVAL_MS,
   alarmCycleReporter,
+  alarmDeliveryRetry,
   runAlarmPass,
   runAlarmWork,
   sendSystemdWatchdog,
@@ -167,6 +168,7 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
     );
 
     const drifted = yield* runnerDrift(config.ship?.checkpoint);
+    const retryDelivery = alarmDeliveryRetry();
     let heartbeat = yield* readAlarmHeartbeat(directory);
 
     const reportCycle = alarmCycleReporter();
@@ -302,19 +304,21 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
             ),
           save: (state) => alarmStep("journal.write", save(state)),
           send: (delivery) =>
-            sendAlarmDelivery(config, delivery).pipe(
-              Effect.timeout("8 seconds"),
-              Effect.catchTag("TimeoutError", () =>
-                Effect.fail(new FleetError({ reason: "Alarm delivery failed" }))
-              ),
-              Effect.catchTag("FleetError", () =>
-                notification(
-                  "notifications.send",
-                  Effect.fail(
-                    new FleetError({ reason: "Alarm delivery failed" })
-                  )
-                )
-              )
+            retryDelivery(
+              delivery.recipient,
+              sendAlarmDelivery(config, delivery)
+            ).pipe(
+              Effect.catchTag("FleetError", (failure) => {
+                if (failure.reason === "Alarm notifications unavailable") {
+                  if (outcome === "ok") {
+                    outcome = "Alarm notifications unavailable";
+                  }
+
+                  return Effect.fail(failure);
+                }
+
+                return notification("notifications.send", Effect.fail(failure));
+              })
             ),
           unavailable: Effect.suspend(() =>
             Console.error(`${outcome}; input values withheld`)

@@ -1,12 +1,56 @@
-import { Clock, Console, Effect, Fiber } from "effect";
+import { Clock, Console, Effect, Fiber, Predicate } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { alarmStep } from "./alarm-heartbeat.ts";
-import type { FleetError } from "./stage-config.ts";
+import type { AlarmRefused } from "./alarm-refusal.ts";
+import { FleetError } from "./stage-config.ts";
 
 export const ALARM_INTERVAL_MS = 60_000;
 
 export const ALARM_CYCLE_DEADLINE_MS = 5 * ALARM_INTERVAL_MS;
+
+export const alarmDeliveryRetry = () => {
+  const delays = new Map<string, { at: number; delay: number }>();
+
+  const unavailable = new FleetError({
+    reason: "Alarm notifications unavailable",
+  });
+
+  return <R>(
+    recipient: string,
+    send: Effect.Effect<void, FleetError | AlarmRefused, R>
+  ) =>
+    Effect.gen(function* attemptDelivery() {
+      const now = yield* Clock.currentTimeMillis;
+      const prior = delays.get(recipient);
+
+      if (prior !== undefined && now < prior.at) {
+        return yield* unavailable;
+      }
+
+      delays.delete(recipient);
+
+      return yield* send.pipe(
+        Effect.timeout("8 seconds"),
+        Effect.catchTag("TimeoutError", () => Effect.fail(unavailable)),
+        Effect.tapError((error) =>
+          Effect.sync(() => {
+            if (
+              Predicate.isTagged(error, "FleetError") &&
+              error.reason === unavailable.reason
+            ) {
+              const delay = Math.min(
+                (prior?.delay ?? ALARM_INTERVAL_MS / 2) * 2,
+                4 * ALARM_INTERVAL_MS
+              );
+
+              delays.set(recipient, { at: now + delay, delay });
+            }
+          })
+        )
+      );
+    });
+};
 
 interface DeadlineEvidence {
   readonly ms: number;
