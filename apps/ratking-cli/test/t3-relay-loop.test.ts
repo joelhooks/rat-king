@@ -127,6 +127,7 @@ interface State {
   gone: boolean;
   quietSince: number;
   allowlist?: readonly string[];
+  urgentSenders?: readonly string[];
   ready: boolean;
   noticeDesk?: string;
   threadDesk?: string | undefined;
@@ -217,12 +218,26 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
       return yield* ready;
     });
 
+  let lostMarker = "";
+
   const loop = relaySeat({
     adapter: {
+      acceptedRun: (target, marker) =>
+        Effect.sync(() =>
+          target === thread &&
+          marker === lostMarker &&
+          state.status === "proven"
+            ? "recovered"
+            : null
+        ),
       check: (_thread, quietMs) =>
         Effect.gen(function* check() {
           if (state.status === "fault") {
             return yield* thrown;
+          }
+
+          if (state.status === "running") {
+            return null;
           }
 
           const now = yield* Clock.currentTimeMillis;
@@ -245,12 +260,18 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
           const projected =
             state.status === "archived"
               ? { ...projection, archived_at: date }
-              : projection;
+              : { ...projection, run_id: state.settle };
 
           return Option.getOrUndefined(
             Option.liftPredicate(projected, () => state.status !== "missing")
           );
         }),
+      runningSince: () =>
+        Clock.currentTimeMillis.pipe(
+          Effect.map((now) =>
+            state.status === "running" ? now - 3 * 3_600_000 : null
+          )
+        ),
       send: (_thread, text) =>
         Effect.gen(function* send() {
           const now = yield* Clock.currentTimeMillis;
@@ -260,6 +281,26 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
           const ids = [...text.matchAll(/"id":"mail-(?<id>\d+)"/gu)].map(
             (match) => Number(match.groups?.id)
           );
+
+          if (state.status === "lost" || state.status === "lost-advanced") {
+            if (state.status === "lost-advanced") {
+              state.settle = "later";
+            }
+
+            lostMarker = text.slice(0, text.indexOf("\n") + 1);
+
+            return yield* new RelayFault({
+              reason: "T3 acceptance is unknown",
+            });
+          }
+
+          if (state.status === "answered") {
+            return {
+              delivery: "answered" as const,
+              requestId: "request-1",
+              threadId: thread,
+            };
+          }
 
           if (state.status === "backoff") {
             return null;
@@ -297,6 +338,7 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
         const policy = {
           block: ["other"],
           senders: ["other"],
+          urgentSenders: state.urgentSenders ?? [],
           wake: state.wake,
         };
 
@@ -405,6 +447,141 @@ it.effect.prop(
       expect(actual.acked).toEqual([1, 1, 2]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 8 } }
+);
+
+it.effect.prop(
+  "VIP mail skips quiet time, batches a burst across relay restart and never promotes ordinary or blocked mail",
+  [
+    Arbitrary.schema(
+      Schema.Int.check(Schema.isBetween({ maximum: 10, minimum: 2 }))
+    ),
+  ],
+  ([size]) =>
+    Effect.gen(function* vip() {
+      const { actual, add, loop, sentAt, state } = yield* modelRig();
+      state.ready = true;
+      state.wake = "on";
+      state.quietSince = 0;
+      state.urgentSenders = ["vip", "other"];
+      state.status = "idle";
+      const reader = yield* Effect.forkScoped(loop);
+      yield* TestClock.adjust(1);
+      yield* add(1);
+      yield* add(2, "other");
+      yield* add(3, "vip", "unknown");
+      yield* add(4, "vip");
+      yield* TestClock.adjust(1);
+      expect(sentAt).toEqual([1]);
+      yield* Fiber.interrupt(reader);
+      state.settle = "second";
+      yield* Effect.forkScoped(loop);
+      yield* TestClock.adjust(1);
+      const ids = Array.from({ length: size }, (_, i) => i + 5);
+      yield* Effect.forEach(ids, (id) => add(id, "vip"), { discard: true });
+      yield* TestClock.adjust(59_999 - 2);
+      expect(actual.sent).toEqual([[4]]);
+      yield* tick;
+      expect(actual.sent).toEqual([[4], ids]);
+      expect(actual.acked).toEqual([4, ...ids]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 4 } }
+);
+
+it.effect.each(["advanced", "unchanged"])(
+  "%s thread waits for marker proof after lost receipt without repeating alarms or sending again",
+  (mode) =>
+    Effect.gen(function* recover() {
+      const { actual, add, loop, receipts, state } = yield* modelRig();
+      state.wake = "on";
+      state.ready = true;
+      state.status = mode === "advanced" ? "lost-advanced" : "lost";
+      const reader = yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* add(1, "operator");
+      yield* tick;
+      expect(actual.attempts).toBe(1);
+
+      yield* TestClock.adjust("3 minutes");
+      const noticeCount = mode === "advanced" ? 1 : 2;
+      expect(actual.notices).toHaveLength(noticeCount);
+      expect(
+        actual.notices.filter((notice) =>
+          notice.includes("urgent mail still held beyond deadline")
+        )
+      ).toHaveLength(1);
+      yield* Fiber.interrupt(reader);
+      yield* TestClock.adjust("2 hours");
+      yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* add(1, "operator");
+      yield* tick;
+      expect(actual.notices).toHaveLength(noticeCount);
+      expect(actual.acked).toEqual([]);
+      expect(yield* receipts.seen(record.name, "mail-1")).toBeNull();
+      state.status = "proven";
+      yield* tick;
+      yield* tick;
+      expect(yield* receipts.uncertain(record.name)).toBeNull();
+      expect(yield* receipts.seen(record.name, "mail-1")).toBe("accepted");
+      expect(actual.acked).toEqual([1]);
+      expect(actual.attempts).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "a question answered by the CLI alarms once and stays unresolved without ack or retry after restart",
+  () =>
+    Effect.gen(function* answered() {
+      const { actual, add, loop, receipts, state } = yield* modelRig();
+      state.wake = "on";
+      state.ready = true;
+      state.status = "answered";
+      const reader = yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* add(1, "operator");
+      yield* tick;
+      expect(actual.notices).toHaveLength(1);
+      expect(actual.notices[0]).toContain("answered a pending question");
+      yield* Fiber.interrupt(reader);
+      yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* add(1, "operator");
+      yield* TestClock.adjust("3 minutes");
+      expect(actual.notices).toHaveLength(2);
+      expect(actual.notices[1]).toContain(
+        "urgent mail still held beyond deadline"
+      );
+      expect(actual.attempts).toBe(1);
+      expect(actual.acked).toEqual([]);
+      expect(yield* receipts.seen(record.name, "mail-1")).toBeNull();
+      expect(yield* receipts.uncertain(record.name)).toMatchObject({
+        answered: 1,
+      });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each(["vip", "sender"])(
+  "a held %s batch warns its owner once at the deadline",
+  (from) =>
+    Effect.gen(function* heldDeadline() {
+      const { actual, add, loop, state } = yield* modelRig();
+      state.wake = "on";
+      state.urgentSenders = ["vip"];
+      state.status = "running";
+      yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* add(1, from);
+      yield* TestClock.adjust((from === "vip" ? 120_000 : 1_020_000) - 1);
+      expect(actual.routed).toEqual([]);
+      yield* TestClock.adjust(1);
+      expect(actual.routed[0]?.desk).toBe(record.desk);
+      expect(actual.routed[0]?.summary).toContain(
+        "the turn has been running 3 h; long watchers should be durable watches"
+      );
+      yield* tick;
+      expect(actual.routed).toHaveLength(1);
+      expect(actual.acked).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
 it.effect(
@@ -700,12 +877,12 @@ it.effect.prop(
 
         state.settle = "operator-turn";
         yield* add(4, "operator");
-        yield* tick;
+        yield* TestClock.adjust("30 seconds");
         expect(actual.sent).toEqual([[3], [4]]);
 
         state.settle = "operator-turn-2";
         yield* add(5, "joel");
-        yield* tick;
+        yield* TestClock.adjust("60 seconds");
         expect(actual.sent).toEqual([[3], [4], [5]]);
 
         state.settle = "capped";

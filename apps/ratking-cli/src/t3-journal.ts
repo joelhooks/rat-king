@@ -11,6 +11,7 @@ const Integer = (key: string) =>
   Schema.decodeUnknownSync(Schema.Struct({ [key]: Schema.Int }));
 
 const Attempt = Schema.Struct({
+  answered: Schema.Literals([0, 1]),
   marker: Schema.NullOr(Schema.String),
   settle: Schema.String,
 });
@@ -146,6 +147,7 @@ export const journal = (db: DatabaseSync) => {
       );
       CREATE INDEX IF NOT EXISTS deliveries_by_attempt ON deliveries(name, attempted);
       CREATE INDEX IF NOT EXISTS deliveries_pending ON deliveries(name) WHERE receipt IS NULL;
+      CREATE TABLE IF NOT EXISTS t3_urgent (name TEXT PRIMARY KEY, accepted_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS t3_backoffs (
         name TEXT NOT NULL, attempted INTEGER NOT NULL, until_ms INTEGER NOT NULL
       );
@@ -181,6 +183,12 @@ export const journal = (db: DatabaseSync) => {
   });
 
   return {
+    answered: (name: string, settle: string) =>
+      local("Could not record T3 answering a pending question", () => {
+        prepare(
+          "UPDATE deliveries SET checks = json_set(checks, '$.answered', 1) WHERE name = ? AND settle = ? AND receipt IS NULL"
+        ).run(name, settle);
+      }),
     backoff: (name: string, settle: string, now: number) =>
       local("Could not record T3 send backoff", () => {
         db.exec("BEGIN IMMEDIATE");
@@ -216,7 +224,8 @@ export const journal = (db: DatabaseSync) => {
       name: string,
       checks: NonNullable<ReturnType<typeof wakeCheck>>,
       ids: readonly string[],
-      marker: string
+      marker: string,
+      urgent = false
     ) =>
       local(
         "Could not write T3 attempt",
@@ -228,7 +237,7 @@ export const journal = (db: DatabaseSync) => {
             checks.settledRun,
             checks.checkedAt,
             JSON.stringify(ids),
-            JSON.stringify({ ...checks, marker })
+            JSON.stringify({ ...checks, marker, urgent })
           ).changes === 1
       ),
     checkpoint: (name: string, seq: number) =>
@@ -289,6 +298,14 @@ export const journal = (db: DatabaseSync) => {
           prepare(
             "UPDATE deliveries SET receipt = ? WHERE name = ? AND settle = ? AND receipt IS NULL"
           ).run(JSON.stringify(receipt), name, settle);
+
+          prepare(`INSERT INTO t3_urgent SELECT name, ? FROM deliveries
+            WHERE name = ? AND settle = ? AND json_extract(checks, '$.urgent') IS 1
+            ON CONFLICT(name) DO UPDATE SET accepted_at = MAX(accepted_at, excluded.accepted_at)`).run(
+            acceptedAt,
+            name,
+            settle
+          );
         });
       }),
     init: Effect.andThen(enableWal, init),
@@ -376,13 +393,21 @@ export const journal = (db: DatabaseSync) => {
     uncertain: (name: string) =>
       local("Could not read unresolved T3 attempt", () => {
         const row = prepare(
-          "SELECT settle, json_extract(checks, '$.marker') AS marker FROM deliveries WHERE name = ? AND receipt IS NULL LIMIT 1"
+          "SELECT settle, json_extract(checks, '$.marker') AS marker, json_extract(checks, '$.answered') IS 1 AS answered FROM deliveries WHERE name = ? AND receipt IS NULL LIMIT 1"
         ).get(name);
 
         return row === undefined
           ? null
           : Schema.decodeUnknownSync(Attempt)(row);
       }),
+    urgentLimited: (name: string, now: number) =>
+      local(
+        "Could not read T3 urgent delivery rate",
+        () =>
+          prepare(
+            "SELECT 1 FROM t3_urgent WHERE name = ? AND accepted_at > ?"
+          ).get(name, now - 60_000) !== undefined
+      ),
   };
 };
 
