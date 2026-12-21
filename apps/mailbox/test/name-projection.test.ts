@@ -614,22 +614,15 @@ it.effect(
       const saved = yield* real.current;
       yield* real.issuer.transaction((tx) => tx.observe(saved));
 
-      const cut = sqliteStore(
-        real.cell.sql,
-        did,
-        undefined,
-        Effect.void,
-        false,
-        {
-          transaction: (operation) => {
-            real.cell.sql.transaction(operation);
+      const cut = sqliteStore(real.cell.sql, did, undefined, false, {
+        transaction: (operation) => {
+          real.cell.sql.transaction(operation);
 
-            return Promise.reject(
-              new Error("Wake-entry answer lost after durable commit")
-            );
-          },
-        }
-      );
+          return Promise.reject(
+            new Error("Wake-entry answer lost after durable commit")
+          );
+        },
+      });
 
       const input = yield* Schema.decodeEffect(Acquire.Input)(acquireInput);
 

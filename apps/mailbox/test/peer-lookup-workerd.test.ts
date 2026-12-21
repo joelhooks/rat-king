@@ -40,9 +40,10 @@ const mutate = (source: string, point: string, replacement: string) => {
   return source.replace(point, replacement);
 };
 
-it.effect(
-  "signed lookup evidence runs at the real wire and DO boundaries",
-  () =>
+const runFixture = (entry: string) => {
+  const entryPoint = `apps/mailbox/test/fixtures/${entry}.ts`;
+
+  return () =>
     Effect.gen(function* runWorker() {
       const fs = yield* FileSystem.FileSystem;
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -186,33 +187,39 @@ it.effect(
             __BUNDLE_COMMIT__: '"0123456789abcdef0123456789abcdef01234567"',
             __BUNDLE_VERSION__: '"fixture"',
           },
-          entryPoints: ["apps/mailbox/test/fixtures/peer-lookup-worker.ts"],
+          entryPoints: [entryPoint],
           external: ["cloudflare:workers", "node:*"],
           format: "esm",
           outfile: `${root}/worker.mjs`,
           platform: "browser",
-          plugins: [
-            {
-              name: "real-binding-reach-and-isolated-memo-controls",
-              setup: (builder) => {
-                builder.onLoad(
+          plugins:
+            entry === "mailbox-open-worker"
+              ? []
+              : [
                   {
-                    filter:
-                      // oxlint-disable-next-line eslint/require-unicode-regexp -- esbuild passes the filter to Go RE2, which rejects the JavaScript u flag.
-                      /\/apps\/mailbox\/src\/worker\.ts$|\/apps\/mailbox\/src\/documents\.ts$|\/apps\/mailbox\/src\/issuer-object\.ts$/,
+                    name: "real-binding-reach-and-isolated-memo-controls",
+                    setup: (builder) => {
+                      builder.onLoad(
+                        {
+                          filter:
+                            // oxlint-disable-next-line eslint/require-unicode-regexp -- esbuild passes the filter to Go RE2, which rejects the JavaScript u flag.
+                            /\/apps\/mailbox\/src\/worker\.ts$|\/apps\/mailbox\/src\/documents\.ts$|\/apps\/mailbox\/src\/issuer-object\.ts$/,
+                        },
+                        (args) => ({
+                          contents:
+                            [...controls].find(([suffix]) =>
+                              args.path.endsWith(suffix)
+                            )?.[1] ?? "",
+                          loader: "ts",
+                          resolveDir: args.path.slice(
+                            0,
+                            args.path.lastIndexOf("/")
+                          ),
+                        })
+                      );
+                    },
                   },
-                  (args) => ({
-                    contents:
-                      [...controls].find(([suffix]) =>
-                        args.path.endsWith(suffix)
-                      )?.[1] ?? "",
-                    loader: "ts",
-                    resolveDir: args.path.slice(0, args.path.lastIndexOf("/")),
-                  })
-                );
-              },
-            },
-          ],
+                ],
         })
       );
 
@@ -227,6 +234,17 @@ it.effect(
       );
 
       expect(Number(code)).toBe(0);
-    }).pipe(Effect.provide(NodeServices.layer)),
+    }).pipe(Effect.provide(NodeServices.layer));
+};
+
+it.effect(
+  "signed lookup evidence runs at the real wire and DO boundaries",
+  runFixture("peer-lookup-worker"),
+  75_000
+);
+
+it.effect(
+  "intentional change: issuer document dispatch no longer wakes idle cells; opening stranded cells repairs alarms and write errors keep their status",
+  runFixture("mailbox-open-worker"),
   75_000
 );
