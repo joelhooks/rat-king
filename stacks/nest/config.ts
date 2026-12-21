@@ -131,7 +131,7 @@ const checkFleetMemory = (slice: string, celld: CelldMemoryLimits) => {
     );
   }
 
-  const node = memoryBytes(celld.memoryMax);
+  const node = memoryBytes(celld.memoryHigh ?? "");
   const store = memoryBytes(storage);
 
   if (
@@ -142,12 +142,16 @@ const checkFleetMemory = (slice: string, celld: CelldMemoryLimits) => {
   ) {
     return Effect.fail(
       new FleetMemoryBudgetRefused({
-        message: `FleetMemoryBudgetRefused: RAT_KING_SLICE_MEMORY_MAX=${slice} must cover celld MemoryMax (${celld.memoryMax}) plus SeaweedFS MemoryHigh (${storage}). Set an absolute byte or K/M/G/T limit that fits the guest before shipping.`,
+        message: `FleetMemoryBudgetRefused: RAT_KING_SLICE_MEMORY_MAX=${slice} must cover celld MemoryHigh (${celld.memoryHigh}) plus SeaweedFS MemoryHigh (${storage}). Set an absolute byte or K/M/G/T limit that fits the guest before shipping.`,
       })
     );
   }
 
-  return Effect.void;
+  return available === node + store
+    ? Effect.logWarning(
+        "Fleet memory highs fill the slice. Bursts and concurrent backup need slack from other members; the parent can OOM below individual caps."
+      )
+    : Effect.void;
 };
 
 export const workerIPv4 = (

@@ -66,6 +66,31 @@ export const stageOwnedUnit = Effect.fn("Ship.stageOwnedUnit")(
   }
 );
 
+const isStorageUnit = (resource: {
+  readonly resourceType: string;
+  readonly fqn: string;
+}) =>
+  resource.resourceType === "RatsNest.SystemdUnit" &&
+  (resource.fqn === "store/server" || resource.fqn.endsWith("/store/server"));
+
+export const expectedRestarts = (
+  resources: readonly {
+    readonly resourceType: string;
+    readonly fqn: string;
+    readonly action: string;
+  }[]
+) => {
+  const changed = resources.filter((resource) => resource.action !== "noop");
+  const seaweedfs = changed.some(isStorageUnit);
+
+  return {
+    celld:
+      seaweedfs ||
+      changed.some((resource) => resource.resourceType === "Celld.Node"),
+    seaweedfs,
+  };
+};
+
 export const stageShipUnits = Effect.fn("Ship.stageUnits")(
   function* stageShipUnits(plan: Plan.Plan, shell: Interface) {
     for (const row of Object.values(plan.resources)) {
@@ -73,10 +98,7 @@ export const stageShipUnits = Effect.fn("Ship.stageUnits")(
 
       if (
         description.resourceType !== "Celld.Node" &&
-        !(
-          description.resourceType === "RatsNest.SystemdUnit" &&
-          description.fqn.endsWith("/store/server")
-        )
+        !isStorageUnit(description)
       ) {
         continue;
       }

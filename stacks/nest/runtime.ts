@@ -62,7 +62,7 @@ import {
   guardRestartPlan,
   observeShipDeploy,
 } from "./ship-restart.ts";
-import { stageShipUnits } from "./ship-unit-stage.ts";
+import { expectedRestarts, stageShipUnits } from "./ship-unit-stage.ts";
 import { connection, nestStack, nest } from "./stack.ts";
 import { StageConfig, FleetError } from "./stage-config.ts";
 import type { StageConfigValue } from "./stage-config.ts";
@@ -189,33 +189,21 @@ const beforeShipDeploy = Effect.fn("Ship.beforeDeploy")(
       stage,
     }).pipe(adopt(true));
 
-    const changes = Plan.describePlan(planned).resources.filter(
-      (resource) => resource.action !== "noop"
-    );
-
-    const storage = changes.some(
-      (resource) =>
-        resource.resourceType === "RatsNest.SystemdUnit" &&
-        resource.fqn.endsWith("/store/server")
-    );
-
-    const celld =
-      storage ||
-      changes.some((resource) => resource.resourceType === "Celld.Node");
+    const restarts = expectedRestarts(Plan.describePlan(planned).resources);
 
     if (memory !== undefined) {
       yield* recordMemory(attempt.events, {
         ...memory,
-        expectedRestarts: { celld, seaweedfs: storage },
+        expectedRestarts: restarts,
       });
     }
 
     yield* Effect.log("FLEET_RELEASE_PLAN", {
-      expectedRestarts: { celld, seaweedfs: storage },
+      expectedRestarts: restarts,
       memory,
     });
 
-    if (!celld) {
+    if (!restarts.celld) {
       return yield* Effect.void;
     }
 
