@@ -74,12 +74,14 @@ export const exportCell = (
 
         const columns = info.map((row) => row.name);
 
+        const order = columns.map((_, index) => index + 1).join(",");
+
         const values = (source: "main" | "prior", other: "main" | "prior") =>
           db
             .prepare(
               base === undefined
                 ? `SELECT * FROM ${name} ORDER BY rowid`
-                : `SELECT * FROM ${source}.${name} EXCEPT SELECT * FROM ${other}.${name}`
+                : `SELECT * FROM ${source}.${name} EXCEPT SELECT * FROM ${other}.${name} ORDER BY ${order}`
             )
             .all()
             .map((row) => columns.map((column) => row[String(column)]));
