@@ -114,6 +114,16 @@ export default defineConfig({
         },
       },
       {
+        extends: false,
+        test: {
+          env: { ALCHEMY_TELEMETRY_DISABLED: "1" },
+          hookTimeout: 30_000,
+          include: ["packages/work-host/test/**/*.test.ts"],
+          name: "work-host",
+          testTimeout: 30_000,
+        },
+      },
+      {
         extends: "packages/remembers/vitest.config.ts",
         test: { name: "remembers" },
       },
