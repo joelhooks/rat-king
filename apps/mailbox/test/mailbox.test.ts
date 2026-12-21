@@ -10,6 +10,7 @@ import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
 import {
+  payload,
   recipientDid,
   sealed,
   senderDid,
@@ -72,13 +73,41 @@ it.effect.prop(
       expect(first.receipt.recordedAt).toBe("2026-10-11T00:00:00.000Z");
       yield* TestClock.adjust(elapsed);
       expect(yield* sender.send({ envelope: sample.envelope })).toEqual(first);
+
+      const afterRotation = yield* MailboxHandlers.pipe(
+        Effect.provide(
+          handlersLayer.pipe(
+            Layer.provide(unleasedSender),
+            Layer.provide(storage.layer),
+            Layer.provide(staticResolver([])),
+            Layer.provide(Layer.succeed(Caller, { did: senderDid }))
+          )
+        )
+      );
+
+      const { envelope } = sample;
+
+      expect(yield* afterRotation.send({ envelope })).toEqual(first);
       expect(
-        (yield* sender
-          .send({
-            envelope: { ...sample.envelope, ciphertext: new Uint8Array([1]) },
+        yield* Effect.flip(
+          afterRotation.send({
+            envelope: { ...envelope, ciphertext: new Uint8Array([1]) },
           })
-          .pipe(Effect.exit))._tag
-      ).toBe("Failure");
+        )
+      ).toMatchObject({ error: "Conflict", status: 409 });
+      expect(
+        yield* Effect.flip(
+          afterRotation.send({
+            envelope: {
+              ...envelope,
+              aad: {
+                ...envelope.aad,
+                messageId: payload("3m7x2ka4xv22b").aad.messageId,
+              },
+            },
+          })
+        )
+      ).toMatchObject({ error: "Forbidden", status: 403 });
       expect(
         (yield* recipient.send({ envelope: sample.envelope }).pipe(Effect.exit))
           ._tag

@@ -77,6 +77,20 @@ export const transitionMessage = (
   return receipt;
 };
 
+const priorAdmission = (tx: Transaction, aad: Defs.AadValue, bytes: string) => {
+  if (tx.recipient() !== aad.recipientDid) {
+    throw failure("Forbidden", 403);
+  }
+
+  const existing = tx.get(aad.senderDid, aad.messageId);
+
+  if (existing && existing.canonicalBytes !== bytes) {
+    throw failure("Conflict", 409);
+  }
+
+  return existing?.admission;
+};
+
 const findMessage = (tx: Transaction, sender: string, messageId: string) => {
   const message = tx.get(sender, messageId);
 
@@ -371,6 +385,16 @@ export const mailboxHandlers = (policy: MailboxPolicy) =>
             return yield* Effect.fail(failure("Forbidden", 403));
           }
 
+          const bytes = base64url(canonical(envelope));
+
+          const replay = yield* store.transaction((tx) =>
+            priorAdmission(tx, envelope.aad, bytes)
+          );
+
+          if (replay) {
+            return { receipt: replay };
+          }
+
           yield* senderFence.check(caller.did, input);
 
           if (!supported(envelope)) {
@@ -414,23 +438,6 @@ export const mailboxHandlers = (policy: MailboxPolicy) =>
             return yield* failure("MailboxUnavailable", 503);
           }
 
-          const bytes = base64url(canonical(envelope));
-
-          const replay =
-            policy.delegation === true
-              ? yield* store.transaction((tx) =>
-                  tx.get(envelope.aad.senderDid, envelope.aad.messageId)
-                )
-              : undefined;
-
-          if (replay !== undefined) {
-            if (replay.canonicalBytes !== bytes) {
-              return yield* failure("Conflict", 409);
-            }
-
-            return { receipt: replay.admission };
-          }
-
           const plan =
             policy.delegation === true
               ? yield* Option.match(directory, {
@@ -454,21 +461,10 @@ export const mailboxHandlers = (policy: MailboxPolicy) =>
           const now = yield* Clock.currentTimeMillis;
 
           return yield* store.transaction((tx) => {
-            if (tx.recipient() !== envelope.aad.recipientDid) {
-              throw failure("Forbidden", 403);
-            }
-
-            const existing = tx.get(
-              envelope.aad.senderDid,
-              envelope.aad.messageId
-            );
+            const existing = priorAdmission(tx, envelope.aad, bytes);
 
             if (existing) {
-              if (existing.canonicalBytes !== bytes) {
-                throw failure("Conflict", 409);
-              }
-
-              return { receipt: existing.admission };
+              return { receipt: existing };
             }
 
             refuseRetired(tx);
