@@ -19,7 +19,7 @@ import type { DeliveryCommand } from "./lifecycle.ts";
 import { refuseRetired } from "./retirement.ts";
 import { SenderFence } from "./sender-fence.ts";
 import { MailboxStore } from "./store.ts";
-import type { Message, Transaction } from "./store.ts";
+import type { Message, ReadTransaction, Transaction } from "./store.ts";
 
 const nextSeq = (tx: Transaction) => {
   const next = tx.watermark() + 1;
@@ -75,6 +75,30 @@ export const transitionMessage = (
   tx.put({ ...message, current: receipt });
 
   return receipt;
+};
+
+const replayed = (receipt: Defs.ReceiptValue, onReplay?: () => void) => {
+  onReplay?.();
+
+  return { receipt };
+};
+
+const priorAdmission = (
+  tx: ReadTransaction,
+  aad: Defs.AadValue,
+  bytes: string
+) => {
+  if (tx.recipient() !== aad.recipientDid) {
+    throw failure("Forbidden", 403);
+  }
+
+  const existing = tx.get(aad.senderDid, aad.messageId);
+
+  if (existing && existing.canonicalBytes !== bytes) {
+    throw failure("Conflict", 409);
+  }
+
+  return existing?.admission;
 };
 
 const findMessage = (tx: Transaction, sender: string, messageId: string) => {
@@ -149,7 +173,7 @@ export const storeDocument = (
   }
 };
 
-export const mailboxHandlers = (policy: MailboxPolicy) =>
+export const mailboxHandlers = (policy: MailboxPolicy, onReplay?: () => void) =>
   Layer.effect(
     MailboxHandlers,
     Effect.gen(function* handlersLayer() {
@@ -395,6 +419,16 @@ export const mailboxHandlers = (policy: MailboxPolicy) =>
             return yield* Effect.fail(failure("Forbidden", 403));
           }
 
+          const bytes = base64url(canonical(envelope));
+
+          const replay = yield* store.readTransaction((tx) =>
+            priorAdmission(tx, envelope.aad, bytes)
+          );
+
+          if (replay) {
+            return replayed(replay, onReplay);
+          }
+
           yield* senderFence.check(caller.did, input);
 
           if (!supported(envelope)) {
@@ -438,23 +472,6 @@ export const mailboxHandlers = (policy: MailboxPolicy) =>
             return yield* failure("MailboxUnavailable", 503);
           }
 
-          const bytes = base64url(canonical(envelope));
-
-          const replay =
-            policy.delegation === true
-              ? yield* store.readTransaction((tx) =>
-                  tx.get(envelope.aad.senderDid, envelope.aad.messageId)
-                )
-              : undefined;
-
-          if (replay !== undefined) {
-            if (replay.canonicalBytes !== bytes) {
-              return yield* failure("Conflict", 409);
-            }
-
-            return { receipt: replay.admission };
-          }
-
           const plan =
             policy.delegation === true
               ? yield* Option.match(directory, {
@@ -478,21 +495,10 @@ export const mailboxHandlers = (policy: MailboxPolicy) =>
           const now = yield* Clock.currentTimeMillis;
 
           return yield* store.transaction((tx) => {
-            if (tx.recipient() !== envelope.aad.recipientDid) {
-              throw failure("Forbidden", 403);
-            }
-
-            const existing = tx.get(
-              envelope.aad.senderDid,
-              envelope.aad.messageId
-            );
+            const existing = priorAdmission(tx, envelope.aad, bytes);
 
             if (existing) {
-              if (existing.canonicalBytes !== bytes) {
-                throw failure("Conflict", 409);
-              }
-
-              return { receipt: existing.admission };
+              return replayed(existing, onReplay);
             }
 
             refuseRetired(tx);

@@ -203,6 +203,7 @@ const unknownPosition = () => ({});
 
 const RouteResult = Schema.Struct({
   body: Schema.String,
+  replayed: Schema.optionalKey(Schema.Boolean),
   seq: Schema.optionalKey(Schema.Int),
   status: Schema.Int,
 });
@@ -603,18 +604,13 @@ export class Mailbox extends DurableObject<Bindings> {
           return yield* failure("Forbidden", 403);
         }
 
-        yield* acceptDelegated(copy);
-        const store = yield* MailboxStore;
+        const admission = yield* acceptDelegated(copy);
 
-        const receipt = yield* store.readTransaction(
-          (tx) => tx.get(copy.envelope.aad.senderDid, copy.copyId)?.admission
-        );
-
-        if (receipt !== undefined) {
+        if (Option.isSome(admission)) {
           yield* wakeHosted(
             env,
             copy.delegateDid,
-            JSON.stringify({ receipt }),
+            JSON.stringify({ receipt: admission.value }),
             ctx
           );
         }
@@ -627,14 +623,21 @@ export class Mailbox extends DurableObject<Bindings> {
   route(request: XrpcRequest, issuer: string) {
     const { env } = this;
 
-    const layer = mailboxHandlers({
-      delegation: env.DELEGATION === "true",
-      operators: didAllowlist(this.env.OPERATOR_DIDS),
-      resolvers: didAllowlist(this.env.LEASE_RESOLVERS),
-      staticDocuments: Schema.decodeSync(
-        Schema.fromJsonString(Schema.Array(Defs.DidDocument))
-      )(documentsJson(this.env)),
-    }).pipe(
+    let replayed = false;
+
+    const layer = mailboxHandlers(
+      {
+        delegation: env.DELEGATION === "true",
+        operators: didAllowlist(this.env.OPERATOR_DIDS),
+        resolvers: didAllowlist(this.env.LEASE_RESOLVERS),
+        staticDocuments: Schema.decodeSync(
+          Schema.fromJsonString(Schema.Array(Defs.DidDocument))
+        )(documentsJson(this.env)),
+      },
+      () => {
+        replayed = true;
+      }
+    ).pipe(
       Layer.provide(
         Layer.succeed(SenderFence, {
           check: Effect.fn("SenderFence.check")(function* check(
@@ -719,6 +722,7 @@ export class Mailbox extends DurableObject<Bindings> {
       }).pipe(
         Effect.map((response) => ({
           body: JSON.stringify(response.body) ?? "",
+          replayed,
           status: response.status,
         })),
         Effect.provide(serverLayer.pipe(Layer.provide(layer))),
@@ -2407,7 +2411,11 @@ const handleRequest = (
 
     yield* cacheDirectoryDocument(nsid, response, env, transport);
 
-    if (nsid === Send.Method.nsid && response.status === 200) {
+    if (
+      nsid === Send.Method.nsid &&
+      response.status === 200 &&
+      response.replayed !== true
+    ) {
       yield* wakeHosted(env, recipient, response.body, context).pipe(
         Effect.ignore
       );
