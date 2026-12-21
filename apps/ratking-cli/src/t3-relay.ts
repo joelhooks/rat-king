@@ -640,10 +640,6 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     const bar = yield* receipts.state(name, now);
     const blocked = wakeBlock(bar, now, config.wakesPerHour ?? 6);
 
-    if (blocked === "uncertain") {
-      return true;
-    }
-
     const overdue = batch.find(
       ({ judged }) =>
         Verdicts.$is("Now")(judged.verdict) &&
@@ -655,6 +651,10 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
         `overdue:${overdue.item.mail.received.id}`,
         `T3 relay ${overdue.judged.urgent ? "urgent" : "ordinary"} mail still held beyond deadline: ${lastHold ?? "awaiting delivery"}`
       );
+    }
+
+    if (blocked === "uncertain") {
+      return true;
     }
 
     if (blocked !== undefined) {

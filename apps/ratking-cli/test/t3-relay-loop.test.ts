@@ -276,7 +276,11 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
             (match) => Number(match.groups?.id)
           );
 
-          if (state.status === "lost") {
+          if (state.status === "lost" || state.status === "lost-advanced") {
+            if (state.status === "lost-advanced") {
+              state.settle = "later";
+            }
+
             lostMarker = text.slice(0, text.indexOf("\n") + 1);
 
             return yield* new RelayFault({
@@ -484,26 +488,28 @@ it.effect.each(["advanced", "unchanged"])(
       const { actual, add, loop, receipts, state } = yield* modelRig();
       state.wake = "on";
       state.ready = true;
-      state.status = "lost";
+      state.status = mode === "advanced" ? "lost-advanced" : "lost";
       const reader = yield* Effect.forkScoped(loop);
       yield* tick;
       yield* add(1, "operator");
       yield* tick;
       expect(actual.attempts).toBe(1);
 
-      if (mode === "advanced") {
-        state.settle = "later";
-      }
-
-      yield* tick;
-      const count = actual.notices.length;
+      yield* TestClock.adjust("3 minutes");
+      const noticeCount = mode === "advanced" ? 1 : 2;
+      expect(actual.notices).toHaveLength(noticeCount);
+      expect(
+        actual.notices.filter((notice) =>
+          notice.includes("urgent mail still held beyond deadline")
+        )
+      ).toHaveLength(1);
       yield* Fiber.interrupt(reader);
       yield* TestClock.adjust("2 hours");
       yield* Effect.forkScoped(loop);
       yield* tick;
       yield* add(1, "operator");
       yield* tick;
-      expect(actual.notices).toHaveLength(count);
+      expect(actual.notices).toHaveLength(noticeCount);
       expect(actual.acked).toEqual([]);
       expect(yield* receipts.seen(record.name, "mail-1")).toBeNull();
       state.status = "proven";
@@ -535,7 +541,10 @@ it.effect(
       yield* tick;
       yield* add(1, "operator");
       yield* TestClock.adjust("3 minutes");
-      expect(actual.notices).toHaveLength(1);
+      expect(actual.notices).toHaveLength(2);
+      expect(actual.notices[1]).toContain(
+        "urgent mail still held beyond deadline"
+      );
       expect(actual.attempts).toBe(1);
       expect(actual.acked).toEqual([]);
       expect(yield* receipts.seen(record.name, "mail-1")).toBeNull();
