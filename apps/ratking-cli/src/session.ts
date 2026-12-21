@@ -1,25 +1,29 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Deadline from "@rat-king/mailbox-client/deadline";
-import { settingsLayer } from "@rat-king/ratking-client/config";
+import { Settings, settingsLayer } from "@rat-king/ratking-client/config";
 import type { NotConfigured } from "@rat-king/ratking-client/config";
 import { directoryLayer } from "@rat-king/ratking-client/directory";
 import { ensureIdentity } from "@rat-king/ratking-client/identity";
 import { issuerLayer } from "@rat-king/ratking-client/issuer";
+import { provisionLabel } from "@rat-king/ratking-client/name";
+import * as Outbox from "@rat-king/ratking-client/outbox";
+import { ProcessProbe } from "@rat-king/ratking-client/process-probe";
 import {
   Inbox,
   NotDelivered,
   ratKingLayer,
 } from "@rat-king/ratking-client/ratking";
 import type { Attached } from "@rat-king/ratking-client/ratking";
+import { senderSession } from "@rat-king/ratking-client/receipt-ledger";
 import { secretStoreLayer } from "@rat-king/ratking-client/secrets";
-import { Context, Effect, Layer, Option } from "effect";
-import type { Duration, FileSystem, Path } from "effect";
+import { Context, Effect, Layer, Option, Path } from "effect";
+import type { Duration, FileSystem } from "effect";
 import { Flag } from "effect/cli";
 import { FetchHttpClient } from "effect/http";
 
 import { Usage } from "./faults.ts";
 import type { Fault } from "./faults.ts";
-import { harnessSelection, inheritedName } from "./harness.ts";
+import { harnessSelection, inheritedName, shellSession } from "./harness.ts";
 import { emit, refuse } from "./output.ts";
 import type { Report } from "./output.ts";
 import { pendingLine, t3Thread, threadSigner } from "./t3.ts";
@@ -192,7 +196,27 @@ const attachedAs = <A>(
 
       const me = yield* inbox.attach(name);
 
+      if (use === "send") {
+        const paths = Outbox.outboxPaths(
+          yield* Path.Path,
+          (yield* Settings).state,
+          provisionLabel(me.name)
+        );
+
+        yield* Outbox.repairReceipts(paths, yield* ProcessProbe).pipe(
+          Deadline.timeoutOption("1 second"),
+          Effect.ignore
+        );
+      }
+
+      const thread = yield* t3Thread;
+
+      const session = Option.isSome(thread)
+        ? thread.value
+        : yield* shellSession;
+
       return yield* body(me, prepared).pipe(
+        Effect.provideService(senderSession, Option.fromNullishOr(session)),
         Effect.ensuring(pendingLine(me.name))
       );
     }),

@@ -15,6 +15,7 @@ import { captured } from "./fixture.ts";
 const clientCommands = [
   ["", true],
   ["send", true],
+  ["sent", false],
   ["ask", true],
   ["reply", true],
   ["inbox", false],

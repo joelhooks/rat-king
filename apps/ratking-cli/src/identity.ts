@@ -114,7 +114,10 @@ const nameChecks = Effect.fn("RatkingCli.nameChecks")(function* nameChecks(
       outbox === undefined
         ? unreadableLine(outboxUnreadable ?? "no outbox state for this name")
         : Option.getOrElse(outboxLine(outbox, now), () => "empty"),
-    ok: outbox !== undefined && outbox.queued === 0,
+    ok:
+      outbox !== undefined &&
+      outbox.queued === 0 &&
+      outbox.receiptRepairs === 0,
   };
 
   return [key, mailbox, parked];

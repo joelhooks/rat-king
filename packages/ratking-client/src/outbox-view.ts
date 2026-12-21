@@ -1,6 +1,6 @@
 import * as Option from "effect/Option";
 
-import type { FlushReport, OutboxSummary } from "./outbox.ts";
+import type { FailedEntryValue, FlushReport, OutboxSummary } from "./outbox.ts";
 
 const plural = (count: number, noun: string) =>
   `${count} ${noun}${count === 1 ? "" : "s"}`;
@@ -19,6 +19,20 @@ export const ageText = (ms: number) => {
     : `${Math.floor(minutes / 60)}h${minutes % 60}m`;
 };
 
+export const failureTitle = (failure: FailedEntryValue) =>
+  failure.code === "Rejected" ? "NOT DELIVERED" : "DELIVERY UNCONFIRMED";
+
+export const failureNotice = (failure: FailedEntryValue) => {
+  const message = `Message ${failure.messageId.slice(0, 8)} to ${failure.to === "" ? "an unknown recipient" : failure.to}`;
+
+  const action =
+    failure.code === "Rejected"
+      ? "left the outbox undelivered; resend it if it still matters."
+      : "may already have been accepted. Check the mailbox before resending.";
+
+  return `${failureTitle(failure)}: ${failure.code}. ${failure.reason}. ${message} ${action}`;
+};
+
 export const outboxNotices = (report: FlushReport): readonly string[] => [
   ...(report.delivered.length > 0
     ? [
@@ -27,10 +41,7 @@ export const outboxNotices = (report: FlushReport): readonly string[] => [
           .join(", ")}`,
       ]
     : []),
-  ...report.failed.map(
-    (failure) =>
-      `NOT DELIVERED: ${failure.code}. ${failure.reason} (message ${failure.messageId.slice(0, 8)} to ${failure.to === "" ? "unknown" : failure.to}).`
-  ),
+  ...report.failed.map(failureNotice),
 ];
 
 export const outboxLine = (summary: OutboxSummary, now: number) => {
@@ -41,6 +52,11 @@ export const outboxLine = (summary: OutboxSummary, now: number) => {
             onNone: () => "",
             onSome: (at) => `, oldest ${ageText(now - at)}`,
           })}; they deliver when the mailbox is back`,
+        ]
+      : []),
+    ...(summary.receiptRepairs > 0
+      ? [
+          `${summary.receiptRepairs} accepted; local receipt repair pending. Do not resend`,
         ]
       : []),
     ...(summary.failed > 0

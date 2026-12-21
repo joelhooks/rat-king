@@ -53,6 +53,14 @@ export const detectHarness = Effect.fn("RatkingCli.detectHarness")(
 
 const isName = Schema.is(AgentName);
 
+export const shellSession = Effect.gen(function* shellSession() {
+  return (
+    (yield* detectHarness())?.session ??
+    (yield* envText(piSessionStamp)) ??
+    (yield* envText("PI_SESSION_ID"))
+  );
+});
+
 export const derivedHarnessName = (inherited: string, harness: Harness) =>
   Effect.gen(function* derive() {
     const [scope] = inherited.split("/", 1);
