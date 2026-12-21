@@ -6514,6 +6514,12 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
                   ...(beforeSeq === undefined ? undefined : { beforeSeq }),
                 });
 
+                if (page.unreadable.some((entry) => entry.id === id)) {
+                  return yield* refused("NotAttempted")(
+                    "A matching message could not be verified"
+                  );
+                }
+
                 const match = page.messages
                   .filter(({ received }) => received.id === id)
                   .toSorted((a, b) => a.seq - b.seq)
