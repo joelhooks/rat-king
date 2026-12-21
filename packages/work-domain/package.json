@@ -1,0 +1,18 @@
+{
+  "name": "@rat-king/work-domain",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/work.ts"
+  },
+  "dependencies": {
+    "@alchemy.run/domain": "2.0.0-beta.87",
+    "effect": "4.1.4"
+  },
+  "devDependencies": {
+    "@effect/vitest": "4.1.4",
+    "fast-check": "4.10.2",
+    "vitest": "5.1.2"
+  }
+}

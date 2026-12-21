@@ -19,6 +19,7 @@ export const Cwd = Context.Reference<string>("ratking-cli/Cwd", {
 
 export const t3Thread = Config.option(Config.String("T3CODE_THREAD_ID")).pipe(
   Effect.map(Option.map((thread) => thread.trim())),
+  Effect.map(Option.filter((thread) => thread !== "")),
   Effect.orElseSucceed(() => Option.none<string>())
 );
 

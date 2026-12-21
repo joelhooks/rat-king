@@ -107,6 +107,13 @@ export default defineConfig({
         },
       },
       {
+        extends: false,
+        test: {
+          include: ["packages/work-domain/test/**/*.test.ts"],
+          name: "work-domain",
+        },
+      },
+      {
         extends: "packages/remembers/vitest.config.ts",
         test: { name: "remembers" },
       },
