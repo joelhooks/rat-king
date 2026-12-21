@@ -5,6 +5,8 @@ import { Clock, Effect, Schema } from "effect";
 import { AgentJournal, Journal } from "./agent-journal.ts";
 import { HarnessFailure } from "./port.ts";
 
+const JournalJson = Schema.fromJsonString(Journal);
+
 const Row = Schema.Struct({ value: Schema.String });
 
 const sql = <A>(operation: string, run: () => Promise<A>) =>
@@ -28,9 +30,7 @@ export const journalSqlite = (database: SqliteDatabase) =>
 
         const parsed = yield* Schema.decodeUnknownEffect(Row)(row);
 
-        return yield* Schema.decodeEffect(Schema.fromJsonString(Journal))(
-          parsed.value
-        );
+        return yield* Schema.decodeEffect(JournalJson)(parsed.value);
       },
       Effect.mapError(
         () =>
@@ -83,9 +83,7 @@ export const journalSqlite = (database: SqliteDatabase) =>
     ),
     write: Effect.fn("AgentJournal.write")(
       function* write(id, value) {
-        const encoded = yield* Schema.encodeEffect(
-          Schema.fromJsonString(Journal)
-        )(value);
+        const encoded = yield* Schema.encodeEffect(JournalJson)(value);
 
         yield* sql("journal.write", () =>
           database.run(

@@ -3,6 +3,7 @@ import { it } from "@effect/vitest";
 import { Effect, FileSystem, Ref, Schema } from "effect";
 import { expect } from "vitest";
 
+import { recordMemory } from "../../../stacks/nest/memory-transition.ts";
 import { observeAttempt } from "../../../stacks/nest/ship-attempt.ts";
 import { ShipReceipt } from "../../../stacks/nest/ship-config.ts";
 import type { ShipAttempt } from "../../../stacks/nest/ship-config.ts";
@@ -66,6 +67,13 @@ it.live(
         restarted: null,
       });
 
+      const memory = {
+        expectedRestarts: { celld: true, seaweedfs: false },
+        state: "applied" as const,
+      };
+
+      yield* recordMemory(events, memory);
+
       const verdict = yield* observeAttempt(events, {
         code: 0,
         stderrTail: undefined,
@@ -87,6 +95,7 @@ it.live(
         Schema.fromJsonString(ShipReceipt)
       )(line ?? "");
 
+      expect(persisted.memory).toEqual(memory);
       expect(persisted.restartReason).toBe(reason);
       expect(shipResultNotice(persisted)).toContain(`(${reason})`);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
