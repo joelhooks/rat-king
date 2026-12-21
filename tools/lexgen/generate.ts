@@ -774,12 +774,50 @@ export const generate = Effect.fn("lexgen.generate")(function* generate({
     );
   }
 
+  const destination = path.join(root, "packages/lexicon");
+
+  const metadata = yield* Schema.decodeEffect(
+    Schema.fromJsonString(Schema.JsonObject)
+  )(yield* fs.readFileString(path.join(destination, "package.json")));
+
+  const entrypoints = new Map([
+    [".", "./src/mailbox-client.ts"],
+    ["./desk-guard", "./desk-guard.ts"],
+    ["./env-report", "./env-report.ts"],
+    ["./passes", "./passes.ts"],
+    ["./pass-request", "./pass-request.ts"],
+    ["./pass-webcrypto", "./adapters/pass-webcrypto.ts"],
+    ["./turns", "./turns.ts"],
+    ["./trust", "./trust.ts"],
+    ["./webcrypto", "./adapters/webcrypto.ts"],
+  ]);
+
+  for (const name of [...outputs.keys()].toSorted()) {
+    const subpath = `./${path.basename(name, ".ts")}`;
+
+    if (entrypoints.has(subpath)) {
+      return yield* new GenerationError({
+        reason: `Duplicate Lexicon export: ${subpath}`,
+      });
+    }
+
+    entrypoints.set(subpath, `./${name}`);
+  }
+
+  outputs.set(
+    "package.json",
+    JSON.stringify(
+      { ...metadata, exports: Object.fromEntries(entrypoints) },
+      null,
+      2
+    )
+  );
+
   outputs.set(
     "manifest.json",
     `${JSON.stringify({ effect: manifest.devDependencies.effect, generatorVersion: version, sourceDigest: digest.digest("hex"), sources: sources.map((source) => path.relative(root, source).split(path.sep).join("/")) }, null, 2)}\n`
   );
   const expected = new Set(outputs.keys());
-  const destination = path.join(root, "packages/lexicon");
   const src = path.join(destination, "src");
 
   if (yield* fs.exists(src)) {
