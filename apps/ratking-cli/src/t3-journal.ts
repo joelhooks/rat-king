@@ -124,10 +124,20 @@ export const journal = (db: DatabaseSync) => {
     }
   };
 
+  const enableWal = local(
+    "Could not enable WAL for the T3 delivery journal",
+    () => {
+      db.exec("PRAGMA busy_timeout = 5000");
+      const mode = db.prepare("PRAGMA journal_mode = WAL").get()?.journal_mode;
+
+      if (mode !== "wal" && !(mode === "memory" && db.location() === null)) {
+        throw new Error("SQLite refused WAL mode");
+      }
+    }
+  );
+
   const init = local("Could not initialize T3 delivery journal", () => {
     db.exec(`
-      PRAGMA busy_timeout = 5000;
-      PRAGMA journal_mode = WAL;
       PRAGMA synchronous = FULL;
       CREATE TABLE IF NOT EXISTS deliveries (
         name TEXT NOT NULL, settle TEXT NOT NULL, attempted INTEGER NOT NULL,
@@ -281,7 +291,7 @@ export const journal = (db: DatabaseSync) => {
           ).run(JSON.stringify(receipt), name, settle);
         });
       }),
-    init,
+    init: Effect.andThen(enableWal, init),
     mail: (name: string) =>
       local("Could not read T3 mail journal", () =>
         Schema.decodeUnknownSync(Schema.Array(StoredMail))(

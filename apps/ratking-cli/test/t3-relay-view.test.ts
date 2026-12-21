@@ -16,7 +16,7 @@ import {
   Sink,
   Stream,
 } from "effect";
-import { ChildProcessSpawner } from "effect/process";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { expect } from "vitest";
 
 import { journal } from "../src/t3-journal.ts";
@@ -31,6 +31,88 @@ const store = Effect.acquireRelease(
     Effect.sync(() => {
       db.close();
     })
+);
+
+it.effect(
+  "refuses a temporary database that silently stays in rollback mode",
+  () =>
+    Effect.gen(function* refused() {
+      const db = yield* Effect.acquireRelease(
+        Effect.sync(() => new DatabaseSync("")),
+        (connection) =>
+          Effect.sync(() => {
+            connection.close();
+          })
+      );
+
+      expect(yield* Effect.isFailure(journal(db).init)).toBe(true);
+    }).pipe(Effect.scoped)
+);
+
+it.live.prop(
+  "recovers a committed cursor from the WAL when the writer dies before close",
+  [
+    Arbitrary.schema(
+      Schema.Int.check(Schema.isBetween({ maximum: 1000, minimum: 1 }))
+    ),
+  ],
+  ([seq]) =>
+    Effect.gen(function* replayWal() {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+
+      const file = path.join(
+        yield* fs.makeTempDirectoryScoped(),
+        "wake.sqlite"
+      );
+
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+
+      const writer = yield* spawner.spawn(
+        ChildProcess.make(
+          process.execPath,
+          [
+            "--input-type=module",
+            "-e",
+            `
+    import { DatabaseSync } from "node:sqlite";
+    import { Effect } from "effect";
+    const { journal } = await import(process.argv[1]);
+    const db = new DatabaseSync(process.argv[2]);
+    const receipts = journal(db);
+    Effect.runSync(receipts.init);
+    Effect.runSync(receipts.checkpoint(process.argv[3], Number(process.argv[4])));
+    process.kill(process.pid, "SIGKILL");
+  `,
+            new URL("../src/t3-journal.ts", import.meta.url).href,
+            file,
+            SEAT.name,
+            String(seq),
+          ],
+          { stdin: "ignore" }
+        )
+      );
+
+      const failure = yield* Effect.flip(writer.exitCode).pipe(
+        Effect.timeout("10 seconds")
+      );
+
+      expect(failure.message).toContain("SIGKILL");
+      expect(yield* fs.exists(`${file}-wal`)).toBe(true);
+
+      const db = yield* Effect.acquireRelease(
+        Effect.sync(() => new DatabaseSync(file)),
+        (connection) =>
+          Effect.sync(() => {
+            connection.close();
+          })
+      );
+
+      const receipts = journal(db);
+      yield* receipts.init;
+      expect(yield* receipts.cursor(SEAT.name)).toBe(seq);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 2 } }
 );
 
 it.live.prop(
