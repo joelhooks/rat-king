@@ -41,6 +41,21 @@ export class Mailbox extends ProductionMailbox {
     return super.inbox(nsid, input, issuer);
   }
 
+  prepareWakeProbe() {
+    this.ctx.storage.sql.exec(
+      "CREATE TABLE fixture_wakes (id INTEGER PRIMARY KEY)"
+    );
+  }
+
+  wake() {
+    this.ctx.storage.sql.exec("INSERT INTO fixture_wakes DEFAULT VALUES");
+  }
+
+  wakeCount() {
+    return [...this.ctx.storage.sql.exec("SELECT id FROM fixture_wakes")]
+      .length;
+  }
+
   seedDelegatedCopy(senderDid: string, messageId: string, row: string) {
     this.ctx.storage.sql.exec(
       "INSERT INTO messages (sender,tid,value) VALUES (?,?,?)",
@@ -142,19 +157,12 @@ export default {
         )
       );
 
-      let wakes = 0;
-
-      const agent = {
-        wake: () => {
-          wakes += 1;
-
-          return Promise.resolve();
-        },
-      };
+      const hosted = bindings.MAILBOX.getByName(recipient.did);
+      yield* Effect.promise(() => hosted.prepareWakeProbe());
 
       const env = {
         ...bindings,
-        AGENT: { getByName: () => agent },
+        AGENT: { getByName: (did: string) => bindings.MAILBOX.getByName(did) },
         DID_DOCUMENTS: JSON.stringify([
           yield* document(sender),
           recipientDoc,
@@ -200,7 +208,7 @@ export default {
       yield* assert(send.status === 200, `Fixture send failed: ${send.status}`);
       const first = yield* Schema.decodeUnknownEffect(Send.Output)(send.body);
       yield* assert(
-        wakes === 1,
+        (yield* Effect.promise(() => hosted.wakeCount())) === 1,
         "First admission did not wake the hosted agent once"
       );
       const expected = base64url(canonical(envelope));
@@ -393,7 +401,17 @@ export default {
       const retry = yield* call(sender, Send.Method.nsid, { input });
       yield* assert(retry.status === 200, "Identical retry did not succeed");
 
-      yield* assert(wakes === 1, "An exact retry woke the hosted agent again");
+      const wakes = yield* Effect.promise(() => hosted.wakeCount());
+      const attempts = yield* Effect.promise(() => hosted.wakeEvidence());
+
+      yield* assert(
+        wakes === 1 &&
+          attempts.length === 1 &&
+          attempts[0]?.outcome === "accepted" &&
+          attempts[0]?.sender === senderDid &&
+          attempts[0]?.tid === messageId,
+        `Expected one hosted wake and one recorded attempt after replay, got ${wakes} wakes, ${attempts.length} rows, first outcome ${JSON.stringify(attempts[0]?.outcome)}`
+      );
       yield* assert(
         JSON.stringify(retry.body) === JSON.stringify(send.body),
         "An exact retry changed the public send response"
