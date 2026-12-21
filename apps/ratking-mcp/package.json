@@ -16,6 +16,8 @@
     "@modelcontextprotocol/sdk": "1.29.0",
     "@rat-king/capability": "workspace:*",
     "@rat-king/ratking-client": "workspace:*",
+    "@rat-king/work-domain": "workspace:*",
+    "@rat-king/work-host": "workspace:*",
     "effect": "4.1.4",
     "express": "5.2.1",
     "express-rate-limit": "8.7.0"

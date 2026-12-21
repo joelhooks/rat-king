@@ -18,4 +18,8 @@ pnpm test --project board-domain
 
 The workerd test uses Alchemy's local Cloudflare provider. It checks the two SQLite-backed aggregates, reads the persisted workerd alarm and Domain callback before changing the Worker configuration, and confirms a new isolate reads the same claim. No request expires the claim. After the alarm fires, the test checks that the epoch advanced, the old epoch is refused, and the task view replays through `CaughtUp`. The test uses a real 30-second lease. No account credentials or live Worker are needed.
 
+## celld qualification
+
+`test/celld/celld.test.ts` runs the same proof on a local `celld dev` node, including a restart, the lease alarm firing on the new node and the replay to `CaughtUp`. It is skipped unless `CELLD_BIN` is set. It currently patches the bundle for three celld and Alchemy gaps and one Domain gap; [test/celld/README.md](test/celld/README.md) lists them.
+
 The model is not a deployment or public API. An adapter must inject verified DIDs, authorize reads and task commands against channel grants, and verify that a task's thread exists. Creating a message and creating its task are separate commits. Dependency registration handles either order of prerequisite completion and registration, but a missing, cyclic, failed or cancelled prerequisite will not release its dependents. The watcher port has no delivery adapter.
