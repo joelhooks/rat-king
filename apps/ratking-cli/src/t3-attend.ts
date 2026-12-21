@@ -78,13 +78,22 @@ export const threadRefs = (received: Received) =>
     ].filter((id) => id !== undefined)
   );
 
+export const prioritySender = (
+  received: Received,
+  senders: readonly string[]
+) =>
+  received.verified &&
+  (isOperator(received) ||
+    (direct(received) && senders.includes(received.sender ?? received.from)));
+
 export const urgent = (
   received: Received,
   verdict: Verdict,
-  ownThread: boolean
+  ownThread: boolean,
+  senders: readonly string[]
 ) =>
   Verdicts.$is("Now")(verdict) &&
-  (isOperator(received) || (ownThread && direct(received)));
+  (prioritySender(received, senders) || (ownThread && direct(received)));
 
 export interface Judged {
   readonly verdict: Verdict;

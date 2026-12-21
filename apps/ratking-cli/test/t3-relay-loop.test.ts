@@ -127,6 +127,7 @@ interface State {
   gone: boolean;
   quietSince: number;
   allowlist?: readonly string[];
+  urgentSenders?: readonly string[];
   ready: boolean;
   noticeDesk?: string;
   threadDesk?: string | undefined;
@@ -219,10 +220,14 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
 
   const loop = relaySeat({
     adapter: {
-      check: (_thread, quietMs) =>
+      check: (_thread, quietMs, gate) =>
         Effect.gen(function* check() {
           if (state.status === "fault") {
             return yield* thrown;
+          }
+
+          if (state.status === "running" && gate?.queueBusy !== true) {
+            return null;
           }
 
           const now = yield* Clock.currentTimeMillis;
@@ -297,6 +302,7 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
         const policy = {
           block: ["other"],
           senders: ["other"],
+          urgentSenders: state.urgentSenders ?? [],
           wake: state.wake,
         };
 
@@ -405,6 +411,65 @@ it.effect.prop(
       expect(actual.acked).toEqual([1, 1, 2]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 8 } }
+);
+
+it.effect.prop(
+  "VIP mail skips quiet time, batches a burst across relay restart and never promotes ordinary or blocked mail",
+  [
+    Arbitrary.schema(
+      Schema.Int.check(Schema.isBetween({ maximum: 10, minimum: 2 }))
+    ),
+  ],
+  ([size]) =>
+    Effect.gen(function* vip() {
+      const { actual, add, loop, sentAt, state } = yield* modelRig();
+      state.ready = true;
+      state.wake = "on";
+      state.quietSince = 0;
+      state.urgentSenders = ["vip", "other"];
+      state.status = "running";
+      const reader = yield* Effect.forkScoped(loop);
+      yield* TestClock.adjust(1);
+      yield* add(1);
+      yield* add(2, "other");
+      yield* add(3, "vip", "unknown");
+      yield* add(4, "vip");
+      yield* TestClock.adjust(1);
+      expect(sentAt).toEqual([1]);
+      yield* Fiber.interrupt(reader);
+      state.settle = "second";
+      yield* Effect.forkScoped(loop);
+      yield* TestClock.adjust(1);
+      const ids = Array.from({ length: size }, (_, i) => i + 5);
+      yield* Effect.forEach(ids, (id) => add(id, "vip"), { discard: true });
+      yield* TestClock.adjust(59_999 - 2);
+      expect(actual.sent).toEqual([[4]]);
+      yield* tick;
+      expect(actual.sent).toEqual([[4], ids]);
+      expect(actual.acked).toEqual([4, ...ids]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 4 } }
+);
+
+it.effect.each(["vip", "sender"])(
+  "a held %s batch warns its owner once at the deadline",
+  (from) =>
+    Effect.gen(function* heldDeadline() {
+      const { actual, add, loop, state } = yield* modelRig();
+      state.wake = "on";
+      state.urgentSenders = ["vip"];
+      yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* add(1, from);
+      yield* TestClock.adjust((from === "vip" ? 120_000 : 1_020_000) - 1);
+      expect(actual.routed).toEqual([]);
+      yield* TestClock.adjust(1);
+      expect(actual.routed[0]?.desk).toBe(record.desk);
+      expect(actual.routed[0]?.summary).toContain("still held");
+      yield* tick;
+      expect(actual.routed).toHaveLength(1);
+      expect(actual.acked).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
 it.effect(
@@ -700,12 +765,12 @@ it.effect.prop(
 
         state.settle = "operator-turn";
         yield* add(4, "operator");
-        yield* tick;
+        yield* TestClock.adjust("30 seconds");
         expect(actual.sent).toEqual([[3], [4]]);
 
         state.settle = "operator-turn-2";
         yield* add(5, "joel");
-        yield* tick;
+        yield* TestClock.adjust("60 seconds");
         expect(actual.sent).toEqual([[3], [4], [5]]);
 
         state.settle = "capped";

@@ -243,13 +243,113 @@ it.effect(
 );
 
 it.effect.each([
+  "running",
+  "waiting",
+  "pending",
+  "archived",
+  "completed",
+  "idle",
+] as const)(
+  "VIP gate on %s respects input requests, queues only running work and ignores background-only holds",
+  (state) =>
+    Effect.gen(function* vipGate() {
+      const { base, file } = yield* fixture(state, state === "pending" ? 1 : 0);
+      const db = new DatabaseSync(file);
+
+      try {
+        db.exec(`INSERT INTO orchestration_v2_projection_provider_threads VALUES ('thread-1', '{"pendingBackgroundTasks":[{}]}');
+      INSERT INTO orchestration_v2_projection_subagents VALUES ('thread-1','run-1','interrupted','disposed','app_owned')`);
+        const adapter = t3("fake-t3", base);
+
+        const gate = {
+          hold: () => Effect.void,
+          queueBusy: true,
+          seat: "test-seat",
+        };
+
+        const proof = yield* adapter.check("thread-1", 0, gate);
+        expect(proof !== null).toBe(
+          ["running", "idle", "completed"].includes(state)
+        );
+
+        if (proof !== null) {
+          expect(proof.activeRunId).toBe(state === "running" ? "run-1" : null);
+          const delivery = state === "running" ? "queued" : "started";
+          const receipt = { delivery, runId: "next-run", threadId: "thread-1" };
+
+          if (state !== "idle") {
+            Object.assign(receipt, { messageId: "message-1" });
+          }
+
+          const stdout = Stream.succeed(
+            new TextEncoder().encode(JSON.stringify(receipt))
+          );
+
+          const fake = ChildProcessSpawner.make((command) =>
+            Effect.sync(() => {
+              if (ChildProcess.isStandardCommand(command)) {
+                expect(command.args).toEqual([
+                  "thread",
+                  "send",
+                  "--base-dir",
+                  base,
+                  "--json",
+                  "thread-1",
+                  "-",
+                ]);
+              }
+
+              return ChildProcessSpawner.makeHandle({
+                all: stdout,
+                exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+                getInputFd: () => Sink.drain,
+                getOutputFd: () => Stream.empty,
+                isRunning: Effect.succeed(false),
+                kill: () => Effect.void,
+                pid: ChildProcessSpawner.ProcessId(1),
+                stderr: Stream.empty,
+                stdin: Sink.drain,
+                stdout,
+                unref: Effect.succeed(Effect.void),
+              });
+            })
+          );
+
+          expect(
+            yield* adapter
+              .send("thread-1", "quoted mail", proof)
+              .pipe(
+                Effect.provideService(
+                  ChildProcessSpawner.ChildProcessSpawner,
+                  fake
+                )
+              )
+          ).toEqual(receipt);
+          db.exec(
+            "INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('thread-1','pending')"
+          );
+          expect(
+            yield* adapter.send("thread-1", "quoted mail", proof)
+          ).toBeNull();
+        }
+      } finally {
+        db.close();
+      }
+    }).pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+      Effect.provide(NodeServices.layer)
+    )
+);
+
+it.effect.each([
   "missing-fields",
   "ambiguous",
   "pending",
   "unknown",
   "timeout",
+  "relay-timeout",
 ])(
-  "fallback for %s logs a reason, checks safety and uses the 90-second deadline",
+  "fallback for %s logs a scoped reason, checks safety and bounds the live relay deadline",
   (mode) =>
     Effect.gen(function* fallback() {
       const { base, file } = yield* fixture(
@@ -323,7 +423,13 @@ it.effect.each([
       );
 
       const checked = yield* t3("fake-t3", base)
-        .check("thread-1", 0)
+        .check(
+          "thread-1",
+          0,
+          mode === "relay-timeout"
+            ? { hold: () => Effect.void, queueBusy: true, seat: "example/seat" }
+            : undefined
+        )
         .pipe(
           Effect.provideService(
             ChildProcessSpawner.ChildProcessSpawner,
@@ -334,7 +440,10 @@ it.effect.each([
           Effect.forkScoped
         );
 
-      yield* TestClock.adjust(mode === "timeout" ? "90 seconds" : "60 seconds");
+      const deadline = mode === "timeout" ? "90 seconds" : "60 seconds";
+      yield* TestClock.adjust(
+        mode === "relay-timeout" ? "15 seconds" : deadline
+      );
 
       const result = yield* Fiber.join(checked);
 
@@ -361,10 +470,10 @@ it.effect.each([
       }
 
       expect(logs.map(String)).toEqual([
-        `T3 wake check falling back to thread show: ${reason}`,
+        `T3 wake check falling back to thread show: ${reason} (${mode === "relay-timeout" ? "example/seat" : "thread-1"})`,
       ]);
 
-      expect(Result.isFailure(result)).toBe(mode === "timeout");
+      expect(Result.isFailure(result)).toBe(mode.endsWith("timeout"));
 
       if (Result.isFailure(result)) {
         expect(result.failure).toMatchObject({ reason: "Command timed out" });

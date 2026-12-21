@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { runCommand } from "@rat-king/ratking-client/process";
 import {
   projectionFile,
+  readProbeProjection,
   readProjection,
   readWakeProjection,
 } from "@rat-king/ratking-client/t3-projection";
@@ -47,12 +48,44 @@ const idle = new Set([
   "rolled_back",
 ]);
 
+interface Gate {
+  readonly seat: string;
+  readonly queueBusy: boolean;
+  readonly hold: (reason: string) => Effect.Effect<void>;
+}
+
+const refusal = (
+  thread: Pick<
+    typeof ThreadView.Type,
+    "pendingRequestCount" | "activeRunId" | "status"
+  >
+) => {
+  if (thread.pendingRequestCount !== 0) {
+    return "pending request";
+  }
+
+  if (thread.activeRunId !== null || !idle.has(thread.status)) {
+    return thread.status === "waiting"
+      ? "thread waiting"
+      : "thread active or not settled";
+  }
+
+  return "quiet window or projection mismatch";
+};
+
+const runningLatest = (thread: typeof ThreadView.Type) =>
+  thread.status === "running" &&
+  thread.activeRunId !== null &&
+  thread.activeRunId === thread.latestRunId;
+
 export const wakeCheck = ({
   thread,
   projection,
   now,
   quietMs,
+  queueBusy = false,
 }: {
+  readonly queueBusy?: boolean;
   readonly thread: typeof ThreadView.Type;
   readonly projection: typeof Projection.Type;
   readonly now: number;
@@ -64,18 +97,19 @@ export const wakeCheck = ({
       : (projection.completed_at ?? projection.updated_at)
   );
 
+  const running = queueBusy && runningLatest(thread);
+
   return !thread.archived &&
     projection.archived_at === null &&
     projection.deleted_at === null &&
-    idle.has(thread.status) &&
-    thread.activeRunId === null &&
+    (running || (idle.has(thread.status) && thread.activeRunId === null)) &&
     thread.pendingRequestCount === 0 &&
     thread.latestRunId === projection.run_id &&
     (projection.run_id === null
       ? thread.status === "idle"
       : thread.status !== "idle") &&
     Number.isFinite(quietSince) &&
-    now - quietSince >= quietMs
+    (running || now - quietSince >= quietMs)
     ? {
         activeRunId: thread.activeRunId,
         checkedAt: now,
@@ -122,7 +156,10 @@ export const t3 = (binary: string, base: string) => {
       }
     });
 
-  const show = Effect.fn("T3Relay.show")(function* show(threadId: string) {
+  const show = Effect.fn("T3Relay.show")(function* show(
+    threadId: string,
+    timeoutMs: number
+  ) {
     const shown = yield* runCommand(
       [
         binary,
@@ -136,7 +173,7 @@ export const t3 = (binary: string, base: string) => {
         threadId,
       ],
       undefined,
-      { timeoutMs: 90_000 }
+      { timeoutMs }
     );
 
     if (shown.code !== 0) {
@@ -154,40 +191,41 @@ export const t3 = (binary: string, base: string) => {
       Effect.orElseSucceed(() => null)
     );
 
-  const check = Effect.fn("T3Relay.check")(function* check(
+  type Snapshot = Effect.Success<ReturnType<typeof wakeProjection>>;
+
+  const fallbackBlocked = (
+    current: Snapshot,
+    thread: typeof ThreadView.Type,
+    queueBusy: boolean
+  ) =>
+    current !== null &&
+    (current.unknownRunStatus === 1 ||
+      current.pendingRequestCount !== 0 ||
+      current.status === "queued" ||
+      (current.activeRunId !== null &&
+        !(
+          queueBusy &&
+          current.status === "running" &&
+          runningLatest(thread) &&
+          thread.activeRunId === current.activeRunId
+        )));
+
+  const fallback = Effect.fn("T3Relay.fallback")(function* fallback(
     threadId: string,
-    quietMs: number
+    quietMs: number,
+    row: Snapshot,
+    gate?: Gate
   ) {
-    const row = yield* wakeProjection(threadId);
-
-    if (row?.fallbackReason === null && row.unknownRunStatus === 0) {
-      return (
-        wakeCheck({
-          now: yield* Clock.currentTimeMillis,
-          projection: row,
-          quietMs,
-          thread: {
-            activeRunId: row.activeRunId,
-            archived: row.archived_at !== null,
-            latestRunId: row.run_id,
-            pendingRequestCount: row.pendingRequestCount,
-            status: row.status,
-            threadId,
-          },
-        }) ?? null
-      );
-    }
-
     const reason =
       row?.unknownRunStatus === 1
         ? "projection contains an unknown run status"
         : (row?.fallbackReason ?? "projection row or fields unavailable");
 
     yield* Effect.logWarning(
-      `T3 wake check falling back to thread show: ${reason}`
+      `T3 wake check falling back to thread show: ${reason} (${gate?.seat ?? threadId})`
     );
 
-    const thread = yield* show(threadId);
+    const thread = yield* show(threadId, gate === undefined ? 90_000 : 15_000);
 
     const current = yield* wakeProjection(threadId);
 
@@ -199,31 +237,96 @@ export const t3 = (binary: string, base: string) => {
       });
     }
 
+    const queueBusy = gate?.queueBusy === true;
+
     if (
       row?.unknownRunStatus === 1 ||
-      (current !== null &&
-        (current.unknownRunStatus === 1 ||
-          current.activeRunId !== null ||
-          current.pendingRequestCount !== 0 ||
-          current.status === "queued"))
+      fallbackBlocked(current, thread, queueBusy)
     ) {
+      if (gate !== undefined) {
+        yield* gate.hold("projection busy, pending or unknown");
+      }
+
       return null;
     }
 
-    return (
-      wakeCheck({
+    const proof = wakeCheck({
+      now: yield* Clock.currentTimeMillis,
+      projection: latest,
+      queueBusy,
+      quietMs,
+      thread,
+    });
+
+    if (proof === undefined && gate !== undefined) {
+      yield* gate.hold(refusal(thread));
+    }
+
+    return proof ?? null;
+  });
+
+  const check = Effect.fn("T3Relay.check")(function* check(
+    threadId: string,
+    quietMs: number,
+    gate?: Gate
+  ) {
+    const row = yield* wakeProjection(threadId);
+    const queueBusy = gate?.queueBusy === true;
+
+    if (
+      row !== null &&
+      row.unknownRunStatus === 0 &&
+      (row.fallbackReason === null ||
+        (queueBusy &&
+          row.fallbackReason === "background work may hold completion"))
+    ) {
+      const proof = wakeCheck({
         now: yield* Clock.currentTimeMillis,
-        projection: latest,
+        projection: row,
+        queueBusy,
         quietMs,
-        thread,
-      }) ?? null
-    );
+        thread: {
+          activeRunId: row.activeRunId,
+          archived: row.archived_at !== null,
+          latestRunId: row.run_id,
+          pendingRequestCount: row.pendingRequestCount,
+          status: row.status,
+          threadId,
+        },
+      });
+
+      if (proof === undefined && gate !== undefined) {
+        yield* gate.hold(refusal(row));
+      }
+
+      return proof ?? null;
+    }
+
+    return yield* fallback(threadId, quietMs, row, gate);
   });
 
   const send = Effect.fn("T3Relay.deliver")(function* send(
     threadId: string,
-    text: string
+    text: string,
+    proof: NonNullable<ReturnType<typeof wakeCheck>>
   ) {
+    const latest = yield* readProbeProjection(file, threadId).pipe(
+      Effect.orElseSucceed(() => null)
+    );
+
+    if (
+      latest === undefined ||
+      latest === null ||
+      latest.archived_at !== null ||
+      latest.deleted_at !== null ||
+      latest.pendingRequestCount !== 0 ||
+      latest.activeRunId !== proof.activeRunId ||
+      latest.status !== proof.status ||
+      (latest.run_id ?? `initial:${latest.created_at}`) !== proof.settledRun
+    ) {
+      return null;
+    }
+
     const sent = yield* runCommand(
       [binary, "thread", "send", "--base-dir", base, "--json", threadId, "-"],
       new TextEncoder().encode(text)
