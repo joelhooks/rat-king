@@ -155,6 +155,7 @@ import {
 } from "./reader-liveness.ts";
 import type { IntakeBudget } from "./reader-liveness.ts";
 import { readerStore } from "./reader-store.ts";
+import * as Ledger from "./receipt-ledger.ts";
 import { RECEIVED_MAIL_TTL_MS, receivedMail } from "./received-mail.ts";
 import type { ReceivedMail } from "./received-mail.ts";
 import { recentMap } from "./recent.ts";
@@ -2465,6 +2466,40 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       Effect.provideService(Path.Path, path)
     );
 
+  const clientSession = `client-${yield* Clock.currentTimeMillis}-${yield* Random.nextInt}`;
+
+  const originatingSession = Effect.gen(function* originatingSession() {
+    const facts = yield* Ref.get(session);
+
+    return Option.isSome(facts)
+      ? facts.value.session
+      : Option.getOrElse(yield* Ledger.senderSession, () => clientSession);
+  });
+
+  const recordAdmission = Effect.fn("RatKing.recordAdmission")(
+    function* recordAdmission(
+      outcome: SendOutcome,
+      destination: {
+        readonly from: string;
+        readonly to: string;
+        readonly senderSession: string;
+      },
+      queuedAt?: number
+    ) {
+      if (SendOutcomes.$is("Accepted")(outcome)) {
+        const row = Ledger.admission(
+          destination,
+          outcome.receipt,
+          yield* Clock.currentTimeMillis
+        );
+
+        yield* Ledger.recordReceipt(settings.state, row, queuedAt).pipe(
+          withFiles
+        );
+      }
+    }
+  );
+
   const outboxCount = (name: string) =>
     Outbox.count(outboxOf(name)).pipe(
       withFiles,
@@ -2499,6 +2534,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         queuedAt: now,
         reason: Option.getOrElse(place.stalled, () => "in flight"),
         senderDid: own.did,
+        senderSession: yield* originatingSession,
         to,
         version: 1,
       };
@@ -2596,7 +2632,18 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
                 }),
               })
             ),
-        })
+        }),
+        Effect.tap((outcome) =>
+          recordAdmission(
+            outcome,
+            {
+              from: entry.from,
+              senderSession: entry.senderSession ?? "unknown",
+              to: entry.to,
+            },
+            entry.queuedAt
+          )
+        )
       );
 
   const flushOutbox = (own: Self): Effect.Effect<FlushReport> =>
@@ -3719,6 +3766,11 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
             );
 
           const outcome = yield* attempt(1);
+          yield* recordAdmission(outcome, {
+            from: own.name,
+            senderSession: yield* originatingSession,
+            to: targetRow(target),
+          });
 
           if (Option.isSome(parked)) {
             if (SendOutcomes.$is("Uncertain")(outcome)) {

@@ -42,6 +42,16 @@ T3 keeps first priority. Next come Claude Code, Codex (thread before root), Open
 
 `--as` cannot select the inherited name or its aliases. This is attribution, not isolation: a caller can unset `RATKING_NAME` or select another held key, including another desk's. Each detected session can mint one identity. Retiring identities unused for 30 days is a follow-up, not an automatic cleanup.
 
+## Local receipts
+
+```sh
+ratking sent --as example/writer --since 2026-01-01T00:00:00Z --to example/reader --json
+```
+
+Read the [shared client ledger](../../packages/ratking-client/README.md#acceptance-receipts) without contacting the mailbox. Omit `--to` to include every recipient, including quiet copies. Use the resolved name, not a role. The optional `--since` filter includes the specified instant. JSON returns `from` and `receipts` with millisecond timestamps. An acceptance is not a delivery or an ack. An empty result means there is no matching local evidence in retention.
+
+The CLI also keeps a separate plaintext history for `ratking thread`, even for encrypted sends. The receipt ledger never copies those bodies or summaries.
+
 ## Client proof
 
 ```

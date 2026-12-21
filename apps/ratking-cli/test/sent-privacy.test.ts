@@ -1,6 +1,7 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import { Directory } from "@rat-king/ratking-client/directory";
+import { readReceipts } from "@rat-king/ratking-client/receipt-ledger";
 import { Console, Effect, FileSystem, Schema } from "effect";
 import { expect } from "vitest";
 
@@ -33,7 +34,9 @@ it.live.prop(
       });
 
       yield* Directory.use((directory) =>
-        directory.record("peer", who.peerDocument)
+        directory
+          .record("peer", who.peerDocument)
+          .pipe(Effect.andThen(directory.record("other", who.otherDocument)))
       ).pipe(Effect.provide(wiring));
 
       yield* runRatking([
@@ -42,8 +45,10 @@ it.live.prop(
         "tester",
         "--to",
         "peer",
+        "--cc",
+        "other",
         "--summary",
-        "s",
+        "private summary",
         "--body",
         "secret body",
         ...(encrypt ? ["--encrypt"] : []),
@@ -57,6 +62,44 @@ it.live.prop(
       expect((yield* fs.stat(file)).mode % MODE).toBe(0o600);
       expect((yield* fs.stat(dir)).mode % MODE).toBe(0o700);
       expect(yield* fs.readFileString(file)).toContain("secret body");
+
+      const receipts = yield* readReceipts(state, { from: "tester" });
+      expect(receipts.map((row) => row.to).toSorted()).toEqual([
+        "other",
+        "peer",
+      ]);
+      const output = captured();
+
+      yield* runRatking([
+        "sent",
+        "--as",
+        "tester",
+        "--since",
+        "2000-01-01T00:00:00Z",
+        "--to",
+        "other",
+        "--json",
+      ]).pipe(
+        Effect.provideService(Console.Console, output.console),
+        Effect.provideService(Wiring, wiring)
+      );
+
+      const result = yield* Schema.decodeEffect(
+        Schema.fromJsonString(Schema.Json)
+      )(output.stdout[0] ?? "");
+
+      expect(result).toEqual({
+        command: "sent",
+        from: "tester",
+        ok: true,
+        receipts: receipts.filter((row) => row.to === "other"),
+      });
+
+      const [segment] = yield* fs.readDirectory(`${state}/receipts`);
+      const ledger = yield* fs.readFileString(`${state}/receipts/${segment}`);
+      expect(ledger).not.toContain("secret body");
+      expect(ledger).not.toContain("private summary");
+      expect(ledger).not.toMatch(/body|ciphertext|attachments|summary/iu);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 6 }, timeout: 60_000 }
 );

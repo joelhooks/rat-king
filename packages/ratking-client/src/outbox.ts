@@ -43,6 +43,7 @@ export const OutboxEntry = Schema.Struct({
   queuedAt: Schema.Int,
   reason: Schema.String,
   senderDid: Schema.String,
+  senderSession: Schema.optionalKey(Schema.String),
   to: Schema.String,
   version: Schema.Literal(1),
 });

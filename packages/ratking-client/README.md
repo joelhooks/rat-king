@@ -24,7 +24,15 @@ Core imports no Pi package and no terminal code. Provider implementations sit be
 
 Nothing matches on length alone. A record that does not convert to JSON fails `NotAttempted` rather than going out unscanned.
 
-A hit fails `NotDelivered` with code `SecretInMessage` and `secret: { field, kind }`, never the value. Encryption does not lift the refusal, because the receiver's transcript keeps the plaintext. `allowSecret: true` passes a deliberate hand-off only together with an explicit `encrypt: true`; otherwise the send fails `SecretOverrideUnsealed`. An allowed override logs a warning with the field and kind, never the value. The sender's own local sent record still keeps the plaintext. Internal relay copies and forwards of mail that was already accepted are not re-checked.
+A hit fails `NotDelivered` with code `SecretInMessage` and `secret: { field, kind }`, never the value. Encryption does not lift the refusal, because the receiver's transcript keeps the plaintext. `allowSecret: true` passes a deliberate hand-off only together with an explicit `encrypt: true`; otherwise the send fails `SecretOverrideUnsealed`. An allowed override logs a warning with the field and kind, never the value. The client receipt ledger contains metadata only. Pi transcripts and the CLI’s separate local thread history can retain plaintext. Internal relay copies and forwards of mail that was already accepted are not re-checked.
+
+## Acceptance receipts
+
+The client appends one row per accepted recipient to `state/receipts/`, including copies and outbox replay. Each row carries the sender name and session, message ID, resolved recipient name, recipient generation if known, mailbox sequence, acceptance time and ack time. Times are epoch milliseconds. Admission normally reports neither a recipient generation nor an ack, so both read `unknown`. A sender lease or a later presence check is not evidence of the recipient generation. If the mailbox omits its admission timestamp, the client uses the time it saw the acceptance.
+
+A queued envelope keeps the original session. Replay checks the ledger for the same sender, recipient and ID before appending. Old outbox files without a session read as `unknown`. The client syncs each receipt before retiring the corresponding outbox file. A failed write increments `ratking_receipt_write_gaps_total` and logs a warning. Mail that the mailbox accepted stays accepted. A crash without a saved outbox entry can leave a gap that replay cannot repair.
+
+The client stores 0600 JSON Lines files in a 0700 directory. It starts a new file each day or at 1 MiB. It keeps up to 32 files across all senders and removes files older than 14 calendar days on access. Readers skip an incomplete last line. Compare `ratking sent` against the restored mailbox by sender, recipient and message ID. A sequence number alone cannot identify a message. A missing row proves nothing.
 
 ## Sharing
 

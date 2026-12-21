@@ -11,6 +11,7 @@ import {
   ratKingLayer,
 } from "@rat-king/ratking-client/ratking";
 import type { Attached } from "@rat-king/ratking-client/ratking";
+import { senderSession } from "@rat-king/ratking-client/receipt-ledger";
 import { secretStoreLayer } from "@rat-king/ratking-client/secrets";
 import { Context, Effect, Layer, Option } from "effect";
 import type { Duration, FileSystem, Path } from "effect";
@@ -19,7 +20,7 @@ import { FetchHttpClient } from "effect/http";
 
 import { Usage } from "./faults.ts";
 import type { Fault } from "./faults.ts";
-import { harnessSelection, inheritedName } from "./harness.ts";
+import { harnessSelection, inheritedName, shellSession } from "./harness.ts";
 import { emit, refuse } from "./output.ts";
 import type { Report } from "./output.ts";
 import { pendingLine, t3Thread, threadSigner } from "./t3.ts";
@@ -192,7 +193,14 @@ const attachedAs = <A>(
 
       const me = yield* inbox.attach(name);
 
+      const thread = yield* t3Thread;
+
+      const session = Option.isSome(thread)
+        ? thread.value
+        : yield* shellSession;
+
       return yield* body(me, prepared).pipe(
+        Effect.provideService(senderSession, Option.fromNullishOr(session)),
         Effect.ensuring(pendingLine(me.name))
       );
     }),

@@ -58,7 +58,7 @@ const replyMailboxLine = (name: string, as: Option.Option<string>) =>
   `Replies go to ${name}: ratking inbox${Option.isSome(as) ? ` --as ${name}` : ""}`;
 
 export const ALLOW_SECRET_HELP =
-  "Deliberately send a credential, sealed. Requires --encrypt; the use is logged without the value, but your own local sent record still keeps the plaintext. Prefer a secret reference (its secret-store name, sc fetch).";
+  "Deliberately send a credential, sealed. Requires --encrypt; the use is logged without the value, but CLI thread history can retain the plaintext. Prefer a secret reference (its secret-store name, sc fetch).";
 
 const allowSecretFlag = toggle("allow-secret").pipe(
   Flag.withDescription(ALLOW_SECRET_HELP)

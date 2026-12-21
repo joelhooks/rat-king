@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Predicate from "effect/Predicate";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 
@@ -18,7 +19,8 @@ const refreshEvery = "5 seconds";
 export const withLock = <A, E, R>(
   directory: string,
   name: string,
-  effect: Effect.Effect<A, E, R>
+  effect: Effect.Effect<A, E, R>,
+  timing?: { readonly retryMs: number; readonly waitMs: number }
 ) =>
   Effect.gen(function* lock() {
     const fs = yield* FileSystem.FileSystem;
@@ -47,11 +49,14 @@ export const withLock = <A, E, R>(
 
     const take = fs.makeDirectory(lockPath, { mode: 0o700 }).pipe(
       Effect.tapError(() => clearStale),
-      Effect.retry(
-        Schedule.spaced("50 millis").pipe(
-          Schedule.upTo({ duration: "10 seconds" })
-        )
-      ),
+      Effect.retry({
+        schedule: Schedule.spaced(timing?.retryMs ?? 50).pipe(
+          Schedule.upTo({ duration: timing?.waitMs ?? 10_000 })
+        ),
+        while: (error) =>
+          timing === undefined ||
+          Predicate.isTagged(error.reason, "AlreadyExists"),
+      }),
       Effect.mapError(busy)
     );
 

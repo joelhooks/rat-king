@@ -15,6 +15,7 @@ import {
 } from "@rat-king/ratking-client/name";
 import { PayloadJson } from "@rat-king/ratking-client/payload";
 import { Inbox, RatKing } from "@rat-king/ratking-client/ratking";
+import { readReceipts } from "@rat-king/ratking-client/receipt-ledger";
 import {
   Arbitrary,
   Deferred,
@@ -963,6 +964,9 @@ it.live.prop(
       const report = yield* Schema.decodeUnknownEffect(
         Schema.fromJsonString(SentReport)
       )(result.stdout.trim());
+
+      const receipts = yield* readReceipts(stateDir, { from: t3Row });
+      expect(receipts.map((row) => row.id)).toEqual([report.delivered.id]);
 
       const indexedFile = path.join(
         stateDir,

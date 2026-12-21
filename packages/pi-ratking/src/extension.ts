@@ -1093,7 +1093,7 @@ const parameters = Type.Object({
   allowSecret: Type.Optional(
     Type.Boolean({
       description:
-        "Deliberately send a credential, sealed. Requires encrypt: true; the use is logged without the value, but your own local sent record still keeps the plaintext. Prefer a secret reference (its secret-store name, sc fetch).",
+        "Deliberately send a credential, sealed. Requires encrypt: true; the use is logged without the value, but your session transcript can retain the plaintext. Prefer a secret reference (its secret-store name, sc fetch).",
     })
   ),
   attachments: Type.Optional(

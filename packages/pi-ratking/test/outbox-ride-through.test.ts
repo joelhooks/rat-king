@@ -18,11 +18,18 @@ import {
 } from "@rat-king/ratking-client/ratking";
 import type { OutboxTimingValue } from "@rat-king/ratking-client/ratking";
 import {
+  readReceipts,
+  writeGaps,
+} from "@rat-king/ratking-client/receipt-ledger";
+import {
   Arbitrary,
   Clock,
   Effect,
+  Exit,
   FileSystem,
+  Metric,
   Option,
+  PlatformError,
   Predicate,
   Schedule,
   Schema,
@@ -397,6 +404,8 @@ it.live.prop(
         expect(new Set(ids).size).toBe(ids.length);
         expect(yield* parkedIds(state)).toEqual([]);
         expect(ids).toHaveLength(count);
+        const rows = yield* readReceipts(state, { from: ME });
+        expect(rows.map((row) => row.id)).toEqual(ids);
       }).pipe(withPeer, Effect.provide(harness(state, http)));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 25 }, timeout: 120_000 }
@@ -446,6 +455,140 @@ it.live.prop(
       }).pipe(withPeer, Effect.provide(harness(state, http)));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 8 }, timeout: 60_000 }
+);
+
+it.live.prop(
+  "a parked primary and its quiet copy produce distinct receipts only when replay confirms admission",
+  [Schema.Boolean],
+  ([encrypt]) =>
+    Effect.gen(function* copies() {
+      const fs = yield* FileSystem.FileSystem;
+      const state = yield* fs.makeTempDirectoryScoped();
+      const { http, wire } = flakyMailbox();
+
+      yield* Effect.gen(function* drive() {
+        const directory = yield* Directory;
+        const other = yield* identity("did:web:other.agents.example.invalid");
+        yield* directory.record("other", yield* document(other));
+        const client = yield* RatKing;
+        yield* client.run(facts(), () => Effect.void);
+        wire.mode = "down";
+
+        const queued = yield* client
+          .send("peer", "private", { cc: ["other"], encrypt })
+          .pipe(Effect.flip);
+
+        expect(queued._tag).toBe("Queued");
+        expect(yield* readReceipts(state, { from: ME })).toEqual([]);
+        wire.mode = "up";
+        yield* client.flush;
+        const rows = yield* readReceipts(state, { from: ME });
+        expect(rows.map((row) => row.to)).toEqual(["peer", "other"]);
+        expect(rows.map((row) => row.id)).toEqual(admittedIds(wire));
+        expect(yield* parkedIds(state)).toEqual([]);
+      }).pipe(withPeer, Effect.provide(harness(state, http)));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 4 }, timeout: 60_000 }
+);
+
+it.live.prop(
+  "restarting on either side of the receipt append recovers exactly one original-session row before retiring replay",
+  [Schema.Boolean],
+  ([afterSync]) =>
+    Effect.gen(function* restart() {
+      const fs = yield* FileSystem.FileSystem;
+      const state = yield* fs.makeTempDirectoryScoped();
+      const { http, wire } = flakyMailbox();
+      const secrets = new Map<string, string>();
+      const directory = `${state}/receipts`;
+
+      const crash: FileSystem.FileSystem = {
+        ...fs,
+        open: (file, options) =>
+          (afterSync ? file === directory : file.startsWith(`${directory}/`))
+            ? Effect.interrupt
+            : fs.open(file, options),
+      };
+
+      const result = yield* Effect.gen(function* beforeCrash() {
+        const client = yield* RatKing;
+        yield* client.run(facts(), () => Effect.void);
+        yield* sendId("private");
+      }).pipe(
+        withPeer,
+        Effect.provideService(OutboxTiming, { ...QUIET_TICKS, holdMs: 0 }),
+        Effect.provide(harness(state, http, [], { secrets }, crash)),
+        Effect.exit
+      );
+
+      expect(Exit.hasInterrupts(result)).toBe(true);
+      expect(wire.admitted).toHaveLength(1);
+      expect(yield* parkedIds(state)).toEqual(admittedIds(wire));
+      expect(yield* readReceipts(state, { from: ME })).toHaveLength(
+        afterSync ? 1 : 0
+      );
+
+      yield* Effect.gen(function* recover() {
+        const client = yield* RatKing;
+        yield* client.run(facts({ session: "recovery" }), () => Effect.void);
+        yield* client.flush;
+      }).pipe(Effect.provide(harness(state, http, [], { secrets })));
+
+      expect(yield* parkedIds(state)).toEqual([]);
+      expect(yield* readReceipts(state, { from: ME })).toEqual([
+        expect.objectContaining({
+          id: admittedIds(wire)[0],
+          senderSession: "outbox-test",
+          seq: 1,
+          to: "peer",
+        }),
+      ]);
+      const [file] = yield* fs.readDirectory(directory);
+      const raw = yield* fs.readFileString(`${directory}/${file}`);
+      expect(raw.trim().split("\n")).toHaveLength(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 6 }, timeout: 60_000 }
+);
+
+it.live.prop(
+  "ENOSPC at receipt creation counts one gap without rejecting or replaying an accepted send",
+  [Schema.Boolean],
+  ([encrypt]) =>
+    Effect.gen(function* fullDisk() {
+      const fs = yield* FileSystem.FileSystem;
+      const state = yield* fs.makeTempDirectoryScoped();
+      const { http, wire } = flakyMailbox();
+
+      const full = Schema.TaggedStruct("Unknown", {
+        cause: Schema.Struct({ code: Schema.String }),
+        method: Schema.String,
+        module: Schema.String,
+      }).make({
+        cause: { code: "ENOSPC" },
+        method: "open",
+        module: "FileSystem",
+      });
+
+      const disk: FileSystem.FileSystem = {
+        ...fs,
+        open: (file, options) =>
+          file.startsWith(`${state}/receipts/`)
+            ? Effect.fail(PlatformError.systemError(full))
+            : fs.open(file, options),
+      };
+
+      yield* Effect.gen(function* drive() {
+        const client = yield* RatKing;
+        yield* client.run(facts(), () => Effect.void);
+        const before = yield* Metric.value(writeGaps);
+        const sent = yield* sendId("private", { encrypt });
+        expect(sent.queued).toBe(false);
+        expect(admittedIds(wire)).toEqual([sent.id]);
+        expect((yield* Metric.value(writeGaps)).count).toBe(before.count + 1);
+        expect(yield* parkedIds(state)).toEqual([]);
+      }).pipe(withPeer, Effect.provide(harness(state, http, [], {}, disk)));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 4 }, timeout: 60_000 }
 );
 
 it.live(

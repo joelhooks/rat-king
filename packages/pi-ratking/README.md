@@ -79,6 +79,10 @@ Registration goes through one service, `Issuer.ensure(name, publicDocument) → 
 
 `{ "command": [...] }` is the command issuer. It writes the public document to a private temporary file, runs `<command> register --did <did> --document <file>` and records the name in the directory. Point it at a mailbox CLI built from this repository; bundles without `register` refuse. The operator key stays with that CLI. A later issuer can replace the layer without changing callers.
 
+## Sent mail
+
+Pi keeps acceptance metadata in the [shared receipt ledger](../ratking-client/README.md#acceptance-receipts). It does not save a plaintext sent-message history there. Encryption protects the envelope, not tool arguments or messages in session transcripts. Read local receipts with `ratking sent --as <sender> --to <recipient>`.
+
 ## Reader
 
 On `session_start` the extension claims its name, ensures its identity and runs `@rat-king/mailbox-client`'s leased consumer for its DID. Failures retry with exponential backoff capped at 30 seconds and show in `status`; they are never fatal. On `session_shutdown` the runtime is disposed, which releases the lease, so a successor Pi acquires it at once.
