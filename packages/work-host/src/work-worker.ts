@@ -30,9 +30,28 @@ export const workEnvironment = Config.option(
 export default class WorkWorker extends Worker<WorkWorker>()(
   "WorkWorker",
   Effect.gen(function* workWorkerProps() {
-    return {
+    const customDomain = yield* Config.option(
+      Config.String("WORK_CUSTOM_DOMAIN")
+    );
+
+    const zoneName = yield* Config.option(Config.String("WORK_ZONE_NAME"));
+
+    const base = {
       env: yield* workEnvironment,
       main: import.meta.url,
+    };
+
+    if (Option.isSome(customDomain) && Option.isSome(zoneName)) {
+      return {
+        ...base,
+        domain: { name: customDomain.value, zoneName: zoneName.value },
+        workersDev: { enabled: false, previewsEnabled: false },
+      };
+    }
+
+    return {
+      ...base,
+      workersDev: { enabled: true, previewsEnabled: false },
     };
   }),
   Effect.gen(function* hostWork() {
