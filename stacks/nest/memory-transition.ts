@@ -31,8 +31,8 @@ def ctl(*args):
 def show(unit):
     fields='LoadState,ActiveState,FragmentPath,InvocationID,DropInPaths,MemoryHigh,MemoryMax,ControlGroup,NeedDaemonReload'
     return dict(line.split('=',1) for line in ctl('show','--all','--property='+fields,unit).splitlines())
-def read(path):
-    require(path.resolve()==path and path.is_file() and path.stat().st_uid==uid and path.stat().st_nlink==1,'unsafe unit file')
+def read(path,links=1):
+    require(path.resolve()==path and path.is_file() and path.stat().st_uid==uid and path.stat().st_nlink==links,'unsafe unit file')
     return path.read_bytes()
 def render(raw,unit,high,maximum):
     section='Slice' if unit.endswith('.slice') else 'Service'
@@ -64,14 +64,14 @@ def replace(path,data):
     os.replace(f.name,path)
 def digest(data):
     return hashlib.sha256(data).hexdigest()
-def weed_sample(row):
+def usage(row,unit):
     group=row['ControlGroup']
-    require(group.startswith('/') and '..' not in group and group.endswith('/rat-king-seaweedfs.service'),'unexpected storage cgroup')
+    require(group.startswith('/') and '..' not in group and group.endswith('/'+unit),'unexpected service cgroup')
     base=Path('/sys/fs/cgroup')/group.lstrip('/')
     def metric(file,key):
         return int(dict(line.split() for line in (base/file).read_text().splitlines())[key])
     sample={'anon':metric('memory.stat','anon'),'oom_kill':metric('memory.events','oom_kill')}
-    require(sample['anon']<int(size(limits['seaweedfs']['memoryHigh']))*9//10,'storage anonymous memory near high mark')
+    require(sample['anon']*10<int(size(spec[unit][0]))*9,unit+' anonymous memory near high mark')
     return sample
 def transition():
     require(mode in ('preview','apply') and home==Path.home(),'unexpected target')
@@ -82,15 +82,27 @@ def transition():
         return locked()
     finally:
         os.close(lock)
+journal=runtime/'rat-king-memory-transition.json'
+def checkpoint(data):
+    with tempfile.NamedTemporaryFile(dir=runtime,delete=False) as f:
+        f.write(json.dumps(data).encode())
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name,journal)
 def locked():
+    saved=json.loads(read(journal)) if os.path.lexists(journal) else {}
+    pending=saved.get('state')=='partial'
     before={unit:show(unit) for unit in spec}
-    if not any('user.control/' in row.get('DropInPaths','') for row in before.values()):
+    live=any('user.control/' in row.get('DropInPaths','') for row in before.values())
+    if not pending and not live:
         if not all(row.get('LoadState')=='loaded' for row in before.values()):
             return {'state':'not-installed'}
         if any(not (units/unit).is_file() or read(units/unit)!=render(read(units/unit),unit,*spec[unit][:2]) for unit in spec):
             return {'state':'no-controls'}
     files={}
     remove={}
+    originals={}
+    active=live or pending
     proof={}
     for unit,(high,maximum,oldhigh,oldmax) in spec.items():
         row=before[unit]
@@ -105,50 +117,78 @@ def locked():
             expected['MemoryHigh']=oldhigh
         directory=controls/(unit+'.d')
         paths={Path(p) for p in row['DropInPaths'].split()}
-        require(paths==set(directory.glob('*.conf')) and not any((home/'.config/systemd/user.control'/(unit+'.d')).glob('*.conf')),'unexpected control paths')
-        for p in paths:
-            raw=read(p)
+        allowed={directory/('50-'+key+'.conf') for key in expected}
+        present=set(directory.glob('*.conf'))
+        require(present<=paths<=allowed and not any((home/'.config/systemd/user.control'/(unit+'.d')).glob('*.conf')),'unexpected control paths')
+        for p in allowed if active else ():
+            twin=Path(str(p)+'.before-memory')
+            copied=os.path.lexists(twin)
+            require(not copied or pending,'unexpected previous backup')
+            require(p in present or copied,'missing control and backup')
+            linked=copied and p in present
+            if linked:
+                require(twin.resolve()==twin and twin.samefile(p),'different control backup')
+            raw=read(p if p in present else twin,2 if linked else 1)
+            originals[str(p)]=digest(raw)
+            if pending:
+                require(saved['controls'].get(str(p))==digest(raw),'control bytes changed')
             lines=[line.strip() for line in raw.decode().splitlines() if line.strip() and not line.lstrip().startswith(('#',';'))]
             section='[Slice]' if unit.endswith('.slice') else '[Service]'
             require(len(lines)==2 and lines[0]==section,'unexpected control contents')
             key,_,value=lines[1].partition('=')
             require(key in expected and p.name=='50-'+key+'.conf' and value in (expected[key],size(expected[key])),'unexpected control assignment')
-            require(row[key]==size(expected.pop(key)),'unexpected effective control')
-            remove[p]=raw
-        require(not expected or (not paths and old==new),'incomplete runtime controls')
-        if paths:
+            wanted=expected[key] if p in paths else (high if key=='MemoryHigh' else maximum)
+            require(row[key]==size(wanted),'unexpected effective control')
+            if p in present:
+                remove[p]=(raw,linked)
+        if active:
             prior={'rat-king.slice':(None,'15G'),'rat-king-celld.service':('6G','7G'),'rat-king-seaweedfs.service':('8G','9G')}
             require(old in (new,render(old,unit,*prior[unit])),'unexpected previous limits')
     weed='rat-king-seaweedfs.service'
-    baseline=weed_sample(before[weed])
-    require(not remove or len(remove)==5,'partial control set')
+    celld='rat-king-celld.service'
+    baseline={unit:usage(before[unit],unit) for unit in (celld,weed)}
+    if pending:
+        require(all(proof[u]['invocation']==saved['units'][u]['invocation'] and proof[u]['after']==saved['units'][u]['after'] and files[units/u][0]==files[units/u][1] for u in spec),'interrupted transition drift')
+        require(all(baseline[u]['oom_kill']==saved['samples'][u]['oom_kill'] for u in baseline),'oom_kill since interruption')
+        baseline=saved['samples']
+        proof=saved['units']
     if mode=='preview':
         return {'state':'preview','units':proof,'fragments':{p.name:new.decode() for p,(_,new) in files.items()}}
-    if remove:
-        for path,raw in remove.items():
-            require(read(path)==raw and not os.path.lexists(str(path)+'.before-memory'),'control drift or previous backup')
+    if active:
+        require(len(originals)==5,'partial control set')
         for path,(old,new) in files.items():
             require(read(path)==old,'fragment drift')
             if old!=new:
                 replace(path,new)
-        for path,raw in remove.items():
-            require(read(path)==raw and not os.path.lexists(str(path)+'.before-memory'),'control drift or previous backup')
-        for path in remove:
-            os.link(path,str(path)+'.before-memory')
+        if not pending:
+            checkpoint({'state':'partial','controls':originals,'units':proof,'samples':baseline})
+        for path,(raw,linked) in remove.items():
+            require(read(path,2 if linked else 1)==raw,'control drift')
+            if not linked:
+                os.link(path,str(path)+'.before-memory')
             path.unlink()
-        ctl('daemon-reload')
+        if remove or live or any(row['NeedDaemonReload']!='no' for row in before.values()):
+            ctl('daemon-reload')
     for unit,(high,maximum,_,_) in spec.items():
         row=show(unit)
         require(row['InvocationID']==before[unit]['InvocationID'] and row['ActiveState']=='active','unit restarted')
         require(not row['DropInPaths'] and row['NeedDaemonReload']=='no' and row['MemoryHigh']==size(high) and row['MemoryMax']==size(maximum),'effective memory mismatch')
         proof[unit].update(high=row['MemoryHigh'],maximum=row['MemoryMax'])
-    sample=weed_sample(before[weed])
-    require(sample['oom_kill']==baseline['oom_kill'],'storage oom_kill changed')
-    return {'state':'applied' if remove else 'verified','units':proof,'storageBefore':baseline,'storageAfter':sample}
+    samples={unit:usage(before[unit],unit) for unit in (celld,weed)}
+    for unit in samples:
+        require(samples[unit]['oom_kill']==baseline[unit]['oom_kill'],unit+' oom_kill changed')
+    result={'state':'applied' if active else 'verified','units':proof,'storageBefore':baseline[weed],'storageAfter':samples[weed],'celldBefore':baseline[celld],'celldAfter':samples[celld],'resumed':pending}
+    if active:
+        checkpoint(result)
+    return result
 try:
     print(json.dumps({**transition(),'restarted':False,'followOn':'see FLEET_RELEASE_PLAN; a normal release may restart both services'}))
 except Exception as error:
-    print(json.dumps({'state':'refused','reason':str(error) if isinstance(error,RuntimeError) else type(error).__name__}))
+    try:
+        partial=journal.is_file() and json.loads(read(journal)).get('state')=='partial'
+    except (ValueError,OSError,RuntimeError):
+        partial=True
+    print(json.dumps({'state':'partial' if partial else 'refused','reason':str(error) if isinstance(error,RuntimeError) else type(error).__name__}))
     sys.exit(1)
 `;
 
@@ -170,6 +210,11 @@ export const transitionMemory = Effect.fn("Nest.transitionMemory")(
     home: string,
     events: string
   ) {
+    yield* recordMemory(events, {
+      reason: "Transition started; inspect guest journal before retry",
+      state: "partial",
+    });
+
     const result = yield* shell.exec([
       "/usr/bin/python3",
       "-c",
@@ -186,7 +231,11 @@ export const transitionMemory = Effect.fn("Nest.transitionMemory")(
     yield* recordMemory(events, receipt);
     yield* Effect.log("FLEET_MEMORY_TRANSITION", receipt);
 
-    if (result.code !== 0 || receipt.state === "refused") {
+    if (
+      result.code !== 0 ||
+      receipt.state === "refused" ||
+      receipt.state === "partial"
+    ) {
       return yield* refuse(
         "Fleet memory transition refused; inspect the transition receipt"
       );

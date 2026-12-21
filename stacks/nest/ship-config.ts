@@ -88,11 +88,15 @@ export const RestartEvent = Schema.Struct({
 const StorageSample = Schema.Struct({ anon: Schema.Int, oom_kill: Schema.Int });
 
 export const MemoryReceipt = Schema.Struct({
+  celldAfter: Schema.optionalKey(StorageSample),
+  celldBefore: Schema.optionalKey(StorageSample),
   expectedRestarts: Schema.optionalKey(
     Schema.Struct({ celld: Schema.Boolean, seaweedfs: Schema.Boolean })
   ),
   reason: Schema.optionalKey(Text),
+  resumed: Schema.optionalKey(Schema.Boolean),
   state: Schema.Literals([
+    "partial",
     "applied",
     "verified",
     "refused",

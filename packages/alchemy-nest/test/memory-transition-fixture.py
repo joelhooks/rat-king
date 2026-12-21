@@ -13,6 +13,10 @@ with tempfile.TemporaryDirectory() as temp:
     script=script.replace("Path('/sys/fs/cgroup')","home")
     group=home/'rat-king-seaweedfs.service'
     group.mkdir()
+    cells=home/'rat-king-celld.service'
+    cells.mkdir()
+    (cells/'memory.stat').write_text('anon 2000000000\n')
+    (cells/'memory.events').write_text('oom_kill 0\n')
     (group/'memory.stat').write_text('anon 2100000000\nfile 11400000000\n')
     (group/'memory.events').write_text('high 100\noom_kill 0\n')
     controls=home/'systemd/user.control'
@@ -30,17 +34,21 @@ with tempfile.TemporaryDirectory() as temp:
                 (folder/('50-'+key+'.conf')).write_text(f'# managed\n{section}\n{key}={live*gib}\n')
         original[name]=body
         (units/name).write_text(body)
+    stale={}
     def run(args,**kwargs):
         assert args[:2]==['systemctl','--user']
         if args[2]=='daemon-reload':
             (group/'memory.events').write_text('high 99999\noom_kill 0\n')
+            stale.clear()
             calls.append(args[2])
             return subprocess.CompletedProcess(args,0,'')
         assert args[2]=='show'
         name=args[-1]
+        if name in stale:
+            return stale[name]
         fragment=units/name
         paths=list((controls/(name+'.d')).glob('*.conf'))
-        row=dict(FragmentPath=str(fragment),MemoryHigh='infinity',ControlGroup='/rat-king-seaweedfs.service',ActiveState='active',DropInPaths=' '.join(map(str,paths)),InvocationID='a'*32,NeedDaemonReload='no',LoadState='loaded')
+        row=dict(FragmentPath=str(fragment),MemoryHigh='infinity',ControlGroup='/'+name,ActiveState='active',DropInPaths=' '.join(map(str,paths)),InvocationID='a'*32,NeedDaemonReload='no',LoadState='loaded')
         for path in [fragment,*paths]:
             for line in path.read_text().splitlines():
                 if line.startswith(('MemoryHigh=','MemoryMax=')):
@@ -54,7 +62,7 @@ with tempfile.TemporaryDirectory() as temp:
             except SystemExit as error:
                 assert fail and error.code==1
             receipt=json.loads(output.call_args.args[0])
-            assert (receipt['state']=='refused')==fail,receipt
+            assert (receipt['state'] in ('refused','partial'))==fail,receipt
             return receipt
     preview=invoke('preview')
     assert preview['state']=='preview'
@@ -67,16 +75,37 @@ with tempfile.TemporaryDirectory() as temp:
     invoke('apply',True)
     assert not calls
     (group/'memory.stat').write_text('anon 2100000000\nfile 11400000000\n')
-    assert invoke('apply')['state']=='applied'
+    (cells/'memory.stat').write_text('anon 15500000000\n')
+    assert 'anonymous' in invoke('apply',True)['reason']
+    (cells/'memory.stat').write_text('anon 2000000000\n')
+    assert not calls
+    stale.update({name:run(['systemctl','--user','show',name]) for name in original})
+    unlink=Path.unlink
+    def interrupt(path):
+        unlink(path)
+        raise InterruptedError()
+    with patch.object(Path,'unlink',interrupt):
+        assert invoke('apply',True)['state']=='partial'
+    assert json.loads((home/'rat-king-memory-transition.json').read_text())['state']=='partial'
+    twin,=controls.rglob('*.before-memory')
+    preserved=twin.read_bytes()
+    twin.write_bytes(preserved+b'# drift\n')
+    assert invoke('apply',True)['state']=='partial'
+    twin.write_bytes(preserved)
+    assert not calls
+    result=invoke('apply')
+    assert result['state']=='applied' and result['resumed']
+    assert result['celldAfter']==result['celldBefore']
     assert invoke('apply')['state']=='verified'
-    samples=iter(['oom_kill 0\n','oom_kill 1\n'])
     original_read=Path.read_text
     def read(path):
-        if path==group/'memory.events':
+        if path==subject/'memory.events':
             return next(samples)
         return original_read(path)
-    with patch.object(Path,'read_text',read):
-        assert invoke('apply',True)['reason']=='storage oom_kill changed'
+    for subject in [group,cells]:
+        samples=iter(['oom_kill 0\n','oom_kill 1\n'])
+        with patch.object(Path,'read_text',read):
+            assert invoke('apply',True)['reason']==subject.name+' oom_kill changed'
     assert calls==['daemon-reload']
     assert len(list(controls.rglob('*.before-memory')))==5
     for name in original:
