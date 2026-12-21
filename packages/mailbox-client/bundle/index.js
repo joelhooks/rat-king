@@ -1515,22 +1515,65 @@ var signatureDomain = new TextEncoder().encode(
   "sh.mschf.ratking.signature.v1\0"
 );
 var aadDomain = new TextEncoder().encode("sh.mschf.ratking.aad.v1\0");
-var equalBytes = (left, right) => left.length === right.length && left.every((byte, index) => byte === right[index]);
+var equalBytes = (left, right) => {
+  if (left.length !== right.length) {
+    return false;
+  }
+  let offset = 0;
+  if (left.length >= 16) {
+    const a = new DataView(left.buffer, left.byteOffset, left.byteLength);
+    const b = new DataView(right.buffer, right.byteOffset, right.byteLength);
+    for (; offset + 4 <= left.length; offset += 4) {
+      if (a.getUint32(offset) !== b.getUint32(offset)) {
+        return false;
+      }
+    }
+  }
+  for (; offset < left.length; offset += 1) {
+    if (left[offset] !== right[offset]) {
+      return false;
+    }
+  }
+  return true;
+};
+var parseData = Schema5.decodeUnknownEffect(Schema5.toType(Data));
 var canonical = (value) => encode3(value);
+var empty2 = new Uint8Array(0);
+var single = new Uint8Array(1);
+var canonicalWithByteField = (bytes2, value, key, field) => {
+  const short = canonical({ ...value, [key]: empty2 });
+  const probe = canonical({ ...value, [key]: single });
+  const start = short.findIndex((byte, index) => byte !== probe[index]);
+  const header = canonical(field.length);
+  header[0] = (header[0] ?? 0) + 64;
+  const body = start + header.length;
+  const end = body + field.length;
+  return start !== -1 && short[start] === 64 && probe[start] === 65 && bytes2.length === short.length - 1 + header.length + field.length && equalBytes(bytes2.subarray(0, start), short.subarray(0, start)) && equalBytes(bytes2.subarray(start, body), header) && equalBytes(bytes2.subarray(body, end), field) && equalBytes(bytes2.subarray(end), short.subarray(start + 1));
+};
+var isMap = (value) => value !== null && !(value instanceof Uint8Array) && Schema5.is(Schema5.ObjectKeyword)(value) && !Array.isArray(value) && !Schema5.is(Cid)(value);
+var isCanonical = (bytes2, value) => {
+  if (bytes2.length >= 32768 && isMap(value)) {
+    for (const key of ["canonicalSigningBytes", "body"]) {
+      const field = value[key];
+      if (field instanceof Uint8Array && field.length > bytes2.length / 2) {
+        return canonicalWithByteField(bytes2, value, key, field);
+      }
+    }
+  }
+  return equalBytes(bytes2, canonical(value));
+};
 var canonicalDecode = Effect2.fn("Envelope.canonicalDecode")(
   function* canonicalDecode2(bytes2) {
     const value = yield* Effect2.try({
       catch: () => new EnvelopeFailure({ reason: "Invalid CBOR" }),
       try: () => decode5(bytes2)
     });
-    const parsed = yield* Schema5.decodeUnknownEffect(
-      Schema5.toType(Data)
-    )(value).pipe(
+    const parsed = yield* parseData(value).pipe(
       Effect2.mapError(
         () => new EnvelopeFailure({ reason: "Invalid data model" })
       )
     );
-    if (!equalBytes(bytes2, canonical(parsed))) {
+    if (!isCanonical(bytes2, parsed)) {
       return yield* Effect2.fail(
         new EnvelopeFailure({ reason: "Noncanonical CBOR" })
       );
@@ -1697,15 +1740,19 @@ var CompatibleP256Kem = class extends DhkemP256HkdfSha256 {
 // packages/envelope/src/signed.ts
 import * as Effect5 from "effect/Effect";
 import * as Schema6 from "effect/Schema";
+var parseSigned = Schema6.decodeUnknownEffect(
+  Schema6.toType(SignedMessage)
+);
+var parsePayload = Schema6.decodeUnknownEffect(
+  Schema6.toType(SigningPayload)
+);
 var decodeSigned = Effect5.fn("Envelope.decodeSigned")(function* decodeSigned2(signedBytes) {
   const value = yield* canonicalDecode(signedBytes).pipe(
     Effect5.mapError(
       () => new EnvelopeFailure({ reason: "Missing application signature" })
     )
   );
-  const signed = yield* Schema6.decodeUnknownEffect(
-    Schema6.toType(SignedMessage)
-  )(value).pipe(
+  const signed = yield* parseSigned(value).pipe(
     Effect5.mapError(
       () => new EnvelopeFailure({
         reason: Schema6.is(Schema6.Record(Schema6.String, Schema6.Unknown))(value) && Object.hasOwn(value, "appSignature") ? "Invalid application signature" : "Missing application signature"
@@ -1718,9 +1765,9 @@ var decodeSigned = Effect5.fn("Envelope.decodeSigned")(function* decodeSigned2(s
       new EnvelopeFailure({ reason: "Wrong signature domain" })
     );
   }
-  const payload = yield* Schema6.decodeUnknownEffect(
-    Schema6.toType(SigningPayload)
-  )(yield* canonicalDecode(bytes2.subarray(signatureDomain.length)));
+  const payload = yield* parsePayload(
+    yield* canonicalDecode(bytes2.subarray(signatureDomain.length))
+  );
   return { bytes: bytes2, payload, signed };
 });
 var verifySigned = Effect5.fn("Envelope.verifySigned")(
@@ -3815,7 +3862,7 @@ var lifetime = Effect16.fn("Trust.lifetime")(function* checkLifetime(createdAt, 
   return expires;
 });
 var verifyIssued = Effect16.fn("Trust.verifyIssued")(
-  function* verifyIssuedRecord(record, issuer, signingKeyId, signed) {
+  function* verifyIssuedRecord(record, issuer, signingKeyId, signed, purpose) {
     if (!signingKeyId.startsWith(`${issuer}#`)) {
       return yield* new TrustFailure({
         reason: "Signing key does not belong to issuer"
@@ -3827,7 +3874,8 @@ var verifyIssued = Effect16.fn("Trust.verifyIssued")(
     if (!(yield* crypto2.verify(
       allowed.key,
       signingBytes2(record, signingKeyId),
-      signed
+      signed,
+      purpose
     ))) {
       return yield* new TrustFailure({ reason: "Invalid record signature" });
     }
@@ -3877,7 +3925,8 @@ var verifyInvite = Effect16.fn("Trust.verifyInvite")(
         revoked.record,
         revoked.record.issuer,
         revoked.keyId,
-        revoked.signature
+        revoked.signature,
+        "revocation"
       );
       if (revoked.record.issuer !== record.issuer || (yield* epoch(revoked.record.createdAt)) > now) {
         return yield* new TrustFailure({
@@ -4181,6 +4230,27 @@ var verifyRequest = Effect17.fn("Passes.verifyRequest")(
 import { Effect as Effect18, Layer as Layer2 } from "effect";
 import * as Base64Url2 from "effect/encoding/Base64Url";
 var cryptoFailure = () => new TrustFailure({ reason: "Cryptographic operation failed" });
+var importedKeys = /* @__PURE__ */ new Map();
+var verifiedRevocations = /* @__PURE__ */ new Map();
+var remember = (cache2, capacity, id, value) => {
+  if (cache2.size >= capacity) {
+    const first = cache2.keys().next();
+    if (first.done !== true) {
+      cache2.delete(first.value);
+    }
+  }
+  cache2.set(id, value);
+};
+var importKey = (key) => Effect18.tryPromise({
+  catch: cryptoFailure,
+  try: () => crypto.subtle.importKey(
+    "jwk",
+    { crv: key.crv, kty: key.kty, x: key.x, y: key.y },
+    { name: "ECDSA", namedCurve: "P-256" },
+    false,
+    ["verify"]
+  )
+});
 var signatures = Layer2.succeed(
   Signatures,
   Signatures.of({
@@ -4194,29 +4264,36 @@ var signatures = Layer2.succeed(
         (byte) => byte.toString(16).padStart(2, "0")
       ).join("");
     }),
-    verify: Effect18.fn("Signatures.verify")(function* verifyBytes(key, bytes2, signature3) {
+    verify: Effect18.fn("Signatures.verify")(function* verifyBytes(key, bytes2, signature3, purpose) {
+      const { crv, kty, x, y } = key;
+      const keyId2 = JSON.stringify([crv, kty, x, y]);
+      const entry2 = purpose === "revocation" && bytes2.length <= 2048 && signature3.length === 86 ? JSON.stringify([keyId2, signature3]) : void 0;
+      const prior = entry2 === void 0 ? void 0 : verifiedRevocations.get(entry2);
+      if (prior !== void 0 && prior.length === bytes2.length && prior.every((byte, index) => bytes2[index] === byte)) {
+        return true;
+      }
       const decoded = yield* Effect18.fromResult(
         Base64Url2.decode(signature3)
       ).pipe(Effect18.mapError(cryptoFailure));
-      const imported = yield* Effect18.tryPromise({
-        catch: cryptoFailure,
-        try: () => crypto.subtle.importKey(
-          "jwk",
-          { crv: key.crv, kty: key.kty, x: key.x, y: key.y },
-          { name: "ECDSA", namedCurve: "P-256" },
-          false,
-          ["verify"]
-        )
-      });
-      return yield* Effect18.tryPromise({
+      const cached = importedKeys.get(keyId2);
+      const imported = cached ?? (yield* importKey({ crv, kty, x, y }));
+      if (cached === void 0) {
+        remember(importedKeys, 64, keyId2, imported);
+      }
+      const message = Uint8Array.from(bytes2);
+      const valid = yield* Effect18.tryPromise({
         catch: cryptoFailure,
         try: () => crypto.subtle.verify(
           { hash: "SHA-256", name: "ECDSA" },
           imported,
           Uint8Array.from(decoded),
-          Uint8Array.from(bytes2)
+          message
         )
       });
+      if (valid && entry2 !== void 0) {
+        remember(verifiedRevocations, 512, entry2, message);
+      }
+      return valid;
     })
   })
 );
@@ -5689,7 +5766,7 @@ import { createMachine, initialTransition, transition } from "xstate";
 var HANDOFF_HISTORY_CAPACITY = 2048;
 var handoffHistory = () => {
   const keys = /* @__PURE__ */ new Set();
-  const remember = (key) => {
+  const remember2 = (key) => {
     keys.delete(key);
     keys.add(key);
     if (keys.size > HANDOFF_HISTORY_CAPACITY) {
@@ -5700,13 +5777,13 @@ var handoffHistory = () => {
     }
   };
   return {
-    add: remember,
+    add: remember2,
     delete: (key) => keys.delete(key),
     has: (key) => {
       if (!keys.has(key)) {
         return false;
       }
-      remember(key);
+      remember2(key);
       return true;
     },
     size: () => keys.size

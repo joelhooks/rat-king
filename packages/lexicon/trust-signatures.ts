@@ -10,7 +10,8 @@ export class Signatures extends Context.Service<
     readonly verify: (
       key: PublicKeyValue,
       bytes: Uint8Array,
-      signature: string
+      signature: string,
+      purpose?: "revocation"
     ) => Effect.Effect<boolean, TrustFailure>;
     readonly digest: (bytes: Uint8Array) => Effect.Effect<string, TrustFailure>;
   }
