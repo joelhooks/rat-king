@@ -1,5 +1,7 @@
 import { Config, Data, Effect, FileSystem, Schema } from "effect";
 
+import type { Interface } from "../../packages/alchemy-nest/src/host-shell.ts";
+import { must } from "../../packages/alchemy-nest/src/host-shell.ts";
 import type { Node } from "../../packages/alchemy-nest/src/inventory-schema.ts";
 import { fleetMemoryLimits } from "./stop-memory.ts";
 
@@ -54,6 +56,10 @@ export const celldMemoryLimits = (node: Node): CelldMemoryLimits => {
 
   const max = memoryBytes(node.celldMemoryMax);
 
+  if (max === memoryBytes(fleetMemoryLimits.celld.memoryMax)) {
+    return fleetMemoryLimits.celld;
+  }
+
   return {
     memoryHigh: max === null || max <= gib ? undefined : memoryLimit(max - gib),
     memoryMax: node.celldMemoryMax,
@@ -64,19 +70,69 @@ export class FleetMemoryBudgetRefused extends Data.TaggedError(
   "FleetMemoryBudgetRefused"
 )<{ readonly message: string }> {}
 
-const checkFleetMemory = (slice: string, celld: CelldMemoryLimits) => {
-  const storage = fleetMemoryLimits.seaweedfs.memoryHigh;
-  const available = memoryBytes(slice);
-  const node = memoryBytes(celld.memoryMax);
-  const store = memoryBytes(storage);
+const guestCapacityScript = String.raw`
+import pathlib
+total=next(line for line in pathlib.Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemTotal:'))
+_,amount,unit=total.split()
+if unit!='kB':
+    raise ValueError('Unexpected MemTotal unit')
+print(int(amount)*1024)
+`;
 
-  if (celld.memoryHigh === undefined) {
+export const guestCapacity = (shell: Pick<Interface, "exec">) =>
+  must(shell, ["python3", "-c", guestCapacityScript]);
+
+export const checkGuestCapacity = (slice: string, reading: string) => {
+  const cap = memoryBytes(slice);
+  const declared = fleetMemoryLimits.guestMiB * 1024 ** 2;
+
+  if (
+    reading.trim() !== String(declared) ||
+    cap === null ||
+    cap + 4 * gib > declared
+  ) {
     return Effect.fail(
       new FleetMemoryBudgetRefused({
-        message: `FleetMemoryBudgetRefused: inventory celldMemoryMax=${celld.memoryMax} leaves no room for celld MemoryHigh 1G below it. Raise or remove the inventory celldMemoryMax before shipping.`,
+        message: `FleetMemoryBudgetRefused: require lxcfs MemTotal of ${fleetMemoryLimits.guestMiB} MiB and 4 GiB outside the slice; slice=${slice}. Check the target guest before shipping.`,
       })
     );
   }
+
+  return Effect.void;
+};
+
+export const verifyFleetGuest = Effect.fn("Nest.verifyFleetGuest")(
+  function* verifyFleetGuest(
+    shell: Pick<Interface, "exec">,
+    read: typeof guestCapacity = guestCapacity
+  ) {
+    const slice = yield* Config.String("RAT_KING_SLICE_MEMORY_MAX").pipe(
+      Config.withDefault(fleetMemoryLimits.slice)
+    );
+
+    const reading = yield* read(shell);
+
+    yield* checkGuestCapacity(slice, reading);
+  }
+);
+
+const checkFleetMemory = (slice: string, celld: CelldMemoryLimits) => {
+  const storage = fleetMemoryLimits.seaweedfs.memoryHigh;
+  const available = memoryBytes(slice);
+
+  if (
+    memoryBytes(celld.memoryMax) !==
+    memoryBytes(fleetMemoryLimits.celld.memoryMax)
+  ) {
+    return Effect.fail(
+      new FleetMemoryBudgetRefused({
+        message: `FleetMemoryBudgetRefused: inventory celldMemoryMax=${celld.memoryMax} does not match the declared fleet pair. Remove the override before shipping.`,
+      })
+    );
+  }
+
+  const node = memoryBytes(celld.memoryMax);
+  const store = memoryBytes(storage);
 
   if (
     available === null ||
