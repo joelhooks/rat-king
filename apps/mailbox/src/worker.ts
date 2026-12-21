@@ -337,7 +337,32 @@ export class Mailbox extends DurableObject<Bindings> {
           ),
       }
     );
+
+    if (recipient !== trafficDid && this.hasPendingOutbox()) {
+      void ctx.blockConcurrencyWhile(() =>
+        Effect.runPromise(
+          Effect.gen(function* recoverOutboxAlarm() {
+            const alarm = yield* Effect.promise(() => ctx.storage.getAlarm());
+
+            if (alarm === null) {
+              const now = yield* Clock.currentTimeMillis;
+              yield* Effect.promise(() => ctx.storage.setAlarm(now + 1000));
+            }
+          })
+        )
+      );
+    }
   }
+
+  private hasPendingOutbox() {
+    return (
+      [...this.sql.exec("SELECT 1 FROM traffic_outbox LIMIT 1")].length > 0 ||
+      this.hasPendingDelegations() ||
+      (this.env.ISSUER !== undefined &&
+        [...this.sql.exec("SELECT 1 FROM name_outbox LIMIT 1")].length > 0)
+    );
+  }
+
   recordTraffic(json: string) {
     const entries = Schema.decodeUnknownSync(
       Schema.fromJsonString(
@@ -1413,12 +1438,7 @@ export class Mailbox extends DurableObject<Bindings> {
       }
     }
 
-    if (
-      pendingTraffic(this.sql).length > 0 ||
-      this.hasPendingDelegations() ||
-      (this.env.ISSUER !== undefined &&
-        pendingNameState(this.sql) !== undefined)
-    ) {
+    if (this.hasPendingOutbox()) {
       deadline = Math.min(
         deadline,
         Effect.runSync(Clock.currentTimeMillis) + 1000
