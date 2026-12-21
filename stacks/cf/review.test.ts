@@ -2,7 +2,7 @@ import { NodeServices } from "@effect/platform-node";
 import { expect, it } from "@effect/vitest";
 import { Effect, FileSystem, Schema } from "effect";
 
-import { reviewPlan, planDigest } from "./review.ts";
+import { generation, reviewPlan, planDigest } from "./review.ts";
 
 it.live.prop(
   "only the approved, non-destructive replica plan applies, once",
@@ -22,7 +22,12 @@ it.live.prop(
         resourceType: "Cloudflare.Worker",
       } as const;
 
-      const summary = { actions: [], resources: [row] };
+      const summary = {
+        actions: [],
+        generations: [generation(id, { status: "created" })],
+        resources: [row],
+      };
+
       const context = "standby";
       let applied = 0;
 
@@ -49,12 +54,29 @@ it.live.prop(
           reviewPlan(file, summary, "rehearsal", approved)
         )
       ).toBe(true);
+      expect(
+        yield* Effect.isFailure(
+          reviewPlan(
+            file,
+            {
+              ...summary,
+              generations: [generation(id, { status: "updated" })],
+            },
+            context,
+            approved
+          )
+        )
+      ).toBe(true);
       yield* fs.writeFileString(file, "changed");
+      const chained = { old: { status: "created" }, status: "created" };
       expect(
         yield* Effect.isFailure(reviewPlan(file, summary, context, approved))
       ).toBe(true);
 
       for (const unsafe of [
+        ...[{ status: "replacing" }, { status: "replaced" }, chained].map(
+          (state) => ({ ...summary, generations: [generation(id, state)] })
+        ),
         { ...summary, resources: [{ ...row, action: "replace" }] },
         { ...summary, resources: [{ ...row, action: "delete" }] },
         {

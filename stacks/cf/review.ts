@@ -3,9 +3,29 @@ import { Effect, FileSystem } from "effect";
 
 import { refuse, textDigest } from "../../packages/alchemy-nest/src/files.ts";
 
-type Summary = ReturnType<typeof Plan.describePlan>;
+export const generation = (
+  fqn: string,
+  state: { readonly status: string } | undefined
+) => ({
+  fqn,
+  hasOld: state !== undefined && "old" in state,
+  status: state?.status,
+});
+
+type Summary = ReturnType<typeof Plan.describePlan> & {
+  readonly generations: readonly ReturnType<typeof generation>[];
+};
 
 export const safePlan = (summary: Summary) => {
+  if (
+    summary.generations.some(
+      ({ status, hasOld }) =>
+        hasOld || status === "replacing" || status === "replaced"
+    )
+  ) {
+    return false;
+  }
+
   const actions = [
     ...summary.actions.map((row) => row.action),
     ...summary.resources.flatMap((row) => [

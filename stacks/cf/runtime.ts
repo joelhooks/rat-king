@@ -15,7 +15,7 @@ import { FetchHttpClient } from "effect/http";
 
 import { refuse } from "../../packages/alchemy-nest/src/files.ts";
 import { workerName } from "./projection.ts";
-import { reviewPlan, safePlan } from "./review.ts";
+import { generation, reviewPlan, safePlan } from "./review.ts";
 import { mailboxStack } from "./stack.ts";
 import { teardownProbe } from "./teardown.ts";
 
@@ -165,7 +165,13 @@ export const run = (
             ? Plan.destroy(stack)
             : Plan.make(stack);
 
-          const summary = Plan.describePlan(plan);
+          const summary = {
+            ...Plan.describePlan(plan),
+            generations: Object.entries(plan.resources).map(([fqn, node]) =>
+              generation(fqn, node.state)
+            ),
+          };
+
           yield* Effect.log(JSON.stringify(summary));
 
           if (action === "destroy-plan") {
