@@ -64,6 +64,17 @@ export const runFeed = (
       return yield* refuse("Feed requires isolated faux cells and approval");
     }
 
+    const reseed = process.argv[2] === "reseed";
+
+    const approved =
+      (yield* Config.String("REPLICA_DISCARD_APPROVED").pipe(
+        Config.withDefault("false")
+      )) === "true";
+
+    if (reseed && !approved) {
+      return yield* refuse("Discard approval required");
+    }
+
     const root = yield* externalFile(yield* Config.String("REPLICA_SCRATCH"));
 
     const command = (args: string[]) =>
@@ -144,10 +155,14 @@ export const runFeed = (
         previous,
         watermark,
         sampled,
-        reseed = false,
+        reseed: replacement = false,
       } = yield* Schema.decodeEffect(Journal)(
         yield* fs.readFileString(journal)
       );
+
+      if (replacement && !approved) {
+        return yield* refuse("Outbox requires discard approval");
+      }
 
       if (
         (old !== previous && old !== watermark) ||
@@ -165,7 +180,8 @@ export const runFeed = (
 
       const { body, head } = yield* Effect.try({
         catch: () => refuse("Invalid cell export"),
-        try: () => exportCell(cell, watermark, file, reseed ? undefined : base),
+        try: () =>
+          exportCell(cell, watermark, file, replacement ? undefined : base),
       });
 
       const cold = cell.binding === "MAILBOX" && previous === null;
@@ -174,7 +190,7 @@ export const runFeed = (
         ? `cold/${cell.name}`
         : pendingKey({
             ...cell,
-            previous: reseed ? null : previous,
+            previous: replacement ? null : previous,
             watermark,
           });
 
@@ -231,8 +247,6 @@ export const runFeed = (
 
       yield* publish(cell, remote);
     }
-
-    const reseed = process.argv[2] === "reseed";
 
     const relay = (cell: Entry, sampled: number, cuts?: readonly Cut[]) =>
       Effect.scoped(

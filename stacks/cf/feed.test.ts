@@ -120,7 +120,8 @@ it.live.prop(
           mode: string,
           steps: number[],
           interrupt = "",
-          mailbox = ""
+          mailbox = "",
+          discard = false
         ) =>
           spawner.exitCode(
             ChildProcess.make(
@@ -132,6 +133,7 @@ it.live.prop(
                   INTERRUPT: interrupt,
                   MAILBOX: mailbox,
                   PATH: `${dir}:${process.env.PATH}`,
+                  REPLICA_DISCARD_APPROVED: String(discard),
                   REPLICA_FEED_APPROVED: "true",
                   REPLICA_INVENTORY: inventory,
                   REPLICA_SCRATCH: root,
@@ -191,8 +193,12 @@ it.live.prop(
           expect(yield* run("seed", [], "", mailbox.name)).toBe(0);
           const cold = path.join(target, "cold", mailbox.name);
           const baseline = yield* fs.readFileString(cold);
-          expect(yield* run("reseed", [], "pointer", mailbox.name)).toBe(77);
-          expect(yield* run("seed", [], "", mailbox.name)).toBe(0);
+          expect(yield* run("reseed", [], "pointer", mailbox.name)).toBe(1);
+          expect(yield* run("reseed", [], "pointer", mailbox.name, true)).toBe(
+            77
+          );
+          expect(yield* run("seed", [], "", mailbox.name)).toBe(1);
+          expect(yield* run("seed", [], "", mailbox.name, true)).toBe(0);
 
           const key = pendingKey({
             ...mailbox,
