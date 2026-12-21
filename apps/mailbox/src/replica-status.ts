@@ -1,4 +1,4 @@
-import { Clock, Effect, flow, Schema } from "effect";
+import { Clock, Effect, flow, Option, Schema } from "effect";
 import { constant } from "effect/Function";
 
 import type { Queue } from "./replica-queue.ts";
@@ -100,26 +100,49 @@ export const inspectReplica = Effect.fn("Replica.inspect")(function* inspect(
     constant(bucket.list({ limit: 16, prefix: "inspect/" }))
   );
 
+  const discard = Effect.fn("Replica.discardInspection")(function* discard(
+    key: string
+  ) {
+    yield* Effect.logWarning("REPLICA_INVALID_INSPECTION");
+    yield* Effect.promise(constant(bucket.delete(key)));
+  });
+
   for (const { key } of page.objects) {
+    if (!key.startsWith("inspect/")) {
+      continue;
+    }
+
     if (!/^inspect\/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u.test(key)) {
+      yield* discard(key);
       continue;
     }
 
     const item = yield* Effect.promise(constant(bucket.get(key)));
 
-    if (item === null || item.size > 1024) {
+    if (item === null) {
       continue;
     }
 
-    const request = yield* Schema.decodeEffect(RequestBody)(
-      yield* Effect.promise(item.text.bind(item))
-    );
+    const decoded =
+      item.size > 1024
+        ? Option.none()
+        : Schema.decodeOption(RequestBody)(
+            yield* Effect.promise(item.text.bind(item))
+          );
+
+    if (Option.isNone(decoded)) {
+      yield* discard(key);
+      continue;
+    }
+
+    const request = decoded.value;
 
     if (
       !fauxCell(request) &&
       !(request.binding === "MAILBOX" && request.name === trafficDid)
     ) {
-      return yield* Effect.fail("Expected faux cell");
+      yield* discard(key);
+      continue;
     }
 
     const status = yield* Effect.promise(

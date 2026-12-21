@@ -163,6 +163,9 @@ it.live.prop(
             ...cell,
             challenge: true,
           }),
+          "inspect/11234567-89ab-cdef-0123-456789abcdef": "{",
+          "inspect/21234567-89ab-cdef-0123-456789abcdef": "x".repeat(1025),
+          "inspect/bad": "bad",
         };
 
         const result = yield* Effect.promise(
@@ -177,6 +180,7 @@ it.live.prop(
         );
 
         expect(result.status).toBe(200);
+        expect(result.headers.get("X-Remaining")).toBe("0");
 
         return yield* Effect.promise(result.json.bind(result));
       });

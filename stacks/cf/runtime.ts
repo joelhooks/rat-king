@@ -4,7 +4,7 @@ import { AlchemyContextLive } from "alchemy/AlchemyContext";
 import { provideFreshArtifactStore } from "alchemy/Artifacts";
 import { AuthProviders } from "alchemy/Auth/AuthProvider";
 import { AuthProvidersLive } from "alchemy/Auth/Registry";
-import { deploy } from "alchemy/Deploy";
+import { applyAndRender, deploy } from "alchemy/Deploy";
 import { destroy } from "alchemy/Destroy";
 import { evalStack } from "alchemy/EvalStack";
 import { layerNonInteractive } from "alchemy/Interaction";
@@ -15,6 +15,7 @@ import { FetchHttpClient } from "effect/http";
 
 import { refuse } from "../../packages/alchemy-nest/src/files.ts";
 import { workerName } from "./projection.ts";
+import { reviewPlan, safePlan } from "./review.ts";
 import { mailboxStack } from "./stack.ts";
 import { teardownProbe } from "./teardown.ts";
 
@@ -124,7 +125,7 @@ export const run = (
       return yield* Effect.void;
     }
 
-    if (action === "deploy") {
+    if (action === "deploy" && target === "preview") {
       yield* deploy({ stack: definition, stage });
       yield* Effect.log(`${target.toUpperCase()}_DEPLOYED`);
 
@@ -138,52 +139,76 @@ export const run = (
       return yield* Effect.void;
     }
 
-    const plan = yield* evalStack(
+    return yield* evalStack(
       definition,
       (stack) =>
         Effect.gen(function* previewPlan() {
-          yield* Effect.log(
-            JSON.stringify({
-              graph: Object.values(stack.resources).map((resource) => ({
-                crons:
-                  resource.Type === "Cloudflare.Worker"
-                    ? Schema.decodeUnknownSync(
-                        Schema.Struct({
-                          crons: Schema.optional(Schema.Array(Schema.String)),
-                        })
-                      )(resource.Props).crons
-                    : undefined,
-                id: resource.LogicalId,
-                type: resource.Type,
-              })),
-              stage: stack.stage,
-            })
-          );
+          const graph = JSON.stringify({
+            graph: Object.values(stack.resources).map((resource) => ({
+              crons:
+                resource.Type === "Cloudflare.Worker"
+                  ? Schema.decodeUnknownSync(
+                      Schema.Struct({
+                        crons: Schema.optional(Schema.Array(Schema.String)),
+                      })
+                    )(resource.Props).crons
+                  : undefined,
+              id: resource.LogicalId,
+              type: resource.Type,
+            })),
+            stage: stack.stage,
+          });
 
-          return yield* action === "destroy-plan"
+          yield* Effect.log(graph);
+
+          const plan = yield* action === "destroy-plan"
             ? Plan.destroy(stack)
             : Plan.make(stack);
+
+          const summary = Plan.describePlan(plan);
+          yield* Effect.log(JSON.stringify(summary));
+
+          if (action === "destroy-plan") {
+            return yield* Effect.void;
+          }
+
+          if (target === "preview" || offline) {
+            return yield* safePlan(summary)
+              ? Effect.void
+              : refuse("POC plan refuses delete or replace");
+          }
+
+          const context = JSON.stringify({
+            account: yield* Config.String("CLOUDFLARE_ACCOUNT_ID"),
+            commit: yield* Config.String("RAT_KING_COMMIT"),
+            fixture: Redacted.value(
+              yield* Config.Redacted("RAT_KING_REPLICA_FIXTURE")
+            ),
+            graph,
+            target,
+            version: yield* Config.String("RAT_KING_VERSION"),
+          });
+
+          yield* reviewPlan(
+            "replica-plan.sha256",
+            summary,
+            context,
+            action === "deploy"
+              ? {
+                  apply: () => applyAndRender(plan),
+                  expected: yield* Config.String("RAT_KING_CF_REVIEWED_PLAN"),
+                }
+              : undefined
+          );
+
+          if (action === "deploy") {
+            yield* Effect.log(`${target.toUpperCase()}_DEPLOYED`);
+          }
+
+          return yield* Effect.void;
         }),
       { stage }
     );
-
-    const summary = Plan.describePlan(plan);
-
-    yield* Effect.log(JSON.stringify(summary));
-
-    const actions = summary.resources.flatMap((resource) => [
-      resource.action,
-      ...resource.bindings.map((binding) => binding.action),
-    ]);
-
-    if (
-      action === "plan" &&
-      actions.some((entry) => entry === "delete" || entry === "replace")
-    ) {
-      return yield* refuse("POC plan refuses delete or replace");
-    }
-
-    return yield* Effect.void;
   }).pipe(
     provideFreshArtifactStore,
     Effect.provide(

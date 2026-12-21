@@ -152,7 +152,9 @@ export default {
         if (new URL(request.url).pathname === "/inspect") {
           yield* inspectReplica(bindings);
 
-          return new Response(reports[0]);
+          return new Response(reports[0], {
+            headers: { "X-Remaining": String(pending.size) },
+          });
         }
 
         if (new URL(request.url).pathname === "/cron") {

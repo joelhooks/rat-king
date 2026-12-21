@@ -68,10 +68,10 @@ export RAT_KING_CF_OFFLINE_PLAN=false RAT_KING_CF_PLAN_APPROVED=true
 node stacks/cf/cli.ts plan standby
 ```
 
-Require stage `replica`, just `snapshots` and `mailbox`, only creates on first deploy, no replacement or deletion. Stop if the bucket or Worker is already owned elsewhere. On subsequent plans require only the expected Worker change. Only after inspecting the plan:
+Record `REPLICA_PLAN_DIGEST` from the successful live plan. Deployment requires that exact digest, not a fresh read of the latest file. It checks the saved digest and the re-evaluated plan inside the stack before applying that same plan once. Any mismatch or missing receipt requires a new plan and inspection. The digest covers the action summary, graph, target, account, fixture, commit and version, not all provider state. Require stage `replica`, just `snapshots` and `mailbox`, only creates on first deploy, no replacement or deletion. Stop if the bucket or Worker is already owned elsewhere. On subsequent plans require only the expected Worker change. Only after inspecting the plan:
 
 ```sh
-RAT_KING_CF_DEPLOY_APPROVED=true node stacks/cf/cli.ts deploy standby
+RAT_KING_CF_REVIEWED_PLAN='INSPECTED_DIGEST' RAT_KING_CF_DEPLOY_APPROVED=true node stacks/cf/cli.ts deploy standby
 curl -fsS "$REPLICA_ORIGIN/.well-known/rat-king/version"
 curl -sS -o /dev/null -w '%{http_code}\n' "$REPLICA_ORIGIN/"
 ```
@@ -121,7 +121,7 @@ node stacks/cf/cli.ts plan rehearsal
 Inspect the change to the same Worker. No new namespaces, bucket changes or destructive actions. After approval:
 
 ```sh
-RAT_KING_CF_DEPLOY_APPROVED=true node stacks/cf/cli.ts deploy rehearsal
+RAT_KING_CF_REVIEWED_PLAN='INSPECTED_REHEARSAL_DIGEST' RAT_KING_CF_DEPLOY_APPROVED=true node stacks/cf/cli.ts deploy rehearsal
 curl -fsS "$REPLICA_ORIGIN/.well-known/rat-king/version"
 REPLICA_DRILL_APPROVED=true node stacks/cf/rehearse.ts live
 ```
