@@ -26,12 +26,14 @@ export const loopLifecycle = createMachine({
     failed: { type: "final" },
     pending: {
       on: {
+        skipped: { target: "skipped" },
         submitted: { target: "submitted" },
         unanswered: { target: "unanswered" },
       },
     },
     replied: { on: { acked: { target: "acked" } } },
     sealed: { on: { replied: { target: "replied" } } },
+    skipped: { type: "final" },
     submitted: {
       on: {
         answered: { target: "answered" },
@@ -41,6 +43,13 @@ export const loopLifecycle = createMachine({
     unanswered: { on: { failed: { target: "failed" } } },
   },
 });
+
+export const drainLimit = 10;
+
+export interface PendingMail {
+  readonly envelope: Defs.EncryptedEnvelopeValue;
+  readonly admittedAt: string | undefined;
+}
 
 export interface LoopMailbox {
   readonly ack: (
@@ -53,10 +62,7 @@ export interface LoopMailbox {
   readonly inject: (
     message: Defs.MessageRefValue
   ) => Effect.Effect<void, HarnessFailure>;
-  readonly pending: () => Effect.Effect<
-    readonly Defs.EncryptedEnvelopeValue[],
-    HarnessFailure
-  >;
+  readonly pending: () => Effect.Effect<readonly PendingMail[], HarnessFailure>;
   readonly send: (
     envelope: Defs.EncryptedEnvelopeValue
   ) => Effect.Effect<void, HarnessFailure>;
@@ -67,15 +73,15 @@ export class AgentMailbox extends Context.Service<AgentMailbox, LoopMailbox>()(
 ) {}
 
 export const drainMailbox = Effect.fn("Agent.drainMailbox")(
-  function* drainMailbox() {
+  function* drainMailbox(policy: { readonly wakeSince: number }) {
     const mailbox = yield* AgentMailbox;
     const journal = yield* AgentJournal;
     const keys = yield* AgentKeys;
     const harness = yield* AgentHarness;
 
-    yield* harness.resume();
+    let processed = 0;
 
-    for (const envelope of yield* mailbox.pending()) {
+    for (const { envelope, admittedAt } of yield* mailbox.pending()) {
       const message = yield* Schema.decodeUnknownEffect(Defs.MessageRef)({
         messageId: envelope.aad.messageId,
         senderDid: envelope.aad.senderDid,
@@ -86,6 +92,33 @@ export const drainMailbox = Effect.fn("Agent.drainMailbox")(
       );
 
       const stored = yield* journal.read(requestId);
+
+      if (
+        stored &&
+        (Journal.guards.skipped(stored) ||
+          Journal.guards.acked(stored) ||
+          Journal.guards.failed(stored))
+      ) {
+        continue;
+      }
+
+      if (processed === drainLimit) {
+        return { more: true };
+      }
+
+      processed += 1;
+
+      if (
+        admittedAt === undefined ||
+        !(Date.parse(admittedAt) >= policy.wakeSince)
+      ) {
+        yield* journal.write(
+          requestId,
+          Journal.cases.skipped.make({ reason: "before-activation" })
+        );
+
+        continue;
+      }
 
       let current: JournalValue =
         stored ??
@@ -132,6 +165,7 @@ export const drainMailbox = Effect.fn("Agent.drainMailbox")(
                     recipientKeyId: `${message.senderDid}#encryption`,
                     senderDid: keys.did,
                   },
+                  autoReply: true,
                   body: new TextEncoder().encode(state.answer),
                   replyTo: message,
                   suite,
@@ -155,28 +189,39 @@ export const drainMailbox = Effect.fn("Agent.drainMailbox")(
             failed: () => Effect.void,
             pending: (state) =>
               Effect.gen(function* submitMessage() {
-                yield* mailbox.inject(message);
-
-                const content = yield* open({
+                const opened = yield* open({
                   envelope,
                   recipientDid: keys.did,
                   recipientKey: keys.agreement,
                   recipientKeyId: `${keys.did}#encryption`,
                   resolveSigningKey: (did, keyId) =>
                     keys.resolve(did, keyId, "authentication"),
-                }).pipe(
-                  Effect.flatMap((payload) =>
-                    Effect.try({
-                      catch: () => "Invalid UTF-8",
-                      try: () =>
-                        new TextDecoder("utf-8", {
-                          fatal: true,
-                          ignoreBOM: false,
-                        }).decode(payload.body),
+                }).pipe(Effect.result);
+
+                if (Result.isFailure(opened)) {
+                  return yield* save(
+                    Journal.cases.unanswered.make({
+                      reason: "Invalid incoming envelope",
                     })
-                  ),
-                  Effect.result
-                );
+                  );
+                }
+
+                const payload = opened.success;
+
+                if (payload.autoReply === true) {
+                  return yield* save(
+                    Journal.cases.skipped.make({ reason: "auto-reply" })
+                  );
+                }
+
+                const content = yield* Effect.try({
+                  catch: () => "Invalid UTF-8",
+                  try: () =>
+                    new TextDecoder("utf-8", {
+                      fatal: true,
+                      ignoreBOM: false,
+                    }).decode(payload.body),
+                }).pipe(Effect.result);
 
                 if (Result.isFailure(content)) {
                   return yield* save(
@@ -185,6 +230,9 @@ export const drainMailbox = Effect.fn("Agent.drainMailbox")(
                     })
                   );
                 }
+
+                yield* mailbox.inject(message);
+                yield* harness.resume(requestId);
 
                 const id = yield* harness.submit({
                   content: content.success,
@@ -207,8 +255,13 @@ export const drainMailbox = Effect.fn("Agent.drainMailbox")(
                 yield* mailbox.send(state.envelope);
                 yield* save(Journal.cases.replied.make({}));
               }),
+            skipped: () => Effect.void,
             submitted: (state) =>
               Effect.gen(function* settleSubmission() {
+                if (stored?._tag === "submitted") {
+                  yield* harness.resume(requestId);
+                }
+
                 const settled = yield* harness.wait(state.id);
 
                 yield* save(
@@ -237,12 +290,13 @@ export const drainMailbox = Effect.fn("Agent.drainMailbox")(
 
       while (
         !Journal.guards.acked(current) &&
-        !Journal.guards.failed(current)
+        !Journal.guards.failed(current) &&
+        !Journal.guards.skipped(current)
       ) {
         yield* step(current);
       }
     }
 
-    return yield* Effect.void;
+    return { more: false };
   }
 );

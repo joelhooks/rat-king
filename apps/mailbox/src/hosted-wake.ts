@@ -46,7 +46,8 @@ export const wakeHosted = Effect.fn("Mailbox.wakeHosted")(function* wakeHosted(
 
     const outcome = yield* Effect.tryPromise({
       catch: () => failure("MailboxUnavailable", 503),
-      try: agent.wake.bind(agent),
+      // oxlint-disable-next-line typescript/promise-function-async -- Call the RPC stub directly; binding its method does not invoke the remote wake.
+      try: () => agent.wake(),
     }).pipe(
       Effect.match({
         onFailure: () => "unavailable" as const,
@@ -56,13 +57,20 @@ export const wakeHosted = Effect.fn("Mailbox.wakeHosted")(function* wakeHosted(
 
     yield* Effect.tryPromise({
       catch: () => failure("MailboxUnavailable", 503),
-      try: mailbox.recordWake.bind(
-        mailbox,
-        admitted.receipt.message.senderDid,
-        admitted.receipt.message.messageId,
-        outcome
-      ),
-    });
+      // oxlint-disable-next-line typescript/promise-function-async -- Defer the direct RPC call to Effect rather than binding the stub.
+      try: () =>
+        mailbox.recordWake(
+          admitted.receipt.message.senderDid,
+          admitted.receipt.message.messageId,
+          outcome
+        ),
+    }).pipe(
+      Effect.tapError(() =>
+        Effect.logWarning("Hosted wake attempt could not be recorded", {
+          outcome,
+        })
+      )
+    );
   });
 
   if (context === undefined) {

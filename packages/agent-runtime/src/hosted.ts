@@ -14,6 +14,7 @@ import {
   Clock,
   Config,
   ConfigProvider,
+  DateTime,
   Effect,
   Layer,
   ManagedRuntime,
@@ -39,6 +40,7 @@ import { durableSqlite } from "./sqlite.ts";
 
 export interface HostedBindings {
   readonly HOSTED_AGENTS: string;
+  readonly AGENT_WAKE_SINCE?: string;
   readonly AGENT_IDENTITIES_CREDENTIAL: string;
   readonly AGENT_MODEL: string;
   readonly MODEL_GATEWAY_BASE_URL?: string;
@@ -168,6 +170,24 @@ export interface HostedAdapter<Env extends HostedBindings> {
   readonly outbound: typeof fetch;
 }
 
+const drainInterval = 60_000;
+
+const activationTime = (value: string | undefined) => {
+  if (
+    value === undefined ||
+    !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/u.test(value)
+  ) {
+    return null;
+  }
+
+  const at = DateTime.make(value);
+  const canonical = value.includes(".") ? value : value.replace("Z", ".000Z");
+
+  return Option.isSome(at) && DateTime.formatIso(at.value) === canonical
+    ? DateTime.toEpochMillis(at.value)
+    : null;
+};
+
 export const makeHostedAgent = <Env extends HostedBindings>(
   adapter: HostedAdapter<Env>
 ) =>
@@ -183,9 +203,6 @@ export const makeHostedAgent = <Env extends HostedBindings>(
     private async open() {
       this.ctx.storage.sql.exec(
         "CREATE TABLE IF NOT EXISTS agent_loop (request_id TEXT PRIMARY KEY, value TEXT NOT NULL)"
-      );
-      this.ctx.storage.sql.exec(
-        "CREATE TABLE IF NOT EXISTS agent_loop_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
       );
       const storage = await openDurableObjectSqliteStorage(this.ctx.storage);
       const { env } = this;
@@ -285,6 +302,33 @@ export const makeHostedAgent = <Env extends HostedBindings>(
 
     private readonly journal = journalSqlite(this.database);
 
+    private nextDrainAt() {
+      const { sql } = this.ctx.storage;
+
+      sql.exec(
+        "CREATE TABLE IF NOT EXISTS agent_loop_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+      );
+
+      const [row] = sql.exec(
+        "SELECT value FROM agent_loop_meta WHERE key='next_drain_at'"
+      );
+
+      return row === undefined
+        ? 0
+        : Schema.decodeUnknownSync(Schema.NumberFromString)(row.value);
+    }
+
+    private reserveDrain(now: number) {
+      const next = now + drainInterval;
+
+      this.ctx.storage.sql.exec(
+        "INSERT INTO agent_loop_meta VALUES ('next_drain_at',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        String(next)
+      );
+
+      return next;
+    }
+
     override alarm(): Promise<void> {
       this.tail = this.drain(this.tail);
 
@@ -294,19 +338,34 @@ export const makeHostedAgent = <Env extends HostedBindings>(
     private async drain(previous: Promise<void>): Promise<void> {
       await Promise.allSettled([previous]);
 
+      const wakeSince = activationTime(this.env.AGENT_WAKE_SINCE);
+
+      if (wakeSince === null) {
+        return;
+      }
+
       const generation = this.wakes;
+      const now = Effect.runSync(Clock.currentTimeMillis);
+      const due = this.nextDrainAt();
+
+      if (now < due) {
+        await this.ctx.storage.setAlarm(due);
+
+        return;
+      }
+
+      this.reserveDrain(now);
       const afterLeaseExpiryMs = 65_000;
-      await this.ctx.storage.setAlarm(
-        Effect.runSync(Clock.currentTimeMillis) + afterLeaseExpiryMs
-      );
+      await this.ctx.storage.setAlarm(now + afterLeaseExpiryMs);
 
       try {
         this.runtime ??= await this.open();
-        await this.runtime.runPromise(
+
+        const { more } = await this.runtime.runPromise(
           Effect.gen({ self: this }, function* drain() {
             const keys = yield* this.keys;
 
-            return yield* drainMailbox().pipe(
+            return yield* drainMailbox({ wakeSince }).pipe(
               Effect.provide([
                 Layer.succeed(AgentKeys, keys),
                 Layer.succeed(AgentJournal, this.journal),
@@ -341,6 +400,7 @@ export const makeHostedAgent = <Env extends HostedBindings>(
             )
           )
         );
+
         this.ctx.storage.sql.exec(
           "INSERT INTO agent_loop_meta VALUES ('last_drain','done') ON CONFLICT(key) DO UPDATE SET value='done'"
         );
@@ -348,10 +408,15 @@ export const makeHostedAgent = <Env extends HostedBindings>(
           "INSERT INTO agent_loop_meta VALUES ('completed','1') ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT)"
         );
 
-        if (generation === this.wakes) {
-          await this.ctx.storage.deleteAlarm();
-        }
+        const next = this.reserveDrain(Effect.runSync(Clock.currentTimeMillis));
+
+        await (more || generation !== this.wakes
+          ? this.ctx.storage.setAlarm(next)
+          : this.ctx.storage.deleteAlarm());
       } catch {
+        const failedAt = Effect.runSync(Clock.currentTimeMillis);
+        this.reserveDrain(failedAt);
+        await this.ctx.storage.setAlarm(failedAt + afterLeaseExpiryMs);
         this.ctx.storage.sql.exec(
           "INSERT INTO agent_loop_meta VALUES ('last_drain','failed') ON CONFLICT(key) DO UPDATE SET value='failed'"
         );
@@ -359,9 +424,18 @@ export const makeHostedAgent = <Env extends HostedBindings>(
     }
 
     wake(): Promise<void> {
+      if (activationTime(this.env.AGENT_WAKE_SINCE) === null) {
+        throw new HarnessFailure({
+          operation: "wake",
+          reason: "Missing or invalid AGENT_WAKE_SINCE",
+        });
+      }
+
       this.wakes += 1;
 
-      return this.ctx.storage.setAlarm(Effect.runSync(Clock.currentTimeMillis));
+      return this.ctx.storage.setAlarm(
+        Math.max(this.nextDrainAt(), Effect.runSync(Clock.currentTimeMillis))
+      );
     }
 
     evidence() {
