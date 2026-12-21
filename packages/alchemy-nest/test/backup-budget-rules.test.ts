@@ -51,13 +51,13 @@ it.prop(
 );
 
 it.prop(
-  "pack charges only for started GiB beyond the minimum allowance",
+  "pack grants 84 seconds per started GiB beyond the minimum allowance",
   [integer(40, 1200), integer(2, gib)],
   ([whole, offset]) => {
-    const boundary = Duration.toMinutes(packLimit(whole * gib));
-    expect(Duration.toMinutes(packLimit(whole * gib + 1))).toBe(boundary + 1);
-    expect(Duration.toMinutes(packLimit(whole * gib + offset))).toBe(
-      boundary + 1
+    const boundary = Duration.toSeconds(packLimit(whole * gib));
+    expect(Duration.toSeconds(packLimit(whole * gib + 1))).toBe(boundary + 84);
+    expect(Duration.toSeconds(packLimit(whole * gib + offset))).toBe(
+      boundary + 84
     );
   }
 );
