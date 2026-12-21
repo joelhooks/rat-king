@@ -164,6 +164,34 @@ export default {
           "No delayed continuation"
         );
 
+        yield* Effect.scoped(
+          Effect.gen(function* interruptDelivery() {
+            const client = yield* agentMailbox(
+              env,
+              first,
+              yield* importSigning(recipient)
+            );
+
+            const pending = yield* client.pending();
+            const last = pending.at(-1);
+
+            if (!last || pending.length !== 3) {
+              return yield* new TestFailure({
+                message: "Expected old mail and two fresh questions",
+              });
+            }
+
+            const { messageId, senderDid } = last.envelope.aad;
+
+            return yield* client.inject(
+              yield* Schema.decodeEffect(Defs.MessageRef)({
+                messageId,
+                senderDid,
+              })
+            );
+          })
+        );
+
         return yield* Effect.void;
       }
 
@@ -183,10 +211,14 @@ export default {
       yield* Effect.promise(() => agent.tick());
       const done = yield* Effect.promise(() => agent.evidence());
       yield* assert(
+        (yield* Effect.promise(() => mailbox.redeliveries())) === 1,
+        "Restart did not redeliver the injected question"
+      );
+      yield* assert(
         done.submissions.length === 11 &&
           done.journal.length === 12 &&
           (yield* Effect.promise(() => agent.due())) === null,
-        "Continuation did not finish remaining mail"
+        `Continuation did not finish remaining mail after redelivery: ${JSON.stringify(done.diagnostic)}`
       );
 
       const readable = yield* Effect.scoped(
@@ -220,6 +252,19 @@ export default {
           ) &&
           (yield* Effect.promise(() => agent.due())) === null,
         "The peer answered an automated reply"
+      );
+
+      yield* Effect.promise(() => mailbox.breakSnapshot());
+      yield* Effect.promise(() => agent.makeDue());
+      yield* Effect.promise(() => agent.tick());
+      const partial = yield* Effect.promise(() => agent.evidence());
+
+      yield* assert(
+        partial.diagnostic[0]?.value === "list" &&
+          partial.drain[0]?.value === "failed" &&
+          partial.submissions.length === done.submissions.length &&
+          (yield* Effect.promise(() => agent.due())) !== null,
+        "Incomplete snapshot was treated as authoritative"
       );
 
       return yield* Effect.void;

@@ -1,9 +1,17 @@
 /* oxlint-disable typescript/promise-function-async -- Promise thunks are the pi-durable adapter boundary. */
 // @effect-diagnostics asyncFunction:off -- Upstream Harness methods return Promises.
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { AssistantEntry, Harness } from "@earendil-works/pi-durable";
+import {
+  AssistantEntry,
+  CompactionTask,
+  GenerationTask,
+  Harness,
+  LiveDoc,
+} from "@earendil-works/pi-durable";
 import type {
   AgentChange,
+  ConversationId,
+  HarnessInspection,
   HarnessOptions,
   ModelRef,
   Storage,
@@ -31,6 +39,57 @@ const operation = <A>(name: string, run: () => Promise<A>) =>
       }),
     try: run,
   });
+
+const canRestart = (
+  pending: HarnessInspection,
+  conversation: ConversationId,
+  requestId: string
+) => {
+  const inputs = pending.submissions.filter((item) => item.type === "input");
+
+  const generations = pending.tasks.filter(
+    ({ record }) => record.kind === GenerationTask.definition.name
+  );
+
+  const generation =
+    generations.length === 1 &&
+    inputs.length === 1 &&
+    inputs[0]?.status === "placed"
+      ? generations[0]?.record.id
+      : undefined;
+
+  if (
+    pending.submissions.some(
+      (item) =>
+        item.conversationId !== conversation ||
+        (item.type === "input"
+          ? item.requestId !== requestId
+          : !/^compaction:[1-9]\d*$/u.test(item.requestId ?? ""))
+    )
+  ) {
+    return false;
+  }
+
+  return pending.tasks.every(({ record, state }) => {
+    if (record.conversationId !== conversation || state.kind === "blocked") {
+      return false;
+    }
+
+    if (
+      record.kind === CompactionTask.definition.name &&
+      record.version === CompactionTask.definition.version &&
+      record.background &&
+      record.owner === undefined
+    ) {
+      return true;
+    }
+
+    return (
+      generation !== undefined &&
+      (record.id === generation || record.owner === generation)
+    );
+  });
+};
 
 export const piDurableLayer = (
   storage: Storage,
@@ -88,15 +147,99 @@ export const piDurableLayer = (
       }
 
       return AgentHarness.of({
+        reconcile: Effect.fn("AgentHarness.reconcile")(
+          function* reconcile(canAbandon) {
+            const pending = yield* operation("inspect-recovery", () =>
+              harness.inspect(BACKGROUND_CONTEXT)
+            );
+
+            const inputs = pending.submissions.filter(
+              (item) => item.type === "input"
+            );
+
+            for (const input of inputs) {
+              if (
+                input.conversationId !== root.id ||
+                input.requestId === undefined ||
+                !(yield* canAbandon(input.requestId, input.id))
+              ) {
+                continue;
+              }
+
+              if (pending.scheduling !== "paused") {
+                return yield* new HarnessFailure({
+                  operation: "reconcile",
+                  reason: "Cannot withdraw work while the scheduler is running",
+                });
+              }
+
+              if (input.status === "queued") {
+                yield* operation("withdraw-input", () =>
+                  harness.abortSubmission(input.id, BACKGROUND_CONTEXT, root.id)
+                );
+                continue;
+              }
+
+              if (
+                input.status !== "placed" ||
+                inputs.length !== 1 ||
+                !canRestart(pending, root.id, input.requestId)
+              ) {
+                return yield* new HarnessFailure({
+                  operation: "reconcile",
+                  reason: "Cannot isolate abandoned input",
+                });
+              }
+
+              const live = yield* operation("inspect-run", () =>
+                harness.snapshot(LiveDoc, root.id, BACKGROUND_CONTEXT)
+              );
+
+              const run = live?.run;
+
+              if (
+                !run ||
+                run.inputs.length !== 1 ||
+                run.inputs[0] !== input.id ||
+                !pending.tasks.some(
+                  ({ record }) =>
+                    record.id === run.taskId &&
+                    record.kind === GenerationTask.definition.name
+                )
+              ) {
+                return yield* new HarnessFailure({
+                  operation: "reconcile",
+                  reason: "No exclusive run for abandoned input",
+                });
+              }
+
+              yield* operation("abort-run", () =>
+                harness.abortTask(run.taskId, BACKGROUND_CONTEXT)
+              );
+              yield* operation("omit-abandoned-input", () =>
+                root.commit(
+                  (tx) =>
+                    tx.appendEntry(root.id, {
+                      edits: [{ action: "omit", target: input.entry }],
+                      kind: "agent.abandoned",
+                    }),
+                  BACKGROUND_CONTEXT
+                )
+              );
+              yield* operation("settle-abort", () =>
+                harness.waitForTask(run.taskId, BACKGROUND_CONTEXT)
+              );
+            }
+
+            return yield* Effect.void;
+          }
+        ),
         resume: Effect.fn("AgentHarness.resume")(function* resume(requestId) {
           const pending = yield* operation("inspect-resume", () =>
             harness.inspect(BACKGROUND_CONTEXT)
           );
 
-          if (
-            pending.submissions.some((item) => item.requestId !== requestId) ||
-            (pending.tasks.length > 0 && pending.submissions.length === 0)
-          ) {
+          if (!canRestart(pending, root.id, requestId)) {
             return yield* new HarnessFailure({
               operation: "resume",
               reason: "Unrelated work requires reconciliation before resume",

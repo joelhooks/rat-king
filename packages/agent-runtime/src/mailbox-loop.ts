@@ -79,9 +79,41 @@ export const drainMailbox = Effect.fn("Agent.drainMailbox")(
     const keys = yield* AgentKeys;
     const harness = yield* AgentHarness;
 
+    const pending = yield* mailbox
+      .pending()
+      .pipe(
+        Effect.tapCause(() =>
+          Effect.logError(
+            "Hosted mailbox snapshot unavailable; no inputs reconciled"
+          )
+        )
+      );
+
+    const active = new Set(
+      pending.map(
+        ({ envelope: { aad } }) => `${aad.senderDid}/${aad.messageId}`
+      )
+    );
+
+    yield* harness.reconcile(
+      Effect.fnUntraced(function* canAbandon(requestId, id) {
+        if (active.has(requestId)) {
+          return false;
+        }
+
+        const row = yield* journal.read(requestId);
+
+        return (
+          row !== undefined &&
+          (Journal.guards.pending(row) ||
+            (Journal.guards.submitted(row) && row.id === id))
+        );
+      })
+    );
+
     let processed = 0;
 
-    for (const { envelope, admittedAt } of yield* mailbox.pending()) {
+    for (const { envelope, admittedAt } of pending) {
       const message = yield* Schema.decodeUnknownEffect(Defs.MessageRef)({
         messageId: envelope.aad.messageId,
         senderDid: envelope.aad.senderDid,
@@ -109,8 +141,9 @@ export const drainMailbox = Effect.fn("Agent.drainMailbox")(
       processed += 1;
 
       if (
-        admittedAt === undefined ||
-        !(Date.parse(admittedAt) >= policy.wakeSince)
+        stored === undefined &&
+        (admittedAt === undefined ||
+          !(Date.parse(admittedAt) >= policy.wakeSince))
       ) {
         yield* journal.write(
           requestId,
