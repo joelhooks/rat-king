@@ -78,7 +78,7 @@ const pythonSeconds = Number(
 );
 
 it.each([
-  ["Python snapshot timeout (s)", 150, () => pythonSeconds],
+  ["Python snapshot timeout (s)", 240, () => pythonSeconds],
   [
     "runner failure-reporting margin (s)",
     5,
@@ -86,10 +86,10 @@ it.each([
   ],
   [
     "stop/restart allowance (s)",
-    660,
+    750,
     () => Duration.toSeconds(stopRestartLimit),
   ],
-  ["maximum maintenance cover (s)", 7260, () => backupStopBudgetMs / 1000],
+  ["maximum maintenance cover (s)", 7350, () => backupStopBudgetMs / 1000],
 ] as const)("%s is %i", (_name, expected, actual) => {
   expect(actual()).toBe(expected);
 });
@@ -162,10 +162,10 @@ it.effect(
 );
 
 it.effect.each([
-  { elapsedMs: 112_499, name: "snapshot", warns: false },
-  { elapsedMs: 112_500, name: "snapshot", warns: false },
-  { elapsedMs: 112_501, name: "snapshot", warns: true },
-  { elapsedMs: 112_501, name: "precopy", warns: false },
+  { elapsedMs: 179_999, name: "snapshot", warns: false },
+  { elapsedMs: 180_000, name: "snapshot", warns: false },
+  { elapsedMs: 180_001, name: "snapshot", warns: true },
+  { elapsedMs: 180_001, name: "precopy", warns: false },
 ])(
   "$name at $elapsedMs ms: capacity warning = $warns",
   ({ elapsedMs, name, warns }) =>
@@ -195,8 +195,8 @@ it.effect.each([
           ? [
               [
                 "BACKUP_SNAPSHOT_CAPACITY",
-                "elapsedMs=112501",
-                "budgetMs=150000",
+                "elapsedMs=180001",
+                "budgetMs=240000",
               ],
             ]
           : []

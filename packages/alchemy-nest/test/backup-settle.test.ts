@@ -204,6 +204,10 @@ it.effect.prop(
             }
           }
 
+          if (label === "pack-pauses") {
+            return { code: 0, stdout: "17\n" };
+          }
+
           if (label === "share-manifest") {
             expect(argv[10]).toBe(
               JSON.stringify({ timedOut: timeout, waitedMs: expectedMs })
@@ -226,6 +230,7 @@ it.effect.prop(
       yield* Effect.forkChild(advanceClock);
       const exit = yield* Fiber.await(fiber);
       expect(Exit.isFailure(exit)).toBe(stuck);
+      expect(journal.join("\n")).toContain("BACKUP_PACK pauses=17");
       expect(calls.indexOf("publish-gate")).toBeGreaterThan(
         calls.indexOf("disarm")
       );
