@@ -197,7 +197,7 @@ export const acceptDelegated = Effect.fn("Delegation.accept")(
           throw failure("Conflict", 409);
         }
 
-        return;
+        return Option.none<Defs.ReceiptValue>();
       }
 
       refuseRetired(tx);
@@ -234,6 +234,8 @@ export const acceptDelegated = Effect.fn("Delegation.accept")(
         current: receipt,
         envelope: copy.envelope,
       });
+
+      return Option.some(receipt);
     });
   }
 );

@@ -601,18 +601,13 @@ export class Mailbox extends DurableObject<Bindings> {
           return yield* failure("Forbidden", 403);
         }
 
-        yield* acceptDelegated(copy);
-        const store = yield* MailboxStore;
+        const admission = yield* acceptDelegated(copy);
 
-        const receipt = yield* store.transaction(
-          (tx) => tx.get(copy.envelope.aad.senderDid, copy.copyId)?.admission
-        );
-
-        if (receipt !== undefined) {
+        if (Option.isSome(admission)) {
           yield* wakeHosted(
             env,
             copy.delegateDid,
-            JSON.stringify({ receipt }),
+            JSON.stringify({ receipt: admission.value }),
             ctx
           );
         }
