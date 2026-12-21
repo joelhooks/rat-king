@@ -8,7 +8,9 @@ import type { Peeked } from "@rat-king/ratking-client/ratking";
 import {
   Arbitrary,
   Effect,
+  FileSystem,
   Option,
+  Path,
   Result,
   Schema,
   Sink,
@@ -29,6 +31,76 @@ const store = Effect.acquireRelease(
     Effect.sync(() => {
       db.close();
     })
+);
+
+it.live.prop(
+  "reopening a full-sync WAL preserves the cursor and first deadline without rewriting unchanged observations",
+  [
+    Arbitrary.schema(
+      Schema.Int.check(Schema.isBetween({ maximum: 1000, minimum: 1 }))
+    ),
+  ],
+  ([seq]) =>
+    Effect.gen(function* restart() {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+
+      const file = path.join(
+        yield* fs.makeTempDirectoryScoped(),
+        "wake.sqlite"
+      );
+
+      const open = Effect.acquireRelease(
+        Effect.sync(() => new DatabaseSync(file)),
+        (db) =>
+          Effect.sync(() => {
+            db.close();
+          })
+      );
+
+      const row = {
+        kind: "message",
+        mailId: "held",
+        quiet: false,
+        reason: "digest",
+        replyAll: [],
+        role: "to" as const,
+        sender: "sender",
+        seq,
+        summary: "held",
+        verdict: "Later" as const,
+        window: seq,
+      };
+
+      yield* Effect.scoped(
+        Effect.gen(function* persist() {
+          const db = yield* open;
+          const receipts = journal(db);
+          yield* receipts.init;
+          expect(db.prepare("PRAGMA journal_mode").get()).toEqual({
+            journal_mode: "wal",
+          });
+          expect(db.prepare("PRAGMA synchronous").get()).toEqual({
+            synchronous: 2,
+          });
+          yield* receipts.checkpoint(SEAT.name, seq - 1);
+          yield* receipts.observe(SEAT.name, row, 10);
+        })
+      );
+      const db = yield* open;
+      const receipts = journal(db);
+      yield* receipts.init;
+      const changes = db.prepare("SELECT total_changes() AS count");
+      const before = changes.get();
+      yield* receipts.checkpoint(SEAT.name, 0);
+      expect(yield* receipts.cursor(SEAT.name)).toBe(seq - 1);
+      expect(yield* receipts.observe(SEAT.name, row, 100)).toEqual({
+        dueAt: 10 + seq,
+        seenAt: 10,
+      });
+      expect(changes.get()).toEqual(before);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 3 } }
 );
 
 const legacySchema = `CREATE TABLE deliveries (

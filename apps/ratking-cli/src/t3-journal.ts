@@ -69,7 +69,9 @@ const upsertMail = `INSERT INTO t3_mail (name, mail_id, seq, seen_at, sender, ro
   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   ON CONFLICT(name, mail_id) DO UPDATE SET verdict = excluded.verdict, reason = excluded.reason,
   digest_due_at = COALESCE(t3_mail.digest_due_at, excluded.digest_due_at)
-  WHERE t3_mail.run_id IS NULL`;
+  WHERE t3_mail.run_id IS NULL AND (t3_mail.verdict <> excluded.verdict
+    OR t3_mail.reason <> excluded.reason
+    OR (t3_mail.digest_due_at IS NULL AND excluded.digest_due_at IS NOT NULL))`;
 
 export const journal = (db: DatabaseSync) => {
   const statements = new Map<string, StatementSync>();
@@ -125,11 +127,15 @@ export const journal = (db: DatabaseSync) => {
   const init = local("Could not initialize T3 delivery journal", () => {
     db.exec(`
       PRAGMA busy_timeout = 5000;
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = FULL;
       CREATE TABLE IF NOT EXISTS deliveries (
         name TEXT NOT NULL, settle TEXT NOT NULL, attempted INTEGER NOT NULL,
         ids TEXT NOT NULL, checks TEXT NOT NULL, receipt TEXT,
         PRIMARY KEY(name, settle)
       );
+      CREATE INDEX IF NOT EXISTS deliveries_by_attempt ON deliveries(name, attempted);
+      CREATE INDEX IF NOT EXISTS deliveries_pending ON deliveries(name) WHERE receipt IS NULL;
       CREATE TABLE IF NOT EXISTS t3_backoffs (
         name TEXT NOT NULL, attempted INTEGER NOT NULL, until_ms INTEGER NOT NULL
       );
@@ -218,7 +224,7 @@ export const journal = (db: DatabaseSync) => {
     checkpoint: (name: string, seq: number) =>
       local("Could not persist T3 reader cursor", () => {
         prepare(
-          "INSERT INTO t3_cursor VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET seq = MAX(seq, excluded.seq)"
+          "INSERT INTO t3_cursor VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET seq = excluded.seq WHERE seq < excluded.seq"
         ).run(name, seq);
       }),
     clear: (name: string, settle: string) =>
