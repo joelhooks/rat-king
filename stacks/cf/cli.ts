@@ -27,6 +27,16 @@ const program = Effect.gen(function* launcher() {
     ])
   )(process.argv[2]);
 
+  const target = yield* Schema.decodeUnknownEffect(
+    Schema.Literals(["preview", "standby", "rehearsal"])
+  )(process.argv[3] ?? "preview");
+
+  if (target !== "preview" && action !== "plan" && action !== "deploy") {
+    return yield* refuse(
+      "Standing replicas cannot be destroyed by the preview launcher"
+    );
+  }
+
   const approved =
     (yield* Config.String("RAT_KING_CF_DEPLOY_APPROVED").pipe(
       Config.withDefault("false")
@@ -71,7 +81,7 @@ const program = Effect.gen(function* launcher() {
     try: async () => await import("./runtime.ts"),
   });
 
-  return yield* runtime.run(action, offline);
+  return yield* runtime.run(action, offline, target);
 });
 
 NodeRuntime.runMain(program.pipe(Effect.provide(NodeServices.layer)));

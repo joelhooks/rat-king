@@ -180,14 +180,19 @@ export const makeHostedAgent = <Env extends HostedBindings>(
     private tail: Promise<void> = Promise.resolve();
     private wakes = 0;
 
-    private async open() {
+    protected openStorage() {
       this.ctx.storage.sql.exec(
         "CREATE TABLE IF NOT EXISTS agent_loop (request_id TEXT PRIMARY KEY, value TEXT NOT NULL)"
       );
       this.ctx.storage.sql.exec(
         "CREATE TABLE IF NOT EXISTS agent_loop_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
       );
-      const storage = await openDurableObjectSqliteStorage(this.ctx.storage);
+
+      return openDurableObjectSqliteStorage(this.ctx.storage);
+    }
+
+    private async open() {
+      const storage = await this.openStorage();
       const { env } = this;
 
       const runtime = ManagedRuntime.make(

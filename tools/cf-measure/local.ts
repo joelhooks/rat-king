@@ -117,7 +117,7 @@ const supervise = Effect.fn("Measure.supervise")(function* supervise(
 export const serveLocal = Effect.fn("Measure.serveLocal")(function* serveLocal(
   inputs: typeof Inputs.Type,
   documents: string,
-  views?: "names"
+  views?: "names" | "replica" | "drill"
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -125,7 +125,9 @@ export const serveLocal = Effect.fn("Measure.serveLocal")(function* serveLocal(
 
   const entrypoint = path.resolve(
     import.meta.dirname,
-    "../../apps/mailbox/src/hosted-worker.ts"
+    views === "replica"
+      ? "../../apps/mailbox/test/fixtures/replica-worker.ts"
+      : "../../apps/mailbox/src/hosted-worker.ts"
   );
 
   const vars = hostedVars({
@@ -139,7 +141,7 @@ export const serveLocal = Effect.fn("Measure.serveLocal")(function* serveLocal(
     sidecar: false,
   });
 
-  if (views !== undefined) {
+  if (views === "names") {
     Object.assign(vars, { NAME_STATE_VIEWS: views });
   }
 
@@ -176,9 +178,12 @@ export const serveLocal = Effect.fn("Measure.serveLocal")(function* serveLocal(
       compatibilityDate: workerd.compatibilityDate,
       configuration,
       port,
-      secrets: {
-        AGENT_IDENTITIES_CREDENTIAL: JSON.stringify([inputs.hosted]),
-      },
+      secrets:
+        views === "drill" || views === "replica"
+          ? {}
+          : {
+              AGENT_IDENTITIES_CREDENTIAL: JSON.stringify([inputs.hosted]),
+            },
       storage,
     })
   );

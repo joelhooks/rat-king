@@ -15,7 +15,7 @@ import { FetchHttpClient } from "effect/http";
 
 import { refuse } from "../../packages/alchemy-nest/src/files.ts";
 import { workerName } from "./projection.ts";
-import { preview } from "./stack.ts";
+import { mailboxStack } from "./stack.ts";
 import { teardownProbe } from "./teardown.ts";
 
 export type Action =
@@ -29,8 +29,15 @@ export type Action =
 export const offlineFetch: typeof fetch = () =>
   Promise.reject(new Error("OFFLINE_HTTP_REFUSED"));
 
-export const run = (action: Action, offline: boolean) =>
+export const run = (
+  action: Action,
+  offline: boolean,
+  target: "preview" | "standby" | "rehearsal"
+) =>
   Effect.gen(function* runPreview() {
+    const stage = target === "preview" ? "preview" : "replica";
+    const definition = mailboxStack(target);
+
     if (action === "teardown-probe") {
       const labels = yield* Effect.gen(function* authenticatedProbe() {
         const credentials = yield* yield* Cloudflare.Credentials;
@@ -73,21 +80,21 @@ export const run = (action: Action, offline: boolean) =>
     }
 
     if (action === "deploy") {
-      yield* deploy({ stack: preview, stage: "preview" });
-      yield* Effect.log("PREVIEW_DEPLOYED");
+      yield* deploy({ stack: definition, stage });
+      yield* Effect.log(`${target.toUpperCase()}_DEPLOYED`);
 
       return yield* Effect.void;
     }
 
     if (action === "destroy") {
-      yield* destroy({ stack: preview, stage: "preview" });
+      yield* destroy({ stack: definition, stage });
       yield* Effect.log("PREVIEW_DESTROYED");
 
       return yield* Effect.void;
     }
 
     const plan = yield* evalStack(
-      preview,
+      definition,
       (stack) =>
         Effect.gen(function* previewPlan() {
           yield* Effect.log(
@@ -104,7 +111,7 @@ export const run = (action: Action, offline: boolean) =>
             ? Plan.destroy(stack)
             : Plan.make(stack);
         }),
-      { stage: "preview" }
+      { stage }
     );
 
     const summary = Plan.describePlan(plan);

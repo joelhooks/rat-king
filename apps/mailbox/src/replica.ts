@@ -1,0 +1,89 @@
+import { Schema } from "effect";
+
+export const tables = {
+  AGENT: [
+    "agent_loop",
+    "agent_loop_meta",
+    "durable_metadata",
+    "record_ids",
+    "conversations",
+    "entries",
+    "tasks",
+    "submissions",
+    "documents",
+    "document_revisions",
+    "durable_schema",
+  ],
+  AUTH_TOKENS: ["tokens"],
+  DESK: ["desk_items", "desk_delivered", "desk_metadata", "desk_replies"],
+  ISSUER: [
+    "hosts",
+    "issuer_documents",
+    "document_backfills",
+    "document_backfill_skips",
+    "names",
+    "name_parents",
+    "retired",
+    "roles",
+    "scan_reads",
+    "peer_lookup_windows",
+    "peer_lookup_receipts",
+    "peer_lookup_slots",
+    "directory_cutover",
+    "name_state",
+    "pending_ops",
+    "ticket_drain",
+  ],
+  MAILBOX: [
+    "metadata",
+    "messages",
+    "events",
+    "lease",
+    "wake_attempts",
+    "traffic",
+    "traffic_outbox",
+    "turn_starts",
+    "name_revision",
+    "name_outbox",
+    "name_ticket_receipt",
+  ],
+};
+
+export const Cell = Schema.Struct({
+  binding: Schema.Literals([
+    "MAILBOX",
+    "AUTH_TOKENS",
+    "ISSUER",
+    "DESK",
+    "AGENT",
+  ]),
+  name: Schema.NonEmptyString,
+});
+
+const watermark = Schema.String.check(
+  Schema.isPattern(/^[0-9a-f]{16}:[0-9a-f]{16}$/u)
+);
+
+const Rows = Schema.Array(
+  Schema.Array(Schema.Union([Schema.String, Schema.Int, Schema.Null]))
+);
+
+const Table = Schema.Struct({
+  columns: Schema.NonEmptyArray(Schema.String),
+  removed: Rows,
+  rows: Rows,
+});
+
+export const Snapshot = Schema.Struct({
+  ...Cell.fields,
+  data: Schema.Record(Schema.String, Table),
+  previous: Schema.NullOr(watermark),
+  watermark,
+});
+
+export const maxBytes = 4_000_000;
+
+export const fauxCell = (cell: typeof Cell.Type) =>
+  cell.binding === "ISSUER"
+    ? cell.name === "issuer"
+    : /^did:web:cfpreview-[a-z0-9-]+\.test\.invalid$/u.test(cell.name);

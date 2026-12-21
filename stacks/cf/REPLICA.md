@@ -1,0 +1,101 @@
+# Standing mailbox: isolated rehearsal only
+
+`cf-replica` owns stage `replica`, Worker `rat-king-mailbox-replica` and private R2 bucket `rat-king-replica-snapshots`. `standby` and `rehearsal` update that same stack. Neither operation destroys it. The preview stack, its state and its teardown probe are independent. Use one desk writer and one external state directory per account. Do not put state, credentials or cell contents in a checkout. No automatic deployment.
+
+**Do not connect real cells or clients.** The launcher accepts four synthetic identities. Use a new fixture, isolated source, clean target and dedicated bucket for the first drill. Do not reuse a previous drill's cursor or identities on another source. Check account permissions, paid capacity, storage and retention first. Stop on a new charge or a login prompt. The desk alone runs network commands.
+
+## Prepare and prove locally
+
+Use the matching celld source archive and its locked dependency graph. The two examples below adapt its existing epoch-chain and LTX decoder. `BUILD` is a fresh private build directory, `CELL_SOURCE` a clean celld checkout matching the source store. Verify the decoder version before reading a new store format.
+
+```sh
+set -euo pipefail
+set +x
+umask 077
+mkdir -m 700 "$BUILD"
+git -C "$CELL_SOURCE" archive HEAD | tar -x -C "$BUILD"
+mkdir -p "$BUILD/crates/ltx/examples" "$BUILD/bin"
+cp tools/cf-replica/{fixture,restore}.rs "$BUILD/crates/ltx/examples/"
+cargo build --locked --manifest-path "$BUILD/Cargo.toml" -p celld-ltx --example restore --example fixture --features object_store/fs
+export REPLICA_TEST_BIN="$BUILD/target/debug/examples"
+ln -s "$REPLICA_TEST_BIN/restore" "$BUILD/bin/replica-restore"
+export PATH="$BUILD/bin:$PATH"
+pnpm exec vitest run --project cf stacks/cf/replica.test.ts stacks/cf/events.test.ts --disableConsoleIntercept --reporter=verbose
+```
+
+Require `REPLICA_LOCAL_MS`, `REPLICA_DELTA_MS` and both properties green. Without `REPLICA_TEST_BIN` the same test starts from SQLite and does not exercise the Rust adapter. The measured path uses a synthetic AuthTokens database, in-memory object reads and real workerd DO SQLite. It excludes the filer, R2 round trips and cron delay.
+
+Keep the following environment in one private shell without tracing. The command substitution captures freshly generated test keys; do not run its inner command separately or print the environment. For repeat runs the desk should supply the same fixture via its encrypted credential store. Never use real keys.
+
+```sh
+export RAT_KING_REPLICA_FIXTURE="$(node --input-type=module -e '
+import { Effect } from "effect";
+import { makeIdentity } from "./tools/cf-measure/identities.ts";
+const id=crypto.randomUUID();
+const [hosted,service,...readers]=await Effect.runPromise(Effect.forEach(["host","service","a","b"], n=>makeIdentity("did:web:cfpreview-"+id+"-"+n+".test.invalid")));
+process.stdout.write(JSON.stringify({hosted,service,readers}));')"
+test -n "$RAT_KING_REPLICA_FIXTURE"
+node stacks/cf/rehearse.ts local
+```
+
+Expect `PRIMARY_SEND_READ_ACK_PASS`, `REPLICA_SEND_READ_ACK_PASS`, `RETURN_SEND_READ_ACK_PASS`. The local command starts two isolated workerd servers. Each leg opens two readers, waits for leases, sends one quiet encrypted message, matches its run and message ID, acks it and releases both leases before changing the client origin. Zero sends, errors or a missing ack fail the drill.
+
+## Desk deploy
+
+Use the same Alchemy account and API-token environment injection as [preview](README.md). `RAT_KING_STATE_DIR` must be an absolute, private external directory, retained across updates. Supply the approved release version in `RAT_KING_VERSION`. Run from clean, reviewed source. No gateway or sidecar inputs.
+
+```sh
+export ALCHEMY_TELEMETRY_DISABLED=1 RAT_KING_COMMIT="$(git rev-parse HEAD)"
+export RAT_KING_CF_OFFLINE_PLAN=false RAT_KING_CF_DEPLOY_APPROVED=true
+node stacks/cf/cli.ts plan standby
+```
+
+Require stage `replica`, just `snapshots` and `mailbox`, only creates on first deploy, no replacement or deletion. Stop if the bucket or Worker is already owned elsewhere. On subsequent plans require only the expected Worker change. Only after inspecting the plan:
+
+```sh
+node stacks/cf/cli.ts deploy standby
+curl -fsS "$REPLICA_ORIGIN/.well-known/rat-king/version"
+curl -sS -o /dev/null -w '%{http_code}\n' "$REPLICA_ORIGIN/"
+```
+
+Expect `STANDBY_DEPLOYED`, exact commit and version, then `503`. Set `REPLICA_ORIGIN` to the verified `https://rat-king-mailbox-replica.<account-subdomain>.workers.dev` origin, no trailing slash. The minute trigger consumes only pending objects. There is no public restore route. Check Worker logs for `REPLICA_SYNC` with `applied`, `examined`, `backlog` and `lagMs`. An empty pass proves no freshness. A failed invocation, backlog or missing source heartbeat blocks promotion.
+
+## Separate source relay
+
+Install `rclone` and the built `replica-restore` on the relay host. Inject two environment-only rclone remotes `source` (read-only S3, bucket `faux-cells`) and `target` (write access only to the isolated replica bucket plus reads for transfer verification). Disable tracing and persistent logs. The relay uses `--config /dev/null`. Never bind the live store. Use an encrypted private local volume, mode 700, for the persistent SQLite cache and cursor `REPLICA_SCRATCH`. Treat that cache and R2 as sensitive mailbox data. Do not log the stream or include it in a report.
+
+`REPLICA_INVENTORY` points to an external JSON array. Map every source scope from `celld cell list --all --json` to its original name, not its hashed DO ID. Example shape: `[{"scope":"Mailbox:abc","binding":"MAILBOX","name":"did:web:cfpreview-reader.test.invalid"}]`. Use matching fixture DIDs, service DID for `AUTH_TOKENS`, and `issuer` for `ISSUER`. No speculative mappings. Unmapped creates stop the tail. Provide one ordered JSON event per line with `directory`, `eventNotification` and `tsNs`. Start capture before seeding and retain an overlap for restart. One relay writer only.
+
+```sh
+export REPLICA_FEED_APPROVED=true
+node stacks/cf/feed.ts seed
+weed filer.meta.tail -filer="$FILER" -pathPrefix=/buckets/faux-cells/cells/ -timeAgo="$OVERLAP" | node stacks/cf/feed.ts tail
+```
+
+Run `tail` as its own supervised process with pipe failure propagation. On reconnect, resume inclusively at or before `REPLICA_SCRATCH/resume-ns` using the metadata subscription or a sufficient `-timeAgo` overlap. Alarm on pipe exit, even exit zero. Expect `REPLICA_PUBLISHED` with bytes and elapsed milliseconds for each changed cut. Check the source cursor against the filer independently. A cursor past feed retention, missing predecessor, missing object, schema mismatch, oversized cut or divergent row requires investigation and a verified new baseline, not a cursor bump.
+
+Seed lists each supplied scope once, reconstructs its epoch chain and keeps one local SQLite image. Cold mailbox seeds stay under `cold/` until the DO first activates. Other seeds and changes go to `pending/`. Tail fetches only new level-zero creates, ignores GC, renames and compactions, checks epoch and contiguous txids, applies pages to a private copy and compares tables using SQLite `EXCEPT`. Only changed rows go to R2. No raw SQL, raw pages or celld ownership records enter a DO. Native DO storage cannot mount celld pages. Each DO transaction commits deletes, inserts and the high-water mark together. Older deliveries are ignored; conflicting same-cut content fails. The Worker deletes only processed queue objects. R2 is a transport and cold seed store, not an independent archive of applied tails.
+
+## Switch and return
+
+Stop the faux source writer, capture its final cursor, drain the relay through it, stop the relay and confirm the last queue drain succeeded. Check the bucket for no pending keys and reconcile counts against the relay. No writer may run on both sides. Do not promote on missing evidence.
+
+```sh
+node stacks/cf/cli.ts plan rehearsal
+```
+
+Inspect the change to the same Worker. No new namespaces, bucket changes or destructive actions. After approval:
+
+```sh
+node stacks/cf/cli.ts deploy rehearsal
+curl -fsS "$REPLICA_ORIGIN/.well-known/rat-king/version"
+REPLICA_DRILL_APPROVED=true node stacks/cf/rehearse.ts live
+```
+
+Expect `REHEARSAL_DEPLOYED`, the same version readback and the three send/read/ack labels. The primary legs stay on one disposable local server. Only the middle leg uses Cloudflare. The drill does not edit installed clients. The client switch is a fresh client layer with the other `endpoint`, not a DNS change. For an isolated Pi client, pre-stage two private `RATKING_CONFIG` files differing only in `endpoint`; stop the reader, select the absolute alternate config path and restart. To return, stop it, restore the original path and restart. Verify the recipient receipt each way. An installed Pi or phone flip is not covered by the driver.
+
+On failure or completion close rehearsal clients, plan `standby`, inspect, deploy `standby` and repeat the version and 503 checks. Keep the stack and state. Never destroy it as drill cleanup. This reverses the endpoint and code, not writes. Do not resume a source tail over divergent rehearsal rows. Reconcile or reseed in isolation first. Preview `teardown-probe` is only for a separately destroyed preview; its existing pagination fix expects `WORKER_ABSENT_PASS` and `NAMESPACES_ABSENT_PASS`.
+
+## Limits before real traffic
+
+This is not production failover. No reverse replication, automatic promotion, distributed writer fence, automatic discovery, KV/alarm transfer or resumable large-image chunking. Exact table shapes, scalar text/safe integers/null and cuts up to 4,000,000 bytes only. Preflight sizes and stop on unsupported schemas. The relay copies a local image and scans changed cells' tables for each transaction; benchmark hot cells before sizing it. The consumer handles at most 300 cuts per minute, serially, before provider limits. Measure throughput, lag, R2 object sizes and DO row writes under representative load. Account for cold activations and source cache space. No health claim from local timings alone.
