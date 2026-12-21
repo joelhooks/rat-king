@@ -19,6 +19,38 @@ class DatabaseFailure extends Schema.TaggedError<DatabaseFailure>()(
   }
 ) {}
 
+it.effect.prop(
+  "get binds safe integers like all but reads only the first row",
+  [Schema.Int, Schema.Array(Schema.Int)],
+  ([integer, values]) =>
+    Effect.promise(async () => {
+      let reads = 0;
+
+      const database = durableSqlite({
+        sql: {
+          *exec(_query, binding) {
+            for (const value of values) {
+              reads += 1;
+              yield { binding, value };
+            }
+          },
+        },
+        transaction: (operation) => operation(),
+      });
+
+      const first = await database.get("select", BigInt(integer));
+      expect(reads).toBe(Math.min(1, values.length));
+      const rows = await database.all("select", BigInt(integer));
+      expect(rows).toEqual(
+        values.map((value) => ({ binding: Number(BigInt(integer)), value }))
+      );
+      expect(first).toEqual(rows[0]);
+      await expect(
+        database.get("select", 9_007_199_254_740_992n)
+      ).rejects.toThrow(RangeError);
+    })
+);
+
 const uninitialized = (): never => {
   throw new Error("Gate not initialized");
 };
