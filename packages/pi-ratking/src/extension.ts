@@ -1592,7 +1592,9 @@ export const ratkingExtension = (options: ExtensionOptions) =>
         markShown(id);
       }
 
-      drain?.check();
+      if (shown.size > 0) {
+        drain?.check();
+      }
     };
 
     sweeps.push(sweep);

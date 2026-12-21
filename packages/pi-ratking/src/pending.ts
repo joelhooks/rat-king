@@ -385,7 +385,10 @@ export const inbox = (host: MailHost) => {
         }
       }
     },
-    ids: () => pending.keys(),
+    ids: function* ids() {
+      yield* pending.keys();
+      yield* digested;
+    },
     shown: (id: string) => {
       pending.delete(id);
       digested.delete(id);

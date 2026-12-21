@@ -33,11 +33,19 @@ it.prop(
     Schema.Array(
       Schema.Struct({
         acked: Schema.Boolean,
+        arbited: Schema.Boolean,
         gap: Schema.Boolean,
         held: Schema.Boolean,
         id: Schema.String,
+        kind: Schema.Literals([
+          MAIL_MESSAGE,
+          "ratking_record_notice",
+          DIGEST_MESSAGE,
+          WAKE_MESSAGE,
+          "other",
+        ]),
+        malformed: Schema.Boolean,
         replace: Schema.Boolean,
-        single: Schema.Boolean,
       })
     ),
   ],
@@ -52,6 +60,10 @@ it.prop(
         entries.splice(0);
       }
 
+      if (step.acked) {
+        awaiting.delete(step.id);
+      }
+
       if (step.held) {
         held.add(step.id);
       }
@@ -60,19 +72,42 @@ it.prop(
         awaiting.add(step.id);
       }
 
-      entries.push({
-        customType: step.single ? MAIL_MESSAGE : DIGEST_MESSAGE,
-        details: step.single
-          ? { id: step.id }
-          : { ids: [step.id, "duplicate"] },
+      const single =
+        step.kind === MAIL_MESSAGE || step.kind === "ratking_record_notice";
+
+      const group = [step.id, "duplicate"];
+
+      const visible = single ? [step.id] : group;
+
+      const expected =
+        step.gap || step.malformed || step.kind === "other" ? [] : visible;
+
+      const batch = step.arbited
+        ? { followUpId: step.id, receipt: { ids: group } }
+        : { ids: group };
+
+      const details = single ? { id: step.id } : batch;
+
+      const entry = {
+        customType: step.kind,
+        details: step.malformed ? null : details,
         type: step.gap ? "message" : "custom_message",
-      });
-      const full = [...shownInHistory(entries)];
-      const index = read([...entries]);
+      };
+
+      entries.push({ entry, expected });
+      const full = [...new Set(entries.flatMap((row) => row.expected))];
+      const index = read(entries.map((row) => row.entry));
       expect([...index]).toEqual(full);
-      expect([...shownPending(index, [awaiting, held])]).toEqual(
-        full.filter((id) => held.has(id) || awaiting.has(id))
+      const settled = full.filter((id) => held.has(id) || awaiting.has(id));
+      expect([...shownPending(index, [awaiting, held])]).toEqual(settled);
+      expect([...shownPending(new Set(full), [awaiting, held])]).toEqual(
+        settled
       );
+
+      for (const id of settled) {
+        awaiting.delete(id);
+        held.delete(id);
+      }
     }
   }
 );
