@@ -9,7 +9,15 @@ import { evalStack } from "alchemy/EvalStack";
 import { layerNonInteractive } from "alchemy/Interaction";
 import * as Plan from "alchemy/Plan";
 import { localState } from "alchemy/State/LocalState";
-import { Clock, Config, Effect, FileSystem, Layer, Schema } from "effect";
+import {
+  Clock,
+  Config,
+  Effect,
+  FileSystem,
+  Layer,
+  Option,
+  Schema,
+} from "effect";
 import { FetchHttpClient, HttpClient } from "effect/http";
 
 import { provision } from "../../apps/mailbox/cli/provision.ts";
@@ -684,6 +692,8 @@ export const healthDigest = (previous?: string, config?: StageConfigValue) =>
       yield* Config.String("RAT_KING_LIVE_NODE")
     );
 
+    const mirror = yield* Config.option(Config.String("RAT_KING_CELLS_MIRROR"));
+
     const collected = yield* collectHealth(
       yield* HostShell,
       {
@@ -694,6 +704,9 @@ export const healthDigest = (previous?: string, config?: StageConfigValue) =>
         dataRoot: host.dataRoot,
         healthUrl: `${workerUrl(stage, host)}/.well-known/celld/health`,
         home: host.home,
+        mirrorRoot: Option.isSome(mirror)
+          ? yield* Config.String("RAT_KING_MIRROR_ROOT")
+          : undefined,
         publicIPv4: workerIPv4(stage, host),
         sidecar: yield* Config.Boolean("RAT_KING_CLAUDE_SIDECAR").pipe(
           Config.withDefault(false)

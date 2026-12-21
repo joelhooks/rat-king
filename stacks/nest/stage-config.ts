@@ -37,6 +37,10 @@ export const RuntimeConfig = Schema.Struct({
   RAT_KING_BACKUP_ARCHIVE_ROOT: OptionalText,
   RAT_KING_BACKUP_ROOT: Text,
   RAT_KING_BUCKET: OptionalText,
+  RAT_KING_BUCKET_FSYNC: OptionalBoolean,
+  RAT_KING_CELLS_MIRROR: Schema.optionalKey(
+    Schema.Literals(["seed", "resume"])
+  ),
   RAT_KING_CLAUDE_SIDECAR: Schema.Boolean,
   RAT_KING_CLI_OUTPUT: Text,
   RAT_KING_COMMIT: Text,
@@ -53,6 +57,7 @@ export const RuntimeConfig = Schema.Struct({
   RAT_KING_LIVE_NODE: Text,
   RAT_KING_LOCAL_AGENT: OptionalText,
   RAT_KING_LOCAL_DID: OptionalText,
+  RAT_KING_MIRROR_ROOT: OptionalText,
   RAT_KING_MODEL_GATEWAY_SECRET_NAME: OptionalText,
   RAT_KING_NAME_STATE_VIEWS: OptionalText,
   RAT_KING_OBSERVER_DIDS: Schema.Array(Text),

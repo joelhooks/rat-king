@@ -57,6 +57,22 @@ const healthy = (now: number): HealthFacts => ({
 });
 
 it.prop(
+  "mirror evidence older than five minutes or missing fails the fleet digest",
+  [epoch, positive],
+  ([now, excess]) => {
+    const base = healthy(now);
+
+    expect(assess({ ...base, mirrorLagSeconds: 300 }).status).toBe("ok");
+    expect(assess({ ...base, mirrorLagSeconds: 300 + excess }).status).toBe(
+      "fail"
+    );
+    expect(
+      assess({ ...base, unavailable: { "backup.mirror": "missing" } }).status
+    ).toBe("fail");
+  }
+);
+
+it.prop(
   "stop duration warns at one millisecond over the budget, not at the budget",
   [epoch, positive],
   ([now, excess]) => {

@@ -13,6 +13,7 @@ import { AlarmSourcesOff } from "./alarm-config.ts";
 import { BACKUP_OWNER, backupCover } from "./alarm-maintenance.ts";
 import { nodeService, storeService } from "./backup.ts";
 import { healthScript } from "./health-script.ts";
+import { mirrorHealth } from "./mirror-health.ts";
 import {
   readStopMemoryJournal,
   rememberStopMemory,
@@ -153,6 +154,7 @@ export const Facts = Schema.Struct({
       foreign: Schema.optionalKey(Schema.Array(Schema.String)),
     })
   ),
+  mirrorLagSeconds: Schema.optionalKey(Count),
   objectHistory: Schema.optionalKey(Schema.Array(ObjectSample)),
   observedAt: Instant,
   retention: Schema.NullOr(Run),
@@ -556,6 +558,15 @@ const backupFindings = (facts: HealthFacts): Findings => {
   const warnings: string[] = [];
   const { newest, lastRun } = facts.backup;
 
+  if ("backup.mirror" in facts.unavailable) {
+    failures.push("cells mirror unavailable");
+  } else if (
+    facts.mirrorLagSeconds !== undefined &&
+    facts.mirrorLagSeconds > 300
+  ) {
+    failures.push(`cells mirror cursor ${facts.mirrorLagSeconds}s behind`);
+  }
+
   if (newest === null && !("backup.newest" in facts.unavailable)) {
     failures.push("no complete backup");
   }
@@ -925,6 +936,7 @@ const Slots = Schema.fromJsonString(
 
 export interface HealthInput {
   readonly backupRoot: string;
+  readonly mirrorRoot?: string | undefined;
   readonly bucket: string;
   readonly dataRoot: string;
   readonly healthUrl: string;
@@ -1193,6 +1205,23 @@ export const collectHealth = Effect.fn("Nest.health")(function* collectHealth(
       health: field("health", health),
       lastRun: field("backup.lastRun", lastRun),
       listeners: field("listeners", listeners),
+      mirror:
+        input.mirrorRoot === undefined
+          ? Effect.succeed(null)
+          : field(
+              "backup.mirror",
+              stdout([
+                "/usr/bin/python3",
+                "-c",
+                mirrorHealth,
+                input.mirrorRoot,
+                input.bucket,
+              ]).pipe(
+                Effect.flatMap(
+                  Schema.decodeEffect(Schema.fromJsonString(Count))
+                )
+              )
+            ),
       newest: field("backup.newest", newest),
       nextRun: field(
         "backup.nextRun",
@@ -1229,7 +1258,10 @@ export const collectHealth = Effect.fn("Nest.health")(function* collectHealth(
     DateTime.toEpochMillis(observedAt)
   );
 
+  const lag = facts.mirror === null ? {} : { mirrorLagSeconds: facts.mirror };
+
   return {
+    ...lag,
     backup: {
       lastRun: facts.lastRun?.run ?? null,
       newest: facts.newest,
