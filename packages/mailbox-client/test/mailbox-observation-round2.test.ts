@@ -1,7 +1,7 @@
 import { it } from "@effect/vitest";
 import { TransportFailure } from "@rat-king/lexicon/transport-failure";
 import { XrpcFailure } from "@rat-king/lexicon/xrpc-failure";
-import { DateTime, Effect, Schema } from "effect";
+import { Cause, DateTime, Effect, Schema } from "effect";
 import { expect } from "vitest";
 
 import { clientError, MailboxClientError } from "../src/error.ts";
@@ -215,7 +215,7 @@ it.prop(
 );
 
 it.prop(
-  "only a known service-auth transport outage is retryable; its opaque cause is not forwarded",
+  "timeouts and known service-auth outages are retryable without forwarding their opaque causes",
   [id],
   ([n]) => {
     const cause = new Error(`fixture-${n}`);
@@ -231,6 +231,9 @@ it.prop(
       new TransportFailure({ cause, reason: `Other transport failure ${n}` })
     );
 
+    expect(clientError(new Cause.TimeoutError(cause.message))).toEqual(
+      uncertain
+    );
     expect(uncertain).toEqual(
       new MailboxClientError({
         error: "MailboxUnavailable",

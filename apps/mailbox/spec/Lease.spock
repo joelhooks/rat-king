@@ -1,0 +1,71 @@
+struct State {
+    issued: Int,
+    current: Int,
+    left: Int,
+    right: Int,
+    live: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State { issued: 0, current: 0, left: 0, right: 0, live: false }
+    }
+
+    fn accepts(self, fence: Int) -> Bool {
+        self.live && self.current != 0 && self.current == fence
+    }
+
+    action acquire(self, left: Bool) -> State {
+        require !self.live || self.accepts(if left { self.right } else { self.left });
+        let fresh = self.issued + 1;
+        Self {
+            ..self,
+            issued: fresh,
+            current: fresh,
+            left: if left { fresh } else { self.left },
+            right: if left { self.right } else { fresh },
+            live: true,
+        }
+    }
+
+    action renew(self, fence: Int) -> State {
+        require self.accepts(fence);
+        self
+    }
+
+    action release(self, fence: Int) -> State {
+        require self.accepts(fence);
+        Self { ..self, live: false }
+    }
+
+    action next(self) -> State {
+        any {
+            self.acquire(true),
+            self.acquire(false),
+            self.renew(self.left),
+            self.renew(self.right),
+            self.release(self.left),
+            self.release(self.right),
+            Self { ..self, live: false },
+            Self { ..self, current: 0, live: false },
+        }
+    }
+
+    fn reachable_fences(self) -> Bool {
+        self.issued >= 0 && self.left <= self.issued && self.right <= self.issued
+        && (self.live ==> self.current == self.issued && self.current > 0)
+    }
+
+    fn exactly_one_live_fence(self) -> Bool {
+        (self.live == (self.accepts(self.left) || self.accepts(self.right)))
+        && !(self.accepts(self.left) && self.accepts(self.right))
+    }
+}
+
+model fresh_fences {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+    invariants = [State::exactly_one_live_fence];
+    inductive = [State::reachable_fences, State::exactly_one_live_fence];
+}

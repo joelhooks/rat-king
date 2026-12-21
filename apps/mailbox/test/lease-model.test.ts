@@ -36,6 +36,7 @@ import {
   leaseLayer,
 } from "../src/mailbox.ts";
 import { SenderFence } from "../src/sender-fence.ts";
+import { sqliteStore } from "../src/sqlite.ts";
 import { MailboxStore } from "../src/store.ts";
 import type { Transaction } from "../src/store.ts";
 import { TestFailure } from "./celld.ts";
@@ -596,6 +597,114 @@ it.effect(
       const admitted = yield* Fiber.join(inFlight);
       expect(admitted.receipt.state).toBe("accepted");
     }).pipe(Effect.scoped)
+);
+
+it.effect.prop(
+  "a lost lease row fences the dead reader; a failed replacement never reports success and retry recovers exactly one grant",
+  [
+    Schema.Boolean,
+    Schema.Int.check(Schema.isBetween({ maximum: 1000, minimum: 1 })),
+  ],
+  ([committed, downtime]) =>
+    Effect.gen(function* interruptedGrant() {
+      const { sql, layer } = yield* testStore;
+
+      const authority = (store: typeof layer) =>
+        LeaseAuthority.pipe(
+          Effect.provide(leaseLayer.pipe(Layer.provide(store)))
+        );
+
+      const leases = yield* authority(layer);
+      const request = acquireInput(yield* Clock.currentTimeMillis, 10_000);
+      const dead = fenceInput(yield* leases.acquire(request));
+      yield* leases.check(dead);
+      yield* TestClock.adjust(downtime);
+      sql.exec("DELETE FROM lease WHERE singleton=1");
+      yield* refused(leases.check(dead), "LeaseMismatch");
+      yield* refused(leases.resolve(request.did), "LeaseNotFound");
+      const failure = new TestFailure({ message: "store 500" });
+
+      const broken = yield* authority(
+        sqliteStore(
+          {
+            ...sql,
+            transaction: (operation) => {
+              sql.transaction(() => {
+                operation();
+
+                if (!committed) {
+                  throw failure;
+                }
+              });
+              throw failure;
+            },
+          },
+          recipientDid
+        )
+      );
+
+      const replacement = {
+        ...request,
+        attempt: "a".repeat(32),
+        harness: { ...request.harness, sessionId: "replacement" },
+      };
+
+      expect(yield* Effect.flip(broken.acquire(replacement))).toMatchObject({
+        error: "MailboxUnavailable",
+        status: 503,
+      });
+      const before = yield* Effect.result(leases.resolve(request.did));
+
+      if (committed) {
+        expect(Result.isSuccess(before)).toBe(true);
+      } else {
+        expect(before).toMatchObject({ failure: { error: "LeaseNotFound" } });
+      }
+
+      yield* TestClock.adjust(1);
+      const grant = yield* leases.acquire(replacement);
+
+      if (Result.isSuccess(before)) {
+        expect(grant).toEqual(before.success);
+      }
+
+      yield* leases.check(fenceInput(grant));
+      yield* refused(leases.release(dead), "LeaseMismatch");
+      yield* refused(
+        leases.renew({ ...dead, expiresAt: request.expiresAt }),
+        "LeaseMismatch"
+      );
+      expect(yield* leases.resolve(request.did)).toEqual(grant);
+    }).pipe(Effect.scoped),
+  { arbitrary: { runs: 12 } }
+);
+
+it.effect.prop(
+  "incomplete reader identities and malformed attempts never create a lease",
+  [Schema.Literals(["pi", "claude", "opencode", "codex"])],
+  ([kind]) =>
+    Effect.gen(function* invalidReader() {
+      const storage = yield* testStore;
+
+      const leases = yield* LeaseAuthority.pipe(
+        Effect.provide(leaseLayer.pipe(Layer.provide(storage.layer)))
+      );
+
+      const request = acquireInput(yield* Clock.currentTimeMillis, 10_000);
+      yield* refused(
+        leases.acquire({ ...request, attempt: "not-an-attempt" }),
+        "InvalidRequest"
+      );
+
+      const { harness } = yield* Schema.decodeUnknownEffect(Acquire.Input)({
+        ...request,
+        harness: { $type: `sh.mschf.ratking.runtime.lease#${kind}` },
+      });
+
+      yield* refused(leases.acquire({ ...request, harness }), "InvalidRequest");
+      yield* refused(leases.resolve(request.did), "LeaseNotFound");
+    }).pipe(Effect.scoped),
+  { arbitrary: { runs: 8 } }
 );
 
 it.effect("legacy lease row expands without resetting generation", () =>

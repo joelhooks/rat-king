@@ -14,8 +14,10 @@ import {
 } from "effect";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
+import { transition } from "xstate";
+import { getShortestPaths } from "xstate/graph";
 
-import { consume } from "../src/consume.ts";
+import { consume, consumerMachine } from "../src/consume.ts";
 import { MailboxClientError } from "../src/error.ts";
 import { RatKingMailbox } from "../src/mailbox.ts";
 import type { AcquireRequest } from "../src/mailbox.ts";
@@ -243,6 +245,122 @@ it.effect("a release that is never answered does not hold the reader", () =>
     yield* run(10_000);
     expect(fiber.pollUnsafe()).toBeDefined();
   }).pipe(Effect.scoped)
+);
+
+it.prop(
+  "no ownership loss or shutdown path can return to consumption on a late acquisition",
+  [Schema.Literals(["LOST", "STOP"])],
+  ([type]) => {
+    const paths = getShortestPaths(consumerMachine);
+    expect(new Set(paths.map(({ state }) => state.value))).toEqual(
+      new Set([
+        "acquiring",
+        "waiting",
+        "consuming",
+        "retrying",
+        "releasing",
+        "closed",
+      ])
+    );
+
+    for (const { state } of paths) {
+      if (state.value === "consuming" || state.value === "retrying") {
+        const [releasing] = transition(consumerMachine, state, { type });
+        expect(releasing.value).toBe("releasing");
+
+        const [late] = transition(consumerMachine, releasing, {
+          type: "ACQUIRED",
+        });
+
+        expect(late.value).toBe("releasing");
+
+        const [closed] = transition(consumerMachine, late, {
+          type: "RELEASED",
+        });
+
+        expect(closed.status).toBe("done");
+      }
+
+      if (state.value === "waiting") {
+        const [late] = transition(consumerMachine, state, { type: "ACQUIRED" });
+        expect(late.value).toBe("waiting");
+        expect(
+          transition(consumerMachine, late, { type: "RETRY" })[0].value
+        ).toBe("acquiring");
+      }
+    }
+  },
+  { arbitrary: { runs: 8 } }
+);
+
+it.effect.prop(
+  "a 500 resolving a held lease is not a grant; after restart a vanished holder allows retry without a phantom release",
+  [Schema.Int.check(Schema.isBetween({ maximum: 3, minimum: 1 }))],
+  ([misses]) =>
+    Effect.gen(function* tornRead() {
+      const { mailbox, server } = yield* fake({ from: 0, until: 0 });
+      let probes = 0;
+      let grants = 0;
+
+      const recovering = {
+        ...mailbox,
+        lease: {
+          ...mailbox.lease,
+          acquire: (input: AcquireRequest) =>
+            Effect.suspend(() =>
+              probes <= misses
+                ? Effect.fail(
+                    new MailboxClientError({
+                      error: "LeaseHeld",
+                      reason: "held",
+                      status: 409,
+                    })
+                  )
+                : mailbox.lease.acquire(input)
+            ),
+          resolve: () =>
+            Effect.suspend(() => {
+              probes += 1;
+
+              return probes === 1
+                ? Effect.fail(
+                    new MailboxClientError({
+                      error: "MailboxUnavailable",
+                      reason: "missing object",
+                      status: 500,
+                    })
+                  )
+                : mailbox.lease.resolve(did);
+            }),
+        },
+      };
+
+      const read = consume(recovering, did, () => Effect.void, {
+        harness,
+        leaseOnly: true,
+        onAcquired: () =>
+          Effect.sync(() => {
+            grants += 1;
+          }),
+      });
+
+      expect(yield* Effect.flip(read)).toMatchObject({
+        error: "MailboxUnavailable",
+        status: 500,
+      });
+      expect([grants, server.releases]).toEqual([0, 0]);
+      const reader = yield* read.pipe(Effect.forkScoped);
+      yield* run(8000);
+      expect([probes, grants, server.acquires, server.releases]).toEqual([
+        misses + 1,
+        1,
+        1,
+        0,
+      ]);
+      yield* Fiber.interrupt(reader);
+      expect(server.releases).toBe(1);
+    }).pipe(Effect.scoped),
+  { arbitrary: { runs: 6 } }
 );
 
 it.effect("a lease held by another reader is never taken over", () =>
