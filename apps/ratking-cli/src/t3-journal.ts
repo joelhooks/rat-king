@@ -11,6 +11,7 @@ const Integer = (key: string) =>
   Schema.decodeUnknownSync(Schema.Struct({ [key]: Schema.Int }));
 
 const Attempt = Schema.Struct({
+  answered: Schema.Literals([0, 1]),
   marker: Schema.NullOr(Schema.String),
   settle: Schema.String,
 });
@@ -182,6 +183,12 @@ export const journal = (db: DatabaseSync) => {
   });
 
   return {
+    answered: (name: string, settle: string) =>
+      local("Could not record T3 answering a pending question", () => {
+        prepare(
+          "UPDATE deliveries SET checks = json_set(checks, '$.answered', 1) WHERE name = ? AND settle = ? AND receipt IS NULL"
+        ).run(name, settle);
+      }),
     backoff: (name: string, settle: string, now: number) =>
       local("Could not record T3 send backoff", () => {
         db.exec("BEGIN IMMEDIATE");
@@ -386,7 +393,7 @@ export const journal = (db: DatabaseSync) => {
     uncertain: (name: string) =>
       local("Could not read unresolved T3 attempt", () => {
         const row = prepare(
-          "SELECT settle, json_extract(checks, '$.marker') AS marker FROM deliveries WHERE name = ? AND receipt IS NULL LIMIT 1"
+          "SELECT settle, json_extract(checks, '$.marker') AS marker, json_extract(checks, '$.answered') IS 1 AS answered FROM deliveries WHERE name = ? AND receipt IS NULL LIMIT 1"
         ).get(name);
 
         return row === undefined

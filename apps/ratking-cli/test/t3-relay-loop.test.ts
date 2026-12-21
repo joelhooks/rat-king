@@ -220,13 +220,13 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
 
   const loop = relaySeat({
     adapter: {
-      check: (_thread, quietMs, gate) =>
+      check: (_thread, quietMs) =>
         Effect.gen(function* check() {
           if (state.status === "fault") {
             return yield* thrown;
           }
 
-          if (state.status === "running" && gate?.queueBusy !== true) {
+          if (state.status === "running") {
             return null;
           }
 
@@ -265,6 +265,14 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
           const ids = [...text.matchAll(/"id":"mail-(?<id>\d+)"/gu)].map(
             (match) => Number(match.groups?.id)
           );
+
+          if (state.status === "answered") {
+            return {
+              delivery: "answered" as const,
+              requestId: "request-1",
+              threadId: thread,
+            };
+          }
 
           if (state.status === "backoff") {
             return null;
@@ -427,7 +435,7 @@ it.effect.prop(
       state.wake = "on";
       state.quietSince = 0;
       state.urgentSenders = ["vip", "other"];
-      state.status = "running";
+      state.status = "idle";
       const reader = yield* Effect.forkScoped(loop);
       yield* TestClock.adjust(1);
       yield* add(1);
@@ -449,6 +457,35 @@ it.effect.prop(
       expect(actual.acked).toEqual([4, ...ids]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 4 } }
+);
+
+it.effect(
+  "a question answered by the CLI alarms once and stays unresolved without ack or retry after restart",
+  () =>
+    Effect.gen(function* answered() {
+      const { actual, add, loop, receipts, state } = yield* modelRig();
+      state.wake = "on";
+      state.ready = true;
+      state.status = "answered";
+      const reader = yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* add(1, "operator");
+      yield* tick;
+      expect(actual.notices).toHaveLength(1);
+      expect(actual.notices[0]).toContain("answered a pending question");
+      yield* Fiber.interrupt(reader);
+      yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* add(1, "operator");
+      yield* TestClock.adjust("3 minutes");
+      expect(actual.notices).toHaveLength(1);
+      expect(actual.attempts).toBe(1);
+      expect(actual.acked).toEqual([]);
+      expect(yield* receipts.seen(record.name, "mail-1")).toBeNull();
+      expect(yield* receipts.uncertain(record.name)).toMatchObject({
+        answered: 1,
+      });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
 it.effect.each(["vip", "sender"])(

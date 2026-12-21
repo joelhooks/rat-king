@@ -249,11 +249,16 @@ it.effect.each([
   "archived",
   "completed",
   "idle",
+  "answered",
 ] as const)(
-  "VIP gate on %s respects input requests, queues only running work and ignores background-only holds",
+  "VIP gate on %s admits only settled work and distinguishes answered receipts",
   (state) =>
     Effect.gen(function* vipGate() {
-      const { base, file } = yield* fixture(state, state === "pending" ? 1 : 0);
+      const { base, file } = yield* fixture(
+        state === "answered" ? "completed" : state,
+        state === "pending" ? 1 : 0
+      );
+
       const db = new DatabaseSync(file);
 
       try {
@@ -263,21 +268,29 @@ it.effect.each([
 
         const gate = {
           hold: () => Effect.void,
-          queueBusy: true,
+          prioritySender: true,
           seat: "test-seat",
         };
 
         const proof = yield* adapter.check("thread-1", 0, gate);
         expect(proof !== null).toBe(
-          ["running", "idle", "completed"].includes(state)
+          ["answered", "idle", "completed"].includes(state)
         );
 
         if (proof !== null) {
-          expect(proof.activeRunId).toBe(state === "running" ? "run-1" : null);
-          const delivery = state === "running" ? "queued" : "started";
-          const receipt = { delivery, runId: "next-run", threadId: "thread-1" };
+          expect(proof.activeRunId).toBeNull();
+          const delivery = state === "idle" ? "queued" : "started";
 
-          if (state !== "idle") {
+          const receipt =
+            state === "answered"
+              ? {
+                  delivery: "answered",
+                  requestId: "request-1",
+                  threadId: "thread-1",
+                }
+              : { delivery, runId: "next-run", threadId: "thread-1" };
+
+          if (state === "completed") {
             Object.assign(receipt, { messageId: "message-1" });
           }
 
@@ -427,7 +440,11 @@ it.effect.each([
           "thread-1",
           0,
           mode === "relay-timeout"
-            ? { hold: () => Effect.void, queueBusy: true, seat: "example/seat" }
+            ? {
+                hold: () => Effect.void,
+                prioritySender: true,
+                seat: "example/seat",
+              }
             : undefined
         )
         .pipe(
