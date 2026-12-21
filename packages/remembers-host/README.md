@@ -100,6 +100,17 @@ Canary mode runs the configured slice through the same model, judge, store and r
 
 Recheck requests are retained as safe pending jobs in the control database. This package does not implement an Awakes deadline scheduler.
 
+## Remove the supervisor and worker, keep recall
+
+Run `pnpm test packages/remembers-host/test/removal.test.ts` for the local L6 experiment. It uses the public host runtime, real SQLite files and a synthetic recipient with durable receipts checked against the mailbox send schema. The resource plan, clock and delivery endpoint are fixtures, not a deployed instance.
+
+1. Stop new admissions. In `off` mode the installed supervisor still audits debt. A completed report stays sent. Retry a lost acknowledgement with the persisted wire. An alarm receipt does not complete the missing report.
+2. Refuse removal while any outbox delivery is uncertain, any recheck is pending or any unfinished report lacks a disposition. The fixture records each confirmed alarm's report ID under the recovery owner in the control database. It never advances the cursor to dispose of work.
+3. Disconnect the launch service, worker triggers, queue, subscription, timer, routes and bindings. In the host composition omit `RemembersHost`, its worker build, executable entries and the `@rat-king/remembers-host` dependency. There is no replacement scheduler. The instance operator retains the directory, configuration and worker state. Recall reopens the same control and project databases read-only. Recovery owns the notice ledger and report handoffs. Speaks retains its receipts.
+4. Typecheck and bundle the retained consumer outside the workspace. A fresh process must return the same recall hit and receipt and expose no host actions or resources. A stale job, obsolete route, subscription and two days of clock advancement must cause zero model calls, polls, wakes or sends. Reattaching the original provision must not send another notice.
+
+This is not a live shutdown procedure. Removing a declaration alone does not stop a retained launch service or worker. The experiment neither authorizes nor verifies resource destruction.
+
 ## Qualification and rollout
 
 ```sh
