@@ -156,6 +156,7 @@ const rig = Effect.fn("Test.attendRig")(function* makeRig(
 
   const loop = relaySeat({
     adapter: {
+      acceptedRun: () => Effect.succeed(null),
       check: (_thread, quietMs) =>
         Clock.currentTimeMillis.pipe(
           Effect.map((now) =>

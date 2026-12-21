@@ -176,7 +176,7 @@ interface HeldMail {
 interface SeatOptions {
   readonly adapter: Pick<
     ReturnType<typeof t3>,
-    "check" | "projection" | "send"
+    "acceptedRun" | "check" | "projection" | "send"
   >;
   readonly follow: (
     deliver: HeldDelivery,
@@ -257,20 +257,59 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       "T3 relay answered a pending question with mail; stop and review the thread before reconciling"
     );
 
-  const unresolvedAlarm = (now: number) =>
+  const resolveAttempt = (latest: string | null) =>
     Effect.gen(function* unresolved() {
       const attempt = yield* receipts.uncertain(name);
 
-      if (attempt?.answered === 1) {
-        yield* hold("answered a pending question");
-
-        return yield* answeredAlarm(attempt.settle);
+      if (attempt === null) {
+        return;
       }
 
-      yield* hold("uncertain");
+      if (attempt.answered === 1) {
+        yield* hold("answered a pending question");
 
-      return yield* alarm(
-        `uncertain:${hour(now)}`,
+        yield* answeredAlarm(attempt.settle);
+
+        return;
+      }
+
+      const runId =
+        attempt.marker !== null && attempt.marker.length > 0
+          ? yield* adapter.acceptedRun(thread, attempt.marker)
+          : null;
+
+      if (runId !== null) {
+        yield* receipts.finish(
+          name,
+          attempt.settle,
+          { delivery: "reconciled", runId, threadId: thread },
+          yield* Clock.currentTimeMillis
+        );
+
+        yield* Effect.logInfo("T3 relay reconciled delivery by batch marker", {
+          name,
+          runId,
+        });
+
+        return;
+      }
+
+      if (latest !== null && latest !== attempt.settle) {
+        const key = `advanced:${attempt.settle}`;
+
+        if (!(yield* receipts.notice(name, key))) {
+          yield* receipts.noted(name, key);
+          yield* Effect.logInfo(
+            "T3 thread advanced without delivery proof; mail held without retry",
+            { name }
+          );
+        }
+
+        return;
+      }
+
+      yield* alarm(
+        `uncertain:${attempt.settle}`,
         "T3 relay acceptance uncertain; wake held"
       );
     });
@@ -602,8 +641,6 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     const blocked = wakeBlock(bar, now, config.wakesPerHour ?? 6);
 
     if (blocked === "uncertain") {
-      yield* unresolvedAlarm(now);
-
       return true;
     }
 
@@ -681,6 +718,8 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     if (!drained) {
       return true;
     }
+
+    yield* resolveAttempt(current.run_id);
 
     return yield* processHeld(config, desks.held);
   }).pipe(

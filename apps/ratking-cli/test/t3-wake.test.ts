@@ -2,6 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
+import { runCommand } from "@rat-king/ratking-client/process";
 import { readWakeProjection } from "@rat-king/ratking-client/t3-projection";
 import {
   Arbitrary,
@@ -242,6 +243,29 @@ it.effect(
     )
 );
 
+it.effect.each([true, false])(
+  "stderr capture %s drains a chatty child and keeps only the opted-in byte tail",
+  (capture) =>
+    Effect.gen(function* stderrTail() {
+      const result = yield* runCommand(
+        [
+          process.execPath,
+          "-e",
+          "process.stderr.write('x'.repeat(1048576)); process.stderr.write('end'); process.stdout.write('ok')",
+        ],
+        undefined,
+        capture ? { captureStderrTail: true } : undefined
+      );
+
+      const expected = { code: 0, stdout: "ok" };
+      expect(result).toStrictEqual(
+        capture
+          ? { ...expected, stderrTail: `${"x".repeat(4093)}end` }
+          : expected
+      );
+    }).pipe(Effect.provide(NodeServices.layer))
+);
+
 it.effect.each([
   "running",
   "waiting",
@@ -250,12 +274,13 @@ it.effect.each([
   "completed",
   "idle",
   "answered",
+  "failed-send",
 ] as const)(
   "VIP gate on %s admits only settled work and distinguishes answered receipts",
   (state) =>
     Effect.gen(function* vipGate() {
       const { base, file } = yield* fixture(
-        state === "answered" ? "completed" : state,
+        state === "answered" || state === "failed-send" ? "completed" : state,
         state === "pending" ? 1 : 0
       );
 
@@ -274,7 +299,7 @@ it.effect.each([
 
         const proof = yield* adapter.check("thread-1", 0, gate);
         expect(proof !== null).toBe(
-          ["answered", "idle", "completed"].includes(state)
+          ["answered", "idle", "completed", "failed-send"].includes(state)
         );
 
         if (proof !== null) {
@@ -314,13 +339,19 @@ it.effect.each([
 
               return ChildProcessSpawner.makeHandle({
                 all: stdout,
-                exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+                exitCode: Effect.succeed(
+                  ChildProcessSpawner.ExitCode(state === "failed-send" ? 17 : 0)
+                ),
                 getInputFd: () => Sink.drain,
                 getOutputFd: () => Stream.empty,
                 isRunning: Effect.succeed(false),
                 kill: () => Effect.void,
                 pid: ChildProcessSpawner.ProcessId(1),
-                stderr: Stream.empty,
+                stderr: Stream.succeed(
+                  new TextEncoder().encode(
+                    "EACCES\nquoted mail\nECONNRESET private\nETIMEDOUT confidential"
+                  )
+                ),
                 stdin: Sink.drain,
                 stdout,
                 unref: Effect.succeed(Effect.void),
@@ -328,16 +359,24 @@ it.effect.each([
             })
           );
 
-          expect(
-            yield* adapter
-              .send("thread-1", "quoted mail", proof)
-              .pipe(
-                Effect.provideService(
-                  ChildProcessSpawner.ChildProcessSpawner,
-                  fake
-                )
+          const sent = adapter
+            .send("thread-1", "quoted mail", proof)
+            .pipe(
+              Effect.provideService(
+                ChildProcessSpawner.ChildProcessSpawner,
+                fake
               )
-          ).toEqual(receipt);
+            );
+
+          if (state === "failed-send") {
+            expect(yield* Effect.flip(sent)).toMatchObject({
+              reason:
+                "T3 acceptance is unknown (exit 17; stderr: unclassified, connection lost, timeout)",
+            });
+          } else {
+            expect(yield* sent).toEqual(receipt);
+          }
+
           db.exec(
             "INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('thread-1','pending')"
           );

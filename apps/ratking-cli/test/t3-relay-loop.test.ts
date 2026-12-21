@@ -218,8 +218,18 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
       return yield* ready;
     });
 
+  let lostMarker = "";
+
   const loop = relaySeat({
     adapter: {
+      acceptedRun: (target, marker) =>
+        Effect.sync(() =>
+          target === thread &&
+          marker === lostMarker &&
+          state.status === "proven"
+            ? "recovered"
+            : null
+        ),
       check: (_thread, quietMs) =>
         Effect.gen(function* check() {
           if (state.status === "fault") {
@@ -250,7 +260,7 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
           const projected =
             state.status === "archived"
               ? { ...projection, archived_at: date }
-              : projection;
+              : { ...projection, run_id: state.settle };
 
           return Option.getOrUndefined(
             Option.liftPredicate(projected, () => state.status !== "missing")
@@ -265,6 +275,14 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
           const ids = [...text.matchAll(/"id":"mail-(?<id>\d+)"/gu)].map(
             (match) => Number(match.groups?.id)
           );
+
+          if (state.status === "lost") {
+            lostMarker = text.slice(0, text.indexOf("\n") + 1);
+
+            return yield* new RelayFault({
+              reason: "T3 acceptance is unknown",
+            });
+          }
 
           if (state.status === "answered") {
             return {
@@ -457,6 +475,45 @@ it.effect.prop(
       expect(actual.acked).toEqual([4, ...ids]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 4 } }
+);
+
+it.effect.each(["advanced", "unchanged"])(
+  "%s thread waits for marker proof after lost receipt without repeating alarms or sending again",
+  (mode) =>
+    Effect.gen(function* recover() {
+      const { actual, add, loop, receipts, state } = yield* modelRig();
+      state.wake = "on";
+      state.ready = true;
+      state.status = "lost";
+      const reader = yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* add(1, "operator");
+      yield* tick;
+      expect(actual.attempts).toBe(1);
+
+      if (mode === "advanced") {
+        state.settle = "later";
+      }
+
+      yield* tick;
+      const count = actual.notices.length;
+      yield* Fiber.interrupt(reader);
+      yield* TestClock.adjust("2 hours");
+      yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* add(1, "operator");
+      yield* tick;
+      expect(actual.notices).toHaveLength(count);
+      expect(actual.acked).toEqual([]);
+      expect(yield* receipts.seen(record.name, "mail-1")).toBeNull();
+      state.status = "proven";
+      yield* tick;
+      yield* tick;
+      expect(yield* receipts.uncertain(record.name)).toBeNull();
+      expect(yield* receipts.seen(record.name, "mail-1")).toBe("accepted");
+      expect(actual.acked).toEqual([1]);
+      expect(actual.attempts).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
 it.effect(

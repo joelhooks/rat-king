@@ -28,6 +28,34 @@ const ThreadView = Schema.Struct({
 
 const Show = Schema.fromJsonString(Schema.Struct({ thread: ThreadView }));
 
+const diagnostic = (line: string) => {
+  if (/ETIMEDOUT|timed?\s*out/iu.test(line)) {
+    return "timeout";
+  }
+
+  if (/ECONNREFUSED|connection refused/iu.test(line)) {
+    return "connection refused";
+  }
+
+  if (/ECONNRESET|EPIPE|socket closed|broken pipe/iu.test(line)) {
+    return "connection lost";
+  }
+
+  if (/SQLITE_BUSY|database is locked/iu.test(line)) {
+    return "database busy";
+  }
+
+  if (/EACCES|permission denied|unauthorized/iu.test(line)) {
+    return "access denied";
+  }
+
+  if (/pending question|needs input/iu.test(line)) {
+    return "input required";
+  }
+
+  return "unclassified";
+};
+
 const Accepted = Schema.Struct({
   delivery: Schema.Literals(["started", "queued"]),
   messageId: Schema.optionalKey(Schema.NonEmptyString),
@@ -313,7 +341,8 @@ export const t3 = (binary: string, base: string) => {
 
     const sent = yield* runCommand(
       [binary, "thread", "send", "--base-dir", base, "--json", threadId, "-"],
-      new TextEncoder().encode(text)
+      new TextEncoder().encode(text),
+      { captureStderrTail: true }
     );
 
     if (sent.code === 2) {
@@ -321,7 +350,13 @@ export const t3 = (binary: string, base: string) => {
     }
 
     if (sent.code !== 0) {
-      return yield* new RelayFault({ reason: "T3 acceptance is unknown" });
+      const tail = sent.stderrTail?.trim() ?? "";
+
+      const reasons = tail.split(/\r?\n/u).slice(-3).map(diagnostic).join(", ");
+
+      return yield* new RelayFault({
+        reason: `T3 acceptance is unknown (exit ${sent.code}; stderr: ${tail.length > 0 ? reasons : "empty"})`,
+      });
     }
 
     const receipt = yield* Schema.decodeEffect(SendResult)(sent.stdout);
