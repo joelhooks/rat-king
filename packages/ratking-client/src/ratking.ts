@@ -2694,17 +2694,26 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       const timing = yield* OutboxTiming;
       let stalls = 0;
 
-      for (;;) {
-        const ceiling = Math.min(timing.tickCapMs, timing.tickMs * 2 ** stalls);
+      const ticks = Schedule.forever.pipe(
+        Schedule.addDelay(() =>
+          Random.nextBetween(0.5, 1).pipe(
+            Effect.map((share) => {
+              const ceiling = Math.min(
+                timing.tickCapMs,
+                timing.tickMs * 2 ** stalls
+              );
 
-        const share = yield* Random.nextBetween(0.5, 1);
+              return Duration.millis(Math.round(ceiling * share));
+            })
+          )
+        )
+      );
 
-        yield* Effect.sleep(Duration.millis(Math.round(ceiling * share)));
-
+      return yield* Effect.gen(function* flushPending() {
         if ((yield* outboxCount(own.name)) === 0) {
           stalls = 0;
 
-          continue;
+          return;
         }
 
         yield* Outbox.markFlushed(outboxOf(own.name), timing.flushFloorMs).pipe(
@@ -2744,7 +2753,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         if (report.delivered.length > 0 || report.failed.length > 0) {
           yield* Effect.sync(() => facts.onOutbox?.(report));
         }
-      }
+      }).pipe(Effect.schedule(ticks), Effect.asVoid);
     });
 
   const attention = yield* attentionReader(

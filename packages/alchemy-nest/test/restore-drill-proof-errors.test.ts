@@ -1,5 +1,5 @@
 import { it } from "@effect/vitest";
-import { Arbitrary, Effect, Schema } from "effect";
+import { Arbitrary, Deferred, Effect, Fiber, Schema } from "effect";
 import { expect } from "vitest";
 
 import { scrubChild } from "../../../stacks/nest/restore-drill-diagnostics.ts";
@@ -9,6 +9,39 @@ import {
   withProofCleanup,
 } from "../../../stacks/nest/restore-drill-proof-errors.ts";
 import type { ProofFailure } from "../../../stacks/nest/restore-drill-proof-errors.ts";
+
+it.effect.prop(
+  "interrupting a proof cannot abandon fixture restoration in flight",
+  { workFails: Arbitrary.schema(Schema.Boolean) },
+  ({ workFails }) =>
+    Effect.gen(function* interruptCleanup() {
+      const started = yield* Deferred.make<null>();
+      const resume = yield* Deferred.make<null>();
+      const restored = yield* Deferred.make<null>();
+
+      const proof = yield* withProofCleanup(
+        workFails
+          ? Effect.fail(new ProofHttpFailure({ status: 503 }))
+          : Effect.void,
+        Deferred.succeed(started, null).pipe(
+          Effect.andThen(Deferred.await(resume)),
+          Effect.andThen(Deferred.succeed(restored, null)),
+          Effect.asVoid
+        ),
+        () => Effect.void
+      ).pipe(Effect.forkChild);
+
+      yield* Deferred.await(started);
+
+      const interrupt = yield* Fiber.interrupt(proof).pipe(
+        Effect.forkChild({ startImmediately: true })
+      );
+
+      yield* Deferred.succeed(resume, null);
+      yield* Fiber.join(interrupt);
+      expect(yield* Deferred.isDone(restored)).toBe(true);
+    })
+);
 
 it.effect.prop(
   "proof cleanup runs once and cannot replace a primary failure, even when reporting fails",
