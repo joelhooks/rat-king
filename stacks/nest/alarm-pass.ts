@@ -1,13 +1,20 @@
 import { Clock, Console, Effect, Fiber, Predicate } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-import { alarmStep } from "./alarm-heartbeat.ts";
+import type { AlarmHeartbeat } from "./alarm-heartbeat.ts";
+import { alarmFailure, alarmStep } from "./alarm-heartbeat.ts";
 import type { AlarmRefused } from "./alarm-refusal.ts";
 import { FleetError } from "./stage-config.ts";
 
 export const ALARM_INTERVAL_MS = 60_000;
 
 export const ALARM_CYCLE_DEADLINE_MS = 5 * ALARM_INTERVAL_MS;
+
+interface AlarmCycleStatus {
+  outcome: (typeof AlarmHeartbeat.Type)["outcome"];
+}
+
+export const alarmCycleStatus = (): AlarmCycleStatus => ({ outcome: "ok" });
 
 export const alarmDeliveryRetry = () => {
   const delays = new Map<string, { at: number; delay: number }>();
@@ -17,6 +24,7 @@ export const alarmDeliveryRetry = () => {
   });
 
   return <R>(
+    status: AlarmCycleStatus,
     recipient: string,
     send: Effect.Effect<void, FleetError | AlarmRefused, R>
   ) =>
@@ -31,8 +39,6 @@ export const alarmDeliveryRetry = () => {
       delays.delete(recipient);
 
       return yield* send.pipe(
-        Effect.timeout("8 seconds"),
-        Effect.catchTag("TimeoutError", () => Effect.fail(unavailable)),
         Effect.tapError((error) =>
           Effect.sync(() => {
             if (
@@ -49,7 +55,25 @@ export const alarmDeliveryRetry = () => {
           })
         )
       );
-    });
+    }).pipe(
+      Effect.catchTag("FleetError", (failure) => {
+        if (failure.reason === unavailable.reason) {
+          if (status.outcome === "ok") {
+            status.outcome = "Alarm notifications unavailable";
+          }
+
+          return Effect.fail(failure);
+        }
+
+        return alarmStep("notifications.send", Effect.fail(failure)).pipe(
+          Effect.tapError((fault) =>
+            Effect.sync(() => {
+              status.outcome = alarmFailure(fault);
+            })
+          )
+        );
+      })
+    );
 };
 
 interface DeadlineEvidence {

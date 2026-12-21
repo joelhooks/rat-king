@@ -194,6 +194,7 @@ it.effect.prop(
             : failures + 1;
         yield* writeAlarmHeartbeat(directory, heartbeat);
         expect(yield* readAlarmHeartbeat(directory)).toEqual({
+          ...heartbeat,
           at: 1000,
           consecutiveFailures: failures,
           outcome,

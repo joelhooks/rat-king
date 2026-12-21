@@ -8,7 +8,6 @@ import type { SecretStore } from "../../apps/mailbox/cli/secrets.ts";
 import { secretStoreLayer } from "../../apps/mailbox/cli/secrets.ts";
 import { collectAlarmFacts, withLiveness } from "./alarm-collector.ts";
 import { readSleepDrops } from "./alarm-desk-sleep.ts";
-import type { AlarmHeartbeat } from "./alarm-heartbeat.ts";
 import {
   alarmFailure,
   alarmStep,
@@ -28,6 +27,7 @@ import {
 import {
   ALARM_INTERVAL_MS,
   alarmCycleReporter,
+  alarmCycleStatus,
   alarmDeliveryRetry,
   runAlarmPass,
   runAlarmWork,
@@ -189,7 +189,7 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
         return false;
       }
 
-      let outcome: (typeof AlarmHeartbeat.Type)["outcome"] = "ok";
+      const status = alarmCycleStatus();
 
       const notification = <A, Failure, Requirements>(
         step: Parameters<typeof alarmStep>[0],
@@ -198,7 +198,7 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
         alarmStep(step, operation).pipe(
           Effect.tapError((failure) =>
             Effect.sync(() => {
-              outcome = alarmFailure(failure);
+              status.outcome = alarmFailure(failure);
             })
           )
         );
@@ -305,23 +305,12 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
           save: (state) => alarmStep("journal.write", save(state)),
           send: (delivery) =>
             retryDelivery(
+              status,
               delivery.recipient,
               sendAlarmDelivery(config, delivery)
-            ).pipe(
-              Effect.catchTag("FleetError", (failure) => {
-                if (failure.reason === "Alarm notifications unavailable") {
-                  if (outcome === "ok") {
-                    outcome = "Alarm notifications unavailable";
-                  }
-
-                  return Effect.fail(failure);
-                }
-
-                return notification("notifications.send", Effect.fail(failure));
-              })
             ),
           unavailable: Effect.suspend(() =>
-            Console.error(`${outcome}; input values withheld`)
+            Console.error(`${status.outcome}; input values withheld`)
           ),
         };
 
@@ -378,23 +367,23 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
                 ),
               }),
               (failure) => {
-                outcome = alarmFailure(failure);
+                status.outcome = alarmFailure(failure);
               }
             );
 
       track("alarm-transport-and-maintenance");
 
       yield* runAlarmWork(run.pipe(withAlarmMailTransport), (error) => {
-        outcome = alarmFailure(error);
+        status.outcome = alarmFailure(error);
 
-        return Console.error(`${outcome}; input values withheld`);
+        return Console.error(`${status.outcome}; input values withheld`);
       });
       track("heartbeat-write");
 
       heartbeat = nextAlarmHeartbeat(
         heartbeat,
         yield* Clock.currentTimeMillis,
-        outcome
+        status.outcome
       );
       yield* writeAlarmHeartbeat(directory, heartbeat).pipe(
         Effect.catch(() => unavailable)

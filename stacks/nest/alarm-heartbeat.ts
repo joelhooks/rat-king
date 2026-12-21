@@ -61,14 +61,23 @@ export const nextAlarmHeartbeat = (
   previous: typeof AlarmHeartbeat.Type | null,
   at: number,
   outcome: typeof Outcome.Type
-): typeof AlarmHeartbeat.Type => ({
-  at,
-  consecutiveFailures:
-    outcome === "ok" || outcome === "Alarm notifications unavailable"
-      ? 0
-      : (previous?.consecutiveFailures ?? 0) + 1,
-  outcome,
-});
+): typeof AlarmHeartbeat.Type => {
+  if (outcome === "Alarm notifications unavailable") {
+    return {
+      at,
+      consecutiveFailures: 0,
+      degradedSince: previous?.degradedSince ?? at,
+      outcome,
+    };
+  }
+
+  return {
+    at,
+    consecutiveFailures:
+      outcome === "ok" ? 0 : (previous?.consecutiveFailures ?? 0) + 1,
+    outcome,
+  };
+};
 
 export const checkAlarmWorkerHealth = (
   heartbeat: typeof AlarmHeartbeat.Type
@@ -121,6 +130,14 @@ export const alarmHeartbeatFailure = (
 
   if (now - heartbeat.at > 300_000) {
     return "alarm worker: heartbeat older than 5 minutes";
+  }
+
+  if (
+    heartbeat.outcome === "Alarm notifications unavailable" &&
+    heartbeat.degradedSince !== undefined &&
+    now - heartbeat.degradedSince >= 30 * 60_000
+  ) {
+    return "alarm worker: notifications unavailable for at least 30 minutes";
   }
 
   if (heartbeat.consecutiveFailures >= 5) {

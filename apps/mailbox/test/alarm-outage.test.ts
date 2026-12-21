@@ -10,23 +10,26 @@ import {
 } from "../../../packages/alchemy-nest/test/maintenance-fixtures.ts";
 import { sealed } from "../../../packages/envelope/test/helpers.ts";
 import {
-  alarmFailure,
+  alarmHeartbeatFailure,
   checkAlarmWorkerHealth,
   nextAlarmHeartbeat,
 } from "../../../stacks/nest/alarm-heartbeat.ts";
 import type { AlarmHeartbeat } from "../../../stacks/nest/alarm-heartbeat.ts";
-import { alarmDeliveryRetry } from "../../../stacks/nest/alarm-pass.ts";
+import {
+  alarmCycleStatus,
+  alarmDeliveryRetry,
+} from "../../../stacks/nest/alarm-pass.ts";
 import { alarmCycle, emptyJournal } from "../../../stacks/nest/alarm.ts";
 import type { AlarmJournalValue } from "../../../stacks/nest/alarm.ts";
 import { FleetError } from "../../../stacks/nest/stage-config.ts";
 
 it.effect.prop(
   "a half-hour mailbox outage backs off without restarts and replays one durable notice once",
-  [Schema.Int.check(Schema.isBetween({ maximum: 40, minimum: 30 }))],
+  [Schema.Int.check(Schema.isBetween({ maximum: 40, minimum: 31 }))],
   ([minutes]) =>
     Effect.gen(function* outage() {
       const { envelope } = yield* sealed();
-      const retry = alarmDeliveryRetry();
+      let retry = alarmDeliveryRetry();
 
       const pending = [
         {
@@ -37,13 +40,24 @@ it.effect.prop(
       ];
 
       let journal: AlarmJournalValue = { ...emptyJournal, pending };
-      let heartbeat: typeof AlarmHeartbeat.Type | null = null;
+
+      let heartbeat: typeof AlarmHeartbeat.Type = {
+        at: 0,
+        consecutiveFailures: 603,
+        outcome: "Alarm step notifications.send failed (FleetError)",
+      };
+
       const attempts: number[] = [];
       let sent = 0;
 
       const tick = (minute: number) =>
         Effect.gen(function* deliveryTick() {
-          let outcome: (typeof AlarmHeartbeat.Type)["outcome"] = "ok";
+          const status = alarmCycleStatus();
+
+          if (minute === 13) {
+            retry = alarmDeliveryRetry();
+            journal = structuredClone(journal);
+          }
 
           const next = yield* alarmCycle(
             journal,
@@ -58,6 +72,7 @@ it.effect.prop(
                 }),
               send: (delivery) =>
                 retry(
+                  status,
                   delivery.recipient,
                   Effect.suspend(() => {
                     expect(delivery.envelope).toEqual(envelope);
@@ -75,23 +90,27 @@ it.effect.prop(
 
                     return Effect.void;
                   })
-                ).pipe(
-                  Effect.tapError((error) =>
-                    Effect.sync(() => {
-                      outcome = alarmFailure(error);
-                    })
-                  )
                 ),
               unavailable: Effect.void,
             }
           );
 
           expect(next.pending).toEqual(journal.pending);
-          heartbeat = nextAlarmHeartbeat(heartbeat, minute * MINUTE, outcome);
+          heartbeat = nextAlarmHeartbeat(
+            heartbeat,
+            minute * MINUTE,
+            status.outcome
+          );
           yield* checkAlarmWorkerHealth(heartbeat);
 
           if (minute < minutes) {
             expect(heartbeat.outcome).toBe("Alarm notifications unavailable");
+            expect(heartbeat.consecutiveFailures).toBe(0);
+            expect(alarmHeartbeatFailure(heartbeat, minute * MINUTE)).toBe(
+              minute >= 30
+                ? "alarm worker: notifications unavailable for at least 30 minutes"
+                : null
+            );
             expect(journal.pending).toEqual(pending);
           }
 
@@ -102,7 +121,7 @@ it.effect.prop(
         yield* tick(minute);
       }
 
-      expect(attempts.slice(0, 5)).toEqual([0, 1, 3, 7, 11]);
+      expect(attempts.slice(0, 8)).toEqual([0, 1, 3, 7, 11, 13, 14, 16]);
       expect(sent).toBe(1);
       expect(journal.pending).toEqual([]);
       expect(heartbeat).toMatchObject({

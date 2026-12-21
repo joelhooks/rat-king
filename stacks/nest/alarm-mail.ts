@@ -3,6 +3,7 @@ import { Effect, Option, Schema } from "effect";
 import type { HttpClient } from "effect/http";
 
 import * as Wake from "../../packages/lexicon/src/desk.wake.ts";
+import type { SendOutcome } from "../../packages/mailbox-client/src/index.ts";
 import { SendOutcomes } from "../../packages/mailbox-client/src/index.ts";
 import type { Resolved } from "../../packages/ratking-client/src/directory.ts";
 import { encodePayload } from "../../packages/ratking-client/src/payload.ts";
@@ -277,21 +278,29 @@ export const prepareMaintenanceNotice = Effect.fn(
   };
 }, Effect.scoped);
 
-export const sendAlarmDelivery = Effect.fn("Alarm.sendDelivery")(
-  function* sendAlarmDelivery(
-    config: StageConfigValue,
-    delivery: Pick<typeof Delivery.Type, "envelope" | "recipient">,
-    purpose?: "maintenance"
-  ) {
-    const prepared = yield* prepareAlarmMail(
-      config,
-      [delivery.recipient],
-      "",
-      undefined,
-      purpose
+export const submitAlarmDelivery = <R>(
+  prepare: Effect.Effect<Effect.Effect<SendOutcome>, FleetError, R>
+) =>
+  Effect.gen(function* submit() {
+    const send = yield* prepare.pipe(
+      Effect.timeoutOrElse({
+        duration: "8 seconds",
+        orElse: () =>
+          Effect.fail(
+            new FleetError({ reason: "Alarm delivery preparation timed out" })
+          ),
+      })
     );
 
-    const result = yield* prepared.client.send(delivery.envelope);
+    const result = yield* send.pipe(
+      Effect.timeoutOrElse({
+        duration: "8 seconds",
+        orElse: () =>
+          Effect.fail(
+            new FleetError({ reason: "Alarm notifications unavailable" })
+          ),
+      })
+    );
 
     if (SendOutcomes.$is("Rejected")(result)) {
       const refusal = terminalRefusal(result.error);
@@ -304,7 +313,10 @@ export const sendAlarmDelivery = Effect.fn("Alarm.sendDelivery")(
     if (
       SendOutcomes.$is("Uncertain")(result) ||
       (SendOutcomes.$is("Rejected")(result) &&
-        result.error.error === "MailboxUnavailable")
+        (result.error.error === "MailboxUnavailable" ||
+          (result.error.status !== undefined &&
+            result.error.status >= 500 &&
+            result.error.status < 600)))
     ) {
       return yield* new FleetError({
         reason: "Alarm notifications unavailable",
@@ -318,6 +330,23 @@ export const sendAlarmDelivery = Effect.fn("Alarm.sendDelivery")(
     }
 
     return yield* Effect.void;
+  });
+
+export const sendAlarmDelivery = Effect.fn("Alarm.sendDelivery")(
+  function* sendAlarmDelivery(
+    config: StageConfigValue,
+    delivery: Pick<typeof Delivery.Type, "envelope" | "recipient">,
+    purpose?: "maintenance"
+  ) {
+    return yield* submitAlarmDelivery(
+      prepareAlarmMail(
+        config,
+        [delivery.recipient],
+        "",
+        undefined,
+        purpose
+      ).pipe(Effect.map(({ client }) => client.send(delivery.envelope)))
+    );
   },
   Effect.scoped
 );
