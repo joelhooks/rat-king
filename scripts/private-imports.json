@@ -1,0 +1,792 @@
+{
+  "apps/ios/scripts/cc-vector.ts": [
+    "../../../packages/lexicon/src/defs.ts",
+    "../../../packages/lexicon/src/mailbox.send.ts",
+    "../../../packages/mailbox-client/src/prepare.ts",
+    "../../../packages/mailbox-client/test/identity.ts"
+  ],
+  "apps/ios/scripts/verify-swift.ts": [
+    "../../../packages/envelope/src/envelope.ts",
+    "../../../packages/envelope/test/xcheck-support.ts",
+    "../../../packages/lexicon/src/defs.ts"
+  ],
+  "apps/mailbox/cli/identity.ts": [
+    "../../../packages/ratking-client/src/systemd-credentials.ts"
+  ],
+  "apps/mailbox/cli/main.ts": [
+    "../../../packages/ratking-client/src/systemd-credentials.ts"
+  ],
+  "apps/mailbox/cli/secrets.ts": [
+    "../../../packages/ratking-client/src/systemd-credentials.ts"
+  ],
+  "apps/mailbox/src/attention.ts": [
+    "../../../packages/mailbox-client/src/attention.ts"
+  ],
+  "apps/mailbox/src/delegation.ts": [
+    "../../../packages/mailbox-client/src/tid.ts",
+    "../../../packages/ratking-client/src/delegation.ts"
+  ],
+  "apps/mailbox/src/worker.ts": [
+    "../../../packages/mailbox-client/src/attention.ts",
+    "../../../packages/mailbox-client/src/payload.ts"
+  ],
+  "apps/ratking-cli/bin/client-proof.ts": [
+    "@rat-king/ratking-client/clip-detail"
+  ],
+  "apps/ratking-cli/bin/ratking-t3-relay.ts": [
+    "@rat-king/ratking-client/name",
+    "@rat-king/ratking-client/t3-enrollment"
+  ],
+  "apps/ratking-cli/src/attention.ts": [
+    "@rat-king/ratking-client/attend",
+    "@rat-king/ratking-client/attention",
+    "@rat-king/ratking-client/ratking"
+  ],
+  "apps/ratking-cli/src/client-proof.ts": [
+    "@rat-king/ratking-client/client-proof",
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/directory",
+    "@rat-king/ratking-client/errors",
+    "@rat-king/ratking-client/identity",
+    "@rat-king/ratking-client/issuer",
+    "@rat-king/ratking-client/process",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/secrets"
+  ],
+  "apps/ratking-cli/src/desk-wake.ts": [
+    "@rat-king/ratking-client/desk-wake",
+    "@rat-king/ratking-client/name"
+  ],
+  "apps/ratking-cli/src/dispatch.ts": ["../../mailbox/cli/usage.ts"],
+  "apps/ratking-cli/src/entries.ts": [
+    "@rat-king/ratking-client/payload",
+    "@rat-king/ratking-client/received-mail"
+  ],
+  "apps/ratking-cli/src/envelope.ts": ["@rat-king/ratking-client/ratking"],
+  "apps/ratking-cli/src/faults.ts": [
+    "@rat-king/ratking-client/agentgraph",
+    "@rat-king/ratking-client/cc-lint",
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/desk-encrypt",
+    "@rat-king/ratking-client/errors",
+    "@rat-king/ratking-client/prompt",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/retirement",
+    "@rat-king/ratking-client/secret-guard"
+  ],
+  "apps/ratking-cli/src/filter.ts": [
+    "@rat-king/ratking-client/attention",
+    "@rat-king/ratking-client/ratking"
+  ],
+  "apps/ratking-cli/src/harness.ts": [
+    "../../../packages/pi-ratking/src/shell-identity.ts",
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/name"
+  ],
+  "apps/ratking-cli/src/health.ts": [
+    "../../../packages/pi-ratking/src/ui/header.ts",
+    "../../../packages/pi-ratking/src/ui/party.ts",
+    "../../../packages/pi-ratking/src/ui/text.ts",
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/name",
+    "@rat-king/ratking-client/process",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/reader-health",
+    "@rat-king/ratking-client/secrets"
+  ],
+  "apps/ratking-cli/src/identity.ts": [
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/directory",
+    "@rat-king/ratking-client/outbox-view",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/secrets"
+  ],
+  "apps/ratking-cli/src/inbox.ts": [
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/received-mail"
+  ],
+  "apps/ratking-cli/src/main.ts": ["../../mailbox/cli/usage.ts"],
+  "apps/ratking-cli/src/messaging.ts": [
+    "@rat-king/ratking-client/agentgraph",
+    "@rat-king/ratking-client/compose",
+    "@rat-king/ratking-client/desk-encrypt",
+    "@rat-king/ratking-client/host-reader",
+    "@rat-king/ratking-client/outbox-view",
+    "@rat-king/ratking-client/queued",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/summary"
+  ],
+  "apps/ratking-cli/src/operator-config.ts": [
+    "../../mailbox/cli/secrets.ts",
+    "@rat-king/ratking-client/config"
+  ],
+  "apps/ratking-cli/src/operator.ts": [
+    "../../mailbox/cli/identity.ts",
+    "../../mailbox/cli/main.ts",
+    "../../mailbox/cli/retire.ts",
+    "../../mailbox/cli/secrets.ts",
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/directory",
+    "@rat-king/ratking-client/retirement",
+    "@rat-king/ratking-client/secrets"
+  ],
+  "apps/ratking-cli/src/render.ts": [
+    "@rat-king/ratking-client/payload",
+    "@rat-king/ratking-client/queued",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/received-mail",
+    "@rat-king/ratking-client/threads"
+  ],
+  "apps/ratking-cli/src/resolve-command.ts": [
+    "../../mailbox/cli/secrets.ts",
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/directory",
+    "@rat-king/ratking-client/resolve"
+  ],
+  "apps/ratking-cli/src/resolve.ts": ["@rat-king/ratking-client/resolve"],
+  "apps/ratking-cli/src/retired-import.ts": [
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/directory"
+  ],
+  "apps/ratking-cli/src/roles.ts": ["@rat-king/ratking-client/ratking"],
+  "apps/ratking-cli/src/seed-name-state.ts": [
+    "../../mailbox/cli/secrets.ts",
+    "../../mailbox/src/name-state-seed.ts"
+  ],
+  "apps/ratking-cli/src/sent.ts": [
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/lock",
+    "@rat-king/ratking-client/log",
+    "@rat-king/ratking-client/name"
+  ],
+  "apps/ratking-cli/src/session.ts": [
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/directory",
+    "@rat-king/ratking-client/identity",
+    "@rat-king/ratking-client/issuer",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/secrets"
+  ],
+  "apps/ratking-cli/src/snapshot-command.ts": ["../../mailbox/cli/secrets.ts"],
+  "apps/ratking-cli/src/t3-attend.ts": [
+    "@rat-king/ratking-client/agentgraph",
+    "@rat-king/ratking-client/attend",
+    "@rat-king/ratking-client/delivery",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/record-visibility"
+  ],
+  "apps/ratking-cli/src/t3-dead-letter.ts": [
+    "@rat-king/ratking-client/secret-guard"
+  ],
+  "apps/ratking-cli/src/t3-probe.ts": [
+    "@rat-king/ratking-client/name",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/t3-enrollment",
+    "@rat-king/ratking-client/t3-projection"
+  ],
+  "apps/ratking-cli/src/t3-relay.ts": [
+    "@rat-king/ratking-client/attend",
+    "@rat-king/ratking-client/errors",
+    "@rat-king/ratking-client/name",
+    "@rat-king/ratking-client/quoted-mail",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/secrets",
+    "@rat-king/ratking-client/t3-enrollment",
+    "@rat-king/ratking-client/t3-projection"
+  ],
+  "apps/ratking-cli/src/t3-view.ts": ["@rat-king/ratking-client/attend"],
+  "apps/ratking-cli/src/t3-wake.ts": [
+    "@rat-king/ratking-client/process",
+    "@rat-king/ratking-client/t3-projection"
+  ],
+  "apps/ratking-cli/src/t3.ts": [
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/name",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/t3-enrollment"
+  ],
+  "apps/ratking-mcp/bin/ratking-citizen.ts": ["@rat-king/ratking-client/name"],
+  "apps/ratking-mcp/bin/ratking-mcp-admin.ts": [
+    "@rat-king/ratking-client/name"
+  ],
+  "apps/ratking-mcp/bin/ratking-mcp.ts": ["@rat-king/ratking-client/name"],
+  "apps/ratking-mcp/src/citizen.ts": ["@rat-king/ratking-client/ratking"],
+  "apps/ratking-mcp/src/hosted/main.ts": ["@rat-king/ratking-client/secrets"],
+  "apps/ratking-mcp/src/main.ts": [
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/directory",
+    "@rat-king/ratking-client/issuer",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/secrets"
+  ],
+  "apps/ratking-mcp/src/tools.ts": [
+    "@rat-king/ratking-client/compose",
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/directory",
+    "@rat-king/ratking-client/quoted-mail",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/summary"
+  ],
+  "packages/pi-ratking/src/directory-page.ts": [
+    "@rat-king/ratking-client/directory-view",
+    "@rat-king/ratking-client/ratking"
+  ],
+  "packages/pi-ratking/src/extension.ts": [
+    "@rat-king/ratking-client/agentgraph",
+    "@rat-king/ratking-client/attend",
+    "@rat-king/ratking-client/attention",
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/delivery",
+    "@rat-king/ratking-client/desk-encrypt",
+    "@rat-king/ratking-client/directory",
+    "@rat-king/ratking-client/identity",
+    "@rat-king/ratking-client/issuer",
+    "@rat-king/ratking-client/log",
+    "@rat-king/ratking-client/name",
+    "@rat-king/ratking-client/outbox-view",
+    "@rat-king/ratking-client/pass-launcher",
+    "@rat-king/ratking-client/pass-registry",
+    "@rat-king/ratking-client/pass-socket",
+    "@rat-king/ratking-client/payload",
+    "@rat-king/ratking-client/queued",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/recent",
+    "@rat-king/ratking-client/record-visibility",
+    "@rat-king/ratking-client/secrets"
+  ],
+  "packages/pi-ratking/src/herdr.ts": ["@rat-king/ratking-client/process"],
+  "packages/pi-ratking/src/index.ts": [
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/directory",
+    "@rat-king/ratking-client/issuer",
+    "@rat-king/ratking-client/name",
+    "@rat-king/ratking-client/payload",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/reader-health",
+    "@rat-king/ratking-client/relay"
+  ],
+  "packages/pi-ratking/src/jev-shadow.ts": ["@rat-king/ratking-client/payload"],
+  "packages/pi-ratking/src/message-view.ts": [
+    "@rat-king/ratking-client/agentgraph",
+    "@rat-king/ratking-client/attend",
+    "@rat-king/ratking-client/delivery",
+    "@rat-king/ratking-client/payload"
+  ],
+  "packages/pi-ratking/src/name.ts": [
+    "@rat-king/ratking-client/fork",
+    "@rat-king/ratking-client/identity",
+    "@rat-king/ratking-client/name",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/reader-health"
+  ],
+  "packages/pi-ratking/src/notice-view.ts": [
+    "@rat-king/ratking-client/delivery"
+  ],
+  "packages/pi-ratking/src/pending.ts": [
+    "@rat-king/ratking-client/attend",
+    "@rat-king/ratking-client/delivery",
+    "@rat-king/ratking-client/digest"
+  ],
+  "packages/pi-ratking/src/pi-settings.ts": [
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/systemd-credentials"
+  ],
+  "packages/pi-ratking/src/retire.ts": [
+    "@rat-king/ratking-client/name",
+    "@rat-king/ratking-client/ratking"
+  ],
+  "packages/pi-ratking/src/t3-enrollment.ts": [
+    "@rat-king/ratking-client/t3-enrollment"
+  ],
+  "packages/pi-ratking/src/tool-view.ts": ["@rat-king/ratking-client/delivery"],
+  "packages/pi-ratking/src/tool.ts": [
+    "@rat-king/ratking-client/agentgraph",
+    "@rat-king/ratking-client/asks",
+    "@rat-king/ratking-client/attend",
+    "@rat-king/ratking-client/attention",
+    "@rat-king/ratking-client/cc-lint",
+    "@rat-king/ratking-client/compose",
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/delivery",
+    "@rat-king/ratking-client/desk-encrypt",
+    "@rat-king/ratking-client/directory-view",
+    "@rat-king/ratking-client/errors",
+    "@rat-king/ratking-client/issuer",
+    "@rat-king/ratking-client/outbox-view",
+    "@rat-king/ratking-client/payload",
+    "@rat-king/ratking-client/prompt",
+    "@rat-king/ratking-client/queued",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/secret-guard",
+    "@rat-king/ratking-client/summary",
+    "@rat-king/ratking-client/thread-routing"
+  ],
+  "packages/pi-ratking/src/turn-record.ts": [
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/identity",
+    "@rat-king/ratking-client/payload",
+    "@rat-king/ratking-client/ratking"
+  ],
+  "packages/pi-ratking/src/ui/mail-party.ts": [
+    "@rat-king/ratking-client/attend"
+  ],
+  "packages/pi-ratking/src/wake-record.ts": [
+    "../../ratking-client/src/attend.ts",
+    "../../ratking-client/src/payload.ts",
+    "../../ratking-client/src/record-visibility.ts"
+  ],
+  "packages/pi-t3-door/scripts/phone-preview-ask.ts": [
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/desk-signer-client",
+    "@rat-king/ratking-client/directory",
+    "@rat-king/ratking-client/identity",
+    "@rat-king/ratking-client/name",
+    "@rat-king/ratking-client/secrets"
+  ],
+  "packages/ratking-client/src/attention.ts": [
+    "../../mailbox-client/src/attention.ts",
+    "../../mailbox-client/src/error.ts"
+  ],
+  "packages/ratking-client/src/ratking.ts": [
+    "../../mailbox-client/src/retry-metrics.ts"
+  ],
+  "packages/ratking-client/src/retry-counters.ts": [
+    "../../mailbox-client/src/retry-metrics.ts"
+  ],
+  "stacks/billing/cli.ts": ["../../packages/alchemy-nest/src/files.ts"],
+  "stacks/billing/hook-ids.ts": [
+    "../../apps/billing-ingress/hook-contracts.ts"
+  ],
+  "stacks/billing/hooks-cli.ts": ["../../packages/alchemy-nest/src/files.ts"],
+  "stacks/billing/hooks-runtime.ts": [
+    "../../apps/billing-ingress/hook-contracts.ts",
+    "../../packages/alchemy-nest/src/files.ts"
+  ],
+  "stacks/billing/hooks-stack.ts": [
+    "../../apps/billing-ingress/hook-contracts.ts",
+    "../../packages/alchemy-nest/src/worker-bundle.ts"
+  ],
+  "stacks/billing/runtime.ts": ["../../packages/alchemy-nest/src/files.ts"],
+  "stacks/billing/stack.ts": [
+    "../../packages/alchemy-nest/src/worker-bundle.ts"
+  ],
+  "stacks/cells/plan.ts": [
+    "../../packages/alchemy-nest/src/celld.ts",
+    "../../packages/alchemy-nest/src/object-store.ts",
+    "../../packages/alchemy-nest/src/offline.ts",
+    "../../packages/alchemy-nest/src/release.ts"
+  ],
+  "stacks/cells/stack.ts": [
+    "../../packages/alchemy-nest/src/agent-runtime-files.ts",
+    "../../packages/alchemy-nest/src/celld.ts",
+    "../../packages/alchemy-nest/src/inventory-schema.ts",
+    "../../packages/alchemy-nest/src/object-store.ts",
+    "../../packages/alchemy-nest/src/operator-build.ts",
+    "../../packages/alchemy-nest/src/providers.ts",
+    "../../packages/alchemy-nest/src/store-credentials.ts",
+    "../nest/backup-units.ts",
+    "../nest/celld-build.ts"
+  ],
+  "stacks/cf/cli.ts": ["../../packages/alchemy-nest/src/files.ts"],
+  "stacks/cf/inputs.ts": ["../../packages/alchemy-nest/src/files.ts"],
+  "stacks/cf/projection.ts": [
+    "../../packages/alchemy-nest/src/deployment-config.ts"
+  ],
+  "stacks/cf/runtime.ts": ["../../packages/alchemy-nest/src/files.ts"],
+  "stacks/cf/stack.ts": [
+    "../../apps/mailbox/src/bindings.ts",
+    "../../packages/alchemy-nest/src/deployment-build.ts",
+    "../../packages/alchemy-nest/src/files.ts"
+  ],
+  "stacks/nest/alarm-apns.ts": [
+    "../../packages/envelope/src/webcrypto.ts",
+    "../../packages/lexicon/src/device.pendingPush.ts",
+    "../../packages/mailbox-client/src/auth.ts"
+  ],
+  "stacks/nest/alarm-collector.ts": [
+    "../../packages/alchemy-nest/src/ssh.ts",
+    "../../packages/ratking-client/src/reader-health.ts"
+  ],
+  "stacks/nest/alarm-command.ts": ["../../apps/mailbox/cli/secrets.ts"],
+  "stacks/nest/alarm-config.ts": [
+    "../../packages/alchemy-nest/src/secret-source.ts",
+    "../../packages/ratking-client/src/name.ts"
+  ],
+  "stacks/nest/alarm-desk-sleep.ts": [
+    "../../packages/ratking-client/src/desk-wake.ts"
+  ],
+  "stacks/nest/alarm-desk-wake.ts": [
+    "../../packages/lexicon/src/defs.ts",
+    "../../packages/lexicon/src/desk.wake.ts",
+    "../../packages/mailbox-client/src/health.ts",
+    "../../packages/ratking-client/src/desk-wake.ts"
+  ],
+  "stacks/nest/alarm-heartbeat.ts": [
+    "../../packages/ratking-client/src/directory.ts"
+  ],
+  "stacks/nest/alarm-mail.ts": [
+    "../../packages/lexicon/src/desk.wake.ts",
+    "../../packages/mailbox-client/src/index.ts",
+    "../../packages/ratking-client/src/directory.ts",
+    "../../packages/ratking-client/src/payload.ts"
+  ],
+  "stacks/nest/alarm-maintenance.ts": [
+    "../../packages/ratking-client/src/name.ts"
+  ],
+  "stacks/nest/alarm-push.ts": [
+    "../../apps/mailbox/cli/secrets.ts",
+    "../../packages/envelope/src/webcrypto.ts",
+    "../../packages/lexicon/src/device.pendingPush.ts",
+    "../../packages/mailbox-client/src/auth.ts"
+  ],
+  "stacks/nest/alarm-relay.ts": [
+    "../../packages/ratking-client/src/process.ts"
+  ],
+  "stacks/nest/alarm-restore-drill.ts": [
+    "../../packages/alchemy-nest/src/host-shell.ts"
+  ],
+  "stacks/nest/alarm-service.ts": [
+    "../../packages/ratking-client/src/process.ts"
+  ],
+  "stacks/nest/alarm-sources.ts": [
+    "../../packages/ratking-client/src/reader-health.ts"
+  ],
+  "stacks/nest/alarm-wakes.ts": ["../../packages/mailbox-client/src/health.ts"],
+  "stacks/nest/alarm-windows.ts": [
+    "../../packages/alchemy-nest/src/host-shell.ts"
+  ],
+  "stacks/nest/alarm.ts": ["../../packages/lexicon/src/defs.ts"],
+  "stacks/nest/backup-control.ts": [
+    "../../packages/alchemy-nest/src/host-shell.ts"
+  ],
+  "stacks/nest/backup-exec.ts": [
+    "../../packages/alchemy-nest/src/host-shell.ts",
+    "../../packages/alchemy-nest/src/local-exec.ts"
+  ],
+  "stacks/nest/backup-script.ts": [
+    "../../packages/alchemy-nest/src/backup-retention-script.ts",
+    "../../packages/alchemy-nest/src/cache-io-script.ts",
+    "../../packages/alchemy-nest/src/object-archive-script.ts"
+  ],
+  "stacks/nest/backup-units.ts": ["../../packages/alchemy-nest/src/systemd.ts"],
+  "stacks/nest/backup.ts": ["../../packages/alchemy-nest/src/host-shell.ts"],
+  "stacks/nest/billing-command.ts": [
+    "../../apps/billing-ingress/contracts.ts",
+    "../../packages/ratking-client/src/config.ts",
+    "../../packages/ratking-client/src/directory.ts",
+    "../../packages/ratking-client/src/name.ts",
+    "../../packages/ratking-client/src/secrets.ts",
+    "../../packages/ratking-client/src/systemd-credentials.ts"
+  ],
+  "stacks/nest/billing-relay.ts": ["../../apps/billing-ingress/contracts.ts"],
+  "stacks/nest/celld-build.ts": ["../../packages/alchemy-nest/src/release.ts"],
+  "stacks/nest/cli-environment.ts": ["../../packages/alchemy-nest/src/ssh.ts"],
+  "stacks/nest/cli.ts": [
+    "../../apps/mailbox/cli/main.ts",
+    "../../packages/alchemy-nest/src/files.ts",
+    "../../packages/ratking-client/src/systemd-credentials.ts"
+  ],
+  "stacks/nest/config-doctor-runner.ts": [
+    "../../packages/mailbox-client/src/identity.ts",
+    "../../packages/ratking-client/src/config-doctor.ts",
+    "../../packages/ratking-client/src/config.ts",
+    "../../packages/ratking-client/src/process.ts",
+    "../../packages/ratking-client/src/secrets.ts"
+  ],
+  "stacks/nest/config-doctor.ts": [
+    "../../packages/alchemy-nest/src/late-module.ts",
+    "../../packages/alchemy-nest/src/operator-build.ts",
+    "../../packages/alchemy-nest/src/ssh.ts",
+    "../../packages/ratking-client/src/systemd-credentials.ts"
+  ],
+  "stacks/nest/config.ts": [
+    "../../packages/alchemy-nest/src/host-shell.ts",
+    "../../packages/alchemy-nest/src/inventory-schema.ts"
+  ],
+  "stacks/nest/credentials.ts": [
+    "../../packages/alchemy-nest/src/host.ts",
+    "../../packages/alchemy-nest/src/inventory-error.ts"
+  ],
+  "stacks/nest/data-sizes.ts": ["../../packages/alchemy-nest/src/systemd.ts"],
+  "stacks/nest/deploy-payloads.ts": [
+    "../../apps/mailbox/src/bindings.ts",
+    "../../packages/alchemy-nest/src/deployment-build.ts",
+    "../../packages/alchemy-nest/src/deployment-config.ts",
+    "../../packages/alchemy-nest/src/files.ts",
+    "../../packages/alchemy-nest/src/late-module.ts",
+    "../../packages/alchemy-nest/src/operator-build.ts",
+    "../../packages/alchemy-nest/src/release.ts"
+  ],
+  "stacks/nest/digest-mail-collector.ts": ["../../apps/mailbox/cli/secrets.ts"],
+  "stacks/nest/drain.ts": [
+    "../../packages/envelope/src/signed.ts",
+    "../../packages/lexicon/src/defs.ts",
+    "../../packages/mailbox-client/src/index.ts",
+    "../../packages/ratking-client/src/config.ts",
+    "../../packages/ratking-client/src/directory.ts",
+    "../../packages/ratking-client/src/name.ts",
+    "../../packages/ratking-client/src/payload.ts",
+    "../../packages/ratking-client/src/secrets.ts"
+  ],
+  "stacks/nest/front-desk-command.ts": [
+    "../../packages/mailbox-client/src/index.ts",
+    "../../packages/ratking-client/src/config.ts",
+    "../../packages/ratking-client/src/directory.ts",
+    "../../packages/ratking-client/src/name.ts",
+    "../../packages/ratking-client/src/payload.ts",
+    "../../packages/ratking-client/src/secrets.ts",
+    "../../packages/ratking-client/src/systemd-credentials.ts"
+  ],
+  "stacks/nest/front-desk-journal.ts": [
+    "../../packages/lexicon/src/defs.ts",
+    "../../packages/ratking-client/src/lock.ts"
+  ],
+  "stacks/nest/health.ts": [
+    "../../packages/alchemy-nest/src/host-shell.ts",
+    "../../packages/alchemy-nest/src/listener-contract.ts",
+    "../../packages/alchemy-nest/src/listener-report.ts",
+    "../../packages/alchemy-nest/src/listeners.ts"
+  ],
+  "stacks/nest/hook-alert.ts": [
+    "../../apps/billing-ingress/contracts.ts",
+    "../../packages/ratking-client/src/secret-guard.ts"
+  ],
+  "stacks/nest/hook-command.ts": [
+    "../../apps/billing-ingress/contracts.ts",
+    "../../packages/lexicon/src/defs.ts",
+    "../../packages/mailbox-client/src/index.ts",
+    "../../packages/ratking-client/src/config.ts",
+    "../../packages/ratking-client/src/directory.ts",
+    "../../packages/ratking-client/src/payload.ts",
+    "../../packages/ratking-client/src/secrets.ts",
+    "../../packages/ratking-client/src/systemd-credentials.ts"
+  ],
+  "stacks/nest/hook-config.ts": [
+    "../../apps/billing-ingress/hook-contracts.ts",
+    "../../packages/ratking-client/src/name.ts"
+  ],
+  "stacks/nest/hook-relay.ts": ["../../apps/billing-ingress/contracts.ts"],
+  "stacks/nest/maintenance-command.ts": [
+    "../../packages/alchemy-nest/src/files.ts",
+    "../../packages/ratking-client/src/name.ts"
+  ],
+  "stacks/nest/maintenance-inbox.ts": [
+    "../../packages/lexicon/src/defs.ts",
+    "../../packages/ratking-client/src/name.ts"
+  ],
+  "stacks/nest/maintenance-lookup.ts": [
+    "../../packages/lexicon/src/identity.listNames.ts",
+    "../../packages/lexicon/src/transport.ts",
+    "../../packages/mailbox-client/src/index.ts",
+    "../../packages/ratking-client/src/directory.ts"
+  ],
+  "stacks/nest/maintenance-status.ts": [
+    "../../packages/ratking-client/src/desk-wake.ts"
+  ],
+  "stacks/nest/memory-transition.ts": [
+    "../../packages/alchemy-nest/src/files.ts",
+    "../../packages/alchemy-nest/src/host-shell.ts"
+  ],
+  "stacks/nest/mint-host.ts": ["../../packages/alchemy-nest/src/ssh.ts"],
+  "stacks/nest/nest-connection.ts": [
+    "../../packages/alchemy-nest/src/fake-shell.ts",
+    "../../packages/alchemy-nest/src/host-shell.ts",
+    "../../packages/alchemy-nest/src/host.ts",
+    "../../packages/alchemy-nest/src/ssh.ts"
+  ],
+  "stacks/nest/nest-providers.ts": [
+    "../../packages/alchemy-nest/src/adoption.ts",
+    "../../packages/alchemy-nest/src/agent-runtime-files.ts",
+    "../../packages/alchemy-nest/src/celld.ts",
+    "../../packages/alchemy-nest/src/deployment.ts",
+    "../../packages/alchemy-nest/src/host-shell.ts",
+    "../../packages/alchemy-nest/src/host.ts",
+    "../../packages/alchemy-nest/src/object-store.ts",
+    "../../packages/alchemy-nest/src/secret-source.ts",
+    "../../packages/alchemy-nest/src/startup-contract.ts"
+  ],
+  "stacks/nest/ops-read.ts": [
+    "../../apps/mailbox/cli/secrets.ts",
+    "../../packages/mailbox-client/src/health.ts",
+    "../../packages/ratking-client/src/name.ts"
+  ],
+  "stacks/nest/plan-guard.ts": ["../../packages/alchemy-nest/src/files.ts"],
+  "stacks/nest/prepared-apply.ts": ["../../packages/alchemy-nest/src/files.ts"],
+  "stacks/nest/prepared-binaries.ts": [
+    "../../packages/alchemy-nest/src/files.ts",
+    "../../packages/alchemy-nest/src/host-shell.ts",
+    "../../packages/alchemy-nest/src/host.ts",
+    "../../packages/alchemy-nest/src/pins.ts",
+    "../../packages/alchemy-nest/src/release.ts"
+  ],
+  "stacks/nest/prepared-manifest.ts": [
+    "../../apps/mailbox/src/mailbox-declaration.ts",
+    "../../packages/alchemy-nest/src/deployment-config.ts"
+  ],
+  "stacks/nest/prepared-payload.ts": [
+    "../../packages/alchemy-nest/src/files.ts"
+  ],
+  "stacks/nest/recovery-plan.ts": ["../../packages/alchemy-nest/src/files.ts"],
+  "stacks/nest/restart-gate.ts": [
+    "../../packages/alchemy-nest/src/files.ts",
+    "../../packages/alchemy-nest/src/local-exec.ts",
+    "../../packages/alchemy-nest/src/startup-contract.ts",
+    "../../packages/alchemy-nest/src/storage-readiness.ts"
+  ],
+  "stacks/nest/restore-drill-proof.ts": [
+    "../../packages/envelope/src/webcrypto.ts",
+    "../../packages/lexicon/src/defs.ts",
+    "../../packages/lexicon/src/identity.listNames.ts",
+    "../../packages/lexicon/src/mailbox.list.ts",
+    "../../packages/mailbox-client/src/auth.ts"
+  ],
+  "stacks/nest/restore-drill-units.ts": [
+    "../../packages/alchemy-nest/src/systemd.ts"
+  ],
+  "stacks/nest/restore-drill.ts": [
+    "../../packages/alchemy-nest/src/files.ts",
+    "../../packages/alchemy-nest/src/local-exec.ts"
+  ],
+  "stacks/nest/restore.ts": [
+    "../../packages/alchemy-nest/src/files.ts",
+    "../../packages/alchemy-nest/src/host-shell.ts"
+  ],
+  "stacks/nest/runner-drift.ts": ["../../packages/alchemy-nest/src/files.ts"],
+  "stacks/nest/runtime.ts": [
+    "../../apps/mailbox/cli/provision.ts",
+    "../../apps/mailbox/cli/secrets.ts",
+    "../../apps/mailbox/src/auth.ts",
+    "../../packages/alchemy-nest/src/agent-runtime-files.ts",
+    "../../packages/alchemy-nest/src/files.ts",
+    "../../packages/alchemy-nest/src/host-shell.ts",
+    "../../packages/alchemy-nest/src/host.ts",
+    "../../packages/alchemy-nest/src/listener-cleanup.ts",
+    "../../packages/alchemy-nest/src/listener-probe.ts",
+    "../../packages/alchemy-nest/src/systemd.ts",
+    "../../packages/alchemy-nest/src/unit-cleanup.ts"
+  ],
+  "stacks/nest/seal.ts": [
+    "../../packages/envelope/src/canonical.ts",
+    "../../packages/lexicon/src/defs.ts",
+    "../../packages/lexicon/src/runtime.ts",
+    "../../packages/mailbox-client/src/index.ts",
+    "../../packages/ratking-client/src/config.ts",
+    "../../packages/ratking-client/src/directory.ts",
+    "../../packages/ratking-client/src/errors.ts",
+    "../../packages/ratking-client/src/secrets.ts"
+  ],
+  "stacks/nest/send.ts": [
+    "../../apps/ratking-cli/src/main.ts",
+    "../../packages/mailbox-client/src/index.ts",
+    "../../packages/ratking-client/src/agentgraph.ts",
+    "../../packages/ratking-client/src/config.ts",
+    "../../packages/ratking-client/src/desk-encrypt.ts",
+    "../../packages/ratking-client/src/directory.ts",
+    "../../packages/ratking-client/src/errors.ts",
+    "../../packages/ratking-client/src/name.ts",
+    "../../packages/ratking-client/src/payload.ts",
+    "../../packages/ratking-client/src/secrets.ts"
+  ],
+  "stacks/nest/ship-build.ts": [
+    "../../packages/alchemy-nest/src/files.ts",
+    "../../packages/alchemy-nest/src/fleet-build.ts"
+  ],
+  "stacks/nest/ship-command.ts": [
+    "../../apps/mailbox/cli/secrets.ts",
+    "../../packages/alchemy-nest/src/files.ts",
+    "../../packages/ratking-client/src/directory.ts"
+  ],
+  "stacks/nest/ship-config.ts": ["../../packages/ratking-client/src/name.ts"],
+  "stacks/nest/ship-github-budget.ts": [
+    "../../packages/alchemy-nest/src/files.ts",
+    "../../packages/ratking-client/src/directory.ts"
+  ],
+  "stacks/nest/ship-hold-receipts.ts": [
+    "../../packages/ratking-client/src/directory.ts"
+  ],
+  "stacks/nest/ship-notify.ts": [
+    "../../apps/mailbox/cli/identity.ts",
+    "../../apps/mailbox/cli/secrets.ts",
+    "../../packages/mailbox-client/src/index.ts",
+    "../../packages/ratking-client/src/config.ts",
+    "../../packages/ratking-client/src/directory.ts",
+    "../../packages/ratking-client/src/name.ts",
+    "../../packages/ratking-client/src/payload.ts",
+    "../../packages/ratking-client/src/systemd-credentials.ts"
+  ],
+  "stacks/nest/ship-observation.ts": [
+    "../../packages/alchemy-nest/src/systemd.ts"
+  ],
+  "stacks/nest/ship-parent-cache.ts": [
+    "../../packages/alchemy-nest/src/files.ts",
+    "../../packages/ratking-client/src/directory.ts"
+  ],
+  "stacks/nest/ship-prepared-evidence.ts": [
+    "../../packages/alchemy-nest/src/files.ts"
+  ],
+  "stacks/nest/ship-recover.ts": [
+    "../../packages/alchemy-nest/src/host-shell.ts"
+  ],
+  "stacks/nest/ship-restart.ts": [
+    "../../packages/alchemy-nest/src/host-shell.ts",
+    "../../packages/alchemy-nest/src/systemd.ts"
+  ],
+  "stacks/nest/ship-unit-stage.ts": [
+    "../../packages/alchemy-nest/src/files.ts",
+    "../../packages/alchemy-nest/src/host-shell.ts",
+    "../../packages/alchemy-nest/src/systemd.ts"
+  ],
+  "stacks/nest/ship-worker.ts": [
+    "../../packages/alchemy-nest/src/late-module.ts"
+  ],
+  "stacks/nest/stack.ts": [
+    "../../apps/mailbox/src/auth.ts",
+    "../../apps/mailbox/src/bindings.ts",
+    "../../packages/alchemy-nest/src/agent-runtime-files.ts",
+    "../../packages/alchemy-nest/src/celld.ts",
+    "../../packages/alchemy-nest/src/deployment-stage.ts",
+    "../../packages/alchemy-nest/src/deployment.ts",
+    "../../packages/alchemy-nest/src/host.ts",
+    "../../packages/alchemy-nest/src/object-store.ts",
+    "../../packages/alchemy-nest/src/providers.ts"
+  ],
+  "stacks/nest/stage-config.ts": [
+    "../../packages/ratking-client/src/systemd-credentials.ts"
+  ],
+  "stacks/nest/throwaway-target.ts": [
+    "../../packages/alchemy-nest/src/instance.ts"
+  ],
+  "stacks/nest/throwaway.ts": [
+    "../../apps/mailbox/cli/identity.ts",
+    "../../apps/mailbox/cli/provision.ts",
+    "../../apps/mailbox/cli/traffic.ts",
+    "../../apps/mailbox/src/bindings.ts",
+    "../../packages/alchemy-nest/src/celld.ts",
+    "../../packages/alchemy-nest/src/deployment-build.ts",
+    "../../packages/alchemy-nest/src/deployment-stage.ts",
+    "../../packages/alchemy-nest/src/files.ts",
+    "../../packages/alchemy-nest/src/host-shell.ts",
+    "../../packages/alchemy-nest/src/host.ts",
+    "../../packages/alchemy-nest/src/instance-probe-stack.ts",
+    "../../packages/alchemy-nest/src/instance-startup-contract.ts",
+    "../../packages/alchemy-nest/src/instance.ts",
+    "../../packages/alchemy-nest/src/inventory-schema.ts",
+    "../../packages/alchemy-nest/src/object-store.ts",
+    "../../packages/alchemy-nest/src/probe-receipts.ts",
+    "../../packages/alchemy-nest/src/release.ts",
+    "../../packages/alchemy-nest/src/ssh.ts",
+    "../../packages/lexicon/src/defs.ts",
+    "../../packages/mailbox-client/src/index.ts"
+  ],
+  "stacks/nest/turn-crash-record.ts": [
+    "../../packages/lexicon/turns.ts",
+    "../../packages/ratking-client/src/reader-health.ts"
+  ],
+  "stacks/nest/turn-crashes.ts": ["../../packages/lexicon/turns.ts"],
+  "stacks/pds/stack.ts": [
+    "../../packages/alchemy-nest/src/host.ts",
+    "../../packages/alchemy-nest/src/providers.ts",
+    "../../packages/alchemy-nest/src/ssh.ts"
+  ],
+  "stacks/pds/unit.ts": ["../../packages/alchemy-nest/src/systemd.ts"]
+}

@@ -1,7 +1,7 @@
+import { ReplyRef } from "@rat-king/mailbox-client/payload";
+import type { ReplyRefValue } from "@rat-king/mailbox-client/payload";
 import { Context, Deferred, Effect, Layer, Option, Schema } from "effect";
 
-import { ReplyRef } from "../../mailbox-client/src/payload.ts";
-import type { ReplyRefValue } from "../../mailbox-client/src/payload.ts";
 import type { PendingAskValue } from "./asks.ts";
 import { inboundReply, PassSource, RelaySource } from "./payload.ts";
 import type { Inbound } from "./payload.ts";

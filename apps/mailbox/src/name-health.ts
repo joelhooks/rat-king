@@ -3,9 +3,9 @@ import { plaintextBody } from "@rat-king/envelope/signed";
 import * as Defs from "@rat-king/lexicon/defs";
 import * as Health from "@rat-king/lexicon/mailbox.nameHealth";
 import { XrpcFailure } from "@rat-king/lexicon/xrpc-failure";
+import { PayloadJson } from "@rat-king/mailbox-client/payload";
 import { DateTime, Effect, Option, Schema } from "effect";
 
-import { PayloadJson } from "../../../packages/mailbox-client/src/payload.ts";
 import { failure } from "./failure.ts";
 import type { Sql } from "./sqlite.ts";
 import { Lease, storageOperation } from "./store.ts";

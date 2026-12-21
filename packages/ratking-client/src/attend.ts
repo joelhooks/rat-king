@@ -1,8 +1,8 @@
 import type * as Prefs from "@rat-king/lexicon/attention.prefs";
 import type * as Status from "@rat-king/lexicon/attention.status";
+import type { KindValue } from "@rat-king/mailbox-client/payload";
 import { Data, Match, Option } from "effect";
 
-import type { KindValue } from "../../mailbox-client/src/payload.ts";
 import { nameFor } from "./name.ts";
 import type { ReservedValue } from "./name.ts";
 
