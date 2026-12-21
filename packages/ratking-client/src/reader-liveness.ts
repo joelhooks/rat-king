@@ -8,7 +8,7 @@ import {
   Predicate,
   Queue,
   Ref,
-  Result,
+  Schedule,
 } from "effect";
 
 import { reasonOf } from "./errors.ts";
@@ -77,18 +77,20 @@ export const retryUntilSuccess = <A, E, R, S, R2>(
   initial: S,
   failed: (failure: E, state: S) => Effect.Effect<S, never, R2>
 ): Effect.Effect<A, never, R | R2> =>
-  Effect.gen(function* loop() {
-    let state = initial;
+  Effect.gen(function* retry() {
+    const state = yield* Ref.make(initial);
 
-    for (;;) {
-      const result = yield* Effect.result(effect);
+    return yield* effect.pipe(
+      Effect.tapError(
+        Effect.fnUntraced(function* recordFailure(error: E) {
+          const current = yield* Ref.get(state);
+          const next = yield* failed(error, current);
 
-      if (Result.isSuccess(result)) {
-        return result.success;
-      }
-
-      state = yield* failed(result.failure, state);
-    }
+          yield* Ref.set(state, next);
+        })
+      ),
+      Effect.eventually
+    );
   });
 
 export const IDENTITY_NOTICE_AFTER = 3;
@@ -185,6 +187,6 @@ export const watchReader = <A, E, R>(
       Effect.logWarning("Rat King reader restarting", { reason })
     ),
     Effect.flatMap(restart),
-    Effect.andThen(Effect.sleep("1 second")),
-    Effect.forever
+    Effect.repeat(Schedule.spaced("1 second")),
+    Effect.asVoid
   );

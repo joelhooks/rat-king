@@ -59,6 +59,7 @@ import {
   Path,
   Predicate,
   Result,
+  Schedule,
   Schema,
   Scope,
 } from "effect";
@@ -246,10 +247,14 @@ const until = <A>(
   check: Effect.Effect<Option.Option<A>, StepFailed>
 ): Effect.Effect<A, StepFailed> =>
   check.pipe(
+    Effect.repeat({
+      schedule: Schedule.spaced("250 millis"),
+      until: Option.isSome,
+    }),
     Effect.flatMap(
       Option.match({
         onNone: () =>
-          Effect.sleep("250 millis").pipe(Effect.andThen(until(check))),
+          Effect.fail(failure("proof", "Polling stopped before a result")),
         onSome: Effect.succeed,
       })
     )
@@ -681,8 +686,7 @@ export const liveProofSteps = (context: ProofContext, observed: Observed) =>
               }
             })
           ),
-          Effect.andThen(Effect.sleep("250 millis")),
-          Effect.forever,
+          Effect.repeat(Schedule.spaced("250 millis")),
           Effect.forkChild
         );
 
