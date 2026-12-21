@@ -80,6 +80,7 @@ import type { Listed, Resolved } from "./directory.ts";
 import { quietAsk, reasonOf } from "./errors.ts";
 import type { QuietAsk } from "./errors.ts";
 import {
+  attachIdentity,
   claimName,
   ensureIdentity,
   IdentityError,
@@ -4619,20 +4620,20 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
   const attach = Effect.fn("RatKing.attach")(function* attach(
     requested: string
   ) {
-    const located = yield* locate(requested);
+    const name = canonicalName(settings.reserved, requested);
 
-    if (!located.held) {
-      return yield* refused("NoIdentity")(
-        `This machine holds no key for ${located.name} (secret ${located.secret})`
+    if (!Schema.is(AgentName)(name)) {
+      return yield* refused("UnknownName")(
+        `${requested} is not a valid Rat King name`
       );
     }
 
-    const identity = yield* ensureIdentity(located.name, undefined, true).pipe(
+    const { identity, secret } = yield* attachIdentity(name).pipe(
       services,
       Effect.mapError((error) => refused("NoIdentity")(reasonOf(error)))
     );
 
-    const own: Self = { did: identity.did, identity, name: located.name };
+    const own: Self = { did: identity.did, identity, name };
     const journal = yield* openJournal(own);
 
     yield* Deferred.succeed(asks, journal);
@@ -4644,7 +4645,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     return {
       did: own.did,
       name: own.name,
-      secret: located.secret,
+      secret,
     } satisfies Attached;
   });
 

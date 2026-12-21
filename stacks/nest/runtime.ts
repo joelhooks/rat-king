@@ -34,13 +34,21 @@ import { withAlarmHeartbeat } from "./alarm-heartbeat.ts";
 import { DeployMarker } from "./alarm-sources.ts";
 import type { WindowReceipt } from "./alarm-sources.ts";
 import { readWindowReceipts } from "./alarm-windows.ts";
-import { stageName, workerIPv4, workerUrl } from "./config.ts";
+import {
+  configuration,
+  verifyFleetGuest,
+  stageName,
+  workerIPv4,
+  workerUrl,
+} from "./config.ts";
+import type { guestCapacity } from "./config.ts";
 import {
   collectHealth,
   defaultGrowthLimits,
   digestFrom,
   DigestJson,
 } from "./health.ts";
+import { recordMemory, transitionMemory } from "./memory-transition.ts";
 import { nestProviders } from "./nest-providers.ts";
 import { qualifyPlanActions } from "./plan-guard.ts";
 import type { PreparedFleetPayload } from "./prepared-payload.ts";
@@ -54,7 +62,7 @@ import {
   guardRestartPlan,
   observeShipDeploy,
 } from "./ship-restart.ts";
-import { stageShipUnits } from "./ship-unit-stage.ts";
+import { expectedRestarts, stageShipUnits } from "./ship-unit-stage.ts";
 import { connection, nestStack, nest } from "./stack.ts";
 import { StageConfig, FleetError } from "./stage-config.ts";
 import type { StageConfigValue } from "./stage-config.ts";
@@ -136,6 +144,18 @@ const restoreBeforeGate = Effect.fn("Nest.restoreBeforeGate")(
   }
 );
 
+const prepareFleetMemory = Effect.fn("Ship.prepareFleetMemory")(
+  function* prepareFleetMemory(events: string) {
+    const target = yield* (yield* Host).node(
+      yield* Config.String("RAT_KING_LIVE_NODE")
+    );
+
+    yield* configuration(target);
+
+    return yield* transitionMemory(yield* HostShell, target.home, events);
+  }
+);
+
 const beforeShipDeploy = Effect.fn("Ship.beforeDeploy")(
   function* beforeShipDeploy(
     action: Action,
@@ -151,25 +171,6 @@ const beforeShipDeploy = Effect.fn("Ship.beforeDeploy")(
       return yield* Effect.void;
     }
 
-    const planned = yield* evalStack(stack, (spec) => Plan.make(spec), {
-      stage,
-    }).pipe(adopt(true));
-
-    const restarting = Plan.describePlan(planned).resources.some(
-      (resource) =>
-        resource.action !== "noop" &&
-        (resource.resourceType === "Celld.Node" ||
-          (resource.resourceType === "RatsNest.SystemdUnit" &&
-            resource.fqn.endsWith("/store/server")))
-    );
-
-    if (!restarting) {
-      return yield* Effect.void;
-    }
-
-    const shell = yield* HostShell;
-    yield* guardRestartPlan(shell, true);
-
     const config = yield* Config.schema(
       Schema.fromJsonString(StageConfig),
       "RAT_KING_SHIP_CONFIG"
@@ -180,6 +181,34 @@ const beforeShipDeploy = Effect.fn("Ship.beforeDeploy")(
     if (attempt === undefined) {
       return yield* refuse("Restart plan has no ship attempt");
     }
+
+    const memory =
+      stage === "fleet" ? yield* prepareFleetMemory(attempt.events) : undefined;
+
+    const planned = yield* evalStack(stack, (spec) => Plan.make(spec), {
+      stage,
+    }).pipe(adopt(true));
+
+    const restarts = expectedRestarts(Plan.describePlan(planned).resources);
+
+    if (memory !== undefined) {
+      yield* recordMemory(attempt.events, {
+        ...memory,
+        expectedRestarts: restarts,
+      });
+    }
+
+    yield* Effect.log("FLEET_RELEASE_PLAN", {
+      expectedRestarts: restarts,
+      memory,
+    });
+
+    if (!restarts.celld) {
+      return yield* Effect.void;
+    }
+
+    const shell = yield* HostShell;
+    yield* guardRestartPlan(shell, true);
 
     yield* announceRestart(attempt, (text) =>
       sendShipNotification(config, text, false).pipe(
@@ -209,6 +238,7 @@ const beforeShipDeploy = Effect.fn("Ship.beforeDeploy")(
 
 export interface PreparedRuntimePorts {
   readonly beforeDeploy?: typeof beforeShipDeploy;
+  readonly guestCapacity?: typeof guestCapacity;
   readonly providers?: (
     trusted: ReturnType<typeof nestProviders>
   ) => ReturnType<typeof nestProviders>;
@@ -272,6 +302,10 @@ const deployNest = Effect.fn("Nest.deploy")(function* deployNest(
     ))
   ) {
     return yield* refuse("Prepare must record Claude mtimes before deploy");
+  }
+
+  if (stage === "fleet") {
+    yield* verifyFleetGuest(yield* HostShell, ports.guestCapacity);
   }
 
   const stack = yield* deploymentStack(action, stage, payload, ports);
@@ -554,6 +588,15 @@ export const run = (
     }
 
     if (action === "plan") {
+      if (
+        stage === "fleet" &&
+        !(yield* Config.Boolean("RAT_KING_OFFLINE_PLAN").pipe(
+          Config.withDefault(false)
+        ))
+      ) {
+        yield* verifyFleetGuest(yield* HostShell, ports.guestCapacity);
+      }
+
       const plan = yield* evalStack(nest, (stack) => Plan.make(stack), {
         stage,
       }).pipe(adopt(true));

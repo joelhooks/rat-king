@@ -65,6 +65,16 @@ export const pivotReceipt = (
   source: "local-journals+mailbox-inbound-events",
 });
 
+const collect = (values: Set<string>, extra?: string) => {
+  const result = [...values];
+
+  if (extra !== undefined && !values.has(extra)) {
+    result.push(extra);
+  }
+
+  return result;
+};
+
 export const readerJournal = <E>(ports: {
   readonly pending: Effect.Effect<typeof PendingIds.Type>;
   readonly save: (journal: typeof ReaderJournal.Type) => Effect.Effect<void, E>;
@@ -75,16 +85,19 @@ export const readerJournal = <E>(ports: {
     const ids = new Set<string>();
     const turns = new Set<string>();
 
-    const snapshot = Effect.gen(function* snapshot() {
-      return Option.isSome(current)
-        ? Option.some({
-            ...current.value,
-            pending: yield* ports.pending,
-            shownIds: [...ids],
-            shownTurns: [...turns],
-          })
-        : Option.none();
-    });
+    const capture = (id?: string, turn?: string) =>
+      Effect.gen(function* captureSnapshot() {
+        return Option.isSome(current)
+          ? Option.some({
+              ...current.value,
+              pending: yield* ports.pending,
+              shownIds: collect(ids, id),
+              shownTurns: collect(turns, turn),
+            })
+          : Option.none();
+      });
+
+    const snapshot = capture();
 
     const save = snapshot.pipe(
       Effect.flatMap(
@@ -111,20 +124,13 @@ export const readerJournal = <E>(ports: {
             turns.add(key);
           }
         }),
-      shown: (id: string, turn: string | undefined) =>
+      shown: (id: string, turn?: string) =>
         lock.withPermits(1)(
           Effect.gen(function* shown() {
-            const previous = yield* snapshot;
+            const next = yield* capture(id, turn);
 
-            if (Option.isSome(previous)) {
-              yield* ports.save({
-                ...previous.value,
-                shownIds: [...new Set([...ids, id])],
-                shownTurns:
-                  turn === undefined
-                    ? [...turns]
-                    : [...new Set([...turns, turn])],
-              });
+            if (Option.isSome(next)) {
+              yield* ports.save(next.value);
               ids.add(id);
 
               if (turn !== undefined) {

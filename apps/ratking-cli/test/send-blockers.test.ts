@@ -416,6 +416,7 @@ it.live.prop(
       );
 
       const markerPath = path.join(workspace, "registered.txt");
+      const calls = path.join(workspace, "store-calls.txt");
 
       const issuerScript = path.join(workspace, "issuer.mjs");
 
@@ -473,6 +474,7 @@ it.live.prop(
             `#!${process.execPath}`,
             'import * as fs from "node:fs";',
             "const args = process.argv.slice(2).filter((arg) => arg !== '--no-update-check');",
+            `fs.appendFileSync(${JSON.stringify(calls)}, args[0] + "\\n");`,
             'if (args[0] === "list") {',
             `  process.stdout.write(JSON.stringify({ ok: true, result: { secrets: [{ name: ${JSON.stringify(senderSecretName)} }] } }));`,
             "  process.exit(0);",
@@ -514,6 +516,10 @@ it.live.prop(
       expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
 
       expect(yield* fs.readFileString(markerPath)).toBe(sender.did);
+
+      if (secretMode === "agent-secrets") {
+        expect(yield* fs.readFileString(calls)).toBe("list\nlease\n");
+      }
 
       expect(mailbox.sends).toHaveLength(1);
 

@@ -8,6 +8,7 @@ import {
   Effect,
   FileSystem,
   Metric,
+  Option,
   Path,
   Random,
   Result,
@@ -18,20 +19,20 @@ import type { PlatformError } from "effect/PlatformError";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
+import { tid } from "../../mailbox-client/src/tid.ts";
 import { outboxNotices } from "../src/outbox-view.ts";
 import * as Outbox from "../src/outbox.ts";
 import { readReceipts } from "../src/receipt-ledger.ts";
 
 const SENDER = "did:web:sender.invalid";
 
-const ID_CHARS = "abcdefghijklmnop";
-
-const idOf = (index: number) => `222222222222${ID_CHARS[index] ?? "z"}`;
+let batch = 0;
 
 const parked = (paths: Outbox.OutboxPaths, count: number) =>
   Effect.gen(function* writeParked() {
     const now = yield* Clock.currentTimeMillis;
-    const ids = Array.from({ length: count }, (_, index) => idOf(index));
+    batch += 1;
+    const ids = Array.from({ length: count }, (_, index) => tid(batch, index));
 
     for (const [index, id] of ids.entries()) {
       const envelope = yield* Schema.decodeUnknownEffect(
@@ -116,6 +117,37 @@ const pathsIn = Effect.gen(function* pathsIn() {
     "tester"
   );
 });
+
+it.live.prop(
+  "summary counts queued and claimed files but takes age only from valid contents",
+  [Schema.Int.check(Schema.isBetween({ maximum: 16, minimum: 1 }))],
+  ([count]) =>
+    Effect.gen(function* summaryProof() {
+      const paths = yield* pathsIn;
+      const fs = yield* FileSystem.FileSystem;
+      yield* parked(paths, count);
+
+      const listed = yield* Outbox.list(paths);
+      const times: number[] = [];
+
+      for (const [index, { entry, file }] of listed.entries()) {
+        if (index % 3 === 0) {
+          yield* fs.writeFileString(file, "{");
+        } else if (Result.isSuccess(entry)) {
+          times.push(entry.success.queuedAt);
+        }
+
+        if (index % 2 === 1) {
+          yield* fs.rename(file, `${file}.inflight.123.456`);
+        }
+      }
+
+      const summary = yield* Outbox.summarize(paths);
+      expect(summary.queued).toBe(count);
+      expect(summary.oldestAt).toEqual(Option.fromNullishOr(times[0]));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 10 } }
+);
 
 it.live.prop(
   "processes flushing one outbox at once submit every parked message exactly once and leave nothing behind",
@@ -226,6 +258,15 @@ it.effect.prop(
         expect(first.remaining).toBe(1);
       }
 
+      if (renameFails) {
+        yield* Effect.repeat(
+          firstReceipt(paths, "unknown").pipe(
+            Effect.provideService(FileSystem.FileSystem, disk)
+          ),
+          { times: 4 }
+        );
+      }
+
       expect(yield* Outbox.count(paths)).toBe(1);
       yield* TestClock.adjust("3 hours");
 
@@ -259,7 +300,7 @@ it.effect.prop(
 );
 
 it.effect.prop(
-  "a stuck receipt alarms without losing a claim or stopping later mail when release fails",
+  "a stuck receipt alarms once across repeated repairs without losing a claim or stopping later mail when release fails",
   [Schema.Int.check(Schema.isBetween({ maximum: 5, minimum: 2 }))],
   ([count]) =>
     Effect.gen(function* stuck() {
@@ -269,6 +310,10 @@ it.effect.prop(
       const file = yield* firstReceipt(paths, "x".repeat(4096));
       yield* TestClock.adjust("6 minutes");
       const before = yield* Metric.value(Outbox.repairAlarms);
+
+      yield* Effect.repeat(Outbox.repairReceipts(paths, claimant), {
+        times: 4,
+      });
 
       const report = yield* Outbox.flush(paths, SENDER, claimant, (entry) =>
         acceptedFor(entry, 1)
