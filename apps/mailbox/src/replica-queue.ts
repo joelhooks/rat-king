@@ -1,7 +1,13 @@
 import { Cause, Clock, Effect, Schema } from "effect";
 import { constant } from "effect/Function";
 
-import { fauxCell, maxBytes, pendingKey, Snapshot } from "./replica.ts";
+import {
+  cellKey,
+  fauxCell,
+  maxBytes,
+  pendingKey,
+  Snapshot,
+} from "./replica.ts";
 
 export interface ObjectReader {
   readonly get: (
@@ -27,12 +33,14 @@ export interface Queue extends ObjectReader {
   readonly delete: (key: string) => Promise<void>;
   readonly put: (
     key: string,
-    value: string | ReadableStream<Uint8Array>
+    value: string | ReadableStream<Uint8Array>,
+    options?: { onlyIf: { etagMatches: string } | { etagDoesNotMatch: string } }
   ) => Promise<{ key: string } | null>;
   readonly get: (key: string) => Promise<{
     size: number;
     text: () => Promise<string>;
     body: ReadableStream<Uint8Array> | null;
+    etag: string;
   } | null>;
 }
 
@@ -119,8 +127,50 @@ const order = (items: readonly Item[]) => {
   );
 };
 
+const confirm = Effect.fn("Replica.confirm")(function* confirm(
+  bucket: Queue,
+  cut: typeof Snapshot.Type
+) {
+  const hash = yield* Effect.promise(
+    crypto.subtle.digest.bind(
+      crypto.subtle,
+      "SHA-256",
+      new TextEncoder().encode(cellKey(cut))
+    )
+  );
+
+  const id = Array.from(new Uint8Array(hash), (byte) =>
+    byte.toString(16).padStart(2, "0")
+  ).join("");
+
+  const key = `applied/${id}`;
+  const prior = yield* Effect.promise(constant(bucket.get(key)));
+
+  if (prior !== null) {
+    const previous = yield* Schema.decodeEffect(Snapshot.fields.watermark)(
+      yield* Effect.promise(prior.text.bind(prior))
+    );
+
+    if (previous >= cut.watermark) {
+      return yield* Effect.void;
+    }
+  }
+
+  const onlyIf =
+    prior === null ? { etagDoesNotMatch: "*" } : { etagMatches: prior.etag };
+
+  const saved = yield* Effect.promise(
+    constant(bucket.put(key, cut.watermark, { onlyIf }))
+  );
+
+  if (saved === null) {
+    return yield* Effect.fail("Head raced");
+  }
+
+  return yield* Effect.void;
+});
+
 const reasons = [
-  "Missing replica predecessor",
   "Stale or conflicting replica head",
   "Snapshot schema mismatch",
   "Divergent replica",
@@ -176,9 +226,20 @@ export const drain = Effect.fn("Replica.drain")(function* drain(
   let failed = 0;
   let retained = 0;
   const selected = order(items).slice(0, 300);
+  const blocked = new Set<string>();
+  let examined = 0;
 
   const visit = Effect.fn("Replica.visit")(function* visit(key: string) {
-    let phase = "Invalid cut";
+    const cell = key.split("/")[1] ?? "unknown";
+
+    if (blocked.has(cell)) {
+      retained += 1;
+
+      return yield* Effect.void;
+    }
+
+    examined += 1;
+    let phase = "Read failed";
 
     const process = Effect.gen(function* processCut() {
       const cut = yield* readCut(bucket, key);
@@ -194,24 +255,38 @@ export const drain = Effect.fn("Replica.drain")(function* drain(
         applied += 1;
       }
 
+      phase = "Head update failed";
+      yield* confirm(bucket, cut.snapshot);
       phase = "Delete failed";
 
       return yield* Effect.promise(constant(bucket.delete(key)));
     });
 
-    yield* process.pipe(
+    return yield* process.pipe(
       Effect.catchCause((cause) =>
         Effect.gen(function* quarantine() {
           failed += 1;
 
-          const reason =
-            reasons.find((message) => Cause.pretty(cause).includes(message)) ??
-            phase;
+          blocked.add(cell);
+          const failure = Cause.squash(cause);
 
-          const cell = key.split("/")[1] ?? "unknown";
+          const known =
+            failure instanceof Error
+              ? reasons.find((message) => failure.message === message)
+              : undefined;
+
+          const deterministic =
+            phase === "Read failed" && Schema.isSchemaError(failure)
+              ? "Invalid cut"
+              : known;
+
+          const reason = deterministic ?? phase;
           yield* Effect.logError("REPLICA_SYNC_FAILED", { cell, key, reason });
 
-          if (phase === "Delete failed") {
+          if (
+            deterministic === undefined ||
+            (phase !== "Read failed" && phase !== "Restore failed")
+          ) {
             retained += 1;
 
             return yield* Effect.void;
@@ -223,9 +298,13 @@ export const drain = Effect.fn("Replica.drain")(function* drain(
             return yield* Effect.void;
           }
 
-          yield* Effect.promise(
+          const saved = yield* Effect.promise(
             constant(bucket.put(`poison/${key.slice(8)}`, original.body ?? ""))
           );
+
+          if (saved === null) {
+            return yield* Effect.fail("Quarantine refused");
+          }
 
           return yield* Effect.promise(constant(bucket.delete(key)));
         }).pipe(
@@ -249,7 +328,7 @@ export const drain = Effect.fn("Replica.drain")(function* drain(
   return {
     applied,
     backlog: items.length > selected.length || retained > 0,
-    examined: selected.length,
+    examined,
     failed,
     lagMs: (yield* Clock.currentTimeMillis) - oldest,
     queued: items.length,

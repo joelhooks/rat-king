@@ -74,7 +74,10 @@ export default {
 
           return value === undefined
             ? null
-            : Object.assign(new Response(value), { size: value.length });
+            : Object.assign(new Response(value), {
+                etag: "fixture",
+                size: value.length,
+              });
         };
 
         const now = yield* Clock.currentTimeMillis;
@@ -104,9 +107,11 @@ export default {
             put: flow(
               (key: string) =>
                 Effect.sync(() => {
-                  poison.add(key);
+                  if (key.startsWith("poison/")) {
+                    poison.add(key);
+                  }
 
-                  return null;
+                  return { key };
                 }),
               Effect.runPromise
             ),
