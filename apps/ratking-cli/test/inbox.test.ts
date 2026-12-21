@@ -25,8 +25,9 @@ import { expect } from "vitest";
 import { tid } from "../../../packages/mailbox-client/src/tid.ts";
 import { runAction } from "../../../packages/pi-ratking/src/tool.ts";
 import { harness } from "../../../packages/pi-ratking/test/harness.ts";
+import { attentionMessage } from "../src/attention.ts";
 import { faulted } from "../src/faults.ts";
-import { locateRead } from "../src/inbox.ts";
+import { locateRead, locateReply } from "../src/inbox.ts";
 import { runRatking } from "../src/main.ts";
 import { Wiring } from "../src/session.ts";
 import {
@@ -201,7 +202,7 @@ it.live(
           if (mode === "corrupt") {
             expect(
               fake.calls.slice(beforeRead).map(({ nsid }) => nsid)
-            ).toEqual([List.Method.nsid]);
+            ).toEqual([Page.Method.nsid]);
           }
         }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
       { discard: true }
@@ -332,7 +333,7 @@ const mailboxSize = 40_000;
 const fillerId = (seq: number) => tid(1_600_000_000_000 + seq, 0);
 
 it.live.prop(
-  "an exact ID finds either end of a 40,000-message mailbox in two read-only requests, including IDs out of admission order",
+  "an exact ID finds either end of a 40,000-message mailbox in one read-only request, including IDs out of admission order",
   [Schema.Int.check(Schema.isBetween({ maximum: 99, minimum: 1 }))],
   ([offset]) =>
     Effect.gen(function* readLargeMailbox() {
@@ -499,7 +500,6 @@ it.live.prop(
         expect(result.code).toBeUndefined();
 
         expect(result.calls).toEqual([
-          { before: null, method: "GET", nsid: List.Method.nsid },
           { before: null, method: "GET", nsid: Page.Method.nsid },
         ]);
       }
@@ -514,7 +514,7 @@ it.live.prop(
 
       expect(refused.error?.tag).toBe("NoSuchMessage");
 
-      expect(missing.calls).toHaveLength(2);
+      expect(missing.calls).toHaveLength(1);
 
       tampered = true;
 
@@ -546,7 +546,7 @@ it.live.prop(
 
       expect(stopped.error?.why).toContain("searched 32 pages beforeSeq 36801");
 
-      expect(older.calls.slice(1)).toEqual(
+      expect(older.calls).toEqual(
         Array.from({ length: 32 }, (_, index) => ({
           before: index === 0 ? null : String(mailboxSize - index * 100 + 1),
           method: "GET",
@@ -560,7 +560,7 @@ it.live.prop(
         (yield* Schema.decodeEffect(ReadDocument)(recent.json)).message.id
       ).toBe(recentId);
 
-      expect(recent.calls).toHaveLength(2);
+      expect(recent.calls).toHaveLength(1);
 
       expect(writes(calls)).toEqual([]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
@@ -924,6 +924,71 @@ it.live.prop(
       ).toEqual([]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 3 }, timeout: 120_000 }
+);
+
+it.live.prop(
+  "ID reads and filter arrivals match a full scan across sequence gaps, held deliveries and acknowledgments",
+  [
+    Schema.Array(
+      Schema.Struct({
+        gap: Schema.Int.check(Schema.isBetween({ maximum: 100, minimum: 1 })),
+        state: State,
+      })
+    )
+      .check(Schema.isMinLength(1))
+      .check(Schema.isMaxLength(6)),
+  ],
+  ([history]) =>
+    Effect.gen(function* compareHistory() {
+      const fs = yield* FileSystem.FileSystem;
+      const state = yield* fs.makeTempDirectoryScoped();
+      const who = yield* people;
+      let seq = 0;
+
+      const mails = yield* Effect.all(
+        history.map((row) => {
+          seq += row.gap;
+
+          return mail(who, seq, row.state, { body: String(seq) });
+        })
+      );
+
+      const fake = fakeMailbox(mails);
+      const wiring = harness(state, fake.http, [], { secrets: seeded(who) });
+      yield* Effect.gen(function* compareLookups() {
+        yield* Directory.use((directory) =>
+          directory.record("peer", who.peerDocument)
+        );
+        const inbox = yield* Inbox;
+        yield* inbox.attach("tester");
+        const full = yield* inbox.peek({ all: true });
+        expect(full.messages).toHaveLength(mails.length);
+        const start = fake.calls.length;
+
+        for (const entry of full.messages) {
+          const { id } = entry.received;
+          expect(yield* locateRead(id)).toEqual(entry);
+          expect(yield* locateReply(id)).toEqual(entry);
+          expect(yield* attentionMessage(id)).toEqual(entry);
+          const arrival = yield* inbox.filterArrival(id);
+          expect(Option.getOrUndefined(arrival)?.received).toEqual(
+            entry.received
+          );
+        }
+
+        expect(fake.calls.slice(start).map(({ nsid }) => nsid)).toEqual(
+          Array.from({ length: 4 * mails.length }, () => Page.Method.nsid)
+        );
+
+        for (const { received } of full.messages) {
+          const prefix = received.id.slice(0, 4);
+          expect(yield* attentionMessage(prefix)).toEqual(
+            full.messages.find((entry) => entry.received.id.startsWith(prefix))
+          );
+        }
+      }).pipe(Effect.provide(wiring));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 10 } }
 );
 
 const Settled = Schema.Literals(["accepted", "delivered", "acked", "expired"]);

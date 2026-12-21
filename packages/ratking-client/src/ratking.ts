@@ -6500,6 +6500,42 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
               .find(id)
               .pipe(Effect.orElseSucceed(() => Option.none<ReceivedMail>()));
 
+            const findArrival = Effect.fnUntraced(function* findArrival() {
+              if (!isMessageId(id)) {
+                return null;
+              }
+
+              let beforeSeq: number | undefined;
+
+              while (true) {
+                const page = yield* readPage({
+                  id,
+                  scope: "history",
+                  ...(beforeSeq === undefined ? undefined : { beforeSeq }),
+                });
+
+                const match = page.messages
+                  .filter(({ received }) => received.id === id)
+                  .toSorted((a, b) => a.seq - b.seq)
+                  .at(0);
+
+                if (match !== undefined || page.nextBeforeSeq === undefined) {
+                  return match;
+                }
+
+                if (
+                  beforeSeq !== undefined &&
+                  page.nextBeforeSeq >= beforeSeq
+                ) {
+                  return yield* refused("NotAttempted")(
+                    "Mailbox cursor did not move backwards"
+                  );
+                }
+
+                beforeSeq = page.nextBeforeSeq;
+              }
+            });
+
             const found: Option.Option<{
               readonly received: Inbound | InboundRecord;
               readonly source: FilterArrival["source"];
@@ -6509,11 +6545,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
                   source: "journal",
                 })
               : Option.map(
-                  Option.fromNullishOr(
-                    (yield* peek({ all: true })).messages.find(
-                      ({ received }) => received.id === id
-                    )
-                  ),
+                  Option.fromNullishOr(yield* findArrival()),
                   ({ received }) => ({ received, source: "mailbox" })
                 );
 

@@ -6,7 +6,7 @@ import {
 } from "@rat-king/ratking-client/attention";
 import type { ToolPreferencesValue } from "@rat-king/ratking-client/attention";
 import { Inbox } from "@rat-king/ratking-client/ratking";
-import type { Attached } from "@rat-king/ratking-client/ratking";
+import type { Attached, Peeked } from "@rat-king/ratking-client/ratking";
 import { Clock, DateTime, Effect, Option, Predicate, Schema } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
 
@@ -390,6 +390,44 @@ const verdictFields = (verdict: Verdict) => ({
   window: Predicate.isTagged(verdict, "Later") ? verdict.window : null,
 });
 
+export const attentionMessage = Effect.fn("RatkingCli.attentionMessage")(
+  function* attentionMessage(id: string) {
+    const inbox = yield* Inbox;
+    let found: Peeked | undefined;
+    let beforeSeq: number | undefined;
+
+    while (true) {
+      const page = yield* inbox.readPage({
+        id,
+        scope: "history",
+        ...(beforeSeq === undefined ? undefined : { beforeSeq }),
+      });
+
+      for (const entry of page.messages) {
+        if (found === undefined || entry.seq < found.seq) {
+          found = entry;
+        }
+      }
+
+      const next = page.nextBeforeSeq;
+
+      if (next === undefined) {
+        return found;
+      }
+
+      if (beforeSeq !== undefined && next >= beforeSeq) {
+        return yield* usage(
+          "Mailbox cursor did not move backwards",
+          "a full message ID",
+          "ratking inbox --all"
+        );
+      }
+
+      beforeSeq = next;
+    }
+  }
+);
+
 const testCommand = Command.make(
   "test",
   {
@@ -411,15 +449,9 @@ const testCommand = Command.make(
         const levers = { ...stored, enabled: true };
         const at = yield* Clock.currentTimeMillis;
 
-        const peeked = Option.isSome(args.message)
-          ? yield* inbox.peek({ all: true })
-          : { messages: [] };
-
-        const found = peeked.messages.find(
-          (entry) =>
-            Option.isSome(args.message) &&
-            entry.received.id.startsWith(args.message.value)
-        );
+        const found = Option.isSome(args.message)
+          ? yield* attentionMessage(args.message.value)
+          : undefined;
 
         if (Option.isSome(args.message) && found === undefined) {
           return yield* usage(
