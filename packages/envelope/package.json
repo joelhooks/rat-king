@@ -5,7 +5,15 @@
   "type": "module",
   "exports": {
     ".": "./src/envelope.ts",
-    "./*": "./src/*.ts"
+    "./ask-witness": "./src/ask-witness.ts",
+    "./bytes": "./src/bytes.ts",
+    "./canonical": "./src/canonical.ts",
+    "./envelope": "./src/envelope.ts",
+    "./es256": "./src/es256.ts",
+    "./failure": "./src/failure.ts",
+    "./hpke-p256": "./src/hpke-p256.ts",
+    "./signed": "./src/signed.ts",
+    "./webcrypto": "./src/webcrypto.ts"
   },
   "dependencies": {
     "@hpke/core": "1.9.0",

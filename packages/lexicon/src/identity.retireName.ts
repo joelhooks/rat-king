@@ -2,7 +2,7 @@ import * as Schema from "effect/Schema";
 
 import * as Runtime from "./runtime.ts";
 
-export const Retirement = Schema.StructWithRest(
+export const Retirement = Runtime.lexObject(
   Schema.Struct({
     by: Runtime.lexString({ format: "did", type: "string" }).pipe(
       Schema.brand("Lexicon:did")
@@ -30,8 +30,7 @@ export const Retirement = Schema.StructWithRest(
         type: "string",
       }).pipe(Schema.brand("Lexicon:datetime"))
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type RetirementValue = typeof Retirement.Type;
@@ -40,14 +39,13 @@ export const Params = Schema.Undefined;
 
 export type ParamsValue = typeof Params.Type;
 
-export const Input = Schema.StructWithRest(
+export const Input = Runtime.lexObject(
   Schema.Struct({
     name: Runtime.lexString({ maxLength: 128, type: "string" }),
     successor: Schema.optionalKey(
       Runtime.lexString({ maxLength: 128, type: "string" })
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type InputValue = typeof Input.Type;

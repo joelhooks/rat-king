@@ -1,6 +1,8 @@
 import { canonical, plaintext } from "@rat-king/envelope/canonical";
 import * as Defs from "@rat-king/lexicon/defs";
 import type { XrpcFailure } from "@rat-king/lexicon/xrpc-failure";
+import { PayloadJson } from "@rat-king/mailbox-client/payload";
+import type { PayloadValue } from "@rat-king/mailbox-client/payload";
 import {
   Clock,
   Context,
@@ -11,8 +13,6 @@ import {
   Schema,
 } from "effect";
 
-import { PayloadJson } from "../../../packages/mailbox-client/src/payload.ts";
-import type { PayloadValue } from "../../../packages/mailbox-client/src/payload.ts";
 import { randomTid } from "../../../packages/mailbox-client/src/tid.ts";
 import { delegation } from "../../../packages/ratking-client/src/delegation.ts";
 import { AttentionDirectory, delegates } from "./attention-directory.ts";
@@ -93,7 +93,7 @@ export const prepareDelegation = Effect.fn("Delegation.prepare")(
   ) {
     const store = yield* MailboxStore;
     const directory = yield* AttentionDirectory;
-    const status = yield* store.transaction((tx) => tx.attentionStatus());
+    const status = yield* store.readTransaction((tx) => tx.attentionStatus());
 
     const now = yield* Clock.currentTimeMillis;
 
@@ -243,7 +243,7 @@ export const acceptDelegated = Effect.fn("Delegation.accept")(
 export const flushDelegations = Effect.gen(function* flushDelegations() {
   const store = yield* MailboxStore;
   const transport = yield* DelegationTransport;
-  const pending = yield* store.transaction((tx) => tx.pendingDelegations());
+  const pending = yield* store.readTransaction((tx) => tx.pendingDelegations());
 
   yield* Effect.forEach(
     pending,

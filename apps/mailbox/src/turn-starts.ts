@@ -1,7 +1,7 @@
 import { Turn } from "@rat-king/lexicon/turns";
+import { PayloadJson } from "@rat-king/mailbox-client/payload";
 import { Option, Schema } from "effect";
 
-import { PayloadJson } from "../../../packages/mailbox-client/src/payload.ts";
 import type { Sql } from "./sqlite.ts";
 
 export const turnStartTable = (sql: Sql) => {

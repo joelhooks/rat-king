@@ -3,13 +3,13 @@ import { EnvelopeFailure } from "@rat-king/envelope/failure";
 import { openPlaintext } from "@rat-king/envelope/signed";
 import * as Defs from "@rat-king/lexicon/defs";
 import { MailboxHandlers } from "@rat-king/lexicon/mailbox-handlers";
-import { Clock, DateTime, Effect, Layer, Option, Schema } from "effect";
+import { Clock, DateTime, Effect, Layer, Option, Result, Schema } from "effect";
 
 import { AttentionDirectory, delegates } from "./attention-directory.ts";
 import { attentionHandlers } from "./attention.ts";
 import { base64url, DidResolver, Document } from "./auth.ts";
 import { Caller } from "./caller.ts";
-import { decodeCursor, encodeCursor } from "./cursor.ts";
+import { authenticateCursor, encodeCursor } from "./cursor.ts";
 import { DelegationTransport, prepareDelegation } from "./delegation.ts";
 import { failure } from "./failure.ts";
 import { LeaseAuthority, leaseLayer, validLease } from "./lease.ts";
@@ -19,7 +19,7 @@ import type { DeliveryCommand } from "./lifecycle.ts";
 import { refuseRetired } from "./retirement.ts";
 import { SenderFence } from "./sender-fence.ts";
 import { MailboxStore } from "./store.ts";
-import type { Message, Transaction } from "./store.ts";
+import type { Message, ReadTransaction, Transaction } from "./store.ts";
 
 const nextSeq = (tx: Transaction) => {
   const next = tx.watermark() + 1;
@@ -83,7 +83,11 @@ const replayed = (receipt: Defs.ReceiptValue, onReplay?: () => void) => {
   return { receipt };
 };
 
-const priorAdmission = (tx: Transaction, aad: Defs.AadValue, bytes: string) => {
+const priorAdmission = (
+  tx: ReadTransaction,
+  aad: Defs.AadValue,
+  bytes: string
+) => {
   if (tx.recipient() !== aad.recipientDid) {
     throw failure("Forbidden", 403);
   }
@@ -278,32 +282,60 @@ export const mailboxHandlers = (policy: MailboxPolicy, onReplay?: () => void) =>
             canonical({ ...query, afterSeq, limit })
           );
 
-          const snapshot = yield* store.transaction((tx) => {
-            if (tx.recipient() !== params.recipientDid) {
-              throw failure("Forbidden", 403);
-            }
+          const secret = store.cursorSecret();
 
-            if (afterSeq > tx.watermark()) {
-              throw failure("InvalidCursor", 400, "Future position");
-            }
-
-            return { secret: tx.cursorSecret(), watermark: tx.watermark() };
-          });
-
-          const cursor =
+          const verified =
             token !== undefined && token !== ""
-              ? yield* decodeCursor({
+              ? yield* authenticateCursor({
                   afterSeq,
                   fingerprint,
                   recipient: params.recipientDid,
-                  secret: snapshot.secret,
+                  secret,
                   token,
-                  watermark: snapshot.watermark,
-                })
-              : { lastSeq: afterSeq, throughSeq: snapshot.watermark };
+                }).pipe(Effect.result)
+              : undefined;
 
-          const events = yield* store.transaction((tx) =>
-            tx.events(cursor.lastSeq, cursor.throughSeq, limit)
+          const { cursor, events, more } = yield* store.readTransaction(
+            (tx) => {
+              if (tx.recipient() !== params.recipientDid) {
+                throw failure("Forbidden", 403);
+              }
+
+              const watermark = tx.watermark();
+
+              if (afterSeq > watermark) {
+                throw failure("InvalidCursor", 400, "Future position");
+              }
+
+              if (verified !== undefined && Result.isFailure(verified)) {
+                throw verified.failure;
+              }
+
+              const position = verified?.success ?? {
+                lastSeq: afterSeq,
+                throughSeq: watermark,
+              };
+
+              if (position.throughSeq > watermark) {
+                throw failure(
+                  "InvalidCursor",
+                  400,
+                  "Cursor position outside snapshot"
+                );
+              }
+
+              const rows = tx.events(
+                position.lastSeq,
+                position.throughSeq,
+                limit + 1
+              );
+
+              return {
+                cursor: position,
+                events: rows.slice(0, limit),
+                more: rows.length > limit,
+              };
+            }
           );
 
           const lastSeq = events.length
@@ -311,10 +343,6 @@ export const mailboxHandlers = (policy: MailboxPolicy, onReplay?: () => void) =>
                 events.at(-1)?.seq
               ).pipe(Effect.mapError(() => failure("MailboxUnavailable", 503)))
             : cursor.lastSeq;
-
-          const more = yield* store.transaction(
-            (tx) => tx.events(lastSeq, cursor.throughSeq, 1).length > 0
-          );
 
           if (more) {
             const nextCursor = yield* encodeCursor(
@@ -325,7 +353,7 @@ export const mailboxHandlers = (policy: MailboxPolicy, onReplay?: () => void) =>
                 throughSeq: cursor.throughSeq,
                 version: 1,
               },
-              snapshot.secret
+              secret
             ).pipe(Effect.mapError(() => failure("MailboxUnavailable", 503)));
 
             return {
@@ -393,7 +421,7 @@ export const mailboxHandlers = (policy: MailboxPolicy, onReplay?: () => void) =>
 
           const bytes = base64url(canonical(envelope));
 
-          const replay = yield* store.transaction((tx) =>
+          const replay = yield* store.readTransaction((tx) =>
             priorAdmission(tx, envelope.aad, bytes)
           );
 
@@ -415,7 +443,7 @@ export const mailboxHandlers = (policy: MailboxPolicy, onReplay?: () => void) =>
             )
             .pipe(
               Effect.tapError(() =>
-                store.transaction((tx) => {
+                store.readTransaction((tx) => {
                   refuseRetired(tx);
                 })
               )

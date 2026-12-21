@@ -2,7 +2,7 @@ import * as Schema from "effect/Schema";
 
 import * as Runtime from "./runtime.ts";
 
-export const Role = Schema.StructWithRest(
+export const Role = Runtime.lexObject(
   Schema.Struct({
     name: Runtime.lexString({ maxLength: 128, type: "string" }),
     role: Runtime.lexString({
@@ -12,8 +12,7 @@ export const Role = Schema.StructWithRest(
       type: "string",
     }),
     target: Runtime.lexString({ maxLength: 128, type: "string" }),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type RoleValue = typeof Role.Type;

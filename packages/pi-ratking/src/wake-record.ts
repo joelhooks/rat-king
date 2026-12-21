@@ -124,6 +124,11 @@ export const turnInbox = (
     heard: (from: string) => {
       heard.add(from);
     },
+    ids: function* ids() {
+      for (const group of pending.values()) {
+        yield* group;
+      }
+    },
     receive: (inbound: InboundRecord, settled: boolean, verdict?: Verdict) => {
       const reported = inbound.verified && heard.delete(inbound.from);
 

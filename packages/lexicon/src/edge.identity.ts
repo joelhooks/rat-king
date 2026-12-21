@@ -2,7 +2,7 @@ import * as Schema from "effect/Schema";
 
 import * as Runtime from "./runtime.ts";
 
-export const PublicKey = Schema.StructWithRest(
+export const PublicKey = Runtime.lexObject(
   Schema.Struct({
     crv: Runtime.lexString({ const: "P-256", type: "string" }).pipe(
       Schema.decodeTo(Schema.Literal("P-256"))
@@ -20,13 +20,12 @@ export const PublicKey = Schema.StructWithRest(
       minLength: 43,
       type: "string",
     }).check(Schema.isPattern(/^[A-Za-z0-9_-]{43}$/u)),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type PublicKeyValue = typeof PublicKey.Type;
 
-export const Main = Schema.StructWithRest(
+export const Main = Runtime.lexObject(
   Schema.Struct({
     $type: Schema.Literal("sh.ratking.identity"),
     atprotoHandle: Runtime.lexString({ format: "handle", type: "string" }).pipe(
@@ -49,8 +48,7 @@ export const Main = Schema.StructWithRest(
     subject: Runtime.lexString({ format: "did", type: "string" }).pipe(
       Schema.brand("Lexicon:did")
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type MainValue = typeof Main.Type;

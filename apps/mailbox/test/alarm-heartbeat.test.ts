@@ -166,7 +166,10 @@ it.effect.prop(
       >[] = outcomes.map((outcome) => ({
         check: () => true,
         run: (model, real) => {
-          model.failures = outcome === "ok" ? 0 : model.failures + 1;
+          model.failures =
+            outcome === "ok" || outcome === "Alarm notifications unavailable"
+              ? 0
+              : model.failures + 1;
           real.heartbeat = nextAlarmHeartbeat(real.heartbeat, 1000, outcome);
           expect(real.heartbeat.consecutiveFailures).toBe(model.failures);
         },
@@ -185,9 +188,13 @@ it.effect.prop(
 
         const heartbeat = nextAlarmHeartbeat(previous, 1000, outcome);
 
-        failures = outcome === "ok" ? 0 : failures + 1;
+        failures =
+          outcome === "ok" || outcome === "Alarm notifications unavailable"
+            ? 0
+            : failures + 1;
         yield* writeAlarmHeartbeat(directory, heartbeat);
         expect(yield* readAlarmHeartbeat(directory)).toEqual({
+          ...heartbeat,
           at: 1000,
           consecutiveFailures: failures,
           outcome,

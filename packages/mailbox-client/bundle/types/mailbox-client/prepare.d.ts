@@ -48,25 +48,22 @@ export declare class PreparedMailbox extends PreparedMailbox_base {
 }
 export declare const seal: (to: string, body: string, opts?: SealOptions | undefined) => Effect.Effect<SealedMessage, MailboxClientError, PreparedMailbox>;
 export declare const sendSealed: (envelope: {
-    readonly [x: string]: import("../lexicon/runtime.js").LexValue;
     readonly aad: {
-        readonly [x: string]: import("../lexicon/runtime.js").LexValue;
         readonly expiresAt?: string & import("effect/Brand").Brand<"Lexicon:datetime">;
         readonly messageId: string & import("effect/Brand").Brand<"Lexicon:tid">;
         readonly recipientDid: string & import("effect/Brand").Brand<"Lexicon:did">;
         readonly recipientKeyId: string & import("effect/Brand").Brand<"Lexicon:uri">;
         readonly senderDid: string & import("effect/Brand").Brand<"Lexicon:did">;
-    };
+    } & import("../lexicon/runtime.js").LexMap;
     readonly ciphertext: Uint8Array<ArrayBufferLike>;
     readonly enc: Uint8Array<ArrayBufferLike>;
     readonly suite: {
-        readonly [x: string]: import("../lexicon/runtime.js").LexValue;
         readonly aeadId: number;
         readonly kdfId: number;
         readonly kemId: number;
-    };
+    } & import("../lexicon/runtime.js").LexMap;
     readonly version: number;
-}, fence?: LeaseFence | undefined) => Effect.Effect<SendOutcome, never, PreparedMailbox>;
+} & import("../lexicon/runtime.js").LexMap, fence?: LeaseFence | undefined) => Effect.Effect<SendOutcome, never, PreparedMailbox>;
 export interface PrepareOptions {
     readonly onRetryMetric?: RetryObserver;
     readonly own: OwnIdentity;
@@ -137,24 +134,21 @@ export declare const prepare: (options: PrepareOptions) => Effect.Effect<{
     };
     open: (envelope: Defs.EncryptedEnvelopeValue, receipt?: Defs.ReceiptValue) => Effect.Effect<OpenedMessage, MailboxClientError>;
     pendingPush: (did: string) => Effect.Effect<{
-        readonly [x: string]: import("../lexicon/runtime.js").LexValue;
         readonly notice?: {
-            readonly [x: string]: import("../lexicon/runtime.js").LexValue;
             readonly admissionSeq: number;
             readonly body: string;
             readonly environment: "production" | "sandbox";
             readonly messageId: string & import("effect/Brand").Brand<"Lexicon:tid">;
             readonly title: string;
             readonly token: string;
-        };
-    }, MailboxClientError, never>;
+        } & import("../lexicon/runtime.js").LexMap;
+    } & import("../lexicon/runtime.js").LexMap, MailboxClientError, never>;
     presence: (did: string) => Effect.Effect<{
-        readonly [x: string]: import("../lexicon/runtime.js").LexValue;
         readonly did: string & import("effect/Brand").Brand<"Lexicon:did">;
         readonly held: boolean;
         readonly lastHeldAt?: string & import("effect/Brand").Brand<"Lexicon:datetime">;
         readonly renders?: readonly string[];
-    }, MailboxClientError, never>;
+    } & import("../lexicon/runtime.js").LexMap, MailboxClientError, never>;
     refresh: (did: string, purpose?: "read" | "send" | undefined) => Effect.Effect<{
         readonly authentication: readonly string[];
         readonly id: string;
@@ -174,107 +168,92 @@ export declare const prepare: (options: PrepareOptions) => Effect.Effect<{
     resolveLease: (did: string) => Effect.Effect<import("../lexicon/runtime.lease.js").MainValue, MailboxClientError>;
     retirements: () => Effect.Effect<string[], MailboxClientError, never>;
     seal: (to: string, body: string | ((messageId: string) => string), opts?: SendOptions | undefined) => Effect.Effect<{
-        readonly [x: string]: import("../lexicon/runtime.js").LexValue;
         readonly aad: {
-            readonly [x: string]: import("../lexicon/runtime.js").LexValue;
             readonly expiresAt?: string & import("effect/Brand").Brand<"Lexicon:datetime">;
             readonly messageId: string & import("effect/Brand").Brand<"Lexicon:tid">;
             readonly recipientDid: string & import("effect/Brand").Brand<"Lexicon:did">;
             readonly recipientKeyId: string & import("effect/Brand").Brand<"Lexicon:uri">;
             readonly senderDid: string & import("effect/Brand").Brand<"Lexicon:did">;
-        };
+        } & import("../lexicon/runtime.js").LexMap;
         readonly ciphertext: Uint8Array<ArrayBufferLike>;
         readonly enc: Uint8Array<ArrayBufferLike>;
         readonly suite: {
-            readonly [x: string]: import("../lexicon/runtime.js").LexValue;
             readonly aeadId: number;
             readonly kdfId: number;
             readonly kemId: number;
-        };
+        } & import("../lexicon/runtime.js").LexMap;
         readonly version: number;
-    }, MailboxClientError | import("../lexicon/xrpc-failure.js").XrpcFailure, never>;
+    } & import("../lexicon/runtime.js").LexMap, MailboxClientError | import("../lexicon/xrpc-failure.js").XrpcFailure, never>;
     sealCopy: (envelope: {
-        readonly [x: string]: import("../lexicon/runtime.js").LexValue;
         readonly aad: {
-            readonly [x: string]: import("../lexicon/runtime.js").LexValue;
             readonly expiresAt?: string & import("effect/Brand").Brand<"Lexicon:datetime">;
             readonly messageId: string & import("effect/Brand").Brand<"Lexicon:tid">;
             readonly recipientDid: string & import("effect/Brand").Brand<"Lexicon:did">;
             readonly recipientKeyId: string & import("effect/Brand").Brand<"Lexicon:uri">;
             readonly senderDid: string & import("effect/Brand").Brand<"Lexicon:did">;
-        };
+        } & import("../lexicon/runtime.js").LexMap;
         readonly ciphertext: Uint8Array<ArrayBufferLike>;
         readonly enc: Uint8Array<ArrayBufferLike>;
         readonly suite: {
-            readonly [x: string]: import("../lexicon/runtime.js").LexValue;
             readonly aeadId: number;
             readonly kdfId: number;
             readonly kemId: number;
-        };
+        } & import("../lexicon/runtime.js").LexMap;
         readonly version: number;
-    }, did: string) => Effect.Effect<{
-        readonly [x: string]: import("../lexicon/runtime.js").LexValue;
+    } & import("../lexicon/runtime.js").LexMap, did: string) => Effect.Effect<{
         readonly aad: {
-            readonly [x: string]: import("../lexicon/runtime.js").LexValue;
             readonly expiresAt?: string & import("effect/Brand").Brand<"Lexicon:datetime">;
             readonly messageId: string & import("effect/Brand").Brand<"Lexicon:tid">;
             readonly recipientDid: string & import("effect/Brand").Brand<"Lexicon:did">;
             readonly recipientKeyId: string & import("effect/Brand").Brand<"Lexicon:uri">;
             readonly senderDid: string & import("effect/Brand").Brand<"Lexicon:did">;
-        };
+        } & import("../lexicon/runtime.js").LexMap;
         readonly ciphertext: Uint8Array<ArrayBufferLike>;
         readonly enc: Uint8Array<ArrayBufferLike>;
         readonly suite: {
-            readonly [x: string]: import("../lexicon/runtime.js").LexValue;
             readonly aeadId: number;
             readonly kdfId: number;
             readonly kemId: number;
-        };
+        } & import("../lexicon/runtime.js").LexMap;
         readonly version: number;
-    }, MailboxClientError | import("../lexicon/xrpc-failure.js").XrpcFailure, never>;
+    } & import("../lexicon/runtime.js").LexMap, MailboxClientError | import("../lexicon/xrpc-failure.js").XrpcFailure, never>;
     sealPayload: (to: string, body: string, opts?: SealOptions | undefined) => Effect.Effect<{
         envelope: {
-            readonly [x: string]: import("../lexicon/runtime.js").LexValue;
             readonly aad: {
-                readonly [x: string]: import("../lexicon/runtime.js").LexValue;
                 readonly expiresAt?: string & import("effect/Brand").Brand<"Lexicon:datetime">;
                 readonly messageId: string & import("effect/Brand").Brand<"Lexicon:tid">;
                 readonly recipientDid: string & import("effect/Brand").Brand<"Lexicon:did">;
                 readonly recipientKeyId: string & import("effect/Brand").Brand<"Lexicon:uri">;
                 readonly senderDid: string & import("effect/Brand").Brand<"Lexicon:did">;
-            };
+            } & import("../lexicon/runtime.js").LexMap;
             readonly ciphertext: Uint8Array<ArrayBufferLike>;
             readonly enc: Uint8Array<ArrayBufferLike>;
             readonly suite: {
-                readonly [x: string]: import("../lexicon/runtime.js").LexValue;
                 readonly aeadId: number;
                 readonly kdfId: number;
                 readonly kemId: number;
-            };
+            } & import("../lexicon/runtime.js").LexMap;
             readonly version: number;
-        };
+        } & import("../lexicon/runtime.js").LexMap;
         messageId: string & import("effect/Brand").Brand<"Lexicon:tid">;
     }, MailboxClientError, never>;
     send: (envelope: {
-        readonly [x: string]: import("../lexicon/runtime.js").LexValue;
         readonly aad: {
-            readonly [x: string]: import("../lexicon/runtime.js").LexValue;
             readonly expiresAt?: string & import("effect/Brand").Brand<"Lexicon:datetime">;
             readonly messageId: string & import("effect/Brand").Brand<"Lexicon:tid">;
             readonly recipientDid: string & import("effect/Brand").Brand<"Lexicon:did">;
             readonly recipientKeyId: string & import("effect/Brand").Brand<"Lexicon:uri">;
             readonly senderDid: string & import("effect/Brand").Brand<"Lexicon:did">;
-        };
+        } & import("../lexicon/runtime.js").LexMap;
         readonly ciphertext: Uint8Array<ArrayBufferLike>;
         readonly enc: Uint8Array<ArrayBufferLike>;
         readonly suite: {
-            readonly [x: string]: import("../lexicon/runtime.js").LexValue;
             readonly aeadId: number;
             readonly kdfId: number;
             readonly kemId: number;
-        };
+        } & import("../lexicon/runtime.js").LexMap;
         readonly version: number;
-    }, opts?: {
+    } & import("../lexicon/runtime.js").LexMap, opts?: {
         readonly cc?: string;
         readonly critical?: boolean;
         readonly fence?: LeaseFence;
@@ -283,25 +262,22 @@ export declare const prepare: (options: PrepareOptions) => Effect.Effect<{
         readonly wakeReason?: Send.InputValue["wakeReason"];
     } | undefined) => Effect.Effect<SendResult, never, never>;
     sendSealed: (envelope: {
-        readonly [x: string]: import("../lexicon/runtime.js").LexValue;
         readonly aad: {
-            readonly [x: string]: import("../lexicon/runtime.js").LexValue;
             readonly expiresAt?: string & import("effect/Brand").Brand<"Lexicon:datetime">;
             readonly messageId: string & import("effect/Brand").Brand<"Lexicon:tid">;
             readonly recipientDid: string & import("effect/Brand").Brand<"Lexicon:did">;
             readonly recipientKeyId: string & import("effect/Brand").Brand<"Lexicon:uri">;
             readonly senderDid: string & import("effect/Brand").Brand<"Lexicon:did">;
-        };
+        } & import("../lexicon/runtime.js").LexMap;
         readonly ciphertext: Uint8Array<ArrayBufferLike>;
         readonly enc: Uint8Array<ArrayBufferLike>;
         readonly suite: {
-            readonly [x: string]: import("../lexicon/runtime.js").LexValue;
             readonly aeadId: number;
             readonly kdfId: number;
             readonly kemId: number;
-        };
+        } & import("../lexicon/runtime.js").LexMap;
         readonly version: number;
-    }, fence?: LeaseFence | undefined, intent?: {
+    } & import("../lexicon/runtime.js").LexMap, fence?: LeaseFence | undefined, intent?: {
         readonly critical?: boolean;
         readonly resolvedFrom?: string;
         readonly woke: boolean;

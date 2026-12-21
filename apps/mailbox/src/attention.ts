@@ -79,7 +79,7 @@ export const attentionHandlers = Effect.gen(function* attentionHandlers() {
       function* getPreferences(params) {
         yield* own(params.did);
 
-        return yield* store.transaction((tx) => {
+        return yield* store.readTransaction((tx) => {
           recipient(tx.recipient(), params.did);
 
           return { prefs: tx.attentionPreferences() ?? defaultPreferences() };
@@ -87,7 +87,7 @@ export const attentionHandlers = Effect.gen(function* attentionHandlers() {
       }
     ),
     getStatus: Effect.fn("Attention.getStatus")(function* getStatus(params) {
-      return yield* store.transaction((tx) => {
+      return yield* store.readTransaction((tx) => {
         recipient(tx.recipient(), params.did);
 
         return { status: tx.attentionStatus() ?? defaultStatus() };

@@ -11,7 +11,13 @@ import { cellNameTables, writeNameState } from "./cell-name-state.ts";
 import { failure } from "./failure.ts";
 import type { NameStateValue } from "./name-state.ts";
 import { Lease, MailboxStore, Retirement, storageOperation } from "./store.ts";
-import type { Event, LeaseValue, Message, Transaction } from "./store.ts";
+import type {
+  Event,
+  LeaseValue,
+  Message,
+  ReadTransaction,
+  Transaction,
+} from "./store.ts";
 import { projectTraffic, trafficTables } from "./traffic-store.ts";
 
 export interface Sql {
@@ -74,10 +80,10 @@ const firstValue = (
     : Schema.decodeUnknownSync(Row)(row).value;
 };
 
-export interface StandingStorage {
+export interface MailboxStorage {
   readonly transaction: <A>(
     operation: () => A,
-    staged: () => boolean
+    shouldArm: () => boolean
   ) => Promise<A>;
 }
 
@@ -85,9 +91,8 @@ export const sqliteStore = (
   sql: Sql,
   recipient: string,
   committed?: (events: readonly Event[], lease: LeaseValue | undefined) => void,
-  beforeTransaction: Effect.Effect<void> = Effect.void,
   delegation = false,
-  standingStorage?: StandingStorage
+  storage?: MailboxStorage
 ) => {
   sql.exec(
     "CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
@@ -116,10 +121,38 @@ export const sqliteStore = (
     base64url(crypto.getRandomValues(new Uint8Array(32)))
   );
 
+  sql.exec("CREATE INDEX IF NOT EXISTS messages_tid ON messages(tid)");
+  sql.exec(
+    "CREATE INDEX IF NOT EXISTS messages_delegation_pending ON messages(json_extract(value,'$.admission.seq')) WHERE json_extract(value,'$.delegationPending') IS NOT NULL"
+  );
+
+  for (const action of ["INSERT", "UPDATE"]) {
+    sql.exec(`CREATE TRIGGER IF NOT EXISTS messages_ack_${action} AFTER ${action} ON messages
+      WHEN json_extract(NEW.value,'$.current.state')='acked'
+        AND json_type(NEW.value,'$.current.recordedAt')='text'
+      BEGIN
+        INSERT INTO metadata(key,value) VALUES ('lastAckAt',json_extract(NEW.value,'$.current.recordedAt'))
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE excluded.value > metadata.value;
+      END`);
+  }
+
+  if (
+    firstValue(sql, "SELECT value FROM metadata WHERE key='lastAckAt'") ===
+    undefined
+  ) {
+    sql.exec(
+      "INSERT OR IGNORE INTO metadata(key,value) SELECT 'lastAckAt',COALESCE(MAX(json_extract(value,'$.current.recordedAt')),'') FROM messages WHERE json_extract(value,'$.current.state')='acked' AND json_type(value,'$.current.recordedAt')='text'"
+    );
+  }
+
   trafficTables(sql);
   cellNameTables(sql);
 
-  const transaction: Transaction = {
+  const secret = unbase64url(
+    firstValue(sql, "SELECT value FROM metadata WHERE key='cursorSecret'") ?? ""
+  );
+
+  const reader: ReadTransaction = {
     admissionsById: (id) =>
       Array.from(
         sql.exec(
@@ -135,16 +168,6 @@ export const sqliteStore = (
         through,
         limit
       ),
-    append: (event: Event) => {
-      sql.exec(
-        "INSERT INTO events (seq,value) VALUES (?,?)",
-        Schema.decodeUnknownSync(NumberRow)({ value: event.seq }).value,
-        JSON.stringify(
-          Schema.encodeSync(EventSchema)({ events: [event], throughSeq: 0 })
-            .events[0]
-        )
-      );
-    },
     attentionPreferences: () => {
       const value = firstValue(
         sql,
@@ -165,13 +188,6 @@ export const sqliteStore = (
         ? undefined
         : Schema.decodeUnknownSync(Schema.fromJsonString(Status.Main))(value);
     },
-    cursorSecret: () =>
-      unbase64url(
-        firstValue(
-          sql,
-          "SELECT value FROM metadata WHERE key='cursorSecret'"
-        ) ?? ""
-      ),
     delivered: () =>
       Array.from(
         sql.exec(
@@ -245,14 +261,6 @@ export const sqliteStore = (
             JSON.parse(Schema.decodeUnknownSync(Row)(row).value)
           )
       ),
-    put: (message: Message) => {
-      sql.exec(
-        "INSERT INTO messages (sender,tid,value) VALUES (?,?,?) ON CONFLICT(sender,tid) DO UPDATE SET value=excluded.value",
-        message.admission.message.senderDid,
-        message.admission.message.messageId,
-        JSON.stringify(Schema.encodeSync(Persisted)(message))
-      );
-    },
     recipient: () =>
       firstValue(sql, "SELECT value FROM metadata WHERE key='recipient'") ?? "",
     retirement: () => {
@@ -264,6 +272,42 @@ export const sqliteStore = (
       return value === undefined
         ? undefined
         : Schema.decodeUnknownSync(Schema.fromJsonString(Retirement))(value);
+    },
+    unreadThrough: (through, limit) =>
+      readMessages(
+        sql,
+        "SELECT value FROM messages WHERE json_extract(value,'$.current.state') IN ('accepted','queued','delivered') AND json_extract(value,'$.admission.seq') <= ? ORDER BY json_extract(value,'$.admission.seq') ASC LIMIT ?",
+        through,
+        limit
+      ),
+    watermark: () => {
+      const [row] = [
+        ...sql.exec("SELECT COALESCE(MAX(seq),0) AS value FROM events"),
+      ];
+
+      return Schema.decodeUnknownSync(NumberRow)(row).value;
+    },
+  };
+
+  const transaction: Transaction = {
+    ...reader,
+    append: (event: Event) => {
+      sql.exec(
+        "INSERT INTO events (seq,value) VALUES (?,?)",
+        Schema.decodeUnknownSync(NumberRow)({ value: event.seq }).value,
+        JSON.stringify(
+          Schema.encodeSync(EventSchema)({ events: [event], throughSeq: 0 })
+            .events[0]
+        )
+      );
+    },
+    put: (message: Message) => {
+      sql.exec(
+        "INSERT INTO messages (sender,tid,value) VALUES (?,?,?) ON CONFLICT(sender,tid) DO UPDATE SET value=excluded.value",
+        message.admission.message.senderDid,
+        message.admission.message.messageId,
+        JSON.stringify(Schema.encodeSync(Persisted)(message))
+      );
     },
     setAttentionPreferences: (prefs) => {
       sql.exec(
@@ -301,20 +345,6 @@ export const sqliteStore = (
         Schema.encodeSync(Schema.fromJsonString(Retirement))(retirement)
       );
     },
-    unreadThrough: (through, limit) =>
-      readMessages(
-        sql,
-        "SELECT value FROM messages WHERE json_extract(value,'$.current.state') IN ('accepted','queued','delivered') AND json_extract(value,'$.admission.seq') <= ? ORDER BY json_extract(value,'$.admission.seq') ASC LIMIT ?",
-        through,
-        limit
-      ),
-    watermark: () => {
-      const [row] = [
-        ...sql.exec("SELECT COALESCE(MAX(seq),0) AS value FROM events"),
-      ];
-
-      return Schema.decodeUnknownSync(NumberRow)(row).value;
-    },
   };
 
   const run = <A>(
@@ -323,8 +353,12 @@ export const sqliteStore = (
   ) => {
     const appended: Event[] = [];
     let staged: NameStateValue | undefined;
+    let notify = false;
 
     const perform = () => {
+      appended.length = 0;
+      staged = undefined;
+      notify = false;
       let changed = false;
 
       const stage = () => {
@@ -344,6 +378,20 @@ export const sqliteStore = (
             transaction.append(event);
             appended.push(event);
           },
+          put: (message) => {
+            if (
+              message.delegationPending !== undefined ||
+              (appended.length === 0 &&
+                transaction.get(
+                  message.admission.message.senderDid,
+                  message.admission.message.messageId
+                )?.delegationPending !== undefined)
+            ) {
+              notify = true;
+            }
+
+            transaction.put(message);
+          },
           setLease: (lease) => {
             changed = true;
             transaction.setLease(lease);
@@ -356,7 +404,7 @@ export const sqliteStore = (
         stage
       );
 
-      if (changed && (now !== undefined || standingStorage !== undefined)) {
+      if (changed && (now !== undefined || storage !== undefined)) {
         stage();
       }
 
@@ -371,28 +419,28 @@ export const sqliteStore = (
         }
       }
 
+      notify ||= changed || appended.length > 0 || staged !== undefined;
+
       return result;
     };
 
-    return beforeTransaction.pipe(
-      Effect.andThen(
-        now === undefined || standingStorage === undefined
-          ? storageOperation(() => sql.transaction(perform))
-          : Effect.tryPromise({
-              catch: (error) =>
-                Schema.is(XrpcFailure)(error)
-                  ? error
-                  : failure("MailboxUnavailable", 503),
-              // oxlint-disable-next-line typescript/promise-function-async -- Preserve the provider transaction Promise and event context.
-              try: () =>
-                standingStorage.transaction(
-                  perform,
-                  () => staged !== undefined
-                ),
-            })
-      ),
+    const commit =
+      storage === undefined
+        ? storageOperation(() => sql.transaction(perform))
+        : Effect.tryPromise({
+            catch: (error) =>
+              Schema.is(XrpcFailure)(error)
+                ? error
+                : failure("MailboxUnavailable", 503),
+            // oxlint-disable-next-line typescript/promise-function-async -- Preserve provider event context.
+            try: () => storage.transaction(perform, () => notify),
+          });
+
+    return commit.pipe(
       Effect.tap(() =>
-        storageOperation(() => committed?.(appended, transaction.lease()))
+        notify
+          ? storageOperation(() => committed?.(appended, transaction.lease()))
+          : Effect.void
       )
     );
   };
@@ -400,6 +448,9 @@ export const sqliteStore = (
   return Layer.succeed(
     MailboxStore,
     MailboxStore.of({
+      cursorSecret: () => new Uint8Array(secret),
+      readTransaction: (operation) =>
+        storageOperation(() => sql.transaction(() => operation(reader))),
       standingTransaction: (now, operation) =>
         Effect.suspend(() => run(operation, now)),
       transaction: (operation) => Effect.suspend(() => run(operation)),

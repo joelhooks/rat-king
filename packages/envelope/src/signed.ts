@@ -18,6 +18,14 @@ export type ResolveSigningKey = (
   keyId: string
 ) => Effect.Effect<CryptoKey, EnvelopeFailure>;
 
+const parseSigned = Schema.decodeUnknownEffect(
+  Schema.toType(Defs.SignedMessage)
+);
+
+const parsePayload = Schema.decodeUnknownEffect(
+  Schema.toType(Defs.SigningPayload)
+);
+
 const decodeSigned = Effect.fn("Envelope.decodeSigned")(function* decodeSigned(
   signedBytes: Uint8Array
 ) {
@@ -27,9 +35,7 @@ const decodeSigned = Effect.fn("Envelope.decodeSigned")(function* decodeSigned(
     )
   );
 
-  const signed = yield* Schema.decodeUnknownEffect(
-    Schema.toType(Defs.SignedMessage)
-  )(value).pipe(
+  const signed = yield* parseSigned(value).pipe(
     Effect.mapError(
       () =>
         new EnvelopeFailure({
@@ -50,9 +56,9 @@ const decodeSigned = Effect.fn("Envelope.decodeSigned")(function* decodeSigned(
     );
   }
 
-  const payload = yield* Schema.decodeUnknownEffect(
-    Schema.toType(Defs.SigningPayload)
-  )(yield* canonicalDecode(bytes.subarray(signatureDomain.length)));
+  const payload = yield* parsePayload(
+    yield* canonicalDecode(bytes.subarray(signatureDomain.length))
+  );
 
   return { bytes, payload, signed };
 });
