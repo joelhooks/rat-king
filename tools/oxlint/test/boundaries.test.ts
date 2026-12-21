@@ -88,22 +88,23 @@ it.effect(
 );
 
 it.effect(
-  "requires explicit exports across owners, including other stacks",
+  "requires explicit exports except for lexicon and envelope module names",
   () =>
     Effect.gen(function* exports() {
       const file = "stacks/billing/fixture.ts";
       yield* diagnostics(
         category,
         boundary,
-        'import "@rat-king/mailbox-client/payload"; import "@ratking/pi-t3-door/watchdog"; import "./local.ts";',
+        'import "@rat-king/mailbox-client/payload"; import "@ratking/pi-t3-door/watchdog"; import "./local.ts"; import "@rat-king/lexicon/defs"; import "@rat-king/envelope/canonical";',
         0,
         file
       );
 
       const denied = [
         "@rat-king/ratking-client/payload",
-        "@rat-king/lexicon/defs",
-        "@rat-king/envelope/canonical",
+        "@rat-king/lexicon/src/defs",
+        "@rat-king/envelope/adapters",
+        "@rat-king/lexicon/../ratking-client/payload",
         "@rat-king/mailbox-client/src",
         "@rat-king/mailbox-client/adapters",
         "@rat-king/mailbox-client/test/sender.ts",

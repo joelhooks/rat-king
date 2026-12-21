@@ -133,11 +133,21 @@ const publicPaths = new Set(
 
       const { name: scope } = manifest;
 
-      return Object.entries(manifest.exports).flatMap(([key, target]) =>
-        key.startsWith("./") && !key.includes("*") && target !== null
+      return Object.entries(manifest.exports).flatMap(([key, target]) => {
+        if (
+          key === "./*" &&
+          target === "./src/*.ts" &&
+          (scope === "@rat-king/lexicon" || scope === "@rat-king/envelope")
+        ) {
+          return readdirSync(path.join(repoRoot, group, name, "src"))
+            .filter((module) => module.endsWith(".ts"))
+            .map((module) => `${scope}/${module.slice(0, -3)}`);
+        }
+
+        return key.startsWith("./") && !key.includes("*") && target !== null
           ? [scope + key.slice(1)]
-          : []
-      );
+          : [];
+      });
     })
   )
 );
