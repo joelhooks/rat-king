@@ -37,6 +37,7 @@ import {
   FiberMap,
   FileSystem,
   Option,
+  Queue,
   Path,
   Random,
   Schedule,
@@ -78,7 +79,9 @@ const RelayConfig = Schema.fromJsonString(
   })
 );
 
-const interval = Schedule.spaced("15 seconds");
+const sweep = "15 seconds";
+
+const interval = Schedule.spaced(sweep);
 
 const alarmAfter = 3;
 
@@ -231,6 +234,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
   });
 
   const held = new Map<string, HeldMail>();
+  const arrivals = yield* Queue.dropping<"arrival">(1);
 
   const cursor = yield* receipts.cursor(name);
 
@@ -264,8 +268,13 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     {
       afterSeq: cursor,
       reader: "t3-relay",
-      ready: Effect.sync(() => {
+      ready: Effect.gen(function* drainedBatch() {
+        const changed = !drained && held.size > 0;
         drained = true;
+
+        if (changed) {
+          yield* Queue.offer(arrivals, "arrival");
+        }
       }),
       retrying: Effect.sync(() => {
         drained = false;
@@ -610,18 +619,13 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     })
   );
 
-  yield* Effect.raceFirst(
-    reader,
-    pass.pipe(
-      Effect.repeat(
-        interval.pipe(
-          Schedule.setInputType<boolean>(),
-          Schedule.while(({ input }) => input)
-        )
-      ),
-      Effect.asVoid
-    )
-  );
+  const processMail = Effect.gen(function* processMail() {
+    while (yield* pass) {
+      yield* Queue.take(arrivals).pipe(Effect.timeoutOption(sweep));
+    }
+  });
+
+  yield* Effect.raceFirst(reader, processMail);
 });
 
 const eligibleSeats = activeSeats.pipe(

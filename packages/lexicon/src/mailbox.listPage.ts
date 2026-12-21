@@ -5,7 +5,7 @@ import * as Defs from "./defs.ts";
 import * as Query from "./query.ts";
 import * as Runtime from "./runtime.ts";
 
-export const Message = Schema.StructWithRest(
+export const Message = Runtime.lexObject(
   Schema.Struct({
     admissionSeq: Schema.Int.check(
       Schema.isGreaterThanOrEqualTo(1),
@@ -13,13 +13,12 @@ export const Message = Schema.StructWithRest(
     ),
     envelope: Defs.EncryptedEnvelope,
     receipt: Defs.Receipt,
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type MessageValue = typeof Message.Type;
 
-export const Params = Schema.StructWithRest(
+export const Params = Runtime.lexObject(
   Schema.Struct({
     afterSeq: Schema.optionalKey(
       Schema.Int.check(
@@ -50,8 +49,7 @@ export const Params = Schema.StructWithRest(
     recipientDid: Runtime.lexString({ format: "did", type: "string" }).pipe(
       Schema.brand("Lexicon:did")
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type ParamsValue = typeof Params.Type;
@@ -60,11 +58,11 @@ export const Input = Schema.Undefined;
 
 export type InputValue = typeof Input.Type;
 
-export const Output = Schema.StructWithRest(
+export const Output = Runtime.lexObject(
   Schema.Struct({
     events: Schema.Array(
       Schema.Union([
-        Schema.StructWithRest(
+        Runtime.lexObject(
           Schema.Struct({
             $type: Schema.Literal("sh.mschf.ratking.defs#messageEvent"),
             envelope: Defs.EncryptedEnvelope,
@@ -73,10 +71,9 @@ export const Output = Schema.StructWithRest(
               Schema.isGreaterThanOrEqualTo(1),
               Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
             ),
-          }),
-          [Schema.Record(Schema.String, Runtime.Data)]
+          })
         ),
-        Schema.StructWithRest(
+        Runtime.lexObject(
           Schema.Struct({
             $type: Schema.Literal("sh.mschf.ratking.defs#receiptEvent"),
             receipt: Defs.Receipt,
@@ -84,10 +81,9 @@ export const Output = Schema.StructWithRest(
               Schema.isGreaterThanOrEqualTo(1),
               Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
             ),
-          }),
-          [Schema.Record(Schema.String, Runtime.Data)]
+          })
         ),
-        Schema.StructWithRest(
+        Runtime.lexObject(
           Schema.Struct({
             $type: Schema.Literal("sh.mschf.ratking.attention.receipt"),
             operation: Runtime.lexString({
@@ -100,8 +96,7 @@ export const Output = Schema.StructWithRest(
               Schema.isGreaterThanOrEqualTo(1),
               Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
             ),
-          }),
-          [Schema.Record(Schema.String, Runtime.Data)]
+          })
         ),
         Runtime.TaggedMap.check(
           Schema.makeFilter(
@@ -146,21 +141,19 @@ export const Output = Schema.StructWithRest(
         Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
       )
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type OutputValue = typeof Output.Type;
 
-export const ParamsFromQuery = Schema.StructWithRest(
+export const ParamsFromQuery = Runtime.lexObject(
   Schema.Struct({
     afterSeq: Schema.optionalKey(Schema.FiniteFromString),
     beforeSeq: Schema.optionalKey(Schema.FiniteFromString),
     id: Schema.optionalKey(Schema.String),
     limit: Schema.optionalKey(Schema.FiniteFromString),
     recipientDid: Schema.String,
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 ).pipe(Schema.decodeTo(Params));
 
 export const encodeParams = Effect.fn("lexicon.encodeParams")(

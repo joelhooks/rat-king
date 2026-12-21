@@ -7,7 +7,7 @@ export const Params = Schema.Undefined;
 
 export type ParamsValue = typeof Params.Type;
 
-export const Input = Schema.StructWithRest(
+export const Input = Runtime.lexObject(
   Schema.Struct({
     generation: Schema.Int.check(
       Schema.isGreaterThanOrEqualTo(1),
@@ -20,15 +20,13 @@ export const Input = Schema.StructWithRest(
     recipientDid: Runtime.lexString({ format: "did", type: "string" }).pipe(
       Schema.brand("Lexicon:did")
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type InputValue = typeof Input.Type;
 
-export const Output = Schema.StructWithRest(
-  Schema.Struct({ receipt: Defs.Receipt }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+export const Output = Runtime.lexObject(
+  Schema.Struct({ receipt: Defs.Receipt })
 );
 
 export type OutputValue = typeof Output.Type;

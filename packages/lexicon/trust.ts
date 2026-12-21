@@ -131,7 +131,8 @@ const verifyIssued = Effect.fn("Trust.verifyIssued")(
     record: Runtime.LexValue,
     issuer: string,
     signingKeyId: string,
-    signed: string
+    signed: string,
+    purpose?: "revocation"
   ) {
     if (!signingKeyId.startsWith(`${issuer}#`)) {
       return yield* new TrustFailure({
@@ -147,7 +148,8 @@ const verifyIssued = Effect.fn("Trust.verifyIssued")(
       !(yield* crypto.verify(
         allowed.key,
         signingBytes(record, signingKeyId),
-        signed
+        signed,
+        purpose
       ))
     ) {
       return yield* new TrustFailure({ reason: "Invalid record signature" });
@@ -223,7 +225,8 @@ export const verifyInvite = Effect.fn("Trust.verifyInvite")(
         revoked.record,
         revoked.record.issuer,
         revoked.keyId,
-        revoked.signature
+        revoked.signature,
+        "revocation"
       );
 
       if (

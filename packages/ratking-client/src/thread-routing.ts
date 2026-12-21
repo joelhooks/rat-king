@@ -1,7 +1,7 @@
+import { ReplyRef } from "@rat-king/mailbox-client/payload";
 import { Effect, Option, Schema, Semaphore } from "effect";
 import { createMachine, transition } from "xstate";
 
-import { ReplyRef } from "../../mailbox-client/src/payload.ts";
 import { isOperator } from "./attend.ts";
 import type { SettingsValue, ThreadRoutingValue } from "./config.ts";
 import { AgentName, Did } from "./name.ts";

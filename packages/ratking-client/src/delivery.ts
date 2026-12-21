@@ -1,6 +1,6 @@
+import type { KindValue } from "@rat-king/mailbox-client/payload";
 import { Match, Option, Schema } from "effect";
 
-import type { KindValue } from "../../mailbox-client/src/payload.ts";
 import { decodeAgentGraphBody } from "./agentgraph.ts";
 import { attend, Reasons } from "./attend.ts";
 import type { Arrival, Reason } from "./attend.ts";

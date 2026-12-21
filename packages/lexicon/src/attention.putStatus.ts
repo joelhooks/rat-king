@@ -7,12 +7,12 @@ export const Params = Schema.Undefined;
 
 export type ParamsValue = typeof Params.Type;
 
-export const Input = Schema.StructWithRest(
+export const Input = Runtime.lexObject(
   Schema.Struct({
     did: Runtime.lexString({ format: "did", type: "string" }).pipe(
       Schema.brand("Lexicon:did")
     ),
-    keyId: Runtime.lexString({ type: "string" }),
+    keyId: Schema.String,
     signature: Runtime.Bytes.check(
       Schema.makeFilter(
         (value) => value.length >= 0 && value.length <= 9_007_199_254_740_991,
@@ -20,15 +20,13 @@ export const Input = Schema.StructWithRest(
       )
     ),
     status: AttentionStatus.Main,
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type InputValue = typeof Input.Type;
 
-export const Output = Schema.StructWithRest(
-  Schema.Struct({ status: AttentionStatus.Main }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+export const Output = Runtime.lexObject(
+  Schema.Struct({ status: AttentionStatus.Main })
 );
 
 export type OutputValue = typeof Output.Type;

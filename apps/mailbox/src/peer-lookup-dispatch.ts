@@ -32,13 +32,16 @@ export interface LookupDispatchObservation {
   readonly trace: LookupTrace;
 }
 
-const nativeMember = (target: object, key: PropertyKey): unknown => {
+const nativeMember = (target: object, key: PropertyKey) => {
   const value: unknown = Reflect.get(target, key, target);
 
   if (typeof value === "function") {
-    const bound: unknown = value.bind(target);
+    return (...args: readonly unknown[]) => {
+      // oxlint-disable-next-line anti-slop/no-reflect-apply -- Invoke the original receiver without looking up a remote RPC named bind.
+      const result: unknown = Reflect.apply(value, target, args);
 
-    return bound;
+      return result;
+    };
   }
 
   return value;
@@ -343,7 +346,7 @@ const scopedNamespace = <A extends object>(
           scopes.set(observation.trace, binding);
         }
 
-        const method = nativeMember(binding, key);
+        const method: unknown = Reflect.get(binding, key, binding);
 
         if (typeof method !== "function") {
           throw new TypeError("Missing Durable Object namespace method");

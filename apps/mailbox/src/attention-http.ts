@@ -96,7 +96,8 @@ export const attentionRequest = Effect.fn("Attention.request")(
 
     const response = yield* Effect.tryPromise({
       catch: () => failure("MailboxUnavailable", 503),
-      try: mailbox.route.bind(mailbox, transport, caller),
+      // oxlint-disable-next-line typescript/promise-function-async -- Workerd RPC methods expose bind as a remote method, not Function.bind.
+      try: () => mailbox.route(transport, caller),
     });
 
     return jsonResponse(response.body, response.status);

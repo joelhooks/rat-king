@@ -3,7 +3,7 @@ import * as Schema from "effect/Schema";
 import * as EdgePass from "./edge.pass.ts";
 import * as Runtime from "./runtime.ts";
 
-export const Aad = Schema.StructWithRest(
+export const Aad = Runtime.lexObject(
   Schema.Struct({
     expiresAt: Schema.optionalKey(
       Runtime.lexString({
@@ -29,13 +29,12 @@ export const Aad = Schema.StructWithRest(
     senderDid: Runtime.lexString({ format: "did", type: "string" }).pipe(
       Schema.brand("Lexicon:did")
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type AadValue = typeof Aad.Type;
 
-export const AppSignature = Schema.StructWithRest(
+export const AppSignature = Runtime.lexObject(
   Schema.Struct({
     algorithm: Runtime.lexString({
       knownValues: ["ES256", "ES256K"],
@@ -59,13 +58,12 @@ export const AppSignature = Schema.StructWithRest(
         { expected: "byte length constraints" }
       )
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type AppSignatureValue = typeof AppSignature.Type;
 
-export const BirthContext = Schema.StructWithRest(
+export const BirthContext = Runtime.lexObject(
   Schema.Struct({
     createdAt: Schema.optionalKey(
       Runtime.lexString({ format: "datetime", type: "string" }).pipe(
@@ -82,22 +80,20 @@ export const BirthContext = Schema.StructWithRest(
         "Public project namespace at birth, not the current assignment.",
       type: "string",
     }),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type BirthContextValue = typeof BirthContext.Type;
 
-export const DelegationReceipt = Schema.StructWithRest(
+export const DelegationReceipt = Runtime.lexObject(
   Schema.Struct({
-    to: Runtime.lexString({ type: "string" }),
+    to: Schema.String,
     until: Schema.optionalKey(
       Runtime.lexString({ format: "datetime", type: "string" }).pipe(
         Schema.brand("Lexicon:datetime")
       )
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type DelegationReceiptValue = typeof DelegationReceipt.Type;
@@ -134,7 +130,7 @@ export const isDeliveryStateKnown = (
 ): value is DeliveryStateKnown =>
   DeliveryStateKnownValues.some((known) => known === value);
 
-export const PublicJwk = Schema.StructWithRest(
+export const PublicJwk = Runtime.lexObject(
   Schema.Struct({
     crv: Runtime.lexString({ const: "P-256", type: "string" }).pipe(
       Schema.decodeTo(Schema.Literal("P-256"))
@@ -142,35 +138,33 @@ export const PublicJwk = Schema.StructWithRest(
     kty: Runtime.lexString({ const: "EC", type: "string" }).pipe(
       Schema.decodeTo(Schema.Literal("EC"))
     ),
-    x: Runtime.lexString({ type: "string" }),
-    y: Runtime.lexString({ type: "string" }),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+    x: Schema.String,
+    y: Schema.String,
+  })
 );
 
 export type PublicJwkValue = typeof PublicJwk.Type;
 
-export const DidVerificationMethod = Schema.StructWithRest(
+export const DidVerificationMethod = Runtime.lexObject(
   Schema.Struct({
-    controller: Runtime.lexString({ type: "string" }),
-    id: Runtime.lexString({ type: "string" }),
+    controller: Schema.String,
+    id: Schema.String,
     publicKeyJwk: PublicJwk,
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type DidVerificationMethodValue = typeof DidVerificationMethod.Type;
 
-export const DidDocument = Schema.StructWithRest(
+export const DidDocument = Runtime.lexObject(
   Schema.Struct({
-    authentication: Schema.Array(Runtime.lexString({ type: "string" })).check(
+    authentication: Schema.Array(Schema.String).check(
       Schema.isMinLength(0),
       Schema.isMaxLength(9_007_199_254_740_991)
     ),
     id: Runtime.lexString({ format: "did", type: "string" }).pipe(
       Schema.brand("Lexicon:did")
     ),
-    keyAgreement: Schema.Array(Runtime.lexString({ type: "string" })).check(
+    keyAgreement: Schema.Array(Schema.String).check(
       Schema.isMinLength(0),
       Schema.isMaxLength(9_007_199_254_740_991)
     ),
@@ -178,13 +172,12 @@ export const DidDocument = Schema.StructWithRest(
       Schema.isMinLength(0),
       Schema.isMaxLength(9_007_199_254_740_991)
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type DidDocumentValue = typeof DidDocument.Type;
 
-export const HpkeSuite = Schema.StructWithRest(
+export const HpkeSuite = Runtime.lexObject(
   Schema.Struct({
     aeadId: Schema.Int.check(
       Schema.isGreaterThanOrEqualTo(0),
@@ -198,13 +191,12 @@ export const HpkeSuite = Schema.StructWithRest(
       Schema.isGreaterThanOrEqualTo(0),
       Schema.isLessThanOrEqualTo(65_535)
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type HpkeSuiteValue = typeof HpkeSuite.Type;
 
-export const EncryptedEnvelope = Schema.StructWithRest(
+export const EncryptedEnvelope = Runtime.lexObject(
   Schema.Struct({
     aad: Aad,
     ciphertext: Runtime.Bytes.check(
@@ -224,13 +216,12 @@ export const EncryptedEnvelope = Schema.StructWithRest(
       Schema.isGreaterThanOrEqualTo(1),
       Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type EncryptedEnvelopeValue = typeof EncryptedEnvelope.Type;
 
-export const MessageRef = Schema.StructWithRest(
+export const MessageRef = Runtime.lexObject(
   Schema.Struct({
     cid: Schema.optionalKey(
       Runtime.lexString({
@@ -254,20 +245,16 @@ export const MessageRef = Schema.StructWithRest(
         type: "string",
       }).pipe(Schema.brand("Lexicon:at-uri"))
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type MessageRefValue = typeof MessageRef.Type;
 
-export const SignedPass = Schema.StructWithRest(
+export const SignedPass = Runtime.lexObject(
   Schema.Struct({
     record: EdgePass.Main,
-    signature: Runtime.lexString({ type: "string" }).check(
-      Schema.isPattern(/^[A-Za-z0-9_-]{86}$/u)
-    ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+    signature: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{86}$/u)),
+  })
 );
 
 export type SignedPassValue = typeof SignedPass.Type;
@@ -285,7 +272,7 @@ export const PassRun = Runtime.lexString({
 
 export type PassRunValue = typeof PassRun.Type;
 
-export const Via = Schema.StructWithRest(
+export const Via = Runtime.lexObject(
   Schema.Struct({
     desk: Runtime.lexString({ maxLength: 256, minLength: 1, type: "string" }),
     deskDid: Runtime.lexString({ format: "did", type: "string" }).pipe(
@@ -296,17 +283,16 @@ export const Via = Schema.StructWithRest(
     worker: Runtime.lexString({ format: "did", type: "string" }).pipe(
       Schema.brand("Lexicon:did")
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type ViaValue = typeof Via.Type;
 
-export const Receipt = Schema.StructWithRest(
+export const Receipt = Runtime.lexObject(
   Schema.Struct({
     delegated: Schema.optionalKey(DelegationReceipt),
-    delegatedFor: Schema.optionalKey(Runtime.lexString({ type: "string" })),
-    delegatedTo: Schema.optionalKey(Runtime.lexString({ type: "string" })),
+    delegatedFor: Schema.optionalKey(Schema.String),
+    delegatedTo: Schema.optionalKey(Schema.String),
     detail: Schema.optionalKey(
       Runtime.lexString({
         description: "Optional public-safe failure or expiry explanation.",
@@ -341,15 +327,14 @@ export const Receipt = Schema.StructWithRest(
     ),
     state: DeliveryState,
     via: Schema.optionalKey(Via),
-    wakeReason: Schema.optionalKey(Runtime.lexString({ type: "string" })),
+    wakeReason: Schema.optionalKey(Schema.String),
     woke: Schema.optionalKey(Schema.Boolean),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type ReceiptValue = typeof Receipt.Type;
 
-export const MessageEvent = Schema.StructWithRest(
+export const MessageEvent = Runtime.lexObject(
   Schema.Struct({
     envelope: EncryptedEnvelope,
     receipt: Receipt,
@@ -357,13 +342,12 @@ export const MessageEvent = Schema.StructWithRest(
       Schema.isGreaterThanOrEqualTo(1),
       Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type MessageEventValue = typeof MessageEvent.Type;
 
-export const PassIntent = Schema.StructWithRest(
+export const PassIntent = Runtime.lexObject(
   Schema.Struct({
     wakeReason: Runtime.lexString({
       enum: ["to", "quiet"],
@@ -371,18 +355,12 @@ export const PassIntent = Schema.StructWithRest(
     }).pipe(Schema.decodeTo(Schema.Literals(["to", "quiet"]))),
     woke: Schema.Boolean,
   }),
-  [Schema.Record(Schema.String, Runtime.Data)]
-).check(
-  Schema.makeFilter(
-    (value) =>
-      Object.keys(value).every((key) => ["wakeReason", "woke"].includes(key)),
-    { expected: "only allowed keys: wakeReason, woke" }
-  )
+  true
 );
 
 export type PassIntentValue = typeof PassIntent.Type;
 
-export const PassRequest = Schema.StructWithRest(
+export const PassRequest = Runtime.lexObject(
   Schema.Struct({
     aud: Runtime.lexString({
       description:
@@ -392,7 +370,7 @@ export const PassRequest = Schema.StructWithRest(
     }).check(
       Schema.isPattern(/^did:[a-z]+:[A-Za-z0-9._:%-]+#[A-Za-z0-9._~-]+$/u)
     ),
-    envelopeDigest: Runtime.lexString({ type: "string" }).check(
+    envelopeDigest: Schema.String.check(
       Schema.isPattern(/^[A-Za-z0-9_-]{43}$/u)
     ),
     exp: Schema.Int.check(
@@ -404,55 +382,30 @@ export const PassRequest = Schema.StructWithRest(
       Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
     ),
     intent: PassIntent,
-    jti: Runtime.lexString({ type: "string" }).check(
-      Schema.isPattern(/^[A-Za-z0-9_-]{16,128}$/u)
-    ),
+    jti: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{16,128}$/u)),
     lxm: Runtime.lexString({ format: "nsid", type: "string" }).pipe(
       Schema.brand("Lexicon:nsid")
     ),
-    passDigest: Runtime.lexString({ type: "string" }).check(
-      Schema.isPattern(/^[A-Za-z0-9_-]{43}$/u)
-    ),
+    passDigest: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{43}$/u)),
   }),
-  [Schema.Record(Schema.String, Runtime.Data)]
-).check(
-  Schema.makeFilter(
-    (value) =>
-      Object.keys(value).every((key) =>
-        [
-          "aud",
-          "envelopeDigest",
-          "exp",
-          "iat",
-          "intent",
-          "jti",
-          "lxm",
-          "passDigest",
-        ].includes(key)
-      ),
-    {
-      expected:
-        "only allowed keys: aud, envelopeDigest, exp, iat, intent, jti, lxm, passDigest",
-    }
-  )
+  true
 );
 
 export type PassRequestValue = typeof PassRequest.Type;
 
-export const ReceiptEvent = Schema.StructWithRest(
+export const ReceiptEvent = Runtime.lexObject(
   Schema.Struct({
     receipt: Receipt,
     seq: Schema.Int.check(
       Schema.isGreaterThanOrEqualTo(1),
       Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type ReceiptEventValue = typeof ReceiptEvent.Type;
 
-export const SignedMessage = Schema.StructWithRest(
+export const SignedMessage = Runtime.lexObject(
   Schema.Struct({
     appSignature: AppSignature,
     canonicalSigningBytes: Runtime.Bytes.check(
@@ -461,13 +414,12 @@ export const SignedMessage = Schema.StructWithRest(
         { expected: "byte length constraints" }
       )
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type SignedMessageValue = typeof SignedMessage.Type;
 
-export const SigningPayload = Schema.StructWithRest(
+export const SigningPayload = Runtime.lexObject(
   Schema.Struct({
     aad: Aad,
     body: Runtime.Bytes.check(
@@ -488,8 +440,7 @@ export const SigningPayload = Schema.StructWithRest(
       Schema.isGreaterThanOrEqualTo(1),
       Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type SigningPayloadValue = typeof SigningPayload.Type;

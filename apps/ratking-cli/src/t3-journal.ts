@@ -69,7 +69,9 @@ const upsertMail = `INSERT INTO t3_mail (name, mail_id, seq, seen_at, sender, ro
   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   ON CONFLICT(name, mail_id) DO UPDATE SET verdict = excluded.verdict, reason = excluded.reason,
   digest_due_at = COALESCE(t3_mail.digest_due_at, excluded.digest_due_at)
-  WHERE t3_mail.run_id IS NULL`;
+  WHERE t3_mail.run_id IS NULL AND (t3_mail.verdict IS NOT excluded.verdict
+    OR t3_mail.reason IS NOT excluded.reason
+    OR (t3_mail.digest_due_at IS NULL AND excluded.digest_due_at IS NOT NULL))`;
 
 export const journal = (db: DatabaseSync) => {
   const statements = new Map<string, StatementSync>();
@@ -122,14 +124,28 @@ export const journal = (db: DatabaseSync) => {
     }
   };
 
+  const enableWal = local(
+    "Could not enable WAL for the T3 delivery journal",
+    () => {
+      db.exec("PRAGMA busy_timeout = 5000");
+      const mode = db.prepare("PRAGMA journal_mode = WAL").get()?.journal_mode;
+
+      if (mode !== "wal" && !(mode === "memory" && db.location() === null)) {
+        throw new Error("SQLite refused WAL mode");
+      }
+    }
+  );
+
   const init = local("Could not initialize T3 delivery journal", () => {
     db.exec(`
-      PRAGMA busy_timeout = 5000;
+      PRAGMA synchronous = FULL;
       CREATE TABLE IF NOT EXISTS deliveries (
         name TEXT NOT NULL, settle TEXT NOT NULL, attempted INTEGER NOT NULL,
         ids TEXT NOT NULL, checks TEXT NOT NULL, receipt TEXT,
         PRIMARY KEY(name, settle)
       );
+      CREATE INDEX IF NOT EXISTS deliveries_by_attempt ON deliveries(name, attempted);
+      CREATE INDEX IF NOT EXISTS deliveries_pending ON deliveries(name) WHERE receipt IS NULL;
       CREATE TABLE IF NOT EXISTS t3_backoffs (
         name TEXT NOT NULL, attempted INTEGER NOT NULL, until_ms INTEGER NOT NULL
       );
@@ -218,7 +234,7 @@ export const journal = (db: DatabaseSync) => {
     checkpoint: (name: string, seq: number) =>
       local("Could not persist T3 reader cursor", () => {
         prepare(
-          "INSERT INTO t3_cursor VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET seq = MAX(seq, excluded.seq)"
+          "INSERT INTO t3_cursor VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET seq = excluded.seq WHERE seq < excluded.seq"
         ).run(name, seq);
       }),
     clear: (name: string, settle: string) =>
@@ -275,7 +291,7 @@ export const journal = (db: DatabaseSync) => {
           ).run(JSON.stringify(receipt), name, settle);
         });
       }),
-    init,
+    init: Effect.andThen(enableWal, init),
     mail: (name: string) =>
       local("Could not read T3 mail journal", () =>
         Schema.decodeUnknownSync(Schema.Array(StoredMail))(

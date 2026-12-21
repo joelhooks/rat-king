@@ -258,6 +258,8 @@ it.effect.prop(
         error: "Retired",
         status: 410,
       });
-      expect(yield* store.transaction((tx) => tx.watermark())).toBe(watermark);
+      expect(yield* store.readTransaction((tx) => tx.watermark())).toBe(
+        watermark
+      );
     }).pipe(Effect.scoped)
 );

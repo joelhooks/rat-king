@@ -126,6 +126,13 @@ it.effect.prop(
           transports.add(transport);
 
           return yield* sendAlarmDelivery(config, delivery).pipe(
+            Effect.tapError((failure) =>
+              Effect.sync(() => {
+                expect(failure).toMatchObject({
+                  reason: "Alarm notifications unavailable",
+                });
+              })
+            ),
             Effect.isSuccess
           );
         }).pipe(withAlarmMailTransport);

@@ -5,7 +5,7 @@ import * as DeskDefs from "./desk.defs.ts";
 import * as Query from "./query.ts";
 import * as Runtime from "./runtime.ts";
 
-export const Params = Schema.StructWithRest(
+export const Params = Runtime.lexObject(
   Schema.Struct({
     desk: Runtime.lexString({ format: "did", type: "string" }).pipe(
       Schema.brand("Lexicon:did")
@@ -21,8 +21,7 @@ export const Params = Schema.StructWithRest(
         Schema.brand("Lexicon:datetime")
       )
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type ParamsValue = typeof Params.Type;
@@ -31,7 +30,7 @@ export const Input = Schema.Undefined;
 
 export type InputValue = typeof Input.Type;
 
-export const Output = Schema.StructWithRest(
+export const Output = Runtime.lexObject(
   Schema.Struct({
     deliveredThrough: Schema.Int.check(
       Schema.isGreaterThanOrEqualTo(0),
@@ -41,19 +40,17 @@ export const Output = Schema.StructWithRest(
       Schema.isMinLength(0),
       Schema.isMaxLength(200)
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type OutputValue = typeof Output.Type;
 
-export const ParamsFromQuery = Schema.StructWithRest(
+export const ParamsFromQuery = Runtime.lexObject(
   Schema.Struct({
     desk: Schema.String,
     limit: Schema.optionalKey(Schema.FiniteFromString),
     since: Schema.optionalKey(Schema.String),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 ).pipe(Schema.decodeTo(Params));
 
 export const encodeParams = Effect.fn("lexicon.encodeParams")(

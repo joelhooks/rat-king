@@ -42,6 +42,7 @@ import {
 } from "./restore-drill-units.ts";
 import type { RestoreRequest } from "./restore.ts";
 import { fleetMemoryLimits } from "./stop-memory.ts";
+import { storageDurability } from "./storage-durability.ts";
 
 export { connection } from "./nest-providers.ts";
 
@@ -452,6 +453,7 @@ export const nestStack = (
         );
 
         if (fleet) {
+          yield* storageDurability(node.home, bucket, backupRoot);
           yield* scheduleRestoreDrill(node.home, backupLock.sha256);
         }
       }
