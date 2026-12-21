@@ -12,6 +12,8 @@ import type {
   Variable,
 } from "@oxlint/plugins";
 
+import crossings from "./private-imports.json" with { type: "json" };
+
 type RuleContext = Context;
 
 type NodeOfType<Type extends ESTree.Node["type"]> = Extract<
@@ -51,7 +53,6 @@ const surfaceConstructorNames = new Set([
 
 const browserContractModules = new Set([
   "packages/capability/rpc-group",
-  "packages/core/contracts",
   "packages/devtools/contracts",
 ]);
 
@@ -61,7 +62,9 @@ const workspacePath = (filename: string) => {
     .split(path.sep)
     .join("/");
 
-  const match = /(?:^|\/)(?<workspace>(?:apps|packages)\/.+)$/u.exec(relative);
+  const match = /(?:^|\/)(?<workspace>(?:apps|packages|stacks)\/.+)$/u.exec(
+    relative
+  );
 
   return match?.groups?.workspace ?? relative;
 };
@@ -74,7 +77,27 @@ const isPackage = (filename: string) => isWithin(filename, "packages");
 const isCapabilityPackage = (filename: string) =>
   isWithin(filename, "packages/capability");
 
-const isInfraApp = (filename: string) => isWithin(filename, "apps/infra");
+const isStack = (filename: string) => isWithin(filename, "stacks");
+
+const isDomain = (filename: string) =>
+  /^packages\/(?:board-domain|remembers|capability)\/src\//u.test(filename) ||
+  /^(?:apps|packages)\/[^/]+\/src\/domain\//u.test(filename) ||
+  /^apps\/mailbox\/src\/(?:lease|issuer-policy|lifecycle|redelivery|reservation|sender-fence)\.ts$/u.test(
+    filename
+  ) ||
+  filename === "packages/agent-runtime/src/port.ts";
+
+const owner = (filename: string) => filename.split("/").slice(0, 2).join("/");
+
+const isProduction = (filename: string) =>
+  /^(?:apps|packages|stacks)\//u.test(filename) &&
+  !/(?:^|\/)(?:tests?|__tests__|fixtures)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/u.test(
+    filename
+  );
+
+const existingImports = new Map<string, readonly string[]>(
+  Object.entries(crossings)
+);
 
 const isFeature = (filename: string) =>
   /^apps\/[^/]+\/src\/(?:dev\/)?features\/.+/u.test(filename);
@@ -129,7 +152,7 @@ const normalizeWorkspacePath = (
     );
   }
 
-  if (specifier.startsWith("apps/") || specifier.startsWith("packages/")) {
+  if (/^(?:apps|packages|stacks)\//u.test(specifier)) {
     return path.posix.normalize(specifier);
   }
 
@@ -137,9 +160,8 @@ const normalizeWorkspacePath = (
     return workspacePath(specifier);
   }
 
-  const workspacePackage = /^@[^/]+\/(?<name>[^/]+)(?:\/(?<suffix>.*))?$/u.exec(
-    specifier
-  );
+  const workspacePackage =
+    /^@rat-?king\/(?<name>[^/]+)(?:\/(?<suffix>.*))?$/u.exec(specifier);
 
   if (workspacePackage === null) {
     return null;
@@ -170,28 +192,45 @@ const importModule = (
   context: RuleContext,
   filename: string,
   node: ESTree.Node,
-  specifier: string
+  specifier: string,
+  remaining: Set<string>
 ) => {
   const target = normalizeWorkspacePath(filename, specifier);
 
-  if (target !== null && isPackage(filename) && isWithin(target, "apps")) {
+  if (target === null) {
+    return;
+  }
+
+  if (isPackage(filename) && isWithin(target, "apps")) {
     context.report({ messageId: "packageApp", node });
   }
 
   if (
-    target !== null &&
     isCapabilityPackage(filename) &&
-    isWithin(target, "packages/core")
+    isPackage(target) &&
+    !isCapabilityPackage(target)
   ) {
     context.report({ messageId: "capabilityDomain", node });
   }
 
-  if (
-    target !== null &&
-    !isInfraApp(filename) &&
-    isWithin(target, "apps/infra")
-  ) {
+  if (!isProduction(filename)) {
+    return;
+  }
+
+  if (!isStack(filename) && isStack(target)) {
     context.report({ messageId: "infraOwner", node });
+  }
+
+  if (
+    (isPackage(target) || isWithin(target, "apps")) &&
+    owner(filename) !== owner(target) &&
+    (!specifier.startsWith("@") || /\/(?:src|adapters)\//u.test(specifier))
+  ) {
+    if (existingImports.get(filename)?.includes(specifier) === true) {
+      remaining.delete(specifier);
+    } else {
+      context.report({ data: { specifier }, messageId: "privateImport", node });
+    }
   }
 };
 
@@ -209,7 +248,7 @@ const browserCapabilityModule = (filename: string, specifier: string) => {
   return (
     target !== null &&
     (isWithin(target, "packages/capability") ||
-      isWithin(target, "packages/core") ||
+      isDomain(target) ||
       isWithin(target, "packages/devtools") ||
       /^apps\/[^/]+\/src\/capabilities(?:\/|$)/u.test(target))
   );
@@ -231,7 +270,7 @@ const browserServerModule = (filename: string, specifier: string) => {
     normalized.includes("/httpserver") ||
     /(?:^|\/)server(?:\/|$)/u.test(normalized) ||
     /\.server(?:\.[^/]*)?$/u.test(normalized) ||
-    (target !== null && isWithin(target, "apps/infra"))
+    (target !== null && isStack(target))
   );
 };
 
@@ -868,15 +907,28 @@ const noCrossLayerImports = defineRule({
   create(context) {
     const filename = workspacePath(context.filename);
 
+    const remaining = new Set(existingImports.get(filename));
+
     const report = (node: ESTree.Node, source: ESTree.Expression) => {
       const specifier = isStringModule(source);
 
       if (specifier !== null) {
-        importModule(context, filename, node, specifier);
+        importModule(context, filename, node, specifier, remaining);
       }
     };
 
-    return moduleSourceVisitors(context, report);
+    return {
+      ...moduleSourceVisitors(context, report),
+      "Program:exit"(node: ESTree.Program) {
+        for (const specifier of remaining) {
+          context.report({
+            data: { specifier },
+            messageId: "staleImport",
+            node,
+          });
+        }
+      },
+    };
   },
   meta: {
     docs: {
@@ -885,10 +937,13 @@ const noCrossLayerImports = defineRule({
     },
     messages: {
       capabilityDomain:
-        "packages/capability cannot import packages/core domain code.",
+        "Keep packages/capability independent of application packages.",
       infraOwner:
-        "apps/infra owns its Stack wiring; import a capability or service contract instead.",
+        "stacks/ owns Stack wiring; import a capability or service contract instead.",
       packageApp: "Packages cannot import application code.",
+      privateImport: "Use a public workspace export instead of {{specifier}}",
+      staleImport:
+        "Remove the retired {{specifier}} exception from scripts/private-imports.json.",
     },
     type: "problem",
   },
@@ -898,7 +953,7 @@ const noCoreAdapters = defineRule({
   create(context) {
     const filename = workspacePath(context.filename);
 
-    if (!isWithin(filename, "packages/core/src")) {
+    if (!isDomain(filename)) {
       return {};
     }
 
@@ -913,20 +968,25 @@ const noCoreAdapters = defineRule({
 
       const domainModule =
         target !== null &&
-        (isWithin(target, "packages/core") ||
-          isWithin(target, "packages/capability"));
+        ((owner(filename) === owner(target) &&
+          isWithin(target, `${owner(filename)}/src`)) ||
+          isCapabilityPackage(target) ||
+          isWithin(target, "packages/lexicon") ||
+          isWithin(target, "packages/envelope"));
 
-      const domainLibrary = /^(?:effect|xstate|@xstate\/effect)(?:\/|$)/u.test(
-        specifier
-      );
+      const domainLibrary =
+        /^(?:effect|xstate|@xstate\/effect|@alchemy\.run\/domain)(?:\/|$)/u.test(
+          specifier
+        );
 
       const httpModule = /^effect\/unstable\/http(?:[^/]*)(?:\/|$)/u.test(
         specifier
       );
 
-      const adapterModule = /(?:^|\/)(?:adapters?|vendors?)(?:\/|$)/u.test(
-        target ?? specifier
-      );
+      const adapterModule =
+        /(?:^|\/)(?:adapters?|vendors?|providers?)(?:\/|\.|$)/u.test(
+          target ?? specifier
+        );
 
       if ((!domainModule && !domainLibrary) || httpModule || adapterModule) {
         context.report({ messageId: "coreAdapter", node });
