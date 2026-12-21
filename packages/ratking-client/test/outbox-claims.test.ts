@@ -200,6 +200,88 @@ const full = Effect.fail(
 
 const claimant = { alive: () => true, pid: 1 };
 
+it.effect.prop(
+  "a failed expiry, rejection or quarantine write keeps just that entry for retry and never starves the next send",
+  [
+    Schema.Literals(["expired", "rejected", "unreadable"]),
+    Schema.Literals(["directory", "write", "rename"]),
+  ],
+  ([kind, step]) =>
+    Effect.gen(function* isolateFailure() {
+      const fs = yield* FileSystem.FileSystem;
+      const paths = yield* pathsIn;
+      const [id, next] = yield* parked(paths, 2);
+
+      const first = Option.getOrThrow(
+        Option.fromNullishOr((yield* Outbox.list(paths))[0])
+      );
+
+      if (kind === "unreadable") {
+        yield* fs.writeFileString(first.file, "{");
+      } else if (kind === "expired") {
+        yield* Outbox.writeEntry(first.file, {
+          ...Result.getOrThrow(first.entry),
+          deliverBy: 0,
+        });
+      }
+
+      const disk: FileSystem.FileSystem = {
+        ...fs,
+        makeDirectory: (directory, options) =>
+          step === "directory" && directory === paths.failed
+            ? full
+            : fs.makeDirectory(directory, options),
+        rename: (from, to) =>
+          step === "rename" &&
+          to.startsWith(paths.failed) &&
+          (kind !== "unreadable" || to.endsWith(".unreadable"))
+            ? full
+            : fs.rename(from, to),
+        writeFileString: (file, text, options) =>
+          step === "write" && file.startsWith(paths.failed)
+            ? full
+            : fs.writeFileString(file, text, options),
+      };
+
+      const submits: string[] = [];
+
+      const flush = Outbox.flush(paths, SENDER, claimant, (entry) => {
+        submits.push(entry.messageId);
+
+        return entry.messageId === id
+          ? Effect.succeed(
+              SendOutcomes.Rejected({
+                error: new MailboxClientError({
+                  reason: "refused",
+                  status: 403,
+                }),
+              })
+            )
+          : acceptedFor(entry, 1);
+      });
+
+      const report = yield* flush.pipe(
+        Effect.provideService(FileSystem.FileSystem, disk)
+      );
+
+      expect(report.delivered.map((entry) => entry.messageId)).toEqual([next]);
+      expect(report.failed).toEqual([]);
+      expect(report.remaining).toBe(1);
+      expect(submits).toEqual(kind === "rejected" ? [id, next] : [next]);
+      expect((yield* Outbox.list(paths)).map(({ file }) => file)).toEqual([
+        first.file,
+      ]);
+      expect((yield* Outbox.summarize(paths)).failed).toBe(0);
+      yield* TestClock.adjust("1 second");
+      const recovered = yield* flush;
+      expect(recovered.failed).toHaveLength(1);
+      expect(recovered.delivered).toEqual([]);
+      expect(yield* Outbox.count(paths)).toBe(0);
+      expect((yield* Outbox.summarize(paths)).failed).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 24 }, timeout: 30_000 }
+);
+
 const firstReceipt = (paths: Outbox.OutboxPaths, session: string) =>
   Effect.gen(function* defer() {
     const [first] = yield* Outbox.list(paths);

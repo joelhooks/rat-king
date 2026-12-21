@@ -366,7 +366,12 @@ const failEntry = Effect.fn("Outbox.fail")(function* failEntry(
     yield* Schema.encodeEffect(FailedJson)(record)
   );
   yield* retire(paths, base, current);
-  yield* trimFailed(paths.failed);
+  yield* trimFailed(paths.failed).pipe(
+    Effect.tapError(() =>
+      Effect.logWarning("Rat King could not trim outbox failure history")
+    ),
+    Effect.ignore
+  );
 
   return record;
 });
@@ -658,12 +663,14 @@ const quarantine = Effect.fn("Outbox.quarantine")(function* quarantine(
     to: "",
   };
 
-  yield* fs.makeDirectory(paths.failed, { recursive: true });
-  yield* fs.rename(current, kept);
+  const metadata = path.join(paths.failed, path.basename(base));
   yield* writePrivateJson(
-    path.join(paths.failed, path.basename(base)),
+    metadata,
     yield* Schema.encodeEffect(FailedJson)(record)
   );
+  yield* fs
+    .rename(current, kept)
+    .pipe(Effect.tapError(() => removeQuietly(metadata).pipe(Effect.ignore)));
   yield* Effect.logError("Rat King outbox entry is unreadable; moved aside", {
     kept,
     reason,
@@ -750,6 +757,27 @@ export const flush = Effect.fn("Outbox.flush")(function* flush(
   let remaining = 0;
   let stalled = Option.none<string>();
 
+  const persistFailure = <E, R>(
+    base: string,
+    current: string,
+    save: Effect.Effect<FailedEntryValue, E, R>
+  ) =>
+    Effect.gen(function* saveFailure() {
+      const saved = yield* save.pipe(Effect.result);
+
+      if (Result.isSuccess(saved)) {
+        failed.push(saved.success);
+
+        return;
+      }
+
+      yield* Effect.logWarning(
+        "Rat King could not save an outbox failure; keeping the entry for retry"
+      );
+      yield* release(current, base);
+      remaining += 1;
+    });
+
   for (const { entry: peek, file } of listed) {
     const now = yield* Clock.currentTimeMillis;
 
@@ -776,8 +804,10 @@ export const flush = Effect.fn("Outbox.flush")(function* flush(
 
     if (Result.isFailure(read)) {
       if (Option.isSome(read.failure)) {
-        failed.push(
-          yield* quarantine(paths, file, taken.value, now, read.failure.value)
+        yield* persistFailure(
+          file,
+          taken.value,
+          quarantine(paths, file, taken.value, now, read.failure.value)
         );
       }
 
@@ -818,7 +848,11 @@ export const flush = Effect.fn("Outbox.flush")(function* flush(
     const terminal = terminalOf(entry, senderDid, now, record);
 
     if (Option.isSome(terminal)) {
-      failed.push(yield* failEntry(paths, file, taken.value, terminal.value));
+      yield* persistFailure(
+        file,
+        taken.value,
+        failEntry(paths, file, taken.value, terminal.value)
+      );
 
       continue;
     }
@@ -849,8 +883,10 @@ export const flush = Effect.fn("Outbox.flush")(function* flush(
       stalled = Option.some(outcome.error.reason);
       remaining += 1;
     } else {
-      failed.push(
-        yield* failEntry(
+      yield* persistFailure(
+        file,
+        taken.value,
+        failEntry(
           paths,
           file,
           taken.value,
