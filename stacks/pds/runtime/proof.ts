@@ -9,20 +9,20 @@ import { json } from "node:stream/consumers";
 
 import { assureValidCreationOp, formatDidDoc } from "@did-plc/lib";
 
+import theme from "../../../lexicons/fixtures/v0/theme.record.json" with { type: "json" };
+import themeSchema from "../../../lexicons/sh/mschf/ratking/desk/theme.json" with { type: "json" };
 import { proveInterruptedSnapshot } from "./interruption.ts";
-import {
-  getLexicon,
-  localIdentity,
-  textField,
-  withPds,
-  xrpc,
-} from "./local.ts";
+import { localIdentity, textField, withPds, xrpc } from "./local.ts";
 import { restoreEmpty, restoreLexicon } from "./restore.ts";
 import { snapshotTree } from "./snapshot.ts";
+import { readTheme } from "./theme-reader.ts";
 
 process.umask(0o077);
 
-const nsid = "dev.ratking.board.proof";
+const nsid = "sh.mschf.ratking.desk.theme";
+
+const authorities = (did: string) =>
+  new Map([["_lexicon.desk.ratking.mschf.sh", did]]);
 
 const hostname = "pds.example.org";
 
@@ -175,15 +175,11 @@ try {
 
       const uri = `at://${did}/com.atproto.lexicon.schema/${nsid}`;
 
-      const record = {
-        $type: "com.atproto.lexicon.schema",
-        defs: { main: { properties: {}, type: "object" } },
-        id: nsid,
-        lexicon: 1,
-      };
+      const record = { $type: "com.atproto.lexicon.schema", ...themeSchema };
+      const authorization = `Bearer ${textField(createdAccount, "accessJwt")}`;
 
       const created = await xrpc(origin, "com.atproto.repo.putRecord", {
-        authorization: `Bearer ${textField(createdAccount, "accessJwt")}`,
+        authorization,
         body: {
           collection: "com.atproto.lexicon.schema",
           record,
@@ -193,16 +189,51 @@ try {
         },
       });
 
-      const fetched = await getLexicon(origin, did, nsid);
-
       assert.equal(textField(created, "uri"), uri);
-      assert.deepEqual(fetched.value, record);
-      assert.equal(fetched.cid, textField(created, "cid"));
-      console.log(
-        `PDS_LEXICON_OK version=${version} did=${did} nsid=${nsid} cid=${fetched.cid}`
+
+      const writeTheme = async (universe: string | number) => {
+        const written = await xrpc(origin, "com.atproto.repo.createRecord", {
+          authorization,
+          body: {
+            collection: nsid,
+            record: { ...theme, universe },
+            repo: did,
+            validate: false,
+          },
+        });
+
+        const themeUri = textField(written, "uri");
+        const rkey = themeUri.slice(themeUri.lastIndexOf("/") + 1);
+        assert.equal(themeUri, `at://${did}/${nsid}/${rkey}`);
+
+        return { cid: textField(written, "cid"), rkey };
+      };
+
+      const written = await writeTheme(theme.universe);
+
+      const fetched = await readTheme(
+        origin,
+        authorities(did),
+        did,
+        nsid,
+        written.rkey
       );
 
-      return { cid: fetched.cid, did };
+      assert.deepEqual(fetched.schema.value, record);
+      assert.equal(fetched.schema.cid, textField(created, "cid"));
+      assert.deepEqual(fetched.value, theme);
+      assert.equal(fetched.cid, written.cid);
+      const malformed = await writeTheme(42);
+      await assert.rejects(
+        readTheme(origin, authorities(did), did, nsid, malformed.rkey),
+        /Record\/universe must be a string/u
+      );
+      console.log(
+        `PDS_LEXICON_OK version=${version} did=${did} nsid=${nsid} cid=${fetched.schema.cid}`
+      );
+      console.log(`PDS_THEME_OK cid=${written.cid} malformed=refused`);
+
+      return { cid: fetched.schema.cid, did, written };
     }
   );
 
@@ -212,7 +243,26 @@ try {
     await readFile(path.join(snapshot, "blobs", "snapshot-fixture"), "utf-8"),
     "blob bytes"
   );
-  await restoreLexicon({ ...result, nsid, snapshot });
+  await restoreLexicon({
+    cid: result.cid,
+    did: result.did,
+    nsid,
+    snapshot,
+    verifyRecords: async (origin) => {
+      const restored = await readTheme(
+        origin,
+        authorities(result.did),
+        result.did,
+        nsid,
+        result.written.rkey
+      );
+
+      assert.equal(restored.schema.cid, result.cid);
+      assert.equal(restored.cid, result.written.cid);
+      assert.deepEqual(restored.value, theme);
+      console.log(`PDS_THEME_RESTORE_OK cid=${restored.cid}`);
+    },
+  });
 } finally {
   await rm(root, { force: true, recursive: true });
 }
