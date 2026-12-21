@@ -5,6 +5,7 @@ import {
   Clock,
   Effect,
   FileSystem,
+  Metric,
   Option,
   Path,
   Predicate,
@@ -17,6 +18,7 @@ import type { PlatformError } from "effect/PlatformError";
 import { writePrivateJson } from "./directory.ts";
 import { reasonOf } from "./errors.ts";
 import type { ProcessProbeValue } from "./process-probe.ts";
+import * as Ledger from "./receipt-ledger.ts";
 
 export const OUTBOX_TTL_MS = 2 * 60 * 60 * 1000;
 
@@ -40,9 +42,11 @@ export const OutboxEntry = Schema.Struct({
   heldUntil: Schema.Int,
   intent: WakeIntent,
   messageId: Schema.String,
+  pendingReceipt: Schema.optionalKey(Ledger.Receipt),
   queuedAt: Schema.Int,
   reason: Schema.String,
   senderDid: Schema.String,
+  senderSession: Schema.optionalKey(Schema.String),
   to: Schema.String,
   version: Schema.Literal(1),
 });
@@ -73,6 +77,7 @@ export type FailedEntryValue = typeof FailedEntry.Type;
 const FailedJson = Schema.fromJsonString(FailedEntry);
 
 export interface OutboxPaths {
+  readonly state: string;
   readonly queue: string;
   readonly failed: string;
   readonly settled: string;
@@ -88,6 +93,7 @@ export const outboxPaths = (
   gate: path.join(state, "outbox-gate", `${label}.json`),
   queue: path.join(state, "outbox", label),
   settled: path.join(state, "outbox-settled", label),
+  state,
 });
 
 const pad = (value: number, width: number) =>
@@ -97,6 +103,81 @@ export const entryName = (entry: OutboxEntryValue, index: number) =>
   `${pad(entry.queuedAt, 15)}-${pad(index, 3)}-${entry.messageId}.json`;
 
 const CLAIM = ".inflight.";
+
+const ACCEPTED = ".json.accepted.";
+
+const Stamp = Schema.fromJsonString(
+  Schema.Tuple([
+    Schema.Int,
+    Schema.Int,
+    Schema.NullOr(Schema.Int),
+    Schema.NullOr(Schema.Int),
+  ])
+);
+
+const stampedName = (base: string, row: Ledger.ReceiptRow) => {
+  const stamp = JSON.stringify([
+    row.seq,
+    row.acceptedAt,
+    row.recipientGeneration === "unknown" ? null : row.recipientGeneration,
+    row.ackedAt === "unknown" ? null : row.ackedAt,
+  ]);
+
+  return `${base}.accepted.${stamp}.json`;
+};
+
+const decodeEntry = (name: string, raw: string) =>
+  Effect.gen(function* restoreStamp() {
+    const entry = yield* Schema.decodeEffect(EntryJson)(raw);
+    const start = name.indexOf(ACCEPTED);
+
+    if (start === -1) {
+      return entry;
+    }
+
+    const stamp = name.slice(start + ACCEPTED.length).split(".json")[0] ?? "";
+
+    const [seq, acceptedAt, generation, ack] =
+      yield* Schema.decodeEffect(Stamp)(stamp);
+
+    return {
+      ...entry,
+      heldUntil: 0,
+      pendingReceipt: {
+        acceptedAt,
+        ackedAt: ack ?? "unknown",
+        from: entry.from,
+        id: entry.messageId,
+        recipientGeneration: generation ?? "unknown",
+        senderSession: entry.senderSession ?? "unknown",
+        seq,
+        to: entry.to,
+      },
+    } satisfies OutboxEntryValue;
+  });
+
+export const repairAlarms = Metric.counter(
+  "ratking_receipt_repair_alarms_total",
+  { incremental: true }
+);
+
+const alarmed = new Set<string>();
+
+const alarm = (entry: OutboxEntryValue, reason: string) =>
+  Effect.gen(function* raiseAlarm() {
+    if (alarmed.has(entry.messageId)) {
+      return;
+    }
+
+    alarmed.add(entry.messageId);
+    yield* Metric.update(repairAlarms, 1);
+    yield* Effect.logError("Rat King accepted mail needs receipt repair", {
+      from: entry.from,
+      id: entry.messageId,
+      reason,
+      to: entry.to,
+    });
+  });
 
 const visible = (name: string) =>
   name.endsWith(".json") && !name.startsWith(".");
@@ -172,6 +253,53 @@ export const enqueue = Effect.fn("Outbox.enqueue")(function* enqueue(
 export const park = (file: string, entry: OutboxEntryValue, reason: string) =>
   writeEntry(file, { ...entry, heldUntil: 0, reason });
 
+const release = (current: string, base: string) =>
+  FileSystem.FileSystem.use((fs) => fs.rename(current, base)).pipe(
+    Effect.catchTag("PlatformError", (failure) =>
+      missing(failure)
+        ? Effect.void
+        : Effect.logWarning("Rat King outbox claim awaits stale recovery", {
+            reason: failure.reason._tag,
+          })
+    )
+  );
+
+export const deferReceipt = Effect.fn("Outbox.deferReceipt")(
+  function* deferReceipt(
+    file: string,
+    entry: OutboxEntryValue,
+    pendingReceipt: Ledger.ReceiptRow,
+    base: string = file
+  ) {
+    const fs = yield* FileSystem.FileSystem;
+
+    const saved = yield* park(
+      file,
+      { ...entry, pendingReceipt },
+      "Accepted; local receipt pending"
+    ).pipe(Effect.result);
+
+    if (Result.isFailure(saved)) {
+      const stamped = yield* fs
+        .rename(file, stampedName(base, pendingReceipt))
+        .pipe(Effect.result);
+
+      if (Result.isSuccess(stamped)) {
+        return;
+      }
+
+      yield* alarm(
+        entry,
+        "Could not persist acceptance; check storage before replay"
+      );
+    }
+
+    if (file !== base) {
+      yield* release(file, base);
+    }
+  }
+);
+
 const markerOf = (path: Path.Path, paths: OutboxPaths, base: string) =>
   path.join(paths.settled, path.basename(base));
 
@@ -238,7 +366,12 @@ const failEntry = Effect.fn("Outbox.fail")(function* failEntry(
     yield* Schema.encodeEffect(FailedJson)(record)
   );
   yield* retire(paths, base, current);
-  yield* trimFailed(paths.failed);
+  yield* trimFailed(paths.failed).pipe(
+    Effect.tapError(() =>
+      Effect.logWarning("Rat King could not trim outbox failure history")
+    ),
+    Effect.ignore
+  );
 
   return record;
 });
@@ -261,7 +394,7 @@ const readAll = (
       const file = path.join(directory, name);
 
       return fs.readFileString(file).pipe(
-        Effect.flatMap(Schema.decodeEffect(EntryJson)),
+        Effect.flatMap((raw) => decodeEntry(name, raw)),
         Effect.match({
           onFailure: (failure) => ({
             entry: Result.fail(reasonOf(failure)),
@@ -299,7 +432,10 @@ export const backlog = Effect.fn("Outbox.backlog")(function* backlog(
   }
 
   return (yield* list(paths)).some(
-    ({ entry }) => Result.isFailure(entry) || entry.success.heldUntil <= now
+    ({ entry }) =>
+      Result.isFailure(entry) ||
+      (entry.success.pendingReceipt === undefined &&
+        entry.success.heldUntil <= now)
   );
 });
 
@@ -344,6 +480,7 @@ export interface OutboxSummary {
   readonly lastFailure: Option.Option<FailedEntryValue>;
   readonly oldestAt: Option.Option<number>;
   readonly queued: number;
+  readonly receiptRepairs: number;
 }
 
 export const summarize = Effect.fn("Outbox.summarize")(function* summarize(
@@ -356,7 +493,13 @@ export const summarize = Effect.fn("Outbox.summarize")(function* summarize(
     (name) => visible(name) || claimOf(name) !== undefined
   );
 
-  const queued = yield* readAll(paths.queue, files, 8);
+  const all = yield* readAll(paths.queue, files, 8);
+
+  const queued = all.filter(
+    ({ entry }) =>
+      Result.isFailure(entry) || entry.success.pendingReceipt === undefined
+  );
+
   const failedNames = yield* names(paths.failed);
   const lastName = failedNames.at(-1);
 
@@ -377,6 +520,7 @@ export const summarize = Effect.fn("Outbox.summarize")(function* summarize(
     oldestAt:
       times.length === 0 ? Option.none() : Option.some(Math.min(...times)),
     queued: queued.length,
+    receiptRepairs: all.length - queued.length,
   } satisfies OutboxSummary;
 });
 
@@ -406,7 +550,7 @@ const terminalOf = (
     return Option.some(
       record(
         "NotAttempted",
-        "The sender's identity changed since this message was queued; nothing was sent"
+        "The sender's identity changed since this message was queued; replay stopped"
       )
     );
   }
@@ -423,7 +567,6 @@ const terminalOf = (
 
 export const reclaimStale = Effect.fn("Outbox.reclaimStale")(
   function* reclaimStale(paths: OutboxPaths, claimant: ProcessProbeValue) {
-    const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const now = yield* Clock.currentTimeMillis;
 
@@ -439,16 +582,10 @@ export const reclaimStale = Effect.fn("Outbox.reclaimStale")(
         continue;
       }
 
-      yield* fs
-        .rename(
-          path.join(paths.queue, name),
-          path.join(paths.queue, owner.base)
-        )
-        .pipe(
-          Effect.catchTag("PlatformError", (failure) =>
-            missing(failure) ? Effect.void : Effect.fail(failure)
-          )
-        );
+      yield* release(
+        path.join(paths.queue, name),
+        path.join(paths.queue, owner.base)
+      );
     }
   }
 );
@@ -478,7 +615,8 @@ const waits = (
   stalled: Option.Option<string>
 ) =>
   entry.heldUntil > now ||
-  (Option.isSome(stalled) &&
+  (entry.pendingReceipt === undefined &&
+    Option.isSome(stalled) &&
     entry.senderDid === senderDid &&
     now < entry.deliverBy);
 
@@ -486,6 +624,7 @@ const readClaimed = Effect.fn("Outbox.readClaimed")(function* readClaimed(
   file: string
 ) {
   const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
   const raw = yield* fs.readFileString(file).pipe(Effect.result);
 
   if (Result.isFailure(raw)) {
@@ -494,7 +633,7 @@ const readClaimed = Effect.fn("Outbox.readClaimed")(function* readClaimed(
       : Result.fail(Option.some(reasonOf(raw.failure)));
   }
 
-  return yield* Schema.decodeEffect(EntryJson)(raw.success).pipe(
+  return yield* decodeEntry(path.basename(file), raw.success).pipe(
     Effect.match({
       onFailure: (failure) => Result.fail(Option.some(reasonOf(failure))),
       onSuccess: (entry) => Result.succeed(entry),
@@ -524,12 +663,14 @@ const quarantine = Effect.fn("Outbox.quarantine")(function* quarantine(
     to: "",
   };
 
-  yield* fs.makeDirectory(paths.failed, { recursive: true });
-  yield* fs.rename(current, kept);
+  const metadata = path.join(paths.failed, path.basename(base));
   yield* writePrivateJson(
-    path.join(paths.failed, path.basename(base)),
+    metadata,
     yield* Schema.encodeEffect(FailedJson)(record)
   );
+  yield* fs
+    .rename(current, kept)
+    .pipe(Effect.tapError(() => removeQuietly(metadata).pipe(Effect.ignore)));
   yield* Effect.logError("Rat King outbox entry is unreadable; moved aside", {
     kept,
     reason,
@@ -537,6 +678,68 @@ const quarantine = Effect.fn("Outbox.quarantine")(function* quarantine(
 
   return record;
 });
+
+const repairClaim = Effect.fn("Outbox.repairClaim")(function* repairClaim(
+  paths: OutboxPaths,
+  base: string,
+  current: string,
+  entry: OutboxEntryValue
+) {
+  if (entry.pendingReceipt !== undefined) {
+    if (
+      yield* Ledger.recordReceipt(
+        paths.state,
+        entry.pendingReceipt,
+        entry.queuedAt
+      )
+    ) {
+      yield* retire(paths, base, current);
+
+      return true;
+    }
+
+    if ((yield* Clock.currentTimeMillis) - entry.queuedAt >= 5 * 60_000) {
+      yield* alarm(
+        entry,
+        "Receipt still missing five minutes after enqueue; check storage and row size"
+      );
+    }
+  }
+
+  yield* release(current, base);
+
+  return false;
+});
+
+export const repairReceipts = Effect.fn("Outbox.repairReceipts")(
+  function* repairReceipts(paths: OutboxPaths, claimant: ProcessProbeValue) {
+    yield* reclaimStale(paths, claimant);
+
+    for (const { entry, file } of yield* list(paths)) {
+      if (
+        Result.isFailure(entry) ||
+        entry.success.pendingReceipt === undefined
+      ) {
+        continue;
+      }
+
+      const taken = yield* claim(file, claimant);
+
+      if (Option.isNone(taken)) {
+        continue;
+      }
+
+      const read = yield* readClaimed(taken.value);
+
+      if (Result.isFailure(read)) {
+        yield* release(taken.value, file);
+        continue;
+      }
+
+      yield* repairClaim(paths, file, taken.value, read.success);
+    }
+  }
+);
 
 export const flush = Effect.fn("Outbox.flush")(function* flush(
   paths: OutboxPaths,
@@ -553,6 +756,27 @@ export const flush = Effect.fn("Outbox.flush")(function* flush(
   const failed: FailedEntryValue[] = [];
   let remaining = 0;
   let stalled = Option.none<string>();
+
+  const persistFailure = <E, R>(
+    base: string,
+    current: string,
+    save: Effect.Effect<FailedEntryValue, E, R>
+  ) =>
+    Effect.gen(function* saveFailure() {
+      const saved = yield* save.pipe(Effect.result);
+
+      if (Result.isSuccess(saved)) {
+        failed.push(saved.success);
+
+        return;
+      }
+
+      yield* Effect.logWarning(
+        "Rat King could not save an outbox failure; keeping the entry for retry"
+      );
+      yield* release(current, base);
+      remaining += 1;
+    });
 
   for (const { entry: peek, file } of listed) {
     const now = yield* Clock.currentTimeMillis;
@@ -580,8 +804,10 @@ export const flush = Effect.fn("Outbox.flush")(function* flush(
 
     if (Result.isFailure(read)) {
       if (Option.isSome(read.failure)) {
-        failed.push(
-          yield* quarantine(paths, file, taken.value, now, read.failure.value)
+        yield* persistFailure(
+          file,
+          taken.value,
+          quarantine(paths, file, taken.value, now, read.failure.value)
         );
       }
 
@@ -611,10 +837,22 @@ export const flush = Effect.fn("Outbox.flush")(function* flush(
       to: entry.to,
     });
 
+    if (entry.pendingReceipt !== undefined) {
+      if (!(yield* repairClaim(paths, file, taken.value, entry))) {
+        remaining += 1;
+      }
+
+      continue;
+    }
+
     const terminal = terminalOf(entry, senderDid, now, record);
 
     if (Option.isSome(terminal)) {
-      failed.push(yield* failEntry(paths, file, taken.value, terminal.value));
+      yield* persistFailure(
+        file,
+        taken.value,
+        failEntry(paths, file, taken.value, terminal.value)
+      );
 
       continue;
     }
@@ -622,15 +860,33 @@ export const flush = Effect.fn("Outbox.flush")(function* flush(
     const outcome = yield* submit(entry);
 
     if (SendOutcomes.$is("Accepted")(outcome)) {
-      yield* retire(paths, file, taken.value);
+      const row = Ledger.admission(
+        {
+          from: entry.from,
+          senderSession: entry.senderSession ?? "unknown",
+          to: entry.to,
+        },
+        outcome.receipt,
+        yield* Clock.currentTimeMillis
+      );
+
+      if (yield* Ledger.recordReceipt(paths.state, row, entry.queuedAt)) {
+        yield* retire(paths, file, taken.value);
+      } else {
+        yield* deferReceipt(taken.value, entry, row, file);
+        remaining += 1;
+      }
+
       delivered.push(entry);
     } else if (SendOutcomes.$is("Uncertain")(outcome)) {
       yield* fs.rename(taken.value, file).pipe(Effect.ignore);
       stalled = Option.some(outcome.error.reason);
       remaining += 1;
     } else {
-      failed.push(
-        yield* failEntry(
+      yield* persistFailure(
+        file,
+        taken.value,
+        failEntry(
           paths,
           file,
           taken.value,

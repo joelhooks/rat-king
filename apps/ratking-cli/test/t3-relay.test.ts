@@ -182,6 +182,7 @@ it("fences every registered operator command in T3", () => {
     "reply",
     "role",
     "send",
+    "sent",
     "thread",
     "whoami",
   ]);

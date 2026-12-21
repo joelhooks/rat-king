@@ -171,11 +171,13 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
   let deliver: HeldDelivery | undefined;
 
   let ready = Effect.void;
+  let retrying = Effect.void;
+  const sentAt: number[] = [];
 
   const follow: Follow = (handler, options) =>
     Effect.sync(() => {
       deliver = handler;
-      ({ ready } = options);
+      ({ ready, retrying } = options);
       cursors.push(options.afterSeq ?? 0);
     }).pipe(Effect.andThen(Effect.never));
 
@@ -250,7 +252,9 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
           );
         }),
       send: (_thread, text) =>
-        Effect.sync(() => {
+        Effect.gen(function* send() {
+          const now = yield* Clock.currentTimeMillis;
+
           actual.attempts += 1;
 
           const ids = [...text.matchAll(/"id":"mail-(?<id>\d+)"/gu)].map(
@@ -261,6 +265,7 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
             return null;
           }
 
+          sentAt.push(now);
           actual.sent.push(ids);
           actual.headers.push(text.split("\n").slice(0, 2).join("\n"));
 
@@ -320,10 +325,87 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
     thread,
   });
 
-  return { actual, add, cursors, loop, receipts, state };
+  return {
+    actual,
+    add,
+    cursors,
+    drain: () => ready,
+    loop,
+    receipts,
+    retry: () => retrying,
+    sentAt,
+    state,
+  };
 });
 
 const tick = TestClock.adjust("15 seconds");
+
+it.effect.prop(
+  "after an empty drain three consecutive live batches each wake at arrival without reconnecting",
+  [
+    Arbitrary.schema(
+      Schema.Int.check(Schema.isBetween({ maximum: 4000, minimum: 1 }))
+    ),
+  ],
+  ([gap]) =>
+    Effect.gen(function* steadyReader() {
+      const { actual, add, drain, loop, sentAt, state } = yield* modelRig();
+
+      state.ready = true;
+      state.wake = "on";
+      yield* Effect.forkScoped(loop);
+      yield* TestClock.adjust(1);
+      yield* drain();
+
+      for (const id of [1, 2, 3]) {
+        state.settle = `settled-${id}`;
+        yield* add(id);
+        yield* TestClock.adjust(gap);
+        expect(sentAt.at(id - 1)).toBe(1 + (id - 1) * gap);
+      }
+
+      expect(actual.sent).toEqual([[1], [2], [3]]);
+      expect(actual.acked).toEqual([1, 2, 3]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 8 } }
+);
+
+it.effect.prop(
+  "a drained arrival wakes immediately, reconnect replay only acks and missed readiness waits for the watchdog",
+  [
+    Arbitrary.schema(
+      Schema.Int.check(Schema.isBetween({ maximum: 7500, minimum: 1 }))
+    ),
+  ],
+  ([phase]) =>
+    Effect.gen(function* arrival() {
+      const { actual, add, loop, state, sentAt, retry, drain } =
+        yield* modelRig();
+
+      state.ready = true;
+      state.wake = "on";
+      yield* Effect.forkScoped(loop);
+      yield* TestClock.adjust(phase);
+      yield* add(1);
+      yield* tick;
+      expect(sentAt).toEqual([phase]);
+      yield* retry();
+      yield* add(1);
+      yield* TestClock.adjust(1);
+      expect(actual.sent).toEqual([[1]]);
+      expect(actual.acked).toEqual([1, 1]);
+      state.settle = "next";
+      state.ready = false;
+      yield* add(2);
+      yield* TestClock.adjust(1);
+      state.ready = true;
+      yield* drain();
+      yield* tick;
+      expect(actual.sent).toEqual([[1], [2]]);
+      expect(actual.acked).toEqual([1, 1, 2]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 8 } }
+);
 
 it.effect(
   "wakes without a thread policy and never sends held notices to the enrollment desk",

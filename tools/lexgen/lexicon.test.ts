@@ -260,6 +260,26 @@ it.effect(
 
       yield* fs.copy(`${root}package.json`, `${copy}/package.json`);
       yield* generate({ root: copy, write: false });
+      const packageFile = `${copy}/packages/lexicon/package.json`;
+      const original = yield* fs.readFileString(packageFile);
+
+      yield* fs.writeFileString(
+        packageFile,
+        original.replace('"./defs":', '"./*":')
+      );
+
+      const exportDrift = yield* generate({ root: copy, write: false }).pipe(
+        Effect.flip
+      );
+
+      expect(exportDrift).toHaveProperty(
+        "reason",
+        "Generation drift: packages/lexicon/package.json"
+      );
+
+      yield* generate({ root: copy, write: true });
+      expect(yield* fs.readFileString(packageFile)).toBe(original);
+
       const target = `${copy}/packages/lexicon/src/defs.ts`;
       yield* fs.writeFileString(
         target,

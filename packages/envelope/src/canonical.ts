@@ -25,11 +25,87 @@ export const signatureDomain = new TextEncoder().encode(
 
 const aadDomain = new TextEncoder().encode("sh.mschf.ratking.aad.v1\0");
 
-export const equalBytes = (left: Uint8Array, right: Uint8Array) =>
-  left.length === right.length &&
-  left.every((byte, index) => byte === right[index]);
+export const equalBytes = (left: Uint8Array, right: Uint8Array) => {
+  if (left.length !== right.length) {
+    return false;
+  }
+
+  let offset = 0;
+
+  if (left.length >= 16) {
+    const a = new DataView(left.buffer, left.byteOffset, left.byteLength);
+    const b = new DataView(right.buffer, right.byteOffset, right.byteLength);
+
+    for (; offset + 4 <= left.length; offset += 4) {
+      if (a.getUint32(offset) !== b.getUint32(offset)) {
+        return false;
+      }
+    }
+  }
+
+  for (; offset < left.length; offset += 1) {
+    if (left[offset] !== right[offset]) {
+      return false;
+    }
+  }
+
+  return true;
+};
+
+const parseData = Schema.decodeUnknownEffect(Schema.toType(Runtime.Data));
 
 export const canonical = (value: Runtime.LexValue): Uint8Array => encode(value);
+
+const empty = new Uint8Array(0);
+
+const single = new Uint8Array(1);
+
+const canonicalWithByteField = (
+  bytes: Uint8Array,
+  value: Runtime.LexMap,
+  key: string,
+  field: Uint8Array
+) => {
+  const short = canonical({ ...value, [key]: empty });
+  const probe = canonical({ ...value, [key]: single });
+  const start = short.findIndex((byte, index) => byte !== probe[index]);
+  const header = canonical(field.length);
+  header[0] = (header[0] ?? 0) + 0x40;
+  const body = start + header.length;
+  const end = body + field.length;
+
+  return (
+    start !== -1 &&
+    short[start] === 0x40 &&
+    probe[start] === 0x41 &&
+    bytes.length === short.length - 1 + header.length + field.length &&
+    equalBytes(bytes.subarray(0, start), short.subarray(0, start)) &&
+    equalBytes(bytes.subarray(start, body), header) &&
+    equalBytes(bytes.subarray(body, end), field) &&
+    equalBytes(bytes.subarray(end), short.subarray(start + 1))
+  );
+};
+
+const isMap = (value: Runtime.LexValue): value is Runtime.LexMap =>
+  value !== null &&
+  !(value instanceof Uint8Array) &&
+  Schema.is(Schema.ObjectKeyword)(value) &&
+  !Array.isArray(value) &&
+  !Schema.is(Runtime.Cid)(value);
+
+const isCanonical = (bytes: Uint8Array, value: Runtime.LexValue) => {
+  if (bytes.length >= 32_768 && isMap(value)) {
+    for (const key of ["canonicalSigningBytes", "body"]) {
+      const field = value[key];
+
+      if (field instanceof Uint8Array && field.length > bytes.length / 2) {
+        return canonicalWithByteField(bytes, value, key, field);
+      }
+    }
+  }
+
+  return equalBytes(bytes, canonical(value));
+};
 
 export const canonicalDecode = Effect.fn("Envelope.canonicalDecode")(
   function* canonicalDecode(bytes: Uint8Array) {
@@ -38,15 +114,13 @@ export const canonicalDecode = Effect.fn("Envelope.canonicalDecode")(
       try: () => decode(bytes),
     });
 
-    const parsed = yield* Schema.decodeUnknownEffect(
-      Schema.toType(Runtime.Data)
-    )(value).pipe(
+    const parsed = yield* parseData(value).pipe(
       Effect.mapError(
         () => new EnvelopeFailure({ reason: "Invalid data model" })
       )
     );
 
-    if (!equalBytes(bytes, canonical(parsed))) {
+    if (!isCanonical(bytes, parsed)) {
       return yield* Effect.fail(
         new EnvelopeFailure({ reason: "Noncanonical CBOR" })
       );

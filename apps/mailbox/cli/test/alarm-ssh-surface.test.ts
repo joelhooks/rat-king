@@ -117,7 +117,12 @@ it.effect.prop(
       const inventory = `${home}/inventory.json`;
       const stage = `${home}/stage.json`;
       const preload = `${home}/no-network.mjs`;
-      const { RAT_KING_BUCKET: _bucket, ...runtime } = base.runtime;
+
+      const {
+        RAT_KING_BUCKET: _bucket,
+        RAT_KING_CELLS_MIRROR: _mirror,
+        ...runtime
+      } = base.runtime;
 
       const paths = {
         errorLog: `${home}/error`,

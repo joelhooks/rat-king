@@ -66,7 +66,9 @@ const preflightLimit = Duration.minutes(10);
 const stagingCleanupLimit = Duration.minutes(5);
 
 export const packLimit = (bytes: number) =>
-  Duration.minutes(45 + Math.max(0, Math.ceil(bytes / 1_073_741_824) - 40));
+  Duration.seconds(
+    45 * 60 + 84 * Math.max(0, Math.ceil(bytes / 1_073_741_824) - 40)
+  );
 
 export const settleDelay = Duration.seconds(60);
 
@@ -434,9 +436,28 @@ export const runBackup = Effect.fn("Nest.backup")(function* runBackup(
             `limitMs=${Duration.toMillis(pack)}`
           );
 
-          const bytes = yield* Schema.decodeEffect(ArchiveBytes)(
-            (yield* bounded("pack", pack, stream("pack"))).trim()
+          const reportPauses = cells
+            ? Effect.void
+            : bounded(
+                "pack-pauses",
+                Duration.seconds(10),
+                script("pack-pauses", staging)
+              ).pipe(
+                Effect.map((value) => value.trim()),
+                Effect.map((value) =>
+                  /^\d+$/u.test(value) ? value : "unknown"
+                ),
+                Effect.catchTag("HostError", () => Effect.succeed("unknown")),
+                Effect.flatMap((count) =>
+                  Effect.log("BACKUP_PACK", `pauses=${count}`)
+                )
+              );
+
+          const packed = yield* bounded("pack", pack, stream("pack")).pipe(
+            Effect.ensuring(reportPauses)
           );
+
+          const bytes = yield* Schema.decodeEffect(ArchiveBytes)(packed.trim());
 
           const transfer = transferLimit(bytes);
 

@@ -93,7 +93,7 @@ export const prepareDelegation = Effect.fn("Delegation.prepare")(
   ) {
     const store = yield* MailboxStore;
     const directory = yield* AttentionDirectory;
-    const status = yield* store.transaction((tx) => tx.attentionStatus());
+    const status = yield* store.readTransaction((tx) => tx.attentionStatus());
 
     const now = yield* Clock.currentTimeMillis;
 
@@ -241,7 +241,7 @@ export const acceptDelegated = Effect.fn("Delegation.accept")(
 export const flushDelegations = Effect.gen(function* flushDelegations() {
   const store = yield* MailboxStore;
   const transport = yield* DelegationTransport;
-  const pending = yield* store.transaction((tx) => tx.pendingDelegations());
+  const pending = yield* store.readTransaction((tx) => tx.pendingDelegations());
 
   yield* Effect.forEach(
     pending,

@@ -6,7 +6,7 @@ export const Params = Schema.Undefined;
 
 export type ParamsValue = typeof Params.Type;
 
-export const Input = Schema.StructWithRest(
+export const Input = Runtime.lexObject(
   Schema.Struct({
     atSeq: Schema.Int.check(
       Schema.isGreaterThanOrEqualTo(0),
@@ -18,13 +18,12 @@ export const Input = Schema.StructWithRest(
     fromDid: Runtime.lexString({ format: "did", type: "string" }).pipe(
       Schema.brand("Lexicon:did")
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type InputValue = typeof Input.Type;
 
-export const Output = Schema.StructWithRest(
+export const Output = Runtime.lexObject(
   Schema.Struct({
     atSeq: Schema.Int.check(
       Schema.isGreaterThanOrEqualTo(0),
@@ -44,8 +43,7 @@ export const Output = Schema.StructWithRest(
     fromDid: Runtime.lexString({ format: "did", type: "string" }).pipe(
       Schema.brand("Lexicon:did")
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type OutputValue = typeof Output.Type;

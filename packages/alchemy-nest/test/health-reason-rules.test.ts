@@ -57,6 +57,61 @@ const healthy = (now: number): HealthFacts => ({
 });
 
 it.prop(
+  "mirror evidence older than five minutes or missing fails the fleet digest",
+  [epoch, positive],
+  ([now, excess]) => {
+    const base = healthy(now);
+
+    expect(assess({ ...base, mirrorLagSeconds: 300 }).status).toBe("ok");
+    expect(assess({ ...base, mirrorLagSeconds: 300 + excess }).status).toBe(
+      "fail"
+    );
+    expect(
+      assess({ ...base, unavailable: { "backup.mirror": "missing" } }).status
+    ).toBe("fail");
+  }
+);
+
+it.prop(
+  "only mirror alarms get five minutes to catch up after the bounded backup stop",
+  [epoch, positive, Schema.Boolean],
+  ([now, excess, missing]) => {
+    const base = healthy(now);
+    const lastRun = { ...run, endedAt: at(now), startedAt: at(now - minute) };
+    const backup = { ...base.backup, lastRun };
+
+    const evidence = missing
+      ? { unavailable: { "backup.mirror": "missing" } }
+      : { mirrorLagSeconds: 300 + excess };
+
+    const sample = { ...base, ...evidence, backup };
+
+    for (const offset of [-1, 0, 5 * minute]) {
+      const digest = assess({ ...sample, observedAt: at(now + offset) });
+      expect(digest.status).toBe("ok");
+      expect(digest.reasons).toHaveLength(1);
+      expect(digest.reasons[0]).toMatch(
+        /^maintenance by backup: cells mirror/u
+      );
+    }
+
+    expect(
+      assess({ ...sample, observedAt: at(now + 5 * minute + excess) }).status
+    ).toBe("fail");
+    expect(
+      assess({ ...sample, backup: { ...backup, newest: null } }).status
+    ).toBe("fail");
+    expect(
+      assess({
+        ...sample,
+        health: { latencyMs: 1, status: 503 },
+        observedAt: at(now + 1),
+      }).status
+    ).toBe("fail");
+  }
+);
+
+it.prop(
   "stop duration warns at one millisecond over the budget, not at the budget",
   [epoch, positive],
   ([now, excess]) => {

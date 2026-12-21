@@ -2,11 +2,11 @@ import * as Schema from "effect/Schema";
 
 import * as Runtime from "./runtime.ts";
 
-export const Main = Schema.StructWithRest(
+export const Main = Runtime.lexObject(
   Schema.Struct({
     $type: Schema.Literal("sh.mschf.ratking.attention.status"),
     delegate: Schema.optionalKey(
-      Runtime.lexString({ type: "string" }).check(
+      Schema.String.check(
         Schema.isPattern(
           /^(?:[a-z0-9]+(?:-[a-z0-9]+)*\/)?[a-z][a-z0-9_-]{0,31}$/u
         )
@@ -14,7 +14,7 @@ export const Main = Schema.StructWithRest(
     ),
     exempt: Schema.optionalKey(
       Schema.Array(
-        Runtime.lexString({ type: "string" }).check(
+        Schema.String.check(
           Schema.isPattern(
             /^(?:[a-z0-9]+(?:-[a-z0-9]+)*\/)?[a-z][a-z0-9_-]{0,31}$/u
           )
@@ -36,8 +36,7 @@ export const Main = Schema.StructWithRest(
     version: Runtime.lexString({ const: "0.1", type: "string" }).pipe(
       Schema.decodeTo(Schema.Literal("0.1"))
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type MainValue = typeof Main.Type;

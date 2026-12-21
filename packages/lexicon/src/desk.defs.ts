@@ -2,7 +2,7 @@ import * as Schema from "effect/Schema";
 
 import * as Runtime from "./runtime.ts";
 
-export const ByteSlice = Schema.StructWithRest(
+export const ByteSlice = Runtime.lexObject(
   Schema.Struct({
     byteEnd: Schema.Int.check(
       Schema.isGreaterThanOrEqualTo(0),
@@ -12,24 +12,22 @@ export const ByteSlice = Schema.StructWithRest(
       Schema.isGreaterThanOrEqualTo(0),
       Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type ByteSliceValue = typeof ByteSlice.Type;
 
-export const Facet = Schema.StructWithRest(
+export const Facet = Runtime.lexObject(
   Schema.Struct({
     features: Schema.Array(
       Schema.Union([
-        Schema.StructWithRest(
+        Runtime.lexObject(
           Schema.Struct({
             $type: Schema.Literal("sh.mschf.ratking.desk.defs#mention"),
             did: Runtime.lexString({ format: "did", type: "string" }).pipe(
               Schema.brand("Lexicon:did")
             ),
-          }),
-          [Schema.Record(Schema.String, Runtime.Data)]
+          })
         ),
         Runtime.TaggedMap.check(
           Schema.makeFilter(
@@ -41,48 +39,42 @@ export const Facet = Schema.StructWithRest(
       ])
     ).check(Schema.isMinLength(1), Schema.isMaxLength(4)),
     index: ByteSlice,
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type FacetValue = typeof Facet.Type;
 
-export const Mention = Schema.StructWithRest(
+export const Mention = Runtime.lexObject(
   Schema.Struct({
     did: Runtime.lexString({ format: "did", type: "string" }).pipe(
       Schema.brand("Lexicon:did")
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type MentionValue = typeof Mention.Type;
 
-export const StrongRef = Schema.StructWithRest(
+export const StrongRef = Runtime.lexObject(
   Schema.Struct({
     cid: Runtime.lexString({ maxLength: 64, type: "string" }),
     uri: Runtime.lexString({ maxLength: 512, type: "string" }),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type StrongRefValue = typeof StrongRef.Type;
 
-export const ReplyRef = Schema.StructWithRest(
-  Schema.Struct({ parent: StrongRef, root: StrongRef }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+export const ReplyRef = Runtime.lexObject(
+  Schema.Struct({ parent: StrongRef, root: StrongRef })
 );
 
 export type ReplyRefValue = typeof ReplyRef.Type;
 
-export const OwnerItem = Schema.StructWithRest(
+export const OwnerItem = Runtime.lexObject(
   Schema.Struct({
     author: Runtime.lexString({ format: "did", type: "string" }).pipe(
       Schema.brand("Lexicon:did")
     ),
-    cid: Runtime.lexString({ type: "string" }).check(
-      Schema.isPattern(/^[0-9a-f]{32}$/u)
-    ),
+    cid: Schema.String.check(Schema.isPattern(/^[0-9a-f]{32}$/u)),
     createdAt: Runtime.lexString({ format: "datetime", type: "string" }).pipe(
       Schema.brand("Lexicon:datetime")
     ),
@@ -121,43 +113,19 @@ export const OwnerItem = Schema.StructWithRest(
       Schema.isMinLength(1)
     ),
   }),
-  [Schema.Record(Schema.String, Runtime.Data)]
-).check(
-  Schema.makeFilter(
-    (value) =>
-      Object.keys(value).every((key) =>
-        [
-          "author",
-          "cid",
-          "createdAt",
-          "facets",
-          "kind",
-          "lane",
-          "project",
-          "refs",
-          "reply",
-          "text",
-          "uri",
-        ].includes(key)
-      ),
-    {
-      expected:
-        "only allowed keys: author, cid, createdAt, facets, kind, lane, project, refs, reply, text, uri",
-    }
-  )
+  true
 );
 
 export type OwnerItemValue = typeof OwnerItem.Type;
 
-export const Queued = Schema.StructWithRest(
+export const Queued = Runtime.lexObject(
   Schema.Struct({
     item: OwnerItem,
     seq: Schema.Int.check(
       Schema.isGreaterThanOrEqualTo(1),
       Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type QueuedValue = typeof Queued.Type;

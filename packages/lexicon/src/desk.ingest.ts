@@ -7,27 +7,25 @@ export const Params = Schema.Undefined;
 
 export type ParamsValue = typeof Params.Type;
 
-export const Input = Schema.StructWithRest(
+export const Input = Runtime.lexObject(
   Schema.Struct({
     desk: Runtime.lexString({ format: "did", type: "string" }).pipe(
       Schema.brand("Lexicon:did")
     ),
     item: DeskDefs.OwnerItem,
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type InputValue = typeof Input.Type;
 
-export const Output = Schema.StructWithRest(
+export const Output = Runtime.lexObject(
   Schema.Struct({
     seq: Schema.Int.check(
       Schema.isGreaterThanOrEqualTo(1),
       Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
     ),
     stored: Schema.Boolean,
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type OutputValue = typeof Output.Type;

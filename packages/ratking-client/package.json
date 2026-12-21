@@ -5,7 +5,13 @@
   "type": "module",
   "exports": {
     ".": "./src/public.ts",
+    "./config": "./src/config.ts",
+    "./name": "./src/name.ts",
     "./operations": "./src/operations.ts",
+    "./outbox": "./src/outbox.ts",
+    "./process-probe": "./src/process-probe.ts",
+    "./ratking": "./src/ratking.ts",
+    "./receipt-ledger": "./src/receipt-ledger.ts",
     "./*": "./src/*.ts"
   },
   "dependencies": {

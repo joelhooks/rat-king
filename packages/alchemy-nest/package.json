@@ -14,7 +14,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./RatsNest": "./src/host.ts",
-    "./offline": "./src/offline.ts"
+    "./offline": "./src/offline.ts",
+    "./providers": "./src/providers.ts"
   },
   "scripts": {
     "live": "ALCHEMY_TELEMETRY_DISABLED=1 node src/live.ts",

@@ -99,6 +99,17 @@ def locked():
             return {'state':'not-installed'}
         if any(not (units/unit).is_file() or read(units/unit)!=render(read(units/unit),unit,*spec[unit][:2]) for unit in spec):
             return {'state':'no-controls'}
+    weed='rat-king-seaweedfs.service'
+    celld='rat-king-celld.service'
+    changed={unit for unit,row in before.items() if row.get('DropInPaths')}
+    weed_only=saved.get('weedOnly',False) if pending else live and changed=={weed}
+    if weed_only and not pending:
+        require(saved.get('state')=='applied','missing previous transition')
+        for unit,(high,maximum,_,_) in spec.items():
+            prior=saved['units'][unit]
+            pair=('10G','12G') if unit==weed else (high,maximum)
+            require((prior['high'],prior['maximum'])==tuple(map(size,pair)),'unexpected prior memory receipt')
+    suffix='.before-weed-headroom' if weed_only else '.before-memory'
     files={}
     remove={}
     originals={}
@@ -120,8 +131,19 @@ def locked():
         allowed={directory/('50-'+key+'.conf') for key in expected}
         present=set(directory.glob('*.conf'))
         require(present<=paths<=allowed and not any((home/'.config/systemd/user.control'/(unit+'.d')).glob('*.conf')),'unexpected control paths')
+        if weed_only:
+            if not pending:
+                previous=render(old,unit,'10G','12G') if unit==weed else old
+                require(digest(previous)==saved['units'][unit]['after'],'prior fragment drift')
+            if unit!=weed:
+                require(not paths and old==new,'non-storage drift')
+                require(row['MemoryHigh']==size(high) and row['MemoryMax']==size(maximum),'non-storage limits changed')
+                continue
+            require(old in (new,render(old,unit,'10G','12G')),'unexpected storage limits')
+            if not pending:
+                require(paths==present==allowed,'missing storage control')
         for p in allowed if active else ():
-            twin=Path(str(p)+'.before-memory')
+            twin=Path(str(p)+suffix)
             copied=os.path.lexists(twin)
             require(not copied or pending,'unexpected previous backup')
             require(p in present or copied,'missing control and backup')
@@ -141,31 +163,30 @@ def locked():
             require(row[key]==size(wanted),'unexpected effective control')
             if p in present:
                 remove[p]=(raw,linked)
-        if active:
+        if active and not weed_only:
             prior={'rat-king.slice':(None,'15G'),'rat-king-celld.service':('6G','7G'),'rat-king-seaweedfs.service':('8G','9G')}
             require(old in (new,render(old,unit,*prior[unit])),'unexpected previous limits')
-    weed='rat-king-seaweedfs.service'
-    celld='rat-king-celld.service'
     baseline={unit:usage(before[unit],unit) for unit in (celld,weed)}
     if pending:
         require(all(proof[u]['invocation']==saved['units'][u]['invocation'] and proof[u]['after']==saved['units'][u]['after'] and files[units/u][0]==files[units/u][1] for u in spec),'interrupted transition drift')
         require(all(baseline[u]['oom_kill']==saved['samples'][u]['oom_kill'] for u in baseline),'oom_kill since interruption')
         baseline=saved['samples']
         proof=saved['units']
+    if active:
+        require(len(originals)==(2 if weed_only else 5),'partial control set')
     if mode=='preview':
         return {'state':'preview','units':proof,'fragments':{p.name:new.decode() for p,(_,new) in files.items()}}
     if active:
-        require(len(originals)==5,'partial control set')
         for path,(old,new) in files.items():
             require(read(path)==old,'fragment drift')
             if old!=new:
                 replace(path,new)
         if not pending:
-            checkpoint({'state':'partial','controls':originals,'units':proof,'samples':baseline})
+            checkpoint({'state':'partial','weedOnly':weed_only,'controls':originals,'units':proof,'samples':baseline})
         for path,(raw,linked) in remove.items():
             require(read(path,2 if linked else 1)==raw,'control drift')
             if not linked:
-                os.link(path,str(path)+'.before-memory')
+                os.link(path,str(path)+suffix)
             path.unlink()
         if remove or live or any(row['NeedDaemonReload']!='no' for row in before.values()):
             ctl('daemon-reload')

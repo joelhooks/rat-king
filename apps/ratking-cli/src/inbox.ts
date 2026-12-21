@@ -189,7 +189,7 @@ export const inboxCommand = Command.make(
 );
 
 export const locateRead = Effect.fn("RatkingCli.locateRead")(
-  function* locateRead(id: string) {
+  function* locateRead(id: string, pageCap = HISTORY_PAGE_CAP) {
     const inbox = yield* Inbox;
 
     const exact = isMessageId(id);
@@ -205,21 +205,11 @@ export const locateRead = Effect.fn("RatkingCli.locateRead")(
       });
 
     return yield* Effect.gen(function* readMailbox() {
-      if (exact) {
-        const unread = yield* inbox.readPage({ id, scope: "unread" });
-
-        const [entry] = unread.messages;
-
-        if (entry !== undefined) {
-          return entry;
-        }
-      }
-
       let unreadable = false;
 
       let found: Peeked | undefined;
 
-      while (pages < HISTORY_PAGE_CAP) {
+      while (pages < pageCap) {
         const page = yield* inbox.readPage({
           id,
           scope: "history",
@@ -283,6 +273,10 @@ export const locateRead = Effect.fn("RatkingCli.locateRead")(
     );
   }
 );
+
+const REPLY_PAGE_CAP = HISTORY_PAGE_CAP * 10;
+
+export const locateReply = (id: string) => locateRead(id, REPLY_PAGE_CAP);
 
 const readEntry = (
   id: string,

@@ -85,6 +85,7 @@ export const rebuild = Effect.fn("Fixture.rebuild")(function* rebuild(
     ["@types/node", "node_modules/@types/node"],
     ["@effect/platform-node", "node_modules/@effect/platform-node"],
     ["@atproto", "packages/lexicon/node_modules/@atproto"],
+    ["multiformats", "packages/lexicon/node_modules/multiformats"],
   ] as const) {
     yield* fs.symlink(
       yield* fs.realPath(`${workspace}/${path}`),

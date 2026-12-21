@@ -10,7 +10,7 @@ export const Name = Runtime.lexString({
 
 export type NameValue = typeof Name.Type;
 
-export const Digest = Schema.StructWithRest(
+export const Digest = Runtime.lexObject(
   Schema.Struct({
     minutes: Schema.Int.check(
       Schema.isGreaterThanOrEqualTo(1),
@@ -18,32 +18,21 @@ export const Digest = Schema.StructWithRest(
     ),
     name: Name,
   }),
-  [Schema.Record(Schema.String, Runtime.Data)]
-).check(
-  Schema.makeFilter(
-    (value) =>
-      Object.keys(value).every((key) => ["minutes", "name"].includes(key)),
-    { expected: "only allowed keys: minutes, name" }
-  )
+  true
 );
 
 export type DigestValue = typeof Digest.Type;
 
-export const Group = Schema.StructWithRest(
+export const Group = Runtime.lexObject(
   Schema.Struct({
     group: Runtime.lexString({ maxLength: 256, minLength: 1, type: "string" }),
   }),
-  [Schema.Record(Schema.String, Runtime.Data)]
-).check(
-  Schema.makeFilter(
-    (value) => Object.keys(value).every((key) => ["group"].includes(key)),
-    { expected: "only allowed keys: group" }
-  )
+  true
 );
 
 export type GroupValue = typeof Group.Type;
 
-export const Jev = Schema.StructWithRest(
+export const Jev = Runtime.lexObject(
   Schema.Struct({
     judgment: Runtime.lexString({
       maxLength: 280,
@@ -59,20 +48,12 @@ export const Jev = Schema.StructWithRest(
       Schema.isLessThanOrEqualTo(10_000)
     ),
   }),
-  [Schema.Record(Schema.String, Runtime.Data)]
-).check(
-  Schema.makeFilter(
-    (value) =>
-      Object.keys(value).every((key) =>
-        ["judgment", "laterBp", "nowBp"].includes(key)
-      ),
-    { expected: "only allowed keys: judgment, laterBp, nowBp" }
-  )
+  true
 );
 
 export type JevValue = typeof Jev.Type;
 
-export const Model = Schema.StructWithRest(
+export const Model = Runtime.lexObject(
   Schema.Struct({
     body: Runtime.lexString({
       enum: ["never", "summary", "full"],
@@ -95,27 +76,17 @@ export const Model = Schema.StructWithRest(
       Schema.isLessThanOrEqualTo(600_000)
     ),
   }),
-  [Schema.Record(Schema.String, Runtime.Data)]
-)
-  .check(
-    Schema.makeFilter(
-      (value) =>
-        Object.keys(value).every((key) =>
-          ["body", "jev", "kind", "service", "timeoutMs"].includes(key)
-        ),
-      { expected: "only allowed keys: body, jev, kind, service, timeoutMs" }
-    )
+  true
+).check(
+  Schema.makeFilter(
+    (value) => value.kind !== "jev" || value.jev !== undefined,
+    { expected: "jev: required when kind is jev" }
   )
-  .check(
-    Schema.makeFilter(
-      (value) => value.kind !== "jev" || value.jev !== undefined,
-      { expected: "jev: required when kind is jev" }
-    )
-  );
+);
 
 export type ModelValue = typeof Model.Type;
 
-export const Match = Schema.StructWithRest(
+export const Match = Runtime.lexObject(
   Schema.Struct({
     from: Schema.optionalKey(
       Runtime.lexString({ maxLength: 129, minLength: 1, type: "string" }).check(
@@ -133,20 +104,12 @@ export const Match = Schema.StructWithRest(
       Runtime.lexString({ maxLength: 256, minLength: 1, type: "string" })
     ),
   }),
-  [Schema.Record(Schema.String, Runtime.Data)]
-).check(
-  Schema.makeFilter(
-    (value) =>
-      Object.keys(value).every((key) =>
-        ["from", "project", "type"].includes(key)
-      ),
-    { expected: "only allowed keys: from, project, type" }
-  )
+  true
 );
 
 export type MatchValue = typeof Match.Type;
 
-export const Rule = Schema.StructWithRest(
+export const Rule = Runtime.lexObject(
   Schema.Struct({
     id: Runtime.lexString({
       maxLength: 64,
@@ -175,17 +138,8 @@ export const Rule = Schema.StructWithRest(
       )
     ),
   }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  true
 )
-  .check(
-    Schema.makeFilter(
-      (value) =>
-        Object.keys(value).every((key) =>
-          ["id", "match", "minutes", "note", "route", "until"].includes(key)
-        ),
-      { expected: "only allowed keys: id, match, minutes, note, route, until" }
-    )
-  )
   .check(
     Schema.makeFilter(
       (value) => value.route !== "digest" || value.minutes !== undefined,
@@ -201,7 +155,7 @@ export const Rule = Schema.StructWithRest(
 
 export type RuleValue = typeof Rule.Type;
 
-export const Main = Schema.StructWithRest(
+export const Main = Runtime.lexObject(
   Schema.Struct({
     allow: Schema.Array(Name).check(
       Schema.isMinLength(0),
@@ -218,7 +172,7 @@ export const Main = Schema.StructWithRest(
     model: Model,
     mute: Schema.Array(
       Schema.Union([
-        Schema.StructWithRest(
+        Runtime.lexObject(
           Schema.Struct({
             $type: Schema.Literal("sh.mschf.ratking.attention.prefs#thread"),
             thread: Runtime.lexString({
@@ -227,17 +181,9 @@ export const Main = Schema.StructWithRest(
               type: "string",
             }),
           }),
-          [Schema.Record(Schema.String, Runtime.Data)]
-        ).check(
-          Schema.makeFilter(
-            (value) =>
-              Object.keys(value).every((key) =>
-                ["$type", "thread"].includes(key)
-              ),
-            { expected: "only allowed keys: $type, thread" }
-          )
+          true
         ),
-        Schema.StructWithRest(
+        Runtime.lexObject(
           Schema.Struct({
             $type: Schema.Literal("sh.mschf.ratking.attention.prefs#group"),
             group: Runtime.lexString({
@@ -246,15 +192,7 @@ export const Main = Schema.StructWithRest(
               type: "string",
             }),
           }),
-          [Schema.Record(Schema.String, Runtime.Data)]
-        ).check(
-          Schema.makeFilter(
-            (value) =>
-              Object.keys(value).every((key) =>
-                ["$type", "group"].includes(key)
-              ),
-            { expected: "only allowed keys: $type, group" }
-          )
+          true
         ),
       ])
     ).check(Schema.isMinLength(0), Schema.isMaxLength(256)),
@@ -269,42 +207,16 @@ export const Main = Schema.StructWithRest(
       Schema.decodeTo(Schema.Literal("0.1"))
     ),
   }),
-  [Schema.Record(Schema.String, Runtime.Data)]
-).check(
-  Schema.makeFilter(
-    (value) =>
-      Object.keys(value).every((key) =>
-        [
-          "allow",
-          "digest",
-          "forward",
-          "log",
-          "model",
-          "mute",
-          "refuse",
-          "rules",
-          "version",
-        ].includes(key)
-      ),
-    {
-      expected:
-        "only allowed keys: allow, digest, forward, log, model, mute, refuse, rules, version",
-    }
-  )
+  true
 );
 
 export type MainValue = typeof Main.Type;
 
-export const Thread = Schema.StructWithRest(
+export const Thread = Runtime.lexObject(
   Schema.Struct({
     thread: Runtime.lexString({ maxLength: 256, minLength: 1, type: "string" }),
   }),
-  [Schema.Record(Schema.String, Runtime.Data)]
-).check(
-  Schema.makeFilter(
-    (value) => Object.keys(value).every((key) => ["thread"].includes(key)),
-    { expected: "only allowed keys: thread" }
-  )
+  true
 );
 
 export type ThreadValue = typeof Thread.Type;

@@ -4,11 +4,8 @@ import * as Schema from "effect/Schema";
 import * as Query from "./query.ts";
 import * as Runtime from "./runtime.ts";
 
-export const Params = Schema.StructWithRest(
-  Schema.Struct({
-    name: Runtime.lexString({ maxLength: 128, type: "string" }),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+export const Params = Runtime.lexObject(
+  Schema.Struct({ name: Runtime.lexString({ maxLength: 128, type: "string" }) })
 );
 
 export type ParamsValue = typeof Params.Type;
@@ -17,7 +14,7 @@ export const Input = Schema.Undefined;
 
 export type InputValue = typeof Input.Type;
 
-export const Output = Schema.StructWithRest(
+export const Output = Runtime.lexObject(
   Schema.Struct({
     chain: Schema.Array(
       Runtime.lexString({ maxLength: 128, type: "string" })
@@ -28,15 +25,13 @@ export const Output = Schema.StructWithRest(
       )
     ),
     name: Runtime.lexString({ maxLength: 128, type: "string" }),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type OutputValue = typeof Output.Type;
 
-export const ParamsFromQuery = Schema.StructWithRest(
-  Schema.Struct({ name: Schema.String }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+export const ParamsFromQuery = Runtime.lexObject(
+  Schema.Struct({ name: Schema.String })
 ).pipe(Schema.decodeTo(Params));
 
 export const encodeParams = Effect.fn("lexicon.encodeParams")(

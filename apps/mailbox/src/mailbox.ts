@@ -3,13 +3,13 @@ import { EnvelopeFailure } from "@rat-king/envelope/failure";
 import { openPlaintext } from "@rat-king/envelope/signed";
 import * as Defs from "@rat-king/lexicon/defs";
 import { MailboxHandlers } from "@rat-king/lexicon/mailbox-handlers";
-import { Clock, DateTime, Effect, Layer, Option, Schema } from "effect";
+import { Clock, DateTime, Effect, Layer, Option, Result, Schema } from "effect";
 
 import { AttentionDirectory, delegates } from "./attention-directory.ts";
 import { attentionHandlers } from "./attention.ts";
 import { base64url, DidResolver, Document } from "./auth.ts";
 import { Caller } from "./caller.ts";
-import { decodeCursor, encodeCursor } from "./cursor.ts";
+import { authenticateCursor, encodeCursor } from "./cursor.ts";
 import { DelegationTransport, prepareDelegation } from "./delegation.ts";
 import { failure } from "./failure.ts";
 import { LeaseAuthority, leaseLayer, validLease } from "./lease.ts";
@@ -258,32 +258,60 @@ export const mailboxHandlers = (policy: MailboxPolicy) =>
             canonical({ ...query, afterSeq, limit })
           );
 
-          const snapshot = yield* store.transaction((tx) => {
-            if (tx.recipient() !== params.recipientDid) {
-              throw failure("Forbidden", 403);
-            }
+          const secret = store.cursorSecret();
 
-            if (afterSeq > tx.watermark()) {
-              throw failure("InvalidCursor", 400, "Future position");
-            }
-
-            return { secret: tx.cursorSecret(), watermark: tx.watermark() };
-          });
-
-          const cursor =
+          const verified =
             token !== undefined && token !== ""
-              ? yield* decodeCursor({
+              ? yield* authenticateCursor({
                   afterSeq,
                   fingerprint,
                   recipient: params.recipientDid,
-                  secret: snapshot.secret,
+                  secret,
                   token,
-                  watermark: snapshot.watermark,
-                })
-              : { lastSeq: afterSeq, throughSeq: snapshot.watermark };
+                }).pipe(Effect.result)
+              : undefined;
 
-          const events = yield* store.transaction((tx) =>
-            tx.events(cursor.lastSeq, cursor.throughSeq, limit)
+          const { cursor, events, more } = yield* store.readTransaction(
+            (tx) => {
+              if (tx.recipient() !== params.recipientDid) {
+                throw failure("Forbidden", 403);
+              }
+
+              const watermark = tx.watermark();
+
+              if (afterSeq > watermark) {
+                throw failure("InvalidCursor", 400, "Future position");
+              }
+
+              if (verified !== undefined && Result.isFailure(verified)) {
+                throw verified.failure;
+              }
+
+              const position = verified?.success ?? {
+                lastSeq: afterSeq,
+                throughSeq: watermark,
+              };
+
+              if (position.throughSeq > watermark) {
+                throw failure(
+                  "InvalidCursor",
+                  400,
+                  "Cursor position outside snapshot"
+                );
+              }
+
+              const rows = tx.events(
+                position.lastSeq,
+                position.throughSeq,
+                limit + 1
+              );
+
+              return {
+                cursor: position,
+                events: rows.slice(0, limit),
+                more: rows.length > limit,
+              };
+            }
           );
 
           const lastSeq = events.length
@@ -291,10 +319,6 @@ export const mailboxHandlers = (policy: MailboxPolicy) =>
                 events.at(-1)?.seq
               ).pipe(Effect.mapError(() => failure("MailboxUnavailable", 503)))
             : cursor.lastSeq;
-
-          const more = yield* store.transaction(
-            (tx) => tx.events(lastSeq, cursor.throughSeq, 1).length > 0
-          );
 
           if (more) {
             const nextCursor = yield* encodeCursor(
@@ -305,7 +329,7 @@ export const mailboxHandlers = (policy: MailboxPolicy) =>
                 throughSeq: cursor.throughSeq,
                 version: 1,
               },
-              snapshot.secret
+              secret
             ).pipe(Effect.mapError(() => failure("MailboxUnavailable", 503)));
 
             return {
@@ -385,7 +409,7 @@ export const mailboxHandlers = (policy: MailboxPolicy) =>
             )
             .pipe(
               Effect.tapError(() =>
-                store.transaction((tx) => {
+                store.readTransaction((tx) => {
                   refuseRetired(tx);
                 })
               )
@@ -418,7 +442,7 @@ export const mailboxHandlers = (policy: MailboxPolicy) =>
 
           const replay =
             policy.delegation === true
-              ? yield* store.transaction((tx) =>
+              ? yield* store.readTransaction((tx) =>
                   tx.get(envelope.aad.senderDid, envelope.aad.messageId)
                 )
               : undefined;

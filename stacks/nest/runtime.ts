@@ -9,7 +9,15 @@ import { evalStack } from "alchemy/EvalStack";
 import { layerNonInteractive } from "alchemy/Interaction";
 import * as Plan from "alchemy/Plan";
 import { localState } from "alchemy/State/LocalState";
-import { Clock, Config, Effect, FileSystem, Layer, Schema } from "effect";
+import {
+  Clock,
+  Config,
+  Effect,
+  FileSystem,
+  Layer,
+  Option,
+  Schema,
+} from "effect";
 import { FetchHttpClient, HttpClient } from "effect/http";
 
 import { provision } from "../../apps/mailbox/cli/provision.ts";
@@ -62,7 +70,7 @@ import {
   guardRestartPlan,
   observeShipDeploy,
 } from "./ship-restart.ts";
-import { stageShipUnits } from "./ship-unit-stage.ts";
+import { expectedRestarts, stageShipUnits } from "./ship-unit-stage.ts";
 import { connection, nestStack, nest } from "./stack.ts";
 import { StageConfig, FleetError } from "./stage-config.ts";
 import type { StageConfigValue } from "./stage-config.ts";
@@ -189,33 +197,21 @@ const beforeShipDeploy = Effect.fn("Ship.beforeDeploy")(
       stage,
     }).pipe(adopt(true));
 
-    const changes = Plan.describePlan(planned).resources.filter(
-      (resource) => resource.action !== "noop"
-    );
-
-    const storage = changes.some(
-      (resource) =>
-        resource.resourceType === "RatsNest.SystemdUnit" &&
-        resource.fqn.endsWith("/store/server")
-    );
-
-    const celld =
-      storage ||
-      changes.some((resource) => resource.resourceType === "Celld.Node");
+    const restarts = expectedRestarts(Plan.describePlan(planned).resources);
 
     if (memory !== undefined) {
       yield* recordMemory(attempt.events, {
         ...memory,
-        expectedRestarts: { celld, seaweedfs: storage },
+        expectedRestarts: restarts,
       });
     }
 
     yield* Effect.log("FLEET_RELEASE_PLAN", {
-      expectedRestarts: { celld, seaweedfs: storage },
+      expectedRestarts: restarts,
       memory,
     });
 
-    if (!celld) {
+    if (!restarts.celld) {
       return yield* Effect.void;
     }
 
@@ -739,6 +735,8 @@ export const healthDigest = (previous?: string, config?: StageConfigValue) =>
       yield* Config.String("RAT_KING_LIVE_NODE")
     );
 
+    const mirror = yield* Config.option(Config.String("RAT_KING_CELLS_MIRROR"));
+
     const collected = yield* collectHealth(
       yield* HostShell,
       {
@@ -749,6 +747,9 @@ export const healthDigest = (previous?: string, config?: StageConfigValue) =>
         dataRoot: host.dataRoot,
         healthUrl: `${workerUrl(stage, host)}/.well-known/celld/health`,
         home: host.home,
+        mirrorRoot: Option.isSome(mirror)
+          ? yield* Config.String("RAT_KING_MIRROR_ROOT")
+          : undefined,
         publicIPv4: workerIPv4(stage, host),
         sidecar: yield* Config.Boolean("RAT_KING_CLAUDE_SIDECAR").pipe(
           Config.withDefault(false)

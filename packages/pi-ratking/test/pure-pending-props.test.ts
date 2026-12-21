@@ -11,7 +11,9 @@ import {
   Dispositions,
   expiresDuringHold,
   MAIL_MESSAGE,
+  shownCursor,
   shownIds,
+  shownPending,
   shownInHistory,
   verdictToHold,
   WAKE_MESSAGE,
@@ -23,6 +25,91 @@ const n = Schema.Int.check(Schema.isBetween({ maximum: 5000, minimum: 1 }));
 const ids = Schema.Array(Schema.String).check(
   Schema.isMinLength(1),
   Schema.isMaxLength(12)
+);
+
+it.prop(
+  "session cursor settles held and acked IDs in full-history order across gaps, appends and replacement",
+  [
+    Schema.Array(
+      Schema.Struct({
+        acked: Schema.Boolean,
+        arbited: Schema.Boolean,
+        gap: Schema.Boolean,
+        held: Schema.Boolean,
+        id: Schema.String,
+        kind: Schema.Literals([
+          MAIL_MESSAGE,
+          "ratking_record_notice",
+          DIGEST_MESSAGE,
+          WAKE_MESSAGE,
+          "other",
+        ]),
+        malformed: Schema.Boolean,
+        replace: Schema.Boolean,
+      })
+    ),
+  ],
+  ([steps]) => {
+    const read = shownCursor();
+    const held = new Set<string>();
+    const awaiting = new Set<string>();
+    const entries = [];
+
+    for (const step of steps) {
+      if (step.replace) {
+        entries.splice(0);
+      }
+
+      if (step.acked) {
+        awaiting.delete(step.id);
+      }
+
+      if (step.held) {
+        held.add(step.id);
+      }
+
+      if (!step.acked) {
+        awaiting.add(step.id);
+      }
+
+      const single =
+        step.kind === MAIL_MESSAGE || step.kind === "ratking_record_notice";
+
+      const group = [step.id, "duplicate"];
+
+      const visible = single ? [step.id] : group;
+
+      const expected =
+        step.gap || step.malformed || step.kind === "other" ? [] : visible;
+
+      const batch = step.arbited
+        ? { followUpId: step.id, receipt: { ids: group } }
+        : { ids: group };
+
+      const details = single ? { id: step.id } : batch;
+
+      const entry = {
+        customType: step.kind,
+        details: step.malformed ? null : details,
+        type: step.gap ? "message" : "custom_message",
+      };
+
+      entries.push({ entry, expected });
+      const full = [...new Set(entries.flatMap((row) => row.expected))];
+      const index = read(entries.map((row) => row.entry));
+      expect([...index]).toEqual(full);
+      const settled = full.filter((id) => held.has(id) || awaiting.has(id));
+      expect([...shownPending(index, [awaiting, held])]).toEqual(settled);
+      expect([...shownPending(new Set(full), [awaiting, held])]).toEqual(
+        settled
+      );
+
+      for (const id of settled) {
+        awaiting.delete(id);
+        held.delete(id);
+      }
+    }
+  }
 );
 
 const mail = (id: string) => ({ content: id, details: null, id });

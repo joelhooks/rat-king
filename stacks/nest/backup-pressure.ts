@@ -99,6 +99,9 @@ class PublishPressure:
             if not retry:
                 self.next_poll = time.monotonic() + PUBLISH_POLL
                 return
+            if operation == 'pack':
+                self.previous['packPauses'] = self.previous.get('packPauses', 0) + 1
+                self.save()
             print(f'BACKUP_PUBLISH_PAUSE step={operation} reason={reason} sleepMs={PUBLISH_POLL * 1000}', file=sys.stderr, flush=True)
             time.sleep(PUBLISH_POLL)
 
