@@ -4,9 +4,14 @@ use std::{env, fs, path::PathBuf};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = PathBuf::from(env::args_os().nth(1).ok_or("directory")?);
     let file = root.join("fixture.sqlite");
-    let db = rusqlite::Connection::open(&file)?;
-    db.execute_batch("PRAGMA page_size=4096; CREATE TABLE tokens (issuer TEXT NOT NULL,jti TEXT NOT NULL,exp INTEGER NOT NULL,PRIMARY KEY(issuer,jti)); INSERT INTO tokens VALUES('fixture','original',100);")?;
-    drop(db);
+    let image = env::args_os().nth(2);
+    if let Some(path) = &image {
+        fs::copy(path, &file)?;
+    } else {
+        let db = rusqlite::Connection::open(&file)?;
+        db.execute_batch("PRAGMA page_size=4096; CREATE TABLE tokens (issuer TEXT NOT NULL,jti TEXT NOT NULL,exp INTEGER NOT NULL,PRIMARY KEY(issuer,jti)); INSERT INTO tokens VALUES('fixture','original',100);")?;
+        drop(db);
+    }
     let bytes = fs::read(&file)?;
     let pages: Vec<_> = bytes
         .chunks_exact(4096)
@@ -28,6 +33,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         dir.join(ltx::format_filename(TXID(1), TXID(1))),
         ltx::encode_file(&header, &pages, 0)?,
     )?;
+    if image.is_some() {
+        return Ok(());
+    }
     let db = rusqlite::Connection::open(&file)?;
     db.execute_batch("DELETE FROM tokens; INSERT INTO tokens VALUES('fixture','after',100)")?;
     drop(db);

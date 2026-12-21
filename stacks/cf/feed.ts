@@ -13,7 +13,8 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { Cell, fauxCell, Snapshot } from "../../apps/mailbox/src/replica.ts";
 import { refuse, textDigest } from "../../packages/alchemy-nest/src/files.ts";
-import { eventCut } from "./events.ts";
+import { windowCuts } from "./events.ts";
+import type { Cut } from "./events.ts";
 import { exportCell } from "./export.ts";
 import { externalFile } from "./inputs.ts";
 
@@ -25,8 +26,6 @@ const Inventory = Schema.NonEmptyArray(
 );
 
 type Entry = (typeof Inventory.Type)[number];
-
-type Cut = NonNullable<ReturnType<typeof eventCut>["cut"]>;
 
 const program = Effect.gen(function* feed() {
   const fs = yield* FileSystem.FileSystem;
@@ -80,7 +79,15 @@ const program = Effect.gen(function* feed() {
     yield* fs.rename(tmp, file);
   });
 
-  const relay = (cell: Entry, sampled: number, cut?: Cut) =>
+  const decode = Effect.fn("Replica.decode")(function* decode(args: string[]) {
+    const output = yield* spawner.string(
+      ChildProcess.make("replica-restore", args, { stderr: "ignore" })
+    );
+
+    return yield* Schema.decodeEffect(Snapshot.fields.watermark)(output.trim());
+  });
+
+  const relay = (cell: Entry, sampled: number, cuts?: readonly Cut[]) =>
     Effect.scoped(
       Effect.gen(function* relayCell() {
         const cache = path.join(root, textDigest(JSON.stringify(cell)));
@@ -93,16 +100,11 @@ const program = Effect.gen(function* feed() {
             )
           : null;
 
-        if (cut === undefined && prior !== null) {
-          return yield* Effect.void;
-        }
-
-        if (cut !== undefined && prior !== null && cut.watermark <= prior) {
+        if (cuts === undefined && prior !== null) {
           return yield* Effect.void;
         }
 
         const dir = yield* fs.makeTempDirectoryScoped({ directory: root });
-        const file = path.join(dir, "next.sqlite");
         const source = `source:faux-cells/cells/${cell.scope}/ltx`;
 
         const base =
@@ -110,37 +112,75 @@ const program = Effect.gen(function* feed() {
             ? undefined
             : { file: path.join(cache, prior), watermark: prior };
 
-        const args: string[] = [];
+        let latest = base;
+        let transactions = 0;
+        let ltxBytes = 0;
 
-        if (cut === undefined) {
+        if (cuts === undefined) {
           const ltx = path.join(dir, "ltx");
+          const file = path.join(dir, "seed.sqlite");
           yield* command(["copy", source, ltx]);
-          args.push(ltx, file);
-        } else {
-          if (base === undefined) {
-            return yield* refuse("Missing seed");
+          latest = { file, watermark: yield* decode([ltx, file]) };
+
+          for (const entry of yield* fs.readDirectory(ltx, {
+            recursive: true,
+          })) {
+            if (entry.endsWith(".ltx")) {
+              ltxBytes += Number((yield* fs.stat(path.join(ltx, entry))).size);
+            }
           }
+        } else {
+          for (const cut of cuts) {
+            if (latest === undefined) {
+              return yield* refuse("Missing seed");
+            }
 
-          const ltx = path.join(dir, cut.name);
-          yield* command([
-            "copyto",
-            `${source}/e${cut.epoch}/0000/${cut.name}`,
-            ltx,
-          ]);
-          args.push(ltx, file, base.file, base.watermark, cut.epoch);
+            if (cut.watermark <= latest.watermark) {
+              continue;
+            }
+
+            const ltx = path.join(dir, cut.name);
+            const next = path.join(dir, cut.watermark);
+            yield* command([
+              "copyto",
+              `${source}/e${cut.epoch}/0000/${cut.name}`,
+              ltx,
+            ]);
+            ltxBytes += Number((yield* fs.stat(ltx)).size);
+
+            const watermark = yield* decode([
+              ltx,
+              next,
+              latest.file,
+              latest.watermark,
+              cut.epoch,
+            ]);
+
+            if (watermark !== cut.watermark) {
+              return yield* refuse("Tail mismatch");
+            }
+
+            if (latest !== base) {
+              yield* fs.remove(latest.file);
+            }
+
+            latest = { file: next, watermark };
+            transactions += 1;
+          }
         }
 
-        const output = yield* spawner.string(
-          ChildProcess.make("replica-restore", args, { stderr: "ignore" })
-        );
-
-        const mark = yield* Schema.decodeEffect(Snapshot.fields.watermark)(
-          output.trim()
-        );
-
-        if (cut !== undefined && mark !== cut.watermark) {
-          return yield* refuse("Tail mismatch");
+        if (latest === undefined || latest === base) {
+          return yield* Effect.void;
         }
+
+        const { file, watermark: mark } = latest;
+
+        yield* Effect.log("REPLICA_IMAGE", {
+          binding: cell.binding,
+          imageBytes: Number((yield* fs.stat(file)).size),
+          ltxBytes,
+          transactions,
+        });
 
         const { body, head } = yield* Effect.try({
           catch: () => refuse("Invalid cell export"),
@@ -170,6 +210,7 @@ const program = Effect.gen(function* feed() {
         return yield* Effect.log("REPLICA_PUBLISHED", {
           bytes: new TextEncoder().encode(body).length,
           elapsedMs: (yield* Clock.currentTimeMillis) - sampled,
+          transactions,
         });
       })
     );
@@ -191,22 +232,23 @@ const program = Effect.gen(function* feed() {
   return yield* stdio.stdin.pipe(
     Stream.decodeText(),
     Stream.splitLines,
-    Stream.runForEach((line) =>
+    Stream.groupedWithin(256, "5 seconds"),
+    Stream.runForEach((lines) =>
       Effect.scoped(
         Effect.gen(function* advance() {
-          const { tsNs, cut } = yield* Effect.try({
+          const { tsNs, groups } = yield* Effect.try({
             catch: () => refuse("Invalid metadata event"),
-            try: () => eventCut(line),
+            try: () => windowCuts(lines),
           });
 
-          if (cut !== undefined) {
-            const cell = byScope.get(cut.scope);
+          for (const [scope, { sampled, cuts }] of groups) {
+            const cell = byScope.get(scope);
 
             if (cell === undefined) {
               return yield* refuse("Unmapped cell");
             }
 
-            yield* relay(cell, Number(BigInt(tsNs) / 1_000_000n), cut);
+            yield* relay(cell, sampled, cuts);
           }
 
           return yield* commit(path.join(root, "resume-ns"), tsNs);

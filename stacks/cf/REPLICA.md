@@ -76,6 +76,18 @@ Run `tail` as its own supervised process with pipe failure propagation. On recon
 
 Seed lists each supplied scope once, reconstructs its epoch chain and keeps one local SQLite image. Cold mailbox seeds stay under `cold/` until the DO first activates. Other seeds and changes go to `pending/`. Tail fetches only new level-zero creates, ignores GC, renames and compactions, checks epoch and contiguous txids, applies pages to a private copy and compares tables using SQLite `EXCEPT`. Only changed rows go to R2. No raw SQL, raw pages or celld ownership records enter a DO. Native DO storage cannot mount celld pages. Each DO transaction commits deletes, inserts and the high-water mark together. Older deliveries are ignored; conflicting same-cut content fails. The Worker deletes only processed queue objects. R2 is a transport and cold seed store, not an independent archive of applied tails.
 
+Tail groups up to 256 input lines or five seconds, whichever comes first. For each cell it checks every LTX against the preceding local image and exports one net delta from the last published watermark. Even a zero-row delta advances the fence. It checkpoints the last timestamp only after every cell succeeds. Replay an interrupted window inclusively. A hot cell saves PUTs; a sparse one does not. Record transactions per published object rather than assuming a batching ratio.
+
+`REPLICA_IMAGE` records SQLite and input LTX bytes locally, including images too large to export. For a faux sample, pass the fixture encoder a second argument: a closed, checkpointed 4096-byte-page synthetic mailbox SQLite file. Compare the decoded file and LTX bytes with the published JSON bytes. The encoder creates a single baseline, not historical LTX. Local samples using the mailbox tables and message indexes, a recipient and one event per message with 1024 random payload bytes per message:
+
+| Messages | LTX bytes | SQLite bytes | JSON bytes |
+| -------- | --------: | -----------: | ---------: |
+| 0        |      2464 |        77824 |       1041 |
+| 64       |    101455 |       208896 |      99563 |
+| 1024     |   1561381 |      2301952 |    1581763 |
+
+Keep oversized cells origin-only. Seed only the small approved inventory, not the whole source. Lazy DO activation does not save the initial R2 seed PUT. An unseeded cell needs a verified baseline before routing.
+
 ## Switch and return
 
 Stop the faux source writer, capture its final cursor, drain the relay through it, stop the relay and confirm the last queue drain succeeded. Check the bucket for no pending keys and reconcile counts against the relay. No writer may run on both sides. Do not promote on missing evidence.

@@ -60,3 +60,35 @@ export const eventCut = (line: string) => {
     tsNs,
   };
 };
+
+export type Cut = NonNullable<ReturnType<typeof eventCut>["cut"]>;
+
+export const windowCuts = (lines: readonly string[]) => {
+  const groups = new Map<string, { sampled: number; cuts: Cut[] }>();
+  let tsNs = "";
+
+  for (const line of lines) {
+    const event = eventCut(line);
+    ({ tsNs } = event);
+
+    if (event.cut === undefined) {
+      continue;
+    }
+
+    const { cut } = event;
+
+    const group = groups.get(cut.scope) ?? {
+      cuts: [],
+      sampled: Number(BigInt(tsNs) / 1_000_000n),
+    };
+
+    group.cuts.push(cut);
+    groups.set(cut.scope, group);
+  }
+
+  if (tsNs === "") {
+    throw new Error("Empty window");
+  }
+
+  return { groups, tsNs };
+};

@@ -1,7 +1,7 @@
 import { expect, it } from "@effect/vitest";
 import { Schema } from "effect";
 
-import { eventCut } from "./events.ts";
+import { eventCut, windowCuts } from "./events.ts";
 
 it.prop(
   "filer level zero creates keep the exact nanosecond resume cursor; GC, renames and compactions do not replay",
@@ -44,5 +44,42 @@ it.prop(
     expect(event("0000", false, true)).toEqual({ tsNs });
     expect(event("0000", true, true)).toEqual({ tsNs });
     expect(event("0001", true, false)).toEqual({ tsNs });
+  }
+);
+
+it.prop(
+  "one window keeps every transaction in order per cell and checkpoints through the last event",
+  {
+    cells: Schema.Array(Schema.Literals(["a", "b", "c"])).check(
+      Schema.isMinLength(1),
+      Schema.isMaxLength(100)
+    ),
+  },
+  ({ cells }) => {
+    const start = 1_800_000_000_000_000_000n;
+
+    const lines = cells.map((scope, index) => {
+      const tx = (index + 1).toString(16).padStart(16, "0");
+
+      return JSON.stringify({
+        directory: `/buckets/faux-cells/cells/Mailbox:${scope}/ltx/e1/0000`,
+        eventNotification: { newEntry: { name: `${tx}-${tx}.ltx` } },
+        tsNs: String(start + BigInt(index)),
+      });
+    });
+
+    const { groups, tsNs } = windowCuts(lines);
+    expect(tsNs).toBe(String(start + BigInt(cells.length - 1)));
+    expect(groups.size).toBe(new Set(cells).size);
+
+    for (const scope of new Set(cells)) {
+      expect(
+        groups
+          .get(`Mailbox:${scope}`)
+          ?.cuts.map((cut) => Number.parseInt(cut.watermark.slice(-16), 16))
+      ).toEqual(
+        cells.flatMap((cell, index) => (cell === scope ? [index + 1] : []))
+      );
+    }
   }
 );
