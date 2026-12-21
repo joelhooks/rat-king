@@ -2199,7 +2199,7 @@ const handleRequest = (
   env: Bindings,
   scope: RequestScope,
   context?: Pick<ExecutionContext, "waitUntil">
-) =>
+): Effect.Effect<Response, Schema.SchemaError | XrpcFailure> =>
   Effect.gen(function* handle() {
     const url = new URL(request.url);
 
@@ -2429,7 +2429,7 @@ export const fetchRequest = (
   request: Request,
   env: Bindings,
   context?: Pick<ExecutionContext, "waitUntil">
-) => {
+): Effect.Effect<Response, Schema.SchemaError> => {
   const nsid = new URL(request.url).pathname.slice("/xrpc/".length);
 
   const scope: RequestScope = {
@@ -2464,7 +2464,8 @@ export default {
     request: Request,
     env: Bindings,
     context?: Pick<ExecutionContext, "waitUntil">
-  ) => Effect.runPromise(fetchRequest(request, env, context)),
+  ): Promise<Response> =>
+    Effect.runPromise(fetchRequest(request, env, context)),
   scheduled: (
     _controller: ScheduledController,
     env: Bindings,
