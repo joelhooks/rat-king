@@ -1011,6 +1011,7 @@
     "../../packages/ratking-client/src/systemd-credentials.ts"
   ],
   "stacks/nest/config.ts": [
+    "../../packages/alchemy-nest/src/host-shell.ts",
     "../../packages/alchemy-nest/src/inventory-schema.ts"
   ],
   "stacks/nest/credentials.ts": [
@@ -1092,6 +1093,10 @@
   ],
   "stacks/nest/maintenance-status.ts": [
     "../../packages/ratking-client/src/desk-wake.ts"
+  ],
+  "stacks/nest/memory-transition.ts": [
+    "../../packages/alchemy-nest/src/files.ts",
+    "../../packages/alchemy-nest/src/host-shell.ts"
   ],
   "stacks/nest/mint-host.ts": ["../../packages/alchemy-nest/src/ssh.ts"],
   "stacks/nest/nest-connection.ts": [

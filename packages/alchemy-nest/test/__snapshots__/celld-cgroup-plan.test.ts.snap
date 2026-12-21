@@ -1,6 +1,6 @@
 // Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
 
-exports[`default inventory renders the 7G fleet celld plan with reclaim from 6G 1`] = `
+exports[`default inventory renders the 18G fleet celld plan with reclaim from 16G 1`] = `
 "[Unit]
 Description=Rat King cell node
 Requires=rat-king-seaweedfs.service
@@ -18,8 +18,8 @@ Environment=CELLD_SHUTDOWN_TOTAL_MS=8000
 Environment=CELLD_TTL_MS=30000
 Environment="CELLD_TEST_DATA_DIR=/srv/example/mailbox/celld"
 Slice=rat-king.slice
-MemoryHigh=6G
-MemoryMax=7G
+MemoryHigh=16G
+MemoryMax=18G
 MemorySwapMax=0
 CPUQuota=200%
 TasksMax=1024

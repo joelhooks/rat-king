@@ -37,7 +37,7 @@ it.effect.prop(
       );
       yield* fs.writeFileString(
         path.join(dir, "tester.jsonl"),
-        `${records.slice(1000).join("\n")}\n`
+        `${records.slice(1000).join("\n{}\n")}\ntruncated\n`
       );
 
       const result = yield* sentBy("tester").pipe(
@@ -63,9 +63,11 @@ it.effect.prop(
         )
       );
 
-      expect(result).toHaveLength(SENT_RESULT_LIMIT);
-      expect(result[0]?.id).toBe(String(extra));
-      expect(result.at(-1)?.id).toBe(String(SENT_RESULT_LIMIT + extra - 1));
+      expect(result.map((record) => record.id)).toEqual(
+        Array.from({ length: SENT_RESULT_LIMIT }, (_, index) =>
+          String(index + extra)
+        )
+      );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 4 } }
 );

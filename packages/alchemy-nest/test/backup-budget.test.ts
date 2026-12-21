@@ -37,7 +37,7 @@ const node = {
 };
 
 it.effect.prop(
-  "the fleet cap renders 15G without changing proof, pilot or other instance defaults",
+  "the fleet cap renders 28G without changing proof, pilot or other instance defaults",
   { stage: Arbitrary.schema(Schema.Literals(["fleet", "pilot", "proof"])) },
   ({ stage }) =>
     Effect.gen(function* sliceContract() {
@@ -53,7 +53,7 @@ it.effect.prop(
         )
       );
 
-      expect(config.nodeMemoryMax).toBe(stage === "fleet" ? "7G" : "8G");
+      expect(config.nodeMemoryMax).toBe(stage === "fleet" ? "18G" : "8G");
       expect(config.storageCpuQuota).toBe(
         stage === "fleet" ? "300%" : undefined
       );
@@ -63,7 +63,7 @@ it.effect.prop(
       expect(
         renderUnit(sliceUnit(node.home, config.memoryMax, config.cpuQuota))
       ).toContain(
-        `MemoryMax=${{ fleet: "15G", pilot: "1536M", proof: "4G" }[stage]}\n`
+        `MemoryMax=${{ fleet: "28G", pilot: "1536M", proof: "4G" }[stage]}\n`
       );
       expect(
         renderUnit(

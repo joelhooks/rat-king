@@ -8,7 +8,7 @@ import {
   Schema,
 } from "effect";
 
-import { RestartEvent } from "./ship-config.ts";
+import { MemoryReceipt, RestartEvent } from "./ship-config.ts";
 import type { ShipAttempt, ShipSettingsValue } from "./ship-config.ts";
 import { deployOutcome } from "./ship-observation.ts";
 import type { ReleaseCurrent } from "./ship-prune.ts";
@@ -77,7 +77,17 @@ export const observeAttempt = Effect.fn("Ship.observeAttempt")(
       (line) => Schema.decodeEffect(Schema.fromJsonString(RestartEvent))(line)
     );
 
-    const verdict = deployOutcome(result.code, observations);
+    const path = `${events}.memory`;
+    const outcome = deployOutcome(result.code, observations);
+
+    const verdict = (yield* fs.exists(path))
+      ? {
+          ...outcome,
+          memory: yield* Schema.decodeEffect(
+            Schema.fromJsonString(MemoryReceipt)
+          )(yield* fs.readFileString(path)),
+        }
+      : outcome;
 
     return result.stderrTail === undefined
       ? verdict

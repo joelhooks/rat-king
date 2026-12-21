@@ -85,11 +85,46 @@ export const RestartEvent = Schema.Struct({
   unit: Schema.optionalKey(Text),
 });
 
+const StorageSample = Schema.Struct({ anon: Schema.Int, oom_kill: Schema.Int });
+
+export const MemoryReceipt = Schema.Struct({
+  celldAfter: Schema.optionalKey(StorageSample),
+  celldBefore: Schema.optionalKey(StorageSample),
+  expectedRestarts: Schema.optionalKey(
+    Schema.Struct({ celld: Schema.Boolean, seaweedfs: Schema.Boolean })
+  ),
+  reason: Schema.optionalKey(Text),
+  resumed: Schema.optionalKey(Schema.Boolean),
+  state: Schema.Literals([
+    "partial",
+    "applied",
+    "verified",
+    "refused",
+    "not-installed",
+    "no-controls",
+  ]),
+  storageAfter: Schema.optionalKey(StorageSample),
+  storageBefore: Schema.optionalKey(StorageSample),
+  units: Schema.optionalKey(
+    Schema.Record(
+      Text,
+      Schema.Struct({
+        after: Text,
+        before: Text,
+        high: Text,
+        invocation: Text,
+        maximum: Text,
+      })
+    )
+  ),
+});
+
 export const ShipReceipt = Schema.Struct({
   celldRestarted: Schema.NullOr(Schema.Boolean),
   end: Schema.Number,
   gate: Schema.optionalKey(Text),
   hold: Schema.optionalKey(Text),
+  memory: Schema.optionalKey(MemoryReceipt),
   override: Schema.optionalKey(Text),
   recovered: Schema.optionalKey(Schema.Boolean),
   restartReason: Schema.optionalKey(Text),

@@ -91,6 +91,9 @@ export class Directory extends Context.Service<
     readonly nameOf: (did: string) => Effect.Effect<Option.Option<string>>;
     readonly list: Effect.Effect<readonly Listed[]>;
     readonly documents: Effect.Effect<readonly PeerDocument[]>;
+    readonly recordMany?: (
+      rows: readonly Resolved[]
+    ) => Effect.Effect<void, DirectoryError>;
     readonly record: (
       name: string,
       document: PeerDocument,
@@ -121,16 +124,31 @@ export const writePrivateJson = Effect.fn("RatKing.writePrivateJson")(
 
 const emptyEntries: EntriesValue = {};
 
-export const readDirectoryEntries = Effect.fn("Directory.readEntries")(
-  function* readEntries(file: string) {
+const readWithCache = Effect.fn("Directory.readEntries")(
+  function* readEntries(
+    file: string,
+    cache?: { current?: { raw: string; entries: EntriesValue } }
+  ) {
     const fs = yield* FileSystem.FileSystem;
 
     return yield* fs.readFileString(file).pipe(
-      Effect.flatMap((raw) =>
-        Schema.decodeEffect(Schema.fromJsonString(Entries))(raw, {
+      Effect.flatMap((raw) => {
+        if (cache?.current?.raw === raw) {
+          return Effect.succeed(cache.current.entries);
+        }
+
+        return Schema.decodeEffect(Schema.fromJsonString(Entries))(raw, {
           onExcessProperty: "error",
-        })
-      ),
+        }).pipe(
+          Effect.tap((decoded) =>
+            Effect.sync(() => {
+              if (cache !== undefined) {
+                cache.current = { entries: decoded, raw };
+              }
+            })
+          )
+        );
+      }),
       Effect.catchReason("PlatformError", "NotFound", () =>
         Effect.succeed(emptyEntries)
       )
@@ -143,6 +161,8 @@ export const readDirectoryEntries = Effect.fn("Directory.readEntries")(
       })
   )
 );
+
+export const readDirectoryEntries = (file: string) => readWithCache(file);
 
 export const directoryLayer = Layer.effect(
   Directory,
@@ -207,7 +227,7 @@ export const directoryLayer = Layer.effect(
         Effect.provideService(Path.Path, path)
       );
 
-    const readEntries = readDirectoryEntries(settings.directory).pipe(
+    const readEntries = readWithCache(settings.directory, {}).pipe(
       Effect.provideService(FileSystem.FileSystem, fs)
     );
 
@@ -233,7 +253,6 @@ export const directoryLayer = Layer.effect(
     ) {
       const name = canonicalName(settings.reserved, requested);
       const known = yield* entries;
-      const documents = yield* configured;
 
       const did = Option.orElse(reservedDid(name), () =>
         Option.fromNullishOr(known[name]?.did)
@@ -255,7 +274,7 @@ export const directoryLayer = Layer.effect(
       const document =
         known[name]?.did === did.value
           ? known[name]?.document
-          : documents.find((candidate) => candidate.id === did.value);
+          : (yield* configured).find((candidate) => candidate.id === did.value);
 
       if (document === undefined) {
         return yield* new UnknownName({
@@ -273,6 +292,48 @@ export const directoryLayer = Layer.effect(
 
       return resolved;
     });
+
+    const recordMany = Effect.fn("Directory.recordMany")(
+      function* recordMany(
+        rows: readonly Pick<Resolved, "name" | "document" | "parent">[]
+      ) {
+        yield* withLock(
+          path.join(settings.state, "locks"),
+          "directory",
+          Effect.gen(function* write() {
+            const known = { ...(yield* readEntries) };
+
+            for (const { name, document, parent } of rows) {
+              const entry: typeof Entry.Type = { did: document.id, document };
+              const lineage = parent ?? known[name]?.parent;
+
+              if (lineage !== undefined) {
+                Object.assign(entry, { parent: lineage });
+              }
+
+              Object.defineProperty(known, name, {
+                configurable: true,
+                enumerable: true,
+                value: entry,
+              });
+            }
+
+            const next = yield* Schema.encodeEffect(
+              Schema.fromJsonString(Entries)
+            )(known);
+
+            yield* writePrivateJson(settings.directory, next);
+          })
+        );
+      },
+      Effect.mapError((failure) =>
+        Schema.is(DirectoryError)(failure)
+          ? failure
+          : new DirectoryError({ reason: "Directory write failed" })
+      ),
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.provideService(Path.Path, path)
+    );
 
     return Directory.of({
       clearRetired: Effect.fn("Directory.clearRetired")(
@@ -374,37 +435,13 @@ export const directoryLayer = Layer.effect(
 
         return Option.fromNullishOr((reserved ?? minted)?.[0]);
       }),
-      record: Effect.fn("Directory.record")(
-        function* record(name, document, parent) {
-          yield* withLock(
-            path.join(settings.state, "locks"),
-            "directory",
-            Effect.gen(function* write() {
-              const known = yield* readEntries;
-
-              const entry: typeof Entry.Type = { did: document.id, document };
-              const lineage = parent ?? known[name]?.parent;
-
-              if (lineage !== undefined) {
-                Object.assign(entry, { parent: lineage });
-              }
-
-              const next = yield* Schema.encodeEffect(
-                Schema.fromJsonString(Entries)
-              )({ ...known, [name]: entry });
-
-              yield* writePrivateJson(settings.directory, next);
-            })
-          );
-        },
-        Effect.mapError((failure) =>
-          Schema.is(DirectoryError)(failure)
-            ? failure
-            : new DirectoryError({ reason: "Directory write failed" })
-        ),
-        Effect.provideService(FileSystem.FileSystem, fs),
-        Effect.provideService(Path.Path, path)
-      ),
+      record: (name, document, parent) =>
+        recordMany([
+          parent === undefined
+            ? { document, name }
+            : { document, name, parent },
+        ]),
+      recordMany,
       recordRetired: Effect.fn("Directory.recordRetired")(
         function* recordRetired(name, destination) {
           const raw = {
