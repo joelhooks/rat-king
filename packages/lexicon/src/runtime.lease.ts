@@ -2,61 +2,27 @@ import * as Schema from "effect/Schema";
 
 import * as Runtime from "./runtime.ts";
 
-export const Claude = Schema.StructWithRest(
+export const Claude = Runtime.lexObject(
   Schema.Struct({
-    executionId: Schema.optionalKey(
-      Runtime.lexString({
-        description: "Optional run inside the bound session.",
-        type: "string",
-      })
-    ),
-    paneId: Schema.optionalKey(
-      Runtime.lexString({
-        description:
-          "Opaque adapter-local pane identifier, never a host address.",
-        type: "string",
-      })
-    ),
-    sessionId: Schema.optionalKey(
-      Runtime.lexString({
-        description: "Opaque adapter-local session identifier, never identity.",
-        type: "string",
-      })
-    ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+    executionId: Schema.optionalKey(Schema.String),
+    paneId: Schema.optionalKey(Schema.String),
+    sessionId: Schema.optionalKey(Schema.String),
+  })
 );
 
 export type ClaudeValue = typeof Claude.Type;
 
-export const Codex = Schema.StructWithRest(
+export const Codex = Runtime.lexObject(
   Schema.Struct({
-    executionId: Schema.optionalKey(
-      Runtime.lexString({
-        description: "Optional run inside the bound session.",
-        type: "string",
-      })
-    ),
-    paneId: Schema.optionalKey(
-      Runtime.lexString({
-        description:
-          "Opaque adapter-local pane identifier, never a host address.",
-        type: "string",
-      })
-    ),
-    sessionId: Schema.optionalKey(
-      Runtime.lexString({
-        description: "Opaque adapter-local session identifier, never identity.",
-        type: "string",
-      })
-    ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+    executionId: Schema.optionalKey(Schema.String),
+    paneId: Schema.optionalKey(Schema.String),
+    sessionId: Schema.optionalKey(Schema.String),
+  })
 );
 
 export type CodexValue = typeof Codex.Type;
 
-export const Main = Schema.StructWithRest(
+export const Main = Runtime.lexObject(
   Schema.Struct({
     did: Runtime.lexString({ format: "did", type: "string" }).pipe(
       Schema.brand("Lexicon:did")
@@ -69,139 +35,46 @@ export const Main = Schema.StructWithRest(
       Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
     ),
     harness: Schema.Union([
-      Schema.StructWithRest(
+      Runtime.lexObject(
         Schema.Struct({
           $type: Schema.Literal("sh.mschf.ratking.runtime.lease#pi"),
-          executionId: Schema.optionalKey(
-            Runtime.lexString({
-              description: "Optional run inside the bound session.",
-              type: "string",
-            })
-          ),
-          paneId: Schema.optionalKey(
-            Runtime.lexString({
-              description:
-                "Opaque adapter-local pane identifier, never a host address.",
-              type: "string",
-            })
-          ),
-          sessionId: Schema.optionalKey(
-            Runtime.lexString({
-              description:
-                "Opaque adapter-local session identifier, never identity.",
-              type: "string",
-            })
-          ),
-        }),
-        [Schema.Record(Schema.String, Runtime.Data)]
+          executionId: Schema.optionalKey(Schema.String),
+          paneId: Schema.optionalKey(Schema.String),
+          sessionId: Schema.optionalKey(Schema.String),
+        })
       ),
-      Schema.StructWithRest(
+      Runtime.lexObject(
         Schema.Struct({
           $type: Schema.Literal("sh.mschf.ratking.runtime.lease#claude"),
-          executionId: Schema.optionalKey(
-            Runtime.lexString({
-              description: "Optional run inside the bound session.",
-              type: "string",
-            })
-          ),
-          paneId: Schema.optionalKey(
-            Runtime.lexString({
-              description:
-                "Opaque adapter-local pane identifier, never a host address.",
-              type: "string",
-            })
-          ),
-          sessionId: Schema.optionalKey(
-            Runtime.lexString({
-              description:
-                "Opaque adapter-local session identifier, never identity.",
-              type: "string",
-            })
-          ),
-        }),
-        [Schema.Record(Schema.String, Runtime.Data)]
+          executionId: Schema.optionalKey(Schema.String),
+          paneId: Schema.optionalKey(Schema.String),
+          sessionId: Schema.optionalKey(Schema.String),
+        })
       ),
-      Schema.StructWithRest(
+      Runtime.lexObject(
         Schema.Struct({
           $type: Schema.Literal("sh.mschf.ratking.runtime.lease#codex"),
-          executionId: Schema.optionalKey(
-            Runtime.lexString({
-              description: "Optional run inside the bound session.",
-              type: "string",
-            })
-          ),
-          paneId: Schema.optionalKey(
-            Runtime.lexString({
-              description:
-                "Opaque adapter-local pane identifier, never a host address.",
-              type: "string",
-            })
-          ),
-          sessionId: Schema.optionalKey(
-            Runtime.lexString({
-              description:
-                "Opaque adapter-local session identifier, never identity.",
-              type: "string",
-            })
-          ),
-        }),
-        [Schema.Record(Schema.String, Runtime.Data)]
+          executionId: Schema.optionalKey(Schema.String),
+          paneId: Schema.optionalKey(Schema.String),
+          sessionId: Schema.optionalKey(Schema.String),
+        })
       ),
-      Schema.StructWithRest(
+      Runtime.lexObject(
         Schema.Struct({
           $type: Schema.Literal("sh.mschf.ratking.runtime.lease#opencode"),
-          executionId: Schema.optionalKey(
-            Runtime.lexString({
-              description: "Optional run inside the bound session.",
-              type: "string",
-            })
-          ),
-          paneId: Schema.optionalKey(
-            Runtime.lexString({
-              description:
-                "Opaque adapter-local pane identifier, never a host address.",
-              type: "string",
-            })
-          ),
-          sessionId: Schema.optionalKey(
-            Runtime.lexString({
-              description:
-                "Opaque adapter-local session identifier, never identity.",
-              type: "string",
-            })
-          ),
-        }),
-        [Schema.Record(Schema.String, Runtime.Data)]
+          executionId: Schema.optionalKey(Schema.String),
+          paneId: Schema.optionalKey(Schema.String),
+          sessionId: Schema.optionalKey(Schema.String),
+        })
       ),
-      Schema.StructWithRest(
+      Runtime.lexObject(
         Schema.Struct({
           $type: Schema.Literal("sh.mschf.ratking.runtime.lease#other"),
-          executionId: Schema.optionalKey(
-            Runtime.lexString({
-              description: "Optional run inside the bound session.",
-              type: "string",
-            })
-          ),
-          kind: Runtime.lexString({
-            description: "Harness adapter identifier.",
-            type: "string",
-          }),
-          paneId: Schema.optionalKey(
-            Runtime.lexString({
-              description:
-                "Opaque adapter-local pane identifier, never a host address.",
-              type: "string",
-            })
-          ),
-          sessionId: Schema.optionalKey(
-            Runtime.lexString({
-              description:
-                "Opaque adapter-local session identifier, never identity.",
-              type: "string",
-            })
-          ),
-        }),
-        [Schema.Record(Schema.String, Runtime.Data)]
+          executionId: Schema.optionalKey(Schema.String),
+          kind: Schema.String,
+          paneId: Schema.optionalKey(Schema.String),
+          sessionId: Schema.optionalKey(Schema.String),
+        })
       ),
       Runtime.TaggedMap.check(
         Schema.makeFilter(
@@ -226,98 +99,43 @@ export const Main = Schema.StructWithRest(
       Schema.brand("Lexicon:tid")
     ),
     renders: Schema.optionalKey(
-      Schema.Array(Runtime.lexString({ type: "string" })).check(
+      Schema.Array(Schema.String).check(
         Schema.isMinLength(0),
         Schema.isMaxLength(9_007_199_254_740_991)
       )
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type MainValue = typeof Main.Type;
 
-export const Opencode = Schema.StructWithRest(
+export const Opencode = Runtime.lexObject(
   Schema.Struct({
-    executionId: Schema.optionalKey(
-      Runtime.lexString({
-        description: "Optional run inside the bound session.",
-        type: "string",
-      })
-    ),
-    paneId: Schema.optionalKey(
-      Runtime.lexString({
-        description:
-          "Opaque adapter-local pane identifier, never a host address.",
-        type: "string",
-      })
-    ),
-    sessionId: Schema.optionalKey(
-      Runtime.lexString({
-        description: "Opaque adapter-local session identifier, never identity.",
-        type: "string",
-      })
-    ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+    executionId: Schema.optionalKey(Schema.String),
+    paneId: Schema.optionalKey(Schema.String),
+    sessionId: Schema.optionalKey(Schema.String),
+  })
 );
 
 export type OpencodeValue = typeof Opencode.Type;
 
-export const Other = Schema.StructWithRest(
+export const Other = Runtime.lexObject(
   Schema.Struct({
-    executionId: Schema.optionalKey(
-      Runtime.lexString({
-        description: "Optional run inside the bound session.",
-        type: "string",
-      })
-    ),
-    kind: Runtime.lexString({
-      description: "Harness adapter identifier.",
-      type: "string",
-    }),
-    paneId: Schema.optionalKey(
-      Runtime.lexString({
-        description:
-          "Opaque adapter-local pane identifier, never a host address.",
-        type: "string",
-      })
-    ),
-    sessionId: Schema.optionalKey(
-      Runtime.lexString({
-        description: "Opaque adapter-local session identifier, never identity.",
-        type: "string",
-      })
-    ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+    executionId: Schema.optionalKey(Schema.String),
+    kind: Schema.String,
+    paneId: Schema.optionalKey(Schema.String),
+    sessionId: Schema.optionalKey(Schema.String),
+  })
 );
 
 export type OtherValue = typeof Other.Type;
 
-export const Pi = Schema.StructWithRest(
+export const Pi = Runtime.lexObject(
   Schema.Struct({
-    executionId: Schema.optionalKey(
-      Runtime.lexString({
-        description: "Optional run inside the bound session.",
-        type: "string",
-      })
-    ),
-    paneId: Schema.optionalKey(
-      Runtime.lexString({
-        description:
-          "Opaque adapter-local pane identifier, never a host address.",
-        type: "string",
-      })
-    ),
-    sessionId: Schema.optionalKey(
-      Runtime.lexString({
-        description: "Opaque adapter-local session identifier, never identity.",
-        type: "string",
-      })
-    ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+    executionId: Schema.optionalKey(Schema.String),
+    paneId: Schema.optionalKey(Schema.String),
+    sessionId: Schema.optionalKey(Schema.String),
+  })
 );
 
 export type PiValue = typeof Pi.Type;

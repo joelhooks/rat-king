@@ -2,10 +2,10 @@ import * as Schema from "effect/Schema";
 
 import * as Runtime from "./runtime.ts";
 
-export const Main = Schema.StructWithRest(
+export const Main = Runtime.lexObject(
   Schema.Struct({
     $type: Schema.Literal("sh.mschf.agentgraph.turn"),
-    agent: Runtime.lexString({ type: "string" }).check(
+    agent: Schema.String.check(
       Schema.isPattern(
         /^(?:[a-z0-9]+(?:-[a-z0-9]+)*\/)?[a-z][a-z0-9_-]{0,31}$/u
       )
@@ -19,10 +19,8 @@ export const Main = Schema.StructWithRest(
         Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
       )
     ),
-    reason: Schema.optionalKey(
-      Runtime.lexString({ type: "string" }).check(Schema.isMaxLength(280))
-    ),
-    session: Runtime.lexString({ type: "string" }).check(
+    reason: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(280))),
+    session: Schema.String.check(
       Schema.isMinLength(1),
       Schema.isMaxLength(128)
     ),
@@ -42,7 +40,7 @@ export const Main = Schema.StructWithRest(
         Schema.decodeTo(Schema.Literals(["stop", "aborted", "error", "length"]))
       )
     ),
-    turnId: Runtime.lexString({ type: "string" }).check(
+    turnId: Schema.String.check(
       Schema.isPattern(/^.+:[0-9]+$/u),
       Schema.isMaxLength(128)
     ),
@@ -50,37 +48,13 @@ export const Main = Schema.StructWithRest(
       Schema.decodeTo(Schema.Literals(["0.1"]))
     ),
   }),
-  [Schema.Record(Schema.String, Runtime.Data)]
-)
-  .check(
-    Schema.makeFilter(
-      (value) =>
-        Object.keys(value).every((key) =>
-          [
-            "$type",
-            "agent",
-            "at",
-            "generation",
-            "reason",
-            "session",
-            "state",
-            "stopReason",
-            "turnId",
-            "version",
-          ].includes(key)
-        ),
-      {
-        expected:
-          "only allowed keys: $type, agent, at, generation, reason, session, state, stopReason, turnId, version",
-      }
-    )
+  true
+).check(
+  Schema.makeFilter(
+    (value) => !("generation" in value) || value.state === "crashed",
+    { expected: "generation: allowed only when state is crashed" }
   )
-  .check(
-    Schema.makeFilter(
-      (value) => !("generation" in value) || value.state === "crashed",
-      { expected: "generation: allowed only when state is crashed" }
-    )
-  );
+);
 
 export type MainValue = typeof Main.Type;
 

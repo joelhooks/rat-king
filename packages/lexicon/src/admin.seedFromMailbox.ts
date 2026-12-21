@@ -2,7 +2,7 @@ import * as Schema from "effect/Schema";
 
 import * as Runtime from "./runtime.ts";
 
-export const Result = Schema.StructWithRest(
+export const Result = Runtime.lexObject(
   Schema.Struct({
     did: Runtime.lexString({ format: "did", type: "string" }).pipe(
       Schema.brand("Lexicon:did")
@@ -29,8 +29,7 @@ export const Result = Schema.StructWithRest(
         ])
       )
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type ResultValue = typeof Result.Type;
@@ -39,7 +38,7 @@ export const Params = Schema.Undefined;
 
 export type ParamsValue = typeof Params.Type;
 
-export const Input = Schema.StructWithRest(
+export const Input = Runtime.lexObject(
   Schema.Struct({
     dids: Schema.Array(
       Runtime.lexString({ format: "did", type: "string" }).pipe(
@@ -47,20 +46,18 @@ export const Input = Schema.StructWithRest(
       )
     ).check(Schema.isMinLength(1), Schema.isMaxLength(100)),
     dryRun: Schema.optionalKey(Schema.Boolean),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type InputValue = typeof Input.Type;
 
-export const Output = Schema.StructWithRest(
+export const Output = Runtime.lexObject(
   Schema.Struct({
     results: Schema.Array(Result).check(
       Schema.isMinLength(0),
       Schema.isMaxLength(100)
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type OutputValue = typeof Output.Type;

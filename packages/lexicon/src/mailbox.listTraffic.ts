@@ -5,44 +5,36 @@ import * as Defs from "./defs.ts";
 import * as Query from "./query.ts";
 import * as Runtime from "./runtime.ts";
 
-export const CriticalCount = Schema.StructWithRest(
+export const CriticalCount = Runtime.lexObject(
   Schema.Struct({
     count: Schema.Int.check(
       Schema.isGreaterThanOrEqualTo(1),
       Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
     ),
-    day: Runtime.lexString({ type: "string" }),
+    day: Schema.String,
     senderDid: Runtime.lexString({ format: "did", type: "string" }).pipe(
       Schema.brand("Lexicon:did")
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type CriticalCountValue = typeof CriticalCount.Type;
 
-export const Via = Schema.StructWithRest(
+export const Via = Runtime.lexObject(
   Schema.Struct({
     desk: Runtime.lexString({ maxLength: 256, minLength: 1, type: "string" }),
     deskDid: Runtime.lexString({ format: "did", type: "string" }).pipe(
       Schema.brand("Lexicon:did")
     ),
     run: Defs.PassRun,
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type ViaValue = typeof Via.Type;
 
-export const Entry = Schema.StructWithRest(
+export const Entry = Runtime.lexObject(
   Schema.Struct({
-    body: Schema.optionalKey(
-      Runtime.lexString({
-        description:
-          "UTF-8 body of a signed plaintext message, verified at admission. Absent for encrypted messages.",
-        type: "string",
-      })
-    ),
+    body: Schema.optionalKey(Schema.String),
     ciphertextSize: Schema.Int.check(
       Schema.isGreaterThanOrEqualTo(0),
       Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
@@ -72,38 +64,26 @@ export const Entry = Schema.StructWithRest(
       Schema.isGreaterThanOrEqualTo(1),
       Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
     ),
-    state: Runtime.lexString({
-      knownValues: [
-        "accepted",
-        "queued",
-        "delivered",
-        "acked",
-        "expired",
-        "failed",
-      ],
-      type: "string",
-    }),
+    state: Schema.String,
     time: Runtime.lexString({ format: "datetime", type: "string" }).pipe(
       Schema.brand("Lexicon:datetime")
     ),
     via: Schema.optionalKey(Via),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type EntryValue = typeof Entry.Type;
 
-export const Params = Schema.StructWithRest(
+export const Params = Runtime.lexObject(
   Schema.Struct({
-    cursor: Schema.optionalKey(Runtime.lexString({ type: "string" })),
+    cursor: Schema.optionalKey(Schema.String),
     limit: Schema.optionalKey(
       Schema.Int.check(
         Schema.isGreaterThanOrEqualTo(1),
         Schema.isLessThanOrEqualTo(100)
       )
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type ParamsValue = typeof Params.Type;
@@ -112,7 +92,7 @@ export const Input = Schema.Undefined;
 
 export type InputValue = typeof Input.Type;
 
-export const Output = Schema.StructWithRest(
+export const Output = Runtime.lexObject(
   Schema.Struct({
     criticalCounts: Schema.optionalKey(
       Schema.Array(CriticalCount).check(
@@ -120,23 +100,21 @@ export const Output = Schema.StructWithRest(
         Schema.isMaxLength(100)
       )
     ),
-    cursor: Runtime.lexString({ type: "string" }),
+    cursor: Schema.String,
     events: Schema.Array(Entry).check(
       Schema.isMinLength(0),
       Schema.isMaxLength(100)
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type OutputValue = typeof Output.Type;
 
-export const ParamsFromQuery = Schema.StructWithRest(
+export const ParamsFromQuery = Runtime.lexObject(
   Schema.Struct({
     cursor: Schema.optionalKey(Schema.String),
     limit: Schema.optionalKey(Schema.FiniteFromString),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 ).pipe(Schema.decodeTo(Params));
 
 export const encodeParams = Effect.fn("lexicon.encodeParams")(

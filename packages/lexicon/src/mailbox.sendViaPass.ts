@@ -7,25 +7,19 @@ export const Params = Schema.Undefined;
 
 export type ParamsValue = typeof Params.Type;
 
-export const Input = Schema.StructWithRest(
+export const Input = Runtime.lexObject(
   Schema.Struct({
     envelope: Defs.EncryptedEnvelope,
     pass: Defs.SignedPass,
     request: Defs.PassRequest,
-    signature: Runtime.lexString({
-      description:
-        "Base64url ES256 by the pass's worker key over the request signing bytes.",
-      type: "string",
-    }).check(Schema.isPattern(/^[A-Za-z0-9_-]{86}$/u)),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+    signature: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{86}$/u)),
+  })
 );
 
 export type InputValue = typeof Input.Type;
 
-export const Output = Schema.StructWithRest(
-  Schema.Struct({ receipt: Defs.Receipt }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+export const Output = Runtime.lexObject(
+  Schema.Struct({ receipt: Defs.Receipt })
 );
 
 export type OutputValue = typeof Output.Type;

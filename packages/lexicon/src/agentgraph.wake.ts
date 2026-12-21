@@ -2,7 +2,7 @@ import * as Schema from "effect/Schema";
 
 import * as Runtime from "./runtime.ts";
 
-export const Main = Schema.StructWithRest(
+export const Main = Runtime.lexObject(
   Schema.Struct({
     $type: Schema.Literal("sh.mschf.agentgraph.wake"),
     code: Schema.optionalKey(
@@ -64,35 +64,7 @@ export const Main = Schema.StructWithRest(
     text: Runtime.lexString({ maxLength: 8192, type: "string" }),
     watch: Runtime.lexString({ maxLength: 256, minLength: 1, type: "string" }),
   }),
-  [Schema.Record(Schema.String, Runtime.Data)]
-).check(
-  Schema.makeFilter(
-    (value) =>
-      Object.keys(value).every((key) =>
-        [
-          "$type",
-          "code",
-          "failure",
-          "finishedAt",
-          "kind",
-          "label",
-          "pane",
-          "result",
-          "source",
-          "startedAt",
-          "status",
-          "target",
-          "targetPaneId",
-          "targetTerminalId",
-          "text",
-          "watch",
-        ].includes(key)
-      ),
-    {
-      expected:
-        "only allowed keys: $type, code, failure, finishedAt, kind, label, pane, result, source, startedAt, status, target, targetPaneId, targetTerminalId, text, watch",
-    }
-  )
+  true
 );
 
 export type MainValue = typeof Main.Type;
