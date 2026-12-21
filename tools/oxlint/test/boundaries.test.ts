@@ -6,6 +6,8 @@ import { expect } from "vitest";
 import crossings from "../../../scripts/private-imports.json" with { type: "json" };
 import { diagnostics, fragments, spelling } from "./lint-fixture.ts";
 
+const root = `${import.meta.dirname}/../../..`;
+
 const category = "rat-stack-boundaries";
 
 const provider = "no-core-adapters";
@@ -21,7 +23,7 @@ for (const filename of [
   it.effect(`enforces provider isolation on the real ${filename}`, () =>
     Effect.gen(function* checkDomain() {
       const fs = yield* FileSystem.FileSystem;
-      const source = yield* fs.readFileString(filename);
+      const source = yield* fs.readFileString(`${root}/${filename}`);
       expect(source.length).toBeGreaterThan(0);
       yield* diagnostics(category, provider, source, 0, filename);
       yield* diagnostics(
@@ -81,6 +83,95 @@ it.effect(
         [...source, 'import "packages/board-domain/src/probe.ts";'].join("\n"),
         1,
         filename
+      );
+    })
+);
+
+it.effect(
+  "requires explicit exports across owners, including other stacks",
+  () =>
+    Effect.gen(function* exports() {
+      const file = "stacks/billing/fixture.ts";
+      yield* diagnostics(
+        category,
+        boundary,
+        'import "@rat-king/mailbox-client/payload"; import "@ratking/pi-t3-door/watchdog"; import "./local.ts";',
+        0,
+        file
+      );
+
+      const denied = [
+        "@rat-king/ratking-client/payload",
+        "@rat-king/lexicon/defs",
+        "@rat-king/envelope/canonical",
+        "@rat-king/mailbox-client/src",
+        "@rat-king/mailbox-client/adapters",
+        "@rat-king/mailbox-client/test/sender.ts",
+        "@ratking/pi-t3-door/src/index.ts",
+        "../nest/stack.ts",
+      ];
+
+      yield* diagnostics(
+        category,
+        boundary,
+        denied.map((path) => `export * from "${path}";`).join("\n"),
+        denied.length,
+        file
+      );
+    })
+);
+
+it.effect("browser zones reject domain implementations and stack wiring", () =>
+  Effect.gen(function* browser() {
+    yield* diagnostics(
+      category,
+      "no-browser-server-imports",
+      'import "packages/board-domain/src/task.ts"; import "stacks/cells/stack.ts";',
+      2,
+      "apps/example/src/client/probe.ts"
+    );
+  })
+);
+
+it.effect(
+  "capability stays independent even in tests; tests may exercise stack wiring",
+  () =>
+    Effect.gen(function* ownership() {
+      yield* diagnostics(
+        category,
+        boundary,
+        'import "@rat-king/lexicon"; import "@rat-king/envelope";',
+        2,
+        "packages/capability/test/probe.ts"
+      );
+      yield* diagnostics(
+        category,
+        boundary,
+        'import "../../../stacks/nest/stack.ts";',
+        0,
+        "packages/alchemy-nest/test/probe.ts"
+      );
+    })
+);
+
+it.effect(
+  "Board may build aggregates with the domain DSL, not install Alchemy providers",
+  () =>
+    Effect.gen(function* board() {
+      const file = "packages/board-domain/src/probe.ts";
+      yield* diagnostics(
+        category,
+        provider,
+        'import { Aggregate } from "@alchemy.run/domain";',
+        0,
+        file
+      );
+      yield* diagnostics(
+        category,
+        provider,
+        'import "alchemy/Cloudflare"; import "@alchemy.run/domain/provider";',
+        2,
+        file
       );
     })
 );

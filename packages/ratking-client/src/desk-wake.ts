@@ -1,3 +1,4 @@
+import { AgentName } from "@rat-king/mailbox-client/payload";
 import {
   Clock,
   Data,
@@ -9,8 +10,6 @@ import {
   Random,
   Schema,
 } from "effect";
-
-import { AgentName } from "../../mailbox-client/src/payload.ts";
 
 export const SLEEP_DROP_SUFFIX = ".sleep";
 

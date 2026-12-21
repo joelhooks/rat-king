@@ -10,98 +10,860 @@
     "../../../packages/envelope/test/xcheck-support.ts",
     "../../../packages/lexicon/src/defs.ts"
   ],
+  "apps/mailbox/cli/enroll-host.ts": [
+    "@rat-king/lexicon/identity.enrollHost",
+    "@rat-king/lexicon/transport"
+  ],
   "apps/mailbox/cli/identity.ts": [
     "../../../packages/ratking-client/src/systemd-credentials.ts"
   ],
   "apps/mailbox/cli/main.ts": [
-    "../../../packages/ratking-client/src/systemd-credentials.ts"
+    "../../../packages/ratking-client/src/systemd-credentials.ts",
+    "@rat-king/lexicon/defs",
+    "@rat-king/lexicon/mailbox.ack",
+    "@rat-king/lexicon/mailbox.deliver",
+    "@rat-king/lexicon/mailbox.list",
+    "@rat-king/lexicon/mailbox.send",
+    "@rat-king/lexicon/runtime.lease"
+  ],
+  "apps/mailbox/cli/mark-read.ts": ["@rat-king/lexicon/mailbox.markRead"],
+  "apps/mailbox/cli/provision.ts": ["@rat-king/envelope/webcrypto"],
+  "apps/mailbox/cli/record-retired.ts": [
+    "@rat-king/lexicon/identity.recordRetired"
+  ],
+  "apps/mailbox/cli/register-document.ts": ["@rat-king/lexicon/defs"],
+  "apps/mailbox/cli/register.ts": ["@rat-king/lexicon/defs"],
+  "apps/mailbox/cli/retire.ts": [
+    "@rat-king/lexicon/identity.deleteRole",
+    "@rat-king/lexicon/identity.listRetired",
+    "@rat-king/lexicon/identity.listRoles",
+    "@rat-king/lexicon/identity.retireName",
+    "@rat-king/lexicon/identity.setRole",
+    "@rat-king/lexicon/identity.setSuccessor",
+    "@rat-king/lexicon/identity.unretireName",
+    "@rat-king/lexicon/runtime",
+    "@rat-king/lexicon/transport"
   ],
   "apps/mailbox/cli/secrets.ts": [
     "../../../packages/ratking-client/src/systemd-credentials.ts"
   ],
+  "apps/mailbox/cli/seed-documents.ts": [
+    "@rat-king/lexicon/admin.getDirectoryDocuments",
+    "@rat-king/lexicon/admin.listDocumentBackfills",
+    "@rat-king/lexicon/admin.seedFromMailbox"
+  ],
+  "apps/mailbox/cli/send-body.ts": [
+    "@rat-king/lexicon/desk.answer",
+    "@rat-king/lexicon/desk.item",
+    "@rat-king/lexicon/desk.update"
+  ],
+  "apps/mailbox/cli/traffic.ts": [
+    "@rat-king/lexicon/mailbox.listTraffic",
+    "@rat-king/lexicon/transport"
+  ],
+  "apps/mailbox/src/admission-read.ts": [
+    "@rat-king/envelope/canonical",
+    "@rat-king/lexicon/mailbox.getAdmission"
+  ],
+  "apps/mailbox/src/agent-mailbox.ts": [
+    "@rat-king/lexicon/defs",
+    "@rat-king/lexicon/mailbox.ack",
+    "@rat-king/lexicon/mailbox.list",
+    "@rat-king/lexicon/mailbox.send",
+    "@rat-king/lexicon/runtime.acquireLease",
+    "@rat-king/lexicon/runtime.lease",
+    "@rat-king/lexicon/runtime.releaseLease",
+    "@rat-king/lexicon/runtime.renewLease"
+  ],
+  "apps/mailbox/src/attention-directory.ts": [
+    "@rat-king/lexicon/attention.status",
+    "@rat-king/lexicon/xrpc-failure"
+  ],
+  "apps/mailbox/src/attention-http.ts": [
+    "@rat-king/lexicon/attention.getPreferences",
+    "@rat-king/lexicon/attention.getStatus",
+    "@rat-king/lexicon/attention.putPreferences",
+    "@rat-king/lexicon/attention.putStatus",
+    "@rat-king/lexicon/runtime",
+    "@rat-king/lexicon/transport"
+  ],
   "apps/mailbox/src/attention.ts": [
-    "../../../packages/mailbox-client/src/attention.ts"
+    "../../../packages/mailbox-client/src/attention.ts",
+    "@rat-king/envelope/es256",
+    "@rat-king/lexicon/attention.prefs",
+    "@rat-king/lexicon/attention.putPreferences",
+    "@rat-king/lexicon/attention.putStatus",
+    "@rat-king/lexicon/attention.receipt",
+    "@rat-king/lexicon/attention.status",
+    "@rat-king/lexicon/mailbox-handlers"
+  ],
+  "apps/mailbox/src/bootstrap-name-scan.ts": [
+    "@rat-king/lexicon/identity.listNames",
+    "@rat-king/lexicon/xrpc-failure"
+  ],
+  "apps/mailbox/src/cell-name-state.ts": ["@rat-king/lexicon/xrpc-failure"],
+  "apps/mailbox/src/cursor.ts": [
+    "@rat-king/envelope/canonical",
+    "@rat-king/envelope/webcrypto",
+    "@rat-king/lexicon/xrpc-failure"
   ],
   "apps/mailbox/src/delegation.ts": [
-    "../../../packages/mailbox-client/src/payload.ts",
     "../../../packages/mailbox-client/src/tid.ts",
-    "../../../packages/ratking-client/src/delegation.ts"
+    "../../../packages/ratking-client/src/delegation.ts",
+    "@rat-king/envelope/canonical",
+    "@rat-king/lexicon/defs",
+    "@rat-king/lexicon/xrpc-failure"
+  ],
+  "apps/mailbox/src/desk-object.ts": ["@rat-king/lexicon/transport"],
+  "apps/mailbox/src/desk-store.ts": [
+    "@rat-king/lexicon/desk.defs",
+    "@rat-king/lexicon/xrpc-failure"
+  ],
+  "apps/mailbox/src/desk.ts": [
+    "@rat-king/lexicon/desk.ack",
+    "@rat-king/lexicon/desk.bindProject",
+    "@rat-king/lexicon/desk.defs",
+    "@rat-king/lexicon/desk.fork",
+    "@rat-king/lexicon/desk.inbox",
+    "@rat-king/lexicon/desk.ingest",
+    "@rat-king/lexicon/desk.pending",
+    "@rat-king/lexicon/desk.rememberReply",
+    "@rat-king/lexicon/desk.replyFor",
+    "@rat-king/lexicon/transport",
+    "@rat-king/lexicon/xrpc-failure"
+  ],
+  "apps/mailbox/src/device-http.ts": [
+    "@rat-king/lexicon/device.pendingPush",
+    "@rat-king/lexicon/device.register"
   ],
   "apps/mailbox/src/device.ts": [
-    "../../../packages/mailbox-client/src/payload.ts"
+    "@rat-king/envelope/signed",
+    "@rat-king/lexicon/defs",
+    "@rat-king/lexicon/device.pendingPush",
+    "@rat-king/lexicon/device.register"
+  ],
+  "apps/mailbox/src/directory-backfill.ts": [
+    "@rat-king/lexicon/admin.seedFromMailbox",
+    "@rat-king/lexicon/xrpc-failure"
+  ],
+  "apps/mailbox/src/documents.ts": [
+    "@rat-king/envelope/canonical",
+    "@rat-king/lexicon/xrpc-failure"
+  ],
+  "apps/mailbox/src/failure-log.ts": [
+    "@rat-king/lexicon/runtime",
+    "@rat-king/lexicon/xrpc-failure"
+  ],
+  "apps/mailbox/src/failure.ts": ["@rat-king/lexicon/xrpc-failure"],
+  "apps/mailbox/src/hosted-wake.ts": [
+    "@rat-king/lexicon/mailbox.send",
+    "@rat-king/lexicon/xrpc-failure"
+  ],
+  "apps/mailbox/src/inbox-http.ts": [
+    "@rat-king/lexicon/mailbox.getAdmission",
+    "@rat-king/lexicon/mailbox.listPage",
+    "@rat-king/lexicon/mailbox.markRead"
+  ],
+  "apps/mailbox/src/inbox-page.ts": [
+    "@rat-king/lexicon/mailbox.listPage",
+    "@rat-king/lexicon/mailbox.markRead"
+  ],
+  "apps/mailbox/src/issuer-object.ts": ["@rat-king/lexicon/transport"],
+  "apps/mailbox/src/issuer-policy.ts": ["@rat-king/envelope/canonical"],
+  "apps/mailbox/src/issuer-runtime.ts": [
+    "@rat-king/lexicon/identity.listNames",
+    "@rat-king/lexicon/identity.listRetired",
+    "@rat-king/lexicon/transport"
+  ],
+  "apps/mailbox/src/issuer-store.ts": [
+    "@rat-king/lexicon/identity.listNames",
+    "@rat-king/lexicon/xrpc-failure"
+  ],
+  "apps/mailbox/src/issuer.ts": [
+    "@rat-king/lexicon/admin.getDirectoryDocuments",
+    "@rat-king/lexicon/admin.listDocumentBackfills",
+    "@rat-king/lexicon/defs",
+    "@rat-king/lexicon/identity.deleteRole",
+    "@rat-king/lexicon/identity.enrollHost",
+    "@rat-king/lexicon/identity.listNames",
+    "@rat-king/lexicon/identity.listRetired",
+    "@rat-king/lexicon/identity.listRoles",
+    "@rat-king/lexicon/identity.recordRetired",
+    "@rat-king/lexicon/identity.register",
+    "@rat-king/lexicon/identity.resolveRecipient",
+    "@rat-king/lexicon/identity.retireName",
+    "@rat-king/lexicon/identity.setRole",
+    "@rat-king/lexicon/identity.setSuccessor",
+    "@rat-king/lexicon/identity.unretireName",
+    "@rat-king/lexicon/transport",
+    "@rat-king/lexicon/xrpc-failure"
+  ],
+  "apps/mailbox/src/lease.ts": [
+    "@rat-king/lexicon/defs",
+    "@rat-king/lexicon/runtime.acquireLease",
+    "@rat-king/lexicon/runtime.lease",
+    "@rat-king/lexicon/runtime.releaseLease",
+    "@rat-king/lexicon/runtime.renewLease",
+    "@rat-king/lexicon/xrpc-failure"
+  ],
+  "apps/mailbox/src/lifecycle.ts": ["@rat-king/lexicon/defs"],
+  "apps/mailbox/src/list-names.ts": [
+    "@rat-king/lexicon/identity.listNames",
+    "@rat-king/lexicon/identity.listRetired",
+    "@rat-king/lexicon/xrpc-failure"
+  ],
+  "apps/mailbox/src/mailbox.ts": [
+    "@rat-king/envelope/canonical",
+    "@rat-king/envelope/failure",
+    "@rat-king/envelope/signed",
+    "@rat-king/lexicon/defs",
+    "@rat-king/lexicon/mailbox-handlers"
+  ],
+  "apps/mailbox/src/name-health-http.ts": [
+    "@rat-king/lexicon/mailbox.nameHealth"
   ],
   "apps/mailbox/src/name-health.ts": [
-    "../../../packages/mailbox-client/src/payload.ts"
+    "@rat-king/envelope/signed",
+    "@rat-king/lexicon/defs",
+    "@rat-king/lexicon/mailbox.nameHealth",
+    "@rat-king/lexicon/xrpc-failure"
   ],
-  "apps/mailbox/src/turn-starts.ts": [
-    "../../../packages/mailbox-client/src/payload.ts"
+  "apps/mailbox/src/peer-lookup-http.ts": ["@rat-king/envelope/envelope"],
+  "apps/mailbox/src/reservation.ts": ["@rat-king/lexicon/xrpc-failure"],
+  "apps/mailbox/src/resolution.ts": [
+    "@rat-king/lexicon/identity.resolveRecipient",
+    "@rat-king/lexicon/transport",
+    "@rat-king/lexicon/xrpc-failure"
+  ],
+  "apps/mailbox/src/roles.ts": ["@rat-king/lexicon/xrpc-failure"],
+  "apps/mailbox/src/sender-fence.ts": ["@rat-king/lexicon/xrpc-failure"],
+  "apps/mailbox/src/socket.ts": ["@rat-king/lexicon/mailbox.subscribe"],
+  "apps/mailbox/src/sqlite.ts": [
+    "@rat-king/lexicon/attention.prefs",
+    "@rat-king/lexicon/attention.receipt",
+    "@rat-king/lexicon/attention.status",
+    "@rat-king/lexicon/defs",
+    "@rat-king/lexicon/mailbox.list",
+    "@rat-king/lexicon/xrpc-failure"
+  ],
+  "apps/mailbox/src/store.ts": [
+    "@rat-king/lexicon/attention.prefs",
+    "@rat-king/lexicon/attention.status",
+    "@rat-king/lexicon/defs",
+    "@rat-king/lexicon/mailbox.list",
+    "@rat-king/lexicon/runtime.lease",
+    "@rat-king/lexicon/xrpc-failure"
+  ],
+  "apps/mailbox/src/terminal.ts": [
+    "@rat-king/lexicon/defs",
+    "@rat-king/lexicon/xrpc-failure"
+  ],
+  "apps/mailbox/src/traffic-http.ts": [
+    "@rat-king/lexicon/mailbox.listTraffic",
+    "@rat-king/lexicon/xrpc-failure"
+  ],
+  "apps/mailbox/src/traffic-socket.ts": [
+    "@rat-king/lexicon/mailbox.subscribeTraffic",
+    "@rat-king/lexicon/xrpc-failure"
+  ],
+  "apps/mailbox/src/traffic-store.ts": [
+    "@rat-king/envelope/signed",
+    "@rat-king/lexicon/defs",
+    "@rat-king/lexicon/mailbox.listTraffic"
   ],
   "apps/mailbox/src/worker.ts": [
     "../../../packages/mailbox-client/src/attention.ts",
-    "../../../packages/mailbox-client/src/payload.ts"
+    "../../../packages/mailbox-client/src/payload.ts",
+    "@rat-king/envelope/failure",
+    "@rat-king/envelope/signed",
+    "@rat-king/lexicon/admin.getDirectoryDocuments",
+    "@rat-king/lexicon/admin.listDocumentBackfills",
+    "@rat-king/lexicon/admin.putDidDocument",
+    "@rat-king/lexicon/admin.seedFromMailbox",
+    "@rat-king/lexicon/attention.status",
+    "@rat-king/lexicon/defs",
+    "@rat-king/lexicon/desk.inbox",
+    "@rat-king/lexicon/desk.pending",
+    "@rat-king/lexicon/desk.replyFor",
+    "@rat-king/lexicon/identity.listNames",
+    "@rat-king/lexicon/identity.listRetired",
+    "@rat-king/lexicon/identity.listRoles",
+    "@rat-king/lexicon/identity.resolveRecipient",
+    "@rat-king/lexicon/mailbox-server",
+    "@rat-king/lexicon/mailbox.ack",
+    "@rat-king/lexicon/mailbox.deliver",
+    "@rat-king/lexicon/mailbox.getPeerDocument",
+    "@rat-king/lexicon/mailbox.getPresence",
+    "@rat-king/lexicon/mailbox.list",
+    "@rat-king/lexicon/mailbox.listTraffic",
+    "@rat-king/lexicon/mailbox.nameHealth",
+    "@rat-king/lexicon/mailbox.send",
+    "@rat-king/lexicon/mailbox.subscribe",
+    "@rat-king/lexicon/mailbox.subscribeTraffic",
+    "@rat-king/lexicon/runtime",
+    "@rat-king/lexicon/runtime.acquireLease",
+    "@rat-king/lexicon/runtime.releaseLease",
+    "@rat-king/lexicon/runtime.renewLease",
+    "@rat-king/lexicon/runtime.resolveLease",
+    "@rat-king/lexicon/transport",
+    "@rat-king/lexicon/xrpc-failure"
+  ],
+  "apps/mailbox/viewer/client.ts": [
+    "@rat-king/lexicon/mailbox.listTraffic",
+    "@rat-king/lexicon/mailbox.subscribeTraffic"
+  ],
+  "apps/mailbox/viewer/feed.ts": ["@rat-king/lexicon/mailbox.listTraffic"],
+  "apps/mailbox/viewer/main.ts": ["@rat-king/envelope/webcrypto"],
+  "apps/mailbox/viewer/view.ts": ["@rat-king/lexicon/mailbox.listTraffic"],
+  "apps/ratking-cli/bin/client-proof.ts": [
+    "@rat-king/ratking-client/clip-detail"
+  ],
+  "apps/ratking-cli/bin/ratking-t3-relay.ts": [
+    "@rat-king/ratking-client/name",
+    "@rat-king/ratking-client/t3-enrollment"
+  ],
+  "apps/ratking-cli/src/attention.ts": [
+    "@rat-king/ratking-client/attend",
+    "@rat-king/ratking-client/attention",
+    "@rat-king/ratking-client/ratking"
+  ],
+  "apps/ratking-cli/src/client-proof.ts": [
+    "@rat-king/lexicon/defs",
+    "@rat-king/ratking-client/client-proof",
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/directory",
+    "@rat-king/ratking-client/errors",
+    "@rat-king/ratking-client/identity",
+    "@rat-king/ratking-client/issuer",
+    "@rat-king/ratking-client/process",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/secrets"
+  ],
+  "apps/ratking-cli/src/desk-wake.ts": [
+    "@rat-king/ratking-client/desk-wake",
+    "@rat-king/ratking-client/name"
   ],
   "apps/ratking-cli/src/dispatch.ts": ["../../mailbox/cli/usage.ts"],
+  "apps/ratking-cli/src/entries.ts": [
+    "@rat-king/ratking-client/payload",
+    "@rat-king/ratking-client/received-mail"
+  ],
+  "apps/ratking-cli/src/envelope.ts": [
+    "@rat-king/envelope/canonical",
+    "@rat-king/envelope/failure",
+    "@rat-king/envelope/signed",
+    "@rat-king/envelope/webcrypto",
+    "@rat-king/lexicon/defs",
+    "@rat-king/ratking-client/ratking"
+  ],
+  "apps/ratking-cli/src/faults.ts": [
+    "@rat-king/ratking-client/agentgraph",
+    "@rat-king/ratking-client/cc-lint",
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/desk-encrypt",
+    "@rat-king/ratking-client/errors",
+    "@rat-king/ratking-client/prompt",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/retirement",
+    "@rat-king/ratking-client/secret-guard"
+  ],
+  "apps/ratking-cli/src/filter.ts": [
+    "@rat-king/ratking-client/attention",
+    "@rat-king/ratking-client/ratking"
+  ],
   "apps/ratking-cli/src/harness.ts": [
-    "../../../packages/pi-ratking/src/shell-identity.ts"
+    "../../../packages/pi-ratking/src/shell-identity.ts",
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/name"
   ],
   "apps/ratking-cli/src/health.ts": [
     "../../../packages/pi-ratking/src/ui/header.ts",
     "../../../packages/pi-ratking/src/ui/party.ts",
-    "../../../packages/pi-ratking/src/ui/text.ts"
+    "../../../packages/pi-ratking/src/ui/text.ts",
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/name",
+    "@rat-king/ratking-client/process",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/reader-health",
+    "@rat-king/ratking-client/secrets"
+  ],
+  "apps/ratking-cli/src/identity.ts": [
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/directory",
+    "@rat-king/ratking-client/outbox-view",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/secrets"
+  ],
+  "apps/ratking-cli/src/inbox.ts": [
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/received-mail"
   ],
   "apps/ratking-cli/src/main.ts": ["../../mailbox/cli/usage.ts"],
-  "apps/ratking-cli/src/operator-config.ts": ["../../mailbox/cli/secrets.ts"],
+  "apps/ratking-cli/src/messaging.ts": [
+    "@rat-king/ratking-client/agentgraph",
+    "@rat-king/ratking-client/compose",
+    "@rat-king/ratking-client/desk-encrypt",
+    "@rat-king/ratking-client/host-reader",
+    "@rat-king/ratking-client/outbox-view",
+    "@rat-king/ratking-client/queued",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/summary"
+  ],
+  "apps/ratking-cli/src/operator-config.ts": [
+    "../../mailbox/cli/secrets.ts",
+    "@rat-king/ratking-client/config"
+  ],
   "apps/ratking-cli/src/operator.ts": [
     "../../mailbox/cli/identity.ts",
     "../../mailbox/cli/main.ts",
     "../../mailbox/cli/retire.ts",
-    "../../mailbox/cli/secrets.ts"
+    "../../mailbox/cli/secrets.ts",
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/directory",
+    "@rat-king/ratking-client/retirement",
+    "@rat-king/ratking-client/secrets"
   ],
-  "apps/ratking-cli/src/resolve-command.ts": ["../../mailbox/cli/secrets.ts"],
+  "apps/ratking-cli/src/render.ts": [
+    "@rat-king/ratking-client/payload",
+    "@rat-king/ratking-client/queued",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/received-mail",
+    "@rat-king/ratking-client/threads"
+  ],
+  "apps/ratking-cli/src/resolve-command.ts": [
+    "../../mailbox/cli/secrets.ts",
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/directory",
+    "@rat-king/ratking-client/resolve"
+  ],
+  "apps/ratking-cli/src/resolve.ts": ["@rat-king/ratking-client/resolve"],
+  "apps/ratking-cli/src/retired-import.ts": [
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/directory"
+  ],
+  "apps/ratking-cli/src/roles.ts": ["@rat-king/ratking-client/ratking"],
   "apps/ratking-cli/src/seed-name-state.ts": [
     "../../mailbox/cli/secrets.ts",
-    "../../mailbox/src/name-state-seed.ts"
+    "../../mailbox/src/name-state-seed.ts",
+    "@rat-king/lexicon/transport"
   ],
-  "apps/ratking-cli/src/snapshot-command.ts": ["../../mailbox/cli/secrets.ts"],
+  "apps/ratking-cli/src/sent.ts": [
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/lock",
+    "@rat-king/ratking-client/log",
+    "@rat-king/ratking-client/name"
+  ],
+  "apps/ratking-cli/src/session.ts": [
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/directory",
+    "@rat-king/ratking-client/identity",
+    "@rat-king/ratking-client/issuer",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/secrets"
+  ],
+  "apps/ratking-cli/src/snapshot-command.ts": [
+    "../../mailbox/cli/secrets.ts",
+    "@rat-king/lexicon/identity.listNames",
+    "@rat-king/lexicon/identity.listRetired",
+    "@rat-king/lexicon/transport"
+  ],
+  "apps/ratking-cli/src/snapshot.ts": [
+    "@rat-king/lexicon/identity.listNames",
+    "@rat-king/lexicon/identity.listRetired"
+  ],
+  "apps/ratking-cli/src/t3-attend.ts": [
+    "@rat-king/ratking-client/agentgraph",
+    "@rat-king/ratking-client/attend",
+    "@rat-king/ratking-client/delivery",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/record-visibility"
+  ],
+  "apps/ratking-cli/src/t3-dead-letter.ts": [
+    "@rat-king/ratking-client/secret-guard"
+  ],
+  "apps/ratking-cli/src/t3-probe.ts": [
+    "@rat-king/ratking-client/name",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/t3-enrollment",
+    "@rat-king/ratking-client/t3-projection"
+  ],
+  "apps/ratking-cli/src/t3-relay.ts": [
+    "@rat-king/ratking-client/attend",
+    "@rat-king/ratking-client/errors",
+    "@rat-king/ratking-client/name",
+    "@rat-king/ratking-client/quoted-mail",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/secrets",
+    "@rat-king/ratking-client/t3-enrollment",
+    "@rat-king/ratking-client/t3-projection"
+  ],
+  "apps/ratking-cli/src/t3-view.ts": ["@rat-king/ratking-client/attend"],
+  "apps/ratking-cli/src/t3-wake.ts": [
+    "@rat-king/ratking-client/process",
+    "@rat-king/ratking-client/t3-projection"
+  ],
+  "apps/ratking-cli/src/t3.ts": [
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/name",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/t3-enrollment"
+  ],
+  "apps/ratking-mcp/bin/ratking-citizen.ts": ["@rat-king/ratking-client/name"],
+  "apps/ratking-mcp/bin/ratking-mcp-admin.ts": [
+    "@rat-king/ratking-client/name"
+  ],
+  "apps/ratking-mcp/bin/ratking-mcp.ts": ["@rat-king/ratking-client/name"],
+  "apps/ratking-mcp/src/citizen.ts": ["@rat-king/ratking-client/ratking"],
+  "apps/ratking-mcp/src/hosted/main.ts": ["@rat-king/ratking-client/secrets"],
+  "apps/ratking-mcp/src/main.ts": [
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/directory",
+    "@rat-king/ratking-client/issuer",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/secrets"
+  ],
+  "apps/ratking-mcp/src/tools.ts": [
+    "@rat-king/ratking-client/compose",
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/directory",
+    "@rat-king/ratking-client/quoted-mail",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/summary"
+  ],
+  "packages/agent-runtime/src/agent-journal.ts": ["@rat-king/lexicon/defs"],
+  "packages/agent-runtime/src/hosted.ts": ["@rat-king/envelope/webcrypto"],
+  "packages/agent-runtime/src/mailbox-loop.ts": ["@rat-king/lexicon/defs"],
+  "packages/envelope/src/ask-witness.ts": ["@rat-king/lexicon/defs"],
+  "packages/envelope/src/canonical.ts": [
+    "@rat-king/lexicon/defs",
+    "@rat-king/lexicon/runtime"
+  ],
+  "packages/envelope/src/envelope.ts": ["@rat-king/lexicon/defs"],
+  "packages/envelope/src/signed.ts": ["@rat-king/lexicon/defs"],
+  "packages/mailbox-client/src/attention.ts": [
+    "@rat-king/envelope/canonical",
+    "@rat-king/envelope/es256",
+    "@rat-king/lexicon/attention.getPreferences",
+    "@rat-king/lexicon/attention.getStatus",
+    "@rat-king/lexicon/attention.prefs",
+    "@rat-king/lexicon/attention.putPreferences",
+    "@rat-king/lexicon/attention.putStatus",
+    "@rat-king/lexicon/attention.status",
+    "@rat-king/lexicon/mailbox-client"
+  ],
+  "packages/mailbox-client/src/auth.ts": [
+    "@rat-king/envelope/es256",
+    "@rat-king/envelope/webcrypto",
+    "@rat-king/lexicon/xrpc-failure"
+  ],
+  "packages/mailbox-client/src/consume.ts": [
+    "@rat-king/lexicon/attention.receipt",
+    "@rat-king/lexicon/defs",
+    "@rat-king/lexicon/runtime.lease"
+  ],
+  "packages/mailbox-client/src/delegation.ts": [
+    "@rat-king/envelope/signed",
+    "@rat-king/lexicon/defs"
+  ],
+  "packages/mailbox-client/src/device.ts": [
+    "@rat-king/lexicon/device.pendingPush",
+    "@rat-king/lexicon/device.register",
+    "@rat-king/lexicon/transport"
+  ],
+  "packages/mailbox-client/src/error.ts": [
+    "@rat-king/lexicon/transport-failure",
+    "@rat-king/lexicon/xrpc-failure"
+  ],
+  "packages/mailbox-client/src/health.ts": [
+    "@rat-king/lexicon/mailbox.nameHealth",
+    "@rat-king/lexicon/transport"
+  ],
+  "packages/mailbox-client/src/identity.ts": [
+    "@rat-king/envelope/es256",
+    "@rat-king/envelope/webcrypto"
+  ],
+  "packages/mailbox-client/src/inbox.ts": [
+    "@rat-king/lexicon/mailbox.listPage",
+    "@rat-king/lexicon/mailbox.markRead",
+    "@rat-king/lexicon/transport"
+  ],
+  "packages/mailbox-client/src/mailbox.ts": [
+    "@rat-king/envelope/signed",
+    "@rat-king/envelope/webcrypto",
+    "@rat-king/lexicon/admin.putDidDocument",
+    "@rat-king/lexicon/defs",
+    "@rat-king/lexicon/mailbox-client",
+    "@rat-king/lexicon/mailbox.ack",
+    "@rat-king/lexicon/mailbox.deliver",
+    "@rat-king/lexicon/mailbox.list",
+    "@rat-king/lexicon/mailbox.send",
+    "@rat-king/lexicon/runtime.acquireLease",
+    "@rat-king/lexicon/runtime.lease",
+    "@rat-king/lexicon/runtime.releaseLease",
+    "@rat-king/lexicon/runtime.renewLease",
+    "@rat-king/lexicon/runtime.resolveLease",
+    "@rat-king/lexicon/transport"
+  ],
+  "packages/mailbox-client/src/owner-queue.ts": [
+    "@rat-king/envelope/webcrypto",
+    "@rat-king/lexicon/desk.defs"
+  ],
+  "packages/mailbox-client/src/prepare.ts": [
+    "@rat-king/envelope/canonical",
+    "@rat-king/lexicon/defs",
+    "@rat-king/lexicon/mailbox-client",
+    "@rat-king/lexicon/mailbox.getPeerDocument",
+    "@rat-king/lexicon/mailbox.send",
+    "@rat-king/lexicon/runtime",
+    "@rat-king/lexicon/transport"
+  ],
+  "packages/mailbox-client/src/record-visibility.ts": [
+    "@rat-king/lexicon/mailbox.getPresence",
+    "@rat-king/lexicon/transport"
+  ],
+  "packages/mailbox-client/src/replay.ts": ["@rat-king/lexicon/xrpc-failure"],
+  "packages/mailbox-client/src/retirements.ts": [
+    "@rat-king/lexicon/identity.listRetired",
+    "@rat-king/lexicon/transport"
+  ],
+  "packages/mailbox-client/src/transport.ts": [
+    "@rat-king/lexicon/runtime",
+    "@rat-king/lexicon/transport",
+    "@rat-king/lexicon/transport-failure"
+  ],
+  "packages/mailbox-client/src/turn-health.ts": [
+    "@rat-king/lexicon/mailbox.listTraffic",
+    "@rat-king/lexicon/transport"
+  ],
+  "packages/mailbox-client/src/watch.ts": [
+    "@rat-king/lexicon/mailbox.subscribe"
+  ],
+  "packages/pi-ratking/src/directory-page.ts": [
+    "@rat-king/lexicon/identity.listNames",
+    "@rat-king/ratking-client/directory-view",
+    "@rat-king/ratking-client/ratking"
+  ],
+  "packages/pi-ratking/src/extension.ts": [
+    "@rat-king/lexicon/desk.ingest",
+    "@rat-king/lexicon/transport",
+    "@rat-king/ratking-client/agentgraph",
+    "@rat-king/ratking-client/attend",
+    "@rat-king/ratking-client/attention",
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/delivery",
+    "@rat-king/ratking-client/desk-encrypt",
+    "@rat-king/ratking-client/directory",
+    "@rat-king/ratking-client/identity",
+    "@rat-king/ratking-client/issuer",
+    "@rat-king/ratking-client/log",
+    "@rat-king/ratking-client/name",
+    "@rat-king/ratking-client/outbox-view",
+    "@rat-king/ratking-client/pass-launcher",
+    "@rat-king/ratking-client/pass-registry",
+    "@rat-king/ratking-client/pass-socket",
+    "@rat-king/ratking-client/payload",
+    "@rat-king/ratking-client/queued",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/recent",
+    "@rat-king/ratking-client/record-visibility",
+    "@rat-king/ratking-client/secrets"
+  ],
+  "packages/pi-ratking/src/herdr.ts": ["@rat-king/ratking-client/process"],
+  "packages/pi-ratking/src/index.ts": [
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/directory",
+    "@rat-king/ratking-client/issuer",
+    "@rat-king/ratking-client/name",
+    "@rat-king/ratking-client/payload",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/reader-health",
+    "@rat-king/ratking-client/relay"
+  ],
+  "packages/pi-ratking/src/jev-shadow.ts": [
+    "@rat-king/lexicon/attention.prefs",
+    "@rat-king/ratking-client/payload"
+  ],
+  "packages/pi-ratking/src/message-view.ts": [
+    "@rat-king/ratking-client/agentgraph",
+    "@rat-king/ratking-client/attend",
+    "@rat-king/ratking-client/delivery",
+    "@rat-king/ratking-client/payload"
+  ],
+  "packages/pi-ratking/src/name.ts": [
+    "@rat-king/ratking-client/fork",
+    "@rat-king/ratking-client/identity",
+    "@rat-king/ratking-client/name",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/reader-health"
+  ],
+  "packages/pi-ratking/src/notice-view.ts": [
+    "@rat-king/ratking-client/delivery"
+  ],
+  "packages/pi-ratking/src/pending.ts": [
+    "@rat-king/ratking-client/attend",
+    "@rat-king/ratking-client/delivery",
+    "@rat-king/ratking-client/digest"
+  ],
+  "packages/pi-ratking/src/pi-settings.ts": [
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/systemd-credentials"
+  ],
+  "packages/pi-ratking/src/retire.ts": [
+    "@rat-king/ratking-client/name",
+    "@rat-king/ratking-client/ratking"
+  ],
+  "packages/pi-ratking/src/t3-enrollment.ts": [
+    "@rat-king/ratking-client/t3-enrollment"
+  ],
+  "packages/pi-ratking/src/tool-view.ts": ["@rat-king/ratking-client/delivery"],
+  "packages/pi-ratking/src/tool.ts": [
+    "@rat-king/lexicon/attention.prefs",
+    "@rat-king/ratking-client/agentgraph",
+    "@rat-king/ratking-client/asks",
+    "@rat-king/ratking-client/attend",
+    "@rat-king/ratking-client/attention",
+    "@rat-king/ratking-client/cc-lint",
+    "@rat-king/ratking-client/compose",
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/delivery",
+    "@rat-king/ratking-client/desk-encrypt",
+    "@rat-king/ratking-client/directory-view",
+    "@rat-king/ratking-client/errors",
+    "@rat-king/ratking-client/issuer",
+    "@rat-king/ratking-client/outbox-view",
+    "@rat-king/ratking-client/payload",
+    "@rat-king/ratking-client/prompt",
+    "@rat-king/ratking-client/queued",
+    "@rat-king/ratking-client/ratking",
+    "@rat-king/ratking-client/secret-guard",
+    "@rat-king/ratking-client/summary",
+    "@rat-king/ratking-client/thread-routing"
+  ],
+  "packages/pi-ratking/src/turn-record.ts": [
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/identity",
+    "@rat-king/ratking-client/payload",
+    "@rat-king/ratking-client/ratking"
+  ],
+  "packages/pi-ratking/src/ui/mail-party.ts": [
+    "@rat-king/ratking-client/attend"
+  ],
   "packages/pi-ratking/src/wake-record.ts": [
     "../../ratking-client/src/attend.ts",
     "../../ratking-client/src/payload.ts",
-    "../../ratking-client/src/record-visibility.ts"
+    "../../ratking-client/src/record-visibility.ts",
+    "@rat-king/lexicon/agentgraph.wake",
+    "@rat-king/lexicon/attention.prefs",
+    "@rat-king/lexicon/attention.status"
+  ],
+  "packages/pi-t3-door/scripts/phone-preview-ask.ts": [
+    "@rat-king/envelope/canonical",
+    "@rat-king/lexicon/transport",
+    "@rat-king/ratking-client/config",
+    "@rat-king/ratking-client/desk-signer-client",
+    "@rat-king/ratking-client/directory",
+    "@rat-king/ratking-client/identity",
+    "@rat-king/ratking-client/name",
+    "@rat-king/ratking-client/secrets"
+  ],
+  "packages/pi-t3-door/src/admission-client.ts": [
+    "@rat-king/envelope/canonical",
+    "@rat-king/lexicon/defs",
+    "@rat-king/lexicon/mailbox.getAdmission",
+    "@rat-king/lexicon/transport"
+  ],
+  "packages/pi-t3-door/src/approval-mail.ts": [
+    "@rat-king/envelope/ask-witness",
+    "@rat-king/envelope/canonical",
+    "@rat-king/envelope/es256",
+    "@rat-king/lexicon/defs",
+    "@rat-king/lexicon/mailbox.getPeerDocument",
+    "@rat-king/lexicon/mailbox.send",
+    "@rat-king/lexicon/runtime.resolveLease",
+    "@rat-king/lexicon/transport"
+  ],
+  "packages/pi-t3-door/src/approval.ts": [
+    "@rat-king/envelope/canonical",
+    "@rat-king/lexicon/defs"
+  ],
+  "packages/pi-t3-door/src/countersign.ts": [
+    "@rat-king/envelope/ask-witness",
+    "@rat-king/lexicon/defs"
+  ],
+  "packages/pi-t3-door/src/pending-ask.ts": [
+    "@rat-king/envelope/ask-witness",
+    "@rat-king/lexicon/defs"
+  ],
+  "packages/ratking-client/src/agentgraph.ts": [
+    "@rat-king/lexicon/agentgraph.checkin",
+    "@rat-king/lexicon/agentgraph.friction",
+    "@rat-king/lexicon/agentgraph.outcome",
+    "@rat-king/lexicon/agentgraph.plan",
+    "@rat-king/lexicon/agentgraph.wake",
+    "@rat-king/lexicon/desk.answer",
+    "@rat-king/lexicon/desk.item",
+    "@rat-king/lexicon/desk.update",
+    "@rat-king/lexicon/rulegarden.event",
+    "@rat-king/lexicon/rulegarden.finding"
   ],
   "packages/ratking-client/src/attend.ts": [
-    "../../mailbox-client/src/payload.ts"
+    "@rat-king/lexicon/attention.prefs",
+    "@rat-king/lexicon/attention.status"
   ],
   "packages/ratking-client/src/attention.ts": [
     "../../mailbox-client/src/attention.ts",
-    "../../mailbox-client/src/error.ts"
+    "../../mailbox-client/src/error.ts",
+    "@rat-king/lexicon/attention.prefs",
+    "@rat-king/lexicon/attention.status"
   ],
-  "packages/ratking-client/src/delivery.ts": [
-    "../../mailbox-client/src/payload.ts"
+  "packages/ratking-client/src/delegation.ts": [
+    "@rat-king/lexicon/attention.status"
   ],
-  "packages/ratking-client/src/desk-wake.ts": [
-    "../../mailbox-client/src/payload.ts"
+  "packages/ratking-client/src/desk-signer-wire.ts": ["@rat-king/lexicon/defs"],
+  "packages/ratking-client/src/identity.ts": ["@rat-king/envelope/webcrypto"],
+  "packages/ratking-client/src/issuer.ts": [
+    "@rat-king/lexicon/identity.listNames",
+    "@rat-king/lexicon/identity.register",
+    "@rat-king/lexicon/runtime",
+    "@rat-king/lexicon/transport"
   ],
-  "packages/ratking-client/src/name.ts": [
-    "../../mailbox-client/src/payload.ts"
+  "packages/ratking-client/src/outbox.ts": ["@rat-king/lexicon/defs"],
+  "packages/ratking-client/src/pass-launcher.ts": [
+    "@rat-king/envelope/canonical"
   ],
-  "packages/ratking-client/src/payload.ts": [
-    "../../mailbox-client/src/payload.ts"
-  ],
+  "packages/ratking-client/src/payload.ts": ["@rat-king/lexicon/defs"],
+  "packages/ratking-client/src/quarantine.ts": ["@rat-king/lexicon/defs"],
   "packages/ratking-client/src/ratking.ts": [
-    "../../mailbox-client/src/retry-metrics.ts"
+    "../../mailbox-client/src/retry-metrics.ts",
+    "@rat-king/lexicon/agentgraph.wake",
+    "@rat-king/lexicon/attention.prefs",
+    "@rat-king/lexicon/attention.status",
+    "@rat-king/lexicon/defs",
+    "@rat-king/lexicon/identity.listNames",
+    "@rat-king/lexicon/identity.retireName",
+    "@rat-king/lexicon/mailbox.listPage",
+    "@rat-king/lexicon/runtime",
+    "@rat-king/lexicon/runtime.lease",
+    "@rat-king/lexicon/transport"
   ],
-  "packages/ratking-client/src/received-mail.ts": [
-    "../../mailbox-client/src/payload.ts"
+  "packages/ratking-client/src/record-visibility.ts": [
+    "@rat-king/lexicon/attention.prefs"
+  ],
+  "packages/ratking-client/src/retirement.ts": [
+    "@rat-king/lexicon/identity.retireName",
+    "@rat-king/lexicon/runtime.resolveLease",
+    "@rat-king/lexicon/transport"
   ],
   "packages/ratking-client/src/retry-counters.ts": [
     "../../mailbox-client/src/retry-metrics.ts"
   ],
-  "packages/ratking-client/src/thread-routing.ts": [
-    "../../mailbox-client/src/payload.ts"
+  "packages/ratking-client/src/roles.ts": [
+    "@rat-king/lexicon/identity.listRoles",
+    "@rat-king/lexicon/identity.resolveRecipient",
+    "@rat-king/lexicon/identity.setRole",
+    "@rat-king/lexicon/transport"
   ],
-  "packages/ratking-client/src/threads.ts": [
-    "../../mailbox-client/src/payload.ts"
-  ],
+  "packages/remembers-host/src/mailbox.ts": ["@rat-king/lexicon/defs"],
   "stacks/billing/cli.ts": ["../../packages/alchemy-nest/src/files.ts"],
   "stacks/billing/hook-ids.ts": [
     "../../apps/billing-ingress/hook-contracts.ts"
@@ -132,7 +894,9 @@
     "../../packages/alchemy-nest/src/object-store.ts",
     "../../packages/alchemy-nest/src/operator-build.ts",
     "../../packages/alchemy-nest/src/providers.ts",
-    "../../packages/alchemy-nest/src/store-credentials.ts"
+    "../../packages/alchemy-nest/src/store-credentials.ts",
+    "../nest/backup-units.ts",
+    "../nest/celld-build.ts"
   ],
   "stacks/cf/cli.ts": ["../../packages/alchemy-nest/src/files.ts"],
   "stacks/cf/inputs.ts": ["../../packages/alchemy-nest/src/files.ts"],

@@ -1,5 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- This Oxlint plugin runs as Node tooling and reads repository files directly.
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { isBuiltin } from "node:module";
 import path from "node:path";
 
@@ -11,6 +11,7 @@ import type {
   Scope,
   Variable,
 } from "@oxlint/plugins";
+import { isObject, isString } from "effect/Predicate";
 
 import crossings from "./private-imports.json" with { type: "json" };
 
@@ -98,6 +99,53 @@ const isProduction = (filename: string) =>
 const existingImports = new Map<string, readonly string[]>(
   Object.entries(crossings)
 );
+
+for (const filename of existingImports.keys()) {
+  if (
+    statSync(path.join(repoRoot, filename), {
+      throwIfNoEntry: false,
+    })?.isFile() !== true
+  ) {
+    throw new Error(
+      `Remove missing importer ${filename} from scripts/private-imports.json`
+    );
+  }
+}
+
+const publicPaths = new Set(
+  ["packages", "apps"].flatMap((group) =>
+    readdirSync(path.join(repoRoot, group)).flatMap((name) => {
+      const file = path.join(repoRoot, group, name, "package.json");
+
+      if (!existsSync(file)) {
+        return [];
+      }
+
+      const manifest: unknown = JSON.parse(readFileSync(file, "utf-8"));
+
+      if (
+        !isObject(manifest) ||
+        !isString(manifest.name) ||
+        !isObject(manifest.exports)
+      ) {
+        return [];
+      }
+
+      const { name: scope } = manifest;
+
+      return Object.entries(manifest.exports).flatMap(([key, target]) =>
+        key.startsWith("./") && !key.includes("*") && target !== null
+          ? [scope + key.slice(1)]
+          : []
+      );
+    })
+  )
+);
+
+const isPublicImport = (specifier: string) =>
+  /^@rat-?king\/[^/]+$/u.test(specifier) ||
+  (!/\/(?:src|adapters|tests?|__tests__)(?:\/|$)/u.test(specifier) &&
+    publicPaths.has(specifier));
 
 const isFeature = (filename: string) =>
   /^apps\/[^/]+\/src\/(?:dev\/)?features\/.+/u.test(filename);
@@ -222,9 +270,11 @@ const importModule = (
   }
 
   if (
-    (isPackage(target) || isWithin(target, "apps")) &&
+    (isPackage(target) ||
+      isWithin(target, "apps") ||
+      (isStack(filename) && isStack(target))) &&
     owner(filename) !== owner(target) &&
-    (!specifier.startsWith("@") || /\/(?:src|adapters)\//u.test(specifier))
+    !isPublicImport(specifier)
   ) {
     if (existingImports.get(filename)?.includes(specifier) === true) {
       remaining.delete(specifier);
@@ -975,9 +1025,8 @@ const noCoreAdapters = defineRule({
           isWithin(target, "packages/envelope"));
 
       const domainLibrary =
-        /^(?:effect|xstate|@xstate\/effect|@alchemy\.run\/domain)(?:\/|$)/u.test(
-          specifier
-        );
+        specifier === "@alchemy.run/domain" ||
+        /^(?:effect|xstate|@xstate\/effect)(?:\/|$)/u.test(specifier);
 
       const httpModule = /^effect\/unstable\/http(?:[^/]*)(?:\/|$)/u.test(
         specifier
