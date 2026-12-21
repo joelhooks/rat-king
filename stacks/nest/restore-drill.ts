@@ -15,6 +15,12 @@ import {
 import { loadStageConfig } from "./stage-config.ts";
 import type { StageConfigValue } from "./stage-config.ts";
 
+export const namedDrill = (action: string, flags: readonly string[]) =>
+  action === "restore-drill" &&
+  flags.length === 2 &&
+  flags[0] === "--archive" &&
+  /^\d{8}T\d{6}\.\d{6}Z-[a-f0-9]{32}$/u.test(flags[1] ?? "");
+
 const Text = Schema.NonEmptyString;
 
 const Count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
@@ -112,7 +118,8 @@ const logDrillSummary = (output: string) => {
 export const restoreDrill = Effect.fn("MailboxRestore.drill")(
   function* restoreDrill(
     config: StageConfigValue,
-    mode: "manual" | "weekly" = "manual"
+    mode: "manual" | "weekly" = "manual",
+    archiveId?: string
   ) {
     if (
       config.runtime.RAT_KING_STAGE !== "fleet" ||
@@ -144,6 +151,7 @@ export const restoreDrill = Effect.fn("MailboxRestore.drill")(
 
     const workerSettings = {
       ...settings,
+      archiveId: mode === "manual" ? archiveId : undefined,
       backupRoot: config.runtime.RAT_KING_BACKUP_ROOT,
       inventory: config.runtime.RATS_NEST_INSTANCE,
     };
