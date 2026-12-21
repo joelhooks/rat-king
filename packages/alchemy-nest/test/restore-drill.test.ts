@@ -60,6 +60,11 @@ with tempfile.TemporaryDirectory() as tmp:
     (share/('20260103T000000.000000Z-' + 'c'*32)).symlink_to(share/names[-1], target_is_directory=True)
     assert m['select_archive'](share).name == names[-1]
     (share/names[-1]/'mailbox.tar.gz').unlink()
+    assert m['select_archive'](share, names[0]).name == names[0]
+    for invalid in [names[1], '../'+names[0], '', '20260103T000000.000000Z-' + 'c'*32, '20260104T000000.000000Z-' + 'd'*32]:
+        try: m['select_archive'](share, invalid)
+        except RuntimeError: pass
+        else: raise AssertionError('Unsafe or incomplete archive accepted')
     try: m['select_archive'](share)
     except RuntimeError: pass
     else: raise AssertionError('A newer published but incomplete archive was silently skipped')

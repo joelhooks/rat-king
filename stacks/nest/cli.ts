@@ -41,7 +41,7 @@ import { HealthOutputJson, summarize } from "./health.ts";
 import { maintenanceCommand } from "./maintenance-command.ts";
 import { mintHost } from "./mint-host.ts";
 import { opsDigest, opsHealth, opsMailboxHealth } from "./ops-read.ts";
-import { scheduledRestoreDrill } from "./restore-drill.ts";
+import { namedDrill, scheduledRestoreDrill } from "./restore-drill.ts";
 import { restoreDrill } from "./restore.ts";
 import { sealCommand, sealedSendCommand } from "./seal.ts";
 import { sendCommand } from "./send.ts";
@@ -78,6 +78,7 @@ const checkFlags = Effect.fn("Nest.checkFlags")(function* checkFlags(
 
   if (
     flags.length === 0 ||
+    namedDrill(action, flags) ||
     action === "ship-prepared" ||
     action === "provision" ||
     action === "mailbox" ||
@@ -224,7 +225,7 @@ const program = Effect.gen(function* launcher() {
       )
     ),
     Match.when("mint-host", () => mintHost(config)),
-    Match.when("restore-drill", () => restoreDrill(config)),
+    Match.when("restore-drill", () => restoreDrill(config, "manual", flags[1])),
     Match.when(Match.is("provision", "mailbox"), () =>
       Effect.gen(function* mailboxCommand() {
         const mailbox = yield* Effect.tryPromise({

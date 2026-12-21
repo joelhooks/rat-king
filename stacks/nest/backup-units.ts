@@ -1,7 +1,7 @@
 import type { UnitProps } from "../../packages/alchemy-nest/src/systemd.ts";
 import { backupRecoveryScript } from "./backup-recovery.ts";
 
-const quote = (value: string): string =>
+export const quote = (value: string): string =>
   `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("%", "%%").replaceAll("$", "$$")}"`;
 
 export const backupLockPath = (home: string) =>
