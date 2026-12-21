@@ -289,7 +289,13 @@ it.effect.each([
       try {
         db.exec(`INSERT INTO orchestration_v2_projection_provider_threads VALUES ('thread-1', '{"pendingBackgroundTasks":[{}]}');
       INSERT INTO orchestration_v2_projection_subagents VALUES ('thread-1','run-1','interrupted','disposed','app_owned')`);
+        db.exec(
+          `UPDATE orchestration_v2_projection_runs SET payload_json = '{"startedAt":"2026-01-01T00:00:00.000Z"}'`
+        );
         const adapter = t3("fake-t3", base);
+        expect(yield* adapter.runningSince("thread-1")).toBe(
+          state === "running" ? Date.UTC(2026, 0, 1) : null
+        );
 
         const gate = {
           hold: () => Effect.void,

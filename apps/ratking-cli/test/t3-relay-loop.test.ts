@@ -266,6 +266,12 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
             Option.liftPredicate(projected, () => state.status !== "missing")
           );
         }),
+      runningSince: () =>
+        Clock.currentTimeMillis.pipe(
+          Effect.map((now) =>
+            state.status === "running" ? now - 3 * 3_600_000 : null
+          )
+        ),
       send: (_thread, text) =>
         Effect.gen(function* send() {
           const now = yield* Clock.currentTimeMillis;
@@ -561,6 +567,7 @@ it.effect.each(["vip", "sender"])(
       const { actual, add, loop, state } = yield* modelRig();
       state.wake = "on";
       state.urgentSenders = ["vip"];
+      state.status = "running";
       yield* Effect.forkScoped(loop);
       yield* tick;
       yield* add(1, from);
@@ -568,7 +575,9 @@ it.effect.each(["vip", "sender"])(
       expect(actual.routed).toEqual([]);
       yield* TestClock.adjust(1);
       expect(actual.routed[0]?.desk).toBe(record.desk);
-      expect(actual.routed[0]?.summary).toContain("still held");
+      expect(actual.routed[0]?.summary).toContain(
+        "the turn has been running 3 h; long watchers should be durable watches"
+      );
       yield* tick;
       expect(actual.routed).toHaveLength(1);
       expect(actual.acked).toEqual([]);

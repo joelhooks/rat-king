@@ -160,6 +160,24 @@ export const t3 = (binary: string, base: string) => {
       Effect.mapError(({ reason }) => new RelayFault({ reason }))
     );
 
+  const runningSince = (thread: string) =>
+    local("Could not read T3 turn start", () => {
+      const db = new DatabaseSync(file, { readOnly: true });
+
+      try {
+        const row = db
+          .prepare(`SELECT unixepoch(json_extract(payload_json, '$.startedAt'), 'subsec') * 1000 AS started
+          FROM orchestration_v2_projection_runs
+          WHERE thread_id = ? AND status = 'running' AND completed_at IS NULL
+          ORDER BY ordinal DESC LIMIT 1`)
+          .get(thread);
+
+        return Schema.is(Schema.Finite)(row?.started) ? row.started : null;
+      } finally {
+        db.close();
+      }
+    }).pipe(Effect.orElseSucceed(() => null));
+
   const acceptedRun = (thread: string, marker: string) =>
     local("Could not reconcile T3 delivery against projection", () => {
       const db = new DatabaseSync(file, { readOnly: true });
@@ -370,5 +388,5 @@ export const t3 = (binary: string, base: string) => {
     return receipt;
   });
 
-  return { acceptedRun, check, projection, send };
+  return { acceptedRun, check, projection, runningSince, send };
 };

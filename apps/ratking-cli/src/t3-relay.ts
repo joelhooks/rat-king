@@ -176,7 +176,7 @@ interface HeldMail {
 interface SeatOptions {
   readonly adapter: Pick<
     ReturnType<typeof t3>,
-    "acceptedRun" | "check" | "projection" | "send"
+    "acceptedRun" | "check" | "projection" | "runningSince" | "send"
   >;
   readonly follow: (
     deliver: HeldDelivery,
@@ -201,12 +201,13 @@ const alarmOnce = (
 ) =>
   Effect.fn("T3Relay.alarmOnce")(function* notifyOnce(
     key: string,
-    summary: string
+    detail: string | Effect.Effect<string>
   ) {
     if (yield* receipts.notice(name, key)) {
       return true;
     }
 
+    const summary = Effect.isEffect(detail) ? yield* detail : detail;
     yield* Effect.logWarning(summary, { name });
 
     if (!(yield* alarmDesk(summary))) {
@@ -600,6 +601,23 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     return { batch, heldCount };
   });
 
+  const overdueCause = Effect.fn("T3Relay.overdueCause")(function* overdueCause(
+    now: number
+  ) {
+    const started = yield* adapter.runningSince(thread);
+
+    if (started === null || started > now) {
+      return lastHold ?? "awaiting delivery";
+    }
+
+    const minutes = Math.floor((now - started) / 60_000);
+
+    const duration =
+      minutes >= 60 ? `${Math.floor(minutes / 60)} h` : `${minutes} min`;
+
+    return `the turn has been running ${duration}; long watchers should be durable watches`;
+  });
+
   const processHeld = Effect.fn("T3Relay.processHeld")(function* processHeld(
     config: typeof RelayConfig.Type,
     noticeDesk: string | undefined
@@ -649,7 +667,12 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     if (overdue !== undefined) {
       yield* alarm(
         `overdue:${overdue.item.mail.received.id}`,
-        `T3 relay ${overdue.judged.urgent ? "urgent" : "ordinary"} mail still held beyond deadline: ${lastHold ?? "awaiting delivery"}`
+        overdueCause(now).pipe(
+          Effect.map(
+            (cause) =>
+              `T3 relay ${overdue.judged.urgent ? "urgent" : "ordinary"} mail still held beyond deadline: ${cause}`
+          )
+        )
       );
     }
 
