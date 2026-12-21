@@ -1,4 +1,4 @@
-import json,os,pathlib,subprocess,sys,tempfile
+import hashlib,json,os,pathlib,subprocess,sys,tempfile
 from unittest.mock import patch
 from pathlib import Path
 
@@ -71,7 +71,7 @@ with tempfile.TemporaryDirectory() as temp:
     invoke('apply',True)
     assert not calls and all((units/name).read_text()==value for name,value in original.items())
     unknown.unlink()
-    (group/'memory.stat').write_text('anon 9900000000\n')
+    (group/'memory.stat').write_text('anon 11600000000\n')
     invoke('apply',True)
     assert not calls
     (group/'memory.stat').write_text('anon 2100000000\nfile 11400000000\n')
@@ -96,6 +96,8 @@ with tempfile.TemporaryDirectory() as temp:
     result=invoke('apply')
     assert result['state']=='applied' and result['resumed']
     assert result['celldAfter']==result['celldBefore']
+    assert result['units'][group.name]['high']==str(12*gib)
+    assert result['units'][group.name]['maximum']==str(14*gib)
     assert invoke('apply')['state']=='verified'
     original_read=Path.read_text
     def read(path):
@@ -111,3 +113,29 @@ with tempfile.TemporaryDirectory() as temp:
     for name in original:
         body=(units/name).read_text()
         assert body==preview['fragments'][name] and 'CPUQuota=500%' in body
+    preserved={p:p.read_bytes() for p in controls.rglob('*.before-memory')}
+    fragment=units/group.name
+    target=fragment.read_text()
+    previous=target.replace('MemoryHigh=12G','MemoryHigh=10G').replace('MemoryMax=14G','MemoryMax=12G')
+    fragment.write_text(previous)
+    result['units'][group.name].update(high=str(10*gib),maximum=str(12*gib),after=hashlib.sha256(previous.encode()).hexdigest())
+    for prior in result['units'].values():
+        prior['invocation']='b'*32
+    (home/'rat-king-memory-transition.json').write_text(json.dumps(result))
+    for key in ['MemoryHigh','MemoryMax']:
+        control=controls/(group.name+'.d')/('50-'+key+'.conf')
+        control.write_bytes(preserved[Path(str(control)+'.before-memory')])
+        if key=='MemoryHigh':
+            invoke('apply',True)
+    fragment.write_text(previous+'Extra=1\n')
+    assert 'drift' in invoke('apply',True)['reason']
+    fragment.write_text(previous)
+    assert invoke('preview')['fragments'][group.name]==target and fragment.read_text()==previous
+    stale.update({name:run(['systemctl','--user','show',name]) for name in original})
+    with patch.object(Path,'unlink',interrupt):
+        assert invoke('apply',True)['state']=='partial'
+    assert invoke('apply')['resumed'] and fragment.read_text()==target
+    assert invoke('apply')['state']=='verified'
+    assert calls==['daemon-reload']*2
+    assert len(list(controls.rglob('*.before-weed-headroom')))==2
+    assert all(p.read_bytes()==data for p,data in preserved.items())

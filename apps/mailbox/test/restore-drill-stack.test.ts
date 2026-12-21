@@ -209,8 +209,8 @@ it.effect(
       expect(
         renderUnit(yield* Schema.decodeUnknownEffect(UnitSchema)(celld))
       ).toContain("MemoryHigh=16G\nMemoryMax=18G\n");
-      expect(weed).toContain("MemoryHigh=10G\n");
-      expect(weed).toContain("MemoryMax=12G\n");
+      expect(weed).toContain("MemoryHigh=12G\n");
+      expect(weed).toContain("MemoryMax=14G\n");
       expect(backup).toContain("MemoryMax=4G\n");
       expect(slice).toContain("MemoryMax=28G\n");
 
