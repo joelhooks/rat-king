@@ -61,11 +61,13 @@ export const restoreLexicon = async ({
   did,
   nsid,
   snapshot,
+  verifyRecords,
 }: {
   readonly cid: string;
   readonly did: string;
   readonly nsid: string;
   readonly snapshot: string;
+  readonly verifyRecords?: (origin: string) => Promise<void>;
 }) => {
   await withRestored(snapshot, async (origin, version) => {
     const restored = await getLexicon(origin, did, nsid);
@@ -76,6 +78,7 @@ export const restoreLexicon = async ({
       );
     }
 
+    await verifyRecords?.(origin);
     console.log(
       `PDS_RESTORE_OK version=${version} did=${did} nsid=${nsid} cid=${cid}`
     );
