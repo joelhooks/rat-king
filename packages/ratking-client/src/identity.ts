@@ -233,11 +233,11 @@ export const claimName = Effect.fn("RatKing.claimName")(function* claimName(
   );
 });
 
-export const ensureIdentity = Effect.fn("RatKing.ensureIdentity")(
-  function* ensureIdentity(
+const resolveLocalIdentity = Effect.fn("RatKing.ensureIdentity")(
+  function* resolveLocalIdentity(
     name: string,
-    parent?: typeof ForkParent.Type,
-    requireExisting?: boolean
+    parent: typeof ForkParent.Type | undefined,
+    mode: "provision" | "successor" | "attach"
   ) {
     const settings = yield* Settings;
     const selection = yield* signerSelection(name);
@@ -260,9 +260,13 @@ export const ensureIdentity = Effect.fn("RatKing.ensureIdentity")(
         entries[canonical]?.did ??
         didFor(settings.didTemplate, settings.reserved, canonical);
 
-      return yield* bindDeskSigner(selection.fd.value, canonical, did).pipe(
-        Effect.mapError((error) => fail(error.reason))
-      );
+      const identity = yield* bindDeskSigner(
+        selection.fd.value,
+        canonical,
+        did
+      ).pipe(Effect.mapError((error) => fail(error.reason)));
+
+      return { identity, secret: "inherited desk signer grant" };
     }
 
     const store = yield* SecretStore;
@@ -313,12 +317,18 @@ export const ensureIdentity = Effect.fn("RatKing.ensureIdentity")(
             yield* issuer.ensure(name, publicDocument(identity), parent);
           }
 
-          return identity;
+          return { identity, secret };
+        }
+
+        if (mode === "attach") {
+          return yield* fail(
+            `This machine holds no key for ${name} (secret ${secret})`
+          );
         }
 
         const known = boundDid !== undefined;
 
-        if (requireExisting === true && known) {
+        if (mode === "successor" && known) {
           return yield* fail(
             "Successor identity is unavailable; no key was minted"
           );
@@ -345,7 +355,7 @@ export const ensureIdentity = Effect.fn("RatKing.ensureIdentity")(
         yield* store.add(secret, Redacted.make(JSON.stringify(identity)));
         yield* issuer.ensure(name, publicDocument(identity), parent);
 
-        return identity;
+        return { identity, secret };
       })
     ).pipe(
       Effect.mapError((error) =>
@@ -354,3 +364,17 @@ export const ensureIdentity = Effect.fn("RatKing.ensureIdentity")(
     );
   }
 );
+
+export const ensureIdentity = (
+  name: string,
+  parent?: typeof ForkParent.Type,
+  requireExisting?: boolean
+) =>
+  resolveLocalIdentity(
+    name,
+    parent,
+    requireExisting === true ? "successor" : "provision"
+  ).pipe(Effect.map(({ identity }) => identity));
+
+export const attachIdentity = (name: string) =>
+  resolveLocalIdentity(name, undefined, "attach");
