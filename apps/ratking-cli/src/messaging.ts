@@ -37,7 +37,7 @@ import { Argument, Command, Flag } from "effect/cli";
 
 import { threadOf } from "./entries.ts";
 import { Usage } from "./faults.ts";
-import { locate } from "./inbox.ts";
+import { locateReply } from "./inbox.ts";
 import { refuse, withField } from "./output.ts";
 import type { Report } from "./output.ts";
 import {
@@ -491,7 +491,7 @@ export const replyCommand = Command.make(
 
           const message = withSummaryLead(clamp?.full, text) ?? "";
 
-          const { entry } = yield* locate(args.id);
+          const entry = yield* locateReply(args.id);
           const parent = entry.received.id;
 
           const delivered = yield* ratking.reply(parent, message, {

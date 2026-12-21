@@ -5,7 +5,7 @@ import { AgentName } from "@rat-king/ratking-client/name";
 import { ReaderState } from "@rat-king/ratking-client/ratking";
 import type { LeaseHolder } from "@rat-king/ratking-client/ratking";
 import { heldReason as readerHeld } from "@rat-king/ratking-client/reader-health";
-import { Option, Schema } from "effect";
+import { Option, Predicate, Schema } from "effect";
 
 export const NAME_ENTRY = "ratking.name";
 
@@ -82,17 +82,26 @@ export interface ChooseInput {
   readonly succeeds?: string | undefined;
 }
 
+const decodeName = Schema.decodeUnknownOption(
+  Schema.Struct({
+    customType: Schema.Literal(NAME_ENTRY),
+    data: NameEntry,
+    type: Schema.Literal("custom"),
+  })
+);
+
 export const parseNameEntries = (
   entries: readonly unknown[]
 ): readonly NameEntryValue[] =>
   entries.flatMap((entry) => {
-    const custom = Schema.decodeUnknownOption(
-      Schema.Struct({
-        customType: Schema.Literal(NAME_ENTRY),
-        data: NameEntry,
-        type: Schema.Literal("custom"),
-      })
-    )(entry);
+    if (
+      !Predicate.hasProperty(entry, "customType") ||
+      entry.customType !== NAME_ENTRY
+    ) {
+      return [];
+    }
+
+    const custom = decodeName(entry);
 
     return Option.isSome(custom) ? [custom.value.data] : [];
   });
