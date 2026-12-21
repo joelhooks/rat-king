@@ -18,33 +18,38 @@ it.effect.prop(
   [
     StageConfig,
     LaunchdAlarmSettings,
-    Schema.Array(Schema.Boolean).check(Schema.isMaxLength(20)),
+    Schema.Array(
+      Schema.Literals([
+        "ok",
+        "Alarm notifications unavailable",
+        "Alarm step facts.collect failed (FleetError)",
+      ])
+    ).check(Schema.isMaxLength(20)),
   ],
   ([base, alarm, outcomes]) =>
     Effect.gen(function* proof() {
       const commands: EffectCommand<
         { failures: number },
         { heartbeat: typeof AlarmHeartbeat.Type | null }
-      >[] = [
-        ...outcomes,
-        true,
-        false,
-        false,
-        false,
-        false,
-        false,
-        true,
-        false,
-      ].map((ok) => ({
+      >[] = (
+        [
+          ...outcomes,
+          "Alarm notifications unavailable",
+          ...Array.from(
+            { length: 5 },
+            () => "Alarm step facts.collect failed (FleetError)" as const
+          ),
+          "ok",
+        ] as const
+      ).map((outcome) => ({
         check: () => true,
         run: (model, real) =>
           Effect.gen(function* cycle() {
-            model.failures = ok ? 0 : model.failures + 1;
-            real.heartbeat = nextAlarmHeartbeat(
-              real.heartbeat,
-              0,
-              ok ? "ok" : "Alarm step notifications.send failed (FleetError)"
-            );
+            model.failures =
+              outcome === "Alarm step facts.collect failed (FleetError)"
+                ? model.failures + 1
+                : 0;
+            real.heartbeat = nextAlarmHeartbeat(real.heartbeat, 0, outcome);
             expect(
               yield* checkAlarmWorkerHealth(real.heartbeat).pipe(
                 Effect.isFailure
@@ -52,7 +57,7 @@ it.effect.prop(
             ).toBe(model.failures >= 5);
             expect(real.heartbeat.consecutiveFailures).toBe(model.failures);
           }),
-        toString: () => (ok ? "successful cycle" : "failed send cycle"),
+        toString: () => outcome,
       }));
 
       yield* runModel(
