@@ -3,7 +3,7 @@ import { Effect, flow } from "effect";
 import type { Bindings } from "../../src/bindings.ts";
 import { Mailbox as ColdMailbox } from "../../src/replica-mailbox.ts";
 import { tables } from "../../src/replica.ts";
-import { exercise } from "./replica-classes.ts";
+import { verifyAlarm, exercise } from "./replica-classes.ts";
 
 export class Mailbox extends ColdMailbox {
   constructor(ctx: DurableObjectState, env: Bindings) {
@@ -53,6 +53,7 @@ export class Mailbox extends ColdMailbox {
       ...env,
       REPLICA: { get: flow(get, Effect.succeed, Effect.runPromise) },
     });
+    verifyAlarm(ctx, this.alarm);
   }
 
   exercise(marker: string) {

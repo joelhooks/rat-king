@@ -1,6 +1,37 @@
+import { Effect, Clock, flow } from "effect";
+
 import { restore } from "../../src/replica-restore.ts";
 import { tables } from "../../src/replica.ts";
 import type { Cell } from "../../src/replica.ts";
+
+export const verifyAlarm = (
+  ctx: DurableObjectState,
+  alarm: () => Promise<void>
+) => {
+  void ctx.blockConcurrencyWhile(
+    flow(
+      () =>
+        Effect.gen(function* checkAlarm() {
+          const when = (yield* Clock.currentTimeMillis) + 60_000;
+          yield* Effect.promise(
+            ctx.storage.setAlarm.bind(ctx.storage, when, {})
+          );
+          yield* Effect.promise(alarm);
+
+          const next = yield* Effect.promise(
+            ctx.storage.getAlarm.bind(ctx.storage, {})
+          );
+
+          if (next !== null) {
+            return yield* Effect.fail("Standby retained an alarm");
+          }
+
+          return yield* Effect.void;
+        }),
+      Effect.runPromise
+    )
+  );
+};
 
 export const exercise = (
   ctx: DurableObjectState,

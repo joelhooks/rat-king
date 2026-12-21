@@ -1,4 +1,4 @@
-import { Mailbox as ColdMailbox } from "./replica-mailbox.ts";
+import { Mailbox as ColdMailbox } from "./cold-mailbox.ts";
 import { diverge } from "./replica-restore.ts";
 
 export { default } from "./hosted-worker.ts";
