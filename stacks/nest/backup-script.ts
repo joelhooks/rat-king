@@ -702,6 +702,9 @@ if operation in streams and sys.argv[-1] == '--guard-publish':
     except OSError:
         print('BACKUP_PUBLISH_OOM_BIAS_UNAVAILABLE', file=sys.stderr, flush=True)
     pressure = PublishPressure(staging_path())
+    if operation == 'pack':
+        pressure.previous['packPauses'] = 0
+        pressure.save()
     checkpoint = pressure.checkpoint
     checkpoint()
     # cache_copy and cache_tar resolve this module's reader at call time. Keep
@@ -716,7 +719,9 @@ if operation in streams and sys.argv[-1] == '--guard-publish':
     PUBLISH_WINDOW = 8 * 1024 * 1024
 if operation not in {'snapshot', 'precopy', 'arm', 'disarm', 'pack', 'cgroup', 'snapshot-verify', 'snapshot-restore', 'snapshot-restore-locked', 'prune-staging', 'cleanup-staging', 'stage', 'publish-gate', 'local-gzip-test'}:
     mounted_share()
-if operation == 'publish-gate':
+if operation == 'pack-pauses':
+    print(PublishPressure(staging_path()).previous['packPauses'])
+elif operation == 'publish-gate':
     gate = PublishPressure(staging_path())
     gate.wait(sys.argv[5])
     print('BACKUP_QUIET')
