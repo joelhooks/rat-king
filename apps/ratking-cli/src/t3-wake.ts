@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 
+import type { CommandResult } from "@rat-king/ratking-client/process";
 import { runCommand } from "@rat-king/ratking-client/process";
 import {
   projectionFile,
@@ -150,6 +151,26 @@ export const wakeCheck = ({
         status: thread.status,
       }
     : undefined;
+};
+
+const serverNotRunning = (sent: CommandResult, base: string) => {
+  const missing = `No running T3 Code server uses ${base}. Start T3 Code, then retry.`;
+
+  const lines = (sent.stderrTail ?? "").split(/\r?\n/u);
+  const last = lines.findLastIndex((line) => line.trim().length > 0);
+
+  return (
+    sent.code === 1 &&
+    sent.stdout === "" &&
+    lines[last] === missing &&
+    !lines
+      .slice(0, last)
+      .some((line) =>
+        /\b(?:threadId|runId|messageId|requestId|delivery|thread|run)\b["']?\s*:/iu.test(
+          line
+        )
+      )
+  );
 };
 
 export const t3 = (binary: string, base: string) => {
@@ -334,6 +355,8 @@ export const t3 = (binary: string, base: string) => {
     return yield* fallback(threadId, quietMs, row, gate);
   });
 
+  let outage = false;
+
   const send = Effect.fn("T3Relay.deliver")(function* send(
     threadId: string,
     text: string,
@@ -362,6 +385,19 @@ export const t3 = (binary: string, base: string) => {
       new TextEncoder().encode(text),
       { captureStderrTail: true }
     );
+
+    if (serverNotRunning(sent, base)) {
+      if (!outage) {
+        outage = true;
+        yield* Effect.logWarning(
+          "No running T3 Code server; holding mail for retry"
+        );
+      }
+
+      return "unavailable" as const;
+    }
+
+    outage = false;
 
     if (sent.code === 2) {
       return null;

@@ -26,7 +26,10 @@ import {
   Option,
   Path,
   Schema,
+  Sink,
+  Stream,
 } from "effect";
+import { ChildProcessSpawner } from "effect/process";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
@@ -34,7 +37,7 @@ import { identity } from "../../../packages/mailbox-client/test/identity.ts";
 import { harness } from "../../../packages/pi-ratking/test/harness.ts";
 import { journal } from "../src/t3-journal.ts";
 import { configuration, discover, relaySeat } from "../src/t3-relay.ts";
-import { RelayFault } from "../src/t3-wake.ts";
+import { RelayFault, t3 } from "../src/t3-wake.ts";
 import { fakeMailbox, people } from "./fixture.ts";
 
 const record = Schema.decodeUnknownSync(Enrollment)({
@@ -123,6 +126,7 @@ interface Model {
 const launchNever = () => Effect.never;
 
 interface State {
+  send?: ReturnType<typeof t3>["send"];
   failAck: boolean;
   gone: boolean;
   quietSince: number;
@@ -272,11 +276,15 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
             state.status === "running" ? now - 3 * 3_600_000 : null
           )
         ),
-      send: (_thread, text) =>
+      send: (_thread, text, proof) =>
         Effect.gen(function* send() {
           const now = yield* Clock.currentTimeMillis;
 
           actual.attempts += 1;
+
+          if (state.send !== undefined) {
+            return yield* state.send(_thread, text, proof);
+          }
 
           const ids = [...text.matchAll(/"id":"mail-(?<id>\d+)"/gu)].map(
             (match) => Number(match.groups?.id)
@@ -1020,6 +1028,129 @@ it.effect.prop(
       expect(actual.routed).toHaveLength(2);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 8 } }
+);
+
+const bytes = (value: string) =>
+  Stream.succeed(new TextEncoder().encode(value));
+
+it.effect.each([
+  "captured-swap",
+  "settings-prefix",
+  "unrelated",
+  "trailing-error",
+  "receipt-prefix",
+  "stdout",
+  "wrong-base",
+  "wrong-exit",
+])("T3 send during %s retries only a definite discovery failure", (mode) =>
+  Effect.gen(function* swap() {
+    const fs = yield* FileSystem.FileSystem;
+    const base = yield* fs.makeTempDirectoryScoped();
+    yield* fs.makeDirectory(`${base}/userdata`);
+    const db = new DatabaseSync(`${base}/userdata/statev2.sqlite`);
+
+    try {
+      db.exec(`
+          CREATE TABLE orchestration_v2_projection_threads (thread_id, archived_at, deleted_at, created_at, updated_at);
+          CREATE TABLE orchestration_v2_projection_runs (thread_id, run_id, ordinal, status, completed_at);
+          CREATE TABLE orchestration_v2_projection_runtime_requests (thread_id, status);
+          INSERT INTO orchestration_v2_projection_threads VALUES ('${thread}', NULL, NULL, '${date}', '${date}');
+          INSERT INTO orchestration_v2_projection_runs VALUES ('${thread}', 'settled', 1, 'completed', '${date}');
+        `);
+    } finally {
+      db.close();
+    }
+
+    const directory = mode === "wrong-base" ? `${base}/other` : base;
+
+    const captured = {
+      code: 1,
+      stderr: `No running T3 Code server uses ${directory}. Start T3 Code, then retry.\n`,
+      stdout: "",
+    };
+
+    const accepted = JSON.stringify({
+      delivery: "started",
+      runId: "new",
+      threadId: thread,
+    });
+
+    const stderr = new Map([
+      ["unrelated", "unrelated\n"],
+      [
+        "settings-prefix",
+        `{\n  organization: 'Example', lockedSettings: []\n}\n${captured.stderr}\n`,
+      ],
+      ["trailing-error", `${captured.stderr}other failure\n`],
+      ["receipt-prefix", `${accepted}\n${captured.stderr}`],
+    ]);
+
+    let ready = false;
+
+    const fake = ChildProcessSpawner.make(() =>
+      Effect.sync(() => {
+        const failure = mode === "wrong-exit" ? 17 : captured.code;
+        const output = mode === "stdout" ? accepted : captured.stdout;
+
+        return ChildProcessSpawner.makeHandle({
+          all: Stream.empty,
+          exitCode: Effect.succeed(
+            ChildProcessSpawner.ExitCode(ready ? 0 : failure)
+          ),
+          getInputFd: () => Sink.drain,
+          getOutputFd: () => Stream.empty,
+          isRunning: Effect.succeed(false),
+          kill: () => Effect.void,
+          pid: ChildProcessSpawner.ProcessId(1),
+          stderr: bytes(ready ? "" : (stderr.get(mode) ?? captured.stderr)),
+          stdin: Sink.drain,
+          stdout: bytes(ready ? accepted : output),
+          unref: Effect.succeed(Effect.void),
+        });
+      })
+    );
+
+    const { actual, add, loop, receipts, state } = yield* modelRig();
+    state.send = t3("fake-t3", base).send;
+    state.ready = true;
+    state.wake = "on";
+    const logs: string[] = [];
+    yield* Effect.forkScoped(
+      loop.pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, fake),
+        Effect.provide(
+          Logger.layer([
+            Logger.make(({ message }) => logs.push(String(message))),
+          ])
+        )
+      )
+    );
+    yield* tick;
+    yield* add(1);
+    yield* TestClock.adjust("90 seconds");
+    expect(actual.acked).toEqual([]);
+    const unresolved = yield* receipts.uncertain(record.name);
+
+    if (mode !== "captured-swap" && mode !== "settings-prefix") {
+      expect(unresolved).not.toBeNull();
+      expect(actual.attempts).toBe(1);
+      expect(actual.notices.join("\n")).toContain("acceptance uncertain");
+
+      return;
+    }
+
+    expect(unresolved).toBeNull();
+    expect(actual.attempts).toBe(3);
+    expect(actual.notices).toEqual([]);
+    expect(
+      logs.filter((line) => line.includes("No running T3 Code server"))
+    ).toHaveLength(1);
+    ready = true;
+    yield* TestClock.adjust("45 seconds");
+    expect(actual.attempts).toBe(4);
+    expect(actual.acked).toEqual([1]);
+    expect(yield* receipts.seen(record.name, "mail-1")).toBe("accepted");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
 it.effect.prop(

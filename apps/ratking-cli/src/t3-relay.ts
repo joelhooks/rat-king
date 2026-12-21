@@ -396,6 +396,35 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     );
   });
 
+  const selectBatch = (
+    plan: ReturnType<typeof wakePlan<HeldMail>>,
+    quiet: boolean
+  ) => {
+    const batch: HeldMail[] = [];
+
+    let bytes = 0;
+
+    const eligible = quiet
+      ? [...plan.urgent, ...plan.wake, ...plan.ride]
+      : [...plan.urgent, ...plan.ride];
+
+    for (const entry of eligible) {
+      const size = Buffer.byteLength(quoteMail(entry.mail));
+
+      if (
+        batch.length === 32 ||
+        (batch.length > 0 && bytes + size > 128 * 1024)
+      ) {
+        break;
+      }
+
+      batch.push(entry);
+      bytes += size;
+    }
+
+    return batch;
+  };
+
   const deliverBatch = Effect.fn("T3Relay.deliverBatch")(function* deliverBatch(
     plan: ReturnType<typeof wakePlan<HeldMail>>,
     heldCount: number,
@@ -419,27 +448,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
     const quiet = checks.checkedAt - checks.quietSince >= quietMs;
 
-    const batch: HeldMail[] = [];
-
-    let bytes = 0;
-
-    const eligible = quiet
-      ? [...plan.urgent, ...plan.wake, ...plan.ride]
-      : [...plan.urgent, ...plan.ride];
-
-    for (const entry of eligible) {
-      const size = Buffer.byteLength(quoteMail(entry.mail));
-
-      if (
-        batch.length === 32 ||
-        (batch.length > 0 && bytes + size > 128 * 1024)
-      ) {
-        break;
-      }
-
-      batch.push(entry);
-      bytes += size;
-    }
+    const batch = selectBatch(plan, quiet);
 
     if (batch.length === 0) {
       return;
@@ -478,6 +487,13 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     }
 
     const accepted = yield* adapter.send(thread, text, checks);
+
+    if (accepted === "unavailable") {
+      lastHold = "backoff";
+      yield* receipts.unavailable(name, checks.settledRun, checks.checkedAt);
+
+      return;
+    }
 
     if (accepted === null) {
       yield* hold("pre-send check changed or T3 refused");
