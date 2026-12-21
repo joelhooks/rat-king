@@ -42,9 +42,9 @@ export default {
       ? Response.json(bundle)
       : new Response("STANDBY", { status: 503 }),
   scheduled: (
-    _controller: ScheduledController,
+    _controller: Pick<ScheduledController, "cron">,
     env: ReplicaBindings,
-    ctx: ExecutionContext
+    ctx: Pick<ExecutionContext, "waitUntil">
   ) => {
     ctx.waitUntil(
       Effect.runPromise(

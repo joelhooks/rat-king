@@ -12,6 +12,28 @@ async fn main() {
     }
 }
 
+fn image_checksum(
+    file: &std::path::Path,
+    page_size: u32,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    use celld_ltx::{ltx, CHECKSUM_FLAG};
+    use std::io::Read;
+    let mut db = fs::File::open(file)?;
+    let len = db.metadata()?.len();
+    if len % u64::from(page_size) != 0 {
+        return Err("unaligned image".into());
+    }
+    let mut rolling = CHECKSUM_FLAG;
+    let mut page = vec![0; page_size as usize];
+    for number in 1..=u32::try_from(len / u64::from(page_size))? {
+        db.read_exact(&mut page)?;
+        if number != ltx::lock_pgno(page_size) {
+            rolling = CHECKSUM_FLAG | (rolling ^ ltx::checksum_page(number, &page));
+        }
+    }
+    Ok(rolling)
+}
+
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
     let root = PathBuf::from(args.next().ok_or("missing epoch root")?);
@@ -35,7 +57,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|_| "invalid epoch")?
             .parse::<u64>()?;
         let data = fs::read(&root)?;
-        let header = ltx::decode_file(&data)?.header;
+        let decoded = ltx::decode_file(&data)?;
+        let header = decoded.header;
         if epoch < u64::from_str_radix(old_epoch, 16)?
             || header.min_txid.0
                 != u64::from_str_radix(old_tx, 16)?
@@ -45,6 +68,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 != Some(ltx::format_filename(header.min_txid, header.max_txid).as_str())
         {
             return Err("LTX discontinuity".into());
+        }
+        if !header.no_checksum()
+            && image_checksum(base.as_ref(), header.page_size)? != header.pre_apply_checksum
+        {
+            return Err("pre-apply checksum mismatch".into());
         }
         let source = fs::File::open(base)?;
         let mut dest = fs::File::create_new(&out)?;
@@ -59,6 +87,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         dest.set_len(u64::from(header.commit) * page_size)?;
         dest.sync_all()?;
+        if !header.no_checksum()
+            && image_checksum(&out, header.page_size)? != decoded.trailer.post_apply_checksum
+        {
+            return Err("post-apply checksum mismatch".into());
+        }
         println!("{epoch:016x}:{:016x}", header.max_txid.0);
         return Ok(());
     }

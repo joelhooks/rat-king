@@ -1,0 +1,152 @@
+import { NodeServices } from "@effect/platform-node";
+import { expect, it } from "@effect/vitest";
+import { Effect, FileSystem, Path, Schema, Stream } from "effect";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
+
+import { pendingKey } from "../../apps/mailbox/src/replica.ts";
+
+const standin = `#!/usr/bin/env node
+const fs=require('node:fs'),path=require('node:path'),{DatabaseSync}=require('node:sqlite');
+const root=process.env.REPLICA_SCRATCH;
+if(path.basename(process.argv[1])==='rclone'){
+ const [op,src,dst]=process.argv.slice(4);
+ const map=p=>path.isAbsolute(p)?p:path.join(root,p);
+ fs.mkdirSync(path.dirname(map(dst)),{recursive:true});
+ fs.cpSync(map(src),map(dst),{recursive:op==='copy'});
+}else{
+ const [source,out,base,previous]=process.argv.slice(2);
+ const n=base?Number(path.basename(source).slice(0,16)):1;
+ if(base && Number(previous.split(':')[1])+1!==n)process.exit(2);
+ const db=new DatabaseSync(out);
+ db.exec('CREATE TABLE tokens (issuer TEXT NOT NULL,jti TEXT NOT NULL,exp INTEGER NOT NULL,PRIMARY KEY(issuer,jti))');
+ db.prepare('INSERT INTO tokens VALUES(?,?,?)').run('sample',String(n),100);db.close();
+ console.log('0000000000000001:'+String(n).padStart(16,'0'));
+}`;
+
+const harness = `import {runFeed} from './feed.ts';
+import {Effect} from 'effect';
+import {NodeServices} from '@effect/platform-node';
+await Effect.runPromise(runFeed(step=>Effect.sync(()=>{if(step===process.env.INTERRUPT)process.exit(77);})).pipe(Effect.scoped,Effect.provide(NodeServices.layer)));`;
+
+const stamp = (n: number, suffix: number) =>
+  String(1_800_000_000_000_000_000n + BigInt(n + suffix));
+
+const mark = (n: number) => `0000000000000001:${String(n).padStart(16, "0")}`;
+
+const object = (n: number) =>
+  `${String(n).padStart(16, "0")}-${String(n).padStart(16, "0")}.ltx`;
+
+const cell = {
+  binding: "AUTH_TOKENS",
+  name: "did:web:cfpreview-service.test.invalid",
+  scope: "AuthTokens:abc",
+} as const;
+
+const phases = [
+  "image",
+  "journal",
+  "pointer",
+  "object",
+  "published",
+  "cleanup",
+  "cursor",
+];
+
+it.live.prop(
+  "every interrupted relay boundary recovers before a different window and cursor replay",
+  { suffix: Schema.Int.check(Schema.isBetween({ maximum: 999, minimum: 1 })) },
+  ({ suffix }) =>
+    Effect.gen(function* crashes() {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const dir = yield* fs.makeTempDirectoryScoped();
+
+      for (const binary of ["rclone", "replica-restore"]) {
+        yield* fs.writeFileString(path.join(dir, binary), standin, {
+          mode: 0o700,
+        });
+      }
+
+      const inventory = path.join(dir, "inventory");
+      yield* fs.writeFileString(inventory, JSON.stringify([cell]));
+
+      const line = (n: number) =>
+        JSON.stringify({
+          directory: `/buckets/faux-cells/cells/${cell.scope}/ltx/e1/0000`,
+          eventNotification: { newEntry: { name: object(n) } },
+          tsNs: stamp(n, suffix),
+        });
+
+      for (const phase of phases) {
+        const root = path.join(dir, phase);
+        const target = path.join(root, "target:rat-king-replica-snapshots");
+
+        const source = path.join(
+          root,
+          `source:faux-cells/cells/${cell.scope}/ltx/e1/0000`
+        );
+
+        yield* fs.makeDirectory(target, { recursive: true });
+        yield* fs.makeDirectory(source, { recursive: true });
+
+        for (const n of [2, 3]) {
+          yield* fs.writeFileString(path.join(source, object(n)), "fixture");
+        }
+
+        const run = (mode: string, steps: number[], interrupt = "") =>
+          spawner.exitCode(
+            ChildProcess.make(
+              process.execPath,
+              ["--input-type=module", "-e", harness, "feed", mode],
+              {
+                cwd: import.meta.dirname,
+                env: {
+                  INTERRUPT: interrupt,
+                  PATH: `${dir}:${process.env.PATH}`,
+                  REPLICA_FEED_APPROVED: "true",
+                  REPLICA_INVENTORY: inventory,
+                  REPLICA_SCRATCH: root,
+                },
+                stderr: "inherit",
+                stdin: Stream.succeed(
+                  new TextEncoder().encode(steps.map(line).join("\n"))
+                ),
+                stdout: "ignore",
+              }
+            )
+          );
+
+        expect(yield* run("seed", [])).toBe(0);
+        expect(yield* run("tail", [2], phase), phase).toBe(77);
+        expect(yield* run("tail", [2, 3, 3]), phase).toBe(0);
+        expect(yield* fs.readFileString(path.join(root, "resume-ns"))).toBe(
+          stamp(3, suffix)
+        );
+
+        const expected = [
+          pendingKey({ ...cell, previous: null, watermark: mark(1) }),
+          pendingKey({
+            ...cell,
+            previous: phase === "image" ? mark(1) : mark(2),
+            watermark: mark(3),
+          }),
+        ];
+
+        if (phase !== "image") {
+          expected.push(
+            pendingKey({ ...cell, previous: mark(1), watermark: mark(2) })
+          );
+        }
+
+        const keys = (yield* fs.readDirectory(target, {
+          recursive: true,
+        })).filter(
+          (key) => key.startsWith("pending/") && key.split("/").length === 4
+        );
+
+        expect(keys.toSorted()).toEqual(expected.toSorted());
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 1 }, timeout: 120_000 }
+);

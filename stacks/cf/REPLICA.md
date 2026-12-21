@@ -20,10 +20,10 @@ cargo build --locked --manifest-path "$BUILD/Cargo.toml" -p celld-ltx --example 
 export REPLICA_TEST_BIN="$BUILD/target/debug/examples"
 ln -s "$REPLICA_TEST_BIN/restore" "$BUILD/bin/replica-restore"
 export PATH="$BUILD/bin:$PATH"
-pnpm exec vitest run --project cf stacks/cf/replica.test.ts stacks/cf/events.test.ts --disableConsoleIntercept --reporter=verbose
+pnpm exec vitest run --project cf stacks/cf/ --disableConsoleIntercept --reporter=verbose
 ```
 
-Require `REPLICA_LOCAL_MS`, `REPLICA_DELTA_MS` and both properties green. Without `REPLICA_TEST_BIN` the same test starts from SQLite and does not exercise the Rust adapter. The measured path uses a synthetic AuthTokens database, in-memory object reads and real workerd DO SQLite. It excludes the filer, R2 round trips and cron delay.
+Require `REPLICA_LOCAL_MS`, `REPLICA_DELTA_MS` and the CF suite green. Without `REPLICA_TEST_BIN` the same test starts from SQLite and does not exercise the Rust adapter. The measured path uses a synthetic AuthTokens database, in-memory object reads and real workerd DO SQLite. It excludes the filer, R2 round trips and cron delay.
 
 Keep the following environment in one private shell without tracing. The command substitution captures freshly generated test keys; do not run its inner command separately or print the environment. For repeat runs the desk should supply the same fixture via its encrypted credential store. Never use real keys.
 
@@ -38,7 +38,24 @@ test -n "$RAT_KING_REPLICA_FIXTURE"
 node stacks/cf/rehearse.ts local
 ```
 
-Expect `PRIMARY_SEND_READ_ACK_PASS`, `REPLICA_SEND_READ_ACK_PASS`, `RETURN_SEND_READ_ACK_PASS`. The local command starts two isolated workerd servers. Each leg opens two readers, waits for leases, sends one quiet encrypted message, matches its run and message ID, acks it and releases both leases before changing the client origin. Zero sends, errors or a missing ack fail the drill.
+Expect `PRIMARY_SEND_READ_ACK_PASS`, `REPLICA_SEND_READ_ACK_PASS`, `RETURN_SEND_READ_ACK_PASS`. The local command starts a primary, seeds the two reader mailboxes through a test-only standby adapter and opens the real standby and rehearsal bundles in turn over the same replica storage. It checks the standby 503 before switching. The hosted identity reaches workerd via an environment binding, not the config file. The CF suite also invokes the real scheduled handler twice on a shared fake queue. The adapter is never a deploy entrypoint. Each leg opens two readers, waits for leases, sends one quiet encrypted message, matches its run and message ID, acks it and releases both leases before changing the client origin. Zero sends, errors or a missing ack fail the drill.
+
+## Offline first-create plan
+
+After generating the fixture, run in a subshell with a new, empty, external state directory. Set Alchemy's standard Cloudflare API-token environment input to the literal `offline-only` in the subshell. Do not inject credentials. This uses the stock planner with a simulated empty account. The offline transport returns Cloudflare `NoSuchBucket` only for the named bucket GET on the zero account. Other requests get a local refusal. No network or remote state is consulted.
+
+```sh
+(
+  export RAT_KING_STATE_DIR="$(mktemp -d "$HOME/.cache/replica-plan.XXXXXXXX")"
+  export ALCHEMY_TELEMETRY_DISABLED=1 RAT_KING_CF_OFFLINE_PLAN=true
+  export RAT_KING_COMMIT="$(git rev-parse HEAD)" RAT_KING_VERSION=local
+  export CLOUDFLARE_ACCOUNT_ID=00000000000000000000000000000000
+  node stacks/cf/cli.ts plan standby
+  node stacks/cf/cli.ts plan rehearsal
+)
+```
+
+Check the Worker graph for `crons: ["* * * * *"]` on standby and `crons: []` on rehearsal. Require `OFFLINE_FIXTURE`, two creates, ten Worker binding creates and no stack actions in each independent first-create plan. Alchemy's `providerMode: live` identifies the provider implementation, not network access. These plans do not compare standby to rehearsal, check namespace IDs or prove the account is empty. Inspect the real diff before deployment and again before switching.
 
 ## Desk deploy
 
@@ -46,19 +63,20 @@ Use the same Alchemy account and API-token environment injection as [preview](RE
 
 ```sh
 export ALCHEMY_TELEMETRY_DISABLED=1 RAT_KING_COMMIT="$(git rev-parse HEAD)"
-export RAT_KING_CF_OFFLINE_PLAN=false RAT_KING_CF_DEPLOY_APPROVED=true
+unset RAT_KING_CF_DEPLOY_APPROVED
+export RAT_KING_CF_OFFLINE_PLAN=false RAT_KING_CF_PLAN_APPROVED=true
 node stacks/cf/cli.ts plan standby
 ```
 
 Require stage `replica`, just `snapshots` and `mailbox`, only creates on first deploy, no replacement or deletion. Stop if the bucket or Worker is already owned elsewhere. On subsequent plans require only the expected Worker change. Only after inspecting the plan:
 
 ```sh
-node stacks/cf/cli.ts deploy standby
+RAT_KING_CF_DEPLOY_APPROVED=true node stacks/cf/cli.ts deploy standby
 curl -fsS "$REPLICA_ORIGIN/.well-known/rat-king/version"
 curl -sS -o /dev/null -w '%{http_code}\n' "$REPLICA_ORIGIN/"
 ```
 
-Expect `STANDBY_DEPLOYED`, exact commit and version, then `503`. Set `REPLICA_ORIGIN` to the verified `https://rat-king-mailbox-replica.<account-subdomain>.workers.dev` origin, no trailing slash. The minute trigger consumes only pending objects. There is no public restore route. Check Worker logs for `REPLICA_SYNC` with `applied`, `examined`, `backlog` and `lagMs`. An empty pass proves no freshness. A failed invocation, backlog or missing source heartbeat blocks promotion.
+Expect `STANDBY_DEPLOYED`, exact commit and version, then `503`. Set `REPLICA_ORIGIN` to the verified `https://rat-king-mailbox-replica.<account-subdomain>.workers.dev` origin, no trailing slash. The minute trigger consumes only pending objects. Verify the Cloudflare schedule separately after each deployment. Rehearsal disables the trigger. There is no public restore route. Check Worker logs for `REPLICA_SYNC` with `applied`, `examined`, `backlog` and `lagMs`. An empty pass proves no freshness. A failed invocation, backlog, poison key, missing source heartbeat or positive `failed` count blocks promotion. The drain pages through pending keys, gives each cell one turn before second turns, and orders each cell by watermark. Lag includes upload age even for keys outside the 300-cut apply budget; examined cuts also include source age. It does not measure undiscovered source events. `REPLICA_SYNC_FAILED` includes the cell, key and reason. The drain copies a bad object to `poison/<binding>:<name>/<end>/<previous>` before removing it. Failed quarantine leaves the original. Reconcile each chain against its DO head, recover missing predecessors and replay the verified original keys in order before clearing quarantine. Do not treat an empty pending queue as recovery.
 
 ## Separate source relay
 
@@ -76,7 +94,11 @@ Run `tail` as its own supervised process with pipe failure propagation. On recon
 
 Seed lists each supplied scope once, reconstructs its epoch chain and keeps one local SQLite image. Cold mailbox seeds stay under `cold/` until the DO first activates. Other seeds and changes go to `pending/`. Tail fetches only new level-zero creates, ignores GC, renames and compactions, checks epoch and contiguous txids, applies pages to a private copy and compares tables using SQLite `EXCEPT`. Only changed rows go to R2. No raw SQL, raw pages or celld ownership records enter a DO. Native DO storage cannot mount celld pages. Each DO transaction commits deletes, inserts and the high-water mark together. Older deliveries are ignored; conflicting same-cut content fails. The Worker deletes only processed queue objects. R2 is a transport and cold seed store, not an independent archive of applied tails.
 
-Tail groups up to 256 input lines or five seconds, whichever comes first. For each cell it checks every LTX against the preceding local image and exports one net delta from the last published watermark. Even a zero-row delta advances the fence. It checkpoints the last timestamp only after every cell succeeds. Replay an interrupted window inclusively. A hot cell saves PUTs; a sparse one does not. Record transactions per published object rather than assuming a batching ratio.
+One writer owns the scratch directory. Startup reads the R2 `heads/` mirror and finishes each local outbox before grouping new events. Each transition stages the next SQLite image, atomically renames a journal containing both watermarks and sample time, advances the local pointer, uploads the cut and then its published head, then clears the journal. The prior image remains until publication. Replay uses the same key `pending/<binding>:<name>/<end>/<previous>`, not a window timestamp. A missing cache with a published head fails closed; never blindly replace a cold seed. Recovery covers process interruption, not disk loss. The committed crash test uses filesystem stand-ins for the two external commands. Keep command stderr on a private sink only.
+
+A continued epoch starts at the preceding cut's next transaction (celld `crates/ltx/src/client/epochs.rs`). The relay rejects gaps and new full-image epochs that cannot continue. Use an independently verified clean baseline rather than skipping a gap. The celld decoder validates file CRC. For tails with database checksums it also compares the prior and resulting image checksums. Files flagged without database checksums lack that second guarantee. Export rejects unkeyed tables and unrepresented AUTOINCREMENT high-water marks.
+
+Tail groups up to 256 input lines or five seconds, whichever comes first. For each cell it checks every LTX against the preceding local image and exports one net delta from the last published watermark. Even a zero-row delta advances the fence. It checkpoints the last timestamp only after every cell succeeds. Replay an interrupted window inclusively. Each published window now costs two PUTs (cut and recoverable head). A hot cell may save PUTs; a sparse one does not. At 8.208 million input transactions per 30 days and an illustrative gross $4.50 per million writes, unbatched costs $73.87. Two, five or ten transactions per window cost $36.94, $14.77 or $7.39 respectively. Excludes allowances, lists, reads, storage, retries, seed and poison writes, DO usage and the relay. Record transactions per published object rather than assuming a batching ratio.
 
 `REPLICA_IMAGE` records SQLite and input LTX bytes locally, including images too large to export. For a faux sample, pass the fixture encoder a second argument: a closed, checkpointed 4096-byte-page synthetic mailbox SQLite file. Compare the decoded file and LTX bytes with the published JSON bytes. The encoder creates a single baseline, not historical LTX. Local samples using the mailbox tables and message indexes, a recipient and one event per message with 1024 random payload bytes per message:
 
@@ -99,14 +121,14 @@ node stacks/cf/cli.ts plan rehearsal
 Inspect the change to the same Worker. No new namespaces, bucket changes or destructive actions. After approval:
 
 ```sh
-node stacks/cf/cli.ts deploy rehearsal
+RAT_KING_CF_DEPLOY_APPROVED=true node stacks/cf/cli.ts deploy rehearsal
 curl -fsS "$REPLICA_ORIGIN/.well-known/rat-king/version"
 REPLICA_DRILL_APPROVED=true node stacks/cf/rehearse.ts live
 ```
 
 Expect `REHEARSAL_DEPLOYED`, the same version readback and the three send/read/ack labels. The primary legs stay on one disposable local server. Only the middle leg uses Cloudflare. The drill does not edit installed clients. The client switch is a fresh client layer with the other `endpoint`, not a DNS change. For an isolated Pi client, pre-stage two private `RATKING_CONFIG` files differing only in `endpoint`; stop the reader, select the absolute alternate config path and restart. To return, stop it, restore the original path and restart. Verify the recipient receipt each way. An installed Pi or phone flip is not covered by the driver.
 
-On failure or completion close rehearsal clients, plan `standby`, inspect, deploy `standby` and repeat the version and 503 checks. Keep the stack and state. Never destroy it as drill cleanup. This reverses the endpoint and code, not writes. Do not resume a source tail over divergent rehearsal rows. Reconcile or reseed in isolation first. Preview `teardown-probe` is only for a separately destroyed preview; its existing pagination fix expects `WORKER_ABSENT_PASS` and `NAMESPACES_ABSENT_PASS`.
+On failure or completion close rehearsal clients, plan `standby`, inspect, deploy `standby` and repeat the version and 503 checks. Keep the stack and state. Never destroy it as drill cleanup. This reverses the endpoint and code, not writes. Do not resume a source tail over divergent rehearsal rows. Reconcile or reseed in isolation first. Preview `teardown-probe` is only for a separately destroyed preview; its pagination fix in `6ad1339` expects `WORKER_ABSENT_PASS` and `NAMESPACES_ABSENT_PASS`.
 
 ## Limits before real traffic
 

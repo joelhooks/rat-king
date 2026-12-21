@@ -180,7 +180,17 @@ export const makeHostedAgent = <Env extends HostedBindings>(
     private tail: Promise<void> = Promise.resolve();
     private wakes = 0;
 
+    private storage:
+      | ReturnType<typeof openDurableObjectSqliteStorage>
+      | undefined;
+
     protected openStorage() {
+      this.storage ??= this.initializeStorage();
+
+      return this.storage;
+    }
+
+    private initializeStorage() {
       this.ctx.storage.sql.exec(
         "CREATE TABLE IF NOT EXISTS agent_loop (request_id TEXT PRIMARY KEY, value TEXT NOT NULL)"
       );

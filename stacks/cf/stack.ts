@@ -81,6 +81,7 @@ export const mailboxStack = (target: "preview" | "standby" | "rehearsal") =>
           ? yield* Cloudflare.Worker("mailbox", props)
           : yield* Cloudflare.Worker("mailbox", {
               ...props,
+              crons: target === "standby" ? ["* * * * *"] : [],
               env: { ...props.env, REPLICA: bucket },
               name: "rat-king-mailbox-replica",
             });

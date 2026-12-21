@@ -50,10 +50,29 @@ export const exportCell = (
 
     const data = Object.fromEntries(
       expected.map((name) => {
-        const columns = db
-          .prepare(`PRAGMA table_info(${name})`)
-          .all()
-          .map((row) => row.name);
+        const info = db.prepare(`PRAGMA table_info(${name})`).all();
+
+        if (!info.some((row) => Number(row.pk) > 0)) {
+          throw new Error("Unkeyed replica table");
+        }
+
+        if (name === "traffic" || name === "peer_lookup_slots") {
+          const key = name === "traffic" ? "seq" : "reservation_id";
+
+          const issued = db
+            .prepare("SELECT seq FROM sqlite_sequence WHERE name=?")
+            .get(name);
+
+          const highest = db
+            .prepare(`SELECT max(${key}) AS n FROM ${name}`)
+            .get();
+
+          if (Number(issued?.seq ?? 0) > Number(highest?.n ?? 0)) {
+            throw new Error("Unrepresented sequence high water");
+          }
+        }
+
+        const columns = info.map((row) => row.name);
 
         const values = (source: "main" | "prior", other: "main" | "prior") =>
           db

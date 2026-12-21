@@ -19,7 +19,6 @@ const quote = (value: string) => JSON.stringify(value);
 
 export const workerdConfig = (input: {
   readonly configuration: typeof GeneratedConfiguration.Type;
-  readonly secrets: Readonly<Record<string, string>>;
   readonly port: number;
   readonly compatibilityDate: string;
   readonly storage: string;
@@ -31,7 +30,8 @@ export const workerdConfig = (input: {
       (binding) =>
         `(name = ${quote(binding.name)}, durableObjectNamespace = (className = ${quote(binding.class_name)}))`
     ),
-    ...Object.entries({ ...input.configuration.vars, ...input.secrets }).map(
+    '(name = "AGENT_IDENTITIES_CREDENTIAL", fromEnvironment = "AGENT_IDENTITIES_CREDENTIAL")',
+    ...Object.entries(input.configuration.vars).map(
       ([name, value]) => `(name = ${quote(name)}, text = ${quote(value)})`
     ),
   ];
@@ -89,7 +89,8 @@ const freePort = Effect.callback<number, MeasureError>((resume) => {
 
 const supervise = Effect.fn("Measure.supervise")(function* supervise(
   directory: string,
-  port: number
+  port: number,
+  inputs: typeof Inputs.Type
 ) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
@@ -97,7 +98,13 @@ const supervise = Effect.fn("Measure.supervise")(function* supervise(
     ChildProcess.make(
       workerd.default,
       ["serve", "--experimental", "config.capnp"],
-      { cwd: directory, stderr: "ignore", stdin: "ignore", stdout: "ignore" }
+      {
+        cwd: directory,
+        env: { AGENT_IDENTITIES_CREDENTIAL: JSON.stringify([inputs.hosted]) },
+        stderr: "ignore",
+        stdin: "ignore",
+        stdout: "ignore",
+      }
     )
   );
 
@@ -117,7 +124,8 @@ const supervise = Effect.fn("Measure.supervise")(function* supervise(
 export const serveLocal = Effect.fn("Measure.serveLocal")(function* serveLocal(
   inputs: typeof Inputs.Type,
   documents: string,
-  views?: "names" | "replica" | "drill"
+  views?: "names" | "replica" | "drill" | "rehearsal" | "standby",
+  sharedStorage?: string
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -125,9 +133,13 @@ export const serveLocal = Effect.fn("Measure.serveLocal")(function* serveLocal(
 
   const entrypoint = path.resolve(
     import.meta.dirname,
-    views === "replica"
-      ? "../../apps/mailbox/test/fixtures/replica-worker.ts"
-      : "../../apps/mailbox/src/hosted-worker.ts"
+    {
+      drill: "../../apps/mailbox/src/hosted-worker.ts",
+      names: "../../apps/mailbox/src/hosted-worker.ts",
+      rehearsal: "../../apps/mailbox/src/replica-rehearsal.ts",
+      replica: "../../apps/mailbox/test/fixtures/replica-worker.ts",
+      standby: "../../apps/mailbox/src/replica-worker.ts",
+    }[views ?? "drill"]
   );
 
   const vars = hostedVars({
@@ -165,7 +177,7 @@ export const serveLocal = Effect.fn("Measure.serveLocal")(function* serveLocal(
   );
 
   const port = yield* freePort;
-  const storage = path.join(directory, "storage");
+  const storage = sharedStorage ?? path.join(directory, "storage");
 
   yield* fs.makeDirectory(storage, { recursive: true });
   yield* fs.writeFileString(
@@ -178,16 +190,10 @@ export const serveLocal = Effect.fn("Measure.serveLocal")(function* serveLocal(
       compatibilityDate: workerd.compatibilityDate,
       configuration,
       port,
-      secrets:
-        views === "drill" || views === "replica"
-          ? {}
-          : {
-              AGENT_IDENTITIES_CREDENTIAL: JSON.stringify([inputs.hosted]),
-            },
       storage,
     })
   );
-  yield* supervise(directory, port);
+  yield* supervise(directory, port, inputs);
 
   return `http://127.0.0.1:${port}`;
 });

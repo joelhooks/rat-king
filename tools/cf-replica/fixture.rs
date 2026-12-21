@@ -18,9 +18,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .enumerate()
         .map(|(i, page)| ((i + 1) as u32, page.to_vec()))
         .collect();
+    let checksum = |pages: &[(u32, Vec<u8>)]| {
+        pages
+            .iter()
+            .fold(celld_ltx::CHECKSUM_FLAG, |sum, (number, page)| {
+                celld_ltx::CHECKSUM_FLAG | (sum ^ ltx::checksum_page(*number, page))
+            })
+    };
+    let initial = checksum(&pages);
     let header = ltx::Header {
         version: ltx::VERSION,
-        flags: ltx::HEADER_FLAG_NO_CHECKSUM,
+        flags: 0,
         page_size: 4096,
         commit: pages.len() as u32,
         min_txid: TXID(1),
@@ -31,7 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(&dir)?;
     fs::write(
         dir.join(ltx::format_filename(TXID(1), TXID(1))),
-        ltx::encode_file(&header, &pages, 0)?,
+        ltx::encode_file(&header, &pages, initial)?,
     )?;
     if image.is_some() {
         return Ok(());
@@ -46,14 +54,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|(i, page)| *page != pages[*i].1.as_slice())
         .map(|(i, page)| ((i + 1) as u32, page.to_vec()))
         .collect();
+    let final_pages: Vec<_> = updated
+        .chunks_exact(4096)
+        .enumerate()
+        .map(|(i, page)| ((i + 1) as u32, page.to_vec()))
+        .collect();
     let next = ltx::Header {
+        pre_apply_checksum: initial,
         min_txid: TXID(2),
         max_txid: TXID(2),
         ..header
     };
     fs::write(
         root.join(ltx::format_filename(TXID(2), TXID(2))),
-        ltx::encode_file(&next, &changes, 0)?,
+        ltx::encode_file(&next, &changes, checksum(&final_pages))?,
     )?;
     Ok(())
 }

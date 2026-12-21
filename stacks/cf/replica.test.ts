@@ -9,6 +9,8 @@ import { expect, it } from "@effect/vitest";
 import { Clock, Config, Effect, FileSystem, Path, Schema } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
+import { pendingKey } from "../../apps/mailbox/src/replica.ts";
+import { exerciseModel } from "../../apps/mailbox/test/fixtures/replica-model.ts";
 import { document, makeIdentity } from "../../tools/cf-measure/identities.ts";
 import { serveLocal } from "../../tools/cf-measure/local.ts";
 import { exportCell } from "./export.ts";
@@ -22,8 +24,13 @@ const Result = Schema.Struct({
 
 it.live.prop(
   "a restored replay fence works in workerd, replay is a no-op and older cuts cannot replace a newer cut",
-  { probe: Schema.NonEmptyString },
-  ({ probe }) =>
+  {
+    probe: Schema.NonEmptyString,
+    steps: Schema.Array(
+      Schema.Int.check(Schema.isBetween({ maximum: 6, minimum: 1 }))
+    ).check(Schema.isMaxLength(15)),
+  },
+  ({ probe, steps }) =>
     Effect.gen(function* restoreTest() {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -73,10 +80,62 @@ it.live.prop(
         mark = output.trim();
       }
 
+      const closed = yield* Effect.promise(fetch.bind(globalThis, origin, {}));
+      expect(closed.status).toBe(503);
+
+      const version = yield* Effect.promise(
+        fetch.bind(globalThis, `${origin}/.well-known/rat-king/version`, {})
+      );
+
+      expect(yield* Effect.promise(version.json.bind(version))).toMatchObject({
+        version: "local",
+      });
+      const good = "did:web:cfpreview-good.test.invalid";
+      const other = "did:web:cfpreview-other.test.invalid";
+
+      const poison =
+        "pending/AUTH_TOKENS:did:web:cfpreview-bad.test.invalid/broken/seed";
+
+      const entries = Object.fromEntries(
+        [good, other].map((name) => {
+          const id = { binding: "AUTH_TOKENS", name } as const;
+          const { body, head } = exportCell(id, mark, file);
+
+          return [
+            pendingKey({ ...id, previous: null, watermark: mark }),
+            JSON.stringify({ body, digest: head.digest, sampled }),
+          ];
+        })
+      );
+
+      const cron = yield* Effect.promise(
+        fetch.bind(globalThis, `${origin}/cron`, {
+          body: JSON.stringify({
+            name: good,
+            objects: { [poison]: probe, ...entries },
+            probe: other,
+          }),
+          method: "POST",
+        })
+      );
+
+      expect(yield* Effect.promise(cron.json.bind(cron))).toEqual({
+        pending: 0,
+        poison: [poison.replace("pending/", "poison/")],
+        receipts: [false, false],
+      });
+      yield* exerciseModel(origin, "did:web:cfpreview-model.test.invalid", [
+        1,
+        3,
+        2,
+        2,
+        1,
+        ...steps,
+      ]);
       const cell = { binding: "AUTH_TOKENS", name: service.did } as const;
 
       const updated = path.join(dir, "updated.sqlite");
-      let timestamp = sampled;
+      let timestamp = yield* Clock.currentTimeMillis;
       const second = "0000000000000001:0000000000000002";
 
       const post = (watermark: string, key: string) =>
@@ -89,8 +148,18 @@ it.live.prop(
                   watermark: watermark === second ? mark : second,
                 });
 
+          const prior = watermark === second ? mark : second;
+
           const objects = {
-            [`pending/${watermark}/${timestamp}/${head.digest}`]: body,
+            [pendingKey({
+              ...cell,
+              previous: watermark === mark ? null : prior,
+              watermark,
+            })]: JSON.stringify({
+              body,
+              digest: head.digest,
+              sampled: timestamp,
+            }),
           };
 
           return yield* Effect.promise(
@@ -116,6 +185,18 @@ it.live.prop(
           );
         });
 
+      const classes = yield* Effect.promise(
+        fetch.bind(globalThis, `${origin}/classes`, {
+          body: JSON.stringify({ name: host.did, objects: {}, probe }),
+          method: "POST",
+        })
+      );
+
+      expect(classes.status).toBe(200);
+      expect(yield* Effect.promise(classes.text.bind(classes))).toBe(
+        "[true,true,true,true]"
+      );
+      timestamp = yield* Clock.currentTimeMillis;
       const first = yield* read(mark, "original");
       expect(first).toMatchObject({
         accepted: false,
@@ -132,7 +213,6 @@ it.live.prop(
         applied: 0,
         cold: "visited",
       });
-      timestamp = yield* Clock.currentTimeMillis;
 
       if (bin === "") {
         yield* fs.copyFile(file, updated);
@@ -153,11 +233,45 @@ it.live.prop(
         );
 
         expect(next.trim()).toBe(second);
+
+        const continued = yield* spawner.string(
+          ChildProcess.make(path.join(bin, "restore"), [
+            path.join(dir, "0000000000000002-0000000000000002.ltx"),
+            path.join(dir, "epoch.sqlite"),
+            file,
+            mark,
+            "2",
+          ])
+        );
+
+        expect(continued.trim()).toBe("0000000000000002:0000000000000002");
+
+        for (const [input, cursor] of [
+          [updated, mark],
+          [file, second],
+        ] as const) {
+          const code = yield* spawner.exitCode(
+            ChildProcess.make(
+              path.join(bin, "restore"),
+              [
+                path.join(dir, "0000000000000002-0000000000000002.ltx"),
+                path.join(dir, "refused.sqlite"),
+                input,
+                cursor,
+                "2",
+              ],
+              { stderr: "ignore" }
+            )
+          );
+
+          expect(code).not.toBe(0);
+        }
       }
 
       expect(
         (yield* post("0000000000000001:0000000000000003", "original")).status
       ).toBe(409);
+      timestamp = yield* Clock.currentTimeMillis;
       const tail = yield* read(second, "after");
       expect(tail).toMatchObject({ accepted: false, applied: 1 });
       yield* Effect.log("REPLICA_DELTA_MS", tail.lagMs);

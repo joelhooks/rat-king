@@ -37,10 +37,14 @@ const program = Effect.gen(function* launcher() {
     );
   }
 
+  const approval =
+    target !== "preview" && action === "plan"
+      ? "RAT_KING_CF_PLAN_APPROVED"
+      : "RAT_KING_CF_DEPLOY_APPROVED";
+
   const approved =
-    (yield* Config.String("RAT_KING_CF_DEPLOY_APPROVED").pipe(
-      Config.withDefault("false")
-    )) === "true";
+    (yield* Config.String(approval).pipe(Config.withDefault("false"))) ===
+    "true";
 
   const offline = yield* Config.Boolean("RAT_KING_CF_OFFLINE_PLAN").pipe(
     Config.withDefault(true)

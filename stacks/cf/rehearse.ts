@@ -4,7 +4,7 @@ import {
   NodeRuntime,
   NodeServices,
 } from "@effect/platform-node";
-import { Config, Effect, Schema } from "effect";
+import { Config, Effect, FileSystem, Schema } from "effect";
 
 import { refuse } from "../../packages/alchemy-nest/src/files.ts";
 import { drive, mailboxPort } from "../../tools/cf-measure/driver.ts";
@@ -23,9 +23,56 @@ const drill = Effect.gen(function* drill() {
   const local = () => serveLocal(inputs, JSON.stringify(documents), "drill");
   const primary = yield* local();
 
+  const localReplica = Effect.gen(function* localReplica() {
+    const fs = yield* FileSystem.FileSystem;
+    const storage = yield* fs.makeTempDirectoryScoped();
+    const docs = JSON.stringify(documents);
+    yield* Effect.scoped(
+      Effect.gen(function* bootstrap() {
+        const endpoint = yield* serveLocal(inputs, docs, "replica", storage);
+
+        for (const reader of inputs.readers) {
+          const result = yield* Effect.promise(
+            fetch.bind(globalThis, endpoint, {
+              body: JSON.stringify({
+                name: reader.did,
+                objects: {},
+                probe: "bootstrap",
+              }),
+              method: "POST",
+            })
+          );
+
+          if (!result.ok) {
+            return yield* refuse("Cold seed failed");
+          }
+        }
+
+        return yield* Effect.void;
+      })
+    );
+    yield* Effect.scoped(
+      Effect.gen(function* standby() {
+        const endpoint = yield* serveLocal(inputs, docs, "standby", storage);
+
+        const result = yield* Effect.promise(
+          fetch.bind(globalThis, endpoint, {})
+        );
+
+        if (result.status !== 503) {
+          return yield* refuse("Standby is open");
+        }
+
+        return yield* Effect.void;
+      })
+    );
+
+    return yield* serveLocal(inputs, docs, "rehearsal", storage);
+  });
+
   const replica =
     process.argv[2] === "local"
-      ? yield* local()
+      ? yield* localReplica
       : yield* Config.String("REPLICA_ORIGIN");
 
   if (

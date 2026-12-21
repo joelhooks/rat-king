@@ -81,6 +81,13 @@ export const Snapshot = Schema.Struct({
   watermark,
 });
 
+export const cellKey = (cell: typeof Cell.Type) =>
+  `${cell.binding}:${cell.name}`;
+
+export const pendingKey = (
+  cut: Pick<typeof Snapshot.Type, "name" | "binding" | "watermark" | "previous">
+) => `pending/${cellKey(cut)}/${cut.watermark}/${cut.previous ?? "seed"}`;
+
 export const maxBytes = 4_000_000;
 
 export const fauxCell = (cell: typeof Cell.Type) =>

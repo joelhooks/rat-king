@@ -1,13 +1,22 @@
-import { Effect, flow, Schema } from "effect";
+import { Clock, Effect, flow, Schema } from "effect";
 import { constant } from "effect/Function";
 
-import { syncReplica } from "../../src/replica-worker.ts";
+import standby, { syncReplica } from "../../src/replica-worker.ts";
 import type { ReplicaBindings } from "../../src/replica-worker.ts";
+import type { Agent } from "./replica-agent.ts";
+import type { Desk } from "./replica-desk.ts";
+import type { Issuer } from "./replica-issuer.ts";
 import type { Mailbox } from "./replica-mailbox.ts";
 
 export { Mailbox } from "./replica-mailbox.ts";
 
-export { Agent, AuthTokens, Desk, Issuer } from "../../src/replica-worker.ts";
+export { Agent } from "./replica-agent.ts";
+
+export { Desk } from "./replica-desk.ts";
+
+export { Issuer } from "./replica-issuer.ts";
+
+export { AuthTokens } from "../../src/replica-worker.ts";
 
 const Input = Schema.Struct({
   name: Schema.String,
@@ -19,43 +28,135 @@ export default {
   fetch: flow(
     (
       request: Request,
-      env: { MAILBOX: DurableObjectNamespace<Mailbox> } & ReplicaBindings
+      env: {
+        MAILBOX: DurableObjectNamespace<Mailbox>;
+        AGENT: DurableObjectNamespace<Agent>;
+        DESK: DurableObjectNamespace<Desk>;
+        ISSUER: DurableObjectNamespace<Issuer>;
+      } & ReplicaBindings
     ) =>
       Effect.gen(function* testReplica() {
         if (request.method !== "POST") {
-          return new Response(null, { status: 405 });
+          return standby.fetch(request);
         }
 
         const { name, objects, probe } = yield* Schema.decodeUnknownEffect(
           Input
         )(yield* Effect.promise(request.json.bind(request)));
 
+        if (new URL(request.url).pathname === "/classes") {
+          const results = [];
+
+          for (const binding of [
+            "AGENT",
+            "ISSUER",
+            "DESK",
+            "MAILBOX",
+          ] as const) {
+            const cell = env[binding].getByName(
+              binding === "ISSUER" ? "issuer" : name
+            );
+
+            results.push(yield* Effect.promise(constant(cell.exercise(probe))));
+          }
+
+          return Response.json(results);
+        }
+
         const stub: DurableObjectStub<Mailbox> = env.MAILBOX.getByName(name);
         const cold = yield* Effect.promise(constant(stub.probe()));
 
+        const pending = new Map(Object.entries(objects));
+        const poison = new Set<string>();
+
         const lookup = (key: string) => {
-          const value = objects[key];
+          const value = pending.get(key);
 
           return value === undefined
             ? null
             : Object.assign(new Response(value), { size: value.length });
         };
 
-        const synced = yield* syncReplica({
+        const now = yield* Clock.currentTimeMillis;
+
+        const bindings: ReplicaBindings = {
           ...env,
           REPLICA: {
-            delete: flow(constant(Effect.void), Effect.runPromise),
+            delete: flow(
+              (key: string) =>
+                Effect.sync(() => {
+                  pending.delete(key);
+                }),
+              Effect.runPromise
+            ),
             get: flow(lookup, Effect.succeed, Effect.runPromise),
             list: flow(
               constant({
-                objects: Object.keys(objects).map((key) => ({ key })),
+                objects: Object.keys(objects).map((key) => ({
+                  key,
+                  uploaded: { getTime: constant(now) },
+                })),
                 truncated: false,
               }),
               Effect.succeed,
               Effect.runPromise
             ),
+            put: flow(
+              (key: string) =>
+                Effect.sync(() => {
+                  poison.add(key);
+
+                  return null;
+                }),
+              Effect.runPromise
+            ),
           },
-        });
+        };
+
+        if (new URL(request.url).pathname === "/cron") {
+          const jobs: Promise<unknown>[] = [];
+
+          for (const cron of ["first", "overlap"]) {
+            standby.scheduled({ cron }, bindings, {
+              waitUntil: (job) => {
+                jobs.push(job);
+              },
+            });
+          }
+
+          yield* Effect.all(
+            jobs.map((job) => Effect.promise(constant(job))),
+            { concurrency: "unbounded" }
+          );
+          const receipts = [];
+
+          for (const target of [name, probe]) {
+            receipts.push(
+              yield* Effect.promise(
+                constant(
+                  env.AUTH_TOKENS.getByName(target).consume(
+                    "fixture",
+                    "original",
+                    100,
+                    0
+                  )
+                )
+              )
+            );
+          }
+
+          return Response.json({
+            pending: pending.size,
+            poison: [...poison],
+            receipts,
+          });
+        }
+
+        const synced = yield* syncReplica(bindings);
+
+        if (synced.failed > 0) {
+          return new Response(null, { status: 409 });
+        }
 
         const auth = env.AUTH_TOKENS.getByName(name);
 
