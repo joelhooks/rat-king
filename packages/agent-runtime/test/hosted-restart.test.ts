@@ -1,0 +1,342 @@
+/* oxlint-disable typescript/promise-function-async -- Direct SDK Promise thunks and scripted faux responses. */
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
+import {
+  fauxAssistantMessage,
+  fauxProvider,
+} from "@earendil-works/pi-ai/providers/faux";
+import type { FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
+import {
+  CompactionTask,
+  createRegistry,
+  Harness,
+} from "@earendil-works/pi-durable";
+import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
+import { it } from "@effect/vitest";
+import { Deferred, Effect, Layer } from "effect";
+import { expect } from "vitest";
+
+import { seal } from "../../envelope/src/envelope.ts";
+import {
+  payload,
+  sealed,
+  recipientDid,
+  senderDid,
+} from "../../envelope/test/helpers.ts";
+import {
+  AgentJournal,
+  AgentKeys,
+  AgentMailbox,
+  drainMailbox,
+  Journal,
+} from "../src/mailbox-loop.ts";
+import { piDurableLayer } from "../src/pi-durable.ts";
+import {
+  AgentHarness,
+  HarnessFailure,
+  RequestId,
+  SubmissionId,
+} from "../src/port.ts";
+import { restartStorage } from "./restart-storage.ts";
+
+const model = { modelId: "faux-1", provider: "faux" };
+
+const agent = { thinkingLevel: "off" } as const;
+
+const answer = fauxAssistantMessage("Faux agent answer.");
+
+const next = RequestId.make("sender/next");
+
+const runtime = (respond: FauxResponseFactory) => {
+  const models = createModels();
+  const faux = fauxProvider({ api: "faux" });
+  faux.setResponses(Array.from({ length: 10 }, () => respond));
+  models.setProvider(faux.provider);
+
+  return {
+    models,
+    registry: createRegistry(),
+    settings: {
+      retry: { baseDelayMs: 0, enabled: false, maxRetries: 0 },
+      stream: { maxRetries: 0, timeoutMs: 45_000 },
+    },
+  };
+};
+
+const hold = (
+  started: Deferred.Deferred<boolean>,
+  signal: AbortSignal | undefined
+) =>
+  // @effect-diagnostics newPromise:off -- The faux provider awaits its abort signal outside Effect.
+  // oxlint-disable-next-line promise/avoid-new -- Hold the provider until Harness.close signals the running invocation.
+  new Promise<typeof answer>((resolve) => {
+    signal?.addEventListener(
+      "abort",
+      () => {
+        resolve(answer);
+      },
+      { once: true }
+    );
+    Deferred.doneUnsafe(started, Effect.succeed(true));
+  });
+
+const interrupt = (storage: SqliteStorage, respond: FauxResponseFactory) =>
+  Effect.gen(function* start() {
+    const harness = yield* Effect.acquireRelease(
+      Effect.promise(() =>
+        Harness.open(storage, runtime(respond), BACKGROUND_CONTEXT)
+      ),
+      (owned) => Effect.promise(() => owned.close(BACKGROUND_CONTEXT))
+    );
+
+    const root = yield* Effect.promise(() =>
+      harness.root(BACKGROUND_CONTEXT, { agent: { ...agent, model } })
+    );
+
+    return { harness, root };
+  });
+
+const sendNext = Effect.gen(function* sendNext() {
+  const harness = yield* AgentHarness;
+  yield* harness.resume(next);
+
+  const id = yield* harness.submit({
+    content: "next question",
+    requestId: next,
+  });
+
+  expect(yield* harness.wait(id)).toMatchObject({
+    answer: "Faux agent answer.",
+  });
+});
+
+it.live(
+  "an interrupted automatic compaction resumes after restart without blocking the next input",
+  () =>
+    Effect.gen(function* restart() {
+      const executor = yield* restartStorage;
+      const started = yield* Deferred.make<boolean>();
+
+      const storage = yield* Effect.promise(() =>
+        SqliteStorage.open(executor())
+      );
+
+      yield* Effect.scoped(
+        Effect.gen(function* compact() {
+          const { harness, root } = yield* interrupt(
+            storage,
+            (_context, options) =>
+              options?.cacheRetention === "none"
+                ? hold(started, options.signal)
+                : answer
+          );
+
+          for (let i = 0; i < 3; i += 1) {
+            const submission = yield* Effect.promise(() =>
+              root.submit(
+                {
+                  content: "word ".repeat(20_000),
+                  requestId: `sender/${i}`,
+                  type: "input",
+                },
+                BACKGROUND_CONTEXT
+              )
+            );
+
+            expect(
+              (yield* Effect.promise(() => submission.wait(BACKGROUND_CONTEXT)))
+                .status
+            ).toBe("done");
+          }
+
+          yield* Deferred.await(started);
+
+          const pending = yield* Effect.promise(() =>
+            harness.inspect(BACKGROUND_CONTEXT)
+          );
+
+          expect(pending.submissions).toHaveLength(0);
+          expect(pending.tasks).toMatchObject([
+            {
+              record: {
+                background: true,
+                kind: CompactionTask.definition.name,
+              },
+            },
+          ]);
+        })
+      );
+
+      const reopened = yield* Effect.promise(() =>
+        SqliteStorage.open(executor())
+      );
+
+      const resumed = yield* Deferred.make<boolean>();
+
+      const options = runtime((_context, stream) => {
+        if (stream?.cacheRetention === "none") {
+          Deferred.doneUnsafe(resumed, Effect.succeed(true));
+
+          return fauxAssistantMessage("summary");
+        }
+
+        return answer;
+      });
+
+      yield* Effect.scoped(
+        Effect.gen(function* afterRestart() {
+          yield* sendNext;
+          yield* Deferred.await(resumed);
+        }).pipe(
+          Effect.provide(piDurableLayer(reopened, options, model, agent, true))
+        )
+      );
+    }),
+  15_000
+);
+
+const abandoned = RequestId.make(`${senderDid}/${payload().aad.messageId}`);
+
+const interruptedInput = Effect.gen(function* interruptedInput() {
+  const executor = yield* restartStorage;
+  const started = yield* Deferred.make<boolean>();
+  const storage = yield* Effect.promise(() => SqliteStorage.open(executor()));
+
+  const id = yield* Effect.scoped(
+    Effect.gen(function* active() {
+      const { root } = yield* interrupt(storage, (_context, options) =>
+        hold(started, options?.signal)
+      );
+
+      const submission = yield* Effect.promise(() =>
+        root.submit(
+          { content: "abandoned input", requestId: abandoned, type: "input" },
+          BACKGROUND_CONTEXT
+        )
+      );
+
+      yield* Deferred.await(started);
+
+      return SubmissionId.make(submission.id);
+    })
+  );
+
+  const { keys, envelope } = yield* sealed();
+
+  const fresh = yield* seal({
+    payload: payload("3m7x2ka4xv22b"),
+    recipientKey: keys.recipient.publicKey,
+    recipientKeyId: `${recipientDid}#encryption`,
+    signingKey: keys.sender.privateKey,
+    signingKeyId: `${senderDid}#atproto`,
+  });
+
+  const calls: string[] = [];
+  const reopened = yield* Effect.promise(() => SqliteStorage.open(executor()));
+
+  const options = runtime((context) => {
+    calls.push(JSON.stringify(context.messages));
+
+    return answer;
+  });
+
+  const replies: string[] = [];
+
+  const services = (snapshot: "failed" | "eligible" | "settled" | "unowned") =>
+    Layer.mergeAll(
+      Layer.succeed(AgentKeys, {
+        agreement: keys.recipient.privateKey,
+        did: recipientDid,
+        resolve: (_did, _keyId, purpose) =>
+          Effect.succeed(
+            purpose === "authentication"
+              ? keys.sender.publicKey
+              : keys.recipient.publicKey
+          ),
+        signing: keys.sender.privateKey,
+      }),
+      Layer.succeed(AgentJournal, {
+        read: (requestId) =>
+          Effect.succeed(
+            requestId === abandoned && snapshot !== "unowned"
+              ? Journal.cases.submitted.make({ id, replyId: "3m7x2ka4xv22c" })
+              : undefined
+          ),
+        replyId: () => Effect.succeed("3m7x2ka4xv22d"),
+        write: () => Effect.void,
+      }),
+      Layer.succeed(AgentMailbox, {
+        ack: () => Effect.void,
+        fail: () => Effect.die("unexpected mailbox failure"),
+        inject: () => Effect.void,
+        pending: () =>
+          snapshot === "failed"
+            ? Effect.fail(
+                new HarnessFailure({
+                  operation: "list",
+                  reason: "partial snapshot",
+                })
+              )
+            : Effect.succeed([
+                {
+                  admittedAt: "2026-01-01T00:00:00Z",
+                  envelope: snapshot === "eligible" ? envelope : fresh,
+                },
+              ]),
+        send: (reply) =>
+          Effect.sync(() => {
+            replies.push(reply.aad.messageId);
+          }),
+      })
+    );
+
+  return {
+    calls,
+    id,
+    layer: piDurableLayer(reopened, options, model, agent, true),
+    replies,
+    run: (snapshot: Parameters<typeof services>[0]) =>
+      drainMailbox({ wakeSince: 0 }).pipe(Effect.provide(services(snapshot))),
+  };
+});
+
+it.live(
+  "a settled mailbox input is aborted before scheduler restart and the next question is answered",
+  () =>
+    Effect.gen(function* recover() {
+      const fixture = yield* interruptedInput;
+      yield* Effect.gen(function* reconcile() {
+        const harness = yield* AgentHarness;
+        yield* fixture.run("settled");
+        expect(yield* harness.wait(fixture.id)).toMatchObject({
+          reason: "aborted",
+        });
+      }).pipe(Effect.provide(fixture.layer));
+      expect(fixture.replies).toHaveLength(1);
+      expect(fixture.calls).toHaveLength(1);
+      expect(fixture.calls[0]).not.toContain("abandoned input");
+    })
+);
+
+it.live("a failed snapshot cannot abort or resume a still-eligible input", () =>
+  Effect.gen(function* incomplete() {
+    const fixture = yield* interruptedInput;
+    yield* Effect.gen(function* retry() {
+      const harness = yield* AgentHarness;
+      expect(yield* fixture.run("failed").pipe(Effect.flip)).toMatchObject({
+        operation: "list",
+      });
+      expect(fixture.calls).toHaveLength(0);
+      expect(yield* fixture.run("unowned").pipe(Effect.flip)).toMatchObject({
+        operation: "resume",
+      });
+      yield* fixture.run("eligible");
+      expect(yield* harness.wait(fixture.id)).toMatchObject({
+        answer: "Faux agent answer.",
+      });
+    }).pipe(Effect.provide(fixture.layer));
+    expect(fixture.calls).toHaveLength(1);
+    expect(fixture.calls[0]).toContain("abandoned input");
+    expect(fixture.replies).toHaveLength(1);
+  })
+);

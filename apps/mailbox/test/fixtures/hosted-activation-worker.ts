@@ -222,6 +222,19 @@ export default {
         "The peer answered an automated reply"
       );
 
+      yield* Effect.promise(() => mailbox.breakSnapshot());
+      yield* Effect.promise(() => agent.makeDue());
+      yield* Effect.promise(() => agent.tick());
+      const partial = yield* Effect.promise(() => agent.evidence());
+
+      yield* assert(
+        partial.diagnostic[0]?.value === "list" &&
+          partial.drain[0]?.value === "failed" &&
+          partial.submissions.length === done.submissions.length &&
+          (yield* Effect.promise(() => agent.due())) !== null,
+        "Incomplete snapshot was treated as authoritative"
+      );
+
       return yield* Effect.void;
     }),
     Effect.scoped,

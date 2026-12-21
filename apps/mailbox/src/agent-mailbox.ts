@@ -36,6 +36,22 @@ export const resolveAgentKey =
       )
     );
 
+const matchesSnapshot = (
+  receipt: Defs.ReceiptValue,
+  seq: number,
+  did: string
+) =>
+  receipt.seq === seq &&
+  Defs.isDeliveryStateKnown(receipt.state) &&
+  receipt.recipientDid === did;
+
+const matchesAdmission = ({ envelope, receipt }: Defs.MessageEventValue) =>
+  envelope.aad.senderDid === receipt.message.senderDid &&
+  envelope.aad.messageId ===
+    (receipt.delegatedFor === undefined
+      ? receipt.message.messageId
+      : receipt.originalId);
+
 interface LocalListParams {
   recipientDid: string;
   cursor?: string;
@@ -245,6 +261,13 @@ export const agentMailbox = (env: Bindings, did: string, signing: CryptoKey) =>
           const messages = new Map<string, PendingMail & { state: string }>();
 
           let cursor: string | undefined;
+          let through: number | undefined;
+          let seen = 0;
+
+          const incomplete = new HarnessFailure({
+            operation: "list",
+            reason: "Incomplete mailbox snapshot",
+          });
 
           do {
             const params: LocalListParams = { recipientDid: did };
@@ -257,12 +280,32 @@ export const agentMailbox = (env: Bindings, did: string, signing: CryptoKey) =>
               Effect.flatMap(Schema.decodeUnknownEffect(List.Output))
             );
 
+            through ??= page.throughSeq;
+
+            if (
+              page.throughSeq !== through ||
+              (page.cursor !== undefined &&
+                (page.cursor === "" || page.events.length === 0))
+            ) {
+              return yield* incomplete;
+            }
+
             for (const raw of page.events) {
+              seen += 1;
+
+              if (raw.seq !== seen || seen > through) {
+                return yield* incomplete;
+              }
+
+              if (raw.$type === "sh.mschf.ratking.attention.receipt") {
+                continue;
+              }
+
               if (
                 raw.$type !== "sh.mschf.ratking.defs#messageEvent" &&
                 raw.$type !== "sh.mschf.ratking.defs#receiptEvent"
               ) {
-                continue;
+                return yield* incomplete;
               }
 
               const event = yield* Schema.decodeUnknownEffect(
@@ -271,9 +314,17 @@ export const agentMailbox = (env: Bindings, did: string, signing: CryptoKey) =>
                 )
               )(raw);
 
+              if (!matchesSnapshot(event.receipt, raw.seq, did)) {
+                return yield* incomplete;
+              }
+
               const key = `${event.receipt.message.senderDid}/${event.receipt.message.messageId}`;
 
               if (Schema.is(Defs.MessageEvent)(event)) {
+                if (messages.has(key) || !matchesAdmission(event)) {
+                  return yield* incomplete;
+                }
+
                 messages.set(key, {
                   admittedAt: event.receipt.recordedAt,
                   envelope: event.envelope,
@@ -282,14 +333,20 @@ export const agentMailbox = (env: Bindings, did: string, signing: CryptoKey) =>
               } else {
                 const item = messages.get(key);
 
-                if (item !== undefined) {
-                  item.state = event.receipt.state;
+                if (item === undefined) {
+                  return yield* incomplete;
                 }
+
+                item.state = event.receipt.state;
               }
             }
 
             ({ cursor } = page);
           } while (cursor !== undefined);
+
+          if (seen !== through) {
+            return yield* incomplete;
+          }
 
           return [...messages.values()].flatMap((item) =>
             ["accepted", "queued", "delivered"].includes(item.state)

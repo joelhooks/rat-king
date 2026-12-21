@@ -104,6 +104,7 @@ it.effect.prop(
                 }),
             }),
             Layer.succeed(AgentHarness, {
+              reconcile: () => Effect.void,
               resume: () => Effect.void,
               submit: ({ content }) =>
                 Effect.sync(() => {

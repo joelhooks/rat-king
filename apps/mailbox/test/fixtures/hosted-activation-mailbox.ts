@@ -20,6 +20,12 @@ export class Mailbox extends ProductionMailbox {
     super.recordWake(sender, tid, outcome);
   }
 
+  breakSnapshot() {
+    this.ctx.storage.sql.exec(
+      "UPDATE events SET value=json_set(value, '$.seq', 3) WHERE seq=2"
+    );
+  }
+
   backdateAdmission() {
     this.ctx.storage.sql.exec(
       "UPDATE events SET value=json_set(value, '$.receipt.recordedAt', '2019-12-31T23:59:59.999Z') WHERE seq=(SELECT MIN(seq) FROM events WHERE json_type(value,'$.envelope')='object')"

@@ -4,7 +4,9 @@ A pi-durable Harness answers inside a celld v0.6.1 Durable Object using the obje
 
 ## Port and adapter
 
-`src/port.ts` owns Effect Schema contracts and the `AgentHarness` service: `submit({ requestId, content })` returns a branded submission ID, `wait(id)` returns `Done { id, answer }` or `Unanswered { id, reason }`, and `resume(requestId)` continues checkpointed work only when there is no unrelated unfinished submission. The underlying scheduler resumes all work, so unrelated pending work requires reconciliation before activation. Operations fail with `HarnessFailure`. The public port imports no pi-durable, chord or pi-ai types.
+`src/port.ts` owns Effect Schema contracts and the `AgentHarness` service: `submit({ requestId, content })` returns a branded submission ID, `wait(id)` returns `Done { id, answer }` or `Unanswered { id, reason }`, and `resume(requestId)` continues checkpointed work only when there is no unrelated unfinished submission. The scheduler resumes all work together. A root conversation’s interrupted background compaction may continue without an unfinished input. A model switch still needs an idle harness. Operations fail with `HarnessFailure`. The public port imports no pi-durable, chord or pi-ai types.
+
+Before restarting, the hosted loop reads every page through one fixed mailbox watermark. A gap, unknown state, inconsistent page or read failure logs an error and stops the drain without cancelling or resuming work. Only a root input absent from that complete pending set and matched to a pending or submitted journal checkpoint can be withdrawn. For a placed input the adapter requires an exclusive run. It marks the generation aborted and omits that input from future model context before starting the scheduler to settle the abort. Other unfinished requests still block resume.
 
 `piDurableLayer(storage, options, model)` implements that port. Its scoped Layer owns one Harness and closes it on scope exit. Provider setup stays in the adapter's caller. Without model bindings the test installs faux; with model bindings it installs model gateway. One Harness owns each storage.
 

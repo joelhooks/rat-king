@@ -110,6 +110,11 @@ it.effect(
       }
 
       expect(
+        output.match(
+          /Hosted mailbox snapshot unavailable; no inputs reconciled/gu
+        )
+      ).toHaveLength(1);
+      expect(
         output.match(/Hosted wake attempt could not be recorded/gu)
       ).toHaveLength(1);
     }).pipe(Effect.provide(NodeServices.layer)),
