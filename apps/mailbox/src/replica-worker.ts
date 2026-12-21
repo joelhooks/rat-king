@@ -9,6 +9,7 @@ import type { Issuer } from "./replica-issuer.ts";
 import type { Mailbox } from "./replica-mailbox.ts";
 import { drain } from "./replica-queue.ts";
 import type { Queue } from "./replica-queue.ts";
+import { inspectReplica } from "./replica-status.ts";
 
 export { Mailbox } from "./replica-mailbox.ts";
 
@@ -49,7 +50,8 @@ export default {
     ctx.waitUntil(
       Effect.runPromise(
         syncReplica(env).pipe(
-          Effect.tap((result) => Effect.logInfo("REPLICA_SYNC", result))
+          Effect.tap((result) => Effect.logInfo("REPLICA_SYNC", result)),
+          Effect.tap(() => inspectReplica(env))
         )
       )
     );

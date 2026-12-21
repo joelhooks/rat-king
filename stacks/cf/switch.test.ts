@@ -156,9 +156,47 @@ it.live.prop(
         })
       );
       const resumed = yield* serveLocal(inputs, docs, "replica", replica);
+
+      const inspect = Effect.fn("Test.inspect")(function* inspect() {
+        const objects = {
+          "inspect/01234567-89ab-cdef-0123-456789abcdef": JSON.stringify({
+            ...cell,
+            challenge: true,
+          }),
+        };
+
+        const result = yield* Effect.promise(
+          fetch.bind(globalThis, `${resumed}/inspect`, {
+            body: JSON.stringify({
+              name: reader.did,
+              objects,
+              probe: "status",
+            }),
+            method: "POST",
+          })
+        );
+
+        expect(result.status).toBe(200);
+
+        return yield* Effect.promise(result.json.bind(result));
+      });
+
+      expect(yield* inspect()).toMatchObject({
+        ...cell,
+        alarm: null,
+        challenge: true,
+        diverged: true,
+        watermark: mark(2),
+      });
       expect(yield* sendCut(resumed, 3, mark(2))).toBe(409);
       expect(yield* sendCut(resumed, 2, null)).toBe(409);
       expect(yield* sendCut(resumed, 4, null)).toBe(200);
+      expect(yield* inspect()).toMatchObject({
+        ...cell,
+        alarm: null,
+        diverged: false,
+        watermark: mark(4),
+      });
       expect(yield* sendCut(resumed, 5, mark(4))).toBe(200);
     }).pipe(
       Effect.scoped,

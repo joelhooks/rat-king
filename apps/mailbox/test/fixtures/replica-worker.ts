@@ -1,6 +1,7 @@
 import { Clock, Effect, flow, Schema } from "effect";
 import { constant } from "effect/Function";
 
+import { inspectReplica } from "../../src/replica-status.ts";
 import standby, { syncReplica } from "../../src/replica-worker.ts";
 import type { ReplicaBindings } from "../../src/replica-worker.ts";
 import type { Agent } from "./replica-agent.ts";
@@ -68,6 +69,7 @@ export default {
 
         const pending = new Map(Object.entries(objects));
         const poison = new Set<string>();
+        const reports: string[] = [];
 
         const lookup = (key: string) => {
           const value = pending.get(key);
@@ -75,7 +77,7 @@ export default {
           return value === undefined
             ? null
             : Object.assign(new Response(value), {
-                etag: "fixture",
+                etag: value,
                 size: value.length,
               });
         };
@@ -105,8 +107,37 @@ export default {
               Effect.runPromise
             ),
             put: flow(
-              (key: string) =>
+              (
+                key: string,
+                value: string | ReadableStream<Uint8Array>,
+                options?: Parameters<ReplicaBindings["REPLICA"]["put"]>[2]
+              ) =>
                 Effect.sync(() => {
+                  if (
+                    key.startsWith("challenge/") &&
+                    Schema.is(Schema.String)(value) &&
+                    options !== undefined
+                  ) {
+                    const condition = options.onlyIf;
+
+                    if (
+                      "etagMatches" in condition
+                        ? pending.get(key) !== condition.etagMatches
+                        : pending.has(key)
+                    ) {
+                      return null;
+                    }
+
+                    pending.set(key, value);
+                  }
+
+                  if (
+                    key.startsWith("status/") &&
+                    Schema.is(Schema.String)(value)
+                  ) {
+                    reports.push(value);
+                  }
+
                   if (key.startsWith("poison/")) {
                     poison.add(key);
                   }
@@ -117,6 +148,12 @@ export default {
             ),
           },
         };
+
+        if (new URL(request.url).pathname === "/inspect") {
+          yield* inspectReplica(bindings);
+
+          return new Response(reports[0]);
+        }
 
         if (new URL(request.url).pathname === "/cron") {
           const jobs: Promise<unknown>[] = [];
