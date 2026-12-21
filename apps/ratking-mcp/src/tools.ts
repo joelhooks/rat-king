@@ -1,7 +1,13 @@
 /* oxlint-disable rat-stack-boundaries/no-hand-rolled-surface -- MCP projects the existing RatKing/Inbox client contracts; no defineContract/toToolkit package exists in this repository. */
+import { projectJsonTool } from "@rat-king/capability/json-tool";
 import { sendingOptions } from "@rat-king/ratking-client/compose";
 import { Settings } from "@rat-king/ratking-client/config";
 import { Directory } from "@rat-king/ratking-client/directory";
+import {
+  Ask,
+  messageFields,
+  Whoami,
+} from "@rat-king/ratking-client/operations";
 import { quoteMail } from "@rat-king/ratking-client/quoted-mail";
 import { Inbox, NotDelivered, RatKing } from "@rat-king/ratking-client/ratking";
 import type {
@@ -16,40 +22,15 @@ import { McpServer, Tool, Toolkit } from "effect/ai";
 
 const Text = Schema.NonEmptyString;
 
-const sending = {
-  cc: Schema.optionalKey(Schema.Array(Text)),
-  ccOnPurpose: Schema.optionalKey(Schema.Boolean),
-  encrypt: Schema.optionalKey(Schema.Boolean),
-  message: Schema.String,
-  quiet: Schema.optionalKey(Schema.Boolean),
-  summary: Text,
-  to: Text,
-};
-
 export const tools = Toolkit.make(
-  Tool.make("whoami", {
-    description:
-      "Return this bot's name and public DID. Never provisions a missing key.",
-    parameters: Tool.EmptyParams,
-    success: Schema.Json,
-  })
-    .annotate(Tool.Destructive, false)
-    .annotate(Tool.Readonly, true),
+  projectJsonTool(Whoami),
   Tool.make("send", {
     description:
       "Send signed mail. Use encrypt: true for sensitive content. quiet defers the recipient wake; cc gets a quiet copy.",
-    parameters: Schema.Struct(sending),
+    parameters: Schema.Struct(messageFields),
     success: Schema.Json,
   }).annotate(Tool.Destructive, false),
-  Tool.make("ask", {
-    description:
-      "Ask asynchronously. Returns immediately; the reply arrives as mail. quiet asks are refused.",
-    parameters: Schema.Struct({
-      ...sending,
-      dueBy: Schema.optionalKey(Schema.Int),
-    }),
-    success: Schema.Json,
-  }).annotate(Tool.Destructive, false),
+  projectJsonTool(Ask),
   Tool.make("reply", {
     description:
       "Reply by full message id, to all thread participants by default.",
@@ -223,12 +204,7 @@ const makeHandlers = Effect.fn("RatkingMcp.makeHandlers")(
 
     const attached = yield* Effect.cached(
       citizen === undefined
-        ? inbox.attach(name).pipe(
-            Effect.map(({ name: attachedName, did }) => ({
-              did,
-              name: attachedName,
-            }))
-          )
+        ? inbox.attach(name).pipe(Effect.map(Whoami.project))
         : Effect.succeed(citizen.identity)
     );
 
@@ -324,7 +300,7 @@ const makeHandlers = Effect.fn("RatkingMcp.makeHandlers")(
               })
             )
           : report(citizen.ack(ids)),
-      ask: (args) =>
+      [Ask.name]: (args) =>
         named(
           Effect.gen(function* ask() {
             const { clamp, options } = optionsFor(args);
@@ -338,15 +314,12 @@ const makeHandlers = Effect.fn("RatkingMcp.makeHandlers")(
               Object.assign(askingOptions, { cc: args.cc });
             }
 
-            if (args.dueBy !== undefined) {
-              Object.assign(askingOptions, { dueBy: args.dueBy });
-            }
-
-            const asking = yield* ratking.ask(
+            const asking = yield* Ask.invoke(
+              ratking,
               args.to,
               withSummaryLead(clamp?.full, args.message) ?? "",
-              "10 minutes",
-              askingOptions
+              askingOptions,
+              { dueBy: args.dueBy }
             );
 
             return { delivered: delivery(asking.delivered) };
@@ -493,10 +466,7 @@ const makeHandlers = Effect.fn("RatkingMcp.makeHandlers")(
         citizen === undefined
           ? Effect.succeed({ batch: null })
           : report(citizen.wake),
-      whoami: () =>
-        report(
-          attached.pipe(Effect.map((me) => ({ did: me.did, name: me.name })))
-        ),
+      [Whoami.name]: () => report(attached.pipe(Effect.map(Whoami.project))),
     });
   }
 );

@@ -4,9 +4,10 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./src/ratking.ts",
+    ".": "./src/public.ts",
     "./config": "./src/config.ts",
     "./name": "./src/name.ts",
+    "./operations": "./src/operations.ts",
     "./outbox": "./src/outbox.ts",
     "./process-probe": "./src/process-probe.ts",
     "./ratking": "./src/ratking.ts",

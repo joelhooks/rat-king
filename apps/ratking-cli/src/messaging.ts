@@ -6,6 +6,7 @@ import {
 import { sendingOptions } from "@rat-king/ratking-client/compose";
 import { requireDeskEncryption } from "@rat-king/ratking-client/desk-encrypt";
 import { hostReaderRunning } from "@rat-king/ratking-client/host-reader";
+import { Ask } from "@rat-king/ratking-client/operations";
 import {
   outboxStatusLine,
   outboxNotices,
@@ -51,8 +52,6 @@ import { recordSent } from "./sent.ts";
 import { commonFlags, groundOf, peeking, sending, toggle } from "./session.ts";
 import { deadLetter } from "./t3-dead-letter.ts";
 import { t3Thread } from "./t3.ts";
-
-const ASK_WINDOW = "10 minutes";
 
 const replyMailboxLine = (name: string, as: Option.Option<string>) =>
   `Replies go to ${name}: ratking inbox${Option.isSome(as) ? ` --as ${name}` : ""}`;
@@ -355,7 +354,7 @@ export const sendCommand = Command.make(
 );
 
 export const askCommand = Command.make(
-  "ask",
+  Ask.name,
   {
     ...commonFlags,
     allowSecret: allowSecretFlag,
@@ -372,7 +371,7 @@ export const askCommand = Command.make(
   },
   (args) =>
     sending(
-      "ask",
+      Ask.name,
       args,
       preflightBody(args.body, args.to),
       (me, text) =>
@@ -395,19 +394,16 @@ export const askCommand = Command.make(
             queue: yield* hostReaderRunning(me.name),
           };
 
-          if (Option.isSome(args.dueBy)) {
-            Object.assign(asking, { dueBy: args.dueBy.value });
-          }
-
-          if (args.wait) {
-            Object.assign(asking, { wait: true });
-          }
-
-          const { delivered, reply } = yield* ratking.ask(
+          const { delivered, reply } = yield* Ask.invoke(
+            ratking,
             args.to.trim(),
             message,
-            args.wait ? `${args.timeout} seconds` : ASK_WINDOW,
-            asking
+            asking,
+            {
+              dueBy: Option.getOrUndefined(args.dueBy),
+              wait: args.wait ? true : undefined,
+            },
+            args.wait ? `${args.timeout} seconds` : undefined
           );
 
           yield* recordSent({

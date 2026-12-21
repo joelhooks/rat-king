@@ -404,6 +404,9 @@ importers:
       '@modelcontextprotocol/sdk':
         specifier: 1.29.0
         version: 1.29.0(zod@4.6.5)
+      '@rat-king/capability':
+        specifier: workspace:*
+        version: link:../../packages/capability
       '@rat-king/ratking-client':
         specifier: workspace:*
         version: link:../../packages/ratking-client
