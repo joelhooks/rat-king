@@ -2,15 +2,15 @@ import * as Schema from "effect/Schema";
 
 import * as Runtime from "./runtime.ts";
 
-export const Main = Schema.StructWithRest(
+export const Main = Runtime.lexObject(
   Schema.Struct({
     $type: Schema.Literal("sh.mschf.agentgraph.outcome"),
-    checkIn: Runtime.lexString({ type: "string" }),
+    checkIn: Schema.String,
     gate: Runtime.lexString({
       enum: ["pass", "fail", "skip"],
       type: "string",
     }).pipe(Schema.decodeTo(Schema.Literals(["pass", "fail", "skip"]))),
-    landedAs: Schema.optionalKey(Runtime.lexString({ type: "string" })),
+    landedAs: Schema.optionalKey(Schema.String),
     outcome: Runtime.lexString({
       enum: ["committed", "rejected", "no_changes"],
       type: "string",
@@ -21,20 +21,7 @@ export const Main = Schema.StructWithRest(
       Schema.decodeTo(Schema.Literals(["0.1"]))
     ),
   }),
-  [Schema.Record(Schema.String, Runtime.Data)]
-).check(
-  Schema.makeFilter(
-    (value) =>
-      Object.keys(value).every((key) =>
-        ["$type", "checkIn", "gate", "landedAs", "outcome", "version"].includes(
-          key
-        )
-      ),
-    {
-      expected:
-        "only allowed keys: $type, checkIn, gate, landedAs, outcome, version",
-    }
-  )
+  true
 );
 
 export type MainValue = typeof Main.Type;

@@ -2,43 +2,37 @@ import * as Schema from "effect/Schema";
 
 import * as Runtime from "./runtime.ts";
 
-export const Asker = Schema.StructWithRest(
-  Schema.Struct({
-    messageId: Runtime.lexString({ type: "string" }),
-    name: Runtime.lexString({ type: "string" }),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+export const Asker = Runtime.lexObject(
+  Schema.Struct({ messageId: Schema.String, name: Schema.String })
 );
 
 export type AskerValue = typeof Asker.Type;
 
-export const Option = Schema.StructWithRest(
+export const Option = Runtime.lexObject(
   Schema.Struct({
-    id: Runtime.lexString({ type: "string" }),
-    label: Runtime.lexString({ type: "string" }),
-    outcome: Runtime.lexString({ type: "string" }),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+    id: Schema.String,
+    label: Schema.String,
+    outcome: Schema.String,
+  })
 );
 
 export type OptionValue = typeof Option.Type;
 
-export const Choice = Schema.StructWithRest(
+export const Choice = Runtime.lexObject(
   Schema.Struct({
-    key: Runtime.lexString({ type: "string" }),
-    label: Runtime.lexString({ type: "string" }),
+    key: Schema.String,
+    label: Schema.String,
     options: Schema.Array(Option).check(
       Schema.isMinLength(1),
       Schema.isMaxLength(9_007_199_254_740_991)
     ),
-    suggest: Runtime.lexString({ type: "string" }),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+    suggest: Schema.String,
+  })
 );
 
 export type ChoiceValue = typeof Choice.Type;
 
-export const Guard = Schema.StructWithRest(
+export const Guard = Runtime.lexObject(
   Schema.Struct({
     class: Runtime.lexString({
       enum: ["money", "signature", "outward"],
@@ -46,54 +40,43 @@ export const Guard = Schema.StructWithRest(
     }).pipe(
       Schema.decodeTo(Schema.Literals(["money", "signature", "outward"]))
     ),
-    specifics: Runtime.lexString({ type: "string" }),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+    specifics: Schema.String,
+  })
 );
 
 export type GuardValue = typeof Guard.Type;
 
-export const Reversible = Schema.StructWithRest(
-  Schema.Struct({
-    value: Schema.Boolean,
-    why: Runtime.lexString({ type: "string" }),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+export const Reversible = Runtime.lexObject(
+  Schema.Struct({ value: Schema.Boolean, why: Schema.String })
 );
 
 export type ReversibleValue = typeof Reversible.Type;
 
-export const Row = Schema.StructWithRest(
-  Schema.Struct({
-    label: Runtime.lexString({ type: "string" }),
-    on: Schema.Boolean,
-    v: Runtime.lexString({ type: "string" }),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+export const Row = Runtime.lexObject(
+  Schema.Struct({ label: Schema.String, on: Schema.Boolean, v: Schema.String })
 );
 
 export type RowValue = typeof Row.Type;
 
-export const Rows = Schema.StructWithRest(
+export const Rows = Runtime.lexObject(
   Schema.Struct({
     items: Schema.Array(Row).check(
       Schema.isMinLength(0),
       Schema.isMaxLength(9_007_199_254_740_991)
     ),
-    key: Runtime.lexString({ type: "string" }),
-    label: Runtime.lexString({ type: "string" }),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+    key: Schema.String,
+    label: Schema.String,
+  })
 );
 
 export type RowsValue = typeof Rows.Type;
 
-export const Main = Schema.StructWithRest(
+export const Main = Runtime.lexObject(
   Schema.Struct({
     $type: Schema.Literal("sh.mschf.ratking.desk.item"),
     asker: Schema.optionalKey(Asker),
     assumes: Schema.optionalKey(
-      Schema.Array(Runtime.lexString({ type: "string" })).check(
+      Schema.Array(Schema.String).check(
         Schema.isMinLength(0),
         Schema.isMaxLength(8)
       )
@@ -105,7 +88,7 @@ export const Main = Schema.StructWithRest(
         type: "string",
       }).pipe(Schema.decodeTo(Schema.Literals(["joel-only", "family-ok"])))
     ),
-    body: Runtime.lexString({ type: "string" }),
+    body: Schema.String,
     choices: Schema.Array(Choice).check(
       Schema.isMinLength(0),
       Schema.isMaxLength(9_007_199_254_740_991)
@@ -126,7 +109,7 @@ export const Main = Schema.StructWithRest(
       )
     ),
     guard: Schema.optionalKey(Guard),
-    itemId: Runtime.lexString({ type: "string" }),
+    itemId: Schema.String,
     kind: Runtime.lexString({
       enum: ["decision", "approval", "blocked", "done", "fyi"],
       type: "string",
@@ -135,8 +118,8 @@ export const Main = Schema.StructWithRest(
         Schema.Literals(["decision", "approval", "blocked", "done", "fyi"])
       )
     ),
-    project: Runtime.lexString({ type: "string" }),
-    refs: Schema.Array(Runtime.lexString({ type: "string" })).check(
+    project: Schema.String,
+    refs: Schema.Array(Schema.String).check(
       Schema.isMinLength(0),
       Schema.isMaxLength(9_007_199_254_740_991)
     ),
@@ -148,17 +131,16 @@ export const Main = Schema.StructWithRest(
         type: "string",
       }).check(Schema.isPattern(/^[^\r\n]*$/u))
     ),
-    supersedes: Schema.optionalKey(Runtime.lexString({ type: "string" })),
-    title: Runtime.lexString({ type: "string" }),
+    supersedes: Schema.optionalKey(Schema.String),
+    title: Schema.String,
     urgency: Schema.optionalKey(
       Runtime.lexString({
         enum: ["now", "today", "later"],
         type: "string",
       }).pipe(Schema.decodeTo(Schema.Literals(["now", "today", "later"])))
     ),
-    why: Runtime.lexString({ type: "string" }),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+    why: Schema.String,
+  })
 );
 
 export type MainValue = typeof Main.Type;

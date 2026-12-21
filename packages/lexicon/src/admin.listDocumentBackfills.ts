@@ -4,7 +4,7 @@ import * as Schema from "effect/Schema";
 import * as Query from "./query.ts";
 import * as Runtime from "./runtime.ts";
 
-export const Backfill = Schema.StructWithRest(
+export const Backfill = Runtime.lexObject(
   Schema.Struct({
     backfilledAt: Runtime.lexString({
       format: "datetime",
@@ -13,13 +13,12 @@ export const Backfill = Schema.StructWithRest(
     did: Runtime.lexString({ format: "did", type: "string" }).pipe(
       Schema.brand("Lexicon:did")
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type BackfillValue = typeof Backfill.Type;
 
-export const Skip = Schema.StructWithRest(
+export const Skip = Runtime.lexObject(
   Schema.Struct({
     count: Schema.Int.check(
       Schema.isGreaterThanOrEqualTo(1),
@@ -38,13 +37,12 @@ export const Skip = Schema.StructWithRest(
         ])
       )
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type SkipValue = typeof Skip.Type;
 
-export const Params = Schema.StructWithRest(
+export const Params = Runtime.lexObject(
   Schema.Struct({
     cursor: Schema.optionalKey(
       Runtime.lexString({ maxLength: 512, type: "string" })
@@ -55,8 +53,7 @@ export const Params = Schema.StructWithRest(
         Schema.isLessThanOrEqualTo(100)
       )
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type ParamsValue = typeof Params.Type;
@@ -65,7 +62,7 @@ export const Input = Schema.Undefined;
 
 export type InputValue = typeof Input.Type;
 
-export const Output = Schema.StructWithRest(
+export const Output = Runtime.lexObject(
   Schema.Struct({
     backfills: Schema.Array(Backfill).check(
       Schema.isMinLength(0),
@@ -86,18 +83,16 @@ export const Output = Schema.StructWithRest(
       Schema.isGreaterThanOrEqualTo(0),
       Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type OutputValue = typeof Output.Type;
 
-export const ParamsFromQuery = Schema.StructWithRest(
+export const ParamsFromQuery = Runtime.lexObject(
   Schema.Struct({
     cursor: Schema.optionalKey(Schema.String),
     limit: Schema.optionalKey(Schema.FiniteFromString),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 ).pipe(Schema.decodeTo(Params));
 
 export const encodeParams = Effect.fn("lexicon.encodeParams")(

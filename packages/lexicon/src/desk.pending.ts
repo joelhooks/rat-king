@@ -5,13 +5,12 @@ import * as DeskDefs from "./desk.defs.ts";
 import * as Query from "./query.ts";
 import * as Runtime from "./runtime.ts";
 
-export const Params = Schema.StructWithRest(
+export const Params = Runtime.lexObject(
   Schema.Struct({
     desk: Runtime.lexString({ format: "did", type: "string" }).pipe(
       Schema.brand("Lexicon:did")
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type ParamsValue = typeof Params.Type;
@@ -20,7 +19,7 @@ export const Input = Schema.Undefined;
 
 export type InputValue = typeof Input.Type;
 
-export const Output = Schema.StructWithRest(
+export const Output = Runtime.lexObject(
   Schema.Struct({
     covered: Schema.Array(
       Runtime.lexString({ maxLength: 512, type: "string" })
@@ -45,15 +44,13 @@ export const Output = Schema.StructWithRest(
         Schema.brand("Lexicon:datetime")
       )
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type OutputValue = typeof Output.Type;
 
-export const ParamsFromQuery = Schema.StructWithRest(
-  Schema.Struct({ desk: Schema.String }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+export const ParamsFromQuery = Runtime.lexObject(
+  Schema.Struct({ desk: Schema.String })
 ).pipe(Schema.decodeTo(Params));
 
 export const encodeParams = Effect.fn("lexicon.encodeParams")(

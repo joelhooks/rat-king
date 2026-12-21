@@ -2,20 +2,19 @@ import * as Schema from "effect/Schema";
 
 import * as Runtime from "./runtime.ts";
 
-export const Main = Schema.StructWithRest(
+export const Main = Runtime.lexObject(
   Schema.Struct({
     $type: Schema.Literal("sh.mschf.ratking.desk.update"),
-    itemId: Runtime.lexString({ type: "string" }),
-    project: Runtime.lexString({ type: "string" }),
+    itemId: Schema.String,
+    project: Schema.String,
     state: Runtime.lexString({
       enum: ["resolved", "superseded", "followup"],
       type: "string",
     }).pipe(
       Schema.decodeTo(Schema.Literals(["resolved", "superseded", "followup"]))
     ),
-    text: Schema.optionalKey(Runtime.lexString({ type: "string" })),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+    text: Schema.optionalKey(Schema.String),
+  })
 );
 
 export type MainValue = typeof Main.Type;

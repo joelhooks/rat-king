@@ -3,7 +3,7 @@ import * as Schema from "effect/Schema";
 import * as Defs from "./defs.ts";
 import * as Runtime from "./runtime.ts";
 
-export const Main = Schema.StructWithRest(
+export const Main = Runtime.lexObject(
   Schema.Struct({
     $type: Schema.Literal("sh.mschf.ratking.agent.profile"),
     birthContext: Defs.BirthContext,
@@ -14,7 +14,7 @@ export const Main = Schema.StructWithRest(
         type: "string",
       })
     ),
-    emoji: Schema.optionalKey(Runtime.lexString({ type: "string" })),
+    emoji: Schema.optionalKey(Schema.String),
     genesisCid: Runtime.lexString({
       description:
         "CIDv1 0x71 SHA-256 of the DID-independent genesis certificate, not the profile or its resulting DID.",
@@ -50,8 +50,7 @@ export const Main = Schema.StructWithRest(
         Schema.brand("Lexicon:datetime")
       )
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type MainValue = typeof Main.Type;

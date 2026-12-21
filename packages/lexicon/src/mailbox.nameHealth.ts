@@ -4,7 +4,7 @@ import * as Schema from "effect/Schema";
 import * as Query from "./query.ts";
 import * as Runtime from "./runtime.ts";
 
-export const Lease = Schema.StructWithRest(
+export const Lease = Runtime.lexObject(
   Schema.Struct({
     expiresAt: Runtime.lexString({ format: "datetime", type: "string" }).pipe(
       Schema.brand("Lexicon:datetime")
@@ -13,15 +13,14 @@ export const Lease = Schema.StructWithRest(
       Schema.isGreaterThanOrEqualTo(1),
       Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
     ),
-    holder: Runtime.lexString({ type: "string" }),
-    pane: Schema.optionalKey(Runtime.lexString({ type: "string" })),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+    holder: Schema.String,
+    pane: Schema.optionalKey(Schema.String),
+  })
 );
 
 export type LeaseValue = typeof Lease.Type;
 
-export const Wake = Schema.StructWithRest(
+export const Wake = Runtime.lexObject(
   Schema.Struct({
     id: Runtime.lexString({ format: "tid", type: "string" }).pipe(
       Schema.brand("Lexicon:tid")
@@ -39,20 +38,18 @@ export const Wake = Schema.StructWithRest(
       )
     ),
     woke: Schema.Boolean,
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type WakeValue = typeof Wake.Type;
 
-export const Params = Schema.StructWithRest(
+export const Params = Runtime.lexObject(
   Schema.Struct({
     name: Runtime.lexString({ maxLength: 128, type: "string" }),
     recipientDid: Runtime.lexString({ format: "did", type: "string" }).pipe(
       Schema.brand("Lexicon:did")
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type ParamsValue = typeof Params.Type;
@@ -61,7 +58,7 @@ export const Input = Schema.Undefined;
 
 export type InputValue = typeof Input.Type;
 
-export const Output = Schema.StructWithRest(
+export const Output = Runtime.lexObject(
   Schema.Struct({
     complete: Schema.Boolean,
     lastAck: Schema.optionalKey(
@@ -102,15 +99,13 @@ export const Output = Schema.StructWithRest(
         Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
       )
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type OutputValue = typeof Output.Type;
 
-export const ParamsFromQuery = Schema.StructWithRest(
-  Schema.Struct({ name: Schema.String, recipientDid: Schema.String }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+export const ParamsFromQuery = Runtime.lexObject(
+  Schema.Struct({ name: Schema.String, recipientDid: Schema.String })
 ).pipe(Schema.decodeTo(Params));
 
 export const encodeParams = Effect.fn("lexicon.encodeParams")(

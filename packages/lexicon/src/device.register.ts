@@ -6,7 +6,7 @@ export const Params = Schema.Undefined;
 
 export type ParamsValue = typeof Params.Type;
 
-export const Input = Schema.StructWithRest(
+export const Input = Runtime.lexObject(
   Schema.Struct({
     did: Runtime.lexString({ format: "did", type: "string" }).pipe(
       Schema.brand("Lexicon:did")
@@ -16,15 +16,13 @@ export const Input = Schema.StructWithRest(
       type: "string",
     }).pipe(Schema.decodeTo(Schema.Literals(["sandbox", "production"]))),
     token: Runtime.lexString({ maxLength: 512, minLength: 2, type: "string" }),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type InputValue = typeof Input.Type;
 
-export const Output = Schema.StructWithRest(
-  Schema.Struct({ registered: Schema.Literal(true) }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+export const Output = Runtime.lexObject(
+  Schema.Struct({ registered: Schema.Literal(true) })
 );
 
 export type OutputValue = typeof Output.Type;

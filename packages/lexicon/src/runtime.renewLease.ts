@@ -7,7 +7,7 @@ export const Params = Schema.Undefined;
 
 export type ParamsValue = typeof Params.Type;
 
-export const Input = Schema.StructWithRest(
+export const Input = Runtime.lexObject(
   Schema.Struct({
     did: Runtime.lexString({ format: "did", type: "string" }).pipe(
       Schema.brand("Lexicon:did")
@@ -23,20 +23,18 @@ export const Input = Schema.StructWithRest(
       Schema.brand("Lexicon:tid")
     ),
     renders: Schema.optionalKey(
-      Schema.Array(Runtime.lexString({ type: "string" })).check(
+      Schema.Array(Schema.String).check(
         Schema.isMinLength(0),
         Schema.isMaxLength(9_007_199_254_740_991)
       )
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type InputValue = typeof Input.Type;
 
-export const Output = Schema.StructWithRest(
-  Schema.Struct({ lease: RuntimeLease.Main }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+export const Output = Runtime.lexObject(
+  Schema.Struct({ lease: RuntimeLease.Main })
 );
 
 export type OutputValue = typeof Output.Type;

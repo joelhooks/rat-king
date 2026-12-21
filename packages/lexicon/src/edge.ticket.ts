@@ -2,7 +2,7 @@ import * as Schema from "effect/Schema";
 
 import * as Runtime from "./runtime.ts";
 
-export const Main = Schema.StructWithRest(
+export const Main = Runtime.lexObject(
   Schema.Struct({
     $type: Schema.Literal("sh.ratking.ticket"),
     did: Runtime.lexString({ format: "did", type: "string" }).pipe(
@@ -28,8 +28,7 @@ export const Main = Schema.StructWithRest(
       minLength: 1,
       type: "string",
     }),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type MainValue = typeof Main.Type;

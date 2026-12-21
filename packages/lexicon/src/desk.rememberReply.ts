@@ -2,12 +2,11 @@ import * as Schema from "effect/Schema";
 
 import * as Runtime from "./runtime.ts";
 
-export const Reply = Schema.StructWithRest(
+export const Reply = Runtime.lexObject(
   Schema.Struct({
     messageId: Runtime.lexString({ maxLength: 64, type: "string" }),
     uri: Runtime.lexString({ maxLength: 512, type: "string" }),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type ReplyValue = typeof Reply.Type;
@@ -16,15 +15,14 @@ export const Params = Schema.Undefined;
 
 export type ParamsValue = typeof Params.Type;
 
-export const Input = Schema.StructWithRest(
+export const Input = Runtime.lexObject(
   Schema.Struct({
     desk: Runtime.lexString({ format: "did", type: "string" }).pipe(
       Schema.brand("Lexicon:did")
     ),
     messageId: Runtime.lexString({ maxLength: 64, type: "string" }),
     uri: Runtime.lexString({ maxLength: 512, type: "string" }),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type InputValue = typeof Input.Type;

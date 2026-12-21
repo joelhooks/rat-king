@@ -6,7 +6,7 @@ export const Params = Schema.Undefined;
 
 export type ParamsValue = typeof Params.Type;
 
-export const Input = Schema.StructWithRest(
+export const Input = Runtime.lexObject(
   Schema.Struct({
     did: Runtime.lexString({ format: "did", type: "string" }).pipe(
       Schema.brand("Lexicon:did")
@@ -18,8 +18,7 @@ export const Input = Schema.StructWithRest(
     leaseId: Runtime.lexString({ format: "tid", type: "string" }).pipe(
       Schema.brand("Lexicon:tid")
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type InputValue = typeof Input.Type;
