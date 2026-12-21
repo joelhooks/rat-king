@@ -142,14 +142,26 @@ export default {
         )
       );
 
+      let wakes = 0;
+
+      const agent = {
+        wake: () => {
+          wakes += 1;
+
+          return Promise.resolve();
+        },
+      };
+
       const env = {
         ...bindings,
+        AGENT: { getByName: () => agent },
         DID_DOCUMENTS: JSON.stringify([
           yield* document(sender),
           recipientDoc,
           yield* document(operator),
           yield* document(delegate),
         ]),
+        HOSTED_AGENTS: JSON.stringify([recipient.did]),
         OPERATOR_DIDS: JSON.stringify([operator.did]),
       };
 
@@ -187,6 +199,10 @@ export default {
 
       yield* assert(send.status === 200, `Fixture send failed: ${send.status}`);
       const first = yield* Schema.decodeUnknownEffect(Send.Output)(send.body);
+      yield* assert(
+        wakes === 1,
+        "First admission did not wake the hosted agent once"
+      );
       const expected = base64url(canonical(envelope));
 
       const checkRead = Effect.fn("Test.assertAdmissionRead")(
@@ -376,6 +392,12 @@ export default {
 
       const retry = yield* call(sender, Send.Method.nsid, { input });
       yield* assert(retry.status === 200, "Identical retry did not succeed");
+
+      yield* assert(wakes === 1, "An exact retry woke the hosted agent again");
+      yield* assert(
+        JSON.stringify(retry.body) === JSON.stringify(send.body),
+        "An exact retry changed the public send response"
+      );
 
       const conflict = yield* call(sender, Send.Method.nsid, {
         input: yield* Schema.encodeUnknownEffect(Send.Input)({

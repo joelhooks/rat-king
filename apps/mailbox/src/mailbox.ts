@@ -77,6 +77,12 @@ export const transitionMessage = (
   return receipt;
 };
 
+const replayed = (receipt: Defs.ReceiptValue, onReplay?: () => void) => {
+  onReplay?.();
+
+  return { receipt };
+};
+
 const priorAdmission = (tx: Transaction, aad: Defs.AadValue, bytes: string) => {
   if (tx.recipient() !== aad.recipientDid) {
     throw failure("Forbidden", 403);
@@ -163,7 +169,7 @@ export const storeDocument = (
   }
 };
 
-export const mailboxHandlers = (policy: MailboxPolicy) =>
+export const mailboxHandlers = (policy: MailboxPolicy, onReplay?: () => void) =>
   Layer.effect(
     MailboxHandlers,
     Effect.gen(function* handlersLayer() {
@@ -392,7 +398,7 @@ export const mailboxHandlers = (policy: MailboxPolicy) =>
           );
 
           if (replay) {
-            return { receipt: replay };
+            return replayed(replay, onReplay);
           }
 
           yield* senderFence.check(caller.did, input);
@@ -464,7 +470,7 @@ export const mailboxHandlers = (policy: MailboxPolicy) =>
             const existing = priorAdmission(tx, envelope.aad, bytes);
 
             if (existing) {
-              return { receipt: existing };
+              return replayed(existing, onReplay);
             }
 
             refuseRetired(tx);

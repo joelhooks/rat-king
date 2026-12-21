@@ -32,7 +32,7 @@ const worker :Workerd.Worker = (
 );`;
 
 it.effect(
-  "participants can read the original opaque admission across send, deliver, ack and resend through authenticated HTTP",
+  "authenticated HTTP preserves opaque admission across send, deliver, ack and resend without a second hosted wake",
   () =>
     Effect.gen(function* admissionReadTest() {
       const fs = yield* FileSystem.FileSystem;
