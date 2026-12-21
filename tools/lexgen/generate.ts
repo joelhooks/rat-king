@@ -160,7 +160,9 @@ const stringExpression = (field: LexString) => {
     checks.push(`Schema.isMaxLength(${extra["x-maxCodeUnits"]})`);
   }
 
-  const constrained = [
+  const hasDefinition = [
+    field.description,
+    field.knownValues,
     field.format,
     field.minLength,
     field.maxLength,
@@ -170,7 +172,7 @@ const stringExpression = (field: LexString) => {
     field.const,
   ].some((value) => value !== undefined);
 
-  const string = constrained
+  const string = hasDefinition
     ? `Runtime.lexString(${sortedString(field)})`
     : "Schema.String";
 

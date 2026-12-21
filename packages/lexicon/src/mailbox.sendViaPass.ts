@@ -12,7 +12,11 @@ export const Input = Runtime.lexObject(
     envelope: Defs.EncryptedEnvelope,
     pass: Defs.SignedPass,
     request: Defs.PassRequest,
-    signature: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{86}$/u)),
+    signature: Runtime.lexString({
+      description:
+        "Base64url ES256 by the pass's worker key over the request signing bytes.",
+      type: "string",
+    }).check(Schema.isPattern(/^[A-Za-z0-9_-]{86}$/u)),
   })
 );
 

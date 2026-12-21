@@ -36,13 +36,22 @@ export type AadValue = typeof Aad.Type;
 
 export const AppSignature = Runtime.lexObject(
   Schema.Struct({
-    algorithm: Schema.String,
+    algorithm: Runtime.lexString({
+      knownValues: ["ES256", "ES256K"],
+      type: "string",
+    }),
     keyId: Runtime.lexString({
       description: "DID URL of sender's authorized signing key at send time.",
       format: "uri",
       type: "string",
     }).pipe(Schema.brand("Lexicon:uri")),
-    publicKeyMultibase: Schema.optionalKey(Schema.String),
+    publicKeyMultibase: Schema.optionalKey(
+      Runtime.lexString({
+        description:
+          "Optional historical key hint, never authority without verified key history.",
+        type: "string",
+      })
+    ),
     signature: Runtime.Bytes.check(
       Schema.makeFilter(
         (value) => value.length >= 0 && value.length <= 9_007_199_254_740_991,
@@ -61,8 +70,16 @@ export const BirthContext = Runtime.lexObject(
         Schema.brand("Lexicon:datetime")
       )
     ),
-    operator: Schema.String,
-    project: Schema.String,
+    operator: Runtime.lexString({
+      description:
+        "Public operator namespace label, not a private person name.",
+      type: "string",
+    }),
+    project: Runtime.lexString({
+      description:
+        "Public project namespace at birth, not the current assignment.",
+      type: "string",
+    }),
   })
 );
 
@@ -81,7 +98,19 @@ export const DelegationReceipt = Runtime.lexObject(
 
 export type DelegationReceiptValue = typeof DelegationReceipt.Type;
 
-export const DeliveryState = Schema.String;
+export const DeliveryState = Runtime.lexString({
+  description:
+    "Open values: accepted = durable admission; queued = awaiting runtime; delivered = injected into leased runtime, not processed; acked = recipient acknowledgment; expired = sender-set expiry reached; failed = terminal failure with a receipt. Unknown values are not success.",
+  knownValues: [
+    "accepted",
+    "queued",
+    "delivered",
+    "acked",
+    "expired",
+    "failed",
+  ],
+  type: "string",
+});
 
 export type DeliveryStateValue = typeof DeliveryState.Type;
 
@@ -264,7 +293,12 @@ export const Receipt = Runtime.lexObject(
     delegated: Schema.optionalKey(DelegationReceipt),
     delegatedFor: Schema.optionalKey(Schema.String),
     delegatedTo: Schema.optionalKey(Schema.String),
-    detail: Schema.optionalKey(Schema.String),
+    detail: Schema.optionalKey(
+      Runtime.lexString({
+        description: "Optional public-safe failure or expiry explanation.",
+        type: "string",
+      })
+    ),
     message: MessageRef,
     originalId: Schema.optionalKey(
       Runtime.lexString({ format: "tid", type: "string" }).pipe(

@@ -912,9 +912,11 @@ var CidText = Schema.String.check(
     { expected: "CIDv1, raw or DAG-CBOR, SHA-256" }
   )
 );
-var rejectExtra = (input, options) => Effect.fail(
+var rejectExtra = (input, options, key) => Effect.fail(
   new SchemaIssue.InvalidValue(
-    { message: "Unexpected object key" },
+    {
+      message: key === void 0 ? "Unexpected object key" : `Unexpected object key: ${key}`
+    },
     input,
     options
   )
@@ -976,7 +978,11 @@ var lexObject = (schema, strict = false) => {
         return parse3(input, fieldOptions);
       }
       if (strict || nested in options && (extras.includes("$bytes") || extras.includes("$link"))) {
-        return rejectExtra(input, options);
+        return rejectExtra(
+          input,
+          options,
+          strict ? extras[0] : extras.find((key) => key === "$bytes" || key === "$link")
+        );
       }
       const declared = options.onExcessProperty === "error" ? Object.fromEntries(
         Object.keys(input).filter((key) => keys.has(key)).map((key) => [key, input[key]])
@@ -1020,6 +1026,9 @@ var formats = {
   tid: Syntax.isValidTid,
   uri: Syntax.isValidUri
 };
+var parseFormat = Schema.decodeUnknownSync(
+  Schema.Literals(Object.keys(formats))
+);
 var lexString = (definition) => {
   const {
     format: format2,
@@ -1028,6 +1037,9 @@ var lexString = (definition) => {
     minGraphemes = 0,
     maxGraphemes = Infinity
   } = definition;
+  if (format2 !== void 0) {
+    parseFormat(format2);
+  }
   const validate = format2 === void 0 ? void 0 : formats[format2];
   if (validate === void 0 && definition.const === void 0 && definition.enum === void 0 && minLength === 0 && maxLength === Infinity && minGraphemes === 0 && maxGraphemes === Infinity) {
     return Schema.String;
@@ -1135,13 +1147,21 @@ var Aad = lexObject(
 );
 var AppSignature = lexObject(
   Schema3.Struct({
-    algorithm: Schema3.String,
+    algorithm: lexString({
+      knownValues: ["ES256", "ES256K"],
+      type: "string"
+    }),
     keyId: lexString({
       description: "DID URL of sender's authorized signing key at send time.",
       format: "uri",
       type: "string"
     }).pipe(Schema3.brand("Lexicon:uri")),
-    publicKeyMultibase: Schema3.optionalKey(Schema3.String),
+    publicKeyMultibase: Schema3.optionalKey(
+      lexString({
+        description: "Optional historical key hint, never authority without verified key history.",
+        type: "string"
+      })
+    ),
     signature: Bytes.check(
       Schema3.makeFilter(
         (value) => value.length >= 0 && value.length <= 9007199254740991,
@@ -1157,8 +1177,14 @@ var BirthContext = lexObject(
         Schema3.brand("Lexicon:datetime")
       )
     ),
-    operator: Schema3.String,
-    project: Schema3.String
+    operator: lexString({
+      description: "Public operator namespace label, not a private person name.",
+      type: "string"
+    }),
+    project: lexString({
+      description: "Public project namespace at birth, not the current assignment.",
+      type: "string"
+    })
   })
 );
 var DelegationReceipt = lexObject(
@@ -1171,7 +1197,18 @@ var DelegationReceipt = lexObject(
     )
   })
 );
-var DeliveryState = Schema3.String;
+var DeliveryState = lexString({
+  description: "Open values: accepted = durable admission; queued = awaiting runtime; delivered = injected into leased runtime, not processed; acked = recipient acknowledgment; expired = sender-set expiry reached; failed = terminal failure with a receipt. Unknown values are not success.",
+  knownValues: [
+    "accepted",
+    "queued",
+    "delivered",
+    "acked",
+    "expired",
+    "failed"
+  ],
+  type: "string"
+});
 var PublicJwk = lexObject(
   Schema3.Struct({
     crv: lexString({ const: "P-256", type: "string" }).pipe(
@@ -1305,7 +1342,12 @@ var Receipt = lexObject(
     delegated: Schema3.optionalKey(DelegationReceipt),
     delegatedFor: Schema3.optionalKey(Schema3.String),
     delegatedTo: Schema3.optionalKey(Schema3.String),
-    detail: Schema3.optionalKey(Schema3.String),
+    detail: Schema3.optionalKey(
+      lexString({
+        description: "Optional public-safe failure or expiry explanation.",
+        type: "string"
+      })
+    ),
     message: MessageRef,
     originalId: Schema3.optionalKey(
       lexString({ format: "tid", type: "string" }).pipe(
@@ -2399,7 +2441,12 @@ var Params9 = lexObject(
         Schema18.isLessThanOrEqualTo(9007199254740991)
       )
     ),
-    cursor: Schema18.optionalKey(Schema18.String),
+    cursor: Schema18.optionalKey(
+      lexString({
+        description: "Opaque snapshot cursor; keep all other parameters fixed while paginating.",
+        type: "string"
+      })
+    ),
     limit: Schema18.optionalKey(
       Schema18.Int.check(
         Schema18.isGreaterThanOrEqualTo(1),
@@ -2414,7 +2461,12 @@ var Params9 = lexObject(
 var Input8 = Schema18.Undefined;
 var Output8 = lexObject(
   Schema18.Struct({
-    cursor: Schema18.optionalKey(Schema18.String),
+    cursor: Schema18.optionalKey(
+      lexString({
+        description: "Present only while more entries remain. Checkpoint throughSeq after processing every page.",
+        type: "string"
+      })
+    ),
     events: Schema18.Array(
       Schema18.Union([
         lexObject(
@@ -2571,16 +2623,46 @@ import * as Schema21 from "effect/Schema";
 import * as Schema20 from "effect/Schema";
 var Claude = lexObject(
   Schema20.Struct({
-    executionId: Schema20.optionalKey(Schema20.String),
-    paneId: Schema20.optionalKey(Schema20.String),
-    sessionId: Schema20.optionalKey(Schema20.String)
+    executionId: Schema20.optionalKey(
+      lexString({
+        description: "Optional run inside the bound session.",
+        type: "string"
+      })
+    ),
+    paneId: Schema20.optionalKey(
+      lexString({
+        description: "Opaque adapter-local pane identifier, never a host address.",
+        type: "string"
+      })
+    ),
+    sessionId: Schema20.optionalKey(
+      lexString({
+        description: "Opaque adapter-local session identifier, never identity.",
+        type: "string"
+      })
+    )
   })
 );
 var Codex = lexObject(
   Schema20.Struct({
-    executionId: Schema20.optionalKey(Schema20.String),
-    paneId: Schema20.optionalKey(Schema20.String),
-    sessionId: Schema20.optionalKey(Schema20.String)
+    executionId: Schema20.optionalKey(
+      lexString({
+        description: "Optional run inside the bound session.",
+        type: "string"
+      })
+    ),
+    paneId: Schema20.optionalKey(
+      lexString({
+        description: "Opaque adapter-local pane identifier, never a host address.",
+        type: "string"
+      })
+    ),
+    sessionId: Schema20.optionalKey(
+      lexString({
+        description: "Opaque adapter-local session identifier, never identity.",
+        type: "string"
+      })
+    )
   })
 );
 var Main4 = lexObject(
@@ -2599,42 +2681,120 @@ var Main4 = lexObject(
       lexObject(
         Schema20.Struct({
           $type: Schema20.Literal("sh.mschf.ratking.runtime.lease#pi"),
-          executionId: Schema20.optionalKey(Schema20.String),
-          paneId: Schema20.optionalKey(Schema20.String),
-          sessionId: Schema20.optionalKey(Schema20.String)
+          executionId: Schema20.optionalKey(
+            lexString({
+              description: "Optional run inside the bound session.",
+              type: "string"
+            })
+          ),
+          paneId: Schema20.optionalKey(
+            lexString({
+              description: "Opaque adapter-local pane identifier, never a host address.",
+              type: "string"
+            })
+          ),
+          sessionId: Schema20.optionalKey(
+            lexString({
+              description: "Opaque adapter-local session identifier, never identity.",
+              type: "string"
+            })
+          )
         })
       ),
       lexObject(
         Schema20.Struct({
           $type: Schema20.Literal("sh.mschf.ratking.runtime.lease#claude"),
-          executionId: Schema20.optionalKey(Schema20.String),
-          paneId: Schema20.optionalKey(Schema20.String),
-          sessionId: Schema20.optionalKey(Schema20.String)
+          executionId: Schema20.optionalKey(
+            lexString({
+              description: "Optional run inside the bound session.",
+              type: "string"
+            })
+          ),
+          paneId: Schema20.optionalKey(
+            lexString({
+              description: "Opaque adapter-local pane identifier, never a host address.",
+              type: "string"
+            })
+          ),
+          sessionId: Schema20.optionalKey(
+            lexString({
+              description: "Opaque adapter-local session identifier, never identity.",
+              type: "string"
+            })
+          )
         })
       ),
       lexObject(
         Schema20.Struct({
           $type: Schema20.Literal("sh.mschf.ratking.runtime.lease#codex"),
-          executionId: Schema20.optionalKey(Schema20.String),
-          paneId: Schema20.optionalKey(Schema20.String),
-          sessionId: Schema20.optionalKey(Schema20.String)
+          executionId: Schema20.optionalKey(
+            lexString({
+              description: "Optional run inside the bound session.",
+              type: "string"
+            })
+          ),
+          paneId: Schema20.optionalKey(
+            lexString({
+              description: "Opaque adapter-local pane identifier, never a host address.",
+              type: "string"
+            })
+          ),
+          sessionId: Schema20.optionalKey(
+            lexString({
+              description: "Opaque adapter-local session identifier, never identity.",
+              type: "string"
+            })
+          )
         })
       ),
       lexObject(
         Schema20.Struct({
           $type: Schema20.Literal("sh.mschf.ratking.runtime.lease#opencode"),
-          executionId: Schema20.optionalKey(Schema20.String),
-          paneId: Schema20.optionalKey(Schema20.String),
-          sessionId: Schema20.optionalKey(Schema20.String)
+          executionId: Schema20.optionalKey(
+            lexString({
+              description: "Optional run inside the bound session.",
+              type: "string"
+            })
+          ),
+          paneId: Schema20.optionalKey(
+            lexString({
+              description: "Opaque adapter-local pane identifier, never a host address.",
+              type: "string"
+            })
+          ),
+          sessionId: Schema20.optionalKey(
+            lexString({
+              description: "Opaque adapter-local session identifier, never identity.",
+              type: "string"
+            })
+          )
         })
       ),
       lexObject(
         Schema20.Struct({
           $type: Schema20.Literal("sh.mschf.ratking.runtime.lease#other"),
-          executionId: Schema20.optionalKey(Schema20.String),
-          kind: Schema20.String,
-          paneId: Schema20.optionalKey(Schema20.String),
-          sessionId: Schema20.optionalKey(Schema20.String)
+          executionId: Schema20.optionalKey(
+            lexString({
+              description: "Optional run inside the bound session.",
+              type: "string"
+            })
+          ),
+          kind: lexString({
+            description: "Harness adapter identifier.",
+            type: "string"
+          }),
+          paneId: Schema20.optionalKey(
+            lexString({
+              description: "Opaque adapter-local pane identifier, never a host address.",
+              type: "string"
+            })
+          ),
+          sessionId: Schema20.optionalKey(
+            lexString({
+              description: "Opaque adapter-local session identifier, never identity.",
+              type: "string"
+            })
+          )
         })
       ),
       TaggedMap.check(
@@ -2668,24 +2828,72 @@ var Main4 = lexObject(
 );
 var Opencode = lexObject(
   Schema20.Struct({
-    executionId: Schema20.optionalKey(Schema20.String),
-    paneId: Schema20.optionalKey(Schema20.String),
-    sessionId: Schema20.optionalKey(Schema20.String)
+    executionId: Schema20.optionalKey(
+      lexString({
+        description: "Optional run inside the bound session.",
+        type: "string"
+      })
+    ),
+    paneId: Schema20.optionalKey(
+      lexString({
+        description: "Opaque adapter-local pane identifier, never a host address.",
+        type: "string"
+      })
+    ),
+    sessionId: Schema20.optionalKey(
+      lexString({
+        description: "Opaque adapter-local session identifier, never identity.",
+        type: "string"
+      })
+    )
   })
 );
 var Other = lexObject(
   Schema20.Struct({
-    executionId: Schema20.optionalKey(Schema20.String),
-    kind: Schema20.String,
-    paneId: Schema20.optionalKey(Schema20.String),
-    sessionId: Schema20.optionalKey(Schema20.String)
+    executionId: Schema20.optionalKey(
+      lexString({
+        description: "Optional run inside the bound session.",
+        type: "string"
+      })
+    ),
+    kind: lexString({
+      description: "Harness adapter identifier.",
+      type: "string"
+    }),
+    paneId: Schema20.optionalKey(
+      lexString({
+        description: "Opaque adapter-local pane identifier, never a host address.",
+        type: "string"
+      })
+    ),
+    sessionId: Schema20.optionalKey(
+      lexString({
+        description: "Opaque adapter-local session identifier, never identity.",
+        type: "string"
+      })
+    )
   })
 );
 var Pi = lexObject(
   Schema20.Struct({
-    executionId: Schema20.optionalKey(Schema20.String),
-    paneId: Schema20.optionalKey(Schema20.String),
-    sessionId: Schema20.optionalKey(Schema20.String)
+    executionId: Schema20.optionalKey(
+      lexString({
+        description: "Optional run inside the bound session.",
+        type: "string"
+      })
+    ),
+    paneId: Schema20.optionalKey(
+      lexString({
+        description: "Opaque adapter-local pane identifier, never a host address.",
+        type: "string"
+      })
+    ),
+    sessionId: Schema20.optionalKey(
+      lexString({
+        description: "Opaque adapter-local session identifier, never identity.",
+        type: "string"
+      })
+    )
   })
 );
 
@@ -2717,42 +2925,120 @@ var Input10 = lexObject(
       lexObject(
         Schema21.Struct({
           $type: Schema21.Literal("sh.mschf.ratking.runtime.lease#pi"),
-          executionId: Schema21.optionalKey(Schema21.String),
-          paneId: Schema21.optionalKey(Schema21.String),
-          sessionId: Schema21.optionalKey(Schema21.String)
+          executionId: Schema21.optionalKey(
+            lexString({
+              description: "Optional run inside the bound session.",
+              type: "string"
+            })
+          ),
+          paneId: Schema21.optionalKey(
+            lexString({
+              description: "Opaque adapter-local pane identifier, never a host address.",
+              type: "string"
+            })
+          ),
+          sessionId: Schema21.optionalKey(
+            lexString({
+              description: "Opaque adapter-local session identifier, never identity.",
+              type: "string"
+            })
+          )
         })
       ),
       lexObject(
         Schema21.Struct({
           $type: Schema21.Literal("sh.mschf.ratking.runtime.lease#claude"),
-          executionId: Schema21.optionalKey(Schema21.String),
-          paneId: Schema21.optionalKey(Schema21.String),
-          sessionId: Schema21.optionalKey(Schema21.String)
+          executionId: Schema21.optionalKey(
+            lexString({
+              description: "Optional run inside the bound session.",
+              type: "string"
+            })
+          ),
+          paneId: Schema21.optionalKey(
+            lexString({
+              description: "Opaque adapter-local pane identifier, never a host address.",
+              type: "string"
+            })
+          ),
+          sessionId: Schema21.optionalKey(
+            lexString({
+              description: "Opaque adapter-local session identifier, never identity.",
+              type: "string"
+            })
+          )
         })
       ),
       lexObject(
         Schema21.Struct({
           $type: Schema21.Literal("sh.mschf.ratking.runtime.lease#codex"),
-          executionId: Schema21.optionalKey(Schema21.String),
-          paneId: Schema21.optionalKey(Schema21.String),
-          sessionId: Schema21.optionalKey(Schema21.String)
+          executionId: Schema21.optionalKey(
+            lexString({
+              description: "Optional run inside the bound session.",
+              type: "string"
+            })
+          ),
+          paneId: Schema21.optionalKey(
+            lexString({
+              description: "Opaque adapter-local pane identifier, never a host address.",
+              type: "string"
+            })
+          ),
+          sessionId: Schema21.optionalKey(
+            lexString({
+              description: "Opaque adapter-local session identifier, never identity.",
+              type: "string"
+            })
+          )
         })
       ),
       lexObject(
         Schema21.Struct({
           $type: Schema21.Literal("sh.mschf.ratking.runtime.lease#opencode"),
-          executionId: Schema21.optionalKey(Schema21.String),
-          paneId: Schema21.optionalKey(Schema21.String),
-          sessionId: Schema21.optionalKey(Schema21.String)
+          executionId: Schema21.optionalKey(
+            lexString({
+              description: "Optional run inside the bound session.",
+              type: "string"
+            })
+          ),
+          paneId: Schema21.optionalKey(
+            lexString({
+              description: "Opaque adapter-local pane identifier, never a host address.",
+              type: "string"
+            })
+          ),
+          sessionId: Schema21.optionalKey(
+            lexString({
+              description: "Opaque adapter-local session identifier, never identity.",
+              type: "string"
+            })
+          )
         })
       ),
       lexObject(
         Schema21.Struct({
           $type: Schema21.Literal("sh.mschf.ratking.runtime.lease#other"),
-          executionId: Schema21.optionalKey(Schema21.String),
-          kind: Schema21.String,
-          paneId: Schema21.optionalKey(Schema21.String),
-          sessionId: Schema21.optionalKey(Schema21.String)
+          executionId: Schema21.optionalKey(
+            lexString({
+              description: "Optional run inside the bound session.",
+              type: "string"
+            })
+          ),
+          kind: lexString({
+            description: "Harness adapter identifier.",
+            type: "string"
+          }),
+          paneId: Schema21.optionalKey(
+            lexString({
+              description: "Opaque adapter-local pane identifier, never a host address.",
+              type: "string"
+            })
+          ),
+          sessionId: Schema21.optionalKey(
+            lexString({
+              description: "Opaque adapter-local session identifier, never identity.",
+              type: "string"
+            })
+          )
         })
       ),
       TaggedMap.check(
@@ -6469,7 +6755,12 @@ var Via2 = lexObject(
 );
 var Entry = lexObject(
   Schema60.Struct({
-    body: Schema60.optionalKey(Schema60.String),
+    body: Schema60.optionalKey(
+      lexString({
+        description: "UTF-8 body of a signed plaintext message, verified at admission. Absent for encrypted messages.",
+        type: "string"
+      })
+    ),
     ciphertextSize: Schema60.Int.check(
       Schema60.isGreaterThanOrEqualTo(0),
       Schema60.isLessThanOrEqualTo(9007199254740991)
@@ -6498,7 +6789,17 @@ var Entry = lexObject(
       Schema60.isGreaterThanOrEqualTo(1),
       Schema60.isLessThanOrEqualTo(9007199254740991)
     ),
-    state: Schema60.String,
+    state: lexString({
+      knownValues: [
+        "accepted",
+        "queued",
+        "delivered",
+        "acked",
+        "expired",
+        "failed"
+      ],
+      type: "string"
+    }),
     time: lexString({ format: "datetime", type: "string" }).pipe(
       Schema60.brand("Lexicon:datetime")
     ),

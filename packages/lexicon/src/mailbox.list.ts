@@ -13,7 +13,13 @@ export const Params = Runtime.lexObject(
         Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
       )
     ),
-    cursor: Schema.optionalKey(Schema.String),
+    cursor: Schema.optionalKey(
+      Runtime.lexString({
+        description:
+          "Opaque snapshot cursor; keep all other parameters fixed while paginating.",
+        type: "string",
+      })
+    ),
     limit: Schema.optionalKey(
       Schema.Int.check(
         Schema.isGreaterThanOrEqualTo(1),
@@ -34,7 +40,13 @@ export type InputValue = typeof Input.Type;
 
 export const Output = Runtime.lexObject(
   Schema.Struct({
-    cursor: Schema.optionalKey(Schema.String),
+    cursor: Schema.optionalKey(
+      Runtime.lexString({
+        description:
+          "Present only while more entries remain. Checkpoint throughSeq after processing every page.",
+        type: "string",
+      })
+    ),
     events: Schema.Array(
       Schema.Union([
         Runtime.lexObject(

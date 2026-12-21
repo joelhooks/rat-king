@@ -34,42 +34,130 @@ export const Input = Runtime.lexObject(
       Runtime.lexObject(
         Schema.Struct({
           $type: Schema.Literal("sh.mschf.ratking.runtime.lease#pi"),
-          executionId: Schema.optionalKey(Schema.String),
-          paneId: Schema.optionalKey(Schema.String),
-          sessionId: Schema.optionalKey(Schema.String),
+          executionId: Schema.optionalKey(
+            Runtime.lexString({
+              description: "Optional run inside the bound session.",
+              type: "string",
+            })
+          ),
+          paneId: Schema.optionalKey(
+            Runtime.lexString({
+              description:
+                "Opaque adapter-local pane identifier, never a host address.",
+              type: "string",
+            })
+          ),
+          sessionId: Schema.optionalKey(
+            Runtime.lexString({
+              description:
+                "Opaque adapter-local session identifier, never identity.",
+              type: "string",
+            })
+          ),
         })
       ),
       Runtime.lexObject(
         Schema.Struct({
           $type: Schema.Literal("sh.mschf.ratking.runtime.lease#claude"),
-          executionId: Schema.optionalKey(Schema.String),
-          paneId: Schema.optionalKey(Schema.String),
-          sessionId: Schema.optionalKey(Schema.String),
+          executionId: Schema.optionalKey(
+            Runtime.lexString({
+              description: "Optional run inside the bound session.",
+              type: "string",
+            })
+          ),
+          paneId: Schema.optionalKey(
+            Runtime.lexString({
+              description:
+                "Opaque adapter-local pane identifier, never a host address.",
+              type: "string",
+            })
+          ),
+          sessionId: Schema.optionalKey(
+            Runtime.lexString({
+              description:
+                "Opaque adapter-local session identifier, never identity.",
+              type: "string",
+            })
+          ),
         })
       ),
       Runtime.lexObject(
         Schema.Struct({
           $type: Schema.Literal("sh.mschf.ratking.runtime.lease#codex"),
-          executionId: Schema.optionalKey(Schema.String),
-          paneId: Schema.optionalKey(Schema.String),
-          sessionId: Schema.optionalKey(Schema.String),
+          executionId: Schema.optionalKey(
+            Runtime.lexString({
+              description: "Optional run inside the bound session.",
+              type: "string",
+            })
+          ),
+          paneId: Schema.optionalKey(
+            Runtime.lexString({
+              description:
+                "Opaque adapter-local pane identifier, never a host address.",
+              type: "string",
+            })
+          ),
+          sessionId: Schema.optionalKey(
+            Runtime.lexString({
+              description:
+                "Opaque adapter-local session identifier, never identity.",
+              type: "string",
+            })
+          ),
         })
       ),
       Runtime.lexObject(
         Schema.Struct({
           $type: Schema.Literal("sh.mschf.ratking.runtime.lease#opencode"),
-          executionId: Schema.optionalKey(Schema.String),
-          paneId: Schema.optionalKey(Schema.String),
-          sessionId: Schema.optionalKey(Schema.String),
+          executionId: Schema.optionalKey(
+            Runtime.lexString({
+              description: "Optional run inside the bound session.",
+              type: "string",
+            })
+          ),
+          paneId: Schema.optionalKey(
+            Runtime.lexString({
+              description:
+                "Opaque adapter-local pane identifier, never a host address.",
+              type: "string",
+            })
+          ),
+          sessionId: Schema.optionalKey(
+            Runtime.lexString({
+              description:
+                "Opaque adapter-local session identifier, never identity.",
+              type: "string",
+            })
+          ),
         })
       ),
       Runtime.lexObject(
         Schema.Struct({
           $type: Schema.Literal("sh.mschf.ratking.runtime.lease#other"),
-          executionId: Schema.optionalKey(Schema.String),
-          kind: Schema.String,
-          paneId: Schema.optionalKey(Schema.String),
-          sessionId: Schema.optionalKey(Schema.String),
+          executionId: Schema.optionalKey(
+            Runtime.lexString({
+              description: "Optional run inside the bound session.",
+              type: "string",
+            })
+          ),
+          kind: Runtime.lexString({
+            description: "Harness adapter identifier.",
+            type: "string",
+          }),
+          paneId: Schema.optionalKey(
+            Runtime.lexString({
+              description:
+                "Opaque adapter-local pane identifier, never a host address.",
+              type: "string",
+            })
+          ),
+          sessionId: Schema.optionalKey(
+            Runtime.lexString({
+              description:
+                "Opaque adapter-local session identifier, never identity.",
+              type: "string",
+            })
+          ),
         })
       ),
       Runtime.TaggedMap.check(

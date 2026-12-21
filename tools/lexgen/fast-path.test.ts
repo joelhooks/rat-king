@@ -3,6 +3,7 @@ import type { LexString } from "@atproto/lexicon";
 import { expect, it } from "@effect/vitest";
 import { Arbitrary, Option, Schema } from "effect";
 
+import { Guess } from "../../packages/lexicon/src/agentgraph.checkin.ts";
 import * as Runtime from "../../packages/lexicon/src/runtime.ts";
 
 const cid = `bafkrei${"a".repeat(52)}`;
@@ -54,6 +55,22 @@ const compareString = (definition: LexString, valid: string) => {
 };
 
 const strings = [
+  compareString({ format: "language", type: "string" }, "zh-Hant-TW"),
+  compareString({ format: "record-key", type: "string" }, "example:1"),
+  compareString({ format: "at-identifier", type: "string" }, examples.handle),
+  compareString({ format: "at-identifier", type: "string" }, examples.did),
+  compareString({ format: "uri", type: "string" }, "did:web:example.org#key"),
+  compareString({ format: "datetime", type: "string" }, "2026-01-02T03:04:05"),
+  compareString(
+    { format: "datetime", type: "string" },
+    "2026-01-02T03:04:05-00:00"
+  ),
+  compareString({ format: "datetime", type: "string" }, "0000-01-01T00:00:00Z"),
+  compareString(
+    { format: "cid", type: "string" },
+    `bafkqasy${"a".repeat(120)}`
+  ),
+  compareString({ format: "cid", type: "string" }, `bafkqat${"a".repeat(122)}`),
   compareString({ format: "at-uri", type: "string" }, examples["at-uri"]),
   compareString({ format: "cid", type: "string" }, examples.cid),
   compareString({ format: "datetime", type: "string" }, examples.datetime),
@@ -71,9 +88,21 @@ const strings = [
 
 it.prop(
   "string formats and limits agree with the Lexicons validator",
-  [Arbitrary.schema(Schema.String)],
-  ([suffix]) => {
+  [
+    Arbitrary.schema(Schema.String),
+    Arbitrary.schema(
+      Schema.Array(
+        Schema.Int.check(Schema.isBetween({ maximum: 65_535, minimum: 0 }))
+      ).check(Schema.isMaxLength(12))
+    ),
+    Schema.Literals(["\uD800", "\uDFFF", "漢", "🐀", "e\u0301", "👩‍🚀"]),
+  ],
+  ([plain, units, cluster]) => {
+    const suffix = plain + cluster + String.fromCodePoint(...units);
+
     for (const check of strings) {
+      check(plain);
+      check(cluster);
       check(suffix);
     }
   }
@@ -133,6 +162,64 @@ const checkOpen = compare(oldOuter, outer);
 const checkStrict = compare(oldStrict, strict);
 
 const checkMap = compare(original, updated);
+
+const oldGuess = Schema.StructWithRest(Guess.schema, [
+  Schema.Record(Schema.String, Runtime.Data),
+]).check(
+  Schema.makeFilter((value) =>
+    Object.keys(value).every((key) => Object.hasOwn(Guess.schema.fields, key))
+  )
+);
+
+it.prop(
+  "Guess retains the Data integer boundary on otherwise valid packet counts",
+  [Schema.Int.check(Schema.isBetween({ maximum: 1000, minimum: 1 }))],
+  ([n]) => {
+    for (const packets of [1.5, n, n + 0.5]) {
+      const guess = {
+        model: "sample",
+        packets,
+        thinking: "low",
+        workType: "bugfix",
+      };
+
+      for (const value of [{ packets }, guess]) {
+        const before = Schema.decodeUnknownOption(oldGuess)(value);
+        expect(Schema.decodeUnknownOption(Guess)(value)).toStrictEqual(before);
+        expect(Option.isSome(before)).toBe(
+          value === guess && Number.isInteger(packets)
+        );
+      }
+    }
+  }
+);
+
+const paths = (child: Schema.Codec<Runtime.LexMap, Runtime.LexJsonMap>) =>
+  Schema.Struct({
+    children: Schema.optionalKey(
+      Schema.Array(Schema.Union([Schema.Boolean, child]))
+    ),
+  });
+
+const legacyPaths = Schema.StructWithRest(paths(original), [
+  Schema.Record(Schema.String, Runtime.Data),
+]);
+
+const newPaths = Runtime.lexObject(paths(updated));
+
+it.prop(
+  "optional arrays and unions preserve the nested wrapper boundary",
+  [Arbitrary.schema(fields), Schema.Literals(["$bytes", "$link", "future"])],
+  ([base, key]) => {
+    const input = { children: [true, { ...base, [key]: cid }] };
+    expect(Schema.decodeUnknownOption(newPaths)(input)).toStrictEqual(
+      Schema.decodeUnknownOption(legacyPaths)(input)
+    );
+    expect(Schema.encodeUnknownOption(newPaths)(input)).toStrictEqual(
+      Schema.encodeUnknownOption(legacyPaths)(input)
+    );
+  }
+);
 
 it.prop(
   "open, nested and strict objects preserve the old extension and Data boundary",

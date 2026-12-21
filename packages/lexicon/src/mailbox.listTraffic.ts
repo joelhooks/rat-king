@@ -34,7 +34,13 @@ export type ViaValue = typeof Via.Type;
 
 export const Entry = Runtime.lexObject(
   Schema.Struct({
-    body: Schema.optionalKey(Schema.String),
+    body: Schema.optionalKey(
+      Runtime.lexString({
+        description:
+          "UTF-8 body of a signed plaintext message, verified at admission. Absent for encrypted messages.",
+        type: "string",
+      })
+    ),
     ciphertextSize: Schema.Int.check(
       Schema.isGreaterThanOrEqualTo(0),
       Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
@@ -64,7 +70,17 @@ export const Entry = Runtime.lexObject(
       Schema.isGreaterThanOrEqualTo(1),
       Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
     ),
-    state: Schema.String,
+    state: Runtime.lexString({
+      knownValues: [
+        "accepted",
+        "queued",
+        "delivered",
+        "acked",
+        "expired",
+        "failed",
+      ],
+      type: "string",
+    }),
     time: Runtime.lexString({ format: "datetime", type: "string" }).pipe(
       Schema.brand("Lexicon:datetime")
     ),

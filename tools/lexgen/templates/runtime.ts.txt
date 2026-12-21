@@ -56,11 +56,17 @@ const CidText = Schema.String.check(
 
 const rejectExtra = (
   input: typeof Schema.ObjectKeyword.Type,
-  options: SchemaAST.ParseOptions
+  options: SchemaAST.ParseOptions,
+  key?: string
 ) =>
   Effect.fail(
     new SchemaIssue.InvalidValue(
-      { message: "Unexpected object key" },
+      {
+        message:
+          key === undefined
+            ? "Unexpected object key"
+            : `Unexpected object key: ${key}`,
+      },
       input,
       options
     )
@@ -170,7 +176,13 @@ export const lexObject = <
         (nested in options &&
           (extras.includes("$bytes") || extras.includes("$link")))
       ) {
-        return rejectExtra(input, options);
+        return rejectExtra(
+          input,
+          options,
+          strict
+            ? extras[0]
+            : extras.find((key) => key === "$bytes" || key === "$link")
+        );
       }
 
       const declared =
@@ -227,6 +239,10 @@ const formats = {
   uri: Syntax.isValidUri,
 };
 
+const parseFormat = Schema.decodeUnknownSync(
+  Schema.Literals(Object.keys(formats))
+);
+
 export const lexString = (definition: LexString) => {
   const {
     format,
@@ -235,6 +251,10 @@ export const lexString = (definition: LexString) => {
     minGraphemes = 0,
     maxGraphemes = Infinity,
   } = definition;
+
+  if (format !== undefined) {
+    parseFormat(format);
+  }
 
   const validate = format === undefined ? undefined : formats[format];
 

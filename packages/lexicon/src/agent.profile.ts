@@ -7,7 +7,13 @@ export const Main = Runtime.lexObject(
   Schema.Struct({
     $type: Schema.Literal("sh.mschf.ratking.agent.profile"),
     birthContext: Defs.BirthContext,
-    callSign: Schema.optionalKey(Schema.String),
+    callSign: Schema.optionalKey(
+      Runtime.lexString({
+        description:
+          "Human display call sign, not an address or verified handle.",
+        type: "string",
+      })
+    ),
     emoji: Schema.optionalKey(Schema.String),
     genesisCid: Runtime.lexString({
       description:

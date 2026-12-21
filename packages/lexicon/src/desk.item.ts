@@ -96,7 +96,13 @@ export const Main = Runtime.lexObject(
     createdAt: Runtime.lexString({ format: "datetime", type: "string" }).pipe(
       Schema.brand("Lexicon:datetime")
     ),
-    default: Schema.optionalKey(Schema.String),
+    default: Schema.optionalKey(
+      Runtime.lexString({
+        description:
+          "Key of the option taken when the item lapses unanswered. Absent means later: defer, never act. A choice's suggest is a label only and never becomes a default.",
+        type: "string",
+      })
+    ),
     dueBy: Schema.optionalKey(
       Runtime.lexString({ format: "datetime", type: "string" }).pipe(
         Schema.brand("Lexicon:datetime")
@@ -120,7 +126,10 @@ export const Main = Runtime.lexObject(
     reversible: Schema.optionalKey(Reversible),
     rows: Schema.optionalKey(Rows),
     stakes: Schema.optionalKey(
-      Schema.String.check(Schema.isPattern(/^[^\r\n]*$/u))
+      Runtime.lexString({
+        description: "One line: the cost of getting it wrong.",
+        type: "string",
+      }).check(Schema.isPattern(/^[^\r\n]*$/u))
     ),
     supersedes: Schema.optionalKey(Schema.String),
     title: Schema.String,
