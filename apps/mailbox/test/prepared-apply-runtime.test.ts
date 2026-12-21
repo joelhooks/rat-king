@@ -241,7 +241,7 @@ it.effect.prop(
       const run = (
         args: readonly string[],
         secretSource = "systemd",
-        guest = "34359738368 33822867456"
+        guest = "34359738368"
       ) =>
         preparedApply(args, {
           beforeDeploy: () => Effect.void,
@@ -317,7 +317,7 @@ it.effect.prop(
       const undersized = yield* run(
         [bundleFile, sha, digest(bytes)],
         "systemd",
-        "17179869184 17000000000"
+        "17179869184"
       ).pipe(Effect.result);
 
       expect(Result.isFailure(undersized)).toBe(true);

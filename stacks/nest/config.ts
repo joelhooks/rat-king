@@ -56,6 +56,10 @@ export const celldMemoryLimits = (node: Node): CelldMemoryLimits => {
 
   const max = memoryBytes(node.celldMemoryMax);
 
+  if (max === memoryBytes(fleetMemoryLimits.celld.memoryMax)) {
+    return fleetMemoryLimits.celld;
+  }
+
   return {
     memoryHigh: max === null || max <= gib ? undefined : memoryLimit(max - gib),
     memoryMax: node.celldMemoryMax,
@@ -68,35 +72,28 @@ export class FleetMemoryBudgetRefused extends Data.TaggedError(
 
 const guestCapacityScript = String.raw`
 import pathlib
-limit=pathlib.Path('/sys/fs/cgroup/memory.max').read_text().strip()
 total=next(line for line in pathlib.Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemTotal:'))
 _,amount,unit=total.split()
 if unit!='kB':
     raise ValueError('Unexpected MemTotal unit')
-print(limit,int(amount)*1024)
+print(int(amount)*1024)
 `;
 
 export const guestCapacity = (shell: Pick<Interface, "exec">) =>
   must(shell, ["python3", "-c", guestCapacityScript]);
 
 export const checkGuestCapacity = (slice: string, reading: string) => {
-  const match = /^(?<limit>\d+) (?<total>\d+)$/u.exec(reading.trim())?.groups;
-  const limit = memoryBytes(match?.limit ?? "");
-  const total = memoryBytes(match?.total ?? "");
   const cap = memoryBytes(slice);
-  const declared = 32 * gib;
+  const declared = fleetMemoryLimits.guestMiB * 1024 ** 2;
 
   if (
-    limit === null ||
-    total === null ||
+    reading.trim() !== String(declared) ||
     cap === null ||
-    limit < declared ||
-    cap + 4 * gib > declared ||
-    total < cap + 3 * gib
+    cap + 4 * gib > declared
   ) {
     return Effect.fail(
       new FleetMemoryBudgetRefused({
-        message: `FleetMemoryBudgetRefused: require a finite guest root memory.max of at least 32 GiB, 4 GiB outside the slice in the declared guest and 3 GiB outside it in MemTotal; slice=${slice}. Check the target cgroup and guest size before shipping.`,
+        message: `FleetMemoryBudgetRefused: require lxcfs MemTotal of ${fleetMemoryLimits.guestMiB} MiB and 4 GiB outside the slice; slice=${slice}. Check the target guest before shipping.`,
       })
     );
   }
@@ -123,10 +120,13 @@ const checkFleetMemory = (slice: string, celld: CelldMemoryLimits) => {
   const storage = fleetMemoryLimits.seaweedfs.memoryHigh;
   const available = memoryBytes(slice);
 
-  if (celld.memoryHigh === undefined) {
+  if (
+    memoryBytes(celld.memoryMax) !==
+    memoryBytes(fleetMemoryLimits.celld.memoryMax)
+  ) {
     return Effect.fail(
       new FleetMemoryBudgetRefused({
-        message: `FleetMemoryBudgetRefused: inventory celldMemoryMax=${celld.memoryMax} leaves no room for celld MemoryHigh 1G below it. Raise or remove the inventory celldMemoryMax before shipping.`,
+        message: `FleetMemoryBudgetRefused: inventory celldMemoryMax=${celld.memoryMax} does not match the declared fleet pair. Remove the override before shipping.`,
       })
     );
   }

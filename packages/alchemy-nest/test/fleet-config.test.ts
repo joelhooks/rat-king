@@ -19,37 +19,6 @@ const node = {
   tailnetIPv4: "203.0.113.10",
 };
 
-it.effect.prop(
-  "the fleet floor is the inventory celld cap plus the SeaweedFS high mark, including fractional GiB",
-  {
-    extra: Arbitrary.schema(
-      Schema.Int.check(Schema.isBetween({ maximum: 2048, minimum: 1 }))
-    ),
-  },
-  ({ extra }) =>
-    Effect.gen(function* fleetFloor() {
-      const host = { ...node, celldMemoryMax: `${7168 + extra}M` };
-
-      const configure = (slice: string) =>
-        configuration(host).pipe(
-          Effect.provide(
-            ConfigProvider.layer(
-              ConfigProvider.fromUnknown({
-                RAT_KING_SLICE_MEMORY_MAX: slice,
-                RAT_KING_STAGE: "fleet",
-              })
-            )
-          )
-        );
-
-      const error = yield* configure("17G").pipe(Effect.flip);
-
-      expect(error._tag).toBe("FleetMemoryBudgetRefused");
-      const exact = `${17_408 + extra}M`;
-      expect((yield* configure(exact)).memoryMax).toBe(exact);
-    }).pipe(Effect.provide(NodeServices.layer))
-);
-
 const configureFleet = (celldMemoryMax?: string) =>
   configuration(
     celldMemoryMax === undefined ? node : { ...node, celldMemoryMax }
@@ -58,7 +27,7 @@ const configureFleet = (celldMemoryMax?: string) =>
       Layer.mergeAll(
         ConfigProvider.layer(
           ConfigProvider.fromUnknown({
-            RAT_KING_SLICE_MEMORY_MAX: "100T",
+            RAT_KING_SLICE_MEMORY_MAX: "28G",
             RAT_KING_STAGE: "fleet",
           })
         ),
@@ -67,42 +36,55 @@ const configureFleet = (celldMemoryMax?: string) =>
     )
   );
 
-const gibBytes = 2 ** 30;
-
 it.effect.prop(
-  "the target needs a declared 32 GiB plus usable headroom; firmware can reduce MemTotal",
+  "fleet accepts only the declared inventory pair and exact lxcfs guest size",
   {
-    short: Arbitrary.schema(
-      Schema.Int.check(Schema.isBetween({ maximum: 1024, minimum: 1 }))
+    delta: Arbitrary.schema(
+      Schema.Int.check(Schema.isBetween({ maximum: 8192, minimum: 1 }))
     ),
   },
-  ({ short }) =>
+  ({ delta }) =>
     Effect.gen(function* guestBudget() {
-      const limit = 32 * gibBytes;
-      const total = 31.5 * gibBytes;
+      const guest = 32 * 1024 ** 3;
 
-      yield* checkGuestCapacity("28G", `${limit} ${total}\n`);
+      yield* checkGuestCapacity("28G", `${guest}\n`);
 
       for (const reading of [
-        `${limit - short} ${total}`,
-        `${limit} ${31 * gibBytes - short}`,
-        `${16 * gibBytes} ${total}`,
-        `max ${total}`,
+        String(guest - delta),
+        String(guest + delta),
+        "max",
         "",
       ]) {
-        expect(
-          (yield* checkGuestCapacity("28G", reading).pipe(Effect.flip))._tag
-        ).toBe("FleetMemoryBudgetRefused");
+        yield* checkGuestCapacity("28G", reading).pipe(Effect.flip);
       }
 
       yield* checkGuestCapacity(
-        String(28 * gibBytes + short),
-        `${limit} ${limit}`
+        String(28 * 1024 ** 3 + delta),
+        String(guest)
       ).pipe(Effect.flip);
+
+      for (const cap of [undefined, "18G", "18432M"]) {
+        const config = yield* configureFleet(cap);
+
+        expect([config.nodeMemoryHigh, config.nodeMemoryMax]).toEqual([
+          "16G",
+          "18G",
+        ]);
+      }
+
+      for (const cap of [
+        "8G",
+        `${18 * 1024 - delta}M`,
+        `${18 * 1024 + delta}M`,
+      ]) {
+        const failure = yield* configureFleet(cap).pipe(Effect.flip);
+
+        expect(failure._tag).toBe("FleetMemoryBudgetRefused");
+      }
     })
 );
 
-it.effect("the target shell reads guest root limit and MemTotal in bytes", () =>
+it.effect("the target shell reads only the lxcfs MemTotal in bytes", () =>
   Effect.gen(function* guestShell() {
     const shell = yield* localExec;
 
@@ -112,7 +94,7 @@ it.effect("the target shell reads guest root limit and MemTotal in bytes", () =>
           ...argv.slice(0, 2),
           `from unittest.mock import patch
 def read(path):
-    return {'/sys/fs/cgroup/memory.max':'34359738368\\n','/proc/meminfo':'MemTotal: 33030144 kB\\n'}[str(path)]
+    return {'/proc/meminfo':'MemTotal: 33554432 kB\\n'}[str(path)]
 with patch('pathlib.Path.read_text',read):
     exec(${JSON.stringify(argv[2])})`,
         ]),
@@ -120,106 +102,6 @@ with patch('pathlib.Path.read_text',read):
       Effect.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({})))
     );
   }).pipe(Effect.provide(NodeServices.layer))
-);
-
-const exactGib = (bytes: number) => {
-  const digits = (BigInt(bytes) * 5n ** 30n).toString().padStart(31, "0");
-
-  return `${digits.slice(0, -30)}.${digits.slice(-30)}G`;
-};
-
-const Count = (minimum: number, maximum: number) =>
-  Arbitrary.schema(Schema.Int.check(Schema.isBetween({ maximum, minimum })));
-
-it.effect(
-  "fleet celld leaves 2G for bursts by default and honours smaller overrides",
-  () =>
-    Effect.gen(function* celldDefault() {
-      const fallback = yield* configureFleet();
-
-      expect([fallback.nodeMemoryHigh, fallback.nodeMemoryMax]).toEqual([
-        "16G",
-        "18G",
-      ]);
-      expect((yield* configureFleet("7G")).nodeMemoryHigh).toBe("6G");
-    })
-);
-
-it.effect.prop(
-  "inventory celld caps in K, M, G and T derive a high mark exactly 1 GiB lower",
-  {
-    gib: Count(2, 64),
-    half: Arbitrary.schema(Schema.Literals(["0.5T", "0.25T"])),
-    high: Count(0, 1023),
-    rest: Count(1, 1023),
-    tib: Count(1, 4),
-  },
-  ({ gib, half, high, rest, tib }) =>
-    Effect.gen(function* celldOverrides() {
-      const cases = [
-        [`${1_048_576 + 1024 * high + rest}K`, `${1024 * high + rest}K`],
-        [`${1024 + 1024 * high + rest}M`, `${1024 * high + rest}M`],
-        [`${gib}G`, `${gib - 1}G`],
-        [`${gib}.5G`, `${(gib - 1) * 1024 + 512}M`],
-        [`${tib}T`, `${tib * 1024 - 1}G`],
-        [half, half === "0.5T" ? "511G" : "255G"],
-      ] as const;
-
-      for (const [cap, expected] of cases) {
-        const limits = yield* configureFleet(cap);
-
-        expect([limits.nodeMemoryHigh, limits.nodeMemoryMax]).toEqual([
-          expected,
-          cap,
-        ]);
-      }
-    })
-);
-
-it.effect.prop(
-  "fractional celld caps are read as exact bytes, so a high mark off a KiB boundary renders as bare bytes",
-  { kib: Count(0, 63 * 1_048_576), rest: Count(1, 1023) },
-  ({ kib, rest }) =>
-    Effect.gen(function* celldExact() {
-      const max = gibBytes + 1024 * kib + rest;
-
-      expect((yield* configureFleet(exactGib(max))).nodeMemoryHigh).toBe(
-        `${max - gibBytes}`
-      );
-      expect(
-        (yield* configureFleet("7.9999999999999998G")).nodeMemoryHigh
-      ).toBe(`${7 * gibBytes - 1}`);
-    })
-);
-
-it.effect.prop(
-  "celld caps at or below 1 GiB refuse, and the first bytes above it derive a high mark of those bytes",
-  {
-    above: Count(1, 1023),
-    tight: Arbitrary.schema(
-      Schema.Literals([
-        "0",
-        "0.0G",
-        "512M",
-        "0.5G",
-        "1G",
-        "1024M",
-        "1048576K",
-        "1073741824",
-        "1.0000000001G",
-      ])
-    ),
-  },
-  ({ above, tight }) =>
-    Effect.gen(function* celldCutoff() {
-      const refused = yield* configureFleet(tight).pipe(Effect.flip);
-
-      expect(refused._tag).toBe("FleetMemoryBudgetRefused");
-      expect(refused.message).toContain(`celldMemoryMax=${tight}`);
-      expect(
-        (yield* configureFleet(`${gibBytes + above}`)).nodeMemoryHigh
-      ).toBe(`${above}`);
-    })
 );
 
 it.effect.prop(
