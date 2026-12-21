@@ -51,12 +51,13 @@ it.effect.prop(
         state,
       });
 
-      const recordFailure = yield* Directory.use((directory) =>
-        directory.record(name, peer)
-      ).pipe(
-        Effect.provide(directoryLayer.pipe(Layer.provide(settings))),
-        Effect.flip
+      const directory = yield* Directory.pipe(
+        Effect.provide(directoryLayer.pipe(Layer.provide(settings)))
       );
+
+      const recordFailure = yield* directory
+        .record(name, peer)
+        .pipe(Effect.flip);
 
       expect(recordFailure._tag).toBe("DirectoryError");
       expect(recordFailure.reason).toContain("directory is unreadable");
@@ -74,6 +75,36 @@ it.effect.prop(
 
       expect(provision.reason).toBe(recordFailure.reason);
 
+      expect(yield* fs.readFileString(file)).toBe(raw);
+
+      yield* fs.writeFileString(file, "{}");
+
+      const rows = [name, "peer", name].map((key) => ({
+        did: peer.id,
+        document: peer,
+        name: key,
+      }));
+
+      for (const row of rows) {
+        yield* directory.record(row.name, row.document);
+      }
+
+      const sequential = yield* fs.readFileString(file);
+      const listed = yield* directory.list;
+      yield* fs.writeFileString(file, "{}");
+      expect(yield* directory.list).toEqual([]);
+
+      if (directory.recordMany === undefined) {
+        throw new Error("Missing directory batch writer");
+      }
+
+      yield* directory.recordMany(rows);
+      expect(yield* fs.readFileString(file)).toBe(sequential);
+      expect(yield* directory.list).toEqual(listed);
+      yield* fs.writeFileString(file, raw);
+      expect(
+        (yield* directory.record(name, peer).pipe(Effect.flip)).reason
+      ).toBe(recordFailure.reason);
       expect(yield* fs.readFileString(file)).toBe(raw);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 15 } }

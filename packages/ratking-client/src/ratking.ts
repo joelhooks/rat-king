@@ -6137,21 +6137,31 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
       const known = new Set((yield* directory.list).map((entry) => entry.name));
 
-      for (const entry of names) {
-        if (
+      const missing = names.filter(
+        (entry) =>
           !known.has(entry.name) &&
           !isReserved(settings.reserved, entry.name) &&
           entry.document.id === entry.did
-        ) {
-          yield* directory
-            .record(entry.name, entry.document, entry.parent)
-            .pipe(
+      );
+
+      if (missing.length > 0) {
+        const individually = Effect.forEach(
+          missing,
+          (entry) =>
+            directory.record(entry.name, entry.document, entry.parent).pipe(
               Effect.tapError(() =>
                 Effect.logWarning("Rat King directory entry not recorded")
               ),
               Effect.ignore
-            );
-        }
+            ),
+          { discard: true }
+        );
+
+        yield* directory.recordMany === undefined
+          ? individually
+          : directory
+              .recordMany(missing)
+              .pipe(Effect.catch(() => individually));
       }
 
       const listed = yield* directory.list;
