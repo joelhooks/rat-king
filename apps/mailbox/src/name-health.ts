@@ -178,7 +178,7 @@ export const nameHealth = Effect.fn("Mailbox.nameHealth")(
       sql.transaction(() => ({
         ack: [
           ...sql.exec(
-            "SELECT json_extract(value,'$.current.recordedAt') AS value FROM messages WHERE json_extract(value,'$.current.state')='acked' AND json_type(value,'$.current.recordedAt')='text' ORDER BY json_extract(value,'$.current.recordedAt') DESC LIMIT 1"
+            "SELECT value FROM metadata WHERE key='lastAckAt' AND value <> ''"
           ),
         ],
         lease: [...sql.exec("SELECT value FROM lease WHERE singleton=1")],

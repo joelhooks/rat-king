@@ -577,12 +577,12 @@ export default {
             bypass.response.status === 200 &&
             freshRow?.decision === "bootstrapBypass" &&
             freshRow.bootstrapMemo === "freshFetch" &&
-            freshRow.wake === "attempted" &&
+            freshRow.wake === "none" &&
             calls.join(",") === [bootstrap, memoCandidate].join(",") &&
             bypassRow?.decision === "bootstrapBypass" &&
             bypassRow.bootstrapMemo === "memoTrue" &&
             bypassRow.dispatch === "attempted" &&
-            bypassRow.wake === "attempted",
+            bypassRow.wake === "none",
           `Isolated bootstrap memo must take the live dispatch branch: ${JSON.stringify({ bypassRow, calls, freshRow, status: [prime.response.status, bypass.response.status] })}`
         );
 
@@ -600,8 +600,8 @@ export default {
         const alarm = yield* Effect.promise(() => target.lookupAlarm());
 
         yield* check(
-          alarm !== null && wakes === 0,
-          "The real registered-document path scheduled a mailbox alarm, not a hosted-agent wake"
+          alarm === null && wakes === 0,
+          "Registered-document reads must not schedule a mailbox alarm or wake a hosted agent"
         );
         calls.length = 0;
       });
@@ -1203,10 +1203,7 @@ export default {
             result.response.status === status &&
               row?.decision === decision &&
               row.dispatch === dispatch &&
-              row.wake ===
-                (did === issuerDispatch || did === agentDispatch
-                  ? "attempted"
-                  : "none"),
+              row.wake === (did === agentDispatch ? "attempted" : "none"),
             `Wire and branch evidence differ: ${JSON.stringify({ decision, did, row, status: result.response.status })}`
           );
         }
