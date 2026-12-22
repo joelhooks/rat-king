@@ -108,7 +108,7 @@ it.effect.prop(
             expect(heartbeat.consecutiveFailures).toBe(0);
             expect(alarmHeartbeatFailure(heartbeat, minute * MINUTE)).toBe(
               minute >= 30
-                ? "alarm worker: notifications unavailable for at least 30 minutes"
+                ? "alarm worker: no healthy cycle for at least 30 minutes (Alarm notifications unavailable)"
                 : null
             );
             expect(journal.pending).toEqual(pending);
