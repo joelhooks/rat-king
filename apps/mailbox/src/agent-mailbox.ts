@@ -15,9 +15,16 @@ import * as Renew from "@rat-king/lexicon/runtime.renewLease";
 import { base64url, DidResolver, serviceToken } from "@rat-king/mailbox-client";
 import { Clock, DateTime, Effect, Schema } from "effect";
 
+import type { SnapshotCache } from "./agent-snapshot.ts";
 import { pendingSnapshot } from "./agent-snapshot.ts";
 import type { Bindings } from "./bindings.ts";
-import { documentsLayer } from "./documents.ts";
+import { configuredDocuments, documentsLayer } from "./documents.ts";
+import {
+  AgentName,
+  DidTemplate,
+  issuerInstance,
+  nameDid,
+} from "./issuer-policy.ts";
 import { fetchRequest } from "./worker.ts";
 
 export const resolveAgentKey =
@@ -34,11 +41,6 @@ export const resolveAgentKey =
       )
     );
 
-interface LocalListParams {
-  recipientDid: string;
-  cursor?: string;
-}
-
 const rpc = <A>(operation: string, run: () => Promise<A>) =>
   Effect.tryPromise({
     catch: () =>
@@ -46,10 +48,59 @@ const rpc = <A>(operation: string, run: () => Promise<A>) =>
     try: run,
   });
 
+export const resolveNoticeDesk = Effect.fn("AgentMailbox.noticeDesk")(
+  function* resolveNoticeDesk(env: Bindings, name: string) {
+    const validated = yield* Schema.decodeEffect(AgentName)(name);
+    const { ISSUER: issuers, ISSUER_DID_TEMPLATE: template } = env;
+
+    const bound =
+      issuers === undefined
+        ? undefined
+        : yield* rpc("notice.resolve", () =>
+            issuers.getByName(issuerInstance).lookupName(validated)
+          );
+
+    if (bound !== undefined) {
+      return bound;
+    }
+
+    if (Schema.is(DidTemplate)(template)) {
+      const candidate = nameDid(template, validated);
+
+      if (configuredDocuments(env).some(({ id }) => id === candidate)) {
+        return candidate;
+      }
+    }
+
+    return yield* new HarnessFailure({
+      operation: "notice.resolve",
+      reason: "Unknown notice desk",
+    });
+  },
+  Effect.mapError(
+    () =>
+      new HarnessFailure({
+        operation: "notice.resolve",
+        reason: "Cannot resolve notice desk",
+      })
+  )
+);
+
+interface LocalListParams {
+  afterSeq: number;
+  recipientDid: string;
+  cursor?: string;
+}
+
 const expiresAt = (now: number) =>
   DateTime.formatIso(DateTime.makeUnsafe(now + 60_000));
 
-export const agentMailbox = (env: Bindings, did: string, signing: CryptoKey) =>
+export const agentMailbox = (
+  env: Bindings,
+  did: string,
+  signing: CryptoKey,
+  cache?: SnapshotCache
+) =>
   Effect.gen(function* mailboxAdapter() {
     const stub = env.MAILBOX.getByName(did);
 
@@ -239,13 +290,24 @@ export const agentMailbox = (env: Bindings, did: string, signing: CryptoKey) =>
         return yield* Effect.void;
       }),
       pending: () =>
-        pendingSnapshot(did, (cursor) =>
-          xrpc(
-            List.Method.nsid,
-            undefined,
-            cursor === undefined
-              ? { recipientDid: did }
-              : { cursor, recipientDid: did }
+        pendingSnapshot(
+          did,
+          (cursor, afterSeq) =>
+            xrpc(
+              List.Method.nsid,
+              undefined,
+              cursor === undefined
+                ? { afterSeq, recipientDid: did }
+                : { afterSeq, cursor, recipientDid: did }
+            ),
+          cache
+        ).pipe(
+          Effect.tapError(() =>
+            Effect.sync(() => {
+              if (cache) {
+                delete cache.prefix;
+              }
+            })
           )
         ),
       send: Effect.fn("AgentMailbox.send")(

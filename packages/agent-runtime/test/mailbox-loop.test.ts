@@ -59,7 +59,23 @@ it.effect.prop(
         })
       );
 
-      yield* drainMailbox({ wakeSince: 0 }).pipe(
+      const [sample] = envelopes;
+
+      if (!sample) {
+        return yield* Effect.die("Missing sample");
+      }
+
+      const backlog = Array.from({ length: 1000 }, (_, i) => ({
+        admittedAt: "2019-01-01T00:00:00Z",
+        envelope: {
+          ...sample,
+          aad: payload(undefined, `did:web:old${i}.example`).aad,
+        },
+      }));
+
+      yield* drainMailbox({
+        wakeSince: Date.parse("2020-01-01T00:00:00Z"),
+      }).pipe(
         Effect.provide(
           Layer.mergeAll(
             Layer.succeed(AgentJournal, {
@@ -92,12 +108,13 @@ it.effect.prop(
                 }),
               inject: () => Effect.void,
               pending: () =>
-                Effect.succeed(
-                  envelopes.map((envelope) => ({
+                Effect.succeed([
+                  ...backlog,
+                  ...envelopes.map((envelope) => ({
                     admittedAt: "2026-01-01T00:00:00Z",
                     envelope,
-                  }))
-                ),
+                  })),
+                ]),
               send: (envelope) =>
                 Effect.sync(() => {
                   replies.push(envelope.aad.recipientDid);
@@ -125,10 +142,13 @@ it.effect.prop(
       expect(replies).toEqual([senderDid, senderDid]);
       expect(acknowledged).toEqual([ids[0], ids[2]]);
       expect(failures).toEqual([ids[1]]);
-      expect([...journal.values()].map((entry) => entry._tag)).toEqual([
-        "acked",
-        "failed",
-        "acked",
-      ]);
-    })
+      const outcomes = [...journal.values()].map((entry) => entry._tag);
+      expect(outcomes.slice(0, 1000)).toEqual(
+        Array.from({ length: 1000 }, () => "skipped")
+      );
+      expect(outcomes.slice(1000)).toEqual(["acked", "failed", "acked"]);
+
+      return yield* Effect.void;
+    }),
+  { arbitrary: { runs: 8 } }
 );

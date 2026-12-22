@@ -32,6 +32,15 @@ export { Mailbox } from "./hosted-activation-mailbox.ts";
 export class Agent extends ProductionAgent {
   constructor(ctx: DurableObjectState, env: Bindings & HostedBindings) {
     const { AGENT_WAKE_SINCE: cutoff, ...rest } = env;
+
+    if (ctx.id.name === "unset") {
+      delete rest.AGENT_DAILY_REQUESTS;
+    }
+
+    if (ctx.id.name === "zero") {
+      rest.AGENT_DAILY_REQUESTS = "0";
+    }
+
     super(
       ctx,
       ctx.id.name === "missing" || cutoff === undefined
@@ -58,6 +67,29 @@ export class Agent extends ProductionAgent {
     );
   }
 
+  nextWindow() {
+    this.ctx.storage.sql.exec("UPDATE agent_usage SET day=day-1");
+    this.ctx.storage.sql.exec(
+      "UPDATE agent_threads SET started=started-600001"
+    );
+  }
+
+  counters() {
+    const read = (query: string) =>
+      Number([...this.ctx.storage.sql.exec(query)][0]?.value ?? 0);
+
+    return {
+      failures: read("SELECT value FROM agent_loop_meta WHERE key='failures'"),
+      queued: read(
+        "SELECT COUNT(*) AS value FROM agent_notices WHERE envelope IS NULL OR envelope<>''"
+      ),
+      requests: read("SELECT SUM(requests) AS value FROM agent_usage"),
+      sent: read(
+        "SELECT COUNT(*) AS value FROM agent_notices WHERE envelope=''"
+      ),
+    };
+  }
+
   due() {
     return this.ctx.storage.getAlarm();
   }
@@ -81,12 +113,82 @@ interface Fixture extends Bindings {
 const assert = (condition: boolean, message: string) =>
   condition ? Effect.void : Effect.fail(new TestFailure({ message }));
 
+const provePause = Effect.fn("Test.provePause")(function* provePause(
+  env: Fixture,
+  submitted: number
+) {
+  const agent = env.AGENT.getByName(first);
+  const mailbox = env.MAILBOX.getByName(first);
+  const desk = env.MAILBOX.getByName("did:web:desk.example.invalid");
+  yield* Effect.promise(() => mailbox.breakSnapshot());
+  yield* Effect.promise(() => agent.makeDue());
+  yield* Effect.promise(() => agent.tick());
+  const partial = yield* Effect.promise(() => agent.evidence());
+
+  yield* assert(
+    partial.diagnostic[0]?.value === "list" &&
+      partial.drain[0]?.value === "failed" &&
+      partial.submissions.length === submitted &&
+      (yield* Effect.promise(() => agent.due())) !== null,
+    `Incomplete snapshot was treated as authoritative: ${JSON.stringify(partial.diagnostic)}`
+  );
+
+  for (const [index, delay] of [
+    65_000, 195_000, 585_000, 1_755_000, 3_600_000, 3_600_000,
+  ].entries()) {
+    if (index > 0) {
+      yield* Effect.promise(() => agent.makeDue());
+      yield* Effect.promise(() => agent.tick());
+    }
+
+    const due = yield* Effect.promise(() => agent.deadline());
+    yield* assert(
+      due >= (yield* Clock.currentTimeMillis) + delay - 5000 &&
+        (yield* Effect.promise(() => agent.counters())).failures === index + 1,
+      "Failure pacing was not durable"
+    );
+
+    if (index < 5) {
+      yield* Effect.promise(() => agent.wake());
+      yield* Effect.promise(() => agent.tick());
+      yield* assert(
+        (yield* Effect.promise(() => agent.due())) === due,
+        "Wake bypassed backoff"
+      );
+    }
+  }
+
+  yield* Effect.promise(() => agent.makeDue());
+  yield* Effect.promise(() => agent.tick());
+  const paused = yield* Effect.promise(() => agent.counters());
+  yield* assert(
+    (yield* Effect.promise(() => agent.due())) === null &&
+      (yield* Effect.promise(() => mailbox.redeliveries())) === 8 &&
+      paused.sent === 3 &&
+      paused.queued === 0 &&
+      (yield* Effect.promise(() => desk.countMail())) === 3,
+    `Unbounded redelivery or missing pause notice: ${JSON.stringify(paused)}`
+  );
+  yield* Effect.promise(() => mailbox.repairSnapshot());
+  yield* Effect.promise(() => agent.wake());
+  yield* Effect.promise(() => agent.tick());
+  const recovered = yield* Effect.promise(() => agent.counters());
+  yield* assert(
+    recovered.requests === 13 &&
+      recovered.failures === 0 &&
+      recovered.sent === 3,
+    `Wake lost held mail or counter reset: ${JSON.stringify(recovered)}`
+  );
+
+  return yield* Effect.void;
+});
+
 export default {
   test: flow(
     Effect.fn("Test.hostedActivation")(function* hostedActivation(
       ...[, env]: readonly [controller: unknown, env: Fixture]
     ) {
-      for (const name of ["missing", "invalid"]) {
+      for (const name of ["missing", "invalid", "zero", "unset"]) {
         const disabled = env.AGENT.getByName(name);
         yield* Effect.tryPromise(() => disabled.wake()).pipe(Effect.flip);
         yield* Effect.promise(() => disabled.tick());
@@ -104,20 +206,23 @@ export default {
       const peer = env.AGENT.getByName(second);
       const mailbox = env.MAILBOX.getByName(first);
 
-      if (env.PHASE === "seed") {
-        const mail = yield* prepare({
-          endpoint: "https://mail.example.invalid",
-          own: yield* ownIdentity(sender),
-          peers: [yield* document(recipient)],
-          serviceDid: env.SERVICE_DID,
-        }).pipe(
-          Effect.provideService(
-            HttpClient.HttpClient,
-            HttpClient.make(() => Effect.die("No outbound HTTP"))
-          )
-        );
+      const desk = env.MAILBOX.getByName("did:web:desk.example.invalid");
 
-        const signing = yield* importSigning(sender);
+      const mail = yield* prepare({
+        endpoint: "https://mail.example.invalid",
+        own: yield* ownIdentity(sender),
+        peers: [yield* document(recipient)],
+        serviceDid: env.SERVICE_DID,
+      }).pipe(
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.make(() => Effect.die("No outbound HTTP"))
+        )
+      );
+
+      const signing = yield* importSigning(sender);
+
+      if (env.PHASE === "seed") {
         yield* Effect.scoped(
           Effect.gen(function* sendBatch() {
             const client = yield* agentMailbox(env, second, signing);
@@ -127,18 +232,19 @@ export default {
               senderDid: first,
             });
 
-            for (let index = 0; index < 12; index += 1) {
+            for (let index = 0; index < 13; index += 1) {
               yield* client.send(
-                yield* mail.seal(first, `request ${index}`, {
-                  encrypt: true,
-                  replyTo,
-                })
+                yield* mail.seal(
+                  first,
+                  `request ${index}`,
+                  index < 5 ? { encrypt: true, replyTo } : { encrypt: true }
+                )
               );
             }
           })
         );
         yield* assert(
-          (yield* Effect.promise(() => mailbox.wakeEvidence())).length === 11,
+          (yield* Effect.promise(() => mailbox.wakeEvidence())).length === 12,
           "Lost wake evidence retried or changed admission"
         );
         yield* Effect.promise(() => mailbox.backdateAdmission());
@@ -147,8 +253,13 @@ export default {
         const batch = yield* Effect.promise(() => agent.evidence());
         const deadline = yield* Effect.promise(() => agent.deadline());
         yield* assert(
-          batch.journal.length === 10 &&
-            batch.submissions.length === 9 &&
+          batch.journal.length === 12 &&
+            batch.submissions.length === 10 &&
+            batch.journal.filter(
+              (row) =>
+                Schema.is(Schema.String)(row.value) &&
+                row.value.includes("pending")
+            ).length === 1 &&
             batch.journal.some(
               (row) =>
                 row.value ===
@@ -157,6 +268,13 @@ export default {
                 )
             ),
           `Wrong first batch: ${batch.journal.length} rows, ${batch.submissions.length} submissions, ${JSON.stringify(batch.diagnostic)}`
+        );
+        const counters = yield* Effect.promise(() => agent.counters());
+        yield* assert(
+          counters.requests === 10 &&
+            counters.sent === 2 &&
+            (yield* Effect.promise(() => desk.countMail())) === 2,
+          `Unexpected notice or request counts: ${JSON.stringify(counters)}`
         );
         yield* assert(
           deadline >= start + 60_000 &&
@@ -204,19 +322,28 @@ export default {
       yield* Effect.promise(() => agent.tick());
       yield* assert(
         (yield* Effect.promise(() => agent.evidence())).submissions.length ===
-          9 && (yield* Effect.promise(() => agent.due())) === deadline,
+          10 && (yield* Effect.promise(() => agent.due())) === deadline,
         "Early wake bypassed durable rate"
       );
       yield* Effect.promise(() => agent.makeDue());
       yield* Effect.promise(() => agent.tick());
+      const held = yield* Effect.promise(() => agent.counters());
+      yield* assert(
+        held.requests === 10 && held.sent === 2,
+        "Restart reset the budget or repeated a notice"
+      );
+      yield* Effect.promise(() => agent.nextWindow());
+      yield* Effect.promise(() => agent.makeDue());
+      yield* Effect.promise(() => agent.tick());
       const done = yield* Effect.promise(() => agent.evidence());
       yield* assert(
-        (yield* Effect.promise(() => mailbox.redeliveries())) === 1,
+        (yield* Effect.promise(() => mailbox.redeliveries())) === 2,
         "Restart did not redeliver the injected question"
       );
       yield* assert(
-        done.submissions.length === 11 &&
-          done.journal.length === 12 &&
+        done.submissions.length === 12 &&
+          done.journal.length === 13 &&
+          (yield* Effect.promise(() => agent.counters())).requests === 12 &&
           (yield* Effect.promise(() => agent.due())) === null,
         `Continuation did not finish remaining mail after redelivery: ${JSON.stringify(done.diagnostic)}`
       );
@@ -242,7 +369,7 @@ export default {
       const replies = yield* Effect.promise(() => peer.evidence());
       yield* assert(
         replies.submissions.length === 0 &&
-          replies.journal.length === 10 &&
+          replies.journal.length === 12 &&
           replies.journal.every(
             (row) =>
               row.value ===
@@ -254,18 +381,30 @@ export default {
         "The peer answered an automated reply"
       );
 
-      yield* Effect.promise(() => mailbox.breakSnapshot());
-      yield* Effect.promise(() => agent.makeDue());
-      yield* Effect.promise(() => agent.tick());
-      const partial = yield* Effect.promise(() => agent.evidence());
+      yield* Effect.scoped(
+        Effect.gen(function* injectAnother() {
+          const question = yield* mail.seal(first, "after pause", {
+            encrypt: true,
+          });
 
-      yield* assert(
-        partial.diagnostic[0]?.value === "list" &&
-          partial.drain[0]?.value === "failed" &&
-          partial.submissions.length === done.submissions.length &&
-          (yield* Effect.promise(() => agent.due())) !== null,
-        "Incomplete snapshot was treated as authoritative"
+          const senderClient = yield* agentMailbox(env, second, signing);
+          yield* senderClient.send(question);
+
+          const reader = yield* agentMailbox(
+            env,
+            first,
+            yield* importSigning(recipient)
+          );
+
+          yield* reader.inject(
+            yield* Schema.decodeEffect(Defs.MessageRef)({
+              messageId: question.aad.messageId,
+              senderDid: second,
+            })
+          );
+        })
       );
+      yield* provePause(env, done.submissions.length);
 
       return yield* Effect.void;
     }),

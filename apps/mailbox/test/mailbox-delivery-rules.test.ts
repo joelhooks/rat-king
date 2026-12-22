@@ -500,6 +500,49 @@ it.effect.prop(
 );
 
 it.effect.prop(
+  "a warm agent reads one overlapping event and the suffix, never commits a partial page or trusts a replaced frontier",
+  [epoch, integer(2, 8), serial],
+  ([at, repeats, split]) =>
+    Effect.gen(function* warm() {
+      const { events, throughSeq } = yield* deliveryLog(at, repeats);
+      const cut = 1 + (split % (events.length - 1));
+      const cache = {};
+      const changed = yield* deliveryLog(at + 999, repeats);
+
+      const read = (tail: readonly unknown[], through: number) =>
+        pendingSnapshot(
+          recipient,
+          (_cursor, after) =>
+            Effect.succeed({ events: tail.slice(after), throughSeq: through }),
+          cache
+        );
+
+      const expected = yield* read(events.slice(0, cut), cut);
+      expect(
+        yield* read(events.slice(0, -1), throughSeq).pipe(Effect.isFailure)
+      ).toBe(true);
+      expect(
+        yield* read(changed.events, throughSeq).pipe(Effect.isFailure)
+      ).toBe(true);
+      const starts: number[] = [];
+
+      const actual = yield* pendingSnapshot(
+        recipient,
+        (_cursor, after) => {
+          starts.push(after);
+
+          return Effect.succeed({ events: events.slice(after), throughSeq });
+        },
+        cache
+      );
+
+      expect(starts).toEqual([cut - 1]);
+      expect(actual).toEqual(expected);
+    }).pipe(Effect.scoped),
+  { arbitrary: { runs: 12 } }
+);
+
+it.effect.prop(
   "a gap in the SQLite log cannot authorize reconciliation",
   [epoch, integer(1, 8), serial],
   ([at, repeats, offset]) =>

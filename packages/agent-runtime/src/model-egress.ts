@@ -10,7 +10,8 @@ export class EgressRefused extends Schema.TaggedError<EgressRefused>()(
 
 export const originFetch = (
   baseUrl: string,
-  outbound: typeof fetch
+  outbound: typeof fetch,
+  charge?: (signal: AbortSignal | undefined) => Promise<never> | undefined
 ): typeof fetch => {
   const { origin } = new URL(baseUrl);
 
@@ -43,7 +44,11 @@ export const originFetch = (
         return yield* Effect.tryPromise({
           catch: () =>
             new EgressRefused({ reason: "Model gateway request failed" }),
-          try: () => outbound(input, { ...init, redirect: "error" }),
+          try: () =>
+            charge?.(
+              init?.signal ??
+                (input instanceof Request ? input.signal : undefined)
+            ) ?? outbound(input, { ...init, redirect: "error" }),
         });
       })
     );

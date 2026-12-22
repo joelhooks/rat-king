@@ -28,9 +28,18 @@ export class Mailbox extends ProductionMailbox {
     ].length;
   }
 
+  countMail() {
+    return [...this.ctx.storage.sql.exec("SELECT tid FROM messages")].length;
+  }
+  repairSnapshot() {
+    this.ctx.storage.sql.exec(
+      "UPDATE events SET value=json_set(value,'$.seq',seq) WHERE json_extract(value,'$.seq')<>seq"
+    );
+  }
+
   breakSnapshot() {
     this.ctx.storage.sql.exec(
-      "UPDATE events SET value=json_set(value, '$.seq', 3) WHERE seq=2"
+      "UPDATE events SET value=json_set(value, '$.seq', 0) WHERE seq=(SELECT MAX(seq) FROM events)"
     );
   }
 

@@ -23,6 +23,7 @@ import {
   recipientDid,
   senderDid,
 } from "../../envelope/test/helpers.ts";
+import { hostedLimits } from "../src/hosted-limits.ts";
 import {
   AgentJournal,
   AgentKeys,
@@ -37,7 +38,7 @@ import {
   RequestId,
   SubmissionId,
 } from "../src/port.ts";
-import { restartStorage } from "./restart-storage.ts";
+import { restartStorage, sqliteFixture } from "./restart-storage.ts";
 
 const model = { modelId: "faux-1", provider: "faux" };
 
@@ -96,6 +97,104 @@ const interrupt = (storage: SqliteStorage, respond: FauxResponseFactory) =>
     return { harness, root };
   });
 
+const budgetFixture = Effect.gen(function* budgetFixture() {
+  const db = yield* sqliteFixture;
+  let now = 1000;
+
+  const meter = (requestCap: number) =>
+    hostedLimits(
+      { exec: (query, ...values) => db.prepare(query).all(...values) },
+      { answers: 3, desk: "desk", requestCap, windowMs: 600_000 },
+      () => now
+    );
+
+  const usage = () =>
+    db
+      .prepare("SELECT requests FROM agent_usage ORDER BY day")
+      .all()
+      .map((row) => row.requests);
+
+  return {
+    advance: () => {
+      now += 86_400_000;
+    },
+    meter,
+    usage,
+  };
+});
+
+it.live(
+  "a refused Pi retry pauses rather than failing the input and the next day resumes the same submission",
+  () =>
+    Effect.gen(function* retry() {
+      const { meter, usage, advance } = yield* budgetFixture;
+      const executor = yield* restartStorage;
+
+      const storage = yield* Effect.promise(() =>
+        SqliteStorage.open(executor())
+      );
+
+      const limits = meter(1);
+
+      const options = runtime(
+        (_ctx, stream) =>
+          limits.charge(stream?.signal) ??
+          fauxAssistantMessage("", {
+            errorMessage: "429 overloaded",
+            stopReason: "error",
+          })
+      );
+
+      options.settings.retry.enabled = true;
+      options.settings.retry.maxRetries = 1;
+
+      const id = yield* Effect.gen(function* trigger() {
+        const harness = yield* AgentHarness;
+        yield* harness.resume(next);
+
+        const submission = yield* harness.submit({
+          content: "one question",
+          requestId: next,
+        });
+
+        const outcome = yield* harness
+          .wait(submission)
+          .pipe(Effect.raceFirst(limits.exhausted));
+
+        expect(outcome).toBe(true);
+
+        return submission;
+      }).pipe(
+        Effect.provide(piDurableLayer(storage, options, model, agent, true))
+      );
+
+      expect(usage()).toEqual([1]);
+      expect(meter(1).available()).toBe(false);
+      advance();
+      const fresh = meter(1);
+
+      const reopened = yield* Effect.promise(() =>
+        SqliteStorage.open(executor())
+      );
+
+      const resumed = runtime(
+        (_ctx, stream) => fresh.charge(stream?.signal) ?? answer
+      );
+
+      yield* Effect.gen(function* settle() {
+        const harness = yield* AgentHarness;
+        yield* harness.resume(next);
+        expect(yield* harness.wait(id)).toMatchObject({
+          answer: "Faux agent answer.",
+        });
+      }).pipe(
+        Effect.provide(piDurableLayer(reopened, resumed, model, agent, true))
+      );
+      expect(usage()).toEqual([1, 1]);
+    }),
+  10_000
+);
+
 const sendNext = Effect.gen(function* sendNext() {
   const harness = yield* AgentHarness;
   yield* harness.resume(next);
@@ -114,6 +213,8 @@ it.live(
   "an interrupted automatic compaction resumes after restart without blocking the next input",
   () =>
     Effect.gen(function* restart() {
+      const { meter, usage } = yield* budgetFixture;
+      const limits = meter(20);
       const executor = yield* restartStorage;
       const started = yield* Deferred.make<boolean>();
 
@@ -126,9 +227,10 @@ it.live(
           const { harness, root } = yield* interrupt(
             storage,
             (_context, options) =>
-              options?.cacheRetention === "none"
+              limits.charge(options?.signal) ??
+              (options?.cacheRetention === "none"
                 ? hold(started, options.signal)
-                : answer
+                : answer)
           );
 
           for (let i = 0; i < 3; i += 1) {
@@ -171,9 +273,16 @@ it.live(
         SqliteStorage.open(executor())
       );
 
+      expect(usage()).toEqual([4]);
       const resumed = yield* Deferred.make<boolean>();
 
       const options = runtime((_context, stream) => {
+        const holdRequest = limits.charge(stream?.signal);
+
+        if (holdRequest) {
+          return holdRequest;
+        }
+
         if (stream?.cacheRetention === "none") {
           Deferred.doneUnsafe(resumed, Effect.succeed(true));
 
@@ -191,6 +300,7 @@ it.live(
           Effect.provide(piDurableLayer(reopened, options, model, agent, true))
         )
       );
+      expect(usage()).toEqual([6]);
     }),
   15_000
 );

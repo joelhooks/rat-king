@@ -67,21 +67,75 @@ const observe = (
     return false;
   }
 
-  item.current = receipt;
+  messages.set(key, { ...item, current: receipt });
 
   return true;
+};
+
+export interface SnapshotCache {
+  prefix?: {
+    readonly did: string;
+    readonly through: number;
+    readonly last: Uint8Array;
+    readonly messages: ReadonlyMap<string, Observed>;
+  };
+}
+
+type Event = List.OutputValue["events"][number];
+
+const consume = Effect.fnUntraced(function* consume(
+  messages: Map<string, Observed>,
+  did: string,
+  raw: Event,
+  prefix: SnapshotCache["prefix"]
+) {
+  if (prefix && raw.seq === prefix.through) {
+    return equalBytes(prefix.last, canonical(raw));
+  }
+
+  if (raw.$type === "sh.mschf.ratking.attention.receipt") {
+    return true;
+  }
+
+  if (
+    raw.$type !== "sh.mschf.ratking.defs#messageEvent" &&
+    raw.$type !== "sh.mschf.ratking.defs#receiptEvent"
+  ) {
+    return false;
+  }
+
+  const event = yield* Schema.decodeUnknownEffect(
+    Schema.toType(Schema.Union([Defs.MessageEvent, Defs.ReceiptEvent]))
+  )(raw);
+
+  return observe(messages, did, event);
+});
+
+const snapshotStart = (did: string, cache?: SnapshotCache) => {
+  const prefix = cache?.prefix?.did === did ? cache.prefix : undefined;
+
+  return {
+    after: prefix === undefined ? 0 : prefix.through - 1,
+    messages: new Map(prefix?.messages),
+    prefix,
+  };
 };
 
 export const pendingSnapshot = Effect.fn("AgentMailbox.pending")(
   function* pending(
     did: string,
-    read: (cursor: string | undefined) => Effect.Effect<unknown, HarnessFailure>
+    read: (
+      cursor: string | undefined,
+      after: number
+    ) => Effect.Effect<unknown, HarnessFailure>,
+    cache?: SnapshotCache
   ) {
-    const messages = new Map<string, Observed>();
+    const { prefix, messages, after } = snapshotStart(did, cache);
+    let last: Event | undefined;
 
     let cursor: string | undefined;
     let through: number | undefined;
-    let seen = 0;
+    let seen = after;
 
     const incomplete = new HarnessFailure({
       operation: "list",
@@ -89,7 +143,7 @@ export const pendingSnapshot = Effect.fn("AgentMailbox.pending")(
     });
 
     do {
-      const page = yield* read(cursor).pipe(
+      const page = yield* read(cursor, after).pipe(
         Effect.flatMap(Schema.decodeUnknownEffect(List.Output))
       );
 
@@ -110,39 +164,34 @@ export const pendingSnapshot = Effect.fn("AgentMailbox.pending")(
           return yield* incomplete;
         }
 
-        if (raw.$type === "sh.mschf.ratking.attention.receipt") {
-          continue;
-        }
-
-        if (
-          raw.$type !== "sh.mschf.ratking.defs#messageEvent" &&
-          raw.$type !== "sh.mschf.ratking.defs#receiptEvent"
-        ) {
+        if (!(yield* consume(messages, did, raw, prefix))) {
           return yield* incomplete;
         }
 
-        const event = yield* Schema.decodeUnknownEffect(
-          Schema.toType(Schema.Union([Defs.MessageEvent, Defs.ReceiptEvent]))
-        )(raw);
-
-        if (!observe(messages, did, event)) {
-          return yield* incomplete;
-        }
+        last = raw;
       }
 
       ({ cursor } = page);
     } while (cursor !== undefined);
 
-    if (seen !== through) {
+    if (seen !== through || through < (prefix?.through ?? 0)) {
       return yield* incomplete;
     }
 
-    return [...messages.values()].flatMap(
-      ({ current, admittedAt, envelope }) =>
-        ["accepted", "queued", "delivered"].includes(current.state)
-          ? [{ admittedAt, envelope }]
-          : []
-    );
+    for (const [key, item] of messages) {
+      if (!["accepted", "queued", "delivered"].includes(item.current.state)) {
+        messages.delete(key);
+      }
+    }
+
+    if (cache && last) {
+      cache.prefix = { did, last: canonical(last), messages, through };
+    }
+
+    return [...messages.values()].map(({ admittedAt, envelope }) => ({
+      admittedAt,
+      envelope,
+    }));
   },
   Effect.mapError(
     () =>

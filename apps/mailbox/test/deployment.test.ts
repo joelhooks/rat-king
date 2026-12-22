@@ -78,7 +78,14 @@ it.effect(
 
       expect(documents.length).toBeGreaterThan(textBindingLimit * 2);
 
-      const vars = hostedVars(hostedInput(documents, true));
+      const vars = hostedVars({
+        ...hostedInput(documents, true),
+        dailyRequests: "217",
+        noticeDesk: "work/desk",
+        threadAnswers: "7",
+        threadWindowMs: "123000",
+        wakeSince: "2026-01-01T00:00:00Z",
+      });
 
       const prepared = yield* prepareDeployment(
         "apps/mailbox/src/hosted-worker.ts",
@@ -92,6 +99,13 @@ it.effect(
         )
       )(prepared.configuration);
 
+      expect(configured).toMatchObject({
+        AGENT_DAILY_REQUESTS: "217",
+        AGENT_NOTICE_DESK: "work/desk",
+        AGENT_THREAD_ANSWERS: "7",
+        AGENT_THREAD_WINDOW_MS: "123000",
+        AGENT_WAKE_SINCE: "2026-01-01T00:00:00Z",
+      });
       expect(Object.keys(configured)).not.toContain("DID_DOCUMENTS");
       expect(
         Math.max(...Object.values(configured).map((value) => value.length))

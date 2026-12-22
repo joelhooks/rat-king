@@ -72,8 +72,26 @@ export class AgentMailbox extends Context.Service<AgentMailbox, LoopMailbox>()(
   "@rat-king/AgentMailbox"
 ) {}
 
+const terminal = (stored: JournalValue) =>
+  Journal.guards.skipped(stored) ||
+  Journal.guards.acked(stored) ||
+  Journal.guards.failed(stored);
+
+export interface DrainLimits {
+  readonly answered: (requestId: string) => void;
+  readonly available: () => boolean;
+  readonly reserve: (
+    requestId: string,
+    replyId: string,
+    parent: Defs.MessageRefValue | undefined
+  ) => number | undefined;
+}
+
 export const drainMailbox = Effect.fn("Agent.drainMailbox")(
-  function* drainMailbox(policy: { readonly wakeSince: number }) {
+  function* drainMailbox(policy: {
+    readonly wakeSince: number;
+    readonly limits?: DrainLimits;
+  }) {
     const mailbox = yield* AgentMailbox;
     const journal = yield* AgentJournal;
     const keys = yield* AgentKeys;
@@ -112,6 +130,7 @@ export const drainMailbox = Effect.fn("Agent.drainMailbox")(
     );
 
     let processed = 0;
+    let retryAt: number | undefined;
 
     for (const { envelope, admittedAt } of pending) {
       const message = yield* Schema.decodeUnknownEffect(Defs.MessageRef)({
@@ -125,20 +144,9 @@ export const drainMailbox = Effect.fn("Agent.drainMailbox")(
 
       const stored = yield* journal.read(requestId);
 
-      if (
-        stored &&
-        (Journal.guards.skipped(stored) ||
-          Journal.guards.acked(stored) ||
-          Journal.guards.failed(stored))
-      ) {
+      if (stored && terminal(stored)) {
         continue;
       }
-
-      if (processed === drainLimit) {
-        return { more: true };
-      }
-
-      processed += 1;
 
       if (
         stored === undefined &&
@@ -152,6 +160,16 @@ export const drainMailbox = Effect.fn("Agent.drainMailbox")(
 
         continue;
       }
+
+      if (processed === drainLimit) {
+        return { more: true, retryAt };
+      }
+
+      if (policy.limits && !policy.limits.available()) {
+        return { more: true, retryAt };
+      }
+
+      let held: number | undefined;
 
       let current: JournalValue =
         stored ??
@@ -264,6 +282,16 @@ export const drainMailbox = Effect.fn("Agent.drainMailbox")(
                   );
                 }
 
+                held = policy.limits?.reserve(
+                  requestId,
+                  `${keys.did}/${state.replyId}`,
+                  payload.replyTo
+                );
+
+                if (held !== undefined) {
+                  return yield* Effect.void;
+                }
+
                 yield* mailbox.inject(message);
                 yield* harness.resume(requestId);
 
@@ -286,6 +314,7 @@ export const drainMailbox = Effect.fn("Agent.drainMailbox")(
             sealed: (state) =>
               Effect.gen(function* deliverReply() {
                 yield* mailbox.send(state.envelope);
+                policy.limits?.answered(requestId);
                 yield* save(Journal.cases.replied.make({}));
               }),
             skipped: () => Effect.void,
@@ -321,15 +350,20 @@ export const drainMailbox = Effect.fn("Agent.drainMailbox")(
           })
         );
 
-      while (
-        !Journal.guards.acked(current) &&
-        !Journal.guards.failed(current) &&
-        !Journal.guards.skipped(current)
-      ) {
+      while (!terminal(current)) {
         yield* step(current);
+
+        if (held !== undefined) {
+          retryAt = Math.min(retryAt ?? held, held);
+          break;
+        }
+      }
+
+      if (held === undefined && !Journal.guards.skipped(current)) {
+        processed += 1;
       }
     }
 
-    return { more: false };
+    return { more: false, retryAt };
   }
 );
