@@ -12,6 +12,7 @@ import {
   seed,
   tail,
   verifyAlarm,
+  verifyQuiet,
 } from "./replica-classes.ts";
 
 const reseeded = "0000000000000001:0000000000000003";
@@ -81,6 +82,7 @@ export class Mailbox extends ColdMailbox {
 
   constructor(ctx: DurableObjectState, env: Bindings) {
     const { name } = ctx.id;
+    const before = ctx.storage.getAlarm();
 
     const late = { published: name?.includes("late") !== true };
 
@@ -103,6 +105,7 @@ export class Mailbox extends ColdMailbox {
       name?.includes("activated") === true ? diverge : undefined
     );
     this.cold = late;
+    verifyQuiet(ctx, before);
     verifyAlarm(ctx, this.alarm);
   }
 

@@ -8,6 +8,7 @@ import {
   maxBytes,
   maxParts,
   omitted,
+  optional,
   Snapshot,
   tables,
 } from "@rat-king/mailbox/replica";
@@ -123,7 +124,8 @@ export const exportCell = (
         "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*' AND name NOT GLOB '_cf_*' AND name NOT IN ('_litestream_seq','_litestream_lock') ORDER BY name"
       )
       .all()
-      .map((row) => row.name);
+      .map((row) => String(row.name))
+      .filter((name) => !optional[cell.binding].includes(name));
 
     if (
       JSON.stringify(actual) !==

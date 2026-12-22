@@ -1,104 +1,149 @@
-import { Clock, Effect } from "effect";
+import { Clock, Console, Effect, Option, Random } from "effect";
 
 import type { DeskWakeSighting } from "./alarm-desk-wake.ts";
 import { prepareAlarmMail } from "./alarm-mail.ts";
 import { needsTurnHealth } from "./alarm-stranded.ts";
 import { mergeWakeTargets } from "./alarm-wakes.ts";
-import type { WakeTarget } from "./alarm-wakes.ts";
+import type { WakeSighting, WakeTarget } from "./alarm-wakes.ts";
 import type { StageConfigValue } from "./stage-config.ts";
 
-export const collectWakeHealth = Effect.fn("Alarm.collectWakeHealth")(
-  function* collectWakeHealth(
+const observeWakes = Effect.fn("Alarm.observeWakes")(function* observeWakes(
+  config: StageConfigValue,
+  readers: readonly (typeof WakeTarget.Type)[] | undefined,
+  previous: readonly (typeof WakeTarget.Type)[],
+  finished: (typeof WakeSighting.Type)[],
+  progress: { total: number }
+) {
+  const configured = config.alarm?.wakeTargets ?? [];
+
+  if (
+    readers === undefined &&
+    previous.length === 0 &&
+    configured.length === 0
+  ) {
+    return null;
+  }
+
+  const unique =
+    mergeWakeTargets([...previous, ...(readers ?? [])], configured) ?? [];
+
+  if (unique.length === 0) {
+    return [];
+  }
+
+  progress.total = unique.length;
+
+  const prepared = yield* prepareAlarmMail(
+    config,
+    unique.map((reader) => reader.name),
+    "",
+    true
+  );
+
+  const now = yield* Clock.currentTimeMillis;
+
+  const expected = unique.filter((reader) => reader.configured === true);
+
+  const others = yield* Random.shuffle(
+    unique.filter((reader) => reader.configured !== true)
+  );
+
+  yield* Effect.forEach(
+    [...expected, ...others],
+    (reader) =>
+      Effect.gen(function* observe() {
+        const target = prepared.targets.find(
+          (item) => item.name === reader.name
+        );
+
+        const health =
+          target === undefined
+            ? null
+            : yield* prepared.client
+                .health(target.did, target.name)
+                .pipe(Effect.orElseSucceed(() => null));
+
+        const retirement = health?.retired ?? null;
+
+        const turn =
+          health?.lastTurnStartedAt !== undefined ||
+          config.alarm?.notify.sender !== undefined ||
+          target === undefined ||
+          health?.lease === null ||
+          health === null ||
+          !needsTurnHealth({ ...reader, health, retired: retirement }, now)
+            ? null
+            : yield* prepared.client
+                .turnHealth(target.did, target.name, health.lease.holder, true)
+                .pipe(Effect.orElseSucceed(() => null));
+
+        const lastTurn =
+          health?.lastTurnStartedAt ??
+          (turn === null ? undefined : Date.parse(turn.at));
+
+        const defaultUnackedMinutes = config.alarm?.wakeUnackedMinutes;
+
+        finished.push({
+          ...reader,
+          health,
+          retired: retirement,
+          ...(lastTurn === undefined ? undefined : { lastTurnAt: lastTurn }),
+          ...(defaultUnackedMinutes === undefined
+            ? undefined
+            : { defaultUnackedMinutes }),
+        });
+      }),
+    { concurrency: 4, discard: true }
+  );
+
+  return finished;
+}, Effect.scoped);
+
+export interface MailCheck {
+  readonly cut?: { readonly answered: number; readonly total: number };
+  readonly wakes: readonly (typeof WakeSighting.Type)[] | null;
+}
+
+export const checkWakeHealth = Effect.fn("Alarm.checkWakeHealth")(
+  function* checkWakeHealth(
     config: StageConfigValue,
     readers?: readonly (typeof WakeTarget.Type)[],
     previous: readonly (typeof WakeTarget.Type)[] = []
   ) {
-    const configured = config.alarm?.wakeTargets ?? [];
+    const finished: (typeof WakeSighting.Type)[] = [];
+    const progress = { total: 0 };
 
-    if (
-      readers === undefined &&
-      previous.length === 0 &&
-      configured.length === 0
-    ) {
-      return null;
-    }
-
-    const unique =
-      mergeWakeTargets([...previous, ...(readers ?? [])], configured) ?? [];
-
-    if (unique.length === 0) {
-      return [];
-    }
-
-    const prepared = yield* prepareAlarmMail(
+    const complete = yield* observeWakes(
       config,
-      unique.map((reader) => reader.name),
-      "",
-      true
+      readers,
+      previous,
+      finished,
+      progress
+    ).pipe(Effect.timeoutOption("15 seconds"));
+
+    if (Option.isSome(complete)) {
+      return { wakes: complete.value } satisfies MailCheck;
+    }
+
+    const answered = finished.filter((item) => item.health !== null);
+
+    const cut = { answered: answered.length, total: progress.total };
+
+    yield* Console.error(
+      JSON.stringify({ alarm: "mail-health-partial", ...cut })
     );
 
-    const now = yield* Clock.currentTimeMillis;
-
-    return yield* Effect.forEach(
-      unique,
-      (reader) =>
-        Effect.gen(function* observe() {
-          const target = prepared.targets.find(
-            (item) => item.name === reader.name
-          );
-
-          const health =
-            target === undefined
-              ? null
-              : yield* prepared.client
-                  .health(target.did, target.name)
-                  .pipe(Effect.orElseSucceed(() => null));
-
-          const retirement = health?.retired ?? null;
-
-          const turn =
-            health?.lastTurnStartedAt !== undefined ||
-            config.alarm?.notify.sender !== undefined ||
-            target === undefined ||
-            health?.lease === null ||
-            health === null ||
-            !needsTurnHealth({ ...reader, health, retired: retirement }, now)
-              ? null
-              : yield* prepared.client
-                  .turnHealth(
-                    target.did,
-                    target.name,
-                    health.lease.holder,
-                    true
-                  )
-                  .pipe(Effect.orElseSucceed(() => null));
-
-          const lastTurn =
-            health?.lastTurnStartedAt ??
-            (turn === null ? undefined : Date.parse(turn.at));
-
-          const defaultUnackedMinutes = config.alarm?.wakeUnackedMinutes;
-
-          return {
-            ...reader,
-            health,
-            retired: retirement,
-            ...(lastTurn === undefined ? undefined : { lastTurnAt: lastTurn }),
-            ...(defaultUnackedMinutes === undefined
-              ? undefined
-              : { defaultUnackedMinutes }),
-          };
-        }),
-      { concurrency: 4 }
-    );
+    return {
+      cut,
+      wakes: answered.length === 0 ? null : answered,
+    } satisfies MailCheck;
   },
-  Effect.scoped,
-  (effect) =>
-    effect.pipe(
-      Effect.timeout("15 seconds"),
-      Effect.orElseSucceed(() => null)
-    )
+  Effect.orElseSucceed((): MailCheck => ({ wakes: null }))
 );
+
+export const collectWakeHealth = (
+  ...args: Parameters<typeof checkWakeHealth>
+) => checkWakeHealth(...args).pipe(Effect.map(({ wakes }) => wakes));
 
 export const collectDeskWakeHealth = Effect.fn("Alarm.collectDeskWakeHealth")(
   function* collectDeskWakeHealth(

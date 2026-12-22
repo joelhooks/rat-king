@@ -1168,7 +1168,8 @@ const waitingShow = (
     readonly kind: string;
     readonly awaited?: boolean;
     readonly runId?: string;
-  }[]
+  }[],
+  latestRunId = "settled"
 ) =>
   fakeExit(
     0,
@@ -1176,7 +1177,7 @@ const waitingShow = (
       thread: {
         activeRunId: null,
         archived: false,
-        latestRunId: "settled",
+        latestRunId,
         pendingBackgroundTasks: tasks,
         pendingRequestCount: 0,
         status: "waiting",
@@ -1496,6 +1497,8 @@ const none: readonly { readonly kind: string; readonly awaited?: boolean }[] =
   [];
 
 const Held = Schema.Literals([
+  "a pull request watch",
+  "a pull request watch and an awaited command",
   "a resumed thread after a Stop",
   "a retried run whose Stop T3 cancelled",
   "a run in progress",
@@ -1519,6 +1522,7 @@ const Held = Schema.Literals([
 ]);
 
 const released = new Set<typeof Held.Type>([
+  "a pull request watch",
   "a resumed thread after a Stop",
   "a retried run whose Stop T3 cancelled",
   "an awaited monitor",
@@ -1538,7 +1542,18 @@ const stoppedWork = new Set<typeof Held.Type>([
 
 const awaitedMonitor = [{ awaited: true, kind: "monitor" }] as const;
 
+const watchTask = {
+  awaited: true,
+  kind: "monitor",
+  taskId: "pull-request-watch:1",
+} as const;
+
 const heldTasks = new Map<typeof Held.Type, typeof none>([
+  ["a pull request watch", [watchTask]],
+  [
+    "a pull request watch and an awaited command",
+    [watchTask, ...background["awaited command"]],
+  ],
   ["an awaited command", background["awaited command"]],
   ["an awaited monitor", awaitedMonitor],
   [
@@ -1582,11 +1597,21 @@ const heldFixture = (work: typeof Held.Type) =>
       "UPDATE orchestration_v2_projection_runs SET completed_at = '1969-12-31T23:59:00.000Z'"
     );
 
-    const tasks = (heldTasks.get(work) ?? none).map((task) =>
-      work === "an awaited monitor that needs a person"
-        ? { ...task, needsUserAction: true }
-        : task
-    );
+    const tasks = (heldTasks.get(work) ?? none)
+      .filter((task) => task !== watchTask)
+      .map((task) =>
+        work === "an awaited monitor that needs a person"
+          ? { ...task, needsUserAction: true }
+          : task
+      );
+
+    if (work.startsWith("a pull request watch")) {
+      db.prepare(
+        "UPDATE orchestration_v2_projection_threads SET payload_json = ?"
+      ).run(
+        JSON.stringify({ pullRequests: [{ watch: { checksPending: true } }] })
+      );
+    }
 
     db.prepare(
       "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?)"
@@ -1699,22 +1724,39 @@ it.effect.each(Held.literals)(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
-const acceptSends =
-  (
-    sends: string[],
-    tasks: typeof none,
-    onShow: Effect.Effect<void> = Effect.void
-  ) =>
-  (command: ChildProcess.Command) =>
-    Effect.gen(function* acceptSend() {
+const inProjection = (base: string, change: (db: DatabaseSync) => void) => {
+  const db = new DatabaseSync(`${base}/userdata/statev2.sqlite`);
+
+  try {
+    change(db);
+  } finally {
+    db.close();
+  }
+};
+
+const heldRig = Effect.fn("Test.heldRig")(function* heldRig(
+  work: typeof Held.Type
+) {
+  const base = yield* heldFixture(work);
+  const adapter = t3("fake-t3", base);
+  const sends: string[] = [];
+  const latest = { run: "settled" };
+
+  const rig = yield* modelRig(record, (id) => Effect.succeed(id === "our-ask"));
+
+  rig.state.check = adapter.check;
+  rig.state.send = adapter.send;
+  rig.state.wake = "on";
+  rig.state.urgentSenders = ["vip"];
+
+  const fake = ChildProcessSpawner.make((command) =>
+    Effect.sync(() => {
       if (!ChildProcess.isStandardCommand(command)) {
-        return yield* Effect.die("Unexpected T3 command");
+        throw new Error("Unexpected T3 command");
       }
 
       if (command.args[1] === "show") {
-        yield* onShow;
-
-        return waitingShow(tasks);
+        return waitingShow(heldTasks.get(work) ?? none, latest.run);
       }
 
       sends.push("send");
@@ -1723,59 +1765,82 @@ const acceptSends =
         0,
         JSON.stringify({ delivery: "started", runId: "new", threadId: thread })
       );
-    });
+    })
+  );
+
+  return {
+    ...rig,
+    adapter,
+    base,
+    latest,
+    loop: rig.loop.pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, fake)
+    ),
+    sends,
+  };
+});
+
+const lateFaults = {
+  "a Stop": {
+    clear: () => {},
+    plant: (db: DatabaseSync) => {
+      stopRun(db, { run: "settled", thread });
+    },
+  },
+  "an unreadable Stop check": {
+    clear: (db: DatabaseSync) => {
+      db.exec(
+        "ALTER TABLE orchestration_v2_projection_turn_items RENAME COLUMN hidden TO run_id"
+      );
+    },
+    plant: (db: DatabaseSync) => {
+      db.exec(
+        "ALTER TABLE orchestration_v2_projection_turn_items RENAME COLUMN run_id TO hidden"
+      );
+    },
+  },
+} as const;
 
 it.effect.each([
-  "delegated tasks and a dev server",
-  "an awaited monitor",
+  ["a Stop", "ordinary mail", "delegated tasks and a dev server"],
+  ["a Stop", "ordinary mail", "an awaited monitor"],
+  ["a Stop", "an ask reply", "a pull request watch"],
+  [
+    "an unreadable Stop check",
+    "ordinary mail",
+    "delegated tasks and a dev server",
+  ],
+  ["an unreadable Stop check", "an ask reply", "a pull request watch"],
 ] as const)(
-  "a Stop during thread show halts ordinary mail behind %s without delaying the next priority turn",
-  (work) =>
-    Effect.gen(function* lateStop() {
-      const base = yield* heldFixture(work);
-      const adapter = t3("fake-t3", base);
-      const { actual, add, loop, receipts, state } = yield* modelRig();
-      state.check = adapter.check;
-      state.send = adapter.send;
-      state.wake = "on";
-      state.urgentSenders = ["vip"];
-      const sends: string[] = [];
-      let stopped = false;
+  "%s just before the send holds %s behind %s without costing a wake or delaying the next turn",
+  ([fault, kind, work]) =>
+    Effect.gen(function* lateFault() {
+      const { actual, adapter, add, base, loop, receipts, sends, state } =
+        yield* heldRig(work);
 
-      const fake = ChildProcessSpawner.make(
-        acceptSends(
-          sends,
-          heldTasks.get(work) ?? none,
-          Effect.gen(function* stopAsHoldExpires() {
-            const now = yield* Clock.currentTimeMillis;
+      let planted = false;
 
-            if (stopped || now < 15_000 + 30 * 60_000) {
-              return;
-            }
+      state.send = (target, text, proof) =>
+        Effect.suspend(() => {
+          if (!planted) {
+            planted = true;
+            inProjection(base, lateFaults[fault].plant);
+          }
 
-            stopped = true;
-            const db = new DatabaseSync(`${base}/userdata/statev2.sqlite`);
-
-            try {
-              stopRun(db, { run: "settled", thread });
-            } finally {
-              db.close();
-            }
-          })
-        )
-      );
-
-      yield* Effect.forkScoped(
-        loop.pipe(
-          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, fake)
-        )
-      );
+          return adapter.send(target, text, proof);
+        });
+      yield* Effect.forkScoped(loop);
       yield* tick;
-      yield* add(1);
+      yield* add(
+        1,
+        "peer",
+        "verified",
+        kind === "an ask reply" ? { replyTo: "our-ask" } : {}
+      );
       yield* TestClock.adjust("29 minutes");
-      expect(stopped).toBe(false);
+      expect(planted).toBe(false);
       yield* TestClock.adjust("2 minutes");
-      expect(stopped).toBe(true);
+      expect(planted).toBe(true);
       expect(sends).toEqual([]);
       expect(yield* receipts.uncertain(record.name)).toBeNull();
       const now = yield* Clock.currentTimeMillis;
@@ -1784,50 +1849,74 @@ it.effect.each([
         recent: 0,
         uncertain: false,
       });
+      inProjection(base, lateFaults[fault].clear);
       yield* add(2, "vip");
       yield* tick;
       expect(sends).toEqual(["send"]);
-      expect(actual.acked).toEqual([2, 1]);
+      expect(actual.acked.toSorted((left, right) => left - right)).toEqual([
+        1, 2,
+      ]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
-it.effect.each([true, false])(
-  "an ask reply behind an awaited monitor waits, then leaves with ordinary mail past its maximum hold unless the thread is stopped: %s",
-  (stopped) =>
-    Effect.gen(function* replyBehindMonitor() {
-      const base = yield* heldFixture(
-        stopped
-          ? "an awaited monitor on a stopped thread"
-          : "an awaited monitor"
-      );
-
-      const adapter = t3("fake-t3", base);
-
-      const { actual, add, loop, state } = yield* modelRig(record, (id) =>
-        Effect.succeed(id === "our-ask")
-      );
-
-      state.check = adapter.check;
-      state.send = adapter.send;
-      state.wake = "on";
-      const sends: string[] = [];
-
-      yield* Effect.forkScoped(
-        loop.pipe(
-          Effect.provideService(
-            ChildProcessSpawner.ChildProcessSpawner,
-            ChildProcessSpawner.make(acceptSends(sends, awaitedMonitor))
-          )
-        )
-      );
+it.effect.each([
+  ["an ask reply", "an awaited monitor"],
+  ["an ask reply", "a pull request watch"],
+  ["an ask reply", "an awaited monitor on a stopped thread"],
+  ["an ask reply", "an awaited monitor that needs a person"],
+  ["an ask reply", "a pull request watch and an awaited command"],
+  ["ordinary mail", "a pull request watch"],
+] as const)(
+  "%s past the maximum hold behind %s takes younger mail with it, or stays held where ordinary mail does",
+  ([oldest, work]) =>
+    Effect.gen(function* oldestStarts() {
+      const { actual, add, loop } = yield* heldRig(work);
+      const reply = { replyTo: "our-ask" };
+      const replyFirst = oldest === "an ask reply";
+      yield* Effect.forkScoped(loop);
       yield* tick;
-      yield* add(1);
-      yield* add(2, "peer", "verified", { replyTo: "our-ask" });
-      yield* TestClock.adjust("29 minutes");
-      expect(sends).toEqual([]);
+      yield* add(1, "peer", "verified", replyFirst ? reply : {});
+      yield* TestClock.adjust("20 minutes");
+      yield* add(2, "peer", "verified", replyFirst ? {} : reply);
+      yield* TestClock.adjust("9 minutes");
+      expect(actual.attempts).toBe(0);
       yield* TestClock.adjust("2 minutes");
-      expect(actual.acked).toEqual(stopped ? [] : [2, 1]);
-      expect(actual.attempts).toBe(stopped ? 0 : 1);
+      const batch = replyFirst ? [1, 2] : [2, 1];
+      expect(actual.acked).toEqual(released.has(work) ? batch : []);
+      yield* TestClock.adjust("2 hours");
+      expect(actual.attempts).toBe(released.has(work) ? 1 : 0);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "an ask reply behind a pull request watch leaves half the hourly cap for senders who never wait",
+  () =>
+    Effect.gen(function* replyReserve() {
+      const { actual, add, base, latest, loop } = yield* heldRig(
+        "a pull request watch"
+      );
+
+      yield* Effect.forkScoped(loop);
+      yield* tick;
+
+      for (const id of [1, 2]) {
+        yield* add(id, "vip");
+        yield* TestClock.adjust("2 minutes");
+
+        latest.run = `settled-${id}`;
+
+        inProjection(base, (db) => {
+          db.prepare(
+            "UPDATE orchestration_v2_projection_runs SET run_id = ?"
+          ).run(latest.run);
+        });
+      }
+
+      yield* add(3, "peer", "verified", { replyTo: "our-ask" });
+      yield* TestClock.adjust("50 minutes");
+      expect(actual.acked).toEqual([1, 2]);
+      yield* TestClock.adjust("10 minutes");
+      expect(actual.acked).toEqual([1, 2, 3]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 

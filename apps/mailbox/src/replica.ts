@@ -62,7 +62,22 @@ export const omitted = {
   MAILBOX: [],
 };
 
-export const contract = JSON.stringify({ omitted, rows: "rowid", tables });
+export const optional: Readonly<
+  Record<keyof typeof tables, readonly string[]>
+> = {
+  AGENT: [],
+  AUTH_TOKENS: [],
+  DESK: [],
+  ISSUER: [],
+  MAILBOX: ["hosted_age", "hosted_skips"],
+};
+
+export const contract = JSON.stringify({
+  omitted,
+  optional,
+  rows: "rowid",
+  tables,
+});
 
 const Pass = Schema.Struct({
   failed: Schema.Int,

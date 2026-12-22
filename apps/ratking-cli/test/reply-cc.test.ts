@@ -53,14 +53,15 @@ const Receipt = Schema.Struct({
 const Delivered = Schema.Struct({ delivered: Receipt });
 
 it.live.prop(
-  "a reply from any surface reaches its thread participants plus every named cc once, wakes only the sender, and reports each recipient",
+  "a reply from any surface reaches its thread participants plus every named cc once, wakes only the sender, reports each recipient, and may address a cc by name when ccOnPurpose is set",
   [
     Surface,
     Schema.Array(Name).check(Schema.isMaxLength(5)),
     Schema.Boolean,
     Schema.Boolean,
+    Schema.Boolean,
   ],
-  ([surface, cc, replyAll, encrypt]) =>
+  ([surface, cc, replyAll, encrypt, ccOnPurpose]) =>
     Effect.gen(function* replyWithCc() {
       const fs = yield* FileSystem.FileSystem;
       const who = yield* people;
@@ -135,7 +136,18 @@ it.live.prop(
         );
       }).pipe(Effect.provide(wiring));
 
-      const reply = { cc, encrypt, replyAll, replyTo: id };
+      const answer = [
+        ...(ccOnPurpose ? cc.map((name) => `@${name}`) : []),
+        "answer",
+      ].join(" ");
+
+      const reply = {
+        cc,
+        encrypt,
+        replyAll,
+        replyTo: id,
+        ...(ccOnPurpose ? { ccOnPurpose } : undefined),
+      };
 
       const receipt = yield* Match.value(surface).pipe(
         Match.when("cli", () =>
@@ -148,10 +160,11 @@ it.live.prop(
               "--as",
               "tester",
               "--body",
-              "answer",
+              answer,
               "--json",
               ...cc.flatMap((name) => ["--cc", name]),
               ...(encrypt ? ["--encrypt"] : []),
+              ...(ccOnPurpose ? ["--cc-on-purpose"] : []),
               ...(replyAll ? [] : ["--only-sender"]),
             ]).pipe(
               Effect.provideService(Console.Console, out.console),
@@ -170,7 +183,7 @@ it.live.prop(
             const client = yield* stdio("tester");
 
             const { delivered } = yield* client
-              .call("reply", { ...reply, message: "answer", summary: "done" })
+              .call("reply", { ...reply, message: answer, summary: "done" })
               .pipe(Effect.flatMap(Schema.decodeUnknownEffect(Delivered)));
 
             return delivered;
@@ -185,7 +198,7 @@ it.live.prop(
             const result = yield* runAction("ratking", "1 second", {
               ...reply,
               action: "reply",
-              message: "answer",
+              message: answer,
             });
 
             expect(result.isError).toBe(false);
@@ -262,7 +275,7 @@ it.live.prop(
         expect(opened.replyTo?.messageId).toBe(id);
         expect(
           yield* Schema.decodeEffect(PayloadJson)(opened.body)
-        ).toMatchObject({ body: "answer", kind: "reply", to: "peer" });
+        ).toMatchObject({ body: answer, kind: "reply", to: "peer" });
       }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 30 }, timeout: 120_000 }

@@ -224,6 +224,8 @@ export interface HostedAdapter<Env extends HostedBindings> {
   readonly gatewayTimeoutMs?: number;
 }
 
+export { unsettledThreshold } from "./hosted-limits.ts";
+
 type DropTarget = Pick<Defs.MessageRefValue, "senderDid" | "messageId">;
 
 type DrainTail = Promise<void> | Promise<boolean>;
@@ -235,11 +237,16 @@ const submittedRow = Schema.decodeUnknownOption(
   })
 );
 
+const otherStates = Object.keys(Journal.cases).filter(
+  (tag) => tag !== "submitted"
+);
+
 const submittedTargets = (sql: SqlStorage) => {
   const candidates: DropTarget[] = [];
 
   const rows = sql.exec(
-    "SELECT request_id, value FROM agent_loop WHERE CASE WHEN json_valid(value) THEN COALESCE(json_extract(value,'$._tag'),'') NOT IN ('acked','answered','failed','pending','replied','sealed','skipped','unanswered') ELSE 1 END"
+    "SELECT request_id, value FROM agent_loop WHERE CASE WHEN json_valid(value) THEN COALESCE(json_extract(value,'$._tag'),'') NOT IN (SELECT value FROM json_each(?)) ELSE 1 END",
+    JSON.stringify(otherStates)
   );
 
   for (const row of rows) {
@@ -337,7 +344,7 @@ const proveKeys = Effect.fn("Hosted.proveKeys")(
   )
 );
 
-const activationTime = (value: string | undefined) => {
+export const activationTime = (value: string | undefined) => {
   if (
     value === undefined ||
     !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/u.test(value)
@@ -364,6 +371,7 @@ export const makeHostedAgent = <Env extends HostedBindings>(
     private readonly mailbox = adapter.mailbox();
     private tail: DrainTail = Promise.resolve();
     private operations = 0;
+    private drainInProgress = false;
     private wakes = 0;
 
     protected openStorage() {
@@ -641,6 +649,7 @@ export const makeHostedAgent = <Env extends HostedBindings>(
 
       return {
         consecutiveFailures: Number(meta.get("failures") ?? 0),
+        drainInProgress: this.drainInProgress,
         lastDrop: meta.has("last_drop_at")
           ? { at: Number(meta.get("last_drop_at")), reason: dropReason }
           : null,
@@ -765,7 +774,22 @@ export const makeHostedAgent = <Env extends HostedBindings>(
       }
     }
 
-    private execute(
+    private async execute(
+      limits: HostedLimits,
+      wakeSince: number,
+      attempt: number,
+      incident: number
+    ) {
+      this.drainInProgress = true;
+
+      try {
+        return await this.runDrain(limits, wakeSince, attempt, incident);
+      } finally {
+        this.drainInProgress = false;
+      }
+    }
+
+    private runDrain(
       limits: HostedLimits,
       wakeSince: number,
       attempt: number,

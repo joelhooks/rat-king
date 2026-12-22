@@ -1,7 +1,7 @@
 import { Schema } from "effect";
 
 import { SecretName } from "../../packages/alchemy-nest/src/secret-source.ts";
-import { AgentName } from "../../packages/ratking-client/src/name.ts";
+import { AgentName, Did } from "../../packages/ratking-client/src/name.ts";
 import { RelaySettings } from "./alarm-relay.ts";
 import { UplinkHoldSettings } from "./alarm-uplink.ts";
 
@@ -36,6 +36,7 @@ const FixedAlarmKey = Schema.Literals([
 ]);
 
 const AgentAlarmKey = Schema.Union([
+  Schema.TemplateLiteral(["hosted.unsettled/", AgentName]),
   Schema.TemplateLiteral(["mail.stranded/", AgentName]),
   Schema.TemplateLiteral(["mail.owner/", AgentName]),
   Schema.TemplateLiteral(["mail.wake/", AgentName]),
@@ -166,12 +167,21 @@ export const alarmSourceMetadata = (settings?: AlarmSettingsValue) => {
   return Object.keys(alarmSources).length === 0 ? {} : { alarmSources };
 };
 
+export const HostedTarget = Schema.Struct({
+  name: AgentName,
+  owner: AgentName,
+});
+
+export const isHostedDid = Schema.is(Did);
+
 const AlarmCommon = Schema.Struct({
   broadcast: AgentName,
   cacheHealth: Schema.optionalKey(Schema.NonEmptyString),
   clientVersions: Schema.optionalKey(SystemdPath),
   enabled: Schema.Boolean,
   frontDeskRelay: Schema.optionalKey(RelaySettings),
+  hostedReaderSecret: Schema.optionalKey(SecretName),
+  hostedTarget: Schema.optionalKey(HostedTarget),
   instances: Schema.optionalKey(
     Schema.Array(
       Schema.Struct({

@@ -1,4 +1,5 @@
 import { Effect, Clock, flow } from "effect";
+import { constant } from "effect/Function";
 
 import { restore } from "../../src/replica-restore.ts";
 import { tables } from "../../src/replica.ts";
@@ -24,6 +25,31 @@ export const verifyAlarm = (
 
           if (next !== null) {
             return yield* Effect.fail("Standby retained an alarm");
+          }
+
+          return yield* Effect.void;
+        }),
+      Effect.runPromise
+    )
+  );
+};
+
+export const verifyQuiet = (
+  ctx: DurableObjectState,
+  before: Promise<number | null>
+) => {
+  void ctx.blockConcurrencyWhile(
+    flow(
+      () =>
+        Effect.gen(function* checkQuiet() {
+          const held = yield* Effect.promise(constant(before));
+
+          const next = yield* Effect.promise(
+            ctx.storage.getAlarm.bind(ctx.storage, {})
+          );
+
+          if (held === null && next !== null) {
+            return yield* Effect.fail("Standby armed an alarm");
           }
 
           return yield* Effect.void;

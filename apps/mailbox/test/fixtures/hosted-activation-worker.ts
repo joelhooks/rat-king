@@ -3,7 +3,9 @@ import type { HostedBindings } from "@rat-king/agent-runtime/hosted";
 import { Journal } from "@rat-king/agent-runtime/mailbox-loop";
 /* oxlint-disable typescript/promise-function-async -- Direct workerd RPC returns a Promise. */
 import * as Defs from "@rat-king/lexicon/defs";
-import { Clock, Effect, Schema } from "effect";
+import * as Send from "@rat-king/lexicon/mailbox.send";
+import * as Lease from "@rat-king/lexicon/runtime.lease";
+import { Clock, DateTime, Effect, Schema } from "effect";
 import { flow } from "effect/Function";
 import { HttpClient } from "effect/http";
 
@@ -20,6 +22,7 @@ import { agentMailbox, hostedAdapter } from "../../src/agent-mailbox.ts";
 import { base64url, serviceToken } from "../../src/auth.ts";
 import type { Bindings } from "../../src/bindings.ts";
 import hosted from "../../src/hosted-worker.ts";
+import type { HostedMailboxBindings } from "../../src/hosted-worker.ts";
 import ordinary from "../../src/worker.ts";
 import { TestFailure } from "../celld.ts";
 import type { Mailbox } from "./hosted-activation-mailbox.ts";
@@ -224,19 +227,24 @@ const gatewayResponse = (
   }
 };
 
-const ProductionAgent = makeHostedAgent<Bindings & HostedBindings>({
-  ...hostedAdapter,
-  gatewaySilenceMs: 200,
-  gatewayTimeoutMs: 750,
-  outbound: (_input, init) => {
-    calls += 1;
+const ProductionAgent = makeHostedAgent<HostedMailboxBindings & HostedBindings>(
+  {
+    ...hostedAdapter,
+    gatewaySilenceMs: 200,
+    gatewayTimeoutMs: 750,
+    outbound: (_input, init) => {
+      calls += 1;
 
-    return gatewayResponse(calls, init?.signal);
-  },
-});
+      return gatewayResponse(calls, init?.signal);
+    },
+  }
+);
 
 export class Agent extends ProductionAgent {
-  constructor(ctx: DurableObjectState, env: Bindings & HostedBindings) {
+  constructor(
+    ctx: DurableObjectState,
+    env: HostedMailboxBindings & HostedBindings
+  ) {
     const { AGENT_WAKE_SINCE: cutoff, ...rest } = env;
 
     if (ctx.id.name === "unset") {
@@ -406,6 +414,7 @@ export class Agent extends ProductionAgent {
 interface Fixture extends Bindings {
   readonly DESK_FIXTURE: string;
   readonly OPERATOR_FIXTURE: string;
+  readonly READER_FIXTURE: string;
   readonly PHASE: string;
   readonly AGENT_IDENTITIES_CREDENTIAL: string;
   readonly AGENT: DurableObjectNamespace<Agent>;
@@ -415,9 +424,36 @@ interface Fixture extends Bindings {
 const assert = (condition: boolean, message: string) =>
   condition ? Effect.void : Effect.fail(new TestFailure({ message }));
 
+const signedToken = Effect.fn("Test.signedToken")(function* signedToken(
+  env: Fixture,
+  caller: typeof Identity.Type,
+  nsid: string
+) {
+  const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+
+  return yield* serviceToken(
+    {
+      aud: `${env.SERVICE_DID}#mailbox`,
+      exp: now + 60,
+      iat: now,
+      iss: caller.did,
+      jti: base64url(crypto.getRandomValues(new Uint8Array(16))),
+      lxm: nsid,
+    },
+    yield* importSigning(caller)
+  );
+});
+
 const read = Effect.fn("Test.hostedRead")(function* read(
   env: Fixture,
-  method: "status" | "checkActivation" | "drop" | "dropTarget",
+  method:
+    | "status"
+    | "checkActivation"
+    | "drop"
+    | "dropTarget"
+    | "runtime.acquireLease"
+    | "mailbox.listTraffic"
+    | "mailbox.send",
   caller?: typeof Identity.Type,
   options: {
     readonly did?: string | null;
@@ -428,7 +464,10 @@ const read = Effect.fn("Test.hostedRead")(function* read(
     readonly verb?: string;
   } = {}
 ) {
-  const nsid = `sh.mschf.ratking.agent.${method}`;
+  const nsid = method.includes(".")
+    ? `sh.mschf.ratking.${method}`
+    : `sh.mschf.ratking.agent.${method}`;
+
   const url = new URL(`/xrpc/${nsid}`, "https://mail.example.invalid");
 
   if (options.did !== null) {
@@ -441,20 +480,15 @@ const read = Effect.fn("Test.hostedRead")(function* read(
 
   const headers = new Headers();
 
-  if (caller) {
-    const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+  if (options.body !== undefined) {
+    headers.set("content-type", "application/json");
+  }
 
-    const token = yield* serviceToken(
-      {
-        aud: `${env.SERVICE_DID}#mailbox`,
-        exp: now + 60,
-        iat: now,
-        iss: caller.did,
-        jti: base64url(crypto.getRandomValues(new Uint8Array(16))),
-        lxm:
-          options.wrongMethod === true ? "sh.mschf.ratking.agent.drop" : nsid,
-      },
-      yield* importSigning(caller)
+  if (caller) {
+    const token = yield* signedToken(
+      env,
+      caller,
+      options.wrongMethod === true ? "sh.mschf.ratking.agent.drop" : nsid
     );
 
     headers.set("authorization", `Bearer ${token}`);
@@ -477,6 +511,251 @@ const deskIdentity = (env: Fixture) =>
 
 const operatorIdentity = (env: Fixture) =>
   Schema.decodeEffect(Schema.fromJsonString(Identity))(env.OPERATOR_FIXTURE);
+
+const stamp = (now: number) => DateTime.formatIso(DateTime.makeUnsafe(now));
+
+const ordinaryReaderDenied = Effect.fn("Test.ordinaryReaderDenied")(
+  function* ordinaryReaderDenied(env: Fixture, reader: typeof Identity.Type) {
+    const [recipient] = yield* Schema.decodeEffect(
+      Schema.fromJsonString(Schema.Tuple([Identity, Identity]))
+    )(env.AGENT_IDENTITIES_CREDENTIAL);
+
+    const mail = yield* prepare({
+      endpoint: "https://mail.example.invalid",
+      own: yield* ownIdentity(reader),
+      peers: [yield* document(recipient)],
+      serviceDid: env.SERVICE_DID,
+    }).pipe(
+      Effect.provideService(
+        HttpClient.HttpClient,
+        HttpClient.make(() => Effect.die("No outbound HTTP"))
+      )
+    );
+
+    const envelope = yield* mail.seal(first, "reader must not wake agent", {
+      encrypt: true,
+    });
+
+    const send = yield* read(env, "mailbox.send", reader, {
+      body: yield* Schema.encodeEffect(Schema.fromJsonString(Send.Input))(
+        Send.Input.make({ envelope })
+      ),
+      did: null,
+      verb: "POST",
+    });
+
+    const lease = yield* read(env, "runtime.acquireLease", reader, {
+      body: JSON.stringify({
+        did: reader.did,
+        expiresAt: stamp((yield* Clock.currentTimeMillis) + 60_000),
+        harness: {
+          $type: "sh.mschf.ratking.runtime.lease#other",
+          kind: "monitor",
+        },
+      }),
+      did: null,
+      verb: "POST",
+    });
+
+    const observer = { ...env, OBSERVER_DIDS: JSON.stringify([reader.did]) };
+
+    const traffic = yield* read(observer, "mailbox.listTraffic", reader, {
+      did: null,
+    });
+
+    const status = yield* read(observer, "status", reader);
+
+    const codes = [send, lease, traffic, status].map(
+      (response) => response.status
+    );
+
+    yield* assert(
+      codes.every((code) => code === 403),
+      `Expected status reader 403 for send, lease, traffic and observer overlap: ${codes.join(",")}`
+    );
+  }
+);
+
+const socketResult = Effect.fn("Test.socketResult")(function* socketResult(
+  env: Fixture,
+  caller: typeof Identity.Type,
+  params?: URLSearchParams
+) {
+  const nsid = params
+    ? "sh.mschf.ratking.mailbox.subscribe"
+    : "sh.mschf.ratking.mailbox.subscribeTraffic";
+
+  const url = new URL(`/xrpc/${nsid}`, "https://mail.example.invalid");
+
+  if (params) {
+    url.search = params.toString();
+  }
+
+  const token = yield* signedToken(env, caller, nsid);
+
+  const response = yield* Effect.promise(() =>
+    hosted.fetch(new Request(url, { headers: { upgrade: "websocket" } }), env)
+  );
+
+  const socket = response.webSocket;
+
+  if (response.status !== 101 || !socket) {
+    return yield* new TestFailure({
+      message: `${nsid} upgrade failed: ${response.status}`,
+    });
+  }
+
+  return yield* Effect.callback<number>((resume) => {
+    socket.accept();
+    socket.addEventListener("close", (event) => {
+      resume(Effect.succeed(event.code));
+    });
+    socket.addEventListener("message", () => {
+      socket.close(1000, "Done");
+      resume(Effect.succeed(0));
+    });
+    socket.send(JSON.stringify({ $type: `${nsid}#auth`, token }));
+
+    return Effect.sync(() => {
+      socket.close();
+    });
+  }).pipe(Effect.timeout("4 seconds"));
+});
+
+const proveSocketScope = Effect.fn("Test.socketScope")(
+  function* proveSocketScope(
+    env: Fixture,
+    caller: typeof Identity.Type,
+    expected: number
+  ) {
+    const { did } = caller;
+    const inbox = env.MAILBOX.getByName(did);
+    const expiresAt = stamp((yield* Clock.currentTimeMillis) + 60_000);
+
+    const raw = yield* Effect.promise(() =>
+      inbox.acquireLease(
+        JSON.stringify({
+          did,
+          expiresAt,
+          harness: {
+            $type: "sh.mschf.ratking.runtime.lease#other",
+            kind: "monitor",
+          },
+        })
+      )
+    );
+
+    const { generation, leaseId } = yield* Schema.decodeEffect(
+      Schema.fromJsonString(Lease.Main)
+    )(raw);
+
+    const params = new URLSearchParams({
+      generation: String(generation),
+      leaseId,
+      recipientDid: did,
+    });
+
+    const own = yield* socketResult(env, caller, params);
+    const traffic = yield* socketResult(env, caller);
+    yield* Effect.promise(() =>
+      inbox.releaseLease(JSON.stringify({ did, generation, leaseId }))
+    );
+    yield* assert(
+      own === expected && traffic === expected,
+      `Socket authorization: mailbox ${own}, traffic ${traffic}, expected ${expected}`
+    );
+  }
+);
+
+const proveStatusReader = Effect.fn("Test.statusReader")(
+  function* proveStatusReader(env: Fixture) {
+    const reader = yield* Schema.decodeEffect(Schema.fromJsonString(Identity))(
+      env.READER_FIXTURE
+    );
+
+    const scoped = {
+      ...env,
+      AGENT_STATUS_READER_DID: reader.did,
+      HOSTED_AGENTS: JSON.stringify([first]),
+      OBSERVER_DIDS: "[]",
+    };
+
+    const { AGENT_STATUS_READER_DID: _grant, ...unconfigured } = env;
+    yield* assert(
+      (yield* read(unconfigured, "status", reader)).status === 403,
+      "Unconfigured status reader admitted"
+    );
+    yield* ordinaryReaderDenied(scoped, reader);
+    yield* proveSocketScope(env, yield* operatorIdentity(env), 0);
+    yield* proveSocketScope(env, reader, 4401);
+    const result = yield* read(scoped, "status", reader);
+    yield* assert(
+      result.status === 200 &&
+        result.headers.get("cache-control") === "no-store",
+      "Dedicated status reader refused"
+    );
+    yield* assert(
+      (yield* read(scoped, "status", reader, { wrongMethod: true })).status ===
+        401,
+      "Reader token admitted for wrong method"
+    );
+    yield* assert(
+      (yield* read(scoped, "status", reader, { verb: "POST" })).status === 405,
+      "Status reader POST allowed"
+    );
+    yield* assert(
+      (yield* read(scoped, "status", reader, { ordinary: true })).status ===
+        404,
+      "Mailbox-only reader access"
+    );
+    yield* assert(
+      (yield* read(scoped, "status", reader, { duplicate: true })).status ===
+        403,
+      "Ambiguous status target allowed"
+    );
+    yield* assert(
+      (yield* read(
+        { ...env, AGENT_STATUS_READER_DID: reader.did },
+        "status",
+        reader
+      )).status === 403,
+      "Reader accepted multiple hosted DIDs"
+    );
+
+    for (const method of ["dropTarget", "checkActivation", "drop"] as const) {
+      const overlap = {
+        ...scoped,
+        OPERATOR_DIDS: JSON.stringify([reader.did]),
+      };
+
+      yield* assert(
+        (yield* read(overlap, method, reader, {
+          verb: method === "drop" ? "POST" : "GET",
+        })).status === 403,
+        "Operator overlap broadened reader access"
+      );
+    }
+
+    for (const did of [first, second, reader.did, null]) {
+      if (did !== first) {
+        yield* assert(
+          (yield* read(scoped, "status", reader, { did })).status === 403,
+          "Status reader escaped the configured DID"
+        );
+      }
+
+      for (const method of ["dropTarget", "checkActivation", "drop"] as const) {
+        yield* assert(
+          (yield* read(scoped, method, reader, {
+            did,
+            verb: method === "drop" ? "POST" : "GET",
+          })).status === 403,
+          "Status reader gained another hosted method"
+        );
+      }
+    }
+  }
+);
 
 const checkSetup = Effect.fn("Test.setup")(function* checkSetup(env: Fixture) {
   const desk = yield* deskIdentity(env);
@@ -531,11 +810,14 @@ const checkSetup = Effect.fn("Test.setup")(function* checkSetup(env: Fixture) {
   );
 });
 
-const checkStatus = Effect.fn("Test.status")(function* checkStatus(
+const aggregate = Effect.fn("Test.aggregate")(function* aggregate(
   env: Fixture,
-  paused: boolean
+  did: string = first
 ) {
-  const response = yield* read(env, "status", yield* deskIdentity(env));
+  const response = yield* read(env, "status", yield* deskIdentity(env), {
+    did,
+  });
+
   yield* assert(
     response.status === 200 &&
       response.headers.get("cache-control") === "no-store",
@@ -545,6 +827,7 @@ const checkStatus = Effect.fn("Test.status")(function* checkStatus(
   const status = yield* Schema.decodeUnknownEffect(
     Schema.Struct({
       consecutiveFailures: Schema.Int,
+      drainInProgress: Schema.Boolean,
       lastDrop: Schema.Null,
       nextDrainAt: Schema.NullOr(Schema.Number),
       oldestDeliveredAgeMs: Schema.NullOr(Schema.Number),
@@ -552,21 +835,133 @@ const checkStatus = Effect.fn("Test.status")(function* checkStatus(
       pausedSince: Schema.NullOr(Schema.Number),
       queuedNotices: Schema.Int,
       requestsToday: Schema.Int,
+      unsettled: Schema.Struct({
+        ageMs: Schema.NullOr(Schema.Int),
+        episodes: Schema.Int,
+        kind: Schema.NullOr(Schema.Literals(["admitted", "delivered"])),
+        lastFiredAt: Schema.NullOr(Schema.Int),
+        overdue: Schema.Boolean,
+        thresholdMs: Schema.Int,
+      }),
     })
   )(yield* Effect.promise(() => response.json()), {
     onExcessProperty: "error",
   });
 
+  return status;
+});
+
+const checkStatus = Effect.fn("Test.status")(function* checkStatus(
+  env: Fixture,
+  paused: boolean
+) {
+  const status = yield* aggregate(env);
   yield* assert(
-    status.paused === paused &&
+    !status.drainInProgress &&
+      status.unsettled.kind === "delivered" &&
+      status.unsettled.overdue &&
+      status.unsettled.episodes === 3 &&
+      status.unsettled.thresholdMs === 300_000 &&
+      status.unsettled.lastFiredAt !== null &&
+      status.paused === paused &&
       status.consecutiveFailures === (paused ? 6 : 1) &&
       status.requestsToday === 2 &&
       status.queuedNotices === 0 &&
       status.oldestDeliveredAgeMs !== null &&
-      status.oldestDeliveredAgeMs >= 0 &&
+      status.oldestDeliveredAgeMs >= 350_000 &&
+      status.unsettled.ageMs === status.oldestDeliveredAgeMs &&
       (status.pausedSince !== null) === paused &&
       (status.nextDrainAt === null) === paused,
     "Wrong aggregate agent status"
+  );
+});
+
+const cleared = Effect.fn("Test.cleared")(function* cleared(
+  env: Fixture,
+  did: string,
+  episodes: number
+) {
+  const { unsettled, drainInProgress } = yield* aggregate(env, did);
+
+  yield* assert(
+    !drainInProgress &&
+      !unsettled.overdue &&
+      unsettled.episodes === episodes &&
+      (unsettled.lastFiredAt === null) === (episodes === 0) &&
+      unsettled.ageMs === null &&
+      unsettled.kind === null,
+    "Settled or intentionally skipped mail stayed overdue"
+  );
+});
+
+const proveAge = Effect.fn("Test.age")(function* proveAge(env: Fixture) {
+  const mailbox = env.MAILBOX.getByName(first);
+  const now = yield* Clock.currentTimeMillis;
+
+  if (env.PHASE === "seed") {
+    yield* Effect.promise(() => mailbox.tickMailbox());
+    const armed = yield* Effect.promise(() => mailbox.ageAlarm());
+    yield* assert(
+      armed !== null && armed > now + 800_000 && armed <= now + 900_000,
+      "Mailbox did not preserve the independent admission deadline"
+    );
+    yield* Effect.promise(() =>
+      mailbox.backdateOutstanding(
+        "accepted",
+        DateTime.formatIso(DateTime.makeUnsafe(now - 1_100_000))
+      )
+    );
+    yield* Effect.promise(() =>
+      mailbox.backdateOutstanding(
+        "delivered",
+        DateTime.formatIso(DateTime.makeUnsafe(now - 1_000_000))
+      )
+    );
+  } else {
+    yield* Effect.promise(() =>
+      mailbox.backdateOutstanding(
+        "delivered",
+        DateTime.formatIso(DateTime.makeUnsafe(now - 1_200_000))
+      )
+    );
+  }
+
+  yield* Effect.promise(() => mailbox.tickMailbox());
+  yield* Effect.promise(() => mailbox.tickMailbox());
+
+  const { unsettled, oldestDeliveredAgeMs } = yield* aggregate(env);
+  const seed = env.PHASE === "seed";
+  yield* assert(
+    unsettled.kind === (seed ? "admitted" : "delivered") &&
+      unsettled.overdue &&
+      unsettled.thresholdMs === (seed ? 900_000 : 300_000) &&
+      unsettled.episodes === 1 &&
+      unsettled.lastFiredAt !== null &&
+      (seed ? unsettled.lastFiredAt >= now : unsettled.lastFiredAt < now) &&
+      unsettled.ageMs !== null &&
+      unsettled.ageMs >= (seed ? 1_100_000 : 1_200_000) &&
+      oldestDeliveredAgeMs !== null &&
+      (!seed || oldestDeliveredAgeMs < unsettled.ageMs),
+    "Wrong clock, threshold or durable overdue episode"
+  );
+});
+
+const unhanded = Effect.fn("Test.unhanded")(function* unhanded(env: Fixture) {
+  const mailbox = env.MAILBOX.getByName(first);
+
+  const stalled = DateTime.formatIso(
+    DateTime.makeUnsafe((yield* Clock.currentTimeMillis) - 450_000)
+  );
+
+  yield* Effect.promise(() => mailbox.backdateOutstanding("accepted", stalled));
+  yield* Effect.promise(() => mailbox.tickMailbox());
+  const admission = yield* aggregate(env);
+  yield* assert(
+    admission.oldestDeliveredAgeMs === null &&
+      admission.unsettled.kind === "admitted" &&
+      admission.unsettled.overdue &&
+      admission.unsettled.episodes === 2,
+    "Unhanded admission needed a working reader"
   );
 });
 
@@ -577,6 +972,23 @@ const provePause = Effect.fn("Test.provePause")(function* provePause(
   const agent = env.AGENT.getByName(first);
   const mailbox = env.MAILBOX.getByName(first);
   const desk = env.MAILBOX.getByName("did:web:desk.example.invalid");
+
+  const handed = yield* aggregate(env);
+  yield* assert(
+    handed.unsettled.kind === "delivered" &&
+      !handed.unsettled.overdue &&
+      handed.unsettled.episodes === 2,
+    "Delivery did not start a fresh receipt clock"
+  );
+
+  const overdueAt = DateTime.formatIso(
+    DateTime.makeUnsafe((yield* Clock.currentTimeMillis) - 350_000)
+  );
+
+  yield* Effect.promise(() =>
+    mailbox.backdateOutstanding("delivered", overdueAt)
+  );
+  yield* Effect.promise(() => mailbox.tickMailbox());
   yield* Effect.promise(() => mailbox.breakSnapshot());
   yield* Effect.promise(() => agent.makeDue());
   yield* Effect.promise(() => agent.tick());
@@ -633,6 +1045,7 @@ const provePause = Effect.fn("Test.provePause")(function* provePause(
   yield* Effect.promise(() => agent.wake());
   yield* Effect.promise(() => agent.tick());
   const recovered = yield* Effect.promise(() => agent.counters());
+  yield* cleared(env, first, 3);
   yield* assert(
     recovered.pausedSince === 0 &&
       recovered.requests === 13 &&
@@ -718,7 +1131,35 @@ const proveGateway = Effect.fn("Test.gateway")(function* gateway(env: Fixture) {
     }
 
     yield* Effect.promise(() => peer.makeDue());
-    yield* Effect.promise(() => peer.tick());
+
+    if (transient[n - 1] === "silence") {
+      yield* Effect.all(
+        [
+          Effect.promise(() => peer.tick()),
+          Effect.gen(function* activity() {
+            for (let attempt = 0; attempt < 10; attempt += 1) {
+              if ((yield* aggregate(env, second)).drainInProgress) {
+                return yield* Effect.void;
+              }
+
+              yield* Effect.sleep(10);
+            }
+
+            return yield* new TestFailure({
+              message: "Drain invisible during gateway request",
+            });
+          }),
+        ],
+        { concurrency: 2 }
+      );
+      yield* assert(
+        !(yield* aggregate(env, second)).drainInProgress,
+        "Failed drain still active"
+      );
+    } else {
+      yield* Effect.promise(() => peer.tick());
+    }
+
     const status = yield* Effect.promise(() => peer.counters());
     const evidence = yield* Effect.promise(() => peer.evidence());
     const done = n === transient.length + 1;
@@ -1121,6 +1562,162 @@ const gatewayCases = Effect.fn("Test.gatewayCases")(function* gatewayCases(
   yield* proveDrop(env, yield* operatorIdentity(env), stuck, next, race);
 });
 
+const archive = Effect.fn("Test.archive")(function* archive(env: Fixture) {
+  const did = "did:web:archive.example.invalid";
+  const inbox = env.MAILBOX.getByName(did);
+  const now = yield* Clock.currentTimeMillis;
+  const seed = env.PHASE === "seed";
+
+  if (seed) {
+    yield* Effect.promise(() => inbox.ageRow(second, "legacy", "accepted"));
+    yield* Effect.promise(() =>
+      inbox.ageRow(second, "invalid", "accepted", "not-a-time")
+    );
+    yield* Effect.promise(() =>
+      inbox.ageRow(second, "before", "accepted", "2019-12-31T23:59:59.999Z")
+    );
+  } else {
+    const recovered = yield* Effect.promise(() => inbox.ageAlarm());
+    yield* assert(
+      recovered !== null &&
+        recovered > now + 200_000 &&
+        recovered <= now + 300_000,
+      "No startup deadline for queued mail"
+    );
+  }
+
+  const issued = yield* Effect.promise(() =>
+    inbox.acquireLease(
+      JSON.stringify({
+        did,
+        expiresAt: stamp(now + 60_000),
+        harness: {
+          $type: "sh.mschf.ratking.runtime.lease#other",
+          kind: "hosted",
+          sessionId: did,
+        },
+      })
+    )
+  );
+
+  const { generation, leaseId } = yield* Schema.decodeEffect(
+    Schema.fromJsonString(Lease.Main)
+  )(issued);
+
+  if (!seed) {
+    yield* Effect.promise(() =>
+      inbox.ageRow(second, "no-receipt", "delivered")
+    );
+    yield* Effect.promise(() =>
+      inbox.ageRow(
+        second,
+        "bad-delivery",
+        "delivered",
+        stamp(now - 400_000),
+        "not-a-time"
+      )
+    );
+  }
+
+  yield* Effect.promise(() => inbox.tickMailbox());
+  const ages = yield* Effect.promise(() => inbox.ages());
+  yield* assert(
+    ages.oldestDeliveredAgeMs === null &&
+      ages.unsettled?.kind === (seed ? null : "admitted") &&
+      ages.unsettled.episodes === 0,
+    "Invalid or pre-cutoff clocks affected the alarm"
+  );
+
+  if (seed) {
+    yield* Effect.promise(() => inbox.corruptAge(true));
+    yield* Effect.promise(() =>
+      inbox.releaseLease(JSON.stringify({ did, generation, leaseId }))
+    );
+    yield* Effect.promise(() => inbox.corruptAge(false));
+    yield* Effect.promise(() =>
+      inbox.ageRow(second, "waiting", "queued", stamp(now))
+    );
+    yield* Effect.promise(() => inbox.forgetAlarm());
+
+    return yield* Effect.void;
+  }
+
+  const old = yield* Schema.decodeEffect(Defs.MessageRef)({
+    messageId: "3m7x2ka4xv22a",
+    senderDid: second,
+  });
+
+  yield* Effect.promise(() =>
+    inbox.ageRow(second, old.messageId, "accepted", stamp(now - 400_000))
+  );
+  yield* Effect.promise(() => inbox.tickMailbox());
+  yield* Effect.promise(() => inbox.forgetAlarm());
+
+  const refused = yield* Effect.tryPromise(() =>
+    inbox.recordSkips([old], leaseId, generation + 1)
+  ).pipe(Effect.isFailure);
+
+  yield* assert(refused, "Skip accepted with a stale lease generation");
+  const stale = yield* Effect.promise(() => inbox.ages());
+  yield* assert(
+    stale.unsettled?.overdue === true && stale.unsettled.episodes === 1,
+    "Stale reader could hide overdue mail"
+  );
+  yield* Effect.promise(() => inbox.recordSkips([old], leaseId, generation));
+  const rearmed = yield* Effect.promise(() => inbox.ageAlarm());
+  const remaining = yield* Effect.promise(() => inbox.ages());
+  yield* assert(
+    rearmed !== null &&
+      rearmed > now + 200_000 &&
+      rearmed <= now + 300_000 &&
+      remaining.unsettled?.overdue === false &&
+      remaining.unsettled.kind === "admitted",
+    "Skip needed a lease release to rearm younger mail"
+  );
+
+  return yield* Effect.void;
+});
+
+const readableHistory = Effect.fn("Test.readableHistory")(
+  function* readableHistory(env: Fixture, recipient: typeof Identity.Type) {
+    const readable = yield* Effect.scoped(
+      Effect.gen(function* list() {
+        const client = yield* agentMailbox(
+          env,
+          first,
+          yield* importSigning(recipient)
+        );
+
+        return yield* client.pending();
+      })
+    );
+
+    yield* assert(
+      readable.length === 2 &&
+        readable[0]?.admittedAt === "2019-12-31T23:59:59.999Z" &&
+        readable[1]?.admittedAt === undefined,
+      "Old mail was settled or removed"
+    );
+  }
+);
+
+const retrySkipped = Effect.fn("Test.retrySkipped")(function* retrySkipped(
+  env: Fixture
+) {
+  const peer = env.AGENT.getByName(second);
+  const inbox = env.MAILBOX.getByName(second);
+  yield* Effect.promise(() => inbox.failSkip());
+  yield* Effect.promise(() => peer.tick());
+  const firstTry = yield* aggregate(env, second);
+  yield* assert(
+    firstTry.unsettled.kind === "admitted",
+    "Skip failure not exercised"
+  );
+  yield* Effect.promise(() => peer.makeDue());
+  yield* Effect.promise(() => peer.tick());
+  yield* cleared(env, second, 0);
+});
+
 const configure = Effect.fn("Test.configure")(function* configure(
   env: Fixture
 ) {
@@ -1131,6 +1728,12 @@ const configure = Effect.fn("Test.configure")(function* configure(
       return false;
     }
   }
+
+  if (env.PHASE === "seed") {
+    yield* proveStatusReader(env);
+  }
+
+  yield* archive(env);
 
   for (const name of ["missing", "invalid", "zero", "unset"]) {
     const disabled = env.AGENT.getByName(name);
@@ -1200,19 +1803,19 @@ export default {
               senderDid: first,
             });
 
-            for (let index = 0; index < 13; index += 1) {
+            for (let index = 0; index < 14; index += 1) {
               yield* client.send(
                 yield* mail.seal(
                   first,
                   `request ${index}`,
-                  index < 5 ? { encrypt: true, replyTo } : { encrypt: true }
+                  index < 6 ? { encrypt: true, replyTo } : { encrypt: true }
                 )
               );
             }
           })
         );
         yield* assert(
-          (yield* Effect.promise(() => mailbox.wakeEvidence())).length === 12,
+          (yield* Effect.promise(() => mailbox.wakeEvidence())).length === 13,
           "Lost wake evidence retried or changed admission"
         );
         yield* assert(
@@ -1236,7 +1839,7 @@ export default {
         const batch = yield* Effect.promise(() => agent.evidence());
         const deadline = yield* Effect.promise(() => agent.deadline());
         yield* assert(
-          batch.journal.length === 12 &&
+          batch.journal.length === 13 &&
             batch.submissions.length === 10 &&
             batch.journal.filter(
               (row) =>
@@ -1277,7 +1880,7 @@ export default {
             const pending = yield* client.pending();
             const last = pending.at(-1);
 
-            if (!last || pending.length !== 3) {
+            if (!last || pending.length !== 4) {
               return yield* new TestFailure({
                 message: "Expected old mail and two fresh questions",
               });
@@ -1294,9 +1897,12 @@ export default {
           })
         );
 
+        yield* proveAge(env);
+
         return yield* Effect.void;
       }
 
+      yield* proveAge(env);
       const deadline = yield* Effect.promise(() => agent.deadline());
       yield* assert(
         deadline > (yield* Clock.currentTimeMillis),
@@ -1331,31 +1937,20 @@ export default {
       );
       yield* assert(
         done.submissions.length === 12 &&
-          done.journal.length === 13 &&
+          done.journal.length === 14 &&
           (yield* Effect.promise(() => agent.counters())).requests === 12 &&
           (yield* Effect.promise(() => agent.due())) === null,
         `Continuation did not finish remaining mail after redelivery: ${JSON.stringify(done.diagnostic)}`
       );
 
-      const readable = yield* Effect.scoped(
-        Effect.gen(function* list() {
-          const client = yield* agentMailbox(
-            env,
-            first,
-            yield* importSigning(recipient)
-          );
-
-          return yield* client.pending();
-        })
-      );
-
-      yield* assert(
-        readable.length === 1 &&
-          readable[0]?.admittedAt === "2019-12-31T23:59:59.999Z",
-        "Old mail was settled or removed"
-      );
-      yield* Effect.promise(() => peer.tick());
+      yield* readableHistory(env, recipient);
+      yield* retrySkipped(env);
       const replies = yield* Effect.promise(() => peer.evidence());
+      yield* cleared(env, first, 1);
+      yield* Effect.promise(() =>
+        desk.backdateOutstanding("accepted", "2021-01-01T00:00:00.000Z")
+      );
+      yield* Effect.promise(() => desk.tickMailbox());
       yield* assert(
         replies.submissions.length === 0 &&
           replies.journal.length === 12 &&
@@ -1378,6 +1973,7 @@ export default {
 
           const senderClient = yield* agentMailbox(env, second, signing);
           yield* senderClient.send(question);
+          yield* unhanded(env);
 
           const reader = yield* agentMailbox(
             env,

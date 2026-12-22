@@ -23,6 +23,7 @@ import type { SnapshotCache } from "./agent-snapshot.ts";
 import { pendingSnapshot } from "./agent-snapshot.ts";
 import type { Bindings } from "./bindings.ts";
 import { configuredDocuments, documentsLayer } from "./documents.ts";
+import type { HostedMailboxBindings } from "./hosted-worker.ts";
 import {
   AgentName,
   DidTemplate,
@@ -216,7 +217,7 @@ export const noticeSender = (
 });
 
 export const agentMailbox = (
-  env: Bindings,
+  env: HostedMailboxBindings,
   did: string,
   signing: CryptoKey,
   cache?: SnapshotCache
@@ -282,6 +283,21 @@ export const agentMailbox = (
     );
 
     const xrpc = localClient(env, did, signing);
+    const skipped: Pick<Defs.MessageRefValue, "senderDid" | "messageId">[] = [];
+    yield* Effect.addFinalizer(() =>
+      skipped.length === 0
+        ? Effect.void
+        : rpc("skip", () =>
+            stub.recordSkips(skipped, lease.leaseId, lease.generation)
+          ).pipe(
+            Effect.timeout("5 seconds"),
+            Effect.catchCause(() =>
+              Effect.logWarning(
+                "Hosted skip evidence unavailable; retry on next drain"
+              )
+            )
+          )
+    );
 
     return AgentMailbox.of({
       ack: Effect.fn("AgentMailbox.ack")(
@@ -397,6 +413,9 @@ export const agentMailbox = (
             })
         )
       ),
+      skipped: ({ senderDid, messageId }) => {
+        skipped.push({ messageId, senderDid });
+      },
     } satisfies LoopMailbox);
   }).pipe(
     Effect.mapError((error) =>
@@ -410,7 +429,7 @@ export const agentMailbox = (
   );
 
 export const hostedAdapter: Omit<
-  HostedAdapter<Bindings & HostedBindings>,
+  HostedAdapter<HostedMailboxBindings & HostedBindings>,
   "outbound"
 > = {
   desk: resolveDeskName,

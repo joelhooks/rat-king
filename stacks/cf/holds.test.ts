@@ -83,10 +83,9 @@ const relay = Effect.gen(function* relayFixture() {
     age = 0
   ) {
     const now = yield* Clock.currentTimeMillis;
-    yield* fs.writeFileString(
-      path.join(target, "contract"),
-      change(beacon(now - age))
-    );
+    const draft = path.join(dir, "contract");
+    yield* fs.writeFileString(draft, change(beacon(now - age)));
+    yield* fs.rename(draft, path.join(target, "contract"));
   });
 
   yield* agree();
