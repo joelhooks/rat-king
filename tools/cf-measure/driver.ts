@@ -280,7 +280,7 @@ export const drive = Effect.fn("Measure.drive")(function* drive(
     Array.from({ length: options.burst }),
     () => send,
     { concurrency: options.burst, discard: true }
-  );
+  ).pipe(Effect.forkScoped, Effect.flatMap(Fiber.await));
 
   const sending =
     options.perDay === 0

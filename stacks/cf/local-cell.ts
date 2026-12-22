@@ -141,6 +141,7 @@ export const post = Effect.fn("LocalCell.post")(function* post(
   const result = yield* Effect.promise(
     fetch.bind(globalThis, endpoint, {
       body: JSON.stringify({ name, objects, probe }),
+      headers: { connection: "close" },
       method: "POST",
     })
   );
