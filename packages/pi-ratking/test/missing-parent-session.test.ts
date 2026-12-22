@@ -35,12 +35,21 @@ const PARENT = "parent-session";
 
 const NAME = "project/desk";
 
+const OLDER: NameEntryValue = {
+  name: "project/desk-older",
+  parent: { name: "project/elder", session: "elder-session" },
+  session: "older-session",
+  source: "forked",
+};
+
 const Restored = Schema.Struct({
   env: Schema.Literals([NAME, "project/other", ""]),
   inherited: Schema.Boolean,
   legacy: Schema.Boolean,
+  older: Schema.Boolean,
   relation: Schema.Literals(["restart", "fork"]),
   resumed: Schema.Boolean,
+  succeeds: Schema.Boolean,
 });
 
 const names = (input: typeof Restored.Type): readonly NameEntryValue[] => {
@@ -60,6 +69,7 @@ const names = (input: typeof Restored.Type): readonly NameEntryValue[] => {
         };
 
   return [
+    ...(input.older ? [OLDER] : []),
     ...(input.inherited || input.relation === "restart" ? [before] : []),
     ...(input.resumed ? [own] : []),
   ];
@@ -67,7 +77,9 @@ const names = (input: typeof Restored.Type): readonly NameEntryValue[] => {
 
 const environment = (input: typeof Restored.Type) => ({
   ...(input.env === "" ? undefined : { RATKING_NAME: input.env }),
-  ...(input.relation === "restart" ? { RATKING_SUCCEEDS: PARENT } : undefined),
+  ...(input.relation === "restart" && input.succeeds
+    ? { RATKING_SUCCEEDS: PARENT }
+    : undefined),
   MUSTER_ROW: "desk",
 });
 
@@ -166,12 +178,19 @@ const startRestoredPi = (input: typeof Restored.Type, parentText?: string) =>
     );
 
     const errors: string[] = [];
+    const warnings: string[] = [];
 
     yield* Effect.promise(
       session.bindExtensions.bind(session, {
         mode: "tui",
         onError: ({ error }) => {
           errors.push(error);
+        },
+        uiContext: {
+          ...session.extensionRunner.getUIContext(),
+          notify: (message) => {
+            warnings.push(message);
+          },
         },
       })
     );
@@ -181,16 +200,23 @@ const startRestoredPi = (input: typeof Restored.Type, parentText?: string) =>
       Effect.timeout("5 seconds")
     );
 
+    expect(warnings.join("\n")).not.toContain(cwd);
+
     return {
-      name: Option.getOrUndefined(facts.env),
-      reads: facts.reads,
-      source: facts.source,
-      successor: facts.successor,
+      facts: {
+        name: Option.getOrUndefined(facts.env),
+        reads: facts.reads,
+        source: facts.source,
+        successor: facts.successor,
+      },
+      warnings: warnings.flatMap(
+        (line) => /(?<=parent session file is )\w+/u.exec(line)?.[0] ?? []
+      ),
     };
   }).pipe(Effect.scoped);
 
 it.live.prop(
-  "a Pi whose parent session file is missing or damaged starts its reader under the same name as with the file intact",
+  "a Pi whose parent session file is missing or damaged warns once and starts its reader under the same name as with the file intact, or a derived name when that parent never recorded one",
   [Restored, Schema.Literals(["", "damaged", "{}"])],
   ([input, damage]) =>
     Effect.gen(function* proof() {
@@ -199,9 +225,28 @@ it.live.prop(
         `${JSON.stringify({ id: PARENT, type: "session" })}\n`
       );
 
-      expect(intact.reads).toBe(true);
-      expect(yield* startRestoredPi(input)).toEqual(intact);
-      expect(yield* startRestoredPi(input, damage)).toEqual(intact);
+      expect(intact.facts.reads).toBe(true);
+      expect(intact.warnings).toEqual([]);
+
+      const restored = [
+        { reason: "missing", start: yield* startRestoredPi(input) },
+        { reason: "damaged", start: yield* startRestoredPi(input, damage) },
+      ];
+
+      const unrecordedParent = names(input).every(
+        ({ session }) => session === OLDER.session
+      );
+
+      for (const { reason, start } of restored) {
+        expect(start.warnings).toEqual([reason]);
+
+        if (input.older && unrecordedParent && input.env === "") {
+          expect(start.facts).toMatchObject({ reads: true, source: "forked" });
+          expect(start.facts.name).toMatch(/^project\/desk-older-/u);
+        } else {
+          expect(start.facts).toEqual(intact.facts);
+        }
+      }
     }).pipe(Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 24 }, timeout: 60_000 }
 );

@@ -10,6 +10,7 @@ import {
   Option,
   Schema,
 } from "effect";
+import { constVoid } from "effect/Function";
 import { expect } from "vitest";
 
 import { collectFacts } from "../src/extension.ts";
@@ -167,9 +168,9 @@ it.effect.prop(
         file,
         `${JSON.stringify({ id: session, type: "session" })}\n{}\n`
       );
-      expect(yield* parentSessionId(file, `${session}-own`, [])).toEqual(
-        Option.some(session)
-      );
+      expect(
+        yield* parentSessionId(file, `${session}-own`, [], constVoid)
+      ).toEqual(Option.some(session));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 

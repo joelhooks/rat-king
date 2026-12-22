@@ -1,4 +1,4 @@
-import { Effect, FileSystem, Option, Schema } from "effect";
+import { Effect, FileSystem, Option, Predicate, Schema } from "effect";
 
 import type { NameEntryValue } from "./name.ts";
 
@@ -27,19 +27,45 @@ const headerId = (file: string) =>
     return header.id;
   }).pipe(Effect.scoped);
 
+const fault = (error: Effect.Error<ReturnType<typeof headerId>>) => {
+  if (Schema.isSchemaError(error)) {
+    return "damaged";
+  }
+
+  return Predicate.isTagged(error.reason, "NotFound")
+    ? "missing"
+    : "unreadable";
+};
+
 const recordedParent = (session: string, entries: readonly NameEntryValue[]) =>
-  entries.findLast((entry) => entry.session !== session)?.session ??
-  UNKNOWN_PARENT;
+  entries.findLast((entry) => entry.session !== session)?.session;
+
+const fallbackNotice = (reason: string, parent: string | undefined) =>
+  `Rat King: the parent session file is ${reason}; ${
+    parent === undefined
+      ? "no earlier session is recorded here, so its parent is unknown"
+      : `using parent ${parent} from this session's name history`
+  }.`;
 
 export const parentSessionId = (
   file: string | undefined,
   session: string,
-  entries: readonly NameEntryValue[]
+  entries: readonly NameEntryValue[],
+  warn: (message: string) => void
 ) =>
   file === undefined
     ? Effect.succeed(Option.none<string>())
     : headerId(file).pipe(
-        Effect.orElseSucceed(() => recordedParent(session, entries)),
+        Effect.tapError((failure) =>
+          Effect.sync(() => {
+            warn(
+              fallbackNotice(fault(failure), recordedParent(session, entries))
+            );
+          })
+        ),
+        Effect.orElseSucceed(
+          () => recordedParent(session, entries) ?? UNKNOWN_PARENT
+        ),
         Effect.map(Option.some)
       );
 

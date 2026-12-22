@@ -843,6 +843,10 @@ export const piHost = (pi: ExtensionAPI): PiHost => {
         const names = parseNameEntries(entries);
         const session = ctx.sessionManager.getSessionId();
 
+        const warn = (message: string) => {
+          ctx.ui.notify(message, "warning");
+        };
+
         const Counter = Schema.Struct({ n: Schema.Int });
 
         let turnCount = 0;
@@ -868,7 +872,8 @@ export const piHost = (pi: ExtensionAPI): PiHost => {
             parentSessionId(
               ctx.sessionManager.getHeader()?.parentSession,
               session,
-              names
+              names,
+              warn
             ).pipe(
               Effect.provide(NodeServices.layer),
               Effect.map(Option.getOrUndefined)
@@ -890,9 +895,7 @@ export const piHost = (pi: ExtensionAPI): PiHost => {
             ctx.ui.setStatus("ratking", text);
           },
           turnCount,
-          warn: (message) => {
-            ctx.ui.notify(message, "warning");
-          },
+          warn,
         };
 
         if (ctx.mode !== "print") {
