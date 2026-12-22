@@ -45,6 +45,7 @@ import {
   quietMailNames,
   recentlyExisted,
   mailObservationExpired,
+  unseenButDrained,
 } from "./alarm-stranded.ts";
 import type { FleetError } from "./stage-config.ts";
 
@@ -412,7 +413,7 @@ const mailDispatchAllowed = (
   facts: typeof AlarmFacts.Type,
   now: number
 ) => {
-  if (!key.startsWith("mail.")) {
+  if (!key.startsWith("mail.owner/") && !key.startsWith("mail.stranded/")) {
     return true;
   }
 
@@ -425,7 +426,7 @@ const mailDispatchAllowed = (
     item !== undefined &&
     item.retired !== true &&
     item.retired !== null &&
-    recentlyExisted(item, now)
+    (recentlyExisted(item, now) || unseenButDrained(item, facts, now))
   );
 };
 

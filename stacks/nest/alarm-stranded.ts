@@ -66,6 +66,15 @@ type MailFacts = Pick<typeof AlarmFacts.Type, "readers" | "wakes">;
 const readerUnread = (item: typeof WakeSighting.Type, facts: MailFacts) =>
   item.alive === undefined && facts.readers?.complete === false;
 
+export const unseenButDrained = (
+  item: typeof WakeSighting.Type,
+  facts: MailFacts,
+  now: number
+) =>
+  readerUnread(item, facts) &&
+  item.health?.complete === true &&
+  waitingAge(item, now) === 0;
+
 export const quietMailNames = (facts: MailFacts, now: number) =>
   new Set(
     (facts.wakes ?? []).flatMap((item) =>
@@ -152,8 +161,9 @@ export const mailReadings = (
     }
 
     if (readerUnread(item, facts)) {
-      readings[`mail.stranded/${item.name}`] = { status: "unknown" };
-      readings[`mail.owner/${item.name}`] = { status: "unknown" };
+      const status = unseenButDrained(item, facts, now) ? "ok" : "unknown";
+      readings[`mail.stranded/${item.name}`] = { status };
+      readings[`mail.owner/${item.name}`] = { status };
       continue;
     }
 

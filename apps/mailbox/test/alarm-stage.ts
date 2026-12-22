@@ -3,7 +3,6 @@ import { createServer } from "node:http";
 import type { RequestListener } from "node:http";
 
 import { ConfigProvider, Effect, FileSystem, Schema } from "effect";
-import { TestClock } from "effect/testing";
 
 import { settings } from "../../../packages/alchemy-nest/test/maintenance-fixtures.ts";
 import {
@@ -120,40 +119,3 @@ export const alarmStage = Effect.fn("Test.alarmStage")(function* alarmStage(
     ),
   };
 });
-
-export const countedFiles = (fs: FileSystem.FileSystem) => {
-  let busy = 0;
-
-  const count = (change: number) =>
-    Effect.sync(() => {
-      busy += change;
-    });
-
-  const counted = <A, E, R>(operation: Effect.Effect<A, E, R>) =>
-    Effect.acquireUseRelease(
-      count(1),
-      () => operation,
-      () => count(-1)
-    );
-
-  return {
-    files: {
-      ...fs,
-      exists: (...args) => counted(fs.exists(...args)),
-      makeDirectory: (...args) => counted(fs.makeDirectory(...args)),
-      open: (...args) =>
-        Effect.acquireRelease(count(1), () => count(-1)).pipe(
-          Effect.andThen(fs.open(...args))
-        ),
-      readFileString: (...args) => counted(fs.readFileString(...args)),
-      realPath: (...args) => counted(fs.realPath(...args)),
-      remove: (...args) => counted(fs.remove(...args)),
-      rename: (...args) => counted(fs.rename(...args)),
-      stat: (...args) => counted(fs.stat(...args)),
-      writeFileString: (...args) => counted(fs.writeFileString(...args)),
-    } satisfies FileSystem.FileSystem,
-    idle: TestClock.withLive(Effect.sleep("5 millis")).pipe(
-      Effect.repeat({ until: () => busy === 0 })
-    ),
-  };
-};

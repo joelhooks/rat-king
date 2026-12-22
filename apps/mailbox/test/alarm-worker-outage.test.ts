@@ -1,6 +1,7 @@
+// @effect-diagnostics asyncFunction:off -- Vitest loads the file counter before any import can copy node:fs.
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { Effect, FileSystem, Layer, Schema } from "effect";
+import { Effect, Layer, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import { expect, vi } from "vitest";
 
@@ -18,7 +19,11 @@ import { emptyJournal } from "../../../stacks/nest/alarm.ts";
 import { ShipSettings } from "../../../stacks/nest/ship-config.ts";
 import { FleetError, StageConfig } from "../../../stacks/nest/stage-config.ts";
 import { secretStoreLayer } from "../cli/secrets.ts";
-import { alarmStage, countedFiles, localServer } from "./alarm-stage.ts";
+import { alarmStage, localServer } from "./alarm-stage.ts";
+
+const { fileCalls, filesIdle } = await vi.hoisted(
+  async () => await import("./file-calls.ts")
+);
 
 const START = Date.parse("2026-01-01T00:00:00.000Z");
 
@@ -34,7 +39,6 @@ it.effect.prop(
     Effect.gen(function* hungMailbox() {
       yield* TestClock.setTime(START);
 
-      const fs = yield* FileSystem.FileSystem;
       let requests = 0;
 
       const origin = yield* localServer(() => {
@@ -63,6 +67,8 @@ it.effect.prop(
         Effect.provide(secretStoreLayer({}).pipe(Layer.provideMerge(systemd)))
       );
 
+      expect(fileCalls()).toBeGreaterThan(0);
+
       yield* saveAlarmJournal(state, { ...emptyJournal, pending });
       yield* writeAlarmHeartbeat(state, {
         at: START - 60_000,
@@ -77,17 +83,11 @@ it.effect.prop(
         })
       );
 
-      const { files, idle } = countedFiles(fs);
-
       const worker = yield* alarmWorker(
         config,
         Effect.fail(new FleetError({ reason: "Health unavailable" })),
         Effect.succeed(null)
-      ).pipe(
-        Effect.provideService(FileSystem.FileSystem, files),
-        Effect.provide(systemd),
-        Effect.forkScoped
-      );
+      ).pipe(Effect.provide(systemd), Effect.forkScoped);
 
       const recorded = readAlarmHeartbeat(state).pipe(
         Effect.map((heartbeat) => (heartbeat?.at ?? 0) >= START)
@@ -99,7 +99,7 @@ it.effect.prop(
         }
 
         yield* TestClock.adjust(1000);
-        yield* idle;
+        yield* filesIdle;
       }
 
       expect(worker.pollUnsafe()).toBeUndefined();
