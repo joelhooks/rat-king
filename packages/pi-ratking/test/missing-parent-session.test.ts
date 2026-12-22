@@ -15,6 +15,7 @@ import {
   Effect,
   FileSystem,
   Layer,
+  Logger,
   Option,
   Schema,
 } from "effect";
@@ -46,6 +47,7 @@ const Restored = Schema.Struct({
   env: Schema.Literals([NAME, "project/other", ""]),
   inherited: Schema.Boolean,
   legacy: Schema.Boolean,
+  notifier: Schema.Literals(["shows", "throws", "absent"]),
   older: Schema.Boolean,
   relation: Schema.Literals(["restart", "fork"]),
   resumed: Schema.Boolean,
@@ -83,7 +85,9 @@ const environment = (input: typeof Restored.Type) => ({
   MUSTER_ROW: "desk",
 });
 
-const startRestoredPi = (input: typeof Restored.Type, parentText?: string) =>
+type ParentFile = { readonly text: string } | "missing" | "directory";
+
+const startRestoredPi = (input: typeof Restored.Type, parent: ParentFile) =>
   Effect.gen(function* restoredPi() {
     const fs = yield* FileSystem.FileSystem;
     const cwd = yield* fs.makeTempDirectoryScoped();
@@ -92,8 +96,12 @@ const startRestoredPi = (input: typeof Restored.Type, parentText?: string) =>
     const reader = yield* Deferred.make<NamedFacts>();
     const timestamp = "2026-01-01T00:00:00.000Z";
 
-    if (parentText !== undefined) {
-      yield* fs.writeFileString(parentFile, parentText);
+    const logged: string[] = [];
+
+    if (parent === "directory") {
+      yield* fs.makeDirectory(parentFile);
+    } else if (parent !== "missing") {
+      yield* fs.writeFileString(parentFile, parent.text);
     }
 
     const lines = [
@@ -129,14 +137,19 @@ const startRestoredPi = (input: typeof Restored.Type, parentText?: string) =>
             )
           )
         ),
-      layer: Layer.merge(
+      layer: Layer.mergeAll(
         harness(
           cwd,
           HttpClient.make(() => Effect.die("Unexpected request"))
         ),
         Layer.mock(RatKing, {
           run: (facts) => Deferred.succeed(reader, facts).pipe(Effect.asVoid),
-        })
+        }),
+        Logger.layer([
+          Logger.make(({ message }) => {
+            logged.push(String(message));
+          }),
+        ])
       ),
       tool: Effect.succeed("ratking"),
     });
@@ -182,16 +195,24 @@ const startRestoredPi = (input: typeof Restored.Type, parentText?: string) =>
 
     yield* Effect.promise(
       session.bindExtensions.bind(session, {
-        mode: "tui",
+        mode: input.notifier === "absent" ? "print" : "tui",
         onError: ({ error }) => {
           errors.push(error);
         },
-        uiContext: {
-          ...session.extensionRunner.getUIContext(),
-          notify: (message) => {
-            warnings.push(message);
-          },
-        },
+        ...(input.notifier === "absent"
+          ? undefined
+          : {
+              uiContext: {
+                ...session.extensionRunner.getUIContext(),
+                notify: (message: string) => {
+                  warnings.push(message);
+
+                  if (input.notifier === "throws") {
+                    throw new Error("Notifier failed");
+                  }
+                },
+              },
+            }),
       })
     );
     expect(errors).toEqual([]);
@@ -200,8 +221,6 @@ const startRestoredPi = (input: typeof Restored.Type, parentText?: string) =>
       Effect.timeout("5 seconds")
     );
 
-    expect(warnings.join("\n")).not.toContain(cwd);
-
     return {
       facts: {
         name: Option.getOrUndefined(facts.env),
@@ -209,36 +228,52 @@ const startRestoredPi = (input: typeof Restored.Type, parentText?: string) =>
         source: facts.source,
         successor: facts.successor,
       },
-      warnings: warnings.flatMap(
-        (line) => /(?<=parent session file is )\w+/u.exec(line)?.[0] ?? []
-      ),
+      logged: logged.filter((line) => line.includes("parent session file")),
+      warnings,
     };
   }).pipe(Effect.scoped);
 
 it.live.prop(
-  "a Pi whose parent session file is missing or damaged warns once and starts its reader under the same name as with the file intact, or a derived name when that parent never recorded one",
+  "a Pi whose parent session file is missing, damaged or unreadable logs one plain warning in every mode, shows it where there is a screen, survives a notifier that throws, and starts its reader under the same name as with the file intact, or a derived name when that parent never recorded one",
   [Restored, Schema.Literals(["", "damaged", "{}"])],
   ([input, damage]) =>
     Effect.gen(function* proof() {
-      const intact = yield* startRestoredPi(
-        input,
-        `${JSON.stringify({ id: PARENT, type: "session" })}\n`
-      );
+      const intact = yield* startRestoredPi(input, {
+        text: `${JSON.stringify({ id: PARENT, type: "session" })}\n`,
+      });
 
       expect(intact.facts.reads).toBe(true);
-      expect(intact.warnings).toEqual([]);
+      expect([...intact.warnings, ...intact.logged]).toEqual([]);
 
       const restored = [
-        { reason: "missing", start: yield* startRestoredPi(input) },
-        { reason: "damaged", start: yield* startRestoredPi(input, damage) },
+        { reason: "missing", start: yield* startRestoredPi(input, "missing") },
+        {
+          reason: "damaged",
+          start: yield* startRestoredPi(input, { text: damage }),
+        },
+        {
+          reason: "unreadable",
+          start: yield* startRestoredPi(input, "directory"),
+        },
       ];
+
+      const earlier = names(input).findLast(({ session }) => session !== OWN);
 
       const unrecordedParent = names(input).every(
         ({ session }) => session === OLDER.session
       );
 
       for (const { reason, start } of restored) {
-        expect(start.warnings).toEqual([reason]);
+        const notice = `Rat King: the parent session file is ${reason}; ${
+          earlier?.session === undefined
+            ? "no earlier session is recorded here, so its parent is unknown"
+            : `using parent ${earlier.session} from this session's name history`
+        }.`;
+
+        expect(start.logged).toEqual([notice]);
+        expect(start.warnings).toEqual(
+          input.notifier === "absent" ? [] : [notice]
+        );
 
         if (input.older && unrecordedParent && input.env === "") {
           expect(start.facts).toMatchObject({ reads: true, source: "forked" });

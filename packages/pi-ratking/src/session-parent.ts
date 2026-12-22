@@ -57,11 +57,11 @@ export const parentSessionId = (
     ? Effect.succeed(Option.none<string>())
     : headerId(file).pipe(
         Effect.tapError((failure) =>
-          Effect.sync(() => {
+          Effect.try(() => {
             warn(
               fallbackNotice(fault(failure), recordedParent(session, entries))
             );
-          })
+          }).pipe(Effect.ignore)
         ),
         Effect.orElseSucceed(
           () => recordedParent(session, entries) ?? UNKNOWN_PARENT
