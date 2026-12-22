@@ -53,6 +53,9 @@ def announce(root, target, file):
     with (root / "seen").open("a") as seen:
         seen.write(text + "\n")
     channel, path = link(root)
+    limit = time.monotonic() + 10
+    while not os.path.exists(path) and time.monotonic() < limit:
+        time.sleep(0.02)
     channel.sendto(text.encode(), path)
     os.unlink(path)
 
