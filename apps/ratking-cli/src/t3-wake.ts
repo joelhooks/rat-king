@@ -107,6 +107,7 @@ interface Gate {
   readonly seat: string;
   readonly prioritySender: boolean;
   readonly urgent?: boolean;
+  readonly pastMaxHold?: boolean;
   readonly hold: (reason: string) => Effect.Effect<void>;
 }
 
@@ -241,6 +242,26 @@ export const t3 = (binary: string, base: string) => {
       }
     }).pipe(Effect.orElseSucceed(() => null));
 
+  const stoppedWithoutNewerRun = (thread: string) =>
+    local("Could not read T3 stop requests", () => {
+      const db = new DatabaseSync(file, { readOnly: true });
+
+      try {
+        return (
+          db
+            .prepare(`SELECT 1 FROM orchestration_v2_projection_turn_items stop
+              JOIN orchestration_v2_projection_runs r ON r.run_id = stop.run_id AND r.thread_id = stop.thread_id
+              WHERE stop.thread_id = ? AND stop.type = 'run_interrupt_request' AND NOT EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_runs later WHERE later.thread_id = r.thread_id
+                  AND later.ordinal > r.ordinal AND later.status NOT IN ('queued', 'cancelled')
+              ) LIMIT 1`)
+            .get(thread) !== undefined
+        );
+      } finally {
+        db.close();
+      }
+    });
+
   const acceptedRun = (thread: string, marker: string) =>
     local("Could not reconcile T3 delivery against projection", () => {
       const db = new DatabaseSync(file, { readOnly: true });
@@ -373,7 +394,7 @@ export const t3 = (binary: string, base: string) => {
       projection: latest,
       quietMs,
       thread:
-        delegated && gate?.urgent === true
+        delegated && (gate?.urgent === true || gate?.pastMaxHold === true)
           ? { ...thread, status: "completed" }
           : thread,
     });
@@ -400,6 +421,17 @@ export const t3 = (binary: string, base: string) => {
 
     if (row !== null && row.pendingRequestCount > 0 && gate !== undefined) {
       yield* gate.hold(yield* requestCause(file, threadId));
+
+      return null;
+    }
+
+    if (
+      gate !== undefined &&
+      gate.urgent !== true &&
+      !gate.prioritySender &&
+      (yield* stoppedWithoutNewerRun(threadId))
+    ) {
+      yield* gate.hold("thread stopped in T3");
 
       return null;
     }
