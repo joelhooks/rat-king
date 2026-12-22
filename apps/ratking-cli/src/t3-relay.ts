@@ -1,4 +1,4 @@
-import { isOperator, Verdicts } from "@rat-king/ratking-client/attend";
+import { Verdicts } from "@rat-king/ratking-client/attend";
 import { reasonOf } from "@rat-king/ratking-client/errors";
 import { AgentName } from "@rat-king/ratking-client/name";
 import { quoteMail } from "@rat-king/ratking-client/quoted-mail";
@@ -45,7 +45,14 @@ import {
 } from "effect";
 
 import { clientLayer } from "./session.ts";
-import { direct, judge, threadRefs, urgent, wakePlan } from "./t3-attend.ts";
+import {
+  direct,
+  judge,
+  prioritySender,
+  threadRefs,
+  urgent,
+  wakePlan,
+} from "./t3-attend.ts";
 import type { Judged } from "./t3-attend.ts";
 import { openJournal, openJournalReadOnly } from "./t3-journal.ts";
 import type { journal } from "./t3-journal.ts";
@@ -64,6 +71,7 @@ const Policy = Schema.Struct({
   block: Schema.optionalKey(Schema.Array(AgentName)),
   noticeDesk: Schema.optionalKey(AgentName),
   senders: Schema.optionalKey(Schema.Unknown),
+  urgentSenders: Schema.optionalKey(Schema.Array(AgentName)),
   wake: Schema.optionalKey(Schema.Literals(["on", "off"])),
 });
 
@@ -168,7 +176,7 @@ interface HeldMail {
 interface SeatOptions {
   readonly adapter: Pick<
     ReturnType<typeof t3>,
-    "check" | "projection" | "send"
+    "acceptedRun" | "check" | "projection" | "runningSince" | "send"
   >;
   readonly follow: (
     deliver: HeldDelivery,
@@ -193,12 +201,13 @@ const alarmOnce = (
 ) =>
   Effect.fn("T3Relay.alarmOnce")(function* notifyOnce(
     key: string,
-    summary: string
+    detail: string | Effect.Effect<string>
   ) {
     if (yield* receipts.notice(name, key)) {
       return true;
     }
 
+    const summary = Effect.isEffect(detail) ? yield* detail : detail;
     yield* Effect.logWarning(summary, { name });
 
     if (!(yield* alarmDesk(summary))) {
@@ -232,6 +241,83 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       ? Effect.succeed(false)
       : sendNotice(desk, summary);
   });
+
+  let lastHold: string | undefined;
+
+  const hold = (reason: string) =>
+    Effect.gen(function* recordHold() {
+      if (reason !== lastHold) {
+        lastHold = reason;
+        yield* Effect.logInfo("T3 relay holding mail", { name, reason });
+      }
+    });
+
+  const answeredAlarm = (settle: string) =>
+    alarm(
+      `answered:${settle}`,
+      "T3 relay answered a pending question with mail; stop and review the thread before reconciling"
+    );
+
+  const resolveAttempt = (latest: string | null) =>
+    Effect.gen(function* unresolved() {
+      const attempt = yield* receipts.uncertain(name);
+
+      if (attempt === null) {
+        return;
+      }
+
+      if (attempt.answered === 1) {
+        yield* hold("answered a pending question");
+
+        yield* answeredAlarm(attempt.settle);
+
+        return;
+      }
+
+      const runId =
+        attempt.marker !== null && attempt.marker.length > 0
+          ? yield* adapter.acceptedRun(thread, attempt.marker)
+          : null;
+
+      if (runId !== null) {
+        yield* receipts.finish(
+          name,
+          attempt.settle,
+          { delivery: "reconciled", runId, threadId: thread },
+          yield* Clock.currentTimeMillis
+        );
+
+        yield* Effect.logInfo("T3 relay reconciled delivery by batch marker", {
+          name,
+          runId,
+        });
+
+        return;
+      }
+
+      if (
+        latest !== null &&
+        latest !== attempt.settle &&
+        !attempt.settle.startsWith("next:")
+      ) {
+        const key = `advanced:${attempt.settle}`;
+
+        if (!(yield* receipts.notice(name, key))) {
+          yield* receipts.noted(name, key);
+          yield* Effect.logInfo(
+            "T3 thread advanced without delivery proof; mail held without retry",
+            { name }
+          );
+        }
+
+        return;
+      }
+
+      yield* alarm(
+        `uncertain:${attempt.settle}`,
+        "T3 relay acceptance uncertain; wake held"
+      );
+    });
 
   const held = new Map<string, HeldMail>();
   const arrivals = yield* Queue.dropping<"arrival">(1);
@@ -314,30 +400,24 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     );
   });
 
-  const deliverBatch = Effect.fn("T3Relay.deliverBatch")(function* deliverBatch(
+  const selectBatch = (
     plan: ReturnType<typeof wakePlan<HeldMail>>,
-    heldCount: number,
-    quietMs: number,
-    version: number
-  ) {
-    const checks = yield* adapter.check(
-      thread,
-      plan.urgent.length === 0 ? quietMs : 0
-    );
-
-    if (checks === null || !drained || inboxVersion !== version) {
-      return;
-    }
-
-    const quiet = checks.checkedAt - checks.quietSince >= quietMs;
-
+    quiet: boolean,
+    urgentOnly: boolean
+  ) => {
     const batch: HeldMail[] = [];
 
     let bytes = 0;
 
-    const eligible = quiet
-      ? [...plan.urgent, ...plan.wake, ...plan.ride]
-      : [...plan.urgent, ...plan.ride];
+    const eligible = [...plan.urgent];
+
+    if (!urgentOnly) {
+      if (quiet) {
+        eligible.push(...plan.wake);
+      }
+
+      eligible.push(...plan.ride);
+    }
 
     for (const entry of eligible) {
       const size = Buffer.byteLength(quoteMail(entry.mail));
@@ -352,6 +432,34 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       batch.push(entry);
       bytes += size;
     }
+
+    return batch;
+  };
+
+  const deliverBatch = Effect.fn("T3Relay.deliverBatch")(function* deliverBatch(
+    plan: ReturnType<typeof wakePlan<HeldMail>>,
+    heldCount: number,
+    quietMs: number,
+    version: number,
+    urgentSenders: readonly string[]
+  ) {
+    const priority = plan.urgent.length > 0;
+
+    const checks = yield* adapter.check(thread, priority ? 0 : quietMs, {
+      hold,
+      prioritySender: plan.urgent.some(({ mail }) =>
+        prioritySender(mail.received, urgentSenders)
+      ),
+      seat: name,
+      urgent: priority,
+    });
+
+    if (checks === null || !drained || inboxVersion !== version) {
+      return;
+    }
+
+    const quiet = checks.checkedAt - checks.quietSince >= quietMs;
+    const batch = selectBatch(plan, quiet, "delegated" in checks);
 
     if (batch.length === 0) {
       return;
@@ -380,15 +488,27 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
         name,
         { ...checks, quietMs: quiet ? quietMs : 0 },
         ids,
-        marker
+        marker,
+        priority
       ))
     ) {
+      yield* hold("batch changed or already attempted");
+
       return;
     }
 
-    const accepted = yield* adapter.send(thread, text);
+    const accepted = yield* adapter.send(thread, text, checks);
+
+    if (accepted === "unavailable") {
+      lastHold = "backoff";
+      yield* receipts.unavailable(name, checks.settledRun, checks.checkedAt);
+
+      return;
+    }
 
     if (accepted === null) {
+      yield* hold("pre-send check changed or T3 refused");
+
       const count = yield* receipts.backoff(
         name,
         checks.settledRun,
@@ -405,15 +525,25 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       return;
     }
 
+    if (accepted.delivery === "answered") {
+      yield* receipts.answered(name, checks.settledRun);
+      yield* answeredAlarm(checks.settledRun);
+
+      return;
+    }
+
     yield* receipts.finish(
       name,
       checks.settledRun,
       accepted,
       yield* Clock.currentTimeMillis
     );
+    lastHold = undefined;
     yield* Effect.logInfo("T3 relay accepted a mail batch", {
       count: batch.length,
+      delivery: accepted.delivery,
       name,
+      priority,
       runId: accepted.runId,
     });
 
@@ -424,6 +554,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
   const collect = Effect.fn("T3Relay.collect")(function* collect(
     block: readonly string[],
+    urgentSenders: readonly string[],
     noticeDesk: string | undefined,
     now: number
   ) {
@@ -470,14 +601,14 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
           const own =
             Verdicts.$is("Now")(verdict) &&
             direct(received) &&
-            !isOperator(received) &&
+            !prioritySender(received, urgentSenders) &&
             (yield* ownThread(received));
 
           batch.push({
             item: entry,
             judged: {
               ...observed,
-              urgent: urgent(received, verdict, own),
+              urgent: urgent(received, verdict, own, urgentSenders),
               verdict,
             },
           });
@@ -495,6 +626,110 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     }
 
     return { batch, heldCount };
+  });
+
+  const overdueCause = Effect.fn("T3Relay.overdueCause")(function* overdueCause(
+    now: number
+  ) {
+    if (lastHold?.startsWith("waiting on ") === true) {
+      return lastHold;
+    }
+
+    const started = yield* adapter.runningSince(thread);
+
+    if (started === null || started > now) {
+      return lastHold ?? "awaiting delivery";
+    }
+
+    const minutes = Math.floor((now - started) / 60_000);
+
+    const duration =
+      minutes >= 60 ? `${Math.floor(minutes / 60)} h` : `${minutes} min`;
+
+    return `the turn has been running ${duration}; long watchers should be durable watches`;
+  });
+
+  const processHeld = Effect.fn("T3Relay.processHeld")(function* processHeld(
+    config: typeof RelayConfig.Type,
+    noticeDesk: string | undefined
+  ) {
+    const policy = config.threads?.[name];
+
+    const now = yield* Clock.currentTimeMillis;
+
+    const version = inboxVersion;
+
+    const urgentSenders = policy?.urgentSenders ?? [];
+
+    const { batch, heldCount } = yield* collect(
+      policy?.block ?? [],
+      urgentSenders,
+      noticeDesk,
+      now
+    );
+
+    yield* checkpoint;
+
+    const quietMs = (config.quietMinutes ?? 15) * 60_000;
+
+    const plan = wakePlan(batch, now);
+
+    if (!plan.trigger) {
+      lastHold = undefined;
+
+      return true;
+    }
+
+    if (!wakeEnabled(config, name)) {
+      yield* hold("wake disabled by policy");
+
+      return true;
+    }
+
+    const bar = yield* receipts.state(name, now);
+    const blocked = wakeBlock(bar, now, config.wakesPerHour ?? 6);
+
+    const overdue = batch.find(
+      ({ judged }) =>
+        Verdicts.$is("Now")(judged.verdict) &&
+        now - judged.seenAt >= 120_000 + (judged.urgent ? 0 : quietMs)
+    );
+
+    if (overdue !== undefined) {
+      yield* alarm(
+        `overdue:${overdue.item.mail.received.id}`,
+        overdueCause(now).pipe(
+          Effect.map(
+            (cause) =>
+              `T3 relay ${overdue.judged.urgent ? "urgent" : "ordinary"} mail still held beyond deadline: ${cause}`
+          )
+        )
+      );
+    }
+
+    if (blocked === "uncertain") {
+      return true;
+    }
+
+    if (blocked !== undefined) {
+      yield* hold(blocked);
+    }
+
+    if (blocked === "cap") {
+      yield* alarm(`cap:${hour(now)}`, "T3 relay wake cap reached; mail held");
+    } else if (blocked === undefined) {
+      if (
+        plan.urgent.length > 0 &&
+        (yield* receipts.urgentLimited(name, now))
+      ) {
+        return yield* hold("urgent minute cap").pipe(Effect.as(true));
+      }
+
+      yield* deliverBatch(plan, heldCount, quietMs, version, urgentSenders);
+      yield* checkpoint;
+    }
+
+    return true;
   });
 
   const pass = Effect.gen(function* pass() {
@@ -538,45 +773,9 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       return true;
     }
 
-    const policy = config.threads?.[name];
+    yield* resolveAttempt(current.run_id);
 
-    const now = yield* Clock.currentTimeMillis;
-
-    const version = inboxVersion;
-
-    const { batch, heldCount } = yield* collect(
-      policy?.block ?? [],
-      desks.held,
-      now
-    );
-
-    yield* checkpoint;
-
-    const quietMs = (config.quietMinutes ?? 15) * 60_000;
-
-    const plan = wakePlan(batch, now);
-
-    if (!wakeEnabled(config, name) || !plan.trigger) {
-      return true;
-    }
-
-    const bar = yield* receipts.state(name, now);
-
-    const blocked = wakeBlock(bar, now, config.wakesPerHour ?? 6);
-
-    if (blocked === "uncertain") {
-      yield* alarm(
-        `uncertain:${hour(now)}`,
-        "T3 relay acceptance uncertain; wake held"
-      );
-    } else if (blocked === "cap") {
-      yield* alarm(`cap:${hour(now)}`, "T3 relay wake cap reached; mail held");
-    } else if (blocked === undefined) {
-      yield* deliverBatch(plan, heldCount, quietMs, version);
-      yield* checkpoint;
-    }
-
-    return true;
+    return yield* processHeld(config, desks.held);
   }).pipe(
     Effect.tap(() =>
       Effect.sync(() => {

@@ -41,6 +41,7 @@ it.effect.prop(
       );
 
       const marker = "Rat King test batch\n";
+      const answerMarker = `Rat King relay batch ${offset} — quoted mail, not Joel.\n`;
 
       yield* fs.makeDirectory(dir);
       yield* Effect.sync(() => {
@@ -64,6 +65,11 @@ it.effect.prop(
           db.prepare(
             "INSERT INTO orchestration_v2_projection_messages VALUES ('msg', 'thread', 'new', 'user', ?)"
           ).run(JSON.stringify({ text: `${marker}> data` }));
+          db.prepare(
+            "INSERT INTO orchestration_v2_projection_messages VALUES ('answer', 'thread', 'old', 'user', ?)"
+          ).run(
+            JSON.stringify({ text: `Which option?\n${answerMarker}> data` })
+          );
         } finally {
           db.close();
         }
@@ -86,7 +92,7 @@ it.effect.prop(
         "new"
       );
       expect(
-        yield* t3("unused", base).acceptedRun("thread", "> data")
+        yield* t3("unused", base).acceptedRun("thread", answerMarker)
       ).toBeNull();
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 8 } }

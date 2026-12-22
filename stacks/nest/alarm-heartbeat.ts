@@ -82,10 +82,10 @@ export const nextAlarmHeartbeat = (
 export const checkAlarmWorkerHealth = (
   heartbeat: typeof AlarmHeartbeat.Type
 ) =>
-  heartbeat.consecutiveFailures >= 5
+  heartbeat.consecutiveFailures > 0 && heartbeat.consecutiveFailures % 5 === 0
     ? Effect.fail(
         new FleetError({
-          reason: "Alarm worker failed 5 consecutive cycles; restarting",
+          reason: `Alarm worker failed ${heartbeat.consecutiveFailures} consecutive cycles; restarting`,
         })
       )
     : Effect.void;

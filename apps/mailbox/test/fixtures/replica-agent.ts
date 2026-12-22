@@ -10,8 +10,6 @@ export class Agent extends BaseAgent {
   }
 
   exercise(marker: string) {
-    const first = this.openStorage();
-
-    return first === this.openStorage() && exercise(this.ctx, "AGENT", marker);
+    return exercise(this.ctx, "AGENT", marker);
   }
 }

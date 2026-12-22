@@ -174,13 +174,28 @@ export const nestStack = (
       const vars = mailboxOnly
         ? { DID_DOCUMENTS: documents, SERVICE_DID: serviceDid }
         : hostedVars({
+            dailyRequests: yield* Config.String(
+              "RAT_KING_AGENT_DAILY_REQUESTS"
+            ).pipe(Config.withDefault("")),
             documents,
             gatewayModel: model,
             gatewayUrl,
             hostedDid,
             model: mode,
+            noticeDesk: yield* Config.String("RAT_KING_AGENT_NOTICE_DESK").pipe(
+              Config.withDefault("")
+            ),
             serviceDid,
             sidecar,
+            threadAnswers: yield* Config.String(
+              "RAT_KING_AGENT_THREAD_ANSWERS"
+            ).pipe(Config.withDefault("3")),
+            threadWindowMs: yield* Config.String(
+              "RAT_KING_AGENT_THREAD_WINDOW_MS"
+            ).pipe(Config.withDefault("600000")),
+            wakeSince: yield* Config.String("RAT_KING_AGENT_WAKE_SINCE").pipe(
+              Config.withDefault("")
+            ),
           });
 
       const operators = yield* Config.schema(

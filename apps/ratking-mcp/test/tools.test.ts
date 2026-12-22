@@ -4,13 +4,20 @@ import { Directory } from "@rat-king/ratking-client/directory";
 import { Arbitrary, Effect, FileSystem, Layer, Schema } from "effect";
 import { expect } from "vitest";
 
+import {
+  ownIdentity,
+  PayloadJson,
+  prepare,
+} from "../../../packages/mailbox-client/src/index.ts";
 import { harness } from "../../../packages/pi-ratking/test/harness.ts";
 import {
+  ENDPOINT,
   fakeMailbox,
   LEASE_ID,
   mail,
   people,
   seeded,
+  SERVICE,
   socketLayer,
 } from "../../ratking-cli/test/fixture.ts";
 import { stdio } from "./stdio.ts";
@@ -24,6 +31,88 @@ const Refusal = Schema.Struct({
 const Payload = Schema.String.check(
   Schema.isMinLength(1),
   Schema.isMaxLength(50)
+);
+
+it.live("stdio advertises the complete mailbox tools/list contract", () =>
+  Effect.gen(function* discovery() {
+    const fs = yield* FileSystem.FileSystem;
+    const state = yield* fs.makeTempDirectoryScoped();
+
+    const fixture = yield* fs.readFileString(
+      `${import.meta.dirname}/fixtures/tools-list.json`
+    );
+
+    const listed = yield* stdio("tester").pipe(
+      Effect.flatMap((mcp) => mcp.request("tools/list", {})),
+      Effect.provide(
+        harness(state, fakeMailbox([]).http, [], { secrets: new Map() })
+      )
+    );
+
+    expect(listed.result).toStrictEqual(
+      yield* Schema.decodeEffect(Schema.fromJsonString(Schema.Json))(fixture)
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.live.prop(
+  "MCP ask and send seal the message for the recipient when encrypt is true",
+  [Payload],
+  ([body]) =>
+    Effect.gen(function* sealed() {
+      const state = yield* FileSystem.FileSystem.use((fs) =>
+        fs.makeTempDirectoryScoped()
+      );
+
+      const who = yield* people;
+      const fake = fakeMailbox([]);
+
+      yield* Effect.gen(function* deliver() {
+        yield* Directory.use((directory) =>
+          directory.record("peer", who.peerDocument)
+        );
+        const mcp = yield* stdio("tester");
+
+        for (const name of ["ask", "send"]) {
+          expect(
+            yield* mcp.call(name, {
+              encrypt: true,
+              message: body,
+              summary: name,
+              to: "peer",
+            })
+          ).toHaveProperty("delivered");
+        }
+
+        const peer = yield* prepare({
+          endpoint: ENDPOINT,
+          own: yield* ownIdentity(who.peer),
+          peers: [who.testerDocument],
+          serviceDid: SERVICE,
+        });
+
+        expect(fake.sends).toHaveLength(2);
+
+        for (const [index, envelope] of fake.sends.entries()) {
+          const opened = yield* peer.open(envelope);
+
+          expect(opened.encrypted).toBe(true);
+          expect(
+            yield* Schema.decodeEffect(PayloadJson)(opened.body)
+          ).toMatchObject({
+            body,
+            summary: ["ask", "send"][index],
+          });
+        }
+      }).pipe(
+        Effect.provide(
+          harness(state, fake.http, [], { secrets: seeded(who) }).pipe(
+            Layer.provideMerge(socketLayer)
+          )
+        )
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 3 }, timeout: 30_000 }
 );
 
 it.live.prop(

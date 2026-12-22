@@ -4,6 +4,10 @@ export const tables = {
   AGENT: [
     "agent_loop",
     "agent_loop_meta",
+    "agent_usage",
+    "agent_threads",
+    "agent_notices",
+    "agent_episodes",
     "durable_metadata",
     "record_ids",
     "conversations",

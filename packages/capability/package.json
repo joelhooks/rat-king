@@ -9,6 +9,7 @@
       "types": "./src/actor-watch.ts",
       "import": "./src/actor-watch.ts"
     },
+    "./json-tool": "./src/json-tool.ts",
     "./read-only": "./src/read-only.ts"
   },
   "dependencies": {

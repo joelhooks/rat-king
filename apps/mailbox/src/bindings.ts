@@ -35,6 +35,11 @@ export interface Bindings {
   };
   readonly AGENT_IDENTITIES_CREDENTIAL?: HostedBindings["AGENT_IDENTITIES_CREDENTIAL"];
   readonly AGENT_MODEL?: HostedBindings["AGENT_MODEL"];
+  readonly AGENT_WAKE_SINCE?: string;
+  readonly AGENT_DAILY_REQUESTS?: string;
+  readonly AGENT_NOTICE_DESK?: string;
+  readonly AGENT_THREAD_ANSWERS?: string;
+  readonly AGENT_THREAD_WINDOW_MS?: string;
   readonly MODEL_GATEWAY_BASE_URL?: string;
   readonly MODEL_GATEWAY_CREDENTIAL?: string;
   readonly MODEL_GATEWAY_MODEL?: string;
@@ -67,6 +72,11 @@ export const hostedBindings = {
 export interface HostedBuild {
   readonly documents: string;
   readonly hostedDid: string;
+  readonly wakeSince?: string;
+  readonly dailyRequests?: string;
+  readonly noticeDesk?: string;
+  readonly threadAnswers?: string;
+  readonly threadWindowMs?: string;
   readonly serviceDid: string;
   readonly model: "faux" | "gateway";
   readonly gatewayUrl: string;
@@ -85,6 +95,16 @@ export const hostedVars = (input: HostedBuild) => {
     HOSTED_AGENTS: JSON.stringify([input.hostedDid]),
     SERVICE_DID: input.serviceDid,
   };
+
+  if (input.wakeSince !== undefined) {
+    Object.assign(vars, {
+      AGENT_DAILY_REQUESTS: input.dailyRequests ?? "",
+      AGENT_NOTICE_DESK: input.noticeDesk ?? "",
+      AGENT_THREAD_ANSWERS: input.threadAnswers ?? "3",
+      AGENT_THREAD_WINDOW_MS: input.threadWindowMs ?? "600000",
+      AGENT_WAKE_SINCE: input.wakeSince,
+    });
+  }
 
   if (input.model === "gateway") {
     Object.assign(vars, {

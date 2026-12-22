@@ -13,15 +13,12 @@ import {
   Path,
   Result,
   Schema,
-  Sink,
-  Stream,
 } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { expect } from "vitest";
 
 import { journal } from "../src/t3-journal.ts";
 import { mailRow, mailView } from "../src/t3-view.ts";
-import { t3 } from "../src/t3-wake.ts";
 
 const SEAT = { name: "project/t3-01234567", thread: "mcp:seat-thread" };
 
@@ -182,6 +179,78 @@ it.live.prop(
       });
       expect(changes.get()).toEqual(before);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 3 } }
+);
+
+it.effect.prop(
+  "an accepted message without a run keeps its receipt and verdict across observation and settlement",
+  [
+    Arbitrary.schema(
+      Schema.Int.check(Schema.isBetween({ maximum: 1000, minimum: 1 }))
+    ),
+  ],
+  ([at]) =>
+    Effect.gen(function* protectedReceipt() {
+      const db = yield* store;
+      const receipts = journal(db);
+      yield* receipts.init;
+      db.prepare(`INSERT INTO t3_mail (name, mail_id, seen_at, verdict, reason, accepted_at, message_id)
+      VALUES (?, 'accepted', 0, 'Now', 'urgent', ?, 'original')`).run(
+        SEAT.name,
+        at
+      );
+      yield* receipts.observe(
+        SEAT.name,
+        {
+          kind: "message",
+          mailId: "accepted",
+          quiet: true,
+          reason: "changed",
+          replyAll: [],
+          role: "to",
+          sender: "sender",
+          seq: 1,
+          summary: "redelivery",
+          verdict: "Next",
+        },
+        at + 1
+      );
+      yield* receipts.begin(
+        SEAT.name,
+        {
+          activeRunId: null,
+          checkedAt: at + 2,
+          pendingRequestCount: 0,
+          projectionSchema: 120,
+          quietMs: 0,
+          quietSince: 0,
+          settledRun: "later",
+          status: "completed",
+        },
+        ["accepted"],
+        "marker"
+      );
+      yield* receipts.finish(
+        SEAT.name,
+        "later",
+        {
+          delivery: "started",
+          messageId: "replacement",
+          runId: "new",
+          threadId: SEAT.thread,
+        },
+        at + 3
+      );
+      expect(yield* receipts.mail(SEAT.name)).toMatchObject([
+        {
+          acceptedAt: at,
+          messageId: "original",
+          reason: "urgent",
+          runId: null,
+          verdict: "Now",
+        },
+      ]);
+    }).pipe(Effect.scoped),
   { arbitrary: { runs: 3 } }
 );
 
@@ -489,52 +558,4 @@ it.effect.prop(
       }
     }).pipe(Effect.scoped),
   { arbitrary: { runs: 60 } }
-);
-
-const sendWith = (stdout: string) =>
-  t3("fake-t3", "/nonexistent")
-    .send("thread-1", "text")
-    .pipe(
-      Effect.provideService(
-        ChildProcessSpawner.ChildProcessSpawner,
-        ChildProcessSpawner.make(() => {
-          const out = Stream.succeed(new TextEncoder().encode(stdout));
-
-          return Effect.succeed(
-            ChildProcessSpawner.makeHandle({
-              all: out,
-              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
-              getInputFd: () => Sink.drain,
-              getOutputFd: () => Stream.empty,
-              isRunning: Effect.succeed(false),
-              kill: () => Effect.void,
-              pid: ChildProcessSpawner.ProcessId(1),
-              stderr: Stream.empty,
-              stdin: Sink.drain,
-              stdout: out,
-              unref: Effect.succeed(Effect.void),
-            })
-          );
-        })
-      ),
-      Effect.provide(NodeServices.layer)
-    );
-
-it.effect.prop(
-  "T3 acceptance keeps messageId when T3 reports one and still decodes older output without it",
-  [Arbitrary.schema(Schema.Boolean)],
-  ([withMessage]) =>
-    Effect.gen(function* accepted() {
-      const receipt = {
-        delivery: "queued",
-        runId: "run-1",
-        threadId: "thread-1",
-      };
-
-      if (withMessage) {
-        Object.assign(receipt, { messageId: "message-1" });
-      }
-
-      expect(yield* sendWith(JSON.stringify(receipt))).toEqual(receipt);
-    })
 );

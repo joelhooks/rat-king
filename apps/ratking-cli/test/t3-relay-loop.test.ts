@@ -25,8 +25,12 @@ import {
   Logger,
   Option,
   Path,
+  Result,
   Schema,
+  Sink,
+  Stream,
 } from "effect";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
@@ -34,7 +38,7 @@ import { identity } from "../../../packages/mailbox-client/test/identity.ts";
 import { harness } from "../../../packages/pi-ratking/test/harness.ts";
 import { journal } from "../src/t3-journal.ts";
 import { configuration, discover, relaySeat } from "../src/t3-relay.ts";
-import { RelayFault } from "../src/t3-wake.ts";
+import { RelayFault, t3 } from "../src/t3-wake.ts";
 import { fakeMailbox, people } from "./fixture.ts";
 
 const record = Schema.decodeUnknownSync(Enrollment)({
@@ -71,13 +75,15 @@ const mail = (
     readonly replyTo?: string;
     readonly thread?: string;
     readonly probe?: boolean;
+    readonly cc?: boolean;
   }
 ): Peeked => {
   const item: Peeked = {
     encrypted: false,
     received: {
       body: refs.probe === true ? `${T3_PROBE_MARKER}mail-${id}` : `body-${id}`,
-      cc: false,
+      cc: refs.cc ?? false,
+      copy: refs.cc ?? false,
       did: `did:example:${from}`,
       from,
       id: `mail-${id}`,
@@ -123,10 +129,13 @@ interface Model {
 const launchNever = () => Effect.never;
 
 interface State {
+  check?: ReturnType<typeof t3>["check"];
+  send?: ReturnType<typeof t3>["send"];
   failAck: boolean;
   gone: boolean;
   quietSince: number;
   allowlist?: readonly string[];
+  urgentSenders?: readonly string[];
   ready: boolean;
   noticeDesk?: string;
   threadDesk?: string | undefined;
@@ -217,12 +226,30 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
       return yield* ready;
     });
 
+  let lostMarker = "";
+
   const loop = relaySeat({
     adapter: {
-      check: (_thread, quietMs) =>
+      acceptedRun: (target, marker) =>
+        Effect.sync(() =>
+          target === thread &&
+          marker === lostMarker &&
+          state.status === "proven"
+            ? "recovered"
+            : null
+        ),
+      check: (_thread, quietMs, gate) =>
         Effect.gen(function* check() {
+          if (state.check !== undefined) {
+            return yield* state.check(_thread, quietMs, gate);
+          }
+
           if (state.status === "fault") {
             return yield* thrown;
+          }
+
+          if (state.status === "running") {
+            return null;
           }
 
           const now = yield* Clock.currentTimeMillis;
@@ -245,21 +272,51 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
           const projected =
             state.status === "archived"
               ? { ...projection, archived_at: date }
-              : projection;
+              : { ...projection, run_id: state.settle };
 
           return Option.getOrUndefined(
             Option.liftPredicate(projected, () => state.status !== "missing")
           );
         }),
-      send: (_thread, text) =>
+      runningSince: () =>
+        Clock.currentTimeMillis.pipe(
+          Effect.map((now) =>
+            state.status === "running" ? now - 3 * 3_600_000 : null
+          )
+        ),
+      send: (_thread, text, proof) =>
         Effect.gen(function* send() {
           const now = yield* Clock.currentTimeMillis;
 
           actual.attempts += 1;
 
+          if (state.send !== undefined) {
+            return yield* state.send(_thread, text, proof);
+          }
+
           const ids = [...text.matchAll(/"id":"mail-(?<id>\d+)"/gu)].map(
             (match) => Number(match.groups?.id)
           );
+
+          if (state.status === "lost" || state.status === "lost-advanced") {
+            if (state.status === "lost-advanced") {
+              state.settle = "later";
+            }
+
+            lostMarker = text.slice(0, text.indexOf("\n") + 1);
+
+            return yield* new RelayFault({
+              reason: "T3 acceptance is unknown",
+            });
+          }
+
+          if (state.status === "answered") {
+            return {
+              delivery: "answered" as const,
+              requestId: "request-1",
+              threadId: thread,
+            };
+          }
 
           if (state.status === "backoff") {
             return null;
@@ -297,6 +354,7 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
         const policy = {
           block: ["other"],
           senders: ["other"],
+          urgentSenders: state.urgentSenders ?? [],
           wake: state.wake,
         };
 
@@ -405,6 +463,146 @@ it.effect.prop(
       expect(actual.acked).toEqual([1, 1, 2]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 8 } }
+);
+
+it.effect.prop(
+  "VIP mail skips quiet time, batches a burst across relay restart and never promotes ordinary or blocked mail",
+  [
+    Arbitrary.schema(
+      Schema.Int.check(Schema.isBetween({ maximum: 10, minimum: 2 }))
+    ),
+  ],
+  ([size]) =>
+    Effect.gen(function* vip() {
+      const { actual, add, loop, sentAt, state } = yield* modelRig();
+      state.ready = true;
+      state.wake = "on";
+      state.quietSince = 0;
+      state.urgentSenders = ["vip", "other"];
+      state.status = "idle";
+      const reader = yield* Effect.forkScoped(loop);
+      yield* TestClock.adjust(1);
+      yield* add(1);
+      yield* add(2, "other");
+      yield* add(3, "vip", "unknown");
+      yield* add(4, "vip");
+      yield* TestClock.adjust(1);
+      expect(sentAt).toEqual([1]);
+      yield* Fiber.interrupt(reader);
+      state.settle = "second";
+      yield* Effect.forkScoped(loop);
+      yield* TestClock.adjust(1);
+      const ids = Array.from({ length: size }, (_, i) => i + 5);
+      yield* Effect.forEach(ids, (id) => add(id, "vip"), { discard: true });
+      yield* TestClock.adjust(59_999 - 2);
+      expect(actual.sent).toEqual([[4]]);
+      yield* tick;
+      expect(actual.sent).toEqual([[4], ids]);
+      expect(actual.acked).toEqual([4, ...ids]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 4 } }
+);
+
+it.effect.each(["advanced", "unchanged", "legacy next attempt"])(
+  "%s thread waits for marker proof after lost receipt without repeating alarms or sending again",
+  (mode) =>
+    Effect.gen(function* recover() {
+      const { actual, add, loop, receipts, state } = yield* modelRig();
+      state.wake = "on";
+      state.ready = true;
+
+      if (mode === "legacy next attempt") {
+        state.settle = "next:mail-1";
+      }
+
+      state.status = mode === "unchanged" ? "lost" : "lost-advanced";
+      const reader = yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* add(1, "operator");
+      yield* tick;
+      expect(actual.attempts).toBe(1);
+
+      yield* TestClock.adjust("3 minutes");
+      const noticeCount = mode === "advanced" ? 1 : 2;
+      expect(actual.notices).toHaveLength(noticeCount);
+      expect(
+        actual.notices.filter((notice) =>
+          notice.includes("urgent mail still held beyond deadline")
+        )
+      ).toHaveLength(1);
+      yield* Fiber.interrupt(reader);
+      yield* TestClock.adjust("2 hours");
+      yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* add(1, "operator");
+      yield* tick;
+      expect(actual.notices).toHaveLength(noticeCount);
+      expect(actual.acked).toEqual([]);
+      expect(yield* receipts.seen(record.name, "mail-1")).toBeNull();
+      state.status = "proven";
+      yield* tick;
+      yield* tick;
+      expect(yield* receipts.uncertain(record.name)).toBeNull();
+      expect(yield* receipts.seen(record.name, "mail-1")).toBe("accepted");
+      expect(actual.acked).toEqual([1]);
+      expect(actual.attempts).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "a question answered by the CLI alarms once and stays unresolved without ack or retry after restart",
+  () =>
+    Effect.gen(function* answered() {
+      const { actual, add, loop, receipts, state } = yield* modelRig();
+      state.wake = "on";
+      state.ready = true;
+      state.status = "answered";
+      const reader = yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* add(1, "operator");
+      yield* tick;
+      expect(actual.notices).toHaveLength(1);
+      expect(actual.notices[0]).toContain("answered a pending question");
+      yield* Fiber.interrupt(reader);
+      yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* add(1, "operator");
+      yield* TestClock.adjust("3 minutes");
+      expect(actual.notices).toHaveLength(2);
+      expect(actual.notices[1]).toContain(
+        "urgent mail still held beyond deadline"
+      );
+      expect(actual.attempts).toBe(1);
+      expect(actual.acked).toEqual([]);
+      expect(yield* receipts.seen(record.name, "mail-1")).toBeNull();
+      expect(yield* receipts.uncertain(record.name)).toMatchObject({
+        answered: 1,
+      });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each(["vip", "sender"])(
+  "a held %s batch warns its owner once at the deadline",
+  (from) =>
+    Effect.gen(function* heldDeadline() {
+      const { actual, add, loop, state } = yield* modelRig();
+      state.wake = "on";
+      state.urgentSenders = ["vip"];
+      state.status = "running";
+      yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* add(1, from);
+      yield* TestClock.adjust((from === "vip" ? 120_000 : 1_020_000) - 1);
+      expect(actual.routed).toEqual([]);
+      yield* TestClock.adjust(1);
+      expect(actual.routed[0]?.desk).toBe(record.desk);
+      expect(actual.routed[0]?.summary).toContain(
+        "the turn has been running 3 h; long watchers should be durable watches"
+      );
+      yield* tick;
+      expect(actual.routed).toHaveLength(1);
+      expect(actual.acked).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
 it.effect(
@@ -700,12 +898,12 @@ it.effect.prop(
 
         state.settle = "operator-turn";
         yield* add(4, "operator");
-        yield* tick;
+        yield* TestClock.adjust("30 seconds");
         expect(actual.sent).toEqual([[3], [4]]);
 
         state.settle = "operator-turn-2";
         yield* add(5, "joel");
-        yield* tick;
+        yield* TestClock.adjust("60 seconds");
         expect(actual.sent).toEqual([[3], [4], [5]]);
 
         state.settle = "capped";
@@ -843,6 +1041,468 @@ it.effect.prop(
       expect(actual.routed).toHaveLength(2);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 8 } }
+);
+
+const bytes = (value: string) =>
+  Stream.succeed(new TextEncoder().encode(value));
+
+const sendFixture = (seed: (db: DatabaseSync) => void = () => {}) =>
+  Effect.gen(function* setup() {
+    const fs = yield* FileSystem.FileSystem;
+    const base = yield* fs.makeTempDirectoryScoped();
+    yield* fs.makeDirectory(`${base}/userdata`);
+    const db = new DatabaseSync(`${base}/userdata/statev2.sqlite`);
+
+    try {
+      db.exec(`
+          CREATE TABLE orchestration_v2_projection_threads (thread_id, archived_at, deleted_at, created_at, updated_at, payload_json);
+          CREATE TABLE orchestration_v2_projection_runs (thread_id, run_id, ordinal, status, completed_at, payload_json);
+          CREATE TABLE orchestration_v2_projection_runtime_requests (thread_id, status, kind);
+          CREATE TABLE orchestration_v2_projection_subagents (thread_id, run_id, status, completion_delivery_state, origin);
+          CREATE TABLE orchestration_v2_projection_provider_threads (thread_id, payload_json);
+          CREATE TABLE orchestration_v2_projection_turn_items (thread_id, type, status, payload_json);
+          CREATE TABLE orchestration_v2_projection_messages (thread_id, message_id, run_id, role, payload_json);
+          INSERT INTO orchestration_v2_projection_threads VALUES ('${thread}', NULL, NULL, '${date}', '${date}', '{}');
+          INSERT INTO orchestration_v2_projection_runs VALUES ('${thread}', 'settled', 1, 'completed', '${date}', '{}');
+        `);
+      seed(db);
+    } finally {
+      db.close();
+    }
+
+    return base;
+  });
+
+const fakeExit = (code: number, stdout: string, stderr = "") =>
+  ChildProcessSpawner.makeHandle({
+    all: Stream.empty,
+    exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(code)),
+    getInputFd: () => Sink.drain,
+    getOutputFd: () => Stream.empty,
+    isRunning: Effect.succeed(false),
+    kill: () => Effect.void,
+    pid: ChildProcessSpawner.ProcessId(1),
+    stderr: bytes(stderr),
+    stdin: Sink.drain,
+    stdout: bytes(stdout),
+    unref: Effect.succeed(Effect.void),
+  });
+
+const delegatedFixture = (db: DatabaseSync) => {
+  db.exec(`UPDATE orchestration_v2_projection_runs SET ordinal = 3, completed_at = '1969-12-31T23:00:00.000Z';
+    INSERT INTO orchestration_v2_projection_runs VALUES ('earlier', '${thread}', 1, 'completed', '1969-12-31T22:00:00.000Z', '{}');
+    INSERT INTO orchestration_v2_projection_subagents VALUES
+      ('${thread}', 'earlier', 'running', NULL, 'app_owned'),
+      ('${thread}', 'settled', 'running', NULL, 'app_owned');
+    INSERT INTO orchestration_v2_projection_turn_items VALUES
+      ('${thread}', 'subagent', 'running', '{}'),
+      ('${thread}', 'subagent', 'running', '{}');`);
+};
+
+const background = {
+  "awaited command": [{ awaited: true, kind: "command" }],
+  "delegated task plus awaited command": [
+    { kind: "subagent" },
+    { awaited: true, kind: "command" },
+  ],
+  "delegated task plus awaited monitor": [
+    { kind: "subagent" },
+    { awaited: true, kind: "monitor" },
+  ],
+  "delegated task plus dev server": [
+    { kind: "subagent" },
+    { kind: "command" },
+    { awaited: false, kind: "monitor" },
+  ],
+  "interrupted parent": [{ kind: "subagent" }],
+  "provider task": [{ kind: "background_task" }],
+} as const;
+
+type Background = keyof typeof background;
+
+const backgroundFixture = (work: Background) =>
+  sendFixture((db) => {
+    db.exec(
+      `UPDATE orchestration_v2_projection_runs SET completed_at = '1969-12-31T23:00:00.000Z'`
+    );
+
+    if (work === "interrupted parent") {
+      db.exec(
+        "UPDATE orchestration_v2_projection_runs SET status = 'interrupted'"
+      );
+    }
+
+    db.prepare(
+      "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?)"
+    ).run(thread, JSON.stringify({ pendingBackgroundTasks: background[work] }));
+  });
+
+const waitingShow = (
+  tasks: readonly {
+    readonly kind: string;
+    readonly awaited?: boolean;
+    readonly runId?: string;
+  }[]
+) =>
+  fakeExit(
+    0,
+    JSON.stringify({
+      thread: {
+        activeRunId: null,
+        archived: false,
+        latestRunId: "settled",
+        pendingBackgroundTasks: tasks,
+        pendingRequestCount: 0,
+        status: "waiting",
+        threadId: thread,
+      },
+    })
+  );
+
+it.effect.each([
+  "delegated task plus dev server",
+  "awaited command",
+  "provider task",
+  "interrupted parent",
+  "delegated task plus awaited monitor",
+  "delegated task plus awaited command",
+] as const)(
+  "%s preserves operator and urgent-sender delivery but restricts urgent replies",
+  (work) =>
+    Effect.gen(function* priorityPaths() {
+      const base = yield* backgroundFixture(work);
+      const adapter = t3("fake-t3", base);
+
+      for (const sender of ["operator", "vip", "peer"]) {
+        const { actual, add, loop, state } = yield* modelRig(record, (id) =>
+          Effect.succeed(id === "our-ask")
+        );
+
+        state.check = adapter.check;
+        state.send = adapter.send;
+        state.wake = "on";
+        state.urgentSenders = ["vip"];
+        const commands: string[][] = [];
+
+        const fake = ChildProcessSpawner.make((command) =>
+          Effect.sync(() => {
+            if (!ChildProcess.isStandardCommand(command)) {
+              throw new Error("Unexpected T3 command");
+            }
+
+            const args = command.args.map(String);
+            commands.push(args);
+
+            return args[1] === "show"
+              ? waitingShow(background[work])
+              : fakeExit(
+                  0,
+                  JSON.stringify({
+                    delivery: "started",
+                    runId: "new",
+                    threadId: thread,
+                  })
+                );
+          })
+        );
+
+        const reader = yield* Effect.forkScoped(
+          loop.pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, fake)
+          )
+        );
+
+        yield* tick;
+        yield* add(
+          1,
+          sender,
+          "verified",
+          sender === "peer" ? { replyTo: "our-ask" } : {}
+        );
+        yield* tick;
+        yield* Fiber.interrupt(reader);
+        const priority = sender !== "peer";
+
+        const delivered = priority || work === "delegated task plus dev server";
+
+        expect(commands.some((args) => args[1] === "show")).toBe(!priority);
+        expect(actual.attempts).toBe(delivered ? 1 : 0);
+        expect(actual.acked).toEqual(delivered ? [1] : []);
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
+  "waiting on delegated tasks",
+  "waiting on approval",
+  "waiting on a question",
+  "unknown wait",
+])(
+  "urgent ask reply while %s wakes only a completed parent with just delegated work",
+  (cause) =>
+    Effect.gen(function* parked() {
+      const base = yield* sendFixture((db) => {
+        delegatedFixture(db);
+
+        if (
+          cause === "waiting on approval" ||
+          cause === "waiting on a question"
+        ) {
+          db.prepare(
+            "INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, 'pending', 'command')"
+          ).run(thread);
+        }
+
+        if (cause === "waiting on a question") {
+          db.prepare(
+            "INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, 'pending', 'user_input')"
+          ).run(thread);
+        }
+      });
+
+      const { actual, add, loop, receipts, state } = yield* modelRig(
+        record,
+        (id) => Effect.succeed(id === "our-ask")
+      );
+
+      const adapter = t3("fake-t3", base);
+      state.check = adapter.check;
+      state.send = adapter.send;
+      state.wake = "on";
+      const sends: string[][] = [];
+
+      const fake = ChildProcessSpawner.make((command) =>
+        Effect.sync(() => {
+          if (!ChildProcess.isStandardCommand(command)) {
+            throw new Error("Unexpected T3 command");
+          }
+
+          if (command.args[1] === "show") {
+            return waitingShow([
+              { kind: "subagent", runId: "earlier" },
+              {
+                kind: cause === "unknown wait" ? "future" : "subagent",
+                runId: "settled",
+              },
+            ]);
+          }
+
+          sends.push(command.args.map(String));
+
+          return fakeExit(
+            0,
+            JSON.stringify({
+              delivery: "started",
+              messageId: "message:urgent",
+              runId: "new",
+              threadId: thread,
+            })
+          );
+        })
+      );
+
+      yield* Effect.forkScoped(
+        loop.pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, fake)
+        )
+      );
+      yield* tick;
+      yield* add(1);
+      yield* add(3, "peer", "verified", { cc: true });
+      yield* tick;
+      expect(sends).toEqual([]);
+      yield* add(2, "peer", "verified", { replyTo: "our-ask" });
+      yield* tick;
+      const sent = cause === "waiting on delegated tasks";
+      expect(sends).toEqual(
+        sent
+          ? [["thread", "send", "--base-dir", base, "--json", thread, "-"]]
+          : []
+      );
+      expect(actual.acked).toEqual(sent ? [2] : []);
+      expect(yield* receipts.uncertain(record.name)).toBeNull();
+
+      if (sent) {
+        const rows = yield* receipts.mail(record.name);
+        expect(rows.find((row) => row.mailId === "mail-2")).toMatchObject({
+          messageId: "message:urgent",
+          runId: "new",
+        });
+        expect(rows.find((row) => row.mailId === "mail-3")).toMatchObject({
+          acceptedAt: null,
+          verdict: "Next",
+        });
+      }
+
+      yield* TestClock.adjust("17 minutes");
+      expect(actual.notices.join("\n")).toContain(
+        `held beyond deadline: ${cause}`
+      );
+      expect(actual.acked).toEqual(sent ? [2] : []);
+      expect(sends).toHaveLength(sent ? 1 : 0);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each(["question", "stored"])(
+  "a late %s cannot settle an urgent wake during delegation",
+  (mode) =>
+    Effect.gen(function* lateChange() {
+      const base = yield* sendFixture(delegatedFixture);
+      const adapter = t3("fake-t3", base);
+
+      const fake = ChildProcessSpawner.make(() =>
+        Effect.succeed(waitingShow([{ kind: "subagent" }]))
+      );
+
+      const proof = yield* adapter
+        .check(thread, 0, {
+          hold: () => Effect.void,
+          prioritySender: false,
+          seat: record.name,
+          urgent: true,
+        })
+        .pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, fake)
+        );
+
+      expect(proof).not.toBeNull();
+
+      if (proof === null) {
+        return;
+      }
+
+      if (mode === "question") {
+        const db = new DatabaseSync(`${base}/userdata/statev2.sqlite`);
+
+        try {
+          db.prepare(
+            "INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, 'pending', 'user_input')"
+          ).run(thread);
+        } finally {
+          db.close();
+        }
+      }
+
+      const send = ChildProcessSpawner.make(() =>
+        Effect.succeed(
+          fakeExit(
+            0,
+            JSON.stringify({
+              delivery: "stored",
+              messageId: "context",
+              threadId: thread,
+              wake: "next",
+            })
+          )
+        )
+      );
+
+      const result = yield* adapter
+        .send(thread, "urgent", proof)
+        .pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, send),
+          Effect.result
+        );
+
+      if (mode === "question") {
+        expect(Result.getOrThrow(result)).toBeNull();
+      } else {
+        expect(Result.isFailure(result)).toBe(true);
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
+  "captured-swap",
+  "settings-prefix",
+  "unrelated",
+  "trailing-error",
+  "receipt-prefix",
+  "stdout",
+  "wrong-base",
+  "wrong-exit",
+])("T3 send during %s retries only a definite discovery failure", (mode) =>
+  Effect.gen(function* swap() {
+    const base = yield* sendFixture();
+
+    const directory = mode === "wrong-base" ? `${base}/other` : base;
+
+    const captured = {
+      code: 1,
+      stderr: `No running T3 Code server uses ${directory}. Start T3 Code, then retry.\n`,
+      stdout: "",
+    };
+
+    const accepted = JSON.stringify({
+      delivery: "started",
+      runId: "new",
+      threadId: thread,
+    });
+
+    const stderr = new Map([
+      ["unrelated", "unrelated\n"],
+      [
+        "settings-prefix",
+        `{\n  organization: 'Example', lockedSettings: []\n}\n${captured.stderr}\n`,
+      ],
+      ["trailing-error", `${captured.stderr}other failure\n`],
+      ["receipt-prefix", `${accepted}\n${captured.stderr}`],
+    ]);
+
+    let ready = false;
+
+    const fake = ChildProcessSpawner.make(() =>
+      Effect.sync(() => {
+        const failure = mode === "wrong-exit" ? 17 : captured.code;
+        const output = mode === "stdout" ? accepted : captured.stdout;
+
+        return ready
+          ? fakeExit(0, accepted)
+          : fakeExit(failure, output, stderr.get(mode) ?? captured.stderr);
+      })
+    );
+
+    const { actual, add, loop, receipts, state } = yield* modelRig();
+    state.send = t3("fake-t3", base).send;
+    state.ready = true;
+    state.wake = "on";
+    const logs: string[] = [];
+    yield* Effect.forkScoped(
+      loop.pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, fake),
+        Effect.provide(
+          Logger.layer([
+            Logger.make(({ message }) => logs.push(String(message))),
+          ])
+        )
+      )
+    );
+    yield* tick;
+    yield* add(1);
+    yield* TestClock.adjust("90 seconds");
+    expect(actual.acked).toEqual([]);
+    const unresolved = yield* receipts.uncertain(record.name);
+
+    if (mode !== "captured-swap" && mode !== "settings-prefix") {
+      expect(unresolved).not.toBeNull();
+      expect(actual.attempts).toBe(1);
+      expect(actual.notices.join("\n")).toContain("acceptance uncertain");
+
+      return;
+    }
+
+    expect(unresolved).toBeNull();
+    expect(actual.attempts).toBe(3);
+    expect(actual.notices).toEqual([]);
+    expect(
+      logs.filter((line) => line.includes("No running T3 Code server"))
+    ).toHaveLength(1);
+    ready = true;
+    yield* TestClock.adjust("45 seconds");
+    expect(actual.attempts).toBe(4);
+    expect(actual.acked).toEqual([1]);
+    expect(yield* receipts.seen(record.name, "mail-1")).toBe("accepted");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
 it.effect.prop(

@@ -18,6 +18,7 @@ import {
   UnsubscribeRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { Whoami } from "@rat-king/ratking-client/operations";
 import { Cause, Effect, Exit, Option, Schema } from "effect";
 import type { McpSchema, McpTest } from "effect/ai";
 
@@ -29,7 +30,7 @@ import { bridgeTransport } from "./transport.ts";
 
 export const INBOX_URI = "ratking://inbox";
 
-const PROBE_TOOLS = new Set(["whoami"]);
+const PROBE_TOOLS = new Set<string>([Whoami.name]);
 
 export const SERVER_INFO = {
   name: "ratking-mcp",

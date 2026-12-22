@@ -53,15 +53,30 @@ export const mailboxStack = (target: "preview" | "standby" | "rehearsal") =>
           documents,
           vars: hostedVars({
             bundleDocuments: true,
+            dailyRequests: yield* Config.String(
+              "RAT_KING_AGENT_DAILY_REQUESTS"
+            ).pipe(Config.withDefault("")),
             documents,
             gatewayModel: "",
             gatewayUrl: "",
             hostedDid,
             model: "faux",
+            noticeDesk: yield* Config.String("RAT_KING_AGENT_NOTICE_DESK").pipe(
+              Config.withDefault("")
+            ),
             serviceDid:
               replica?.inputs.service.did ??
               (yield* Config.String("RAT_KING_SERVICE_DID")),
             sidecar: false,
+            threadAnswers: yield* Config.String(
+              "RAT_KING_AGENT_THREAD_ANSWERS"
+            ).pipe(Config.withDefault("3")),
+            threadWindowMs: yield* Config.String(
+              "RAT_KING_AGENT_THREAD_WINDOW_MS"
+            ).pipe(Config.withDefault("600000")),
+            wakeSince: yield* Config.String("RAT_KING_AGENT_WAKE_SINCE").pipe(
+              Config.withDefault("")
+            ),
           }),
           version: yield* Config.String("RAT_KING_VERSION"),
         }

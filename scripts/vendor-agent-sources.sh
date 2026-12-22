@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export GIT_TERMINAL_PROMPT=0
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 REFRESH=false
 case "${1:-}" in
@@ -13,47 +14,49 @@ pin() {
 }
 clone_source() {
   local owner="$1" repo="$2" ref="$3" dest="${ROOT}/.agent_sources/github.com/$1/$2"
+  local status wanted commit
   if [[ -d "$dest/.git" ]]; then
-    if [[ -n "$(git -C "$dest" status --porcelain)" ]]; then
-      echo "Refusing to replace modified mirror: $owner/$repo" >&2
-      exit 1
+    status="$(git -C "$dest" status --porcelain)" || { echo 'cannot inspect mirror'; return 1; }
+    if [[ -n "$status" ]]; then
+      echo 'refusing to replace modified mirror'
+      return 1
     fi
     if [[ "$REFRESH" != true ]]; then
-      local wanted
-      wanted="$(git -C "$dest" rev-parse "${ref}^{commit}" 2>/dev/null || true)"
-      if [[ -z "$wanted" || "$wanted" != "$(git -C "$dest" rev-parse HEAD)" ]]; then
-        echo "Mirror ref mismatch: $owner/$repo; pass --refresh" >&2
-        exit 1
+      wanted="$(git -C "$dest" rev-parse "refs/tags/${ref}^{commit}")" || { echo 'missing tag; pass --refresh'; return 1; }
+      commit="$(git -C "$dest" rev-parse HEAD)" || { echo 'cannot read HEAD'; return 1; }
+      if [[ "$wanted" != "$commit" ]]; then
+        echo 'mirror ref mismatch; pass --refresh'
+        return 1
       fi
-      return
+      return 0
     fi
-    if [[ "$ref" == cf20298 ]]; then
-      git -C "$dest" fetch origin
-    else
-      git -C "$dest" fetch --depth 1 origin "refs/tags/${ref}:refs/tags/${ref}"
-    fi
+    git -C "$dest" fetch --quiet --depth 1 origin "refs/tags/${ref}:refs/tags/${ref}" || { echo 'fetch failed'; return 1; }
   elif [[ -e "$dest" ]]; then
-    echo 'Refusing to overwrite a non-mirror directory' >&2
-    exit 1
+    echo 'refusing to overwrite a non-mirror directory'
+    return 1
   else
-    mkdir -p "$(dirname "$dest")"
-    if [[ "$ref" == cf20298 ]]; then
-      git clone --filter=blob:none --no-checkout "https://github.com/${owner}/${repo}.git" "$dest"
-    else
-      git clone --depth 1 --branch "$ref" "https://github.com/${owner}/${repo}.git" "$dest"
-    fi
+    mkdir -p "$(dirname "$dest")" || return 1
+    git clone --quiet --depth 1 --branch "$ref" "https://github.com/${owner}/${repo}.git" "$dest" || { echo 'clone failed'; return 1; }
   fi
-  git -C "$dest" checkout --detach "$ref"
-  local commit
-  commit="$(git -C "$dest" rev-parse HEAD)"
-  printf '\n.agent-source.json\n' >> "$dest/.git/info/exclude"
-  printf '{"type":"github-repo-source","owner":"%s","repo":"%s","remote":"https://github.com/%s/%s.git","ref":"%s","commit":"%s","addedAt":"%s","note":"Pinned reference-only source mirror."}\n' "$owner" "$repo" "$owner" "$repo" "$ref" "$commit" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$dest/.agent-source.json"
+  git -C "$dest" checkout --quiet --detach "refs/tags/$ref" || { echo 'checkout failed'; return 1; }
+  commit="$(git -C "$dest" rev-parse HEAD)" || return 1
+  if ! grep -qxF '.agent-source.json' "$dest/.git/info/exclude"; then
+    printf '\n.agent-source.json\n' >> "$dest/.git/info/exclude" || return 1
+  fi
+  printf '{"type":"github-repo-source","owner":"%s","repo":"%s","remote":"https://github.com/%s/%s.git","ref":"%s","commit":"%s","addedAt":"%s","note":"Pinned reference-only source mirror."}\n' "$owner" "$repo" "$owner" "$repo" "$ref" "$commit" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$dest/.agent-source.json" || return 1
   printf '%s @ %s (%s)\n' "$owner/$repo" "$ref" "$commit"
 }
-clone_source Effect-TS effect "effect@$(pin effect)"
-clone_source statelyai xstate "xstate@$(pin xstate)"
-clone_source alchemy-run alchemy "v$(pin alchemy)"
-clone_source denoland celld v0.6.1
-clone_source nicobailon pi-intercom v0.15.0
-clone_source taslabs-net homeflare-kit cf20298
-printf 'Pinned source mirrors ready. Reference only; never runtime dependencies.\n'
+mirror() {
+  local result
+  if result="$(clone_source "$@" 2>/dev/null)"; then
+    if [[ -n "$result" ]]; then printf '%s\n' "$result"; fi
+  else
+    printf 'Skipped %s/%s @ %s: %s\n' "$1" "$2" "$3" "${result:-cannot prepare mirror}" >&2
+  fi
+}
+mirror Effect-TS effect "effect@$(pin effect)"
+mirror statelyai xstate "xstate@$(pin xstate)"
+mirror alchemy-run alchemy "v$(pin alchemy)"
+mirror denoland celld v0.6.1
+mirror nicobailon pi-intercom v0.15.0
+printf 'Source mirror pass complete. Reference only; never runtime dependencies.\n'

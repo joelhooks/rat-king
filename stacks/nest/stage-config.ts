@@ -32,8 +32,13 @@ export const RuntimeConfig = Schema.Struct({
     Schema.Literals(["gpt-6-sol", "claude-opus-5-5"])
   ),
   RATS_NEST_INSTANCE: Text,
+  RAT_KING_AGENT_DAILY_REQUESTS: OptionalText,
   RAT_KING_AGENT_MODEL: Schema.Literals(["faux", "gateway"]),
+  RAT_KING_AGENT_NOTICE_DESK: OptionalText,
   RAT_KING_AGENT_SECRET_TEMPLATE: Text.check(Schema.isPattern(/\{agent\}/u)),
+  RAT_KING_AGENT_THREAD_ANSWERS: OptionalText,
+  RAT_KING_AGENT_THREAD_WINDOW_MS: OptionalText,
+  RAT_KING_AGENT_WAKE_SINCE: OptionalText,
   RAT_KING_BACKUP_ARCHIVE_ROOT: OptionalText,
   RAT_KING_BACKUP_ROOT: Text,
   RAT_KING_BUCKET: OptionalText,

@@ -29,6 +29,7 @@ import {
   alarmCycleReporter,
   alarmCycleStatus,
   alarmDeliveryRetry,
+  recordWorkFailure,
   runAlarmPass,
   runAlarmWork,
   sendSystemdWatchdog,
@@ -373,11 +374,11 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
 
       track("alarm-transport-and-maintenance");
 
-      yield* runAlarmWork(run.pipe(withAlarmMailTransport), (error) => {
-        status.outcome = alarmFailure(error);
-
-        return Console.error(`${status.outcome}; input values withheld`);
-      });
+      yield* runAlarmWork(run.pipe(withAlarmMailTransport), (error) =>
+        Console.error(
+          `${recordWorkFailure(status, error)}; input values withheld`
+        )
+      );
       track("heartbeat-write");
 
       heartbeat = nextAlarmHeartbeat(
