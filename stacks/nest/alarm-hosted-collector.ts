@@ -2,11 +2,16 @@ import { Effect, Schema } from "effect";
 import { FetchHttpClient } from "effect/http";
 
 import { isHostedDid } from "./alarm-config.ts";
+import type { HostedFact } from "./alarm-hosted.ts";
 import { HostedStatus } from "./alarm-hosted.ts";
 import { readHostedStatus } from "./maintenance-lookup.ts";
 import { notificationDids, notificationIdentity } from "./ship-notify.ts";
 import { FleetError } from "./stage-config.ts";
 import type { StageConfigValue } from "./stage-config.ts";
+
+interface HostedSample {
+  readonly hosted?: typeof HostedFact.Type;
+}
 
 const unavailable = () =>
   new FleetError({ reason: "Hosted status unavailable" });
@@ -49,7 +54,9 @@ const statusRead = Effect.fn("Alarm.hostedStatus")(
 export const hostedProbe = Effect.fn("Alarm.hostedProbe")(
   function* hostedProbe({ alarm, runtime }: StageConfigValue) {
     if (!alarm?.hostedTarget) {
-      return { sample: Effect.succeed({}) };
+      const empty: HostedSample = {};
+
+      return empty;
     }
 
     const { name, owner } = alarm.hostedTarget;
@@ -57,25 +64,29 @@ export const hostedProbe = Effect.fn("Alarm.hostedProbe")(
     const reader = runtime.RAT_KING_AGENT_STATUS_READER_DID;
     const secret = alarm.hostedReaderSecret;
 
+    const unknown = (reason: string) => ({
+      hosted: { name, reason, status: null },
+    });
+
     const entries = yield* notificationDids(alarm.notify.directory).pipe(
-      Effect.mapError(
-        () =>
-          new FleetError({
-            reason:
-              "Cannot verify alarm.hostedTarget: check the alarm directory",
-          })
-      )
+      Effect.timeout("5 seconds"),
+      Effect.catchCause(() => Effect.succeed(null))
     );
+
+    if (entries === null) {
+      return unknown(
+        "Cannot verify alarm.hostedTarget: check the alarm directory"
+      );
+    }
 
     if (
       name !== runtime.RAT_KING_REMOTE_AGENT ||
       !isHostedDid(did) ||
       entries.get(name) !== did
     ) {
-      return yield* new FleetError({
-        reason:
-          "alarm.hostedTarget.name must match RAT_KING_REMOTE_AGENT and resolve to RAT_KING_REMOTE_DID in the alarm directory",
-      });
+      return unknown(
+        "alarm.hostedTarget.name must match RAT_KING_REMOTE_AGENT and resolve to RAT_KING_REMOTE_DID in the alarm directory"
+      );
     }
 
     if (
@@ -85,18 +96,17 @@ export const hostedProbe = Effect.fn("Alarm.hostedProbe")(
       !isHostedDid(reader) ||
       reader === did ||
       runtime.RAT_KING_OPERATOR_DIDS.includes(reader) ||
+      runtime.RAT_KING_OBSERVER_DIDS.includes(reader) ||
       entries.get(runtime.RAT_KING_AGENT_NOTICE_DESK ?? "") === reader
     ) {
-      return yield* new FleetError({
-        reason:
-          "Set a separate hosted owner, alarm.hostedReaderSecret and dedicated non-operator, non-desk RAT_KING_AGENT_STATUS_READER_DID",
-      });
+      return unknown(
+        "Set a separate hosted owner, alarm.hostedReaderSecret and dedicated non-operator, non-observer, non-desk RAT_KING_AGENT_STATUS_READER_DID"
+      );
     }
 
-    return {
-      sample: statusRead(runtime, secret, did).pipe(
-        Effect.map((status) => ({ hosted: { name, status } }))
-      ),
-    };
+    const status = yield* statusRead(runtime, secret, did);
+    const hosted: typeof HostedFact.Type = { name, status };
+
+    return { hosted };
   }
 );

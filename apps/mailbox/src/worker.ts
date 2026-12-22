@@ -157,6 +157,11 @@ import {
 } from "./traffic-store.ts";
 import { lastTurnStart } from "./turn-starts.ts";
 
+const ordinaryCaller = (env: Bindings, issuer: string) =>
+  issuer === env.AGENT_STATUS_READER_DID
+    ? Effect.fail(failure("Forbidden", 403))
+    : Effect.void;
+
 const TurnStartKey = Schema.Struct({
   did: Schema.String,
   name: Schema.String,
@@ -292,6 +297,7 @@ export class Mailbox extends DurableObject<Bindings> {
           Effect.tapError((error) =>
             logSocketClaimsFailure(SubscribeTraffic.Method.nsid, error)
           ),
+          Effect.tap((claims) => ordinaryCaller(env, claims.iss)),
           Effect.tap((claims) =>
             storageOperation(() => {
               trafficPermission(
@@ -1288,7 +1294,8 @@ export class Mailbox extends DurableObject<Bindings> {
             ),
             Effect.tapError((error) =>
               logSocketClaimsFailure(Subscribe.Method.nsid, error)
-            )
+            ),
+            Effect.tap((caller) => ordinaryCaller(this.env, caller))
           );
 
           if (issuer !== attachment.recipientDid || issuer === trafficDid) {
@@ -2263,7 +2270,10 @@ const handleRequest = (
       authorization: request.headers.get("authorization"),
       now: yield* Clock.currentTimeMillis,
       nsid,
-    }).pipe(Effect.provide(Layer.merge(documents, replayLayer(env))));
+    }).pipe(
+      Effect.provide(Layer.merge(documents, replayLayer(env))),
+      Effect.tap((caller) => ordinaryCaller(env, caller))
+    );
 
     if (evidenceAdmin) {
       return yield* peerLookupAdmin(

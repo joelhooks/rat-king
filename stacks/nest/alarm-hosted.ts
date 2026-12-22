@@ -31,12 +31,17 @@ export const HostedStatus = Schema.Struct({
 
 export const HostedFact = Schema.Struct({
   name: HostedTarget.fields.name,
+  reason: Schema.optionalKey(Schema.String),
   status: Schema.NullOr(HostedStatus),
 });
 
 export const HostedCursor = Schema.Struct({
   ...HostedTarget.fields,
+  awaitingCount: Schema.optionalKey(Schema.Boolean),
   episodes: Count,
+  goodReads: Schema.optionalKey(Count),
+  lastSummaryAt: Schema.optionalKey(Count),
+  reported: Schema.optionalKey(Count),
 });
 
 export const hostedKey = (name: string): AlarmKeyValue =>
@@ -55,7 +60,7 @@ export const hostedReadings = (fact: typeof HostedFact.Type | undefined) => {
 
   if (fact.status === null) {
     readings[key] = {
-      evidence: "Hosted status unavailable",
+      evidence: fact.reason ?? "Hosted status unavailable",
       status: "unknown",
     };
 
@@ -99,40 +104,99 @@ export const resetHosted = (
     : journal;
 };
 
+const recoverySamples = 5;
+
+const nextCursor = (
+  prior: typeof HostedCursor.Type | undefined,
+  target: typeof HostedTarget.Type,
+  row: (typeof HostedStatus.Type)["unsettled"],
+  firing: boolean
+): typeof HostedCursor.Type => {
+  const { episodes, overdue } = row;
+  const reset = !prior || episodes < prior.episodes;
+  const before = reset ? episodes : prior.episodes;
+  const previous = reset ? episodes : (prior.reported ?? before);
+  const newWarning = overdue && !firing;
+  const late = prior?.awaitingCount === true && !reset;
+
+  const covered =
+    (newWarning || late) && episodes === before + 1 && previous === before;
+
+  return {
+    ...prior,
+    ...target,
+    awaitingCount:
+      overdue &&
+      episodes === before &&
+      (late || (newWarning && (!reset || episodes === 0))),
+    episodes,
+    goodReads: overdue
+      ? 0
+      : Math.min(recoverySamples, (prior?.goodReads ?? 0) + 1),
+    reported: covered ? episodes : previous,
+  };
+};
+
+export const deferHostedClear = (
+  journal: AlarmJournalValue,
+  key: AlarmKeyValue,
+  reading: AlarmReadingValue
+) =>
+  reading.status === "ok" &&
+  journal.alarms[key]?.value === "firing" &&
+  (journal.hosted?.goodReads ?? 0) < recoverySamples;
+
 export const trackHosted = (
   current: AlarmJournalValue,
-  target: AlarmSettingsValue["hostedTarget"],
+  settings: AlarmSettingsValue,
   fact: typeof HostedFact.Type | undefined,
   now: number
 ): AlarmJournalValue => {
+  const target = settings.hostedTarget;
+  const prior = current.hosted;
+
   if (!target || fact?.name !== target.name || !fact.status) {
-    return current;
+    return prior ? { ...current, hosted: { ...prior, goodReads: 0 } } : current;
   }
 
-  const { episodes, overdue } = fact.status.unsettled;
-  const previous = current.hosted?.episodes ?? episodes;
   const key = hostedKey(target.name);
-  const delta = episodes - previous;
+  const row = fact.status.unsettled;
 
-  const missed =
-    delta - (overdue && current.alarms[key]?.value !== "firing" ? 1 : 0);
+  const hosted = nextCursor(
+    prior,
+    target,
+    row,
+    current.alarms[key]?.value === "firing"
+  );
 
-  const next = { ...current, hosted: { ...target, episodes } };
+  const previous = hosted.reported ?? row.episodes;
 
-  if (missed <= 0) {
+  const notices = current.notices.filter(
+    (notice) => notice.key !== key || notice.kind !== "history"
+  );
+
+  const next = { ...current, hosted, notices };
+
+  if (
+    previous >= row.episodes ||
+    (hosted.lastSummaryAt !== undefined &&
+      now - hosted.lastSummaryAt <
+        (settings.renotifyMinutes ?? 120) * 60_000) ||
+    current.pending.some((item) => item.key === key && item.history === true)
+  ) {
     return next;
   }
 
   return {
     ...next,
     notices: [
-      ...next.notices,
+      ...notices,
       {
         incident: now,
         key,
         kind: "history",
         recipients: [target.owner],
-        text: `${key}: the overdue counter rose from ${previous} to ${episodes} between checks. Mail is ${overdue ? "still overdue" : "no longer overdue"}. SR 🐀`,
+        text: `${key}: the overdue counter rose from ${previous} to ${row.episodes} between checks. Mail is ${row.overdue ? "still overdue" : "no longer overdue"}. SR 🐀`,
       },
     ],
   };

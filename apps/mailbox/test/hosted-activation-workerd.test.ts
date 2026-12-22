@@ -138,6 +138,7 @@ it.effect(
             DID_DOCUMENTS: JSON.stringify(documents),
             HOSTED_AGENTS: JSON.stringify(hosts),
             ISSUER_DID_TEMPLATE: "did:web:{agent}.example.invalid",
+            OBSERVER_DIDS: JSON.stringify([reader.did]),
             OPERATOR_DIDS: JSON.stringify([operator.did]),
             OPERATOR_FIXTURE: JSON.stringify(operator),
             PHASE: phase,

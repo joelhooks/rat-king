@@ -24,6 +24,7 @@ import type {
 import {
   HostedCursor,
   hostedKey,
+  deferHostedClear,
   isHostedKey,
   resetHosted,
   trackHosted,
@@ -47,6 +48,7 @@ import type { FleetError } from "./stage-config.ts";
 
 export const Delivery = Schema.Struct({
   envelope: Defs.EncryptedEnvelope,
+  history: Schema.optionalKey(Schema.Boolean),
   key: AlarmKey,
   recipient: Schema.String,
   text: Schema.optionalKey(Schema.String),
@@ -407,16 +409,62 @@ const mailDispatchAllowed = (
   );
 };
 
+const settledDelivery = (
+  journal: AlarmJournalValue,
+  delivery: typeof Delivery.Type,
+  now: number
+): AlarmJournalValue => {
+  const next = {
+    ...journal,
+    pending: journal.pending.filter((item) => item !== delivery),
+  };
+
+  return delivery.history === true && journal.hosted
+    ? { ...next, hosted: { ...journal.hosted, lastSummaryAt: now } }
+    : next;
+};
+
+const queuePrepared = (
+  journal: AlarmJournalValue,
+  notice: typeof Notice.Type,
+  prepared: readonly (typeof Delivery.Type)[],
+  now: number
+): AlarmJournalValue => {
+  const history = notice.kind === "history";
+
+  const next = {
+    ...journal,
+    notices: journal.notices.filter((item) => item !== notice),
+    pending: [
+      ...journal.pending,
+      ...(history
+        ? prepared.map((item) => ({ ...item, history: true }))
+        : prepared),
+    ],
+  };
+
+  return history && journal.hosted
+    ? {
+        ...next,
+        hosted: {
+          ...journal.hosted,
+          lastSummaryAt: now,
+          reported: journal.hosted.episodes,
+        },
+      }
+    : next;
+};
+
 const sendPending = Effect.fn("Alarm.sendPending")(function* sendPending<R>(
   start: AlarmJournalValue,
   ports: AlarmPorts<R>,
+  now: number,
   allowed: (key: AlarmKeyValue) => boolean
 ) {
   let current = start;
   const blocked = new Set<string>();
   const rerouted = new Set<string>();
   const added: (typeof Delivery.Type)[] = [];
-  const settled = new Set<typeof Delivery.Type>();
 
   for (const delivery of current.pending) {
     if (blocked.has(delivery.recipient) || !allowed(delivery.key)) {
@@ -435,11 +483,7 @@ const sendPending = Effect.fn("Alarm.sendPending")(function* sendPending<R>(
       continue;
     }
 
-    settled.add(delivery);
-    current = {
-      ...start,
-      pending: start.pending.filter((item) => !settled.has(item)),
-    };
+    current = settledDelivery(current, delivery, now);
 
     if (
       result !== "sent" &&
@@ -713,7 +757,11 @@ export const alarmCycle = Effect.fn("Alarm.cycle")(function* alarmCycle<R>(
     }
 
     if (isHostedKey(key)) {
-      current = trackHosted(current, settings.hostedTarget, facts.hosted, now);
+      current = trackHosted(current, settings, facts.hosted, now);
+
+      if (deferHostedClear(current, key, reading)) {
+        continue;
+      }
     }
 
     const before = current.alarms[key] ?? emptyAlarm;
@@ -811,15 +859,11 @@ export const alarmCycle = Effect.fn("Alarm.cycle")(function* alarmCycle<R>(
       continue;
     }
 
-    current = {
-      ...current,
-      notices: current.notices.filter((item) => item !== notice),
-      pending: [...current.pending, ...prepared.value],
-    };
+    current = queuePrepared(current, notice, prepared.value, now);
     yield* ports.save(current);
   }
 
-  current = yield* sendPending(current, ports, (key) =>
+  current = yield* sendPending(current, ports, now, (key) =>
     mailDispatchAllowed(key, facts, now)
   );
 

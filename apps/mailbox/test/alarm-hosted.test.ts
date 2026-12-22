@@ -11,7 +11,7 @@ import {
   Queue,
   Schema,
 } from "effect";
-import { HttpClient, HttpClientResponse } from "effect/http";
+import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 import { TestClock } from "effect/testing";
 import { asyncModelRun } from "fast-check";
 import type { AsyncCommand } from "fast-check";
@@ -34,7 +34,7 @@ import {
   pageDue,
 } from "../../../stacks/nest/alarm.ts";
 import type { AlarmPorts } from "../../../stacks/nest/alarm.ts";
-import { StageConfig } from "../../../stacks/nest/stage-config.ts";
+import { FleetError, StageConfig } from "../../../stacks/nest/stage-config.ts";
 import { SecretStore } from "../cli/secrets.ts";
 import {
   authenticateClaims,
@@ -70,6 +70,21 @@ const sample = (
   },
 });
 
+const healthy: typeof AlarmFacts.Type = {
+  cacheBreaches: [],
+  deploy: null,
+  deployKnown: true,
+  digest: "ok",
+  doctor: true,
+  entered: null,
+  health: 200,
+  measurementFailed: false,
+  readers: null,
+  receipts: [],
+  receiptsKnown: true,
+  slots: { free: 100, max: 100 },
+};
+
 it.effect.prop(
   "the hosted alarm signs only its pinned status read; disabled, mismatched and unavailable sources do not claim recovery",
   [StageConfig, AlarmSettings, Schema.Boolean],
@@ -77,7 +92,13 @@ it.effect.prop(
     Effect.gen(function* collect() {
       const reader = yield* identity("did:web:reader.invalid");
       const peer = yield* identity(did);
-      const entries = { [name]: { did, document: yield* document(peer) } };
+
+      const entries = {
+        [name]: { did, document: yield* document(peer) },
+        desk: { did: reader.did, document: yield* document(reader) },
+      };
+
+      let directory = JSON.stringify(entries);
       const { hostedTarget: _target, ...other } = alarm;
 
       const config = {
@@ -90,9 +111,10 @@ it.effect.prop(
         },
         runtime: {
           ...stage.runtime,
-          RAT_KING_AGENT_NOTICE_DESK: "desk",
+          RAT_KING_AGENT_NOTICE_DESK: "other",
           RAT_KING_AGENT_STATUS_READER_DID: reader.did,
           RAT_KING_ENDPOINT: "https://mailbox.invalid",
+          RAT_KING_OBSERVER_DIDS: [],
           RAT_KING_OPERATOR_DIDS: [],
           RAT_KING_REMOTE_AGENT: name,
           RAT_KING_REMOTE_DID: did,
@@ -110,7 +132,7 @@ it.effect.prop(
       const leases: string[] = [];
       const started = yield* Deferred.make<null>();
       let signer = reader;
-      let answer: Response | null = null;
+      let answer: Response | null = Response.json(sample(1, false, busy));
 
       const http = HttpClient.make((request) =>
         Effect.gen(function* handle() {
@@ -136,47 +158,77 @@ it.effect.prop(
       );
 
       yield* Effect.gen(function* probe() {
-        const off = yield* hostedProbe({ ...config, alarm: other });
-        expect(yield* off.sample).toEqual({});
+        expect(yield* hostedProbe({ ...config, alarm: other })).toEqual({});
+        const poll = hostedProbe(config);
 
         for (const override of [
           { RAT_KING_REMOTE_AGENT: "different" },
           { RAT_KING_REMOTE_DID: reader.did },
+          { RAT_KING_OPERATOR_DIDS: [reader.did] },
+          { RAT_KING_OBSERVER_DIDS: [reader.did] },
+          { RAT_KING_AGENT_NOTICE_DESK: "desk" },
         ]) {
           const refusal = yield* hostedProbe({
             ...config,
             runtime: { ...config.runtime, ...override },
-          }).pipe(Effect.flip);
+          });
 
-          expect(refusal.reason).toContain("RAT_KING_REMOTE_DID");
+          expect(hostedReadings(refusal.hosted)[key]?.status).toBe("unknown");
+          expect(refusal.hosted?.reason).toContain("RAT_KING_");
         }
 
-        const broad = yield* hostedProbe({
-          ...config,
-          runtime: { ...config.runtime, RAT_KING_OPERATOR_DIDS: [reader.did] },
-        }).pipe(Effect.flip);
+        for (const override of [
+          { hostedTarget: { name, owner: name } },
+          { hostedReaderSecret: config.alarm.notify.secret },
+        ]) {
+          const refusal = yield* hostedProbe({
+            ...config,
+            alarm: { ...config.alarm, ...override },
+          });
 
-        expect(broad.reason).toContain("non-operator");
+          expect(hostedReadings(refusal.hosted)[key]?.status).toBe("unknown");
+          expect(refusal.hosted?.reason).toContain("separate");
+        }
+
+        directory = "";
+        const missing = yield* poll;
+        expect(hostedReadings(missing.hosted)[key]?.status).toBe("unknown");
+        expect(missing.hosted?.reason).toContain("directory");
+
+        const otherAlarm = yield* alarmCycle(
+          emptyJournal,
+          { ...healthy, ...missing, slots: { free: 1, max: 100 } },
+          1,
+          config.alarm,
+          {
+            prepare: () => Effect.succeed([]),
+            save: () => Effect.void,
+            send: () => Effect.die("nothing prepared"),
+            unavailable: Effect.void,
+          }
+        );
+
+        expect(otherAlarm.alarms["filer.slots"]?.value).toBe("firing");
+        directory = JSON.stringify(entries);
         expect(leases).toEqual([]);
-        const { sample: poll } = yield* hostedProbe(config);
         signer = peer;
         const unknown = { hosted: { name, status: null } };
         expect(yield* poll).toEqual(unknown);
         expect(calls).toEqual([]);
         signer = reader;
-        const healthy = sample(7, false, busy);
+        const settled = sample(7, false, busy);
         answer = Response.json({
-          ...healthy,
+          ...settled,
           private: "not part of the observation",
         });
-        expect(yield* poll).toEqual({ hosted: { name, status: healthy } });
+        expect(yield* poll).toEqual({ hosted: { name, status: settled } });
 
         for (const failure of [
-          Response.json(healthy, { status: 403 }),
-          Response.json(healthy, { status: 503 }),
+          Response.json(settled, { status: 403 }),
+          Response.json(settled, { status: 503 }),
           Response.json({
-            ...healthy,
-            unsettled: { ...healthy.unsettled, ageMs: 1 },
+            ...settled,
+            unsettled: { ...settled.unsettled, ageMs: 1 },
           }),
           Response.json({}),
           new Response("not JSON"),
@@ -185,6 +237,19 @@ it.effect.prop(
           expect(yield* poll).toEqual(unknown);
         }
 
+        const redirects: (string | undefined)[] = [];
+
+        const redirect = yield* poll.pipe(
+          Effect.provide(FetchHttpClient.layer),
+          Effect.provideService(FetchHttpClient.Fetch, (_, init) => {
+            redirects.push(init?.redirect);
+
+            throw new TypeError("Redirect blocked");
+          })
+        );
+
+        expect(redirects).toEqual(["error"]);
+        expect(redirect).toEqual(unknown);
         answer = null;
         const stalled = yield* poll.pipe(Effect.forkChild);
         yield* Deferred.await(started);
@@ -201,7 +266,10 @@ it.effect.prop(
       }).pipe(
         Effect.provide(
           FileSystem.layerNoop({
-            readFileString: () => Effect.succeed(JSON.stringify(entries)),
+            readFileString: () =>
+              directory
+                ? Effect.succeed(directory)
+                : Effect.die("directory unavailable"),
           })
         ),
         Effect.provideService(HttpClient.HttpClient, http),
@@ -223,25 +291,149 @@ it.effect.prop(
   { arbitrary: { runs: 4 } }
 );
 
-const healthy: typeof AlarmFacts.Type = {
-  cacheBreaches: [],
-  deploy: null,
-  deployKnown: true,
-  digest: "ok",
-  doctor: true,
-  entered: null,
-  health: 200,
-  measurementFailed: false,
-  readers: null,
-  receipts: [],
-  receiptsKnown: true,
-  slots: { free: 100, max: 100 },
-};
+const testEnvelope = Schema.decodeUnknownEffect(Defs.EncryptedEnvelope)({
+  aad: {
+    messageId: "2222222222222",
+    recipientDid: "did:web:observer.invalid",
+    recipientKeyId: "did:web:observer.invalid#encryption",
+    senderDid: "did:web:operator.invalid",
+  },
+  ciphertext: { $bytes: "AQ==" },
+  enc: { $bytes: "AQ==" },
+  suite: { aeadId: 0, kdfId: 0, kemId: 0 },
+  version: 1,
+});
+
+it.effect.prop(
+  "eight hours of flapping, failed preparation or blocked delivery never build a summary backlog",
+  [AlarmSettings, Schema.Boolean],
+  ([base, busy]) =>
+    Effect.gen(function* flood() {
+      const settings = { ...base, hostedTarget, renotifyMinutes: 120 };
+      const envelope = yield* testEnvelope;
+      const unavailable = new FleetError({ reason: "offline" });
+
+      for (const mode of ["flap", "slow", "unprepared", "pending"]) {
+        const stalled = mode === "unprepared" || mode === "pending";
+        const slow = mode === "slow";
+        let journal = emptyJournal;
+        const summaries: number[] = [];
+        const texts: string[] = [];
+        let minute = 0;
+
+        const ports: AlarmPorts<never> = {
+          prepare: (alarmKey, [recipient], text) =>
+            mode === "unprepared" && minute < 300
+              ? Effect.fail(unavailable)
+              : Effect.succeed([
+                  { envelope, key: alarmKey, recipient: recipient ?? "", text },
+                ]),
+          save: () => Effect.void,
+          send: ({ recipient, text }) =>
+            mode === "pending" && minute < 300
+              ? Effect.fail(unavailable)
+              : Effect.sync(() => {
+                  expect(recipient).toBe(hostedTarget.owner);
+                  texts.push(text ?? "");
+
+                  if (text?.includes("counter") === true) {
+                    summaries.push(minute);
+                  }
+                }),
+          unavailable: Effect.void,
+        };
+
+        for (; minute < 480; minute += 1) {
+          const status = sample(
+            5 + (slow ? Math.floor(minute / 5) : minute),
+            !stalled && (slow ? minute % 5 === 0 : minute % 2 === 1),
+            busy
+          );
+
+          journal = yield* alarmCycle(
+            journal,
+            { ...healthy, hosted: { name, status } },
+            minute * 60_000,
+            settings,
+            ports
+          );
+
+          if (stalled) {
+            expect(
+              journal.notices.length + journal.pending.length
+            ).toBeLessThanOrEqual(1);
+          }
+        }
+
+        const first = slow ? 5 : 2;
+
+        expect(summaries).toEqual(
+          stalled ? [300, 420] : [first, first + 120, first + 240, first + 360]
+        );
+        expect(texts).toHaveLength(stalled ? 2 : 8);
+        expect(texts.join(" ")).not.toContain("cleared");
+
+        if (mode === "unprepared") {
+          expect(texts[0]).toContain("from 5 to 305");
+          expect(texts[1]).toContain("from 305 to 425");
+        }
+      }
+    }),
+  { arbitrary: { runs: 2 } }
+);
+
+it.effect.prop(
+  "a warning before the mailbox counter updates covers that rise, not the following one",
+  [AlarmSettings],
+  ([base]) =>
+    Effect.gen(function* late() {
+      const texts: string[] = [];
+
+      const ports: AlarmPorts<never> = {
+        prepare: (_alarmKey, _recipients, text) =>
+          Effect.sync(() => {
+            texts.push(text);
+
+            return [];
+          }),
+        save: () => Effect.void,
+        send: () => Effect.die("nothing prepared"),
+        unavailable: Effect.void,
+      };
+
+      let journal = emptyJournal;
+      let now = 0;
+
+      for (const status of [
+        sample(5, false, false),
+        sample(5, true, false),
+        sample(6, true, false),
+        sample(7, true, false),
+      ]) {
+        now += 60_000;
+        journal = yield* alarmCycle(
+          journal,
+          { ...healthy, hosted: { name, status } },
+          now,
+          { ...base, hostedTarget, renotifyMinutes: 120 },
+          ports
+        );
+      }
+
+      expect(texts).toEqual([
+        expect.stringContaining("warn:"),
+        expect.stringContaining("from 6 to 7"),
+      ]);
+    }),
+  { arbitrary: { runs: 3 } }
+);
 
 const Tick = Schema.Literals(["overdue", "unknown", "clear", "missed"]);
 
 interface Model {
   firing: boolean;
+  good: number;
+  summarized: boolean;
   episodes: number;
   now: number;
 }
@@ -282,6 +474,12 @@ it.effect.prop(
         "unknown",
         "overdue",
         "clear",
+        "unknown",
+        "clear",
+        "clear",
+        "clear",
+        "clear",
+        "clear",
         "missed",
         ...extra,
       ].map((tick) => ({
@@ -301,7 +499,11 @@ it.effect.prop(
 
                 if (tick === "missed") {
                   state.episodes += 2;
-                  expected.push("history");
+
+                  if (!state.summarized) {
+                    expected.push("history");
+                    state.summarized = true;
+                  }
                 }
 
                 if (tick === "overdue" && !state.firing) {
@@ -309,18 +511,22 @@ it.effect.prop(
                   expected.push("warn");
                 }
 
-                if (tick !== "unknown") {
-                  if (state.firing && tick !== "overdue") {
-                    expected.push("clear");
-                  }
+                state.good =
+                  tick === "clear" || tick === "missed" ? state.good + 1 : 0;
 
-                  state.firing = tick === "overdue";
+                if (state.firing && state.good === 5) {
+                  expected.push("clear");
+                  state.firing = false;
+                }
+
+                if (tick === "overdue") {
+                  state.firing = true;
                 }
 
                 const status =
                   tick === "unknown"
                     ? null
-                    : sample(state.episodes, state.firing, busy);
+                    : sample(state.episodes, tick === "overdue", busy);
 
                 const ports: AlarmPorts<never> = {
                   page: () => Effect.die("paged"),
@@ -385,7 +591,13 @@ it.effect.prop(
         asyncModelRun.bind(
           undefined,
           () => ({
-            model: { episodes: 5, firing: false, now: 100_000 },
+            model: {
+              episodes: 5,
+              firing: false,
+              good: 0,
+              now: 100_000,
+              summarized: false,
+            },
             real: { journal: emptyJournal },
           }),
           commands
@@ -400,20 +612,7 @@ it.effect.prop(
   [AlarmSettings],
   ([base]) =>
     Effect.gen(function* refused() {
-      const envelope = yield* Schema.decodeUnknownEffect(
-        Defs.EncryptedEnvelope
-      )({
-        aad: {
-          messageId: "2222222222222",
-          recipientDid: "did:web:observer.invalid",
-          recipientKeyId: "did:web:observer.invalid#encryption",
-          senderDid: "did:web:operator.invalid",
-        },
-        ciphertext: { $bytes: "AQ==" },
-        enc: { $bytes: "AQ==" },
-        suite: { aeadId: 0, kdfId: 0, kemId: 0 },
-        version: 1,
-      });
+      const envelope = yield* testEnvelope;
 
       const settings = { ...base, hostedTarget };
       const owners: string[] = [];
@@ -463,6 +662,17 @@ it.effect.prop(
           900_000
         )
       ).toBe(false);
+
+      const changed = yield* alarmCycle(
+        prior,
+        { ...healthy, hosted: { name, status: sample(3, true, false) } },
+        2,
+        { ...settings, hostedTarget: { name, owner: "owner-b" } },
+        ports
+      );
+
+      expect(changed.hosted?.owner).toBe("owner-b");
+      expect(owners).toEqual([hostedTarget.owner, "owner-b"]);
       const { hostedTarget: _removed, ...off } = settings;
       const retired = yield* alarmCycle(prior, healthy, 2, off, ports);
       expect(retired.alarms[key]).toBeUndefined();

@@ -3,6 +3,7 @@ import type { HostedBindings } from "@rat-king/agent-runtime/hosted";
 import { Journal } from "@rat-king/agent-runtime/mailbox-loop";
 /* oxlint-disable typescript/promise-function-async -- Direct workerd RPC returns a Promise. */
 import * as Defs from "@rat-king/lexicon/defs";
+import * as Send from "@rat-king/lexicon/mailbox.send";
 import * as Lease from "@rat-king/lexicon/runtime.lease";
 import { Clock, DateTime, Effect, Schema } from "effect";
 import { flow } from "effect/Function";
@@ -425,7 +426,14 @@ const assert = (condition: boolean, message: string) =>
 
 const read = Effect.fn("Test.hostedRead")(function* read(
   env: Fixture,
-  method: "status" | "checkActivation" | "drop" | "dropTarget",
+  method:
+    | "status"
+    | "checkActivation"
+    | "drop"
+    | "dropTarget"
+    | "runtime.acquireLease"
+    | "mailbox.listTraffic"
+    | "mailbox.send",
   caller?: typeof Identity.Type,
   options: {
     readonly did?: string | null;
@@ -436,7 +444,10 @@ const read = Effect.fn("Test.hostedRead")(function* read(
     readonly verb?: string;
   } = {}
 ) {
-  const nsid = `sh.mschf.ratking.agent.${method}`;
+  const nsid = method.includes(".")
+    ? `sh.mschf.ratking.${method}`
+    : `sh.mschf.ratking.agent.${method}`;
+
   const url = new URL(`/xrpc/${nsid}`, "https://mail.example.invalid");
 
   if (options.did !== null) {
@@ -448,6 +459,10 @@ const read = Effect.fn("Test.hostedRead")(function* read(
   }
 
   const headers = new Headers();
+
+  if (options.body !== undefined) {
+    headers.set("content-type", "application/json");
+  }
 
   if (caller) {
     const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
@@ -486,6 +501,70 @@ const deskIdentity = (env: Fixture) =>
 const operatorIdentity = (env: Fixture) =>
   Schema.decodeEffect(Schema.fromJsonString(Identity))(env.OPERATOR_FIXTURE);
 
+const stamp = (now: number) => DateTime.formatIso(DateTime.makeUnsafe(now));
+
+const ordinaryReaderDenied = Effect.fn("Test.ordinaryReaderDenied")(
+  function* ordinaryReaderDenied(env: Fixture, reader: typeof Identity.Type) {
+    const [recipient] = yield* Schema.decodeEffect(
+      Schema.fromJsonString(Schema.Tuple([Identity, Identity]))
+    )(env.AGENT_IDENTITIES_CREDENTIAL);
+
+    const mail = yield* prepare({
+      endpoint: "https://mail.example.invalid",
+      own: yield* ownIdentity(reader),
+      peers: [yield* document(recipient)],
+      serviceDid: env.SERVICE_DID,
+    }).pipe(
+      Effect.provideService(
+        HttpClient.HttpClient,
+        HttpClient.make(() => Effect.die("No outbound HTTP"))
+      )
+    );
+
+    const envelope = yield* mail.seal(first, "reader must not wake agent", {
+      encrypt: true,
+    });
+
+    const send = yield* read(env, "mailbox.send", reader, {
+      body: yield* Schema.encodeEffect(Schema.fromJsonString(Send.Input))(
+        Send.Input.make({ envelope })
+      ),
+      did: null,
+      verb: "POST",
+    });
+
+    const lease = yield* read(env, "runtime.acquireLease", reader, {
+      body: JSON.stringify({
+        did: reader.did,
+        expiresAt: stamp((yield* Clock.currentTimeMillis) + 60_000),
+        harness: {
+          $type: "sh.mschf.ratking.runtime.lease#other",
+          kind: "monitor",
+        },
+      }),
+      did: null,
+      verb: "POST",
+    });
+
+    const observer = { ...env, OBSERVER_DIDS: JSON.stringify([reader.did]) };
+
+    const traffic = yield* read(observer, "mailbox.listTraffic", reader, {
+      did: null,
+    });
+
+    const status = yield* read(observer, "status", reader);
+
+    const codes = [send, lease, traffic, status].map(
+      (response) => response.status
+    );
+
+    yield* assert(
+      codes.every((code) => code === 403),
+      `Expected status reader 403 for send, lease, traffic and observer overlap: ${codes.join(",")}`
+    );
+  }
+);
+
 const proveStatusReader = Effect.fn("Test.statusReader")(
   function* proveStatusReader(env: Fixture) {
     const reader = yield* Schema.decodeEffect(Schema.fromJsonString(Identity))(
@@ -496,12 +575,14 @@ const proveStatusReader = Effect.fn("Test.statusReader")(
       ...env,
       AGENT_STATUS_READER_DID: reader.did,
       HOSTED_AGENTS: JSON.stringify([first]),
+      OBSERVER_DIDS: "[]",
     };
 
     yield* assert(
       (yield* read(env, "status", reader)).status === 403,
       "Unconfigured status reader admitted"
     );
+    yield* ordinaryReaderDenied(scoped, reader);
     const result = yield* read(scoped, "status", reader);
     yield* assert(
       result.status === 200 &&
@@ -1375,8 +1456,6 @@ const gatewayCases = Effect.fn("Test.gatewayCases")(function* gatewayCases(
   yield* targetRouting(env);
   yield* proveDrop(env, yield* operatorIdentity(env), stuck, next, race);
 });
-
-const stamp = (now: number) => DateTime.formatIso(DateTime.makeUnsafe(now));
 
 const archive = Effect.fn("Test.archive")(function* archive(env: Fixture) {
   const did = "did:web:archive.example.invalid";

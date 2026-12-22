@@ -218,6 +218,11 @@ const lookup = Effect.fn("Hosted.dropTarget")(
   Effect.catchCause(() => Effect.succeed(denied(503, "MailboxUnavailable")))
 );
 
+const singleStatusTarget = (url: URL, hosts: readonly string[]) =>
+  url.searchParams.getAll("did").length === 1 &&
+  hosts.length === 1 &&
+  hosts[0] === url.searchParams.get("did");
+
 const hostedRequest = Effect.fn("Hosted.request")(
   function* hostedRequest(
     request: Request,
@@ -241,9 +246,8 @@ const hostedRequest = Effect.fn("Hosted.request")(
     if (caller === env.AGENT_STATUS_READER_DID) {
       if (
         nsid !== statusMethod ||
-        url.searchParams.getAll("did").length !== 1 ||
-        hosts.length !== 1 ||
-        hosts[0] !== did
+        didAllowlist(env.OBSERVER_DIDS).includes(caller) ||
+        !singleStatusTarget(url, hosts)
       ) {
         return refuse(403);
       }
