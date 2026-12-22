@@ -95,6 +95,16 @@ const SendResult = Schema.fromJsonString(
 
 export type AcceptedWake = typeof Accepted.Type;
 
+const Saved = Schema.Struct({
+  delivery: Schema.Literal("stored"),
+  messageId: Schema.NonEmptyString,
+  threadId: Schema.NonEmptyString,
+});
+
+const SaveResult = Schema.fromJsonString(Saved);
+
+export type SavedMail = typeof Saved.Type;
+
 const idle = new Set([
   "idle",
   "completed",
@@ -104,12 +114,15 @@ const idle = new Set([
   "rolled_back",
 ]);
 
+export type HoldBound = "limit" | "turn";
+
 interface Gate {
   readonly seat: string;
+  readonly person?: boolean;
   readonly prioritySender: boolean;
   readonly urgent?: boolean;
   readonly pastMaxHold?: boolean;
-  readonly hold: (reason: string, bounded?: boolean) => Effect.Effect<void>;
+  readonly hold: (reason: string, bound?: HoldBound) => Effect.Effect<void>;
 }
 
 type BackgroundTask = NonNullable<
@@ -199,8 +212,11 @@ const releasedBy = (wait: BackgroundWait | undefined, gate: Gate | undefined) =>
 
 export const stoppedInT3 = "thread stopped in T3";
 
-const ordinaryOnly = (gate: Gate | undefined): gate is Gate =>
-  gate !== undefined && gate.urgent !== true && !gate.prioritySender;
+const queueHeldInT3 = "message queue held in T3";
+
+const turnUnsettled = "thread active or not settled";
+
+const insideQuietWindow = "quiet window or projection mismatch";
 
 const refusal = (
   thread: Pick<
@@ -213,13 +229,14 @@ const refusal = (
   }
 
   if (thread.activeRunId !== null || !idle.has(thread.status)) {
-    return thread.status === "waiting"
-      ? "unknown wait"
-      : "thread active or not settled";
+    return thread.status === "waiting" ? "unknown wait" : turnUnsettled;
   }
 
-  return "quiet window or projection mismatch";
+  return insideQuietWindow;
 };
+
+const turnBound = (reason: string) =>
+  reason === turnUnsettled || reason === insideQuietWindow ? "turn" : undefined;
 
 export const wakeCheck = ({
   thread,
@@ -264,8 +281,7 @@ export const wakeCheck = ({
 };
 
 interface WakeProof extends NonNullable<ReturnType<typeof wakeCheck>> {
-  readonly delegated?: boolean;
-  readonly haltOnStop?: boolean;
+  readonly pastStop?: boolean;
 }
 
 const requestCause = (file: string, threadId: string) =>
@@ -311,6 +327,20 @@ const serverNotRunning = (sent: CommandResult, base: string) => {
       )
   );
 };
+
+const sameThread = <A extends { readonly threadId: string }>(
+  receipt: A,
+  threadId: string
+) =>
+  receipt.threadId === threadId
+    ? Effect.succeed(receipt)
+    : Effect.fail(
+        new RelayFault({
+          reason: "T3 acceptance is for a different thread",
+        })
+      );
+
+const supportTtl = 600_000;
 
 export const t3 = (binary: string, base: string) => {
   const file = projectionFile(base);
@@ -358,6 +388,38 @@ export const t3 = (binary: string, base: string) => {
       }
     });
 
+  const queueHeld = (thread: string) =>
+    local("Could not read T3's message queue", () => {
+      const db = new DatabaseSync(file, { readOnly: true });
+
+      try {
+        return (
+          db
+            .prepare(`SELECT 1 FROM orchestration_v2_projection_runs
+              WHERE thread_id = ? AND status = 'queued' AND json_extract(payload_json, '$.queueHeld') IS 1 LIMIT 1`)
+            .get(thread) !== undefined
+        );
+      } finally {
+        db.close();
+      }
+    });
+
+  const personHold = Effect.fn("T3Relay.personHold")(function* personHold(
+    thread: string,
+    person: boolean
+  ) {
+    const stopped = yield* stoppedWithoutNewerRun(thread);
+
+    if (stopped && !person) {
+      return { hold: stoppedInT3, stopped };
+    }
+
+    return {
+      hold: (yield* queueHeld(thread)) ? queueHeldInT3 : undefined,
+      stopped,
+    };
+  });
+
   const taskNeedsPerson = (thread: string) =>
     local("Could not read T3 background work", () => {
       const db = new DatabaseSync(file, { readOnly: true });
@@ -399,6 +461,103 @@ export const t3 = (binary: string, base: string) => {
         db.close();
       }
     });
+
+  const savedMessage = (thread: string, marker: string) =>
+    local("Could not look for mail saved in T3", () => {
+      const db = new DatabaseSync(file, { readOnly: true });
+
+      try {
+        const row = db
+          .prepare(`SELECT message_id AS messageId FROM orchestration_v2_projection_messages
+            WHERE thread_id = ? AND role = 'user' AND json_extract(payload_json, '$.delivery.wake') = 'next'
+              AND substr(json_extract(payload_json, '$.text'), 1, length(?)) = ? LIMIT 1`)
+          .get(thread, marker, marker);
+
+        return Schema.is(Schema.String)(row?.messageId) ? row.messageId : null;
+      } finally {
+        db.close();
+      }
+    });
+
+  const readBy = (thread: string, messageId: string) =>
+    local("Could not check whether a T3 turn read saved mail", () => {
+      const db = new DatabaseSync(file, { readOnly: true });
+
+      try {
+        const row = db
+          .prepare(`SELECT attempt.run_id AS runId
+            FROM orchestration_v2_projection_run_attempts attempt,
+              json_each(attempt.payload_json, '$.contextMessageIds') context
+            WHERE attempt.thread_id = ? AND json_valid(attempt.payload_json)
+              AND json_array_length(attempt.payload_json, '$.contextMessageIds') > 0
+              AND context.value = ? AND EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_provider_turns turn
+                WHERE turn.thread_id = attempt.thread_id AND turn.run_attempt_id = attempt.attempt_id
+                  AND turn.status <> 'pending' AND turn.started_at IS NOT NULL
+                  AND json_extract(turn.payload_json, '$.nativeTurnRef') IS NOT NULL
+                  AND json_extract(turn.payload_json, '$.promptDropped') IS NOT 1
+              ) LIMIT 1`)
+          .get(thread, messageId);
+
+        return Schema.is(Schema.String)(row?.runId) ? row.runId : null;
+      } finally {
+        db.close();
+      }
+    });
+
+  let support: { readonly at: number; readonly saves: boolean } | undefined;
+
+  const readSupport = Effect.fn("T3Relay.readSupport")(function* readSupport() {
+    const help = yield* runCommand(
+      [binary, "thread", "send", "--help"],
+      undefined,
+      { timeoutMs: 15_000 }
+    ).pipe(Effect.orElseSucceed(() => null));
+
+    if (help === null || help.code !== 0 || !help.stdout.includes("--json")) {
+      support = undefined;
+
+      yield* Effect.logWarning(
+        "Could not tell whether T3 can save mail; holding it"
+      );
+
+      return null;
+    }
+
+    const found = /--wake\b[^\n]*\(choices:[^)\n]*\bnext\b/u.test(help.stdout);
+
+    support = { at: yield* Clock.currentTimeMillis, saves: found };
+
+    return found;
+  });
+
+  const saves = Effect.gen(function* saves() {
+    const now = yield* Clock.currentTimeMillis;
+
+    return support !== undefined && now - support.at < supportTtl
+      ? support.saves
+      : yield* readSupport();
+  });
+
+  const savable = Effect.fn("T3Relay.savable")(function* savable(
+    threadId: string
+  ) {
+    const row = yield* readProbeProjection(file, threadId).pipe(
+      Effect.orElseSucceed(() => null)
+    );
+
+    return (
+      row !== undefined &&
+      row !== null &&
+      row.archived_at === null &&
+      row.deleted_at === null &&
+      row.pendingRequestCount === 0 &&
+      (yield* personHold(threadId, false).pipe(
+        Effect.map(({ hold }) => hold === undefined),
+        Effect.orElseSucceed(() => false)
+      ))
+    );
+  });
 
   const show = Effect.fn("T3Relay.show")(function* show(
     threadId: string,
@@ -444,6 +603,11 @@ export const t3 = (binary: string, base: string) => {
       !idle.has(current.status) ||
       current.activeRunId !== null);
 
+  const onlyRunning = (current: Snapshot) =>
+    current?.status === "running" &&
+    current.unknownRunStatus === 0 &&
+    current.pendingRequestCount === 0;
+
   const finishedBehindTasks = (
     current: Snapshot,
     thread: typeof ThreadView.Type
@@ -455,21 +619,6 @@ export const t3 = (binary: string, base: string) => {
     thread.activeRunId === null &&
     thread.pendingRequestCount === 0 &&
     (thread.pendingQuestionRequestIds?.length ?? 0) === 0;
-
-  const monitorHold = Effect.fn("T3Relay.monitorHold")(function* monitorHold(
-    threadId: string
-  ) {
-    if (yield* taskNeedsPerson(threadId)) {
-      return "waiting on a person";
-    }
-
-    return (yield* stoppedWithoutNewerRun(threadId)) ? stoppedInT3 : undefined;
-  });
-
-  const stoppedBeforeSend = (threadId: string, proof: WakeProof) =>
-    proof.haltOnStop === true
-      ? stoppedWithoutNewerRun(threadId).pipe(Effect.orElseSucceed(() => true))
-      : Effect.succeed(false);
 
   const fallbackReason = (row: Snapshot) =>
     row?.unknownRunStatus === 1
@@ -504,24 +653,20 @@ export const t3 = (binary: string, base: string) => {
 
       if (proof === undefined) {
         if (gate !== undefined) {
-          yield* gate.hold(
-            waiting?.label ?? refusal(settled),
-            waiting !== undefined && waiting.releases !== "never"
-          );
+          const reason = refusal(settled);
+
+          yield* waiting === undefined
+            ? gate.hold(reason, turnBound(reason))
+            : gate.hold(
+                waiting.label,
+                waiting.releases === "never" ? undefined : "limit"
+              );
         }
 
         return null;
       }
 
-      const delegated = wait?.delegated === true;
-
-      const accepted: WakeProof = {
-        ...proof,
-        delegated,
-        haltOnStop: (released && !delegated) || ordinaryOnly(gate),
-      };
-
-      return accepted;
+      return proof;
     }
   );
 
@@ -551,7 +696,10 @@ export const t3 = (binary: string, base: string) => {
 
     if (row?.unknownRunStatus === 1 || fallbackBlocked(current)) {
       if (gate !== undefined) {
-        yield* gate.hold("projection busy, pending or unknown");
+        yield* gate.hold(
+          "projection busy, pending or unknown",
+          onlyRunning(current) ? "turn" : undefined
+        );
       }
 
       return null;
@@ -563,16 +711,14 @@ export const t3 = (binary: string, base: string) => {
 
     const released = releasedBy(wait, gate);
 
-    const blocked =
+    if (
       gate !== undefined &&
       wait !== undefined &&
       wait.releases !== "never" &&
-      wait.delegated !== true
-        ? yield* monitorHold(threadId)
-        : undefined;
-
-    if (blocked !== undefined && gate !== undefined) {
-      yield* gate.hold(blocked);
+      wait.delegated !== true &&
+      (yield* taskNeedsPerson(threadId))
+    ) {
+      yield* gate.hold("waiting on a person");
 
       return null;
     }
@@ -587,25 +733,12 @@ export const t3 = (binary: string, base: string) => {
     });
   });
 
-  const check = Effect.fn("T3Relay.check")(function* check(
+  const prove = Effect.fn("T3Relay.prove")(function* prove(
     threadId: string,
     quietMs: number,
+    row: Snapshot,
     gate?: Gate
   ) {
-    const row = yield* wakeProjection(threadId);
-
-    if (row !== null && row.pendingRequestCount > 0 && gate !== undefined) {
-      yield* gate.hold(yield* requestCause(file, threadId));
-
-      return null;
-    }
-
-    if (ordinaryOnly(gate) && (yield* stoppedWithoutNewerRun(threadId))) {
-      yield* gate.hold(stoppedInT3);
-
-      return null;
-    }
-
     if (
       row !== null &&
       row.unknownRunStatus === 0 &&
@@ -628,52 +761,74 @@ export const t3 = (binary: string, base: string) => {
       });
 
       if (proof === undefined && gate !== undefined) {
-        yield* gate.hold(refusal(row));
+        const reason = refusal(row);
+
+        yield* gate.hold(reason, turnBound(reason));
       }
 
-      if (proof === undefined) {
-        return null;
-      }
-
-      const accepted: WakeProof = { ...proof, haltOnStop: ordinaryOnly(gate) };
-
-      return accepted;
+      return proof ?? null;
     }
 
     return yield* fallback(threadId, quietMs, row, gate);
   });
 
-  let outage = false;
-
-  const send = Effect.fn("T3Relay.deliver")(function* send(
+  const check = Effect.fn("T3Relay.check")(function* check(
     threadId: string,
-    text: string,
-    proof: WakeProof
+    quietMs: number,
+    gate?: Gate
   ) {
-    const latest = yield* readProbeProjection(file, threadId).pipe(
-      Effect.orElseSucceed(() => null)
-    );
+    const row = yield* wakeProjection(threadId);
 
-    if (
-      latest === undefined ||
-      latest === null ||
-      latest.archived_at !== null ||
-      latest.deleted_at !== null ||
-      latest.pendingRequestCount !== 0 ||
-      latest.activeRunId !== null ||
-      !idle.has(latest.status) ||
-      latest.status !== proof.status ||
-      (latest.run_id ?? `initial:${latest.created_at}`) !== proof.settledRun
-    ) {
+    if (gate === undefined) {
+      const ungated: WakeProof | null = yield* prove(threadId, quietMs, row);
+
+      return ungated;
+    }
+
+    if (row !== null && row.pendingRequestCount > 0) {
+      yield* gate.hold(yield* requestCause(file, threadId));
+
       return null;
     }
 
-    if (yield* stoppedBeforeSend(threadId, proof)) {
-      return "stopped" as const;
+    const person = yield* personHold(threadId, gate.person === true);
+
+    if (person.hold !== undefined) {
+      yield* gate.hold(person.hold);
+
+      return null;
     }
 
+    const proof = yield* prove(threadId, quietMs, row, gate);
+
+    if (proof === null) {
+      return null;
+    }
+
+    const accepted: WakeProof = { ...proof, pastStop: person.stopped };
+
+    return accepted;
+  });
+
+  let outage = false;
+
+  const post = Effect.fn("T3Relay.post")(function* post(
+    threadId: string,
+    text: string,
+    flags: readonly string[] = []
+  ) {
     const sent = yield* runCommand(
-      [binary, "thread", "send", "--base-dir", base, "--json", threadId, "-"],
+      [
+        binary,
+        "thread",
+        "send",
+        "--base-dir",
+        base,
+        "--json",
+        ...flags,
+        threadId,
+        "-",
+      ],
       new TextEncoder().encode(text),
       { captureStderrTail: true }
     );
@@ -705,16 +860,91 @@ export const t3 = (binary: string, base: string) => {
       });
     }
 
-    const receipt = yield* Schema.decodeEffect(SendResult)(sent.stdout);
-
-    if (receipt.threadId !== threadId) {
-      return yield* new RelayFault({
-        reason: "T3 acceptance is for a different thread",
-      });
-    }
-
-    return receipt;
+    return { stdout: sent.stdout };
   });
 
-  return { acceptedRun, check, projection, runningSince, send };
+  const save = Effect.fn("T3Relay.save")(function* save(
+    threadId: string,
+    text: string,
+    begin: Effect.Effect<boolean, RelayFault> = Effect.succeed(true)
+  ) {
+    if (
+      !(yield* savable(threadId)) ||
+      (yield* readSupport()) !== true ||
+      !(yield* savable(threadId))
+    ) {
+      return "blocked" as const;
+    }
+
+    if (!(yield* begin)) {
+      return "changed" as const;
+    }
+
+    const sent = yield* post(threadId, text, ["--wake", "next"]);
+
+    if (sent === null || sent === "unavailable") {
+      return sent;
+    }
+
+    return yield* sameThread(
+      yield* Schema.decodeEffect(SaveResult)(sent.stdout),
+      threadId
+    );
+  });
+
+  const send = Effect.fn("T3Relay.deliver")(function* send(
+    threadId: string,
+    text: string,
+    proof: WakeProof
+  ) {
+    const latest = yield* readProbeProjection(file, threadId).pipe(
+      Effect.orElseSucceed(() => null)
+    );
+
+    if (
+      latest === undefined ||
+      latest === null ||
+      latest.archived_at !== null ||
+      latest.deleted_at !== null ||
+      latest.pendingRequestCount !== 0 ||
+      latest.activeRunId !== null ||
+      !idle.has(latest.status) ||
+      latest.status !== proof.status ||
+      (latest.run_id ?? `initial:${latest.created_at}`) !== proof.settledRun
+    ) {
+      return null;
+    }
+
+    if (
+      proof.pastStop !== true &&
+      (yield* stoppedWithoutNewerRun(threadId).pipe(
+        Effect.orElseSucceed(() => true)
+      ))
+    ) {
+      return "stopped" as const;
+    }
+
+    const sent = yield* post(threadId, text);
+
+    if (sent === null || sent === "unavailable") {
+      return sent;
+    }
+
+    return yield* sameThread(
+      yield* Schema.decodeEffect(SendResult)(sent.stdout),
+      threadId
+    );
+  });
+
+  return {
+    acceptedRun,
+    check,
+    projection,
+    readBy,
+    runningSince,
+    save,
+    savedMessage,
+    saves,
+    send,
+  };
 };

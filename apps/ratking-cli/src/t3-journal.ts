@@ -5,7 +5,7 @@ import { Effect, Schema } from "effect";
 
 import type { VerdictTag } from "./t3-attend.ts";
 import { local } from "./t3-wake.ts";
-import type { AcceptedWake, wakeCheck } from "./t3-wake.ts";
+import type { AcceptedWake, SavedMail, wakeCheck } from "./t3-wake.ts";
 
 const Integer = (key: string) =>
   Schema.decodeUnknownSync(Schema.Struct({ [key]: Schema.Int }));
@@ -20,6 +20,34 @@ const Observed = Schema.Struct({
   dueAt: Schema.NullOr(Schema.Int),
   seenAt: Schema.Int,
 });
+
+const Flag = Schema.Literals([0, 1]);
+
+const Unread = Schema.Struct({
+  mailId: Schema.String,
+  messageId: Schema.String,
+  prioritySender: Flag,
+  seenAt: Schema.Int,
+  settle: Schema.String,
+  urgent: Flag,
+  wokenAt: Schema.NullOr(Schema.Int),
+});
+
+export type UnreadMail = typeof Unread.Type;
+
+const savedPrefix = "next:";
+
+export const savedSettle = (mailId: string) => `${savedPrefix}${mailId}`;
+
+export const isSavedSettle = (settle: string) => settle.startsWith(savedPrefix);
+
+const overduePrefix = "overdue-at:";
+
+export const overdueAt = (now: number) => `${overduePrefix}${now}`;
+
+const isSaved = "settle >= 'next:' AND settle < 'next;'";
+
+const isUnread = `${isSaved} AND json_extract(receipt, '$.delivery') = 'stored' AND json_extract(receipt, '$.runId') IS NULL`;
 
 const Text = Schema.NullOr(Schema.String);
 
@@ -233,7 +261,15 @@ export const journal = (db: DatabaseSync) => {
       checks: NonNullable<ReturnType<typeof wakeCheck>>,
       ids: readonly string[],
       marker: string,
-      urgent = false
+      {
+        prioritySender = false,
+        startsSaved = false,
+        urgent = false,
+      }: {
+        readonly prioritySender?: boolean;
+        readonly startsSaved?: boolean;
+        readonly urgent?: boolean;
+      } = {}
     ) =>
       local(
         "Could not write T3 attempt",
@@ -245,7 +281,13 @@ export const journal = (db: DatabaseSync) => {
             checks.settledRun,
             checks.checkedAt,
             JSON.stringify(ids),
-            JSON.stringify({ ...checks, marker, urgent })
+            JSON.stringify({
+              ...checks,
+              marker,
+              prioritySender,
+              startsSaved,
+              urgent,
+            })
           ).changes === 1
       ),
     checkpoint: (name: string, seq: number) =>
@@ -282,6 +324,7 @@ export const journal = (db: DatabaseSync) => {
       settle: string,
       receipt:
         | AcceptedWake
+        | SavedMail
         | {
             readonly runId: string;
             readonly threadId: string;
@@ -296,7 +339,7 @@ export const journal = (db: DatabaseSync) => {
             WHERE name = ? AND accepted_at IS NULL AND mail_id IN (SELECT value FROM json_each(
               (SELECT ids FROM deliveries WHERE name = ? AND settle = ? AND receipt IS NULL)))`
           ).run(
-            receipt.runId,
+            "runId" in receipt ? receipt.runId : null,
             "messageId" in receipt ? (receipt.messageId ?? null) : null,
             acceptedAt,
             name,
@@ -309,7 +352,7 @@ export const journal = (db: DatabaseSync) => {
 
           prepare("DELETE FROM t3_outage WHERE name = ?").run(name);
           prepare(`INSERT INTO t3_urgent SELECT name, ? FROM deliveries
-            WHERE name = ? AND settle = ? AND json_extract(checks, '$.urgent') IS 1
+            WHERE name = ? AND settle = ? AND json_extract(checks, '$.urgent') IS 1 AND NOT (${isSaved})
             ON CONFLICT(name) DO UPDATE SET accepted_at = MAX(accepted_at, excluded.accepted_at)`).run(
             acceptedAt,
             name,
@@ -318,6 +361,15 @@ export const journal = (db: DatabaseSync) => {
         });
       }),
     init: Effect.andThen(enableWal, init),
+    lastOverdue: (name: string) =>
+      local("Could not read the last T3 deadline notice", () => {
+        const row = prepare(
+          `SELECT MAX(CAST(substr(notice, ${overduePrefix.length + 1}) AS INTEGER)) AS at
+            FROM t3_notices WHERE name = ? AND notice >= '${overduePrefix}' AND notice < 'overdue-at;'`
+        ).get(name);
+
+        return Schema.decodeUnknownSync(Schema.Struct({ at: Whole }))(row).at;
+      }),
     mail: (name: string) =>
       local("Could not read T3 mail journal", () =>
         Schema.decodeUnknownSync(Schema.Array(StoredMail))(
@@ -367,6 +419,13 @@ export const journal = (db: DatabaseSync) => {
           "INSERT OR IGNORE INTO t3_seen VALUES (?, ?, 'quarantined')"
         ).run(name, id);
       }),
+    read: (name: string, settle: string, runId: string, now: number) =>
+      local("Could not record the T3 turn that read saved mail", () => {
+        prepare(
+          `UPDATE deliveries SET receipt = json_set(receipt, '$.runId', ?, '$.readAt', ?)
+            WHERE name = ? AND settle = ? AND json_extract(receipt, '$.delivery') = 'stored'`
+        ).run(runId, now, name, settle);
+      }),
     seen: (name: string, id: string) =>
       local("Could not read T3 mail disposition", () => {
         const row = prepare(
@@ -383,7 +442,7 @@ export const journal = (db: DatabaseSync) => {
           ).get(name) !== undefined;
 
         const recent = prepare(`SELECT
-        (SELECT COUNT(*) FROM deliveries WHERE name = ? AND attempted > ?) +
+        (SELECT COUNT(*) FROM deliveries WHERE name = ? AND attempted > ? AND NOT (${isSaved})) +
         (SELECT COUNT(*) FROM t3_backoffs WHERE name = ? AND attempted > ?) AS count`).get(
           name,
           now - 3_600_000,
@@ -435,6 +494,34 @@ export const journal = (db: DatabaseSync) => {
         return row === undefined
           ? null
           : Schema.decodeUnknownSync(Attempt)(row);
+      }),
+    unread: (name: string) =>
+      local("Could not read mail saved in T3", () => {
+        if (
+          prepare(
+            `SELECT 1 FROM deliveries WHERE name = ? AND ${isUnread} LIMIT 1`
+          ).get(name) === undefined
+        ) {
+          return [];
+        }
+
+        return Schema.decodeUnknownSync(Schema.Array(Unread))(
+          prepare(
+            `SELECT saved.settle, saved.messageId, saved.urgent, saved.prioritySender,
+              t3_mail.mail_id AS mailId, t3_mail.seen_at AS seenAt,
+              (SELECT MAX(turn.attempted) FROM deliveries turn
+                WHERE turn.name = saved.name AND turn.receipt IS NOT NULL AND turn.attempted >= saved.attempted
+                AND json_extract(turn.checks, '$.startsSaved') IS 1
+                AND NOT EXISTS (SELECT 1 FROM deliveries done WHERE done.name = saved.name AND ${isSaved}
+                  AND json_extract(done.receipt, '$.readAt') > turn.attempted)) AS wokenAt
+              FROM (SELECT name, settle, attempted, ids, json_extract(receipt, '$.messageId') AS messageId,
+                json_extract(checks, '$.urgent') IS 1 AS urgent,
+                json_extract(checks, '$.prioritySender') IS 1 AS prioritySender
+                FROM deliveries WHERE name = ? AND ${isUnread}) saved, json_each(saved.ids) item
+              JOIN t3_mail ON t3_mail.name = saved.name AND t3_mail.mail_id = item.value AND t3_mail.verdict = 'Now'
+              ORDER BY saved.attempted, t3_mail.seen_at, t3_mail.seq`
+          ).all(name)
+        );
       }),
     urgentLimited: (name: string, now: number) =>
       local(
