@@ -52,6 +52,8 @@ Push is best effort. It picks the newest eligible message, coalesces during the 
 
 A token APNs says is dead stops being sent to. A 410 `Unregistered` or `ExpiredToken` parks the token at once (the same reasons under any other status are ordinary failures); `BadDeviceToken` parks it after three failures in a row on that same token. Other failures neither count nor reset the streak; a success clears it. A parked token is saved to the journal first, then emits one `push.stale` fact (`name`, `environment`, `reason`, `failures`), and is skipped on later cycles, across restarts. When the device registers a different token, pushes resume. The journal keeps a SHA-256 digest of the token for this, never the token itself.
 
+The journal holds only alarms that are firing, plus each recovery until the next cycle. An alarm that is not listed is at rest.
+
 The journal stores message IDs, admission positions, attempt times and that token digest, never tokens or previews. `push.sent` means APNs accepted the request, not that the handset displayed it; it carries `apnsId` when APNs returned one. No APNs credential is needed for mail admission or foreground catch-up.
 
 Use a fresh copy of the live stage config. Do not promote an older proposal that loses approval fields or notification recipients.

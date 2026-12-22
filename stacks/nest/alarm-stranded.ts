@@ -26,10 +26,12 @@ export const rememberMailTargets = (
     const item = seen?.find((value) => value.name === target.name);
 
     return (
-      item?.health === null ||
-      item?.health === undefined ||
-      !item.health.complete ||
-      item.health.oldestWake !== null
+      item?.retired !== true &&
+      item?.health?.retired !== true &&
+      (item?.health === null ||
+        item?.health === undefined ||
+        !item.health.complete ||
+        item.health.oldestWake !== null)
     );
   });
 
