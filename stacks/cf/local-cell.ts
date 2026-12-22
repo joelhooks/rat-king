@@ -2,7 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 
 import { partKey, pendingKey } from "@rat-king/mailbox/replica";
 import type { Cell } from "@rat-king/mailbox/replica";
-import { Clock, Effect, FileSystem, Path, Schema } from "effect";
+import { Clock, Effect, FileSystem, Path, Schedule, Schema } from "effect";
 
 import { exportCell } from "./export.ts";
 import { fault } from "./holds.ts";
@@ -60,9 +60,9 @@ export const locate = Effect.fn("LocalCell.locate")(function* locate(
   return path.join(folder, source);
 });
 
-const Repairs = Schema.Struct({ planned: Schema.Int, remaining: Schema.Int });
+const Repairs = Schema.Struct({ remaining: Schema.Int, repaired: Schema.Int });
 
-export const repairs = Effect.fn("LocalCell.repairs")(function* repairs(
+const repairs = Effect.fn("LocalCell.repairs")(function* repairs(
   storage: string
 ) {
   const file = yield* locate(storage, { binding: "ISSUER", name: "issuer" });
@@ -73,7 +73,7 @@ export const repairs = Effect.fn("LocalCell.repairs")(function* repairs(
       using(file, (db) =>
         db
           .prepare(
-            "SELECT (SELECT count(*) FROM name_state) AS planned,(SELECT count(*) FROM standing_repair) AS remaining"
+            "SELECT repaired,(SELECT count(*) FROM standing_repair) AS remaining FROM standing_repair_seed"
           )
           .get()
       ),
@@ -81,6 +81,15 @@ export const repairs = Effect.fn("LocalCell.repairs")(function* repairs(
 
   return yield* Schema.decodeUnknownEffect(Repairs)(row);
 });
+
+export const settled = (storage: string) =>
+  repairs(storage).pipe(
+    Effect.filterOrFail(
+      ({ remaining }) => remaining === 0,
+      () => fault("Standing repair is unfinished")
+    ),
+    Effect.retry({ schedule: Schedule.spaced("500 millis"), times: 120 })
+  );
 
 export const localCut = Effect.fn("LocalCell.localCut")(function* localCut(
   storage: string,

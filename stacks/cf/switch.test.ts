@@ -7,13 +7,10 @@ import { expect, it } from "@effect/vitest";
 import { Deferred, Effect, FileSystem, Path, Schedule, Schema } from "effect";
 
 import { DidDocument } from "../../packages/lexicon/src/defs.ts";
-import * as ListNames from "../../packages/lexicon/src/identity.listNames.ts";
-import { Transport } from "../../packages/lexicon/src/transport.ts";
-import { transportLayer } from "../../packages/mailbox-client/src/index.ts";
-import { mailboxPort } from "../../tools/cf-measure/driver.ts";
+import { lookup, mailboxPort } from "../../tools/cf-measure/driver.ts";
 import { document, makeIdentity } from "../../tools/cf-measure/identities.ts";
 import { serveLocal } from "../../tools/cf-measure/local.ts";
-import { localCut, post, repairs } from "./local-cell.ts";
+import { localCut, post, settled } from "./local-cell.ts";
 
 const mark = (n: number) => `0000000000000001:000000000000000${n}`;
 
@@ -55,21 +52,6 @@ it.live.prop(
         .read(0, Effect.void, (_, ack) => ack)
         .pipe(Effect.forkScoped);
       const cell = { binding: "MAILBOX", name: reader.did } as const;
-
-      const lookup = (endpoint: string) =>
-        Transport.pipe(
-          Effect.flatMap((transport) =>
-            transport.request({
-              input: undefined,
-              method: "GET",
-              nsid: ListNames.Method.nsid,
-              params: {},
-            })
-          ),
-          Effect.provide(
-            transportLayer(endpoint, `${service.did}#mailbox`, reader)
-          )
-        );
 
       const sendCut = Effect.fn("Test.sendCut")(function* sendCut(
         endpoint: string,
@@ -118,11 +100,11 @@ it.live.prop(
 
       const refused = yield* Effect.scoped(
         serveLocal(inputs, docs, "rehearsal", partial).pipe(
-          Effect.flatMap(lookup)
+          Effect.flatMap((endpoint) => lookup(endpoint, inputs, reader))
         )
       );
 
-      expect(refused).toMatchObject({ status: 503 });
+      expect(refused).toBe(503);
       yield* Effect.scoped(
         Effect.gen(function* opened() {
           const endpoint = yield* serveLocal(
@@ -139,7 +121,8 @@ it.live.prop(
             () => Effect.void
           );
 
-          expect(yield* lookup(endpoint)).toMatchObject({ status: 200 });
+          expect(yield* lookup(endpoint, inputs, reader)).toBe(200);
+          yield* settled(replica);
 
           const observed = yield* Deferred.make<string>();
           yield* port
@@ -153,19 +136,6 @@ it.live.prop(
           expect(
             yield* Deferred.await(observed).pipe(Effect.timeout("10 seconds"))
           ).toBe(payload);
-
-          const { planned } = yield* repairs(replica).pipe(
-            Effect.filterOrFail(
-              ({ remaining }) => remaining === 0,
-              () => "Standing repair is unfinished"
-            ),
-            Effect.retry({
-              schedule: Schedule.spaced("100 millis"),
-              times: 100,
-            })
-          );
-
-          expect(planned).toBeGreaterThan(0);
         })
       );
       const resumed = yield* serveLocal(inputs, docs, "replica", replica);

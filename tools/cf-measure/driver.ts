@@ -10,10 +10,13 @@ import {
 import * as SecureRandom from "effect/crypto/SecureRandom";
 
 import type * as Defs from "../../packages/lexicon/src/defs.ts";
+import * as ListNames from "../../packages/lexicon/src/identity.listNames.ts";
+import { Transport } from "../../packages/lexicon/src/transport.ts";
 import { consume } from "../../packages/mailbox-client/src/consume.ts";
 import {
   layer,
   RatKingMailbox,
+  transportLayer,
 } from "../../packages/mailbox-client/src/index.ts";
 import type {
   LeaseFence,
@@ -46,6 +49,24 @@ export interface DriverPort {
     ) => Effect.Effect<void, MailboxClientError | MeasureError>
   ) => Effect.Effect<void, MailboxClientError | MeasureError>;
 }
+
+export const lookup = (
+  endpoint: string,
+  { service }: typeof Inputs.Type,
+  caller: (typeof Inputs.Type)["readers"][number]
+) =>
+  Transport.pipe(
+    Effect.flatMap((transport) =>
+      transport.request({
+        input: undefined,
+        method: "GET",
+        nsid: ListNames.Method.nsid,
+        params: {},
+      })
+    ),
+    Effect.map(({ status }) => status),
+    Effect.provide(transportLayer(endpoint, `${service.did}#mailbox`, caller))
+  );
 
 export const mailboxPort = Effect.fn("Measure.mailboxPort")(
   function* mailboxPort(

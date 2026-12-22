@@ -14,12 +14,18 @@ import { document, makeIdentity } from "../../tools/cf-measure/identities.ts";
 import { serveLocal } from "../../tools/cf-measure/local.ts";
 import { exportCell } from "./export.ts";
 
-const classes = { AGENT: "Agent", DESK: "Desk", MAILBOX: "Mailbox" } as const;
+const classes = {
+  AGENT: "Agent",
+  DESK: "Desk",
+  ISSUER: "Issuer",
+  MAILBOX: "Mailbox",
+} as const;
 
 const fixed = new Map<string, string | number>([
   ["document_revisions.kind", "base"],
   ["documents.family", 1],
   ["documents.scope_kind", "task"],
+  ["name_state.seeded", 1],
   ["record_ids.record_type", "entry"],
   ["submissions.status", "done"],
   ["tasks.abort_requested", 0],
@@ -79,6 +85,10 @@ const cellValue = (
 
   if (given !== undefined) {
     return given;
+  }
+
+  if (name === "did") {
+    return `did:web:cfpreview-k${row.key}.test.invalid`;
   }
 
   if (!keyed && row.gap && column.notnull === 0) {
@@ -172,7 +182,7 @@ const send = (
   );
 
 it.live.prop(
-  "seeds and deltas exported from the hosted Agent, Desk and Mailbox schemas leave a standby object with exactly the source rows under their source row ids",
+  "seeds and deltas exported from the hosted Agent, Desk, Issuer and Mailbox schemas leave a standby object with exactly the source rows under their source row ids",
   { after: Rows, before: Rows },
   ({ after, before }) =>
     Effect.gen(function* deltas() {
@@ -189,7 +199,7 @@ it.live.prop(
 
       expect((yield* post("/classes", {})).status).toBe(200);
 
-      for (const binding of ["AGENT", "DESK", "MAILBOX"] as const) {
+      for (const binding of ["AGENT", "DESK", "ISSUER", "MAILBOX"] as const) {
         const folder = path.join(storage, classes[binding]);
 
         const files = (yield* fs.readDirectory(folder))
@@ -227,7 +237,10 @@ it.live.prop(
         fill(seed, binding, name, before);
         fill(next, binding, name, after);
 
-        const target = { binding, name };
+        const target = {
+          binding,
+          name: binding === "ISSUER" ? "issuer" : name,
+        };
 
         const cuts = [
           { file: seed, previous: undefined, watermark: 3 },

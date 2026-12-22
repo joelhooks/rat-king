@@ -7,7 +7,9 @@ import { issuerStore } from "./issuer-store.ts";
 import {
   cellSql,
   planRepair,
+  reasonOf,
   remainingRepairs,
+  repairProgress,
   repairTick,
 } from "./rehearsal-standing.ts";
 import type { RepairCells } from "./rehearsal-standing.ts";
@@ -52,12 +54,18 @@ export class Issuer extends Hosted.Issuer {
   }
 
   private repair() {
-    return repairTick(this.sql, this.cells).pipe(
-      Effect.flatMap((remaining) =>
-        Effect.logInfo("REHEARSAL_STANDING", { remaining })
+    const { cells, sql } = this;
+
+    return repairTick(sql, cells).pipe(
+      Effect.andThen(
+        Effect.suspend(() =>
+          Effect.logInfo("REHEARSAL_STANDING", repairProgress(sql))
+        )
       ),
-      Effect.catchCause(() =>
-        Effect.logWarning("REHEARSAL_STANDING_RETRY_PENDING")
+      Effect.catchCause((cause) =>
+        Effect.logWarning("REHEARSAL_STANDING_RETRY_PENDING", {
+          reason: reasonOf(cause),
+        })
       ),
       Effect.andThen(this.schedule()),
       Effect.provide(this.repairs)

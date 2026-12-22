@@ -1,7 +1,7 @@
 /* oxlint-disable typescript/promise-function-async -- The fake cells return the Effect runtime Promise directly. */
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { Effect, FileSystem, Path, Schema } from "effect";
+import { Effect, FileSystem, Logger, Path, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
@@ -10,6 +10,7 @@ import {
   pendingNameState,
   standingState,
 } from "../src/cell-name-state.ts";
+import { writeTicket } from "../src/issuer-name-state.ts";
 import { IssuerStore, issuerStore } from "../src/issuer-store.ts";
 import {
   NameCommand,
@@ -21,6 +22,7 @@ import type { NameStateValue, TicketValue } from "../src/name-state.ts";
 import { runNameTicket } from "../src/name-tickets.ts";
 import {
   planRepair,
+  repairProgress,
   repairStanding,
   repairTick,
 } from "../src/rehearsal-standing.ts";
@@ -245,7 +247,7 @@ const predict = Effect.fn("Standing.predict")(function* predict(
     successorRetired
   );
 
-  return { floor, own, wanted };
+  return { floor, own, pending: ticket !== undefined, wanted };
 });
 
 const advance = Effect.fn("Standing.advance")(function* advance(
@@ -336,7 +338,11 @@ const promoted = Effect.fn("Standing.promoted")(
       failures: scenario.failures,
       successorRetired: scenario.retired,
     });
-    const { floor, own, wanted } = yield* predict(replica, scenario.retired);
+
+    const { floor, own, pending, wanted } = yield* predict(
+      replica,
+      scenario.retired
+    );
 
     const entry = replica.issuer.transaction(
       (tx) => tx.retiredEntry(name)?.retiredAt
@@ -373,7 +379,7 @@ const promoted = Effect.fn("Standing.promoted")(
       );
       expect(
         settled.retirement === null
-          ? [undefined, leftover]
+          ? [leftover, ...(pending ? [undefined] : [])]
           : [settled.retirement.retiredAt]
       ).toContain(yield* entry);
     });
@@ -445,6 +451,44 @@ const rare = [
       { ...quiet, action: "lease", pushed: true },
     ],
   },
+  {
+    failures: 0,
+    issuerAt: 2,
+    mailboxAt: 2,
+    retired: false,
+    rule: "an old retirement record that the primary also kept after the holder came back",
+    steps: [
+      { ...quiet, action: "retire" },
+      { ...quiet, action: "lease", pushed: true },
+    ],
+  },
+  {
+    failures: 0,
+    issuerAt: 2,
+    mailboxAt: 1,
+    retired: false,
+    rule: "a mailbox copied before its holder came back",
+    steps: [
+      { ...quiet, action: "retire" },
+      { ...quiet, action: "lease", pushed: true },
+    ],
+  },
+  {
+    failures: 0,
+    issuerAt: 1,
+    mailboxAt: 0,
+    retired: false,
+    rule: "an unfinished undo of a guarded retirement that the mailbox copy never saw",
+    steps: [
+      {
+        action: "guarded",
+        apply: "none",
+        pushed: false,
+        successorRetired: true,
+        undo: "refused",
+      },
+    ],
+  },
 ] as const satisfies readonly (typeof Scenario.Type & {
   readonly rule: string;
 })[];
@@ -456,4 +500,129 @@ it.effect.prop(
   { scenario: Scenario },
   ({ scenario }) => promoted(scenario),
   { arbitrary: { runs: 60 }, timeout: 120_000 }
+);
+
+const Crowd = Schema.Int.check(Schema.isBetween({ maximum: 80, minimum: 0 }));
+
+const Few = Schema.Int.check(Schema.isBetween({ maximum: 20, minimum: 0 }));
+
+const Notice = Schema.Struct({ did: Schema.String, reason: Schema.String });
+
+const unused = () => Promise.reject(new Error("unused"));
+
+const at = (target: string, version: number) => ({
+  did: target,
+  leaseExpiresAt: 0,
+  leaseGeneration: 0,
+  observedAt: 1000,
+  retirement: null,
+  version,
+});
+
+it.effect.prop(
+  "a repair of many mailboxes finishes every one that answers, counts only those that disagreed, and names each stuck one with its reason",
+  { behind: Crowd, level: Crowd, shut: Crowd, ticketed: Few, waiting: Few },
+  ({ behind, level, shut, ticketed, waiting }) =>
+    Effect.gen(function* crowded() {
+      yield* TestClock.setTime(1000);
+      const { sql } = yield* testStoreFor(issuerDid);
+      const layer = issuerStore(sql);
+      const issuer = yield* IssuerStore.pipe(Effect.provide(layer));
+
+      const groups = [
+        ...Array.from({ length: behind }, () => ({
+          ticket: false,
+          version: 2,
+        })),
+        ...Array.from({ length: level }, () => ({ ticket: false, version: 1 })),
+        ...Array.from({ length: shut }, () => ({ ticket: false, version: 0 })),
+        ...Array.from({ length: ticketed }, () => ({
+          ticket: true,
+          version: 0,
+        })),
+        ...Array.from({ length: waiting }, () => ({
+          ticket: true,
+          version: 1,
+        })),
+      ].map((group, n) => ({
+        ...group,
+        target: `did:web:n${n}.example.invalid`,
+      }));
+
+      const held = new Map(
+        groups.map(({ target, version }) => [target, version])
+      );
+
+      yield* issuer.transaction((tx) => {
+        for (const { target } of groups) {
+          tx.observe(at(target, 1));
+        }
+      });
+
+      for (const { target, ticket } of groups) {
+        if (ticket) {
+          writeTicket(
+            sql,
+            {
+              command: NameCommand.cases.Clear.make({ name }),
+              did: target,
+              expectedVersion: 1,
+              opId: target,
+            },
+            1000
+          );
+        }
+      }
+
+      planRepair(sql, "one");
+
+      const cells = {
+        getByName: (target: string) => ({
+          applyStandingTicket: unused,
+          repairStanding: () => {
+            const version = held.get(target) ?? 0;
+
+            return version === 0
+              ? Promise.reject(new Error(`${target} is closed`))
+              : Promise.resolve(
+                  Schema.encodeSync(StateJson)(at(target, version))
+                );
+          },
+          standing: unused,
+          standingRevision: unused,
+        }),
+      };
+
+      const named = new Map<string, string>();
+
+      const capture = Logger.make(({ message }) => {
+        const [text, detail] = [message].flat();
+
+        if (text === "REHEARSAL_STANDING_STUCK" && Schema.is(Notice)(detail)) {
+          named.set(detail.did, detail.reason);
+        }
+      });
+
+      yield* repairTick(sql, cells).pipe(
+        Effect.repeat({ times: 19 }),
+        Effect.provide([layer, Logger.layer([capture])])
+      );
+      expect(repairProgress(sql)).toEqual({
+        remaining: shut + ticketed + waiting,
+        repaired: behind,
+      });
+      expect(named).toEqual(
+        new Map(
+          groups
+            .slice(behind + level)
+            .map(({ target, version }) => [
+              target,
+              version === 0
+                ? `Error: ${target} is closed`
+                : "Standing ticket is still pending",
+            ])
+        )
+      );
+    }).pipe(Effect.scoped),
+  { arbitrary: { runs: 8 }, timeout: 60_000 }
 );

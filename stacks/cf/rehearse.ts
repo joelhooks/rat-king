@@ -5,11 +5,12 @@ import {
   NodeServices,
 } from "@effect/platform-node";
 import { refuse } from "@rat-king/alchemy-nest/plan-tools";
-import { Config, Effect, FileSystem, Schedule, Schema } from "effect";
+import type { Cell } from "@rat-king/mailbox/replica";
+import { Config, Effect, FileSystem, Schema } from "effect";
 
-import { drive, mailboxPort } from "../../tools/cf-measure/driver.ts";
+import { drive, lookup, mailboxPort } from "../../tools/cf-measure/driver.ts";
 import { serveLocal } from "../../tools/cf-measure/local.ts";
-import { localCut, post, repairs } from "./local-cell.ts";
+import { localCut, post, settled } from "./local-cell.ts";
 import { replicaInputs } from "./replica.ts";
 
 const Summary = Schema.Struct({
@@ -26,74 +27,98 @@ const drill = Effect.gen(function* drill() {
   const source = yield* fs.makeTempDirectoryScoped();
   const primary = yield* serveLocal(inputs, docs, "drill", source);
 
-  const localReplica = Effect.gen(function* localReplica() {
-    const storage = yield* fs.makeTempDirectoryScoped();
-    yield* Effect.scoped(
-      Effect.gen(function* seed() {
-        const endpoint = yield* serveLocal(inputs, docs, "replica", storage);
+  const cut = (cell: typeof Cell.Type) =>
+    localCut(source, cell, "0000000000000001:0000000000000002");
 
-        for (const cell of [
-          { binding: "ISSUER", name: "issuer" } as const,
-          ...inputs.readers.map(
-            ({ did }) => ({ binding: "MAILBOX", name: did }) as const
-          ),
-        ]) {
-          const { objects } = yield* localCut(
-            source,
-            cell,
-            "0000000000000001:0000000000000002"
-          );
+  const wake = Effect.fn("Rehearsal.wake")(function* wake(endpoint: string) {
+    const [caller] = inputs.readers;
 
-          const status = yield* post(
-            endpoint,
-            inputs.service.did,
-            objects,
-            cell.name
-          );
+    if (
+      caller === undefined ||
+      (yield* lookup(endpoint, inputs, caller)) !== 200
+    ) {
+      return yield* refuse("Issuer did not answer");
+    }
 
-          if (status !== 200) {
-            return yield* refuse("Cold seed failed");
-          }
-        }
-
-        return yield* Effect.void;
-      })
-    );
-    yield* Effect.scoped(
-      Effect.gen(function* standby() {
-        const endpoint = yield* serveLocal(inputs, docs, "standby", storage);
-
-        const result = yield* Effect.promise(
-          fetch.bind(globalThis, endpoint, {})
-        );
-
-        if (result.status !== 503) {
-          return yield* refuse("Standby is open");
-        }
-
-        return yield* Effect.void;
-      })
-    );
-
-    const endpoint = yield* serveLocal(inputs, docs, "rehearsal", storage);
-
-    return { endpoint, storage };
+    return yield* Effect.log("ISSUER_LOOKUP_PASS");
   });
 
+  const localReplica = Effect.fn("Rehearsal.localReplica")(
+    function* localReplica(older: Effect.Success<ReturnType<typeof cut>>) {
+      const storage = yield* fs.makeTempDirectoryScoped();
+      yield* Effect.scoped(
+        Effect.gen(function* seed() {
+          const endpoint = yield* serveLocal(inputs, docs, "replica", storage);
+
+          const cuts = [older];
+
+          for (const { did } of inputs.readers) {
+            cuts.push(yield* cut({ binding: "MAILBOX", name: did }));
+          }
+
+          for (const { objects } of cuts) {
+            const status = yield* post(
+              endpoint,
+              inputs.service.did,
+              objects,
+              "rehearse"
+            );
+
+            if (status !== 200) {
+              return yield* refuse("Cold seed failed");
+            }
+          }
+
+          return yield* Effect.void;
+        })
+      );
+      yield* Effect.scoped(
+        Effect.gen(function* standby() {
+          const endpoint = yield* serveLocal(inputs, docs, "standby", storage);
+
+          const result = yield* Effect.promise(
+            fetch.bind(globalThis, endpoint, {})
+          );
+
+          if (result.status !== 503) {
+            return yield* refuse("Standby is open");
+          }
+
+          return yield* Effect.void;
+        })
+      );
+
+      const endpoint = yield* serveLocal(inputs, docs, "rehearsal", storage);
+
+      return { endpoint, storage };
+    }
+  );
+
+  const mode = process.argv.at(2);
+
   const live =
-    process.argv[2] === "local"
-      ? undefined
-      : yield* Config.String("REPLICA_ORIGIN");
+    mode === "local" ? undefined : yield* Config.String("REPLICA_ORIGIN");
 
   if (
     live !== undefined &&
-    (process.argv[2] !== "live" ||
+    ((mode !== "live" && mode !== "wake") ||
       (yield* Config.String("REPLICA_DRILL_APPROVED")) !== "true" ||
       !/^https:\/\/rat-king-mailbox-replica\.[a-z0-9-]+\.workers\.dev$/u.test(
         live
       ))
   ) {
     return yield* refuse("Unapproved rehearsal target");
+  }
+
+  if (live !== undefined && mode === "wake") {
+    return yield* wake(live);
+  }
+
+  if (
+    live !== undefined &&
+    (yield* Config.String("REPLICA_REPAIR_FINISHED")) !== "true"
+  ) {
+    return yield* refuse("Standing repair is not confirmed");
   }
 
   const leg = Effect.fn("Rehearsal.leg")(function* leg(
@@ -134,18 +159,18 @@ const drill = Effect.gen(function* drill() {
   yield* leg("PRIMARY", primary);
 
   if (live === undefined) {
-    const { endpoint, storage } = yield* localReplica;
+    const issuer = yield* cut({ binding: "ISSUER", name: "issuer" });
+    yield* leg("PRIMARY", primary);
+    const { endpoint, storage } = yield* localReplica(issuer);
+    yield* wake(endpoint);
+    const { repaired } = yield* settled(storage);
+
+    if (repaired === 0) {
+      return yield* refuse("Standing repair had nothing to do");
+    }
+
+    yield* Effect.log("STANDING_REPAIR_PASS", { repaired });
     yield* leg("REPLICA", endpoint);
-
-    const { planned } = yield* repairs(storage).pipe(
-      Effect.filterOrFail(
-        ({ remaining }) => remaining === 0,
-        () => refuse("Standing repair is unfinished")
-      ),
-      Effect.retry({ schedule: Schedule.spaced("1 second"), times: 60 })
-    );
-
-    yield* Effect.log("STANDING_REPAIR_PASS", { planned });
   } else {
     yield* leg("REPLICA", live);
   }
