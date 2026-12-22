@@ -22,6 +22,8 @@ export const CANARY_RESLEEP_GRACE_MS = 2 * 3_600_000;
 
 const DESK_MEMORY_MS = 7 * 86_400_000;
 
+export const SENT_MEMORY = 256;
+
 export const SLEEP_ARM_MS = 24 * 3_600_000;
 
 export const WAKE_FAILING_MS = 60 * 60_000;
@@ -47,6 +49,7 @@ const Desk = Schema.Struct({
     Schema.Struct({ at: Schema.Finite, ok: Schema.Boolean })
   ),
   registered: Schema.optionalKey(Schema.Finite),
+  sent: Schema.optionalKey(Schema.String),
 });
 
 type DeskValue = typeof Desk.Type;
@@ -409,7 +412,9 @@ const inspectDesk = (
 
   out.waiting.set(name, state.waiting[name] ?? { attempts: 0, since: now });
 
-  if (!state.sent.includes(id) && !out.requests.has(id)) {
+  if (state.sent.includes(id)) {
+    out.desks.set(name, { ...observed.desk, sent: id });
+  } else if (!out.requests.has(id)) {
     out.requests.set(id, {
       name,
       record: recordOf(name, wake),
@@ -759,7 +764,7 @@ const sendRequests = Effect.fn("Alarm.sendDeskWakeRequests")(
       if (ok) {
         sent.add(id);
         pending.delete(id);
-        desks.set(name, { ...desk, lastSent: now });
+        desks.set(name, { ...desk, lastSent: now, sent: id });
       } else {
         desks.set(name, { ...desk, failed: now });
       }
@@ -776,6 +781,16 @@ const withFiring = (
   const { firing: _firing, ...rest } = canary;
 
   return reading.status === "firing" ? { ...rest, firing: true } : rest;
+};
+
+const rememberSent = (
+  sent: ReadonlySet<string>,
+  desks: Readonly<Record<string, DeskValue>>
+) => {
+  const latest = new Set(Object.values(desks).map((desk) => desk.sent));
+  const recent = sent.size - SENT_MEMORY;
+
+  return [...sent].filter((id, index) => index >= recent || latest.has(id));
 };
 
 const forgetIdle = (
@@ -858,14 +873,15 @@ export const collectDeskWake = Effect.fn("Alarm.collectDeskWake")(
     }
 
     const { clear: _clear, ...rest } = state;
+    const remembered = forgetIdle(desks, watched, now);
 
     return withCanary(
       {
         ...rest,
-        desks: forgetIdle(desks, watched, now),
+        desks: remembered,
         pending: Object.fromEntries(pending),
         readings,
-        sent: [...sent],
+        sent: rememberSent(sent, remembered),
         waiting: Object.fromEntries(waiting),
       },
       canary
