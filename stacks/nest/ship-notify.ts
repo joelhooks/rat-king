@@ -125,8 +125,23 @@ export const prepareShipNotification = Effect.fn("Ship.prepareNotification")(
       Effect.gen(function* resolveTargets() {
         const directory = yield* Directory;
 
+        const listed =
+          skipUnknown === true
+            ? new Set(
+                (yield* directory.list).flatMap(({ aliases, name }) => [
+                  name,
+                  ...aliases,
+                ])
+              )
+            : undefined;
+
+        const wanted =
+          listed === undefined
+            ? ship.notify.to
+            : ship.notify.to.filter((name) => listed.has(name));
+
         const resolved = yield* Effect.all(
-          ship.notify.to.map((name) =>
+          wanted.map((name) =>
             directory
               .resolve(name)
               .pipe(
