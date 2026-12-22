@@ -470,9 +470,18 @@ const settledDelivery = (
     : next;
 };
 
+const splitRecipients = (
+  { key, recipients }: typeof Notice.Type,
+  stuck: ReadonlySet<string>
+) => ({
+  held: recipients.filter((name) => stuck.has(`${key} ${name}`)),
+  ready: recipients.filter((name) => !stuck.has(`${key} ${name}`)),
+});
+
 const queuePrepared = (
   journal: AlarmJournalValue,
   notice: typeof Notice.Type,
+  held: readonly string[],
   prepared: readonly (typeof Delivery.Type)[],
   now: number
 ): AlarmJournalValue => {
@@ -480,7 +489,13 @@ const queuePrepared = (
 
   const next = {
     ...journal,
-    notices: journal.notices.filter((item) => item !== notice),
+    notices: journal.notices.flatMap((item) => {
+      if (item !== notice) {
+        return [item];
+      }
+
+      return held.length === 0 ? [] : [{ ...item, recipients: held }];
+    }),
     pending: [
       ...journal.pending,
       ...(history
@@ -500,6 +515,44 @@ const queuePrepared = (
       }
     : next;
 };
+
+const prepareNotices = Effect.fn("Alarm.prepareNotices")(
+  function* prepareNotices<R>(
+    start: AlarmJournalValue,
+    ports: AlarmPorts<R>,
+    now: number,
+    allowed: (key: AlarmKeyValue) => boolean
+  ) {
+    let current = start;
+    const stuck = new Set<string>();
+
+    for (const notice of current.notices) {
+      const { held, ready } = splitRecipients(notice, stuck);
+
+      if ((held.length > 0 && ready.length === 0) || !allowed(notice.key)) {
+        continue;
+      }
+
+      const prepared = yield* ports
+        .prepare(notice.key, ready, notice.text)
+        .pipe(Effect.option);
+
+      if (Option.isNone(prepared)) {
+        for (const recipient of ready) {
+          stuck.add(`${notice.key} ${recipient}`);
+        }
+
+        yield* ports.unavailable;
+        continue;
+      }
+
+      current = queuePrepared(current, notice, held, prepared.value, now);
+      yield* ports.save(current);
+    }
+
+    return current;
+  }
+);
 
 const sendPending = Effect.fn("Alarm.sendPending")(function* sendPending<R>(
   start: AlarmJournalValue,
@@ -917,33 +970,10 @@ export const alarmCycle = Effect.fn("Alarm.cycle")(function* alarmCycle<R>(
 
   yield* ports.save(current);
 
-  const preparing = new Set<AlarmKeyValue>();
+  const allowed = (key: AlarmKeyValue) => mailDispatchAllowed(key, facts, now);
 
-  for (const notice of current.notices) {
-    if (
-      preparing.has(notice.key) ||
-      !mailDispatchAllowed(notice.key, facts, now)
-    ) {
-      continue;
-    }
-
-    const prepared = yield* ports
-      .prepare(notice.key, notice.recipients, notice.text)
-      .pipe(Effect.option);
-
-    if (Option.isNone(prepared)) {
-      preparing.add(notice.key);
-      yield* ports.unavailable;
-      continue;
-    }
-
-    current = queuePrepared(current, notice, prepared.value, now);
-    yield* ports.save(current);
-  }
-
-  current = yield* sendPending(current, ports, now, (key) =>
-    mailDispatchAllowed(key, facts, now)
-  );
+  current = yield* prepareNotices(current, ports, now, allowed);
+  current = yield* sendPending(current, ports, now, allowed);
 
   return current;
 });

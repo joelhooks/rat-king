@@ -337,6 +337,7 @@ const flaky = Effect.fn("Test.flaky")(function* flaky(
   broken: typeof Stage.Type
 ) {
   const envelope = yield* envelopeOf;
+  const gone = new Set<string>();
   const outage = { on: false };
   const sent: (typeof Delivery.Type)[] = [];
 
@@ -350,8 +351,16 @@ const flaky = Effect.fn("Test.flaky")(function* flaky(
   const ports: AlarmPorts<never> = {
     prepare: (key, recipients, text) =>
       gate("prepare").pipe(
-        Effect.as(
-          recipients.map((recipient) => ({ envelope, key, recipient, text }))
+        Effect.andThen(
+          Effect.suspend(() => {
+            const known = recipients.filter((name) => !gone.has(name));
+
+            return known.length === 0
+              ? Effect.fail(new FleetError({ reason: "Fixture unresolved" }))
+              : Effect.succeed(
+                  known.map((recipient) => ({ envelope, key, recipient, text }))
+                );
+          })
         )
       ),
     save: () => Effect.void,
@@ -366,7 +375,7 @@ const flaky = Effect.fn("Test.flaky")(function* flaky(
     unavailable: Effect.void,
   };
 
-  return { outage, ports, sent };
+  return { gone, outage, ports, sent };
 });
 
 it.effect.prop(
@@ -504,5 +513,209 @@ it.effect.prop(
         "client.drift",
         "backup.sessions-index",
       ]);
+    })
+);
+
+it.effect.prop(
+  "an owner who left before their all-clear could be sent never holds up the next owner's warning or all-clear",
+  { outage: Schema.Boolean },
+  ({ outage: failing }) =>
+    Effect.gen(function* departedOwner() {
+      const { gone, outage, ports, sent } = yield* flaky("prepare");
+
+      const warned = yield* runTicks(
+        emptyJournal,
+        [tick(at, "waiting")],
+        ports
+      );
+
+      const before = new Set(sent.map(({ recipient }) => recipient));
+
+      sent.length = 0;
+      outage.on = failing;
+      gone.add("reader-owner");
+
+      const stuck = yield* runTicks(
+        warned,
+        [tick(at + MINUTE, "drained")],
+        ports
+      );
+
+      expect(stuck.notices).not.toEqual([]);
+      sent.length = 0;
+      outage.on = false;
+
+      const told = (mark: string) =>
+        new Set(
+          sent.flatMap(({ key, recipient, text = "" }) =>
+            text.startsWith(mark) ? [`${key} ${recipient}`] : []
+          )
+        );
+
+      const expected = new Set([
+        `${KEYS[1]} next-owner`,
+        ...[...before, "next-owner"].flatMap((name) =>
+          name === "reader-owner" ? [] : [`${KEYS[0]} ${name}`]
+        ),
+      ]);
+
+      const again = yield* runTicks(
+        stuck,
+        [owned(tick(at + 2 * MINUTE, "waiting"), true)],
+        ports
+      );
+
+      expect(told("🚨")).toEqual(expected);
+      expect(told("✅")).toEqual(new Set());
+
+      yield* runTicks(
+        again,
+        [owned(tick(at + 3 * MINUTE, "drained"), true)],
+        ports
+      );
+
+      expect(told("✅")).toEqual(expected);
+    })
+);
+
+const NAMES = ["a", "b", "c"];
+
+const People = Schema.Literals(["a", "b", "c", "ab", "ac", "bc", "abc"]);
+
+const queuedFor = (queue: readonly (typeof People.Type)[]) =>
+  queue.map((people, index) => ({
+    incident: at + index,
+    key: "client.drift" as const,
+    kind: "fire" as const,
+    recipients: NAMES.filter((name) => people.includes(name)),
+    text: `${index}`,
+  }));
+
+const Queue = Schema.Array(People).check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(6)
+);
+
+const owedAfter = (
+  queue: readonly (typeof People.Type)[],
+  away: typeof People.Type
+) => {
+  const owed = new Map<string, string[]>();
+
+  for (const [index, people] of queue.entries()) {
+    const ready = NAMES.filter(
+      (name) => people.includes(name) && !owed.has(name)
+    );
+
+    if (ready.every((name) => away.includes(name))) {
+      for (const name of ready) {
+        owed.set(name, []);
+      }
+    }
+
+    for (const [name, texts] of owed) {
+      if (people.includes(name)) {
+        texts.push(`${index}`);
+      }
+    }
+  }
+
+  return owed;
+};
+
+it.effect.prop(
+  "nobody waits on another person: whoever can be reached gets their queued messages in order at once, and whoever was held gets theirs when they are back",
+  {
+    away: People,
+    queue: Queue,
+  },
+  ({ away, queue }) =>
+    Effect.gen(function* perPerson() {
+      const { gone, ports, sent } = yield* flaky("prepare");
+      const owed = owedAfter(queue, away);
+
+      const received = (name: string) =>
+        sent.flatMap(({ recipient, text }) =>
+          recipient === name ? [text] : []
+        );
+
+      for (const name of NAMES) {
+        if (away.includes(name)) {
+          gone.add(name);
+        }
+      }
+
+      const waiting = yield* runTicks(
+        {
+          ...emptyJournal,
+          notices: queuedFor(queue),
+        },
+        [tick(at + MINUTE, "missed")],
+        ports
+      );
+
+      for (const name of NAMES) {
+        expect(received(name)).toEqual(
+          queue.flatMap((people, index) =>
+            people.includes(name) && !gone.has(name) ? [`${index}`] : []
+          )
+        );
+      }
+
+      sent.length = 0;
+      gone.clear();
+
+      const settled = yield* runTicks(
+        waiting,
+        [tick(at + 2 * MINUTE, "missed")],
+        ports
+      );
+
+      for (const name of NAMES) {
+        expect(received(name)).toEqual(owed.get(name) ?? []);
+      }
+
+      expect(settled.notices).toEqual([]);
+    })
+);
+
+it.effect.prop(
+  "one failed attempt to prepare a message costs nobody a message, a repeat or the order",
+  {
+    failed: Schema.Int.check(Schema.isBetween({ maximum: 6, minimum: 1 })),
+    queue: Queue,
+  },
+  ({ failed, queue }) =>
+    Effect.gen(function* oneBlip() {
+      const { ports, sent } = yield* flaky("prepare");
+      let calls = 0;
+
+      yield* runTicks(
+        { ...emptyJournal, notices: queuedFor(queue) },
+        [tick(at + MINUTE, "missed"), tick(at + 2 * MINUTE, "missed")],
+        {
+          ...ports,
+          prepare: (key, recipients, text) =>
+            Effect.suspend(() => {
+              calls += 1;
+
+              return calls === failed
+                ? Effect.fail(new FleetError({ reason: "Fixture blip" }))
+                : ports.prepare(key, recipients, text);
+            }),
+        }
+      );
+
+      for (const name of NAMES) {
+        expect(
+          sent.flatMap(({ recipient, text }) =>
+            recipient === name ? [text] : []
+          )
+        ).toEqual(
+          queue.flatMap((people, index) =>
+            people.includes(name) ? [`${index}`] : []
+          )
+        );
+      }
     })
 );
