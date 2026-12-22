@@ -264,6 +264,22 @@ export class Agent extends ProductionAgent {
     );
   }
 
+  staleSubmission(tid: string, present: boolean) {
+    const key = `${second}/${tid}`;
+
+    if (present) {
+      this.ctx.storage.sql.exec(
+        "INSERT INTO agent_loop SELECT ?,value FROM agent_loop WHERE json_extract(value,'$._tag')='submitted'",
+        key
+      );
+    } else {
+      this.ctx.storage.sql.exec(
+        "DELETE FROM agent_loop WHERE request_id=?",
+        key
+      );
+    }
+  }
+
   crashAtPause() {
     this.ctx.storage.sql.exec(
       "UPDATE agent_loop_meta SET value='6' WHERE key='failures'"
@@ -322,6 +338,7 @@ export class Agent extends ProductionAgent {
 
 interface Fixture extends Bindings {
   readonly DESK_FIXTURE: string;
+  readonly OPERATOR_FIXTURE: string;
   readonly PHASE: string;
   readonly AGENT_IDENTITIES_CREDENTIAL: string;
   readonly AGENT: DurableObjectNamespace<Agent>;
@@ -333,7 +350,7 @@ const assert = (condition: boolean, message: string) =>
 
 const read = Effect.fn("Test.hostedRead")(function* read(
   env: Fixture,
-  method: "status" | "checkActivation" | "drop",
+  method: "status" | "checkActivation" | "drop" | "dropTarget",
   caller?: typeof Identity.Type,
   options: {
     readonly did?: string;
@@ -379,10 +396,15 @@ const read = Effect.fn("Test.hostedRead")(function* read(
 const deskIdentity = (env: Fixture) =>
   Schema.decodeEffect(Schema.fromJsonString(Identity))(env.DESK_FIXTURE);
 
+const operatorIdentity = (env: Fixture) =>
+  Schema.decodeEffect(Schema.fromJsonString(Identity))(env.OPERATOR_FIXTURE);
+
 const checkSetup = Effect.fn("Test.setup")(function* checkSetup(env: Fixture) {
   const desk = yield* deskIdentity(env);
 
-  const [recipient, operator] = yield* Schema.decodeEffect(
+  const operator = yield* operatorIdentity(env);
+
+  const [recipient] = yield* Schema.decodeEffect(
     Schema.fromJsonString(Schema.Tuple([Identity, Identity]))
   )(env.AGENT_IDENTITIES_CREDENTIAL);
 
@@ -639,6 +661,83 @@ const proveGateway = Effect.fn("Test.gateway")(function* gateway(env: Fixture) {
   }
 });
 
+const noTarget = Effect.fn("Test.noTarget")(function* noTarget(env: Fixture) {
+  const response = yield* read(
+    env,
+    "dropTarget",
+    yield* operatorIdentity(env),
+    { did: second }
+  );
+
+  yield* assert(
+    response.status === 409 &&
+      response.headers.get("cache-control") === "no-store" &&
+      (yield* Effect.promise(() => response.text())) ===
+        '{"error":"NoDropTarget"}',
+    "Missing or stale question exposed a target"
+  );
+});
+
+const lookupTarget = Effect.fn("Test.lookupTarget")(function* lookupTarget(
+  env: Fixture,
+  stuck: Defs.MessageRefValue
+) {
+  const operator = yield* operatorIdentity(env);
+
+  const agents = yield* Schema.decodeEffect(
+    Schema.fromJsonString(Schema.Tuple([Identity, Identity]))
+  )(env.AGENT_IDENTITIES_CREDENTIAL);
+
+  for (const caller of [undefined, ...agents, yield* deskIdentity(env)]) {
+    for (const method of ["dropTarget", "drop"] as const) {
+      const response = yield* read(
+        env,
+        method,
+        caller,
+        method === "drop"
+          ? { body: JSON.stringify(stuck), did: second, verb: "POST" }
+          : { did: second }
+      );
+
+      yield* assert(
+        response.status === (caller ? 403 : 401) &&
+          (yield* Effect.promise(() => response.text())) === "",
+        "Non-operator could inspect or drop a question"
+      );
+    }
+  }
+
+  yield* assert(
+    (yield* read(env, "dropTarget", operator, { did: second, verb: "POST" }))
+      .status === 405,
+    "POST allowed for lookup"
+  );
+  const response = yield* read(env, "dropTarget", operator, { did: second });
+  yield* assert(
+    response.status === 200 &&
+      response.headers.get("cache-control") === "no-store",
+    "Operator could not look up a private target"
+  );
+  const body = yield* Effect.promise(() => response.text());
+
+  const found = yield* Schema.decodeEffect(
+    Schema.fromJsonString(
+      Schema.Struct({
+        messageId: Schema.String,
+        senderDid: Schema.String,
+      })
+    ),
+    { onExcessProperty: "error" }
+  )(body);
+
+  yield* assert(
+    found.senderDid === stuck.senderDid && found.messageId === stuck.messageId,
+    "Wrong submitted question"
+  );
+
+  return body;
+});
+
 const proveDrop = Effect.fn("Test.proveDrop")(function* proveDrop(
   env: Fixture,
   operator: typeof Identity.Type,
@@ -667,15 +766,10 @@ const proveDrop = Effect.fn("Test.proveDrop")(function* proveDrop(
   const drop = (caller: typeof Identity.Type | undefined, body: string) =>
     read(env, "drop", caller, { body, did: second, verb: "POST" });
 
-  const body = JSON.stringify(stuck);
-  yield* assert(
-    (yield* drop(undefined, body)).status === 401,
-    "Anonymous drop accepted"
-  );
-  yield* assert(
-    (yield* drop(yield* deskIdentity(env), body)).status === 403,
-    "Notice desk could drop mail"
-  );
+  yield* Effect.promise(() => peer.staleSubmission(stuck.messageId, true));
+  yield* noTarget(env);
+  yield* Effect.promise(() => peer.staleSubmission(stuck.messageId, false));
+  const body = yield* lookupTarget(env, stuck);
   yield* assert(
     (yield* read(env, "drop", operator, { did: second })).status === 405,
     "GET dropped mail"
@@ -698,6 +792,7 @@ const proveDrop = Effect.fn("Test.proveDrop")(function* proveDrop(
     paused.paused && paused.pausedSince !== null && paused.lastDrop === null,
     "Six 401s failed to pause"
   );
+  yield* Effect.promise(() => peer.staleSubmission(stuck.messageId, true));
   yield* assert(
     (yield* drop(operator, body)).status === 200,
     "Operator could not release a stuck question"
@@ -706,6 +801,8 @@ const proveDrop = Effect.fn("Test.proveDrop")(function* proveDrop(
     (yield* drop(operator, body)).status === 409,
     "Repeated drop affected another question"
   );
+  yield* noTarget(env);
+  yield* Effect.promise(() => peer.staleSubmission(stuck.messageId, false));
   const resume = yield* read(env, "status", operator, { did: second });
   yield* Schema.decodeUnknownEffect(
     Schema.Struct({
@@ -840,7 +937,8 @@ const gatewayCases = Effect.fn("Test.gatewayCases")(function* gatewayCases(
     })
   );
 
-  yield* proveDrop(env, sender, stuck, next);
+  yield* noTarget(env);
+  yield* proveDrop(env, yield* operatorIdentity(env), stuck, next);
 });
 
 const configure = Effect.fn("Test.configure")(function* configure(

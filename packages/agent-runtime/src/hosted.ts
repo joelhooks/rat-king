@@ -35,6 +35,7 @@ import {
 import type { HostedLimits, LimitBindings } from "./hosted-limits.ts";
 import { journalSqlite } from "./journal-sqlite.ts";
 import {
+  Journal,
   AgentJournal,
   AgentKeys,
   AgentMailbox,
@@ -222,7 +223,9 @@ export interface HostedAdapter<Env extends HostedBindings> {
   readonly gatewayTimeoutMs?: number;
 }
 
-type DrainTail = Promise<void> | Promise<boolean>;
+type DropTarget = Pick<Defs.MessageRefValue, "senderDid" | "messageId">;
+
+type DrainTail = Promise<void> | Promise<boolean> | Promise<DropTarget | null>;
 
 const drainInterval = 60_000;
 
@@ -477,6 +480,53 @@ export const makeHostedAgent = <Env extends HostedBindings>(
       return Effect.runPromise(this.setup);
     }
 
+    private async canDrop(previous: DrainTail) {
+      await Promise.allSettled([previous]);
+      const status = await this.status();
+
+      const [journal] = this.ctx.storage.sql.exec(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_loop'"
+      );
+
+      return (
+        status.consecutiveFailures > 0 &&
+        activationTime(this.env.AGENT_WAKE_SINCE) !== null &&
+        limitsFor(this.env) !== null &&
+        journal !== undefined
+      );
+    }
+
+    dropTarget() {
+      const task = this.targetAfter(this.tail);
+      this.tail = task;
+
+      return task;
+    }
+
+    private async targetAfter(previous: DrainTail): Promise<DropTarget | null> {
+      if (!(await this.canDrop(previous))) {
+        return null;
+      }
+
+      const [row, other] = this.ctx.storage.sql.exec(
+        "SELECT request_id, value FROM agent_loop WHERE json_extract(value,'$._tag')='submitted' LIMIT 2"
+      );
+
+      if (!row || other) {
+        return null;
+      }
+
+      Schema.decodeUnknownSync(Schema.fromJsonString(Journal.cases.submitted))(
+        row.value
+      );
+      const id = Schema.decodeUnknownSync(Schema.String)(row.request_id);
+      const [senderDid, messageId, extra] = id.split("/");
+
+      return extra === undefined
+        ? Schema.decodeUnknownSync(Defs.MessageRef)({ messageId, senderDid })
+        : null;
+    }
+
     drop(message: Defs.MessageRefValue) {
       const task = this.dropAfter(this.tail, message);
       this.tail = task;
@@ -488,14 +538,7 @@ export const makeHostedAgent = <Env extends HostedBindings>(
       previous: DrainTail,
       message: Defs.MessageRefValue
     ) {
-      await Promise.allSettled([previous]);
-      const status = await this.status();
-
-      if (
-        status.consecutiveFailures === 0 ||
-        activationTime(this.env.AGENT_WAKE_SINCE) === null ||
-        limitsFor(this.env) === null
-      ) {
+      if (!(await this.canDrop(previous))) {
         return false;
       }
 

@@ -77,8 +77,10 @@ it.effect(
 
       const desk = yield* identity("did:web:desk.example.invalid");
 
+      const operator = yield* identity("did:web:operator.example.invalid");
+
       const docs = yield* Effect.all(
-        [...pair, desk].map((entry) => document(entry))
+        [...pair, desk, operator].map((entry) => document(entry))
       );
 
       let output = "";
@@ -126,7 +128,8 @@ it.effect(
             DID_DOCUMENTS: JSON.stringify(documents),
             HOSTED_AGENTS: JSON.stringify(hosts),
             ISSUER_DID_TEMPLATE: "did:web:{agent}.example.invalid",
-            OPERATOR_DIDS: JSON.stringify(["did:web:two.example.invalid"]),
+            OPERATOR_DIDS: JSON.stringify([operator.did]),
+            OPERATOR_FIXTURE: JSON.stringify(operator),
             PHASE: phase,
           }),
           { mode: 0o600 }

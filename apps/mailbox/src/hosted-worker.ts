@@ -2,6 +2,7 @@
 /* oxlint-disable typescript/promise-function-async -- Direct RPC and Worker fetch boundaries. */
 import { makeHostedAgent } from "@rat-king/agent-runtime/hosted";
 import type { HostedBindings } from "@rat-king/agent-runtime/hosted";
+import * as DropTarget from "@rat-king/lexicon/agent.dropTarget";
 import * as Defs from "@rat-king/lexicon/defs";
 import { Clock, Effect, Layer, Schema } from "effect";
 
@@ -18,6 +19,16 @@ export const Agent = makeHostedAgent<Bindings & HostedBindings>({
 });
 
 export class Mailbox extends BaseMailbox {
+  isDelivered(message: Pick<Defs.MessageRefValue, "senderDid" | "messageId">) {
+    const [row] = this.ctx.storage.sql.exec(
+      "SELECT 1 FROM messages WHERE sender=? AND tid=? AND json_extract(value,'$.current.state')='delivered'",
+      message.senderDid,
+      message.messageId
+    );
+
+    return row !== undefined;
+  }
+
   oldestDeliveredAt() {
     const [row] = this.ctx.storage.sql.exec(
       "SELECT MIN(json_extract(value,'$.current.recordedAt')) AS oldest FROM messages WHERE json_extract(value,'$.current.state')='delivered'"
@@ -43,6 +54,41 @@ const dropMethod = "sh.mschf.ratking.agent.drop";
 const headers = { "cache-control": "no-store" };
 
 const refuse = (status: number) => new Response(null, { headers, status });
+
+const lookup = Effect.fn("Hosted.dropTarget")(function* lookup(
+  env: HostedEnv,
+  url: URL
+) {
+  const params = yield* DropTarget.decodeParams([
+    ...url.searchParams.entries(),
+  ]).pipe(Effect.orElseSucceed(() => null));
+
+  if (!params || url.searchParams.getAll("did").length !== 1) {
+    return refuse(400);
+  }
+
+  const { did } = params;
+
+  const message = yield* Effect.tryPromise(() =>
+    env.AGENT.getByName(did).dropTarget()
+  );
+
+  if (
+    !message ||
+    !(yield* Effect.tryPromise(() =>
+      env.MAILBOX.getByName(did).isDelivered(message)
+    ))
+  ) {
+    return Response.json({ error: "NoDropTarget" }, { headers, status: 409 });
+  }
+
+  const { messageId, senderDid } = message;
+
+  return Response.json(
+    yield* Schema.encodeEffect(DropTarget.Output)({ messageId, senderDid }),
+    { headers }
+  );
+});
 
 const hostedRequest = Effect.fn("Hosted.request")(
   function* hostedRequest(
@@ -74,6 +120,7 @@ const hostedRequest = Effect.fn("Hosted.request")(
 
       if (
         nsid === dropMethod ||
+        nsid === DropTarget.Method.nsid ||
         desk === undefined ||
         caller !==
           (yield* resolveDeskName(env, desk).pipe(
@@ -92,6 +139,10 @@ const hostedRequest = Effect.fn("Hosted.request")(
 
     if (did === null || !hosts.includes(did)) {
       return refuse(404);
+    }
+
+    if (nsid === DropTarget.Method.nsid) {
+      return yield* lookup(env, url);
     }
 
     const agent = env.AGENT.getByName(did);
@@ -160,7 +211,12 @@ export default {
   ) => {
     const url = new URL(request.url);
 
-    for (const nsid of [statusMethod, checkMethod, dropMethod]) {
+    for (const nsid of [
+      statusMethod,
+      checkMethod,
+      dropMethod,
+      DropTarget.Method.nsid,
+    ]) {
       if (url.pathname === `/xrpc/${nsid}`) {
         return Effect.runPromise(hostedRequest(request, env, url, nsid));
       }
