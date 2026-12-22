@@ -55,7 +55,7 @@ After generating the fixture, run in a subshell with a new, empty, external stat
 )
 ```
 
-Check the Worker graph for `crons: ["* * * * *"]` on standby and `crons: []` on rehearsal. Require `OFFLINE_FIXTURE`, two creates, ten Worker binding creates and no stack actions in each independent first-create plan. Alchemy's `providerMode: live` identifies the provider implementation, not network access. These plans do not compare standby to rehearsal, check namespace IDs or prove the account is empty. Inspect the real diff before deployment and again before switching.
+Check the Worker graph for `crons: ["* * * * *"]` on standby and `crons: []` on rehearsal. Require `OFFLINE_FIXTURE`, two creates, fifteen Worker binding creates and no stack actions in each independent first-create plan. Alchemy's `providerMode: live` identifies the provider implementation, not network access. These plans do not compare standby to rehearsal, check namespace IDs or prove the account is empty. Release 15 added five of the fifteen: `AGENT_DAILY_REQUESTS`, `AGENT_NOTICE_DESK`, `AGENT_THREAD_ANSWERS`, `AGENT_THREAD_WINDOW_MS` and `AGENT_WAKE_SINCE`. The first real update of a standby deployed before it adds those five. Leave their `RAT_KING_AGENT_*` inputs unset. Inspect the real diff before deployment and again before switching.
 
 ## Desk deploy
 
