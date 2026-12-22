@@ -132,6 +132,7 @@ it.effect(
             AGENT_IDENTITIES_CREDENTIAL: JSON.stringify(identities),
             AGENT_MODEL: "faux",
             AGENT_NOTICE_DESK: "desk",
+            AGENT_STATUS_READER_DID: reader.did,
             ...threshold,
             AGENT_WAKE_SINCE: "2020-01-01T00:00:00Z",
             DESK_FIXTURE: JSON.stringify(desk),

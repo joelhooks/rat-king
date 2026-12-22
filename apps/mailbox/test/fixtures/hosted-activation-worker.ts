@@ -424,6 +424,26 @@ interface Fixture extends Bindings {
 const assert = (condition: boolean, message: string) =>
   condition ? Effect.void : Effect.fail(new TestFailure({ message }));
 
+const signedToken = Effect.fn("Test.signedToken")(function* signedToken(
+  env: Fixture,
+  caller: typeof Identity.Type,
+  nsid: string
+) {
+  const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+
+  return yield* serviceToken(
+    {
+      aud: `${env.SERVICE_DID}#mailbox`,
+      exp: now + 60,
+      iat: now,
+      iss: caller.did,
+      jti: base64url(crypto.getRandomValues(new Uint8Array(16))),
+      lxm: nsid,
+    },
+    yield* importSigning(caller)
+  );
+});
+
 const read = Effect.fn("Test.hostedRead")(function* read(
   env: Fixture,
   method:
@@ -465,19 +485,10 @@ const read = Effect.fn("Test.hostedRead")(function* read(
   }
 
   if (caller) {
-    const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
-
-    const token = yield* serviceToken(
-      {
-        aud: `${env.SERVICE_DID}#mailbox`,
-        exp: now + 60,
-        iat: now,
-        iss: caller.did,
-        jti: base64url(crypto.getRandomValues(new Uint8Array(16))),
-        lxm:
-          options.wrongMethod === true ? "sh.mschf.ratking.agent.drop" : nsid,
-      },
-      yield* importSigning(caller)
+    const token = yield* signedToken(
+      env,
+      caller,
+      options.wrongMethod === true ? "sh.mschf.ratking.agent.drop" : nsid
     );
 
     headers.set("authorization", `Bearer ${token}`);
@@ -565,6 +576,97 @@ const ordinaryReaderDenied = Effect.fn("Test.ordinaryReaderDenied")(
   }
 );
 
+const socketResult = Effect.fn("Test.socketResult")(function* socketResult(
+  env: Fixture,
+  caller: typeof Identity.Type,
+  params?: URLSearchParams
+) {
+  const nsid = params
+    ? "sh.mschf.ratking.mailbox.subscribe"
+    : "sh.mschf.ratking.mailbox.subscribeTraffic";
+
+  const url = new URL(`/xrpc/${nsid}`, "https://mail.example.invalid");
+
+  if (params) {
+    url.search = params.toString();
+  }
+
+  const token = yield* signedToken(env, caller, nsid);
+
+  const response = yield* Effect.promise(() =>
+    hosted.fetch(new Request(url, { headers: { upgrade: "websocket" } }), env)
+  );
+
+  const socket = response.webSocket;
+
+  if (response.status !== 101 || !socket) {
+    return yield* new TestFailure({
+      message: `${nsid} upgrade failed: ${response.status}`,
+    });
+  }
+
+  return yield* Effect.callback<number>((resume) => {
+    socket.accept();
+    socket.addEventListener("close", (event) => {
+      resume(Effect.succeed(event.code));
+    });
+    socket.addEventListener("message", () => {
+      socket.close(1000, "Done");
+      resume(Effect.succeed(0));
+    });
+    socket.send(JSON.stringify({ $type: `${nsid}#auth`, token }));
+
+    return Effect.sync(() => {
+      socket.close();
+    });
+  }).pipe(Effect.timeout("4 seconds"));
+});
+
+const proveSocketScope = Effect.fn("Test.socketScope")(
+  function* proveSocketScope(
+    env: Fixture,
+    caller: typeof Identity.Type,
+    expected: number
+  ) {
+    const { did } = caller;
+    const inbox = env.MAILBOX.getByName(did);
+    const expiresAt = stamp((yield* Clock.currentTimeMillis) + 60_000);
+
+    const raw = yield* Effect.promise(() =>
+      inbox.acquireLease(
+        JSON.stringify({
+          did,
+          expiresAt,
+          harness: {
+            $type: "sh.mschf.ratking.runtime.lease#other",
+            kind: "monitor",
+          },
+        })
+      )
+    );
+
+    const { generation, leaseId } = yield* Schema.decodeEffect(
+      Schema.fromJsonString(Lease.Main)
+    )(raw);
+
+    const params = new URLSearchParams({
+      generation: String(generation),
+      leaseId,
+      recipientDid: did,
+    });
+
+    const own = yield* socketResult(env, caller, params);
+    const traffic = yield* socketResult(env, caller);
+    yield* Effect.promise(() =>
+      inbox.releaseLease(JSON.stringify({ did, generation, leaseId }))
+    );
+    yield* assert(
+      own === expected && traffic === expected,
+      `Socket authorization: mailbox ${own}, traffic ${traffic}, expected ${expected}`
+    );
+  }
+);
+
 const proveStatusReader = Effect.fn("Test.statusReader")(
   function* proveStatusReader(env: Fixture) {
     const reader = yield* Schema.decodeEffect(Schema.fromJsonString(Identity))(
@@ -578,11 +680,14 @@ const proveStatusReader = Effect.fn("Test.statusReader")(
       OBSERVER_DIDS: "[]",
     };
 
+    const { AGENT_STATUS_READER_DID: _grant, ...unconfigured } = env;
     yield* assert(
-      (yield* read(env, "status", reader)).status === 403,
+      (yield* read(unconfigured, "status", reader)).status === 403,
       "Unconfigured status reader admitted"
     );
     yield* ordinaryReaderDenied(scoped, reader);
+    yield* proveSocketScope(env, yield* operatorIdentity(env), 0);
+    yield* proveSocketScope(env, reader, 4401);
     const result = yield* read(scoped, "status", reader);
     yield* assert(
       result.status === 200 &&

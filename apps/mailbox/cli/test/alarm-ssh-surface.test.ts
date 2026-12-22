@@ -216,6 +216,27 @@ it.effect.prop(
 
       expect(result.code, result.stdout + result.stderr).toBe(0);
 
+      const strict = yield* fixtureChild(
+        [
+          "--import",
+          preload,
+          "stacks/nest/cli.ts",
+          "alarm-check",
+          "--require-hosted",
+          "fixture-agent",
+        ],
+        home,
+        { FIXTURE_CAPTURE: capture, RAT_KING_STAGE_CONFIG: stage }
+      );
+
+      expect(strict.code).not.toBe(0);
+      expect(strict.stderr + strict.stdout).toContain(
+        "No matching enabled alarm.hostedTarget"
+      );
+      expect(strict.stderr + strict.stdout).toContain(
+        "rerun alarm-check --require-hosted fixture-agent"
+      );
+
       const lines = (yield* fs.readFileString(capture)).trim().split("\n");
 
       const digest = yield* Digest.Digest;

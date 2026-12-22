@@ -23,6 +23,7 @@ import type {
 } from "./alarm-desk-wake.ts";
 import {
   HostedCursor,
+  countHostedNotice,
   hostedKey,
   deferHostedClear,
   isHostedKey,
@@ -816,6 +817,7 @@ export const alarmCycle = Effect.fn("Alarm.cycle")(function* alarmCycle<R>(
       text,
     };
 
+    current = countHostedNotice(current, key, next.notice);
     current = rememberMailRecipients(current, notice);
 
     const notices = current.notices.filter(

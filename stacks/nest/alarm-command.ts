@@ -17,6 +17,7 @@ import {
   writeAlarmHeartbeat,
 } from "./alarm-heartbeat.ts";
 import { hostedProbe } from "./alarm-hosted-collector.ts";
+import { hostedNoticeLog } from "./alarm-hosted.ts";
 import { readAlarmJournal, saveAlarmJournal } from "./alarm-journal.ts";
 import {
   deskWakeMail,
@@ -343,6 +344,14 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
           (names, round) => collectDeskWakeHealth(config, names, round),
           settings,
           pagePort === undefined ? ports : { ...ports, page: pagePort }
+        ).pipe(
+          Effect.tap((journal) => {
+            const counts = hostedNoticeLog(prior, journal);
+
+            return counts === null
+              ? Effect.void
+              : Console.log(JSON.stringify(counts));
+          })
         );
 
         if (push === null || settings.push === undefined) {

@@ -23,8 +23,14 @@ import {
   identity,
 } from "../../../packages/mailbox-client/test/identity.ts";
 import { AlarmSettings } from "../../../stacks/nest/alarm-config.ts";
-import { hostedProbe } from "../../../stacks/nest/alarm-hosted-collector.ts";
-import { hostedReadings } from "../../../stacks/nest/alarm-hosted.ts";
+import {
+  hostedProbe,
+  requireHostedReading,
+} from "../../../stacks/nest/alarm-hosted-collector.ts";
+import {
+  hostedReadings,
+  hostedNoticeLog,
+} from "../../../stacks/nest/alarm-hosted.ts";
 import { AlarmRefused } from "../../../stacks/nest/alarm-refusal.ts";
 import type { AlarmFacts } from "../../../stacks/nest/alarm-sources.ts";
 import {
@@ -105,6 +111,7 @@ it.effect.prop(
         ...stage,
         alarm: {
           ...other,
+          enabled: true,
           hostedReaderSecret: secret,
           hostedTarget,
           notify: { directory: "/example/directory", secret: "alarm.invalid" },
@@ -223,6 +230,25 @@ it.effect.prop(
         });
         expect(yield* poll).toEqual({ hosted: { name, status: settled } });
 
+        const fresh = poll.pipe(
+          Effect.map(({ hosted }) => hostedReadings(hosted))
+        );
+
+        const gate = requireHostedReading(config.alarm, name, fresh);
+
+        for (const overdue of [false, true]) {
+          answer = Response.json(sample(8, overdue, busy));
+          expect((yield* gate)[key]?.status).toBe(overdue ? "firing" : "ok");
+        }
+
+        directory = JSON.stringify({ desk: entries.desk });
+        const changed = yield* gate.pipe(Effect.flip);
+        expect(changed.reason).toContain("RAT_KING_REMOTE_DID");
+        expect(changed.reason).toContain(
+          `alarm-check --require-hosted ${name}`
+        );
+        directory = JSON.stringify(entries);
+
         for (const failure of [
           Response.json(settled, { status: 403 }),
           Response.json(settled, { status: 503 }),
@@ -260,7 +286,7 @@ it.effect.prop(
             `GET https://mailbox.invalid/xrpc/${method}?did=${encodeURIComponent(did)}`,
           ])
         );
-        expect(identities).toEqual(Array.from({ length: 7 }, () => reader.did));
+        expect(identities).toEqual(Array.from({ length: 9 }, () => reader.did));
         expect(new Set(leases)).toEqual(new Set([secret]));
         expect(hostedReadings(unknown.hosted)[key]?.status).toBe("unknown");
       }).pipe(
@@ -289,6 +315,85 @@ it.effect.prop(
       );
     }),
   { arbitrary: { runs: 4 } }
+);
+
+it.effect.prop(
+  "required hosted read refuses a different or disabled target, missing data and failed measurements",
+  [AlarmSettings],
+  ([base]) =>
+    Effect.gen(function* requireCurrent() {
+      const settings = { ...base, enabled: true, hostedTarget };
+      const blocked = Effect.die("must not poll another target");
+
+      for (const request of [
+        requireHostedReading(settings, "other", blocked),
+        requireHostedReading({ ...settings, enabled: false }, name, blocked),
+        requireHostedReading(settings, name, Effect.succeed({})),
+        requireHostedReading(
+          settings,
+          name,
+          Effect.succeed({ [key]: { status: "off" as const } })
+        ),
+        requireHostedReading(
+          settings,
+          name,
+          Effect.fail(new FleetError({ reason: "offline" }))
+        ),
+      ]) {
+        const refusal = yield* request.pipe(Effect.flip);
+        expect(refusal.reason).toContain("rerun alarm-check --require-hosted");
+      }
+    }),
+  { arbitrary: { runs: 3 } }
+);
+
+it.effect.prop(
+  "six-minute episodes stay uncapped and count each queued warning and clear across restarts",
+  [AlarmSettings],
+  ([base]) =>
+    Effect.gen(function* count() {
+      const settings = { ...base, hostedTarget, renotifyMinutes: 120 };
+
+      const ports: AlarmPorts<never> = {
+        prepare: () => Effect.succeed([]),
+        save: () => Effect.void,
+        send: () => Effect.die("nothing prepared"),
+        unavailable: Effect.void,
+      };
+
+      const wire = Schema.fromJsonString(AlarmJournal);
+      let journal = emptyJournal;
+
+      for (let minute = 0; minute < 18; minute += 1) {
+        const prior = journal;
+        const episode = Math.floor(minute / 6) + 1;
+        const status = sample(episode, minute % 6 === 0, false);
+        journal = yield* alarmCycle(
+          prior,
+          { ...healthy, hosted: { name, status } },
+          minute * 60_000,
+          settings,
+          ports
+        ).pipe(
+          Effect.flatMap(Schema.encodeEffect(wire)),
+          Effect.flatMap(Schema.decodeEffect(wire))
+        );
+
+        const line = hostedNoticeLog(prior, journal);
+
+        if (minute % 6 === 0 || minute % 6 === 5) {
+          expect(line).toEqual({
+            alarm: "hosted-owner-notices",
+            clearsTotal: minute % 6 === 5 ? episode : episode - 1,
+            key,
+            warningsTotal: episode,
+          });
+        } else {
+          expect(line).toBeNull();
+        }
+      }
+    }),
+  { arbitrary: { runs: 3 } }
 );
 
 const testEnvelope = Schema.decodeUnknownEffect(Defs.EncryptedEnvelope)({

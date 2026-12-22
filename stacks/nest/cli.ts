@@ -20,7 +20,8 @@ import {
   secretSource,
 } from "../../packages/ratking-client/src/systemd-credentials.ts";
 import { alarmReadings, alarmWorker } from "./alarm-command.ts";
-import { alarmSourceMetadata } from "./alarm-config.ts";
+import { alarmSourceMetadata, HostedTarget } from "./alarm-config.ts";
+import { requireHostedReading } from "./alarm-hosted-collector.ts";
 import {
   alarmCommand,
   stageAlarmCheck,
@@ -50,6 +51,25 @@ import { shipJudgeCommand } from "./ship-judge.ts";
 import { withShipLock } from "./ship-lock.ts";
 import { FleetError, loadStageConfig, stageProvider } from "./stage-config.ts";
 import { usageCommand } from "./usage.ts";
+
+const alarmSelector = (flags: readonly string[]) =>
+  flags.length === 0
+    ? Effect.succeed(null)
+    : Schema.decodeUnknownEffect(
+        Schema.Tuple([
+          Schema.Literal("--require-hosted"),
+          HostedTarget.fields.name,
+        ])
+      )(flags).pipe(
+        Effect.map(([, name]) => ({ name })),
+        Effect.mapError(
+          () =>
+            new FleetError({
+              reason:
+                "Invalid hosted selector. Run alarm-check --require-hosted <name> with the configured agent name",
+            })
+        )
+      );
 
 const checkFlags = Effect.fn("Nest.checkFlags")(function* checkFlags(
   action: string,
@@ -131,7 +151,11 @@ const program = Effect.gen(function* launcher() {
   )(process.argv[2]).pipe(Effect.mapError(() => refuse("Unknown nest action")));
 
   const flags = process.argv.slice(3);
-  const selector = yield* checkFlags(action, flags);
+
+  const selector = yield* action === "alarm-check"
+    ? alarmSelector(flags)
+    : checkFlags(action, flags);
+
   const stageConfigPath = yield* Config.String("RAT_KING_STAGE_CONFIG");
   const config = yield* loadStageConfig;
 
@@ -247,7 +271,10 @@ const program = Effect.gen(function* launcher() {
 
         if (operation === "alarm-worker" || operation === "alarm-check") {
           if (config.ship === undefined) {
-            return yield* refuse("Ship configuration required");
+            return yield* new FleetError({
+              reason:
+                "Ship configuration missing. Configure ship and rerun the alarm command, using alarm-check --require-hosted <name> before activation",
+            });
           }
 
           const marker = runtime.readAlarmDeployMarker(
@@ -269,7 +296,10 @@ const program = Effect.gen(function* launcher() {
           }
 
           if (config.alarm === undefined) {
-            return yield* refuse("Alarm configuration required");
+            return yield* new FleetError({
+              reason:
+                "Alarm configuration missing. Configure the alarm and rerun alarm-check or alarm-check --require-hosted <name> before activation",
+            });
           }
 
           const readings = alarmReadings(
@@ -280,7 +310,12 @@ const program = Effect.gen(function* launcher() {
             runtime.mailboxStatus
           );
 
-          const checked = yield* stageAlarmCheck(config, readings);
+          const checked = yield* stageAlarmCheck(
+            config,
+            selector !== null && "name" in selector
+              ? requireHostedReading(config.alarm, selector.name, readings)
+              : readings
+          );
 
           return yield* Console.log(JSON.stringify(checked));
         }

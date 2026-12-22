@@ -1,13 +1,54 @@
 import { Effect, Schema } from "effect";
 import { FetchHttpClient } from "effect/http";
 
+import type { AlarmSettingsValue, AlarmReadingValue } from "./alarm-config.ts";
 import { isHostedDid } from "./alarm-config.ts";
 import type { HostedFact } from "./alarm-hosted.ts";
-import { HostedStatus } from "./alarm-hosted.ts";
+import { HostedStatus, hostedKey } from "./alarm-hosted.ts";
 import { readHostedStatus } from "./maintenance-lookup.ts";
 import { notificationDids, notificationIdentity } from "./ship-notify.ts";
 import { FleetError } from "./stage-config.ts";
 import type { StageConfigValue } from "./stage-config.ts";
+
+type HostedReadings = Partial<
+  Record<`hosted.unsettled/${string}`, AlarmReadingValue>
+>;
+
+export const requireHostedReading = Effect.fn("Alarm.requireHostedReading")(
+  function* requireHostedReading<A extends HostedReadings, E, R>(
+    settings: AlarmSettingsValue | undefined,
+    name: string,
+    read: Effect.Effect<A, E, R>
+  ) {
+    const key = hostedKey(name);
+
+    const retry = (reason: string) =>
+      new FleetError({
+        reason: `${key}: ${reason}. Fix the hosted alarm configuration and rerun alarm-check --require-hosted ${name} before activation`,
+      });
+
+    if (settings?.enabled !== true || settings.hostedTarget?.name !== name) {
+      return yield* retry("No matching enabled alarm.hostedTarget");
+    }
+
+    const readings = yield* read.pipe(
+      Effect.mapError(() => retry("Alarm measurements unavailable"))
+    );
+
+    const reading = readings[key];
+
+    if (reading?.status !== "ok" && reading?.status !== "firing") {
+      const detail =
+        reading?.status === "unknown"
+          ? (reading.evidence ?? "unknown")
+          : (reading?.status ?? "missing");
+
+      return yield* retry(`Fresh status required, got ${detail}`);
+    }
+
+    return readings;
+  }
+);
 
 interface HostedSample {
   readonly hosted?: typeof HostedFact.Type;
