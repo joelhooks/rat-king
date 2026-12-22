@@ -1,6 +1,7 @@
 import { open, seal, suite } from "@rat-king/envelope";
 import * as Defs from "@rat-king/lexicon/defs";
 import { Context, Effect, Match, Result, Schema } from "effect";
+import type { Scope } from "effect";
 import { createMachine, transition } from "xstate";
 
 import { AgentJournal, Journal } from "./agent-journal.ts";
@@ -37,12 +38,51 @@ export const loopLifecycle = createMachine({
     submitted: {
       on: {
         answered: { target: "answered" },
+        drop: { target: "failed" },
         unanswered: { target: "unanswered" },
       },
     },
     unanswered: { on: { failed: { target: "failed" } } },
   },
 });
+
+export const dropReason = "Operator dropped a stuck question";
+
+export const dropQuestion = Effect.fn("Agent.dropQuestion")(
+  function* dropQuestion(
+    acquire: Effect.Effect<LoopMailbox, HarnessFailure, Scope.Scope>,
+    journal: AgentJournal["Service"],
+    message: Defs.MessageRefValue
+  ) {
+    const requestId = `${message.senderDid}/${message.messageId}`;
+    const row = yield* journal.read(requestId);
+
+    if (!row || !Journal.guards.submitted(row)) {
+      return false;
+    }
+
+    const mailbox = yield* acquire;
+    const pending = yield* mailbox.pending();
+
+    if (
+      !pending.some(
+        ({ envelope: { aad } }) =>
+          aad.senderDid === message.senderDid &&
+          aad.messageId === message.messageId
+      )
+    ) {
+      return false;
+    }
+
+    yield* mailbox.fail(message, dropReason);
+    yield* journal.write(
+      requestId,
+      Journal.cases.failed.make({ droppedId: row.id, reason: dropReason })
+    );
+
+    return true;
+  }
+);
 
 export const drainLimit = 10;
 
@@ -52,6 +92,7 @@ export interface PendingMail {
 }
 
 export interface LoopMailbox {
+  readonly keepAlive?: Effect.Effect<never, HarnessFailure>;
   readonly ack: (
     message: Defs.MessageRefValue
   ) => Effect.Effect<void, HarnessFailure>;
@@ -140,7 +181,8 @@ export const drainMailbox = Effect.fn("Agent.drainMailbox")(
         return (
           row !== undefined &&
           (Journal.guards.pending(row) ||
-            (Journal.guards.submitted(row) && row.id === id))
+            (Journal.guards.submitted(row) && row.id === id) ||
+            (Journal.guards.failed(row) && row.droppedId === id))
         );
       })
     );

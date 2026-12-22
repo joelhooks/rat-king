@@ -1,4 +1,8 @@
 import { HarnessFailure } from "@rat-king/agent-runtime";
+import type {
+  HostedAdapter,
+  HostedBindings,
+} from "@rat-king/agent-runtime/hosted";
 import { AgentMailbox } from "@rat-king/agent-runtime/mailbox-loop";
 import type { LoopMailbox } from "@rat-king/agent-runtime/mailbox-loop";
 // @effect-diagnostics asyncFunction:off -- Local response.json Promise interface.
@@ -308,6 +312,7 @@ export const agentMailbox = (
         )
       ),
       fail: Effect.fn("AgentMailbox.fail")(function* fail(message, reason) {
+        yield* renew();
         yield* rpc("fail", () =>
           stub.settle(message.senderDid, message.messageId, "fail", reason)
         );
@@ -344,6 +349,10 @@ export const agentMailbox = (
 
         return yield* Effect.void;
       }),
+      keepAlive: Effect.sleep("30 seconds").pipe(
+        Effect.andThen(renew()),
+        Effect.forever
+      ),
       pending: () =>
         pendingSnapshot(
           did,
@@ -399,3 +408,18 @@ export const agentMailbox = (
           })
     )
   );
+
+export const hostedAdapter: Omit<
+  HostedAdapter<Bindings & HostedBindings>,
+  "outbound"
+> = {
+  desk: resolveDeskName,
+  liveDesk: resolveNoticeDesk,
+  mailbox: () => {
+    const cache = {};
+
+    return (env, did, signing) => agentMailbox(env, did, signing, cache);
+  },
+  noticeSender,
+  resolve: resolveAgentKey,
+};

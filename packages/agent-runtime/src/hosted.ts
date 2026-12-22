@@ -39,6 +39,8 @@ import {
   AgentKeys,
   AgentMailbox,
   drainMailbox,
+  dropQuestion,
+  dropReason,
 } from "./mailbox-loop.ts";
 import type { LoopKeys, LoopMailbox } from "./mailbox-loop.ts";
 import { ModelAccess, modelGatewayLayer } from "./model-access.ts";
@@ -80,6 +82,7 @@ const guardedModelLayer = (
   outbound: typeof fetch,
   limits: HostedLimits,
   incident: number,
+  silenceMs: number,
   timeoutMs: number
 ) =>
   Layer.effect(
@@ -164,6 +167,7 @@ const guardedModelLayer = (
             limits.disconnected(incident);
           },
           signal,
+          silenceMs,
           timeoutMs,
         });
 
@@ -214,8 +218,11 @@ export interface HostedAdapter<Env extends HostedBindings> {
   ) => Effect.Effect<LoopMailbox, HarnessFailure, Scope.Scope>;
   readonly resolve: (env: Env) => LoopKeys["resolve"];
   readonly outbound: typeof fetch;
+  readonly gatewaySilenceMs?: number;
   readonly gatewayTimeoutMs?: number;
 }
+
+type DrainTail = Promise<void> | Promise<boolean>;
 
 const drainInterval = 60_000;
 
@@ -310,11 +317,12 @@ export const makeHostedAgent = <Env extends HostedBindings>(
       transaction: (operation) => this.ctx.storage.transaction(operation),
     });
     private readonly mailbox = adapter.mailbox();
-    private tail: Promise<void> = Promise.resolve();
+    private tail: DrainTail = Promise.resolve();
     private wakes = 0;
 
     private harness(limits: HostedLimits, incident: number) {
-      const timeoutMs = adapter.gatewayTimeoutMs ?? 45_000;
+      const silenceMs = adapter.gatewaySilenceMs ?? 45_000;
+      const timeoutMs = adapter.gatewayTimeoutMs ?? 300_000;
       this.ctx.storage.sql.exec(
         "CREATE TABLE IF NOT EXISTS agent_loop (request_id TEXT PRIMARY KEY, value TEXT NOT NULL)"
       );
@@ -352,7 +360,14 @@ export const makeHostedAgent = <Env extends HostedBindings>(
         })
       ).pipe(
         Layer.provide(
-          guardedModelLayer(env, adapter.outbound, limits, incident, timeoutMs)
+          guardedModelLayer(
+            env,
+            adapter.outbound,
+            limits,
+            incident,
+            silenceMs,
+            timeoutMs
+          )
         ),
         Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown(env)))
       );
@@ -462,6 +477,51 @@ export const makeHostedAgent = <Env extends HostedBindings>(
       return Effect.runPromise(this.setup);
     }
 
+    drop(message: Defs.MessageRefValue) {
+      const task = this.dropAfter(this.tail, message);
+      this.tail = task;
+
+      return task;
+    }
+
+    private async dropAfter(
+      previous: DrainTail,
+      message: Defs.MessageRefValue
+    ) {
+      await Promise.allSettled([previous]);
+      const status = await this.status();
+
+      if (
+        status.consecutiveFailures === 0 ||
+        activationTime(this.env.AGENT_WAKE_SINCE) === null ||
+        limitsFor(this.env) === null
+      ) {
+        return false;
+      }
+
+      const dropped = await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen({ self: this }, function* drop() {
+            const { keys } = yield* this.verified;
+
+            const mailbox = this.mailbox(this.env, keys.did, keys.signing);
+
+            return yield* dropQuestion(mailbox, this.journal, message);
+          })
+        )
+      );
+
+      if (dropped) {
+        this.meta(
+          "last_drop_at",
+          String(Effect.runSync(Clock.currentTimeMillis))
+        );
+        await this.wake();
+      }
+
+      return dropped;
+    }
+
     async status() {
       const alarm = await this.ctx.storage.getAlarm();
       const now = Effect.runSync(Clock.currentTimeMillis);
@@ -477,7 +537,7 @@ export const makeHostedAgent = <Env extends HostedBindings>(
         tables.has("agent_loop_meta")
           ? [
               ...sql.exec(
-                "SELECT key,value FROM agent_loop_meta WHERE key IN ('failures','last_drain','paused_since')"
+                "SELECT key,value FROM agent_loop_meta WHERE key IN ('failures','last_drain','paused_since','last_drop_at')"
               ),
             ].map((row) => [row.key, row.value] as const)
           : []
@@ -487,6 +547,9 @@ export const makeHostedAgent = <Env extends HostedBindings>(
 
       return {
         consecutiveFailures: Number(meta.get("failures") ?? 0),
+        lastDrop: meta.has("last_drop_at")
+          ? { at: Number(meta.get("last_drop_at")), reason: dropReason }
+          : null,
         nextDrainAt: paused ? null : alarm,
         paused,
         pausedSince: paused ? Number(meta.get("paused_since")) || null : null,
@@ -540,9 +603,10 @@ export const makeHostedAgent = <Env extends HostedBindings>(
     }
 
     override alarm(): Promise<void> {
-      this.tail = this.drain(this.tail);
+      const task = this.drain(this.tail);
+      this.tail = task;
 
-      return this.tail;
+      return task;
     }
 
     private failures() {
@@ -631,6 +695,7 @@ export const makeHostedAgent = <Env extends HostedBindings>(
 
           const result = yield* drainMailbox({ limits, wakeSince }).pipe(
             Effect.raceFirst(limits.exhausted.pipe(Effect.as(held))),
+            Effect.raceFirst(mailbox.keepAlive ?? Effect.never),
             Effect.provide([
               this.harness(limits, incident),
               Layer.succeed(AgentKeys, keys),
@@ -665,7 +730,7 @@ export const makeHostedAgent = <Env extends HostedBindings>(
       );
     }
 
-    private async drain(previous: Promise<void>): Promise<void> {
+    private async drain(previous: DrainTail): Promise<void> {
       await Promise.allSettled([previous]);
 
       const wakeSince = activationTime(this.env.AGENT_WAKE_SINCE);

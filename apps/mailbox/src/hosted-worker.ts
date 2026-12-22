@@ -2,15 +2,10 @@
 /* oxlint-disable typescript/promise-function-async -- Direct RPC and Worker fetch boundaries. */
 import { makeHostedAgent } from "@rat-king/agent-runtime/hosted";
 import type { HostedBindings } from "@rat-king/agent-runtime/hosted";
+import * as Defs from "@rat-king/lexicon/defs";
 import { Clock, Effect, Layer, Schema } from "effect";
 
-import {
-  agentMailbox,
-  noticeSender,
-  resolveAgentKey,
-  resolveDeskName,
-  resolveNoticeDesk,
-} from "./agent-mailbox.ts";
+import { hostedAdapter, resolveDeskName } from "./agent-mailbox.ts";
 import { authenticate } from "./auth.ts";
 import type { Bindings } from "./bindings.ts";
 import { didAllowlist, documentsLayer } from "./documents.ts";
@@ -18,16 +13,8 @@ import { replayLayer } from "./replay.ts";
 import worker, { Mailbox as BaseMailbox } from "./worker.ts";
 
 export const Agent = makeHostedAgent<Bindings & HostedBindings>({
-  desk: resolveDeskName,
-  liveDesk: resolveNoticeDesk,
-  mailbox: () => {
-    const cache = {};
-
-    return (env, did, signing) => agentMailbox(env, did, signing, cache);
-  },
-  noticeSender,
+  ...hostedAdapter,
   outbound: globalThis.fetch.bind(globalThis),
-  resolve: resolveAgentKey,
 });
 
 export class Mailbox extends BaseMailbox {
@@ -51,18 +38,20 @@ const statusMethod = "sh.mschf.ratking.agent.status";
 
 const checkMethod = "sh.mschf.ratking.agent.checkActivation";
 
+const dropMethod = "sh.mschf.ratking.agent.drop";
+
 const headers = { "cache-control": "no-store" };
 
 const refuse = (status: number) => new Response(null, { headers, status });
 
-const hostedRead = Effect.fn("Hosted.read")(
-  function* hostedRead(
+const hostedRequest = Effect.fn("Hosted.request")(
+  function* hostedRequest(
     request: Request,
     env: HostedEnv,
     url: URL,
     nsid: string
   ) {
-    if (request.method !== "GET") {
+    if (request.method !== (nsid === dropMethod ? "POST" : "GET")) {
       return refuse(405);
     }
 
@@ -84,6 +73,7 @@ const hostedRead = Effect.fn("Hosted.read")(
       const desk = env.AGENT_NOTICE_DESK;
 
       if (
+        nsid === dropMethod ||
         desk === undefined ||
         caller !==
           (yield* resolveDeskName(env, desk).pipe(
@@ -106,6 +96,27 @@ const hostedRead = Effect.fn("Hosted.read")(
 
     const agent = env.AGENT.getByName(did);
 
+    if (nsid === dropMethod) {
+      const message = yield* Effect.tryPromise(() => request.json()).pipe(
+        Effect.flatMap(
+          Schema.decodeUnknownEffect(Defs.MessageRef, {
+            onExcessProperty: "error",
+          })
+        ),
+        Effect.orElseSucceed(() => null)
+      );
+
+      if (!message) {
+        return refuse(400);
+      }
+
+      const dropped = yield* Effect.tryPromise(() => agent.drop(message));
+
+      return dropped
+        ? Response.json({ dropped: true }, { headers })
+        : refuse(409);
+    }
+
     if (nsid === checkMethod) {
       const result = yield* Effect.tryPromise(() => agent.checkActivation());
 
@@ -126,6 +137,7 @@ const hostedRead = Effect.fn("Hosted.read")(
     return Response.json(
       {
         consecutiveFailures: status.consecutiveFailures,
+        lastDrop: status.lastDrop,
         nextDrainAt: status.nextDrainAt,
         oldestDeliveredAgeMs,
         paused: status.paused,
@@ -148,9 +160,9 @@ export default {
   ) => {
     const url = new URL(request.url);
 
-    for (const nsid of [statusMethod, checkMethod]) {
+    for (const nsid of [statusMethod, checkMethod, dropMethod]) {
       if (url.pathname === `/xrpc/${nsid}`) {
-        return Effect.runPromise(hostedRead(request, env, url, nsid));
+        return Effect.runPromise(hostedRequest(request, env, url, nsid));
       }
     }
 

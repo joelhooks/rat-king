@@ -28,6 +28,15 @@ export class Mailbox extends ProductionMailbox {
     ].length;
   }
 
+  receipt(tid: string) {
+    const [row] = this.ctx.storage.sql.exec(
+      "SELECT json_extract(value,'$.current.state') AS state,json_extract(value,'$.current.detail') AS detail,json_extract(value,'$.current.recordedAt') AS at FROM messages WHERE tid=?",
+      tid
+    );
+
+    return { at: row?.at, detail: row?.detail, state: row?.state };
+  }
+
   countMail() {
     return [...this.ctx.storage.sql.exec("SELECT tid FROM messages")].length;
   }
