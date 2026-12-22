@@ -411,6 +411,7 @@ const Mail = Schema.Struct({
     Schema.isMaxLength(3)
   ),
   copy: Schema.Boolean,
+  dismiss: Schema.Boolean,
   later: Schema.Boolean,
   quiet: Schema.Boolean,
 });
@@ -435,6 +436,12 @@ const received = (
   verified: true,
 });
 
+const dismissal = (spec: typeof Mail.Type) =>
+  spec.dismiss && !spec.accept ? true : undefined;
+
+const settleAs = (spec: typeof Mail.Type) =>
+  dismissal(spec) === true ? "dismiss" : "observe";
+
 const verdictFor = (spec: typeof Mail.Type): Verdict =>
   spec.later
     ? Verdicts.Later({
@@ -444,7 +451,7 @@ const verdictFor = (spec: typeof Mail.Type): Verdict =>
     : Verdicts.Next({ reason: Reasons.intent({ facts: ["cc"] }) });
 
 it.effect.prop(
-  "the view lists pending and accepted mail for its own seat only, with reply scopes and digest due times",
+  "the view lists pending, dismissed and accepted mail for its own seat only, with reply scopes and digest due times",
   [
     Arbitrary.schema(Schema.Array(Mail).check(Schema.isMaxLength(8))),
     Arbitrary.schema(Schema.Literals(["none", "self", "other"])),
@@ -458,11 +465,14 @@ it.effect.prop(
       yield* receipts.init;
 
       for (const [index, spec] of mails.entries()) {
-        yield* receipts.observe(
-          SEAT.name,
-          mailRow(received(index, spec), index, verdictFor(spec), SEAT.name),
-          0
+        const row = mailRow(
+          received(index, spec),
+          index,
+          verdictFor(spec),
+          SEAT.name
         );
+
+        yield* receipts[settleAs(spec)](SEAT.name, row, 0);
       }
 
       const accepted = mails.flatMap((spec, index) =>
@@ -544,6 +554,7 @@ it.effect.prop(
           { scope: "sender", to: ["peer"] },
           ...(others.length > 1 ? [{ scope: "all", to: others }] : []),
         ]);
+        expect(row?.dismissed).toBe(dismissal(spec));
         expect(row?.ask).toBe(spec.ask ? "open" : undefined);
         expect(row?.digestDueAt).toBe(
           spec.later ? "1970-01-01T00:01:00.000Z" : undefined
