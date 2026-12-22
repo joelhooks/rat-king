@@ -61,7 +61,8 @@ it.effect.prop(
         config,
         "digest.fail",
         names,
-        "Measurements unavailable: liveness"
+        "Measurements unavailable: liveness",
+        false
       ).pipe(
         withAlarmMailTransport,
         Effect.provide(secretStoreLayer({}).pipe(Layer.provideMerge(systemd)))

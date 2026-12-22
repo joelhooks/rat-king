@@ -340,6 +340,7 @@ const flaky = Effect.fn("Test.flaky")(function* flaky(
   const gone = new Set<string>();
   const outage = { on: false };
   const sent: (typeof Delivery.Type)[] = [];
+  const failures = { count: 0 };
 
   const gate = (stage: typeof broken) =>
     Effect.suspend(() =>
@@ -349,13 +350,13 @@ const flaky = Effect.fn("Test.flaky")(function* flaky(
     );
 
   const ports: AlarmPorts<never> = {
-    prepare: (key, recipients, text) =>
+    prepare: (key, recipients, text, over) =>
       gate("prepare").pipe(
         Effect.andThen(
           Effect.suspend(() => {
             const known = recipients.filter((name) => !gone.has(name));
 
-            return known.length === 0
+            return known.length === 0 && !over
               ? Effect.fail(new FleetError({ reason: "Fixture unresolved" }))
               : Effect.succeed(
                   known.map((recipient) => ({ envelope, key, recipient, text }))
@@ -372,10 +373,12 @@ const flaky = Effect.fn("Test.flaky")(function* flaky(
           })
         )
       ),
-    unavailable: Effect.void,
+    unavailable: Effect.sync(() => {
+      failures.count += 1;
+    }),
   };
 
-  return { gone, outage, ports, sent };
+  return { failures, gone, outage, ports, sent };
 });
 
 it.effect.prop(
@@ -521,7 +524,7 @@ it.effect.prop(
   { outage: Schema.Boolean },
   ({ outage: failing }) =>
     Effect.gen(function* departedOwner() {
-      const { gone, outage, ports, sent } = yield* flaky("prepare");
+      const { failures, gone, outage, ports, sent } = yield* flaky("prepare");
 
       const warned = yield* runTicks(
         emptyJournal,
@@ -541,8 +544,9 @@ it.effect.prop(
         ports
       );
 
-      expect(stuck.notices).not.toEqual([]);
+      expect(stuck.notices.length > 0).toBe(failing);
       sent.length = 0;
+      failures.count = 0;
       outage.on = false;
 
       const told = (mark: string) =>
@@ -568,13 +572,15 @@ it.effect.prop(
       expect(told("🚨")).toEqual(expected);
       expect(told("✅")).toEqual(new Set());
 
-      yield* runTicks(
+      const over = yield* runTicks(
         again,
         [owned(tick(at + 3 * MINUTE, "drained"), true)],
         ports
       );
 
       expect(told("✅")).toEqual(expected);
+      expect(over.notices).toEqual([]);
+      expect(failures.count).toBe(0);
     })
 );
 
@@ -695,13 +701,13 @@ it.effect.prop(
         [tick(at + MINUTE, "missed"), tick(at + 2 * MINUTE, "missed")],
         {
           ...ports,
-          prepare: (key, recipients, text) =>
+          prepare: (key, recipients, text, over) =>
             Effect.suspend(() => {
               calls += 1;
 
               return calls === failed
                 ? Effect.fail(new FleetError({ reason: "Fixture blip" }))
-                : ports.prepare(key, recipients, text);
+                : ports.prepare(key, recipients, text, over);
             }),
         }
       );
@@ -717,5 +723,80 @@ it.effect.prop(
           )
         );
       }
+    })
+);
+
+it.effect.prop(
+  "a warning that is still true and reaches nobody keeps failing until someone can be reached",
+  { cycles: Schema.Int.check(Schema.isBetween({ maximum: 5, minimum: 1 })) },
+  ({ cycles }) =>
+    Effect.gen(function* unreachableWarning() {
+      const { failures, gone, ports, sent } = yield* flaky("prepare");
+      gone.add("reader-owner");
+
+      const held = yield* runTicks(
+        emptyJournal,
+        Array.from({ length: cycles }, (_, index) =>
+          tick(at + index * MINUTE, "waiting")
+        ),
+        ports
+      );
+
+      expect(failures.count).toBe(cycles);
+      expect(sent.map(({ recipient }) => recipient)).not.toContain(
+        "reader-owner"
+      );
+      gone.clear();
+
+      const settled = yield* runTicks(
+        held,
+        [tick(at + cycles * MINUTE, "waiting")],
+        ports
+      );
+
+      expect(settled.notices).toEqual([]);
+      expect(sent.map(({ recipient }) => recipient)).toContain("reader-owner");
+    })
+);
+
+it.effect.prop(
+  "someone who left before their old warning could be sent never fails a later cycle",
+  { cycles: Schema.Int.check(Schema.isBetween({ maximum: 5, minimum: 1 })) },
+  ({ cycles }) =>
+    Effect.gen(function* unsentWarning() {
+      const { failures, gone, outage, ports, sent } = yield* flaky("prepare");
+
+      outage.on = true;
+
+      const queued = yield* runTicks(
+        emptyJournal,
+        [tick(at, "waiting"), tick(at + MINUTE, "drained")],
+        ports
+      );
+
+      expect(sent).toEqual([]);
+      expect(
+        new Set(
+          queued.notices.flatMap(({ kind, recipients }) =>
+            recipients.includes("reader-owner") ? [kind] : []
+          )
+        )
+      ).toEqual(new Set(["clear", "fire"]));
+
+      outage.on = false;
+      gone.add("reader-owner");
+      failures.count = 0;
+
+      const settled = yield* runTicks(
+        queued,
+        Array.from({ length: cycles }, (_, index) =>
+          owned(tick(at + (index + 2) * MINUTE, "waiting"), true)
+        ),
+        ports
+      );
+
+      expect(settled.notices).toEqual([]);
+      expect(failures.count).toBe(0);
+      expect(sent.map(({ recipient }) => recipient)).toContain("next-owner");
     })
 );

@@ -117,7 +117,8 @@ export interface AlarmPorts<R> {
   readonly prepare: (
     key: AlarmKeyValue,
     recipients: readonly string[],
-    text: string
+    text: string,
+    over: boolean
   ) => Effect.Effect<readonly (typeof Delivery.Type)[], FleetError, R>;
   readonly send: (
     delivery: typeof Delivery.Type
@@ -516,6 +517,13 @@ const queuePrepared = (
     : next;
 };
 
+const isOver = (
+  { alarms }: AlarmJournalValue,
+  { incident, key }: typeof Notice.Type
+) =>
+  key.startsWith("mail.") &&
+  (alarms[key]?.value !== "firing" || alarms[key].context.since !== incident);
+
 const prepareNotices = Effect.fn("Alarm.prepareNotices")(
   function* prepareNotices<R>(
     start: AlarmJournalValue,
@@ -534,7 +542,7 @@ const prepareNotices = Effect.fn("Alarm.prepareNotices")(
       }
 
       const prepared = yield* ports
-        .prepare(notice.key, ready, notice.text)
+        .prepare(notice.key, ready, notice.text, isOver(current, notice))
         .pipe(Effect.option);
 
       if (Option.isNone(prepared)) {
@@ -594,7 +602,7 @@ const sendPending = Effect.fn("Alarm.sendPending")(function* sendPending<R>(
       rerouted.add(result.successor);
 
       const prepared = yield* ports
-        .prepare(delivery.key, [result.successor], delivery.text)
+        .prepare(delivery.key, [result.successor], delivery.text, false)
         .pipe(Effect.option);
 
       if (Option.isSome(prepared)) {

@@ -207,7 +207,8 @@ export const prepareAlarmDeliveries = Effect.fn("Alarm.prepareDeliveries")(
     config: StageConfigValue,
     key: AlarmKeyValue,
     names: readonly string[],
-    text: string
+    text: string,
+    over: boolean
   ) {
     const prepared = yield* prepareAlarmMail(config, names, text, true);
 
@@ -215,7 +216,7 @@ export const prepareAlarmDeliveries = Effect.fn("Alarm.prepareDeliveries")(
       prepared.targets.some((item) => item.name === name)
     );
 
-    if (resolved.length === 0) {
+    if (resolved.length === 0 && !over) {
       return yield* new FleetError({
         reason: "Alarm recipient could not be resolved",
       });
