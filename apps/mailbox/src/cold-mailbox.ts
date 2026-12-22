@@ -2,10 +2,10 @@ import { Effect, flow } from "effect";
 
 import type { Bindings } from "./bindings.ts";
 import * as Hosted from "./hosted-worker.ts";
-import { readCut } from "./replica-queue.ts";
+import { knownReason, readCut } from "./replica-queue.ts";
 import type { ObjectReader } from "./replica-queue.ts";
 import { restore, standing } from "./replica-restore.ts";
-import { fauxCell } from "./replica.ts";
+import { coldFailure, fauxCell } from "./replica.ts";
 
 export const hydrate = (ctx: DurableObjectState, bucket: ObjectReader) =>
   Effect.gen(function* hydrateMailbox() {
@@ -24,7 +24,14 @@ export const hydrate = (ctx: DurableObjectState, bucket: ObjectReader) =>
     if (seed !== null) {
       restore(ctx, "MAILBOX", seed.body, seed.digest);
     }
-  }).pipe(Effect.catchCause(() => Effect.fail("COLD_RESTORE_FAILED")));
+  }).pipe(
+    Effect.catchCause((cause) =>
+      Effect.logError("REPLICA_COLD_FAILED", {
+        name: ctx.id.name,
+        reason: knownReason(cause) ?? "Read failed",
+      }).pipe(Effect.andThen(Effect.fail(coldFailure)))
+    )
+  );
 
 export class Mailbox extends Hosted.Mailbox {
   protected readonly replica: ObjectReader;
@@ -50,9 +57,15 @@ export class Mailbox extends Hosted.Mailbox {
     void ctx.blockConcurrencyWhile(
       flow(
         () =>
-          hydrate(ctx, env.REPLICA).pipe(
-            Effect.andThen(Effect.sync(() => activated?.(ctx)))
-          ),
+          activated === undefined
+            ? hydrate(ctx, env.REPLICA).pipe(Effect.ignore)
+            : hydrate(ctx, env.REPLICA).pipe(
+                Effect.andThen(
+                  Effect.sync(() => {
+                    activated(ctx);
+                  })
+                )
+              ),
         Effect.runPromise
       )
     );

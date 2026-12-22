@@ -2,19 +2,19 @@ import { Schema } from "effect";
 
 import { later } from "./holds.ts";
 
-const Event = Schema.Struct({
+const Entry = Schema.NullOr(
+  Schema.Struct({
+    isDirectory: Schema.optional(Schema.Boolean),
+    name: Schema.String,
+  })
+);
+
+const Notice = Schema.Struct({
   directory: Schema.String,
   eventNotification: Schema.Struct({
-    newEntry: Schema.optional(
-      Schema.NullOr(
-        Schema.Struct({
-          isDirectory: Schema.optional(Schema.Boolean),
-          name: Schema.String,
-        })
-      )
-    ),
+    newEntry: Schema.optional(Entry),
     newParentPath: Schema.optional(Schema.String),
-    oldEntry: Schema.optional(Schema.Unknown),
+    oldEntry: Schema.optional(Entry),
   }),
   tsNs: Schema.String.check(Schema.isPattern(/^\d{16,20}$/u)),
 });
@@ -47,74 +47,77 @@ export const joinEvent = (
   return line.trimEnd() === "}" ? ["", [text]] : [text, []];
 };
 
-export const eventCut = (line: string) => {
-  const { directory, eventNotification, tsNs } = Schema.decodeSync(
-    Schema.fromJsonString(Event)
-  )(line.replace(time, '$1"$2"'));
-
-  const { newEntry, newParentPath = "", oldEntry } = eventNotification;
-
-  const [, scope, level] =
-    pathPattern.exec(newParentPath === "" ? directory : newParentPath) ?? [];
+const locate = (folder: string, entry: typeof Entry.Type | undefined) => {
+  const [, scope, level] = pathPattern.exec(folder) ?? [];
 
   if (
     scope === undefined ||
     level === undefined ||
-    newEntry === undefined ||
-    newEntry === null ||
-    newEntry.isDirectory === true
+    entry === undefined ||
+    entry === null ||
+    entry.isDirectory === true
   ) {
-    return { tsNs };
+    return {};
   }
 
-  const [, lo, hi] = filename.exec(newEntry.name) ?? [];
-
+  const [, lo, hi] = filename.exec(entry.name) ?? [];
   const [, epoch] = epochName.exec(level) ?? [];
 
-  if (
-    epoch === undefined ||
+  return epoch === undefined ||
     BigInt(epoch) >= 2n ** 64n ||
     lo === undefined ||
     hi === undefined ||
     hi < lo
-  ) {
-    return { odd: scope, tsNs };
-  }
-
-  return {
-    cut: {
-      epoch,
-      hi,
-      lo,
-      name: newEntry.name,
-      rewrite: oldEntry !== undefined && oldEntry !== null,
-      scope,
-      watermark: `${BigInt(epoch).toString(16).padStart(16, "0")}:${hi}`,
-    },
-    tsNs,
-  };
+    ? { odd: scope }
+    : { file: { epoch, hi, lo, name: entry.name, scope } };
 };
 
-export type Cut = NonNullable<ReturnType<typeof eventCut>["cut"]>;
+export const eventCut = (line: string) => {
+  const { directory, eventNotification, tsNs } = Schema.decodeSync(
+    Schema.fromJsonString(Notice)
+  )(line.replace(time, '$1"$2"'));
+
+  const { newEntry, newParentPath = "", oldEntry } = eventNotification;
+  const folder = newParentPath === "" ? directory : newParentPath;
+  const { file, odd } = locate(folder, newEntry);
+  const { file: gone } = locate(directory, oldEntry);
+
+  const removal =
+    gone === undefined || (folder === directory && file?.name === gone.name)
+      ? undefined
+      : { epoch: gone.epoch, removed: true as const, scope: gone.scope };
+
+  const cut =
+    file === undefined
+      ? undefined
+      : {
+          ...file,
+          removed: false as const,
+          rewrite: oldEntry !== undefined && oldEntry !== null,
+          watermark: `${BigInt(file.epoch).toString(16).padStart(16, "0")}:${file.hi}`,
+        };
+
+  return { cut, odd, removal, tsNs };
+};
+
+type Event = ReturnType<typeof eventCut>;
+
+export type Cut = NonNullable<Event["cut"]>;
+
+export type Change = Cut | NonNullable<Event["removal"]>;
+
+interface Group {
+  readonly cuts: Change[];
+  odd: boolean;
+  readonly sampled: number;
+  watermark: string | null;
+}
 
 export const windowCuts = (lines: readonly string[]) => {
-  const groups = new Map<
-    string,
-    { cuts: Cut[]; odd: boolean; sampled: number; watermark: string | null }
-  >();
-
+  const groups = new Map<string, Group>();
   let tsNs = "";
 
-  for (const line of lines) {
-    const event = eventCut(line);
-    ({ tsNs } = event);
-
-    const scope = event.cut?.scope ?? event.odd;
-
-    if (scope === undefined) {
-      continue;
-    }
-
+  const join = (scope: string) => {
     const group = groups.get(scope) ?? {
       cuts: [],
       odd: false,
@@ -122,14 +125,28 @@ export const windowCuts = (lines: readonly string[]) => {
       watermark: null,
     };
 
-    if (event.cut === undefined) {
-      group.odd = true;
-    } else {
-      group.cuts.push(event.cut);
-      group.watermark = later(group.watermark, event.cut.watermark);
+    groups.set(scope, group);
+
+    return group;
+  };
+
+  for (const line of lines) {
+    const { cut, odd, removal, ...event } = eventCut(line);
+    ({ tsNs } = event);
+
+    if (removal !== undefined) {
+      join(removal.scope).cuts.push(removal);
     }
 
-    groups.set(scope, group);
+    if (odd !== undefined) {
+      join(odd).odd = true;
+    }
+
+    if (cut !== undefined) {
+      const group = join(cut.scope);
+      group.cuts.push(cut);
+      group.watermark = later(group.watermark, cut.watermark);
+    }
   }
 
   if (tsNs === "") {

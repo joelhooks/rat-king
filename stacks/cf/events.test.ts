@@ -4,7 +4,7 @@ import { Schema } from "effect";
 import { eventCut, joinEvent, windowCuts } from "./events.ts";
 
 it.prop(
-  "filer level zero creates, overwrites and renames into place keep the exact nanosecond resume cursor; GC, renames away and compactions do not replay",
+  "filer level zero creates, overwrites and renames into place keep the exact nanosecond resume cursor, objects deleted or renamed away are removals, and compactions are neither",
   {
     epoch: Schema.Int.check(
       Schema.isBetween({ maximum: 1_000_000, minimum: 1 })
@@ -21,8 +21,8 @@ it.prop(
       name: "0000000000000002-0000000000000002.ltx",
     };
 
-    const folder = (level: string) =>
-      `/buckets/faux-cells/cells/Mailbox:abc/ltx/e${epoch}/${level}`;
+    const folder = (level: string, at = epoch) =>
+      `/buckets/faux-cells/cells/Mailbox:abc/ltx/e${at}/${level}`;
 
     const event = (from: string | null, to: string | null) =>
       eventCut(
@@ -39,8 +39,16 @@ it.prop(
 
     const level = folder("0000");
 
+    const removal = {
+      epoch: String(epoch),
+      removed: true,
+      scope: "Mailbox:abc",
+    };
+
     for (const from of [null, level, "/buckets/faux-cells/tmp"]) {
-      expect(event(from, level)).toMatchObject({
+      const placed = event(from, level);
+      expect(placed.removal).toBeUndefined();
+      expect(placed).toMatchObject({
         cut: {
           name: entry.name,
           rewrite: from !== null,
@@ -51,8 +59,12 @@ it.prop(
       });
     }
 
-    expect(event(level, null)).toEqual({ tsNs });
-    expect(event(level, "/buckets/faux-cells/tmp")).toEqual({ tsNs });
+    expect(event(level, null)).toEqual({ removal, tsNs });
+    expect(event(level, "/buckets/faux-cells/tmp")).toEqual({ removal, tsNs });
+    expect(event(level, folder("0000", epoch + 1))).toMatchObject({
+      cut: { epoch: String(epoch + 1), rewrite: true },
+      removal,
+    });
     expect(event(null, folder("0001"))).toEqual({ tsNs });
   }
 );
@@ -172,7 +184,9 @@ it.prop(
       const group = groups.get(`Mailbox:${scope}`);
       expect(group?.odd).toBe(odd.includes(scope));
       expect(
-        group?.cuts.map((cut) => Number.parseInt(cut.watermark.slice(-16), 16))
+        group?.cuts.flatMap((cut) =>
+          cut.removed ? [] : [Number.parseInt(cut.watermark.slice(-16), 16)]
+        )
       ).toEqual(
         cells.flatMap((cell, index) => (cell === scope ? [index + 1] : []))
       );

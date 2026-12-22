@@ -209,3 +209,118 @@ it.live.prop(
     }),
   { arbitrary: { runs: 5 } }
 );
+
+it.live.prop(
+  "one pass applies the newest full copy of a cell first, so a cell that refuses every earlier cut catches up however many there are",
+  {
+    behind: Schema.Literals([0, 1, 5, 320]),
+    beyond: Schema.Int.check(Schema.isBetween({ maximum: 5, minimum: 0 })),
+    earlier: Schema.Boolean,
+  },
+  ({ behind, beyond, earlier }) =>
+    Effect.gen(function* reseeded() {
+      const now = yield* Clock.currentTimeMillis;
+
+      const cell = {
+        binding: "MAILBOX",
+        name: "did:web:cfpreview-reseed.test.invalid",
+      } as const;
+
+      const seed = behind + 2;
+      const store = new Map<string, string>();
+
+      for (let n = 2; n <= seed + beyond; n += 1) {
+        const full = n === seed || (earlier && n === 2);
+
+        const snapshot = {
+          ...cell,
+          data: {},
+          previous: full ? null : mark(n - 1),
+          watermark: mark(n),
+        };
+
+        const body = JSON.stringify(snapshot);
+        store.set(
+          pendingKey(snapshot),
+          JSON.stringify({ body, digest: textDigest(body), sampled: now })
+        );
+      }
+
+      const queue: Queue = {
+        delete: flow(
+          (key: string) =>
+            Effect.sync(() => {
+              store.delete(key);
+            }),
+          Effect.runPromise
+        ),
+        get: flow(
+          (key: string) =>
+            Effect.sync(() => {
+              const value = store.get(key);
+
+              return value === undefined
+                ? null
+                : Object.assign(new Response(value), {
+                    etag: value,
+                    size: value.length,
+                  });
+            }),
+          Effect.runPromise
+        ),
+        list: flow(
+          () =>
+            Effect.sync(() => ({
+              objects: [...store.keys()].flatMap((key) =>
+                key.startsWith("pending/")
+                  ? [{ key, uploaded: { getTime: constant(now) } }]
+                  : []
+              ),
+              truncated: false,
+            })),
+          Effect.runPromise
+        ),
+        put: flow(
+          (key: string, value: string | ReadableStream<Uint8Array>) =>
+            Effect.sync(() => {
+              if (!Schema.is(Schema.String)(value)) {
+                throw new TypeError("Unexpected poison");
+              }
+
+              store.set(key, value);
+
+              return { key };
+            }),
+          Effect.runPromise
+        ),
+      };
+
+      let current = "";
+
+      const pass = () =>
+        drain(queue, ({ previous, watermark }) =>
+          Effect.sync(() => {
+            if (watermark <= current) {
+              return false;
+            }
+
+            if (
+              watermark < mark(seed) ||
+              (previous !== null && previous !== current)
+            ) {
+              throw new Error("Refused by this release");
+            }
+
+            current = watermark;
+
+            return true;
+          })
+        );
+
+      expect(yield* pass()).toMatchObject({ failed: 0 });
+      expect(current >= mark(seed)).toBe(true);
+      expect(yield* pass()).toMatchObject({ backlog: false, failed: 0 });
+      expect([...store.values()]).toEqual([mark(seed + beyond)]);
+    }),
+  { arbitrary: { runs: 20 } }
+);

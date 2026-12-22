@@ -11,6 +11,7 @@ export class Mailbox extends ColdMailbox {
 
   get replicaStatus() {
     return hydrate(this.ctx, this.replica).pipe(
+      Effect.mapError((reason) => new Error(reason)),
       Effect.andThen(Effect.promise(localStatus.bind(null, this.ctx))),
       Effect.runPromise
     );
@@ -18,6 +19,7 @@ export class Mailbox extends ColdMailbox {
 
   restore(body: string, digest: string) {
     return hydrate(this.ctx, this.replica).pipe(
+      Effect.ignore,
       Effect.map(() => restore(this.ctx, "MAILBOX", body, digest)),
       Effect.runPromise
     );

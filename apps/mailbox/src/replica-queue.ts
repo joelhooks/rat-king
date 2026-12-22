@@ -115,11 +115,15 @@ const order = (items: readonly Item[]) => {
     cells.set(cell, group);
   }
 
-  const ordered = [...cells.values()].flatMap((group) =>
-    group
-      .toSorted((a, b) => a.key.localeCompare(b.key))
-      .map((item, index) => ({ index, item }))
-  );
+  const ordered = [...cells.values()].flatMap((group) => {
+    const chain = group.toSorted((a, b) => a.key.localeCompare(b.key));
+    const seed = chain.findLast((item) => item.key.endsWith("/seed"));
+
+    return [
+      ...(seed === undefined ? [] : [seed]),
+      ...chain.filter((item) => item !== seed),
+    ].map((item, index) => ({ index, item }));
+  });
 
   return ordered.toSorted(
     (a, b) =>
@@ -180,6 +184,14 @@ const reasons = [
   "Corrupt queue",
   "Oversize cut",
 ];
+
+export const knownReason = (cause: Cause.Cause<unknown>) => {
+  const failure = Cause.squash(cause);
+
+  return failure instanceof Error
+    ? reasons.find((message) => failure.message === message)
+    : undefined;
+};
 
 export const drain = Effect.fn("Replica.drain")(function* drain(
   bucket: Queue,
@@ -271,15 +283,10 @@ export const drain = Effect.fn("Replica.drain")(function* drain(
           blocked.add(cell);
           const failure = Cause.squash(cause);
 
-          const known =
-            failure instanceof Error
-              ? reasons.find((message) => failure.message === message)
-              : undefined;
-
           const deterministic =
             phase === "Read failed" && Schema.isSchemaError(failure)
               ? "Invalid cut"
-              : known;
+              : knownReason(cause);
 
           const reason = deterministic ?? phase;
           yield* Effect.logError("REPLICA_SYNC_FAILED", { cell, key, reason });

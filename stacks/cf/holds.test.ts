@@ -1,12 +1,13 @@
 import { NodeServices } from "@effect/platform-node";
 import { expect, it } from "@effect/vitest";
-import { Effect, FileSystem, Path, Schema, Stream } from "effect";
+import { Clock, Effect, FileSystem, Path, Schema, Stream } from "effect";
 import type { Scope } from "effect";
+import { constant, identity } from "effect/Function";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { cellKey, pendingKey } from "../../apps/mailbox/src/replica.ts";
 import { textDigest } from "../../packages/alchemy-nest/src/files.ts";
-import { contract, harness, mark, object, standin } from "./standin.ts";
+import { beacon, contract, harness, mark, object, standin } from "./standin.ts";
 
 const good = {
   binding: "AUTH_TOKENS",
@@ -40,6 +41,15 @@ const written = (
     tsNs: instant(stamp),
   });
 
+const removed = (scope: string, n: number, stamp: number, level = "e1") =>
+  JSON.stringify({
+    directory: `/buckets/faux-cells/cells/${scope}/ltx/${level}/0000`,
+    eventNotification: { newEntry: null, oldEntry: { name: object(n) } },
+    tsNs: instant(stamp),
+  });
+
+const older = (text: string) => text.replace("rowid", "order");
+
 const event = (cell: Cell, n: number, stamp: number, epoch = 1) =>
   written(cell.scope, object(n), stamp, { level: `e${epoch}` });
 
@@ -61,8 +71,16 @@ const relay = Effect.gen(function* relayFixture() {
   const inventory = path.join(dir, "inventory");
   yield* fs.makeDirectory(target, { recursive: true });
 
-  const agree = (text = contract) =>
-    fs.writeFileString(path.join(target, "contract"), text);
+  const agree = Effect.fn("test.agree")(function* agree(
+    change: (text: string) => string = identity,
+    age = 0
+  ) {
+    const now = yield* Clock.currentTimeMillis;
+    yield* fs.writeFileString(
+      path.join(target, "contract"),
+      change(beacon(now - age))
+    );
+  });
 
   yield* agree();
   const logs: string[] = [];
@@ -190,6 +208,8 @@ const relay = Effect.gen(function* relayFixture() {
           })
         )
       ),
+    retire: (cell: Cell, text: string) =>
+      fs.writeFileString(path.join(ltx(cell), "retired.json"), text),
     root,
     run,
     uninstall: (binary: string) => fs.remove(path.join(dir, binary)),
@@ -469,7 +489,7 @@ it.live.prop(
         } else if (kind === "absent") {
           yield* feed.disagree;
         } else if (kind === "differs") {
-          yield* feed.agree(contract.replace("rowid", "order"));
+          yield* feed.agree(older);
         } else if (kind === "inventory") {
           yield* feed.listing("[]");
         } else if (kind === "disk") {
@@ -535,24 +555,34 @@ it.live.prop(
 );
 
 it.live.prop(
-  "a seed publishes nothing until the standby advertises this relay's own contract",
+  "a seed publishes nothing until the standby has just advertised this relay's own contract",
   { held: Mark },
   ({ held }) =>
     every(
-      ["absent", "differs"] as const,
+      ["absent", "ahead", "differs", "stale", "undated"] as const,
       Effect.fnUntraced(function* unpaired(kind) {
         const feed = yield* relay;
         yield* feed.inventory(good);
         yield* feed.chain(good, { mark: held });
 
-        yield* kind === "absent"
-          ? feed.disagree
-          : feed.agree(contract.replace("rowid", "order"));
+        const late = "Standby contract is stale";
 
+        const { publish, reason } = {
+          absent: { publish: feed.disagree, reason: refusals.absent },
+          ahead: { publish: feed.agree(identity, -330_000), reason: late },
+          differs: { publish: feed.agree(older), reason: refusals.differs },
+          stale: { publish: feed.agree(identity, 330_000), reason: late },
+          undated: {
+            publish: feed.agree(constant(contract)),
+            reason: refusals.differs,
+          },
+        }[kind];
+
+        yield* publish;
         expect(yield* feed.run("seed")).toBe(1);
-        expect(feed.logs.at(-1)).toContain(refusals[kind]);
+        expect(feed.logs.at(-1)).toContain(reason);
         expect(yield* feed.published(good, null, held)).toBe(false);
-        yield* feed.agree();
+        yield* feed.agree(identity, 200_000);
         expect(yield* feed.run("seed")).toBe(0);
         expect(yield* feed.published(good, null, held)).toBe(true);
       })
@@ -585,7 +615,7 @@ it.live.prop(
         const turned = until(
           feed.cursor.pipe(Effect.map((cursor) => cursor === instant(2000)))
         ).pipe(
-          Effect.andThen(feed.agree("older").pipe(Effect.orDie)),
+          Effect.andThen(feed.agree(older).pipe(Effect.orDie)),
           Effect.as(retry ? [] : [event(good, 3, 3000)])
         );
 
@@ -667,11 +697,13 @@ it.live.prop(
   ({ at }) =>
     every(
       [
-        { changed: false, rewrite: false },
-        { changed: false, rewrite: true },
-        { changed: true, rewrite: false },
-        { changed: true, rewrite: true },
-      ],
+        { changed: false, rewrite: "none" },
+        { changed: false, rewrite: "overwritten" },
+        { changed: false, rewrite: "recreated" },
+        { changed: true, rewrite: "none" },
+        { changed: true, rewrite: "overwritten" },
+        { changed: true, rewrite: "recreated" },
+      ] as const,
       Effect.fnUntraced(function* rewritten({ changed, rewrite }) {
         const feed = yield* relay;
         yield* feed.inventory(good);
@@ -684,14 +716,18 @@ it.live.prop(
           value: changed ? "rewritten" : "",
         });
         yield* feed.forget;
-        const found = rewrite && changed;
+        const reread = rewrite !== "none";
+        const found = reread && changed;
 
         expect(
           yield* feed.run("tail", [
-            written(good.scope, object(at), 2000, { rewrite }),
+            ...(rewrite === "recreated" ? [removed(good.scope, at, 1900)] : []),
+            written(good.scope, object(at), 2000, {
+              rewrite: rewrite === "overwritten",
+            }),
           ])
         ).toBe(found ? 1 : 0);
-        expect(yield* feed.calls).toBe(rewrite ? "whole 2\n" : "");
+        expect(yield* feed.calls).toBe(reread ? "whole 2\n" : "");
         expect(yield* feed.held).toMatchObject(
           found ? [{ reason: "Source rewrote its published head" }] : []
         );
@@ -707,11 +743,68 @@ it.live.prop(
 );
 
 it.live.prop(
+  "a deleted object makes the relay read its cell again unless the source retired that epoch, and never holds a cell it has not published",
+  { changed: Schema.Boolean },
+  ({ changed }) =>
+    every(
+      ["absent", "kept", "later", "retired", "unreadable"] as const,
+      Effect.fnUntraced(function* deleted(kind) {
+        const feed = yield* relay;
+        yield* feed.inventory(good);
+        yield* feed.chain(good, { mark: 1 });
+        yield* feed.cut(good, 2);
+        expect(yield* feed.run("seed")).toBe(0);
+        expect(yield* feed.run("tail", [event(good, 2, 1000)])).toBe(0);
+        yield* feed.chain(good, { mark: 2, value: changed ? "changed" : "" });
+
+        const retirement = {
+          absent: "",
+          kept: '{"retired_below":1}',
+          later: '{"retired_below":2}',
+          retired: '{"retired_below":2}',
+          unreadable: "{",
+        }[kind];
+
+        if (retirement !== "") {
+          yield* feed.retire(good, retirement);
+        }
+
+        yield* feed.inventory(good, bad);
+        yield* feed.forget;
+        const reread = kind !== "retired";
+        const found = reread && changed;
+
+        expect(
+          yield* feed.run("tail", [
+            ...(kind === "later" ? [removed(good.scope, 1, 1900, "e2")] : []),
+            removed(good.scope, 1, 2000),
+            removed(bad.scope, 1, 2100),
+            removed("AuthTokens:gone", 1, 2200),
+          ])
+        ).toBe(found ? 1 : 0);
+        expect(yield* feed.calls).toBe(reread ? "whole 2\n" : "");
+        expect(yield* feed.held).toMatchObject(
+          found
+            ? [
+                {
+                  reason: "Source rewrote its published head",
+                  scope: good.scope,
+                },
+              ]
+            : []
+        );
+        expect(yield* feed.cursor).toBe(instant(2200));
+      })
+    ),
+  { arbitrary: { runs: 2 }, timeout: 240_000 }
+);
+
+it.live.prop(
   "a held cell's rebuild never delays another cell, and what arrives for it meanwhile is published or keeps it held",
   { first: Schema.Boolean },
   ({ first }) =>
     every(
-      ["cut", "none", "odd", "seed"] as const,
+      ["cut", "none", "odd", "removal", "seed"] as const,
       Effect.fnUntraced(function* overlap(arrival) {
         const feed = yield* relay;
         yield* feed.inventory(...(arrival === "seed" ? [bad] : [good, bad]));
@@ -730,6 +823,7 @@ it.live.prop(
           event(good, 2, 2000),
           ...(arrival === "cut" ? [event(bad, 3, 3000)] : []),
           ...(arrival === "odd" ? [written(bad.scope, "junk", 3000)] : []),
+          ...(arrival === "removal" ? [removed(bad.scope, 2, 3000)] : []),
         ];
 
         const started = until(
@@ -740,9 +834,7 @@ it.live.prop(
           ? feed.published(good, null, 1)
           : feed.cursor.pipe(
               Effect.map(
-                (cursor) =>
-                  cursor ===
-                  instant(arrival === "cut" || arrival === "odd" ? 3000 : 2000)
+                (cursor) => cursor === instant(arrival === "none" ? 2000 : 3000)
               )
             );
 
@@ -781,6 +873,9 @@ it.live.prop(
         );
 
         expect(passed).toBe(true);
+        expect((yield* feed.calls).split("whole 2").length - 1).toBe(
+          arrival === "removal" ? 2 : 1
+        );
         expect(code).toBe(arrival === "odd" ? 1 : 0);
         expect(yield* feed.published(bad, 1, 2)).toBe(true);
         expect(yield* feed.held).toMatchObject(

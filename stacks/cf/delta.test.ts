@@ -9,6 +9,7 @@ import { expect, it } from "@effect/vitest";
 import { Clock, Effect, FileSystem, Path, Schema } from "effect";
 
 import { pendingKey, tables } from "../../apps/mailbox/src/replica.ts";
+import { textDigest } from "../../packages/alchemy-nest/src/files.ts";
 import { document, makeIdentity } from "../../tools/cf-measure/identities.ts";
 import { serveLocal } from "../../tools/cf-measure/local.ts";
 import { exportCell } from "./export.ts";
@@ -429,4 +430,124 @@ it.live.prop(
       ])
     ),
   { arbitrary: { runs: 2 }, timeout: 60_000 }
+);
+
+const Bodies = Schema.Struct({ delta: Schema.String, reseed: Schema.String });
+
+const Inspected = Schema.Struct({
+  diverged: Schema.optional(Schema.Boolean),
+  failed: Schema.optional(Schema.String),
+  watermark: Schema.optional(Schema.NullOr(Schema.String)),
+});
+
+it.live.prop(
+  "a mailbox whose cold seed no longer fits this release says so, and a reseed repairs it with or without earlier cuts queued, but a rehearsal still refuses to open it",
+  {
+    fault: Schema.Literals(["column", "table"]),
+    queued: Schema.Boolean,
+    suffix: Schema.Int.check(Schema.isBetween({ maximum: 999, minimum: 1 })),
+  },
+  ({ fault, queued, suffix }) =>
+    Effect.gen(function* staleSeed() {
+      const fs = yield* FileSystem.FileSystem;
+      const serve = yield* setup;
+      const origin = yield* serve(yield* fs.makeTempDirectoryScoped());
+      const maker = "did:web:cfpreview-maker.test.invalid";
+
+      const call = (
+        route: string,
+        name: string,
+        objects: Record<string, string> = {}
+      ) =>
+        Effect.promise(
+          fetch.bind(globalThis, `${origin}${route}`, {
+            body: JSON.stringify({ name, objects, probe: "reseeded" }),
+            method: "POST",
+          })
+        );
+
+      const answered = yield* call("/bodies", maker);
+
+      const made = yield* Schema.decodeUnknownEffect(Bodies)(
+        yield* Effect.promise(answered.json.bind(answered))
+      );
+
+      for (const kind of ["stale", "stale-activated"]) {
+        const name = `did:web:cfpreview-${kind}-${fault}-${suffix}.test.invalid`;
+        const cell = { binding: "MAILBOX", name } as const;
+
+        const inspected = Effect.gen(function* inspectedCell() {
+          const answer = yield* call("/inspect", name, {
+            "inspect/01234567-89ab-cdef-0123-456789abcdef":
+              JSON.stringify(cell),
+          });
+
+          return yield* Schema.decodeUnknownEffect(Inspected)(
+            yield* Effect.promise(answer.json.bind(answer))
+          );
+        });
+
+        const sampled = yield* Clock.currentTimeMillis;
+
+        const enveloped = (
+          text: string,
+          previous: string | null,
+          watermark: string
+        ) => {
+          const body = text.replaceAll(maker, name);
+
+          return {
+            [pendingKey({ ...cell, previous, watermark })]: JSON.stringify({
+              body,
+              digest: textDigest(body),
+              sampled,
+            }),
+          };
+        };
+
+        const delta = enveloped(
+          made.delta,
+          "0000000000000001:0000000000000001",
+          "0000000000000001:0000000000000002"
+        );
+
+        const reseeded = "0000000000000001:0000000000000003";
+
+        const reseed = enveloped(made.reseed, null, reseeded);
+        const all = queued ? { ...delta, ...reseed } : reseed;
+
+        const first = yield* inspected;
+
+        if (kind === "stale") {
+          expect(first).toEqual({ failed: "COLD_RESTORE_FAILED" });
+          expect((yield* call("/", name, delta)).status).toBe(409);
+
+          const repaired = yield* call("/", name, all);
+          expect(repaired.status).toBe(200);
+          expect(
+            yield* Effect.promise(repaired.json.bind(repaired))
+          ).toMatchObject({ applied: 1, failed: 0 });
+          expect(yield* inspected).toEqual({
+            diverged: false,
+            watermark: reseeded,
+          });
+
+          const opened = yield* call("/open", name);
+          expect(yield* Effect.promise(opened.json.bind(opened))).toBe(
+            "reseeded"
+          );
+        } else {
+          expect(first.failed).toBeDefined();
+          expect((yield* call("/", name, all)).status).toBe(409);
+        }
+      }
+    }).pipe(
+      Effect.scoped,
+      Effect.provide([
+        NodeCrypto.layer,
+        NodeHttpClient.layerUndici,
+        NodeServices.layer,
+      ])
+    ),
+  { arbitrary: { runs: 4 }, timeout: 120_000 }
 );

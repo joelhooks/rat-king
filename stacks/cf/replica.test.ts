@@ -9,7 +9,7 @@ import { expect, it } from "@effect/vitest";
 import { Clock, Config, Effect, FileSystem, Path, Schema } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-import { contract, pendingKey } from "../../apps/mailbox/src/replica.ts";
+import { pairing, pendingKey } from "../../apps/mailbox/src/replica.ts";
 import {
   exerciseModel,
   History,
@@ -120,8 +120,24 @@ it.live.prop(
         })
       );
 
-      expect(yield* Effect.promise(cron.json.bind(cron))).toEqual({
-        contract: { opening: "contract", published: contract, repeated: false },
+      const passed = yield* Schema.decodeUnknownEffect(
+        Schema.Struct({
+          contract: Schema.Struct({
+            opening: Schema.String,
+            published: Schema.String,
+            repeated: Schema.Boolean,
+          }),
+          pending: Schema.Int,
+          poison: Schema.Array(Schema.String),
+          receipts: Schema.Array(Schema.Boolean),
+        })
+      )(yield* Effect.promise(cron.json.bind(cron)));
+
+      expect(
+        pairing(passed.contract.published, yield* Clock.currentTimeMillis)
+      ).toBe("paired");
+      expect(passed).toMatchObject({
+        contract: { opening: "contract", repeated: true },
         pending: 0,
         poison: [poison.replace("pending/", "poison/")],
         receipts: [false, false],

@@ -19,6 +19,7 @@ import {
 import { HttpClient, HttpClientResponse } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
+import { beacon } from "../../apps/mailbox/src/replica.ts";
 import { freshInputs } from "../../tools/cf-measure/identities.ts";
 import { serveLocal } from "../../tools/cf-measure/local.ts";
 import { connect } from "../../tools/cf-replica/drill/cloud.ts";
@@ -353,6 +354,10 @@ it.live(
         ["The inspection ran before", amended({ challenge: false })],
         ["The quarantined bytes changed", { [rejected]: "{}" }],
         ["The standby contract differs", { contract: "{}" }],
+        [
+          "The standby contract is stale",
+          { contract: beacon(minted - 1_200_000) },
+        ],
         ["Wrong applied head", { [`applied/${id}`]: mark(1) }],
       ] as const) {
         site.objects = { ...settled, ...change };
@@ -411,6 +416,52 @@ it.live(
         site.objects = { ...standing, ...change };
         expect(yield* refusal(probeStatus(cloud, later, tag))).toBe(
           "The probe's head changed"
+        );
+      }
+
+      const cold = {
+        binding: "MAILBOX",
+        name: "did:web:cfpreview-cold.test.invalid",
+      } as const;
+
+      const reader = textDigest(`MAILBOX:${cold.name}`);
+      const kept = `cold/${cold.name}`;
+
+      const unseeded = {
+        ...standing,
+        ...reanswered(cold),
+        [`heads/${reader}`]: mark(2),
+      };
+
+      const seeded = { ...unseeded, [kept]: "" };
+
+      const unapplied = Object.fromEntries(
+        Object.entries(standing).filter(([key]) => key !== `applied/${id}`)
+      );
+
+      for (const [expected, target, objects] of [
+        ["passed", cold, seeded],
+        [
+          "The cell and applied/ differ",
+          cold,
+          { ...seeded, [`applied/${reader}`]: mark(1) },
+        ],
+        [
+          "The cell and heads/ differ",
+          cold,
+          { ...seeded, [`heads/${reader}`]: mark(1) },
+        ],
+        ["Cloudflare HTTP 404", cold, unseeded],
+        ["Cloudflare HTTP 404", cold, { ...unseeded, [`${kept}/other`]: "" }],
+        [
+          "Cloudflare HTTP 404",
+          cell,
+          { ...unapplied, [`cold/${cell.name}`]: "" },
+        ],
+      ] as const) {
+        site.objects = objects;
+        expect(yield* refusal(status(cloud, aged, target, "delta"))).toBe(
+          expected
         );
       }
 

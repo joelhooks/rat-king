@@ -10,7 +10,7 @@ import {
   Semaphore,
 } from "effect";
 
-import type { Cut } from "./events.ts";
+import type { Change } from "./events.ts";
 
 export class CellFault extends Schema.TaggedError<CellFault>()("CellFault", {
   reason: Schema.String,
@@ -58,7 +58,7 @@ export const openHolds = Effect.fn("Replica.holds")(function* openHolds(
   const path = yield* Path.Path;
   const dir = path.join(root, "held");
   const held = new Map<string, Held>();
-  const flights = new Map<string, Cut[]>();
+  const flights = new Map<string, Change[]>();
   const lock = yield* Semaphore.make(1);
 
   const exclusive = <A, E, R>(change: Effect.Effect<A, E, R>) =>
@@ -139,7 +139,7 @@ export const openHolds = Effect.fn("Replica.holds")(function* openHolds(
     raise: Effect.fn("Replica.raiseHold")(function* raise(
       scope: string,
       watermark: string | null,
-      cuts: readonly Cut[]
+      cuts: readonly Change[]
     ) {
       const hold = held.get(scope);
 

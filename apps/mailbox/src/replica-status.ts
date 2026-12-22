@@ -4,7 +4,7 @@ import { constant } from "effect/Function";
 import type { Queue } from "./replica-queue.ts";
 import { standing } from "./replica-restore.ts";
 import type { ReplicaBindings } from "./replica-worker.ts";
-import { Cell, fauxCell } from "./replica.ts";
+import { Cell, coldFailure, fauxCell } from "./replica.ts";
 import { trafficDid } from "./traffic-store.ts";
 
 export const localStatus = flow(
@@ -168,8 +168,13 @@ export const inspectReplica = Effect.fn("Replica.inspect")(function* inspect(
         Effect.catchCause((cause) => {
           const failure = Cause.squash(cause);
 
-          const failed = Schema.is(Schema.String)(failure)
-            ? failure
+          const reason =
+            failure instanceof Error && failure.message === coldFailure
+              ? coldFailure
+              : failure;
+
+          const failed = Schema.is(Schema.String)(reason)
+            ? reason
             : "Inspection failed";
 
           return Effect.logError("REPLICA_INSPECTION_FAILED", {

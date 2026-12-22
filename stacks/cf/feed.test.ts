@@ -1,11 +1,11 @@
 import { NodeServices } from "@effect/platform-node";
 import { expect, it } from "@effect/vitest";
-import { Effect, FileSystem, Path, Schema, Stream } from "effect";
+import { Clock, Effect, FileSystem, Path, Schema, Stream } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { pendingKey } from "../../apps/mailbox/src/replica.ts";
 import { Inventory } from "./feed.ts";
-import { contract, harness, mark, object, standin } from "./standin.ts";
+import { beacon, harness, mark, object, standin } from "./standin.ts";
 
 const stamp = (n: number, suffix: number) =>
   String(1_800_000_000_000_000_000n + BigInt(n + suffix));
@@ -82,7 +82,10 @@ it.live.prop(
         );
 
         yield* fs.makeDirectory(target, { recursive: true });
-        yield* fs.writeFileString(path.join(target, "contract"), contract);
+        yield* fs.writeFileString(
+          path.join(target, "contract"),
+          beacon(yield* Clock.currentTimeMillis)
+        );
         yield* fs.makeDirectory(source, { recursive: true });
 
         for (const n of [2, 3]) {

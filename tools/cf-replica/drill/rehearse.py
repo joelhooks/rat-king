@@ -140,7 +140,7 @@ def main():
         relay("delta", tag, says="RELAY_STOP unexpected source inventory")
 
         contract = subprocess.run(
-            ["node", "-e", 'import("./apps/mailbox/src/replica.ts").then((r) => process.stdout.write(r.contract))'],
+            ["node", "-e", 'import("./apps/mailbox/src/replica.ts").then((r) => process.stdout.write(r.beacon(Date.now())))'],
             capture_output=True,
             check=True,
             cwd=checkout,

@@ -14,6 +14,68 @@ import {
   verifyAlarm,
 } from "./replica-classes.ts";
 
+const reseeded = "0000000000000001:0000000000000003";
+
+const seedBody = (
+  ctx: DurableObjectState,
+  marker: string,
+  watermark: string
+) => {
+  const data = Object.fromEntries(
+    tables.MAILBOX.map((table) => {
+      const columns = [
+        "rowid",
+        ...Array.from(
+          ctx.storage.sql.exec(`PRAGMA table_info(${table})`),
+          (row) => row.name
+        ),
+      ];
+
+      return [
+        table,
+        {
+          columns,
+          removed: [],
+          rows:
+            table === "metadata"
+              ? [
+                  [1, "marker", marker],
+                  [2, "recipient", ctx.id.name],
+                ]
+              : [],
+        },
+      ];
+    })
+  );
+
+  return {
+    binding: "MAILBOX",
+    data,
+    name: ctx.id.name,
+    previous: null,
+    watermark,
+  };
+};
+
+const coldBody = (ctx: DurableObjectState) => {
+  const { data, ...cell } = seedBody(ctx, "hydrated", seed);
+  const { messages, ...others } = data;
+
+  if (messages === undefined || ctx.id.name?.includes("stale") !== true) {
+    return JSON.stringify({ ...cell, data });
+  }
+
+  return JSON.stringify({
+    ...cell,
+    data: ctx.id.name.includes("column")
+      ? {
+          ...others,
+          messages: { ...messages, columns: messages.columns.slice(0, -1) },
+        }
+      : others,
+  });
+};
+
 export class Mailbox extends ColdMailbox {
   private readonly cold: { published: boolean };
 
@@ -27,48 +89,19 @@ export class Mailbox extends ColdMailbox {
         return null;
       }
 
-      const data = Object.fromEntries(
-        tables.MAILBOX.map((table) => {
-          const columns = [
-            "rowid",
-            ...Array.from(
-              ctx.storage.sql.exec(`PRAGMA table_info(${table})`),
-              (row) => row.name
-            ),
-          ];
-
-          return [
-            table,
-            {
-              columns,
-              removed: [],
-              rows:
-                table === "metadata"
-                  ? [
-                      [1, "marker", "hydrated"],
-                      [2, "recipient", name],
-                    ]
-                  : [],
-            },
-          ];
-        })
-      );
-
-      const body = JSON.stringify({
-        binding: "MAILBOX",
-        data,
-        name,
-        previous: null,
-        watermark: seed,
-      });
+      const body = coldBody(ctx);
 
       return Object.assign(new Response(body), { size: body.length });
     };
 
-    super(ctx, {
-      ...env,
-      REPLICA: { get: flow(get, Effect.succeed, Effect.runPromise) },
-    });
+    super(
+      ctx,
+      {
+        ...env,
+        REPLICA: { get: flow(get, Effect.succeed, Effect.runPromise) },
+      },
+      name?.includes("activated") === true ? diverge : undefined
+    );
     this.cold = late;
     verifyAlarm(ctx, this.alarm);
   }
@@ -96,6 +129,13 @@ export class Mailbox extends ColdMailbox {
 
       return { after: yield* read(), before };
     }).pipe(Effect.runPromise);
+  }
+
+  bodies(marker: string) {
+    return {
+      delta: cutBody(this.ctx, "MAILBOX", marker, tail),
+      reseed: JSON.stringify(seedBody(this.ctx, marker, reseeded)),
+    };
   }
 
   probe() {

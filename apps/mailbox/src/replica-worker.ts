@@ -1,4 +1,4 @@
-import { Effect } from "effect";
+import { Clock, Effect } from "effect";
 import { constant } from "effect/Function";
 
 import { bundle } from "./bundle.ts";
@@ -10,7 +10,7 @@ import type { Mailbox } from "./replica-mailbox.ts";
 import { drain } from "./replica-queue.ts";
 import type { Queue } from "./replica-queue.ts";
 import { inspectReplica } from "./replica-status.ts";
-import { contract } from "./replica.ts";
+import { beacon } from "./replica.ts";
 
 export { Mailbox } from "./replica-mailbox.ts";
 
@@ -34,18 +34,9 @@ export interface ReplicaBindings {
 const advertise = Effect.fn("Replica.advertise")(function* advertise(
   bucket: Queue
 ) {
-  const held = yield* Effect.promise(constant(bucket.get("contract")));
+  const now = yield* Clock.currentTimeMillis;
 
-  if (
-    held !== null &&
-    (yield* Effect.promise(held.text.bind(held))) === contract
-  ) {
-    return yield* Effect.void;
-  }
-
-  yield* Effect.promise(constant(bucket.put("contract", contract)));
-
-  return yield* Effect.logInfo("REPLICA_CONTRACT_PUBLISHED");
+  return yield* Effect.promise(constant(bucket.put("contract", beacon(now))));
 });
 
 export const syncReplica = (env: ReplicaBindings) =>

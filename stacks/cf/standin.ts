@@ -1,6 +1,6 @@
 import { tables } from "@rat-king/mailbox/replica";
 
-export { contract } from "@rat-king/mailbox/replica";
+export { beacon, contract } from "@rat-king/mailbox/replica";
 
 export const standin = `#!/usr/bin/env node
 const fs=require('node:fs'),path=require('node:path'),{DatabaseSync}=require('node:sqlite');

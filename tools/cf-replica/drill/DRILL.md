@@ -14,7 +14,7 @@ Two people work in turn. The **account operator** holds the Cloudflare credentia
 
 ## Before the first live step
 
-Both operators use a clean checkout of **the same commit**. The Worker is deployed from it before the relay starts. A Worker from an older release does not know every table this relay sends and would quarantine the cuts. Each scheduled pass publishes the Worker's table list as the R2 object `contract`. The relay reads it and publishes nothing unless it matches its own, and `closed` checks the same thing.
+Both operators use a clean checkout of **the same commit**. The Worker is deployed from it before the relay starts. A Worker from an older release does not know every table this relay sends and would quarantine the cuts. Each scheduled pass writes the Worker's table list and the time as the R2 object `contract`. The relay reads it and publishes nothing unless it matches its own and is less than five minutes old. `closed` checks the same thing.
 
 Rehearse offline, with the examples built as in REPLICA.md plus `relay_cell`:
 
@@ -42,7 +42,7 @@ The account operator exports `CLOUDFLARE_ACCOUNT_ID` and Alchemy's standard Clou
 1. `bash tools/cf-replica/drill/standby.sh plan` prints the live plan, `REPLICA_PLAN_DIGEST` and `STANDBY_PLAN <commit>`. It keeps its state and encrypted fixture in a private directory outside the checkout and refuses a dirty checkout, a second writer or a missing fixture.
 2. Inspect the plan. Require stage `replica`, only the existing `snapshots` and `mailbox`, and no creation, replacement, deletion, or change to a namespace, the bucket, the fixture or a route. On a standby last deployed before release 15, expect five added plain-text bindings: `AGENT_DAILY_REQUESTS`, `AGENT_NOTICE_DESK`, `AGENT_THREAD_ANSWERS`, `AGENT_THREAD_WINDOW_MS` and `AGENT_WAKE_SINCE`. Record the five namespace IDs.
 3. `bash tools/cf-replica/drill/standby.sh deploy <commit> <digest>` applies that plan and prints `STANDBY_DEPLOYED`. Compare the namespace IDs with the recorded ones.
-4. Wait for one scheduled pass, then `drill closed` prints `STANDBY_CLOSED_PASS` and `CONTRACT_PAIRED_PASS`. Before that pass it says `No standby contract yet`.
+4. Wait for one scheduled pass, then `drill closed` prints `STANDBY_CLOSED_PASS` and `CONTRACT_PAIRED_PASS`. Before that pass it says `No standby contract yet`, or reports that the contract differs or is stale if an older Worker left one behind.
 5. At least 16 minutes after the deploy, `drill cron` prints `CRON_PASS`. It requires each of the minutes from 4 to 15 ago to have run without a failure and listed R2, so run any earlier it would credit the old Worker.
 
 If an earlier probe cell is still there, use it to prove that storage survived the deploy. Run `REPLICA_PROBE_APPROVED=true drill inspect AUTH_TOKENS did:web:cfpreview-probe-<uuid>.test.invalid`, wait for a pass, then `drill probe-status <original tag> <new tag>`. Expect `PROBE_FENCE_ALARM_PASS`.
@@ -59,7 +59,7 @@ If an earlier probe cell is still there, use it to prove that storage survived t
 1. Source: `python3 -I tools/cf-replica/drill/relay.py plan "$S"` prints `RELAY_PLAN <id> <scope> <name>`. All three are synthetic. Send the id and name to the account operator.
 2. Source: `REPLICA_FEED_APPROVED=true python3 -I tools/cf-replica/drill/relay.py seed "$S" <id>`, once. Expect `FILER_CREATE_PASS`, then `RELAY_PUBLISHED_PASS` with `event_to_readback_ms`.
 3. Source, after a scheduled pass: the same command with `verify-seed`. Expect `SOURCE_APPLIED_PASS` and save `lag_ms`. While the cut is still queued it stops with `not empty: pending`; wait and verify again.
-4. Account: `REPLICA_PROBE_APPROVED=true drill inspect AUTH_TOKENS <name>` prints `INSPECTION_QUEUED <tag>`. After a pass and within ten minutes, `drill status <tag> AUTH_TOKENS <name> seed` prints `CELL_FRESH_PASS 0000000000000001:0000000000000001`. The object's own watermark, `heads/` and `applied/` all agree.
+4. Account: `REPLICA_PROBE_APPROVED=true drill inspect AUTH_TOKENS <name>` prints `INSPECTION_QUEUED <tag>`. After a pass and within ten minutes, `drill status <tag> AUTH_TOKENS <name> seed` prints `CELL_FRESH_PASS 0000000000000001:0000000000000001`. The object's own watermark, `heads/` and `applied/` all agree. A mailbox that has only its cold seed has no `applied/` entry, so for that one the other two must agree.
 
 ## 4. Follow one change
 
@@ -72,7 +72,7 @@ If an earlier probe cell is still there, use it to prove that storage survived t
 
 Repeat section 1 from the same commit or a later reviewed one. With no new source write, repeat `verify-delta`, then inspect and `drill status ... delta` with a new tag. The watermark must not have moved.
 
-If a later commit changes the table list, stop the relay and let the queue drain before deploying it. The relay from the old commit refuses the new contract, and a Worker rolled back to a release from before contracts leaves the old object behind. `closed` catches that rollback by its commit; the relay does not.
+If a later commit changes the table list, stop the relay and let the queue drain before deploying it. The relay from the old commit refuses the new contract. If the change touches the mailbox tables, first load every cold-only mailbox as REPLICA.md describes. Stop the relay before a rollback too: a Worker from before contracts leaves the last one behind, and the relay goes on trusting it for up to five minutes. `closed` catches that rollback at once by its commit.
 
 ## 6. Cost (account)
 

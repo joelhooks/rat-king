@@ -3,8 +3,8 @@ import { refuse, textDigest } from "@rat-king/alchemy-nest/plan-tools";
 import {
   Cell,
   cellKey,
-  contract,
   fauxCell,
+  pairing,
   pendingKey,
   Snapshot,
 } from "@rat-king/mailbox/replica";
@@ -14,6 +14,7 @@ import {
   Config,
   Effect,
   FileSystem,
+  Option,
   Path,
   Schema,
   Semaphore,
@@ -27,7 +28,7 @@ import type { PlatformError } from "effect/PlatformError";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { joinEvent, windowCuts } from "./events.ts";
-import type { Cut } from "./events.ts";
+import type { Change, Cut } from "./events.ts";
 import { exportCell } from "./export.ts";
 import { CellFault, fault, openHolds, stateFault } from "./holds.ts";
 import { externalFile } from "./inputs.ts";
@@ -46,6 +47,12 @@ interface Image {
   readonly file: string;
   readonly watermark: string;
 }
+
+const Retired = Schema.fromJsonString(
+  Schema.Struct({
+    retired_below: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  })
+);
 
 const headFile = (cell: Entry) => textDigest(cellKey(cell));
 
@@ -295,11 +302,18 @@ export const runFeed = (
         refuse("Standby contract unavailable")
       );
 
-      if ((yield* fs.readFileString(file)) !== contract) {
-        return yield* refuse("Standby contract differs from this relay");
+      const verdict = pairing(
+        yield* fs.readFileString(file),
+        yield* Clock.currentTimeMillis
+      );
+
+      if (verdict === "stale") {
+        return yield* refuse("Standby contract is stale");
       }
 
-      return yield* Effect.void;
+      return yield* verdict === "paired"
+        ? Effect.void
+        : refuse("Standby contract differs from this relay");
     }, Effect.scoped);
 
     yield* paired();
@@ -419,16 +433,36 @@ export const runFeed = (
       return { bytes: Number((yield* fs.stat(ltx)).size), file, watermark };
     });
 
+    const retired = Effect.fn("Replica.retired")(function* retired(
+      source: string,
+      epoch: bigint
+    ) {
+      const file = yield* fs.makeTempFileScoped({ directory: root });
+
+      const mark = yield* fetch([
+        "copyto",
+        `${source}/retired.json`,
+        file,
+      ]).pipe(
+        Effect.andThen(fs.readFileString(file)),
+        Effect.map(Schema.decodeOption(Retired)),
+        Effect.catchTag("CellFault", () => Effect.succeed(Option.none()))
+      );
+
+      return Option.isSome(mark) && epoch < BigInt(mark.value.retired_below);
+    });
+
     const follow = Effect.fn("Replica.follow")(function* follow(
       cell: Entry,
       base: Image | undefined,
       reach: string | null,
-      cuts?: readonly Cut[]
+      cuts?: readonly Change[]
     ) {
       const source = `source:faux-cells/cells/${cell.scope}/ltx`;
       const spent = { ltxBytes: 0, transactions: 0 };
       let latest = base;
       let rewritten = false;
+      let removed = -1n;
 
       const whole = Effect.fn("Replica.whole")(function* whole(
         least: string | null
@@ -454,6 +488,12 @@ export const runFeed = (
       });
 
       for (const cut of cuts ?? []) {
+        if (cut.removed) {
+          const epoch = BigInt(cut.epoch);
+          removed = epoch > removed ? epoch : removed;
+          continue;
+        }
+
         if (latest === undefined) {
           return yield* fault("Missing seed");
         }
@@ -479,6 +519,10 @@ export const runFeed = (
         spent.transactions += 1;
       }
 
+      if (removed >= 0n && latest !== undefined && !rewritten) {
+        rewritten = !(yield* retired(source, removed));
+      }
+
       if (cuts === undefined || rewritten) {
         yield* advance(
           yield* whole(cuts === undefined ? reach : (latest?.watermark ?? null))
@@ -492,7 +536,7 @@ export const runFeed = (
       cell: Entry,
       sampled: number,
       reach: string | null,
-      cuts?: readonly Cut[]
+      cuts?: readonly Change[]
     ) =>
       Effect.scoped(
         Effect.gen(function* relayCell() {
@@ -655,6 +699,10 @@ export const runFeed = (
 
       for (const [scope, { cuts, odd, sampled, watermark }] of groups) {
         const cell = byScope.get(scope);
+
+        if (cell === undefined && !odd && watermark === null) {
+          continue;
+        }
 
         if (cell === undefined || odd) {
           yield* holds.hold(

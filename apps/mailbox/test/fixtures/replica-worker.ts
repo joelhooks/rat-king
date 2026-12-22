@@ -87,7 +87,20 @@ export default {
           );
         }
 
-        const cold = yield* Effect.promise(constant(stub.probe()));
+        if (pathname === "/bodies") {
+          return Response.json(
+            yield* Effect.promise(constant(stub.bodies(probe)))
+          );
+        }
+
+        if (pathname === "/open") {
+          return Response.json(yield* Effect.promise(constant(stub.probe())));
+        }
+
+        const cold =
+          pathname === "/inspect"
+            ? "unopened"
+            : yield* Effect.promise(constant(stub.probe()));
 
         const pending = new Map(Object.entries(objects));
         const poison = new Set<string>();

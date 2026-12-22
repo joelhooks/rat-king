@@ -2,8 +2,8 @@ import { textDigest } from "@rat-king/alchemy-nest/plan-tools";
 import {
   Cell,
   cellKey,
-  contract,
   fauxCell,
+  pairing,
   pendingKey,
 } from "@rat-king/mailbox/replica";
 import { Clock, Config, Effect, Schema } from "effect";
@@ -159,8 +159,13 @@ export const closed = Effect.fn("Drill.closed")(function* closed(cloud: Cloud) {
       )
     );
 
+  const verdict = pairing(published, yield* Clock.currentTimeMillis);
   yield* demand(
-    published === contract,
+    verdict !== "stale",
+    "The standby contract is stale: its schedule has stopped or its Worker is older"
+  );
+  yield* demand(
+    verdict === "paired",
     "The standby contract differs from this checkout"
   );
 
@@ -315,6 +320,23 @@ const recent = Effect.fn("Drill.recent")(function* recent(
   return watermark;
 });
 
+const coldOnly = Effect.fn("Drill.coldOnly")(function* coldOnly(
+  cloud: Cloud,
+  cell: typeof Cell.Type
+) {
+  if (cell.binding !== "MAILBOX") {
+    return false;
+  }
+
+  const receipt = `applied/${digestOf(cell)}`;
+  const seed = `cold/${cell.name}`;
+
+  return (
+    !(yield* cloud.list(receipt)).includes(receipt) &&
+    (yield* cloud.list(seed)).includes(seed)
+  );
+});
+
 export const status = Effect.fn("Drill.status")(function* status(
   cloud: Cloud,
   tag: string,
@@ -334,9 +356,12 @@ export const status = Effect.fn("Drill.status")(function* status(
     yield* quiet(cloud, backlog);
   }
 
-  for (const folder of ["heads", "applied"]) {
-    const head = yield* cloud.get(`${folder}/${digestOf(cell)}`);
-    yield* demand(head === watermark, `The cell and ${folder}/ differ`);
+  const head = yield* cloud.get(`heads/${digestOf(cell)}`);
+  yield* demand(head === watermark, "The cell and heads/ differ");
+
+  if (!(yield* coldOnly(cloud, cell))) {
+    const applied = yield* cloud.get(`applied/${digestOf(cell)}`);
+    yield* demand(applied === watermark, "The cell and applied/ differ");
   }
 
   return [`CELL_FRESH_PASS ${watermark}`];

@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import { Option, Schema } from "effect";
 
 export const tables = {
   AGENT: [
@@ -55,6 +55,23 @@ export const tables = {
 
 export const contract = JSON.stringify({ rows: "rowid", tables });
 
+const Beacon = Schema.fromJsonString(
+  Schema.Struct({ contract: Schema.String, sampled: Schema.Int })
+);
+
+export const beacon = (sampled: number) =>
+  JSON.stringify({ contract, sampled });
+
+export const pairing = (text: string, now: number) => {
+  const held = Schema.decodeOption(Beacon)(text);
+
+  if (Option.isNone(held) || held.value.contract !== contract) {
+    return "differs";
+  }
+
+  return Math.abs(now - held.value.sampled) > 300_000 ? "stale" : "paired";
+};
+
 export const Cell = Schema.Struct({
   binding: Schema.Literals([
     "MAILBOX",
@@ -93,6 +110,8 @@ export const cellKey = (cell: typeof Cell.Type) =>
 export const pendingKey = (
   cut: Pick<typeof Snapshot.Type, "name" | "binding" | "watermark" | "previous">
 ) => `pending/${cellKey(cut)}/${cut.watermark}/${cut.previous ?? "seed"}`;
+
+export const coldFailure = "COLD_RESTORE_FAILED";
 
 export const maxBytes = 4_000_000;
 
