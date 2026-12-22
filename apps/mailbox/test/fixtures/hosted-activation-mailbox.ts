@@ -74,6 +74,28 @@ export class Mailbox extends ProductionMailbox {
     return { at: row?.at, detail: row?.detail, state: row?.state };
   }
 
+  ageAlarm() {
+    return this.ctx.storage.getAlarm();
+  }
+
+  backdateOutstanding(state: "accepted" | "delivered", at: string) {
+    this.ctx.storage.sql.exec(
+      "UPDATE events SET value=json_set(value,'$.receipt.recordedAt',?) WHERE json_extract(value,'$.receipt.seq') IN (SELECT json_extract(value,'$.current.seq') FROM messages WHERE json_extract(value,'$.current.state')=? AND json_extract(value,'$.admission.recordedAt')>='2020-01-01')",
+      at,
+      state
+    );
+    this.ctx.storage.sql.exec(
+      "UPDATE messages SET value=json_set(value, CASE WHEN ?='accepted' THEN '$.admission.recordedAt' ELSE '$.current.recordedAt' END, ?) WHERE json_extract(value,'$.current.state')=? AND json_extract(value,'$.admission.recordedAt')>='2020-01-01'",
+      state,
+      at,
+      state
+    );
+  }
+
+  tickMailbox() {
+    return super.alarm();
+  }
+
   countMail() {
     return [...this.ctx.storage.sql.exec("SELECT tid FROM messages")].length;
   }
@@ -90,6 +112,9 @@ export class Mailbox extends ProductionMailbox {
   }
 
   backdateAdmission() {
+    this.ctx.storage.sql.exec(
+      "UPDATE messages SET value=json_set(value,'$.admission.recordedAt','2019-12-31T23:59:59.999Z') WHERE json_extract(value,'$.admission.seq')=(SELECT MIN(seq) FROM events WHERE json_type(value,'$.envelope')='object')"
+    );
     this.ctx.storage.sql.exec(
       "UPDATE events SET value=json_set(value, '$.receipt.recordedAt', '2019-12-31T23:59:59.999Z') WHERE seq=(SELECT MIN(seq) FROM events WHERE json_type(value,'$.envelope')='object')"
     );

@@ -40,6 +40,7 @@ export interface Bindings {
   readonly AGENT_NOTICE_DESK?: string;
   readonly AGENT_THREAD_ANSWERS?: string;
   readonly AGENT_THREAD_WINDOW_MS?: string;
+  readonly AGENT_UNSETTLED_MS?: string;
   readonly MODEL_GATEWAY_BASE_URL?: string;
   readonly MODEL_GATEWAY_CREDENTIAL?: string;
   readonly MODEL_GATEWAY_MODEL?: string;
@@ -77,6 +78,7 @@ export interface HostedBuild {
   readonly noticeDesk?: string;
   readonly threadAnswers?: string;
   readonly threadWindowMs?: string;
+  readonly unsettledMs?: string;
   readonly serviceDid: string;
   readonly model: "faux" | "gateway";
   readonly gatewayUrl: string;
@@ -102,6 +104,7 @@ export const hostedVars = (input: HostedBuild) => {
       AGENT_NOTICE_DESK: input.noticeDesk ?? "",
       AGENT_THREAD_ANSWERS: input.threadAnswers ?? "3",
       AGENT_THREAD_WINDOW_MS: input.threadWindowMs ?? "600000",
+      AGENT_UNSETTLED_MS: input.unsettledMs ?? "900000",
       AGENT_WAKE_SINCE: input.wakeSince,
     });
   }

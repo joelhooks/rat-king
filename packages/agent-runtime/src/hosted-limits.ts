@@ -12,6 +12,7 @@ export interface LimitBindings {
   readonly AGENT_NOTICE_DESK?: string;
   readonly AGENT_THREAD_ANSWERS?: string;
   readonly AGENT_THREAD_WINDOW_MS?: string;
+  readonly AGENT_UNSETTLED_MS?: string;
 }
 
 const positive = (value: string | undefined) =>
@@ -21,6 +22,9 @@ const positive = (value: string | undefined) =>
     ? Number(value)
     : 0;
 
+export const unsettledThreshold = (env: LimitBindings) =>
+  positive(env.AGENT_UNSETTLED_MS ?? "900000");
+
 export const limitsFor = (env: LimitBindings) => {
   const requestCap = positive(env.AGENT_DAILY_REQUESTS);
   const answers = positive(env.AGENT_THREAD_ANSWERS ?? "3");
@@ -29,6 +33,7 @@ export const limitsFor = (env: LimitBindings) => {
 
   if (
     !requestCap ||
+    !unsettledThreshold(env) ||
     !answers ||
     !windowMs ||
     windowMs > 86_400_000 ||

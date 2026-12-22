@@ -92,6 +92,7 @@ export interface PendingMail {
 }
 
 export interface LoopMailbox {
+  readonly skipped?: (message: Defs.MessageRefValue) => void;
   readonly keepAlive?: Effect.Effect<never, HarnessFailure>;
   readonly ack: (
     message: Defs.MessageRefValue
@@ -112,6 +113,16 @@ export interface LoopMailbox {
 export class AgentMailbox extends Context.Service<AgentMailbox, LoopMailbox>()(
   "@rat-king/AgentMailbox"
 ) {}
+
+const noteSkip = (
+  mailbox: LoopMailbox,
+  message: Defs.MessageRefValue,
+  stored: JournalValue
+) => {
+  if (Journal.guards.skipped(stored)) {
+    mailbox.skipped?.(message);
+  }
+};
 
 const terminal = (stored: JournalValue) =>
   Journal.guards.skipped(stored) ||
@@ -222,6 +233,8 @@ export const drainMailbox = Effect.fn("Agent.drainMailbox")(
       stored,
     } of rows.toSorted((a, b) => a.priority - b.priority)) {
       if (stored && terminal(stored)) {
+        noteSkip(mailbox, message, stored);
+
         continue;
       }
 
@@ -234,6 +247,7 @@ export const drainMailbox = Effect.fn("Agent.drainMailbox")(
           requestId,
           Journal.cases.skipped.make({ reason: "before-activation" })
         );
+        mailbox.skipped?.(message);
 
         continue;
       }
@@ -337,9 +351,12 @@ export const drainMailbox = Effect.fn("Agent.drainMailbox")(
                 const payload = opened.success;
 
                 if (payload.autoReply === true) {
-                  return yield* save(
+                  yield* save(
                     Journal.cases.skipped.make({ reason: "auto-reply" })
                   );
+                  mailbox.skipped?.(message);
+
+                  return yield* Effect.void;
                 }
 
                 const content = yield* Effect.try({

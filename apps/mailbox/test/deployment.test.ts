@@ -84,6 +84,7 @@ it.effect(
         noticeDesk: "work/desk",
         threadAnswers: "7",
         threadWindowMs: "123000",
+        unsettledMs: "456000",
         wakeSince: "2026-01-01T00:00:00Z",
       });
 
@@ -104,6 +105,7 @@ it.effect(
         AGENT_NOTICE_DESK: "work/desk",
         AGENT_THREAD_ANSWERS: "7",
         AGENT_THREAD_WINDOW_MS: "123000",
+        AGENT_UNSETTLED_MS: "456000",
         AGENT_WAKE_SINCE: "2026-01-01T00:00:00Z",
       });
       expect(Object.keys(configured)).not.toContain("DID_DOCUMENTS");

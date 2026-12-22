@@ -47,6 +47,9 @@ it.prop(
       expect(
         limitsFor({ ...configured, AGENT_THREAD_WINDOW_MS: invalid })
       ).toBeNull();
+      expect(
+        limitsFor({ ...configured, AGENT_UNSETTLED_MS: invalid })
+      ).toBeNull();
     }
 
     expect(

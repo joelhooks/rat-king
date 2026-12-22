@@ -3,7 +3,7 @@ import type { HostedBindings } from "@rat-king/agent-runtime/hosted";
 import { Journal } from "@rat-king/agent-runtime/mailbox-loop";
 /* oxlint-disable typescript/promise-function-async -- Direct workerd RPC returns a Promise. */
 import * as Defs from "@rat-king/lexicon/defs";
-import { Clock, Effect, Schema } from "effect";
+import { Clock, DateTime, Effect, Schema } from "effect";
 import { flow } from "effect/Function";
 import { HttpClient } from "effect/http";
 
@@ -20,6 +20,7 @@ import { agentMailbox, hostedAdapter } from "../../src/agent-mailbox.ts";
 import { base64url, serviceToken } from "../../src/auth.ts";
 import type { Bindings } from "../../src/bindings.ts";
 import hosted from "../../src/hosted-worker.ts";
+import type { HostedMailboxBindings } from "../../src/hosted-worker.ts";
 import ordinary from "../../src/worker.ts";
 import { TestFailure } from "../celld.ts";
 import type { Mailbox } from "./hosted-activation-mailbox.ts";
@@ -224,19 +225,24 @@ const gatewayResponse = (
   }
 };
 
-const ProductionAgent = makeHostedAgent<Bindings & HostedBindings>({
-  ...hostedAdapter,
-  gatewaySilenceMs: 200,
-  gatewayTimeoutMs: 750,
-  outbound: (_input, init) => {
-    calls += 1;
+const ProductionAgent = makeHostedAgent<HostedMailboxBindings & HostedBindings>(
+  {
+    ...hostedAdapter,
+    gatewaySilenceMs: 200,
+    gatewayTimeoutMs: 750,
+    outbound: (_input, init) => {
+      calls += 1;
 
-    return gatewayResponse(calls, init?.signal);
-  },
-});
+      return gatewayResponse(calls, init?.signal);
+    },
+  }
+);
 
 export class Agent extends ProductionAgent {
-  constructor(ctx: DurableObjectState, env: Bindings & HostedBindings) {
+  constructor(
+    ctx: DurableObjectState,
+    env: HostedMailboxBindings & HostedBindings
+  ) {
     const { AGENT_WAKE_SINCE: cutoff, ...rest } = env;
 
     if (ctx.id.name === "unset") {
@@ -531,11 +537,14 @@ const checkSetup = Effect.fn("Test.setup")(function* checkSetup(env: Fixture) {
   );
 });
 
-const checkStatus = Effect.fn("Test.status")(function* checkStatus(
+const aggregate = Effect.fn("Test.aggregate")(function* aggregate(
   env: Fixture,
-  paused: boolean
+  did: string = first
 ) {
-  const response = yield* read(env, "status", yield* deskIdentity(env));
+  const response = yield* read(env, "status", yield* deskIdentity(env), {
+    did,
+  });
+
   yield* assert(
     response.status === 200 &&
       response.headers.get("cache-control") === "no-store",
@@ -545,6 +554,7 @@ const checkStatus = Effect.fn("Test.status")(function* checkStatus(
   const status = yield* Schema.decodeUnknownEffect(
     Schema.Struct({
       consecutiveFailures: Schema.Int,
+      drainInProgress: Schema.Boolean,
       lastDrop: Schema.Null,
       nextDrainAt: Schema.NullOr(Schema.Number),
       oldestDeliveredAgeMs: Schema.NullOr(Schema.Number),
@@ -552,21 +562,133 @@ const checkStatus = Effect.fn("Test.status")(function* checkStatus(
       pausedSince: Schema.NullOr(Schema.Number),
       queuedNotices: Schema.Int,
       requestsToday: Schema.Int,
+      unsettled: Schema.Struct({
+        ageMs: Schema.NullOr(Schema.Int),
+        episodes: Schema.Int,
+        kind: Schema.NullOr(Schema.Literals(["admitted", "delivered"])),
+        lastFiredAt: Schema.NullOr(Schema.Int),
+        overdue: Schema.Boolean,
+        thresholdMs: Schema.Int,
+      }),
     })
   )(yield* Effect.promise(() => response.json()), {
     onExcessProperty: "error",
   });
 
+  return status;
+});
+
+const checkStatus = Effect.fn("Test.status")(function* checkStatus(
+  env: Fixture,
+  paused: boolean
+) {
+  const status = yield* aggregate(env);
   yield* assert(
-    status.paused === paused &&
+    !status.drainInProgress &&
+      status.unsettled.kind === "delivered" &&
+      status.unsettled.overdue &&
+      status.unsettled.episodes === 3 &&
+      status.unsettled.thresholdMs === 300_000 &&
+      status.unsettled.lastFiredAt !== null &&
+      status.paused === paused &&
       status.consecutiveFailures === (paused ? 6 : 1) &&
       status.requestsToday === 2 &&
       status.queuedNotices === 0 &&
       status.oldestDeliveredAgeMs !== null &&
-      status.oldestDeliveredAgeMs >= 0 &&
+      status.oldestDeliveredAgeMs >= 350_000 &&
+      status.unsettled.ageMs === status.oldestDeliveredAgeMs &&
       (status.pausedSince !== null) === paused &&
       (status.nextDrainAt === null) === paused,
     "Wrong aggregate agent status"
+  );
+});
+
+const cleared = Effect.fn("Test.cleared")(function* cleared(
+  env: Fixture,
+  did: string,
+  episodes: number
+) {
+  const { unsettled, drainInProgress } = yield* aggregate(env, did);
+
+  yield* assert(
+    !drainInProgress &&
+      !unsettled.overdue &&
+      unsettled.episodes === episodes &&
+      (unsettled.lastFiredAt === null) === (episodes === 0) &&
+      unsettled.ageMs === null &&
+      unsettled.kind === null,
+    "Settled or intentionally skipped mail stayed overdue"
+  );
+});
+
+const proveAge = Effect.fn("Test.age")(function* proveAge(env: Fixture) {
+  const mailbox = env.MAILBOX.getByName(first);
+  const now = yield* Clock.currentTimeMillis;
+
+  if (env.PHASE === "seed") {
+    yield* Effect.promise(() => mailbox.tickMailbox());
+    const armed = yield* Effect.promise(() => mailbox.ageAlarm());
+    yield* assert(
+      armed !== null && armed > now + 800_000 && armed <= now + 900_000,
+      "Mailbox did not preserve the independent admission deadline"
+    );
+    yield* Effect.promise(() =>
+      mailbox.backdateOutstanding(
+        "accepted",
+        DateTime.formatIso(DateTime.makeUnsafe(now - 1_100_000))
+      )
+    );
+    yield* Effect.promise(() =>
+      mailbox.backdateOutstanding(
+        "delivered",
+        DateTime.formatIso(DateTime.makeUnsafe(now - 1_000_000))
+      )
+    );
+  } else {
+    yield* Effect.promise(() =>
+      mailbox.backdateOutstanding(
+        "delivered",
+        DateTime.formatIso(DateTime.makeUnsafe(now - 1_200_000))
+      )
+    );
+  }
+
+  yield* Effect.promise(() => mailbox.tickMailbox());
+  yield* Effect.promise(() => mailbox.tickMailbox());
+
+  const { unsettled, oldestDeliveredAgeMs } = yield* aggregate(env);
+  const seed = env.PHASE === "seed";
+  yield* assert(
+    unsettled.kind === (seed ? "admitted" : "delivered") &&
+      unsettled.overdue &&
+      unsettled.thresholdMs === (seed ? 900_000 : 300_000) &&
+      unsettled.episodes === 1 &&
+      unsettled.lastFiredAt !== null &&
+      (seed ? unsettled.lastFiredAt >= now : unsettled.lastFiredAt < now) &&
+      unsettled.ageMs !== null &&
+      unsettled.ageMs >= (seed ? 1_100_000 : 1_200_000) &&
+      oldestDeliveredAgeMs !== null &&
+      (!seed || oldestDeliveredAgeMs < unsettled.ageMs),
+    "Wrong clock, threshold or durable overdue episode"
+  );
+});
+
+const unhanded = Effect.fn("Test.unhanded")(function* unhanded(env: Fixture) {
+  const mailbox = env.MAILBOX.getByName(first);
+
+  const stalled = DateTime.formatIso(
+    DateTime.makeUnsafe((yield* Clock.currentTimeMillis) - 450_000)
+  );
+
+  yield* Effect.promise(() => mailbox.backdateOutstanding("accepted", stalled));
+  yield* Effect.promise(() => mailbox.tickMailbox());
+  const admission = yield* aggregate(env);
+  yield* assert(
+    admission.oldestDeliveredAgeMs === null &&
+      admission.unsettled.kind === "admitted" &&
+      admission.unsettled.overdue &&
+      admission.unsettled.episodes === 2,
+    "Unhanded admission needed a working reader"
   );
 });
 
@@ -577,6 +699,23 @@ const provePause = Effect.fn("Test.provePause")(function* provePause(
   const agent = env.AGENT.getByName(first);
   const mailbox = env.MAILBOX.getByName(first);
   const desk = env.MAILBOX.getByName("did:web:desk.example.invalid");
+
+  const handed = yield* aggregate(env);
+  yield* assert(
+    handed.unsettled.kind === "delivered" &&
+      !handed.unsettled.overdue &&
+      handed.unsettled.episodes === 2,
+    "Delivery did not start a fresh receipt clock"
+  );
+
+  const overdueAt = DateTime.formatIso(
+    DateTime.makeUnsafe((yield* Clock.currentTimeMillis) - 350_000)
+  );
+
+  yield* Effect.promise(() =>
+    mailbox.backdateOutstanding("delivered", overdueAt)
+  );
+  yield* Effect.promise(() => mailbox.tickMailbox());
   yield* Effect.promise(() => mailbox.breakSnapshot());
   yield* Effect.promise(() => agent.makeDue());
   yield* Effect.promise(() => agent.tick());
@@ -633,6 +772,7 @@ const provePause = Effect.fn("Test.provePause")(function* provePause(
   yield* Effect.promise(() => agent.wake());
   yield* Effect.promise(() => agent.tick());
   const recovered = yield* Effect.promise(() => agent.counters());
+  yield* cleared(env, first, 3);
   yield* assert(
     recovered.pausedSince === 0 &&
       recovered.requests === 13 &&
@@ -718,7 +858,35 @@ const proveGateway = Effect.fn("Test.gateway")(function* gateway(env: Fixture) {
     }
 
     yield* Effect.promise(() => peer.makeDue());
-    yield* Effect.promise(() => peer.tick());
+
+    if (transient[n - 1] === "silence") {
+      yield* Effect.all(
+        [
+          Effect.promise(() => peer.tick()),
+          Effect.gen(function* activity() {
+            for (let attempt = 0; attempt < 10; attempt += 1) {
+              if ((yield* aggregate(env, second)).drainInProgress) {
+                return yield* Effect.void;
+              }
+
+              yield* Effect.sleep(10);
+            }
+
+            return yield* new TestFailure({
+              message: "Drain invisible during gateway request",
+            });
+          }),
+        ],
+        { concurrency: 2 }
+      );
+      yield* assert(
+        !(yield* aggregate(env, second)).drainInProgress,
+        "Failed drain still active"
+      );
+    } else {
+      yield* Effect.promise(() => peer.tick());
+    }
+
     const status = yield* Effect.promise(() => peer.counters());
     const evidence = yield* Effect.promise(() => peer.evidence());
     const done = n === transient.length + 1;
@@ -1294,9 +1462,12 @@ export default {
           })
         );
 
+        yield* proveAge(env);
+
         return yield* Effect.void;
       }
 
+      yield* proveAge(env);
       const deadline = yield* Effect.promise(() => agent.deadline());
       yield* assert(
         deadline > (yield* Clock.currentTimeMillis),
@@ -1356,6 +1527,12 @@ export default {
       );
       yield* Effect.promise(() => peer.tick());
       const replies = yield* Effect.promise(() => peer.evidence());
+      yield* cleared(env, first, 1);
+      yield* cleared(env, second, 0);
+      yield* Effect.promise(() =>
+        desk.backdateOutstanding("accepted", "2021-01-01T00:00:00.000Z")
+      );
+      yield* Effect.promise(() => desk.tickMailbox());
       yield* assert(
         replies.submissions.length === 0 &&
           replies.journal.length === 12 &&
@@ -1378,6 +1555,7 @@ export default {
 
           const senderClient = yield* agentMailbox(env, second, signing);
           yield* senderClient.send(question);
+          yield* unhanded(env);
 
           const reader = yield* agentMailbox(
             env,

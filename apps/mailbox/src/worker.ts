@@ -242,7 +242,10 @@ const flushTraffic = Effect.fn("Traffic.flush")(function* flush(
 });
 
 export class Mailbox extends DurableObject<Bindings> {
-  private readonly store;
+  protected readonly store;
+  protected readonly extraDeadline:
+    | ((now: number, fire: boolean) => number)
+    | undefined;
   private readonly sql;
   private readonly feedSockets;
   private readonly lookupScope: AsyncLocalStorage<LookupDispatchObservation>;
@@ -317,8 +320,10 @@ export class Mailbox extends DurableObject<Bindings> {
       },
       env.DELEGATION === "true",
       {
-        transaction: (operation, shouldArm) =>
-          ctx.storage.transaction((tx) =>
+        transaction: (operation, shouldArm) => {
+          const deadlineFor = this.extraDeadline;
+
+          return ctx.storage.transaction((tx) =>
             Effect.runPromise(
               Effect.gen(function* mailboxCommit() {
                 const result = operation();
@@ -327,15 +332,21 @@ export class Mailbox extends DurableObject<Bindings> {
                   const alarm = yield* Effect.promise(() => tx.getAlarm());
                   const now = yield* Clock.currentTimeMillis;
 
-                  if (alarm === null || alarm > now + 1000) {
-                    yield* Effect.promise(() => tx.setAlarm(now + 1000));
+                  const deadline = Math.min(
+                    now + 1000,
+                    deadlineFor?.(now, false) ?? Number.POSITIVE_INFINITY
+                  );
+
+                  if (alarm === null || alarm > deadline) {
+                    yield* Effect.promise(() => tx.setAlarm(deadline));
                   }
                 }
 
                 return result;
               })
             )
-          ),
+          );
+        },
       }
     );
 
@@ -1399,6 +1410,8 @@ export class Mailbox extends DurableObject<Bindings> {
       return this.feedSockets.alarm();
     }
 
+    this.extraDeadline?.(Effect.runSync(Clock.currentTimeMillis), true);
+
     return Effect.runPromise(
       this.flushNameState().pipe(
         Effect.andThen(flushTraffic(this.sql, this.env)),
@@ -1419,7 +1432,9 @@ export class Mailbox extends DurableObject<Bindings> {
   }
 
   private mailboxAlarm() {
-    let deadline = Number.POSITIVE_INFINITY;
+    let deadline =
+      this.extraDeadline?.(Effect.runSync(Clock.currentTimeMillis), true) ??
+      Number.POSITIVE_INFINITY;
 
     for (const socket of this.ctx.getWebSockets()) {
       const attachment = Schema.decodeUnknownSync(SocketAttachment)(

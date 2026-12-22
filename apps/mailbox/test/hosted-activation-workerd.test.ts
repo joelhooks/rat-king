@@ -116,6 +116,12 @@ it.effect(
             : entry
         );
 
+        const threshold: Record<string, string> = {};
+
+        if (phase === "restart") {
+          threshold.AGENT_UNSETTLED_MS = "300000";
+        }
+
         yield* fs.writeFileString(
           `${root}/config.capnp`,
           config({
@@ -123,6 +129,7 @@ it.effect(
             AGENT_IDENTITIES_CREDENTIAL: JSON.stringify(identities),
             AGENT_MODEL: "faux",
             AGENT_NOTICE_DESK: "desk",
+            ...threshold,
             AGENT_WAKE_SINCE: "2020-01-01T00:00:00Z",
             DESK_FIXTURE: JSON.stringify(desk),
             DID_DOCUMENTS: JSON.stringify(documents),
@@ -157,6 +164,7 @@ it.effect(
           /Hosted mailbox snapshot unavailable; no inputs reconciled/gu
         )
       ).toHaveLength(6);
+      expect(output.match(/Hosted mailbox has overdue mail/gu)).toHaveLength(3);
       expect(
         output.match(/Hosted wake attempt could not be recorded/gu)
       ).toHaveLength(1);
