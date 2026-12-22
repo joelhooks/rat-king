@@ -1499,6 +1499,12 @@ const none: readonly { readonly kind: string; readonly awaited?: boolean }[] =
 const Held = Schema.Literals([
   "a pull request watch",
   "a pull request watch and an awaited command",
+  "a pull request watch and an awaited monitor",
+  "a pull request watch beside a task that needs a person",
+  "a pull request watch on a stopped thread",
+  "delegated tasks and a pull request watch",
+  "three pull request watches",
+  "delegated tasks on a stopped thread",
   "a resumed thread after a Stop",
   "a retried run whose Stop T3 cancelled",
   "a run in progress",
@@ -1523,6 +1529,9 @@ const Held = Schema.Literals([
 
 const released = new Set<typeof Held.Type>([
   "a pull request watch",
+  "a pull request watch and an awaited monitor",
+  "delegated tasks and a pull request watch",
+  "three pull request watches",
   "a resumed thread after a Stop",
   "a retried run whose Stop T3 cancelled",
   "an awaited monitor",
@@ -1538,6 +1547,8 @@ const stoppedWork = new Set<typeof Held.Type>([
   "a stopped run with a queued run",
   "a stopped run with its queued run cancelled",
   "an awaited monitor on a stopped thread",
+  "a pull request watch on a stopped thread",
+  "delegated tasks on a stopped thread",
 ]);
 
 const awaitedMonitor = [{ awaited: true, kind: "monitor" }] as const;
@@ -1554,6 +1565,21 @@ const heldTasks = new Map<typeof Held.Type, typeof none>([
     "a pull request watch and an awaited command",
     [watchTask, ...background["awaited command"]],
   ],
+  [
+    "a pull request watch and an awaited monitor",
+    [watchTask, ...awaitedMonitor],
+  ],
+  [
+    "a pull request watch beside a task that needs a person",
+    [watchTask, { kind: "monitor" }],
+  ],
+  ["a pull request watch on a stopped thread", [watchTask]],
+  [
+    "delegated tasks and a pull request watch",
+    [watchTask, { kind: "subagent" }],
+  ],
+  ["three pull request watches", [watchTask, watchTask, watchTask]],
+  ["delegated tasks on a stopped thread", [{ kind: "subagent" }]],
   ["an awaited command", background["awaited command"]],
   ["an awaited monitor", awaitedMonitor],
   [
@@ -1600,12 +1626,12 @@ const heldFixture = (work: typeof Held.Type) =>
     const tasks = (heldTasks.get(work) ?? none)
       .filter((task) => task !== watchTask)
       .map((task) =>
-        work === "an awaited monitor that needs a person"
+        work.endsWith("needs a person")
           ? { ...task, needsUserAction: true }
           : task
       );
 
-    if (work.startsWith("a pull request watch")) {
+    if (work.includes("pull request watch")) {
       db.prepare(
         "UPDATE orchestration_v2_projection_threads SET payload_json = ?"
       ).run(
@@ -1804,12 +1830,14 @@ const lateFaults = {
 it.effect.each([
   ["a Stop", "ordinary mail", "delegated tasks and a dev server"],
   ["a Stop", "ordinary mail", "an awaited monitor"],
+  ["a Stop", "an ask reply", "an awaited monitor"],
   ["a Stop", "an ask reply", "a pull request watch"],
   [
     "an unreadable Stop check",
     "ordinary mail",
     "delegated tasks and a dev server",
   ],
+  ["an unreadable Stop check", "an ask reply", "an awaited monitor"],
   ["an unreadable Stop check", "an ask reply", "a pull request watch"],
 ] as const)(
   "%s just before the send holds %s behind %s without costing a wake or delaying the next turn",
@@ -1837,9 +1865,10 @@ it.effect.each([
         "verified",
         kind === "an ask reply" ? { replyTo: "our-ask" } : {}
       );
-      yield* TestClock.adjust("29 minutes");
-      expect(planted).toBe(false);
-      yield* TestClock.adjust("2 minutes");
+      const atOnce = work === "a pull request watch";
+      yield* TestClock.adjust("1 minute");
+      expect(planted).toBe(atOnce);
+      yield* TestClock.adjust(atOnce ? 0 : "30 minutes");
       expect(planted).toBe(true);
       expect(sends).toEqual([]);
       expect(yield* receipts.uncertain(record.name)).toBeNull();
@@ -1861,11 +1890,13 @@ it.effect.each([
 
 it.effect.each([
   ["an ask reply", "an awaited monitor"],
-  ["an ask reply", "a pull request watch"],
+  ["an ask reply", "a pull request watch and an awaited monitor"],
   ["an ask reply", "an awaited monitor on a stopped thread"],
   ["an ask reply", "an awaited monitor that needs a person"],
   ["an ask reply", "a pull request watch and an awaited command"],
-  ["ordinary mail", "a pull request watch"],
+  ["an ask reply", "a pull request watch beside a task that needs a person"],
+  ["an ask reply", "a pull request watch on a stopped thread"],
+  ["ordinary mail", "an awaited monitor"],
 ] as const)(
   "%s past the maximum hold behind %s takes younger mail with it, or stays held where ordinary mail does",
   ([oldest, work]) =>
@@ -1888,35 +1919,131 @@ it.effect.each([
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
+it.effect.each([
+  "a pull request watch",
+  "three pull request watches",
+  "delegated tasks and a pull request watch",
+  "delegated tasks on a stopped thread",
+] as const)(
+  "an ask reply behind only %s goes at once with the held mail, while ordinary mail alone waits",
+  (work) =>
+    Effect.gen(function* replyAtOnce() {
+      const { actual, add, loop } = yield* heldRig(work);
+      yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* add(1);
+      yield* TestClock.adjust("10 minutes");
+      expect(actual.attempts).toBe(0);
+      yield* add(2, "peer", "verified", { replyTo: "our-ask" });
+      yield* tick;
+      expect(actual.acked).toEqual([2, 1]);
+      expect(actual.notices).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
 it.effect(
-  "an ask reply behind a pull request watch leaves half the hourly cap for senders who never wait",
+  "a reply refused for a stale T3 view is not blamed on the pull request watch",
   () =>
-    Effect.gen(function* replyReserve() {
-      const { actual, add, base, latest, loop } = yield* heldRig(
+    Effect.gen(function* staleView() {
+      const { actual, add, latest, loop } = yield* heldRig(
         "a pull request watch"
       );
 
+      latest.run = "another-run";
       yield* Effect.forkScoped(loop);
       yield* tick;
+      yield* add(1, "peer", "verified", { replyTo: "our-ask" });
+      yield* TestClock.adjust("3 minutes");
+      expect(actual.attempts).toBe(0);
+      expect(actual.notices).toHaveLength(1);
+      expect(actual.notices[0]).toContain(
+        "quiet window or projection mismatch"
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
 
-      for (const id of [1, 2]) {
-        yield* add(id, "vip");
-        yield* TestClock.adjust("2 minutes");
+const spendHalfCap = Effect.fn("Test.spendHalfCap")(function* spendHalfCap({
+  add,
+  base,
+  latest,
+}: Pick<
+  Effect.Success<ReturnType<typeof heldRig>>,
+  "add" | "base" | "latest"
+>) {
+  for (const id of [1, 2]) {
+    yield* add(id, "vip");
+    yield* TestClock.adjust("2 minutes");
 
-        latest.run = `settled-${id}`;
+    latest.run = `settled-${id}`;
 
-        inProjection(base, (db) => {
-          db.prepare(
-            "UPDATE orchestration_v2_projection_runs SET run_id = ?"
-          ).run(latest.run);
-        });
-      }
+    inProjection(base, (db) => {
+      db.prepare("UPDATE orchestration_v2_projection_runs SET run_id = ?").run(
+        latest.run
+      );
+    });
+  }
+});
 
-      yield* add(3, "peer", "verified", { replyTo: "our-ask" });
+it.effect.each([
+  ["an awaited monitor", "waits for"],
+  ["a pull request watch", "does not need"],
+] as const)(
+  "with half the hourly cap spent, an ask reply behind %s %s the half kept for senders who never wait",
+  ([work, needs]) =>
+    Effect.gen(function* replyReserve() {
+      const rig = yield* heldRig(work);
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* spendHalfCap(rig);
+      yield* rig.add(3, "peer", "verified", { replyTo: "our-ask" });
       yield* TestClock.adjust("50 minutes");
-      expect(actual.acked).toEqual([1, 2]);
+      expect(rig.actual.acked).toEqual(
+        needs === "waits for" ? [1, 2] : [1, 2, 3]
+      );
       yield* TestClock.adjust("10 minutes");
-      expect(actual.acked).toEqual([1, 2, 3]);
+      expect(rig.actual.acked).toEqual([1, 2, 3]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
+  ["delegated tasks and a dev server", "waiting on delegated tasks", 32],
+  ["an awaited monitor", "waiting on a monitor", 32],
+  ["a pull request watch", "waiting on a pull request watch", 32],
+  ["three pull request watches", "waiting on 3 pull request watches", 32],
+  ["a pull request watch and an awaited monitor", "waiting on a monitor", 32],
+  ["an awaited command", "waiting on an awaited command", 17],
+  [
+    "a pull request watch and an awaited command",
+    "waiting on an awaited command",
+    17,
+  ],
+  [
+    "an awaited monitor and provider task",
+    "waiting on provider background work",
+    17,
+  ],
+] as const)(
+  "mail held behind %s across a relay restart is reported once as %s, %s minutes after it arrived",
+  ([work, label, minutes]) =>
+    Effect.gen(function* namedHold() {
+      const rig = yield* heldRig(work);
+      const reader = yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* spendHalfCap(rig);
+      yield* rig.add(3);
+
+      yield* TestClock.adjust(`${minutes - 6} minutes`);
+      yield* Fiber.interrupt(reader);
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* rig.add(3);
+      yield* TestClock.adjust("4 minutes");
+      expect(rig.actual.notices).toEqual([]);
+      yield* TestClock.adjust("2 minutes");
+      expect(rig.actual.notices).toHaveLength(1);
+      expect(rig.actual.notices[0]).toContain(`beyond deadline: ${label}; 1`);
+      yield* TestClock.adjust("5 minutes");
+      expect(rig.actual.notices).toHaveLength(1);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 

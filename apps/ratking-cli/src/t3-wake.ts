@@ -35,6 +35,7 @@ const ThreadView = Schema.Struct({
       Schema.Struct({
         awaited: Schema.optionalKey(Schema.Boolean),
         kind: Schema.String,
+        taskId: Schema.optionalKey(Schema.String),
       })
     )
   ),
@@ -108,32 +109,93 @@ interface Gate {
   readonly prioritySender: boolean;
   readonly urgent?: boolean;
   readonly pastMaxHold?: boolean;
-  readonly hold: (reason: string) => Effect.Effect<void>;
+  readonly hold: (reason: string, bounded?: boolean) => Effect.Effect<void>;
 }
 
-const onlyDelegatedTasks = ({
-  pendingBackgroundTasks: tasks = [],
-}: typeof ThreadView.Type) =>
-  tasks.some(({ kind }) => kind === "subagent") &&
-  tasks.every(
-    ({ kind, awaited }) =>
-      kind === "subagent" ||
-      ((kind === "command" || kind === "monitor") && awaited !== true)
-  );
+type BackgroundTask = NonNullable<
+  (typeof ThreadView.Type)["pendingBackgroundTasks"]
+>[number];
 
-const onlyDelegatedTasksOrMonitors = ({
-  pendingBackgroundTasks: tasks = [],
-}: typeof ThreadView.Type) =>
-  tasks.some(
-    ({ kind, awaited }) =>
-      kind === "subagent" || (kind === "monitor" && awaited === true)
-  ) &&
-  tasks.every(
-    ({ kind, awaited }) =>
-      kind === "subagent" ||
-      kind === "monitor" ||
-      (kind === "command" && awaited !== true)
-  );
+interface BackgroundWait {
+  readonly delegated?: boolean;
+  readonly label: string;
+  readonly releases: "limit" | "never" | "reply";
+}
+
+const pullRequestWatch = ({ kind, taskId }: BackgroundTask) =>
+  kind === "monitor" && taskId?.startsWith("pull-request-watch:") === true;
+
+const knownTasks = new Set([
+  "background_task",
+  "command",
+  "monitor",
+  "subagent",
+]);
+
+const awaitedWait = (
+  awaited: readonly BackgroundTask[]
+): BackgroundWait | undefined => {
+  if (awaited.some(({ kind }) => kind === "command")) {
+    return { label: "waiting on an awaited command", releases: "never" };
+  }
+
+  const watches = awaited.filter(pullRequestWatch).length;
+
+  const monitors =
+    awaited.filter(({ kind }) => kind === "monitor").length - watches;
+
+  if (monitors > 0) {
+    return {
+      label:
+        monitors === 1
+          ? "waiting on a monitor"
+          : `waiting on ${monitors} monitors`,
+      releases: "limit",
+    };
+  }
+
+  if (watches === 0) {
+    return undefined;
+  }
+
+  return {
+    label:
+      watches === 1
+        ? "waiting on a pull request watch"
+        : `waiting on ${watches} pull request watches`,
+    releases: "reply",
+  };
+};
+
+const taskWait = (
+  tasks: readonly BackgroundTask[]
+): BackgroundWait | undefined => {
+  if (tasks.some(({ kind }) => !knownTasks.has(kind))) {
+    return undefined;
+  }
+
+  if (tasks.some(({ kind }) => kind === "background_task")) {
+    return { label: "waiting on provider background work", releases: "never" };
+  }
+
+  const awaited = awaitedWait(tasks.filter((task) => task.awaited === true));
+
+  if (awaited === undefined && tasks.some(({ kind }) => kind === "subagent")) {
+    return {
+      delegated: true,
+      label: "waiting on delegated tasks",
+      releases: "reply",
+    };
+  }
+
+  return awaited;
+};
+
+const releasedBy = (wait: BackgroundWait | undefined, gate: Gate | undefined) =>
+  wait !== undefined &&
+  wait.releases !== "never" &&
+  (gate?.pastMaxHold === true ||
+    (wait.releases === "reply" && gate?.urgent === true));
 
 export const stoppedInT3 = "thread stopped in T3";
 
@@ -394,24 +456,6 @@ export const t3 = (binary: string, base: string) => {
     thread.pendingRequestCount === 0 &&
     (thread.pendingQuestionRequestIds?.length ?? 0) === 0;
 
-  const backgroundWait = (
-    current: Snapshot,
-    thread: typeof ThreadView.Type,
-    gate: Gate | undefined
-  ) => {
-    if (!finishedBehindTasks(current, thread)) {
-      return "none";
-    }
-
-    if (onlyDelegatedTasks(thread)) {
-      return "delegated";
-    }
-
-    return gate?.pastMaxHold === true && onlyDelegatedTasksOrMonitors(thread)
-      ? "monitored"
-      : "none";
-  };
-
   const monitorHold = Effect.fn("T3Relay.monitorHold")(function* monitorHold(
     threadId: string
   ) {
@@ -437,43 +481,44 @@ export const t3 = (binary: string, base: string) => {
       gate,
       projection: latest,
       quietMs,
+      released,
       thread,
       wait,
     }: {
       readonly gate: Gate | undefined;
       readonly projection: typeof Projection.Type;
       readonly quietMs: number;
+      readonly released: boolean;
       readonly thread: typeof ThreadView.Type;
-      readonly wait: ReturnType<typeof backgroundWait>;
+      readonly wait: BackgroundWait | undefined;
     }) {
-      const delegated = wait === "delegated";
-      const monitored = wait === "monitored";
-
-      const released =
-        monitored ||
-        (delegated && (gate?.urgent === true || gate?.pastMaxHold === true));
+      const settled = released ? { ...thread, status: "completed" } : thread;
+      const waiting = released ? undefined : wait;
 
       const proof = wakeCheck({
         now: yield* Clock.currentTimeMillis,
         projection: latest,
         quietMs,
-        thread: released ? { ...thread, status: "completed" } : thread,
+        thread: settled,
       });
 
       if (proof === undefined) {
         if (gate !== undefined) {
           yield* gate.hold(
-            delegated ? "waiting on delegated tasks" : refusal(thread)
+            waiting?.label ?? refusal(settled),
+            waiting !== undefined && waiting.releases !== "never"
           );
         }
 
         return null;
       }
 
+      const delegated = wait?.delegated === true;
+
       const accepted: WakeProof = {
         ...proof,
         delegated,
-        haltOnStop: monitored || ordinaryOnly(gate),
+        haltOnStop: (released && !delegated) || ordinaryOnly(gate),
       };
 
       return accepted;
@@ -512,10 +557,16 @@ export const t3 = (binary: string, base: string) => {
       return null;
     }
 
-    const wait = backgroundWait(current, thread, gate);
+    const wait = finishedBehindTasks(current, thread)
+      ? taskWait(thread.pendingBackgroundTasks ?? [])
+      : undefined;
+
+    const released = releasedBy(wait, gate);
 
     const blocked =
-      wait === "monitored" ? yield* monitorHold(threadId) : undefined;
+      released && wait?.delegated !== true
+        ? yield* monitorHold(threadId)
+        : undefined;
 
     if (blocked !== undefined && gate !== undefined) {
       yield* gate.hold(blocked);
@@ -527,6 +578,7 @@ export const t3 = (binary: string, base: string) => {
       gate,
       projection: latest,
       quietMs,
+      released,
       thread,
       wait,
     });

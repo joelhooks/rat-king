@@ -28,6 +28,7 @@ const Whole = Schema.NullOr(Schema.Int);
 export const StoredMail = Schema.Struct({
   acceptedAt: Whole,
   askExpiresAt: Text,
+  dismissed: Schema.Int,
   dueAt: Whole,
   kind: Text,
   mailId: Schema.String,
@@ -323,7 +324,9 @@ export const journal = (db: DatabaseSync) => {
           prepare(
             `SELECT mail_id AS mailId, seq, seen_at AS seenAt, sender, role, quiet, verdict, reason,
               digest_due_at AS dueAt, summary, kind, ask_expires_at AS askExpiresAt, reply_all AS replyAll,
-              run_id AS runId, message_id AS messageId, accepted_at AS acceptedAt
+              run_id AS runId, message_id AS messageId, accepted_at AS acceptedAt,
+              EXISTS (SELECT 1 FROM t3_seen WHERE t3_seen.name = t3_mail.name AND t3_seen.id = t3_mail.mail_id
+                AND t3_seen.disposition = 'dismissed') AS dismissed
               FROM t3_mail WHERE name = ? ORDER BY seen_at, seq, rowid`
           ).all(name)
         )

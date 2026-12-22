@@ -82,6 +82,7 @@ export const ViewRow = Schema.Struct({
   acceptedAt: Schema.optionalKey(Schema.String),
   ask: Schema.optionalKey(Schema.Literals(["open", "expired"])),
   digestDueAt: Schema.optionalKey(Schema.String),
+  dismissed: Schema.optionalKey(Schema.Boolean),
   mailId: Schema.String,
   messageId: Schema.optionalKey(Schema.String),
   quiet: Schema.optionalKey(Schema.Boolean),
@@ -137,6 +138,10 @@ export const viewRow = (
 
   if (stored.acceptedAt !== null) {
     Object.assign(row, { acceptedAt: iso(stored.acceptedAt) });
+  }
+
+  if (stored.dismissed === 1) {
+    Object.assign(row, { dismissed: true });
   }
 
   if (stored.sender !== null) {
