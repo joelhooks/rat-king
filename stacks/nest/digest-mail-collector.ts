@@ -39,17 +39,36 @@ export const digestRetirementObservations = Effect.fn(
       }));
 });
 
+const mailCheckLines = (
+  seen: readonly (typeof WakeSighting.Type)[],
+  { cut, failed, unlisted = 0 }: Omit<MailCheck, "wakes">
+) => {
+  if (failed === true) {
+    return ["mail check failed, so waiting mail may be missing here"];
+  }
+
+  if (cut !== undefined) {
+    return [
+      `mail check cut short: read ${cut.answered} of ${cut.total} mailboxes, so waiting mail may be missing here`,
+    ];
+  }
+
+  const unread = seen.filter((item) => item.health === null).length;
+
+  return unread === 0
+    ? []
+    : [
+        `mail check could not read ${unread} of ${seen.length} mailboxes${unlisted === 0 ? "" : ` (${unlisted} not in the alarm's directory)`}`,
+      ];
+};
+
 export const digestMailLines = (
   seen: readonly (typeof WakeSighting.Type)[],
-  cut: MailCheck["cut"],
+  check: Omit<MailCheck, "wakes">,
   readersKnown: boolean,
   now: number
 ) => [
-  ...(cut === undefined
-    ? []
-    : [
-        `mail check cut short: read ${cut.answered} of ${cut.total} mailboxes, so waiting mail may be missing here`,
-      ]),
+  ...mailCheckLines(seen, check),
   ...strandedMailLines(seen, now),
   ...busyMailLines(seen, now),
   ...(readersKnown ? abandonedMailLines(seen, now) : []),
@@ -69,7 +88,7 @@ export const collectDigestWaitingMail = Effect.fn(
       config.runtime.RAT_KING_STATE_DIR
     ).pipe(Effect.orElseSucceed(() => null));
 
-    const { cut, wakes } = yield* checkWakeHealth(
+    const { wakes, ...check } = yield* checkWakeHealth(
       config,
       readers.flatMap((reader) =>
         Option.isSome(reader) ? reader.value.targets : []
@@ -89,7 +108,7 @@ export const collectDigestWaitingMail = Effect.fn(
 
     return digestMailLines(
       observations,
-      cut,
+      check,
       readers.length > 0 && readers.every(Option.isSome),
       now
     );

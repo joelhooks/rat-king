@@ -61,28 +61,31 @@ export const recentlyExisted = (item: typeof WakeSighting.Type, now: number) =>
     now - item.lastProgressAt >= 0 &&
     now - item.lastProgressAt < READER_EXISTENCE_MS);
 
-export const quietMailNames = (
-  seen: readonly (typeof WakeSighting.Type)[] | null | undefined,
-  now: number
-) =>
+type MailFacts = Pick<typeof AlarmFacts.Type, "readers" | "wakes">;
+
+const readerUnread = (item: typeof WakeSighting.Type, facts: MailFacts) =>
+  item.alive === undefined && facts.readers?.complete === false;
+
+export const quietMailNames = (facts: MailFacts, now: number) =>
   new Set(
-    (seen ?? []).flatMap((item) =>
+    (facts.wakes ?? []).flatMap((item) =>
       item.retired === true ||
       (item.retired === null && item.health !== null) ||
-      !recentlyExisted(item, now)
+      (!recentlyExisted(item, now) && !readerUnread(item, facts))
         ? [item.name]
         : []
     )
   );
 
-export const strandedObservationExpired = (
+export const mailObservationExpired = (
   name: string,
   state: AlarmStateValue | undefined,
-  facts: typeof AlarmFacts.Type,
+  facts: MailFacts,
   now: number
 ) =>
   (facts.wakes ?? []).every(
-    (item) => item.name !== name || item.health === null
+    (item) =>
+      item.name !== name || item.health === null || readerUnread(item, facts)
   ) &&
   state?.value === "firing" &&
   now - state.context.lastSent >= READER_EXISTENCE_MS;
@@ -138,17 +141,23 @@ export const strandedReading = (
 };
 
 export const mailReadings = (
-  seen: readonly (typeof WakeSighting.Type)[] | null | undefined,
+  facts: MailFacts,
   now: number
 ): Partial<Record<AlarmKeyValue, AlarmReadingValue>> => {
   const readings: Partial<Record<AlarmKeyValue, AlarmReadingValue>> = {};
 
-  for (const item of seen ?? []) {
-    readings[`mail.stranded/${item.name}`] = strandedReading(item, now);
-
+  for (const item of facts.wakes ?? []) {
     if (item.configured === true) {
       readings[`reader.absent/${item.name}`] = readerAbsence(item, now);
     }
+
+    if (readerUnread(item, facts)) {
+      readings[`mail.stranded/${item.name}`] = { status: "unknown" };
+      readings[`mail.owner/${item.name}`] = { status: "unknown" };
+      continue;
+    }
+
+    readings[`mail.stranded/${item.name}`] = strandedReading(item, now);
 
     if (item.health === null) {
       readings[`mail.owner/${item.name}`] = { status: "unknown" };

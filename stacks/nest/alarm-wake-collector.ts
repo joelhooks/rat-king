@@ -12,7 +12,7 @@ const observeWakes = Effect.fn("Alarm.observeWakes")(function* observeWakes(
   readers: readonly (typeof WakeTarget.Type)[] | undefined,
   previous: readonly (typeof WakeTarget.Type)[],
   finished: (typeof WakeSighting.Type)[],
-  progress: { total: number }
+  progress: { total: number; unlisted: number }
 ) {
   const configured = config.alarm?.wakeTargets ?? [];
 
@@ -39,6 +39,10 @@ const observeWakes = Effect.fn("Alarm.observeWakes")(function* observeWakes(
     "",
     true
   );
+
+  const listed = new Set(prepared.targets.map((target) => target.name));
+
+  progress.unlisted = unique.filter(({ name }) => !listed.has(name)).length;
 
   const now = yield* Clock.currentTimeMillis;
 
@@ -101,6 +105,8 @@ const observeWakes = Effect.fn("Alarm.observeWakes")(function* observeWakes(
 
 export interface MailCheck {
   readonly cut?: { readonly answered: number; readonly total: number };
+  readonly failed?: true;
+  readonly unlisted?: number;
   readonly wakes: readonly (typeof WakeSighting.Type)[] | null;
 }
 
@@ -111,7 +117,7 @@ export const checkWakeHealth = Effect.fn("Alarm.checkWakeHealth")(
     previous: readonly (typeof WakeTarget.Type)[] = []
   ) {
     const finished: (typeof WakeSighting.Type)[] = [];
-    const progress = { total: 0 };
+    const progress = { total: 0, unlisted: 0 };
 
     const complete = yield* observeWakes(
       config,
@@ -122,7 +128,10 @@ export const checkWakeHealth = Effect.fn("Alarm.checkWakeHealth")(
     ).pipe(Effect.timeoutOption("15 seconds"));
 
     if (Option.isSome(complete)) {
-      return { wakes: complete.value } satisfies MailCheck;
+      return {
+        unlisted: progress.unlisted,
+        wakes: complete.value,
+      } satisfies MailCheck;
     }
 
     const answered = finished.filter((item) => item.health !== null);
@@ -138,7 +147,7 @@ export const checkWakeHealth = Effect.fn("Alarm.checkWakeHealth")(
       wakes: answered.length === 0 ? null : answered,
     } satisfies MailCheck;
   },
-  Effect.orElseSucceed((): MailCheck => ({ wakes: null }))
+  Effect.orElseSucceed((): MailCheck => ({ failed: true, wakes: null }))
 );
 
 export const collectWakeHealth = (

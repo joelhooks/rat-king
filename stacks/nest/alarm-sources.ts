@@ -1015,7 +1015,7 @@ export const observeAlarms = (
     "ship.failed": disabled?.receipts === "off" ? off : shipReading(facts),
     "wake.unacked": ok,
     ...hostedReadings(facts.hosted),
-    ...mailReadings(facts.wakes, now),
+    ...mailReadings(facts, now),
   };
 
   const { readings, tracked } = settleUplink(
