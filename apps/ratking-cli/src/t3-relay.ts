@@ -796,7 +796,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
         const pastMaxHold =
           sparesPriorityWakes &&
-          ordinary.some(({ judged }) => now - judged.seenAt >= maxHoldMs);
+          waiting.some(({ judged }) => now - judged.seenAt >= maxHoldMs);
 
         yield* deliverBatch(
           plan,
