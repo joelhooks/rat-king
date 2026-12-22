@@ -440,12 +440,16 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     plan: ReturnType<typeof wakePlan<HeldMail>>,
     heldCount: number,
     quietMs: number,
-    version: number
+    version: number,
+    urgentSenders: readonly string[]
   ) {
     const priority = plan.urgent.length > 0;
 
     const checks = yield* adapter.check(thread, priority ? 0 : quietMs, {
       hold,
+      prioritySender: plan.urgent.some(({ mail }) =>
+        prioritySender(mail.received, urgentSenders)
+      ),
       seat: name,
       urgent: priority,
     });
@@ -721,7 +725,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
         return yield* hold("urgent minute cap").pipe(Effect.as(true));
       }
 
-      yield* deliverBatch(plan, heldCount, quietMs, version);
+      yield* deliverBatch(plan, heldCount, quietMs, version, urgentSenders);
       yield* checkpoint;
     }
 

@@ -1099,7 +1099,51 @@ const delegatedFixture = (db: DatabaseSync) => {
       ('${thread}', 'subagent', 'running', '{}');`);
 };
 
-const waitingShow = (mixed: boolean) =>
+const background = {
+  "awaited command": [{ awaited: true, kind: "command" }],
+  "delegated task plus awaited command": [
+    { kind: "subagent" },
+    { awaited: true, kind: "command" },
+  ],
+  "delegated task plus awaited monitor": [
+    { kind: "subagent" },
+    { awaited: true, kind: "monitor" },
+  ],
+  "delegated task plus dev server": [
+    { kind: "subagent" },
+    { kind: "command" },
+    { awaited: false, kind: "monitor" },
+  ],
+  "interrupted parent": [{ kind: "subagent" }],
+  "provider task": [{ kind: "background_task" }],
+} as const;
+
+type Background = keyof typeof background;
+
+const backgroundFixture = (work: Background) =>
+  sendFixture((db) => {
+    db.exec(
+      `UPDATE orchestration_v2_projection_runs SET completed_at = '1969-12-31T23:00:00.000Z'`
+    );
+
+    if (work === "interrupted parent") {
+      db.exec(
+        "UPDATE orchestration_v2_projection_runs SET status = 'interrupted'"
+      );
+    }
+
+    db.prepare(
+      "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?)"
+    ).run(thread, JSON.stringify({ pendingBackgroundTasks: background[work] }));
+  });
+
+const waitingShow = (
+  tasks: readonly {
+    readonly kind: string;
+    readonly awaited?: boolean;
+    readonly runId?: string;
+  }[]
+) =>
   fakeExit(
     0,
     JSON.stringify({
@@ -1107,16 +1151,86 @@ const waitingShow = (mixed: boolean) =>
         activeRunId: null,
         archived: false,
         latestRunId: "settled",
-        pendingBackgroundTasks: [
-          { kind: "subagent", runId: "earlier" },
-          { kind: mixed ? "command" : "subagent", runId: "settled" },
-        ],
+        pendingBackgroundTasks: tasks,
         pendingRequestCount: 0,
         status: "waiting",
         threadId: thread,
       },
     })
   );
+
+it.effect.each([
+  "delegated task plus dev server",
+  "awaited command",
+  "provider task",
+  "interrupted parent",
+  "delegated task plus awaited monitor",
+  "delegated task plus awaited command",
+] as const)(
+  "%s preserves operator and urgent-sender delivery but restricts urgent replies",
+  (work) =>
+    Effect.gen(function* priorityPaths() {
+      const base = yield* backgroundFixture(work);
+      const adapter = t3("fake-t3", base);
+
+      for (const sender of ["operator", "vip", "peer"]) {
+        const { actual, add, loop, state } = yield* modelRig(record, (id) =>
+          Effect.succeed(id === "our-ask")
+        );
+
+        state.check = adapter.check;
+        state.send = adapter.send;
+        state.wake = "on";
+        state.urgentSenders = ["vip"];
+        const commands: string[][] = [];
+
+        const fake = ChildProcessSpawner.make((command) =>
+          Effect.sync(() => {
+            if (!ChildProcess.isStandardCommand(command)) {
+              throw new Error("Unexpected T3 command");
+            }
+
+            const args = command.args.map(String);
+            commands.push(args);
+
+            return args[1] === "show"
+              ? waitingShow(background[work])
+              : fakeExit(
+                  0,
+                  JSON.stringify({
+                    delivery: "started",
+                    runId: "new",
+                    threadId: thread,
+                  })
+                );
+          })
+        );
+
+        const reader = yield* Effect.forkScoped(
+          loop.pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, fake)
+          )
+        );
+
+        yield* tick;
+        yield* add(
+          1,
+          sender,
+          "verified",
+          sender === "peer" ? { replyTo: "our-ask" } : {}
+        );
+        yield* tick;
+        yield* Fiber.interrupt(reader);
+        const priority = sender !== "peer";
+
+        const delivered = priority || work === "delegated task plus dev server";
+
+        expect(commands.some((args) => args[1] === "show")).toBe(!priority);
+        expect(actual.attempts).toBe(delivered ? 1 : 0);
+        expect(actual.acked).toEqual(delivered ? [1] : []);
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
 
 it.effect.each([
   "waiting on delegated tasks",
@@ -1164,7 +1278,13 @@ it.effect.each([
           }
 
           if (command.args[1] === "show") {
-            return waitingShow(cause === "unknown wait");
+            return waitingShow([
+              { kind: "subagent", runId: "earlier" },
+              {
+                kind: cause === "unknown wait" ? "future" : "subagent",
+                runId: "settled",
+              },
+            ]);
           }
 
           sends.push(command.args.map(String));
@@ -1231,12 +1351,13 @@ it.effect.each(["question", "stored"])(
       const adapter = t3("fake-t3", base);
 
       const fake = ChildProcessSpawner.make(() =>
-        Effect.succeed(waitingShow(false))
+        Effect.succeed(waitingShow([{ kind: "subagent" }]))
       );
 
       const proof = yield* adapter
         .check(thread, 0, {
           hold: () => Effect.void,
+          prioritySender: false,
           seat: record.name,
           urgent: true,
         })

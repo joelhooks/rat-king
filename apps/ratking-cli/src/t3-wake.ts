@@ -31,7 +31,12 @@ const ThreadView = Schema.Struct({
   archived: Schema.Boolean,
   latestRunId: Schema.NullOr(Schema.String),
   pendingBackgroundTasks: Schema.optionalKey(
-    Schema.Array(Schema.Struct({ kind: Schema.String }))
+    Schema.Array(
+      Schema.Struct({
+        awaited: Schema.optionalKey(Schema.Boolean),
+        kind: Schema.String,
+      })
+    )
   ),
   pendingQuestionRequestIds: Schema.optionalKey(Schema.Array(Schema.String)),
   pendingRequestCount: Schema.Int,
@@ -100,7 +105,8 @@ const idle = new Set([
 
 interface Gate {
   readonly seat: string;
-  readonly urgent: boolean;
+  readonly prioritySender: boolean;
+  readonly urgent?: boolean;
   readonly hold: (reason: string) => Effect.Effect<void>;
 }
 
@@ -316,8 +322,12 @@ export const t3 = (binary: string, base: string) => {
     thread.pendingRequestCount === 0 &&
     (thread.pendingQuestionRequestIds?.length ?? 0) === 0 &&
     thread.pendingBackgroundTasks !== undefined &&
-    thread.pendingBackgroundTasks.length > 0 &&
-    thread.pendingBackgroundTasks.every((task) => task.kind === "subagent");
+    thread.pendingBackgroundTasks.some((task) => task.kind === "subagent") &&
+    thread.pendingBackgroundTasks.every(
+      ({ kind, awaited }) =>
+        kind === "subagent" ||
+        ((kind === "command" || kind === "monitor") && awaited !== true)
+    );
 
   const fallbackReason = (row: Snapshot) =>
     row?.unknownRunStatus === 1
@@ -397,7 +407,9 @@ export const t3 = (binary: string, base: string) => {
     if (
       row !== null &&
       row.unknownRunStatus === 0 &&
-      row.fallbackReason === null
+      (row.fallbackReason === null ||
+        (gate?.prioritySender === true &&
+          row.fallbackReason === "background work may hold completion"))
     ) {
       const proof = wakeCheck({
         now: yield* Clock.currentTimeMillis,

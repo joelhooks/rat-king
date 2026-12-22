@@ -287,9 +287,8 @@ it.effect.each([
       const db = new DatabaseSync(file);
 
       try {
-        db.exec(
-          `INSERT INTO orchestration_v2_projection_subagents VALUES ('thread-1','run-1','interrupted','disposed','app_owned')`
-        );
+        db.exec(`INSERT INTO orchestration_v2_projection_provider_threads VALUES ('thread-1', '{"pendingBackgroundTasks":[{}]}');
+      INSERT INTO orchestration_v2_projection_subagents VALUES ('thread-1','run-1','interrupted','disposed','app_owned')`);
         db.exec(
           `UPDATE orchestration_v2_projection_runs SET payload_json = '{"startedAt":"2026-01-01T00:00:00.000Z"}'`
         );
@@ -300,8 +299,8 @@ it.effect.each([
 
         const gate = {
           hold: () => Effect.void,
+          prioritySender: true,
           seat: "test-seat",
-          urgent: true,
         };
 
         const proof = yield* adapter.check("thread-1", 0, gate);
@@ -488,8 +487,8 @@ it.effect.each([
           mode === "relay-timeout"
             ? {
                 hold: () => Effect.void,
+                prioritySender: true,
                 seat: "example/seat",
-                urgent: true,
               }
             : undefined
         )
