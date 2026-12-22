@@ -460,6 +460,7 @@ export const replyCommand = Command.make(
     ...commonFlags,
     allowSecret: allowSecretFlag,
     body: Flag.String("body").pipe(Flag.optional),
+    cc: Flag.String("cc").pipe(Flag.atLeast(0)),
     ccOnPurpose: toggle("cc-on-purpose"),
     encrypt: toggle("encrypt"),
     id: Argument.String("id"),
@@ -492,6 +493,7 @@ export const replyCommand = Command.make(
 
           const delivered = yield* ratking.reply(parent, message, {
             ...options,
+            cc: args.cc,
             queue: yield* hostReaderRunning(me.name),
             replyAll: !args.onlySender,
             to: Option.getOrUndefined(args.to),

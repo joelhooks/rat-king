@@ -1,0 +1,269 @@
+import { NodeServices } from "@effect/platform-node";
+import { it } from "@effect/vitest";
+import * as Defs from "@rat-king/lexicon/defs";
+import {
+  ownIdentity,
+  PayloadJson,
+  prepare,
+  RatKingMailbox,
+  layer as mailboxLayer,
+} from "@rat-king/mailbox-client";
+import { Directory } from "@rat-king/ratking-client/directory";
+import { Inbox } from "@rat-king/ratking-client/ratking";
+import { Console, Effect, FileSystem, Layer, Match, Schema } from "effect";
+import { FetchHttpClient } from "effect/http";
+import { expect } from "vitest";
+
+import {
+  document,
+  identity,
+} from "../../../packages/mailbox-client/test/identity.ts";
+import { runAction } from "../../../packages/pi-ratking/src/tool.ts";
+import { harness } from "../../../packages/pi-ratking/test/harness.ts";
+import { stdio } from "../../ratking-mcp/test/stdio.ts";
+import { runRatking } from "../src/main.ts";
+import { Wiring } from "../src/session.ts";
+import {
+  captured,
+  ENDPOINT,
+  fakeMailbox,
+  people,
+  seeded,
+  SERVICE,
+} from "./fixture.ts";
+
+const didOf = (name: string) => `did:web:${name}.agents.example.invalid`;
+
+const Surface = Schema.Literals(["cli", "mcp", "tool"]);
+
+const Name = Schema.Literals(["extra", "gone", "other", "peer", "tester"]);
+
+const Wake = Schema.Struct({
+  envelope: Defs.EncryptedEnvelope,
+  woke: Schema.Boolean,
+});
+
+const Receipt = Schema.Struct({
+  droppedCc: Schema.optionalKey(Schema.Array(Schema.String)),
+  recipients: Schema.Array(
+    Schema.Struct({ level: Schema.String, name: Schema.String })
+  ),
+});
+
+const Delivered = Schema.Struct({ delivered: Receipt });
+
+it.live.prop(
+  "a reply from any surface reaches its thread participants plus every named cc once, wakes only the sender, and reports each recipient",
+  [
+    Surface,
+    Schema.Array(Name).check(Schema.isMaxLength(5)),
+    Schema.Boolean,
+    Schema.Boolean,
+  ],
+  ([surface, cc, replyAll, encrypt]) =>
+    Effect.gen(function* replyWithCc() {
+      const fs = yield* FileSystem.FileSystem;
+      const who = yield* people;
+      const extra = yield* identity(didOf("extra"));
+
+      const readers = new Map([
+        [who.peer.did, who.peer],
+        [who.other.did, who.other],
+        [extra.did, extra],
+      ]);
+
+      const sealed = yield* prepare({
+        endpoint: ENDPOINT,
+        own: yield* ownIdentity(who.peer),
+        peers: [who.testerDocument],
+        serviceDid: SERVICE,
+      }).pipe(
+        Effect.flatMap((client) =>
+          client.seal(
+            who.tester.did,
+            Schema.encodeSync(PayloadJson)({
+              body: "question",
+              cc: ["other"],
+              from: "peer",
+              kind: "message",
+              to: "tester",
+            }),
+            { encrypt: false }
+          )
+        ),
+        Effect.provide(FetchHttpClient.layer)
+      );
+
+      const id = sealed.aad.messageId;
+
+      const event = yield* Schema.decodeUnknownEffect(
+        Schema.toType(Defs.MessageEvent)
+      )({
+        $type: "sh.mschf.ratking.defs#messageEvent",
+        envelope: sealed,
+        receipt: {
+          message: { messageId: id, senderDid: who.peer.did },
+          recipientDid: who.tester.did,
+          seq: 1,
+          state: "accepted",
+        },
+        seq: 1,
+      });
+
+      const mailbox = fakeMailbox(
+        [{ event, state: "accepted" }],
+        undefined,
+        undefined,
+        { unregisteredAtAdmission: new Set([didOf("gone")]) }
+      );
+
+      const wiring = harness(
+        yield* fs.makeTempDirectoryScoped(),
+        mailbox.http,
+        [],
+        { secrets: seeded(who) }
+      );
+
+      yield* Effect.gen(function* contacts() {
+        const directory = yield* Directory;
+        yield* directory.record("peer", who.peerDocument);
+        yield* directory.record("other", who.otherDocument);
+        yield* directory.record("extra", yield* document(extra));
+        yield* directory.record(
+          "gone",
+          yield* document(yield* identity(didOf("gone")))
+        );
+      }).pipe(Effect.provide(wiring));
+
+      const reply = { cc, encrypt, replyAll, replyTo: id };
+
+      const receipt = yield* Match.value(surface).pipe(
+        Match.when("cli", () =>
+          Effect.gen(function* cli() {
+            const out = captured();
+
+            yield* runRatking([
+              "reply",
+              id,
+              "--as",
+              "tester",
+              "--body",
+              "answer",
+              "--json",
+              ...cc.flatMap((name) => ["--cc", name]),
+              ...(encrypt ? ["--encrypt"] : []),
+              ...(replyAll ? [] : ["--only-sender"]),
+            ]).pipe(
+              Effect.provideService(Console.Console, out.console),
+              Effect.provideService(Wiring, wiring)
+            );
+
+            const { delivered } = yield* Schema.decodeUnknownEffect(
+              Schema.fromJsonString(Delivered)
+            )(out.stdout.join("\n"));
+
+            return delivered;
+          })
+        ),
+        Match.when("mcp", () =>
+          Effect.gen(function* mcp() {
+            const client = yield* stdio("tester");
+
+            const { delivered } = yield* client
+              .call("reply", { ...reply, message: "answer", summary: "done" })
+              .pipe(Effect.flatMap(Schema.decodeUnknownEffect(Delivered)));
+
+            return delivered;
+          }).pipe(Effect.provide(wiring))
+        ),
+        Match.when("tool", () =>
+          Effect.gen(function* tool() {
+            const inbox = yield* Inbox;
+            yield* inbox.attach("tester");
+            yield* inbox.peek();
+
+            const result = yield* runAction("ratking", "1 second", {
+              ...reply,
+              action: "reply",
+              message: "answer",
+            });
+
+            expect(result.isError).toBe(false);
+
+            return yield* Schema.decodeUnknownEffect(Receipt)(result.details);
+          }).pipe(Effect.provide(wiring))
+        ),
+        Match.exhaustive
+      );
+
+      const wanted = new Set<string>([
+        ...(replyAll ? ["other"] : []),
+        ...cc.filter((name) => name !== "tester" && name !== "peer"),
+      ]);
+
+      const dropped = wanted.delete("gone") ? ["gone"] : [];
+
+      const sends = yield* Effect.forEach(
+        mailbox.calls.filter((call) => call.nsid.endsWith(".send")),
+        (call) => Schema.decodeUnknownEffect(Wake)(call.body)
+      );
+
+      const reached = sends.filter(
+        ({ envelope }) => envelope.aad.recipientDid !== didOf("gone")
+      );
+
+      expect(
+        reached
+          .map(({ envelope, woke }) => ({
+            did: envelope.aad.recipientDid,
+            woke,
+          }))
+          .toSorted((left, right) => left.did.localeCompare(right.did))
+      ).toEqual(
+        [
+          { did: didOf("peer"), woke: true },
+          ...[...wanted].map((name) => ({ did: didOf(name), woke: false })),
+        ].toSorted((left, right) => left.did.localeCompare(right.did))
+      );
+      expect(receipt.recipients[0]).toEqual({ level: "wake", name: "peer" });
+      expect(
+        new Set(receipt.recipients.slice(1).map((each) => JSON.stringify(each)))
+      ).toEqual(
+        new Set(
+          [...wanted].map((name) => JSON.stringify({ level: "quiet", name }))
+        )
+      );
+
+      if (surface !== "tool") {
+        expect(receipt.droppedCc ?? []).toEqual(dropped);
+      }
+
+      for (const { envelope } of reached) {
+        const reader = readers.get(envelope.aad.recipientDid);
+
+        if (reader === undefined) {
+          throw new Error("Unexpected recipient");
+        }
+
+        const opened = yield* RatKingMailbox.use((client) =>
+          client.open(envelope)
+        ).pipe(
+          Effect.provide(
+            mailboxLayer({
+              documents: [who.testerDocument],
+              endpoint: ENDPOINT,
+              identity: reader,
+              serviceDid: SERVICE,
+            }).pipe(Layer.provide(FetchHttpClient.layer))
+          )
+        );
+
+        expect(envelope.enc[0] !== 0 || envelope.enc.length > 1).toBe(encrypt);
+        expect(opened.replyTo?.messageId).toBe(id);
+        expect(
+          yield* Schema.decodeEffect(PayloadJson)(opened.body)
+        ).toMatchObject({ body: "answer", kind: "reply", to: "peer" });
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 30 }, timeout: 120_000 }
+);

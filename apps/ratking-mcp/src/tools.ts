@@ -33,8 +33,10 @@ export const tools = Toolkit.make(
   projectJsonTool(Ask),
   Tool.make("reply", {
     description:
-      "Reply by full message id, to all thread participants by default.",
+      "Reply by full message id, to all thread participants by default. cc adds names, each with a quiet copy.",
     parameters: Schema.Struct({
+      cc: messageFields.cc,
+      ccOnPurpose: messageFields.ccOnPurpose,
       encrypt: Schema.optionalKey(Schema.Boolean),
       message: Schema.String,
       quiet: Schema.optionalKey(Schema.Boolean),
@@ -136,6 +138,7 @@ export const entry = (item: Peeked) => {
 const delivery = (sent: Delivered) => ({
   delegatedTo: sent.delegated?.to ?? null,
   did: sent.did,
+  droppedCc: [...(sent.droppedCc ?? [])],
   id: sent.id,
   presence: sent.presence ?? null,
   recipients: sent.recipients?.map((recipient) => ({ ...recipient })) ?? [],
@@ -416,7 +419,14 @@ const makeHandlers = Effect.fn("RatkingMcp.makeHandlers")(
 
             const replyOptions: NonNullable<
               Parameters<typeof ratking.reply>[2]
-            > = { ...options };
+            > =
+              args.ccOnPurpose === true
+                ? { ...options, ccOnPurpose: true }
+                : { ...options };
+
+            if (args.cc !== undefined) {
+              Object.assign(replyOptions, { cc: args.cc });
+            }
 
             if (args.replyAll !== undefined) {
               Object.assign(replyOptions, { replyAll: args.replyAll });
