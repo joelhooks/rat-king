@@ -51,7 +51,31 @@
           "name": "NotHosted"
         },
         {
+          "name": "MethodNotAllowed"
+        },
+        {
+          "name": "AgentBusy"
+        },
+        {
+          "name": "InvalidWakeSince"
+        },
+        {
+          "name": "InvalidLimits"
+        },
+        {
+          "name": "NoFailedDrain"
+        },
+        {
+          "name": "MissingJournal"
+        },
+        {
+          "name": "MalformedJournal"
+        },
+        {
           "name": "NoDropTarget"
+        },
+        {
+          "name": "AmbiguousTarget"
         },
         {
           "name": "MailboxUnavailable"

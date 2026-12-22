@@ -151,7 +151,7 @@ interface ExecutableTool {
     id: string,
     call: ToolParamsValue,
     signal: AbortSignal | undefined,
-    update: undefined,
+    update: (progress: typeof ToolResult.Type) => void,
     context: NoContext
   ) => Promise<typeof ToolResult.Type>;
 }
@@ -163,8 +163,9 @@ const isExecutable = (value: unknown): value is ExecutableTool =>
 const executeTool = async (
   tool: ExecutableTool,
   call: ToolParamsValue,
-  signal: AbortSignal
-) => await tool.execute("call", call, signal, undefined, {});
+  signal: AbortSignal,
+  update: (progress: typeof ToolResult.Type) => void
+) => await tool.execute("call", call, signal, update, {});
 
 const startedTool = (layer: ExtensionOptions["layer"]) =>
   Effect.promise(async () => {
@@ -246,14 +247,25 @@ it.live.prop(
         controller.abort();
       }
 
-      const call = executeTool(tool, callFor(plan.action), controller.signal);
+      let awaiting = false;
+
+      const call = executeTool(
+        tool,
+        callFor(plan.action),
+        controller.signal,
+        ({ content }) => {
+          awaiting ||= content.some(
+            ({ text }) => text?.startsWith("awaiting reply") === true
+          );
+        }
+      );
 
       if (point !== "before") {
         yield* until(() => mailbox.requests.length > 0);
       }
 
       if (point === "after") {
-        yield* Effect.sleep("300 millis");
+        yield* until(() => awaiting);
       }
 
       if (point !== "before") {

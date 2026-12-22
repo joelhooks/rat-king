@@ -28,7 +28,7 @@ export declare const ErrorBody: Runtime.LexObject<Schema.Struct<{
     readonly message: Schema.optionalKey<Schema.String>;
 }>>;
 export type ErrorBodyValue = typeof ErrorBody.Type;
-export declare const KnownErrors: readonly ["InvalidRequest", "AuthRequired", "Forbidden", "NotHosted", "NoDropTarget", "MailboxUnavailable"];
+export declare const KnownErrors: readonly ["InvalidRequest", "AuthRequired", "Forbidden", "NotHosted", "MethodNotAllowed", "AgentBusy", "InvalidWakeSince", "InvalidLimits", "NoFailedDrain", "MissingJournal", "MalformedJournal", "NoDropTarget", "AmbiguousTarget", "MailboxUnavailable"];
 export type KnownError = (typeof KnownErrors)[number];
 export declare const isKnownError: (value: string) => value is KnownError;
 export declare const Method: {

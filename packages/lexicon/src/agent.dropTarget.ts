@@ -62,7 +62,15 @@ export const KnownErrors = [
   "AuthRequired",
   "Forbidden",
   "NotHosted",
+  "MethodNotAllowed",
+  "AgentBusy",
+  "InvalidWakeSince",
+  "InvalidLimits",
+  "NoFailedDrain",
+  "MissingJournal",
+  "MalformedJournal",
   "NoDropTarget",
+  "AmbiguousTarget",
   "MailboxUnavailable",
 ] as const;
 

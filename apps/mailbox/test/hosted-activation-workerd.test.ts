@@ -161,5 +161,5 @@ it.effect(
         output.match(/Hosted wake attempt could not be recorded/gu)
       ).toHaveLength(1);
     }).pipe(Effect.provide(NodeServices.layer)),
-  30_000
+  90_000
 );

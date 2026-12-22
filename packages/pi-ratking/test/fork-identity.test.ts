@@ -8,7 +8,6 @@ import {
   Effect,
   FileSystem,
   Option,
-  Result,
   Schema,
 } from "effect";
 import { expect } from "vitest";
@@ -168,11 +167,9 @@ it.effect.prop(
         file,
         `${JSON.stringify({ id: session, type: "session" })}\n{}\n`
       );
-      expect(yield* parentSessionId(file)).toEqual(Option.some(session));
-      yield* fs.writeFileString(file, "broken");
-      expect(
-        Result.isFailure(yield* parentSessionId(file).pipe(Effect.result))
-      ).toBe(true);
+      expect(yield* parentSessionId(file, `${session}-own`, [])).toEqual(
+        Option.some(session)
+      );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 

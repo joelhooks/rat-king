@@ -1,7 +1,7 @@
 {
   "effect": "4.1.4",
   "generatorVersion": "0.1.0",
-  "sourceDigest": "47f310c22fddcacd41c103915e37d095ca0eb0c2c75697d1d8c0bff807a5a098",
+  "sourceDigest": "cb5c659b90e15042b22436d3d7ad59bc7cd4b4bb734fc14636f8b744875a007e",
   "sources": [
     "lexicons/sh/mschf/agentgraph/checkin.json",
     "lexicons/sh/mschf/agentgraph/envReport.json",

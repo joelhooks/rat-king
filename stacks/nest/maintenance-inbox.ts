@@ -129,6 +129,8 @@ export interface MaintenanceNoticePorts<PrepareError, SendError, R> {
   readonly unavailable: Effect.Effect<void, never, R>;
 }
 
+const NOTICE_START_MS = 1000;
+
 const maxBytes = 4096;
 
 const maxAge = 4 * 3_600_000;
@@ -733,8 +735,14 @@ export const deliverMaintenance = Effect.fn("MaintenanceInbox.deliver")(
         )
       );
 
+    const began = yield* Clock.currentTimeMillis;
+
     for (const { item, name } of pending) {
       const at = yield* Clock.currentTimeMillis;
+
+      if (at - began > NOTICE_START_MS) {
+        break;
+      }
 
       const history =
         item.decision === undefined

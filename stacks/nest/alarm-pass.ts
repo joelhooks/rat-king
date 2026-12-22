@@ -16,12 +16,28 @@ interface AlarmCycleStatus {
 
 export const alarmCycleStatus = (): AlarmCycleStatus => ({ outcome: "ok" });
 
+const OUTAGE = "Alarm notifications unavailable";
+
+export const recordWorkFailure = (
+  status: AlarmCycleStatus,
+  failure: FleetError
+) => {
+  const outcome = alarmFailure(failure);
+
+  if (
+    status.outcome !== OUTAGE ||
+    outcome !== "Alarm step cycle failed (TimeoutError)"
+  ) {
+    status.outcome = outcome;
+  }
+
+  return outcome;
+};
+
 export const alarmDeliveryRetry = () => {
   const delays = new Map<string, { at: number; delay: number }>();
 
-  const unavailable = new FleetError({
-    reason: "Alarm notifications unavailable",
-  });
+  const unavailable = new FleetError({ reason: OUTAGE });
 
   return <R>(
     status: AlarmCycleStatus,
@@ -59,7 +75,7 @@ export const alarmDeliveryRetry = () => {
       Effect.catchTag("FleetError", (failure) => {
         if (failure.reason === unavailable.reason) {
           if (status.outcome === "ok") {
-            status.outcome = "Alarm notifications unavailable";
+            status.outcome = OUTAGE;
           }
 
           return Effect.fail(failure);

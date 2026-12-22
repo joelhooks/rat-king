@@ -19,7 +19,17 @@ export const Agent = makeHostedAgent<Bindings & HostedBindings>({
 });
 
 export class Mailbox extends BaseMailbox {
-  isDelivered(message: Pick<Defs.MessageRefValue, "senderDid" | "messageId">) {
+  deliveredTargets(
+    messages: readonly Pick<Defs.MessageRefValue, "senderDid" | "messageId">[]
+  ) {
+    return Promise.resolve(
+      messages.filter((message) => this.isDelivered(message)).slice(0, 2)
+    );
+  }
+
+  private isDelivered(
+    message: Pick<Defs.MessageRefValue, "senderDid" | "messageId">
+  ) {
     const [row] = this.ctx.storage.sql.exec(
       "SELECT 1 FROM messages WHERE sender=? AND tid=? AND json_extract(value,'$.current.state')='delivered'",
       message.senderDid,
@@ -55,40 +65,86 @@ const headers = { "cache-control": "no-store" };
 
 const refuse = (status: number) => new Response(null, { headers, status });
 
-const lookup = Effect.fn("Hosted.dropTarget")(function* lookup(
+const denied = (status: number, error: DropTarget.KnownError) =>
+  Response.json({ error }, { headers, status });
+
+const callerFor = Effect.fn("Hosted.caller")(function* callerFor(
+  request: Request,
   env: HostedEnv,
-  url: URL
+  nsid: string
 ) {
-  const params = yield* DropTarget.decodeParams([
-    ...url.searchParams.entries(),
-  ]).pipe(Effect.orElseSucceed(() => null));
-
-  if (!params || url.searchParams.getAll("did").length !== 1) {
-    return refuse(400);
-  }
-
-  const { did } = params;
-
-  const message = yield* Effect.tryPromise(() =>
-    env.AGENT.getByName(did).dropTarget()
-  );
-
-  if (
-    !message ||
-    !(yield* Effect.tryPromise(() =>
-      env.MAILBOX.getByName(did).isDelivered(message)
-    ))
-  ) {
-    return Response.json({ error: "NoDropTarget" }, { headers, status: 409 });
-  }
-
-  const { messageId, senderDid } = message;
-
-  return Response.json(
-    yield* Schema.encodeEffect(DropTarget.Output)({ messageId, senderDid }),
-    { headers }
+  return yield* authenticate({
+    audience: `${env.SERVICE_DID}#mailbox`,
+    authorization: request.headers.get("authorization"),
+    now: yield* Clock.currentTimeMillis,
+    nsid,
+  }).pipe(
+    Effect.provide(Layer.merge(documentsLayer(env), replayLayer(env))),
+    Effect.orElseSucceed(() => null)
   );
 });
+
+const hostedDids = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(Schema.Array(Schema.String))
+);
+
+const lookup = Effect.fn("Hosted.dropTarget")(
+  function* lookup(request: Request, env: HostedEnv, url: URL) {
+    if (request.method !== DropTarget.Method.method) {
+      return denied(405, "MethodNotAllowed");
+    }
+
+    const caller = yield* callerFor(request, env, DropTarget.Method.nsid);
+
+    if (caller === null) {
+      return denied(401, "AuthRequired");
+    }
+
+    if (!didAllowlist(env.OPERATOR_DIDS).includes(caller)) {
+      return denied(403, "Forbidden");
+    }
+
+    const params = yield* DropTarget.decodeParams([
+      ...url.searchParams.entries(),
+    ]).pipe(Effect.orElseSucceed(() => null));
+
+    if (!params || url.searchParams.getAll("did").length !== 1) {
+      return denied(400, "InvalidRequest");
+    }
+
+    const { did } = params;
+    const hosts = yield* hostedDids(env.HOSTED_AGENTS);
+
+    if (!hosts.includes(did)) {
+      return denied(404, "NotHosted");
+    }
+
+    const result = yield* Effect.tryPromise<
+      ReturnType<InstanceType<typeof Agent>["dropTarget"]>
+    >(() => env.AGENT.getByName(did).dropTarget());
+
+    if (Schema.is(Schema.Literals(DropTarget.KnownErrors))(result)) {
+      return denied(409, result);
+    }
+
+    const [message, other] = yield* Effect.tryPromise(() =>
+      env.MAILBOX.getByName(did).deliveredTargets(result.candidates)
+    );
+
+    if (!message || other) {
+      return denied(409, other ? "AmbiguousTarget" : "NoDropTarget");
+    }
+
+    const { messageId, senderDid } = message;
+
+    return Response.json(
+      yield* Schema.encodeEffect(DropTarget.Output)({ messageId, senderDid }),
+      { headers }
+    );
+  },
+  Effect.timeout("5 seconds"),
+  Effect.catchCause(() => Effect.succeed(denied(503, "MailboxUnavailable")))
+);
 
 const hostedRequest = Effect.fn("Hosted.request")(
   function* hostedRequest(
@@ -101,15 +157,7 @@ const hostedRequest = Effect.fn("Hosted.request")(
       return refuse(405);
     }
 
-    const caller = yield* authenticate({
-      audience: `${env.SERVICE_DID}#mailbox`,
-      authorization: request.headers.get("authorization"),
-      now: yield* Clock.currentTimeMillis,
-      nsid,
-    }).pipe(
-      Effect.provide(Layer.merge(documentsLayer(env), replayLayer(env))),
-      Effect.orElseSucceed(() => null)
-    );
+    const caller = yield* callerFor(request, env, nsid);
 
     if (caller === null) {
       return refuse(401);
@@ -120,7 +168,6 @@ const hostedRequest = Effect.fn("Hosted.request")(
 
       if (
         nsid === dropMethod ||
-        nsid === DropTarget.Method.nsid ||
         desk === undefined ||
         caller !==
           (yield* resolveDeskName(env, desk).pipe(
@@ -133,16 +180,10 @@ const hostedRequest = Effect.fn("Hosted.request")(
 
     const did = url.searchParams.get("did");
 
-    const hosts = yield* Schema.decodeUnknownEffect(
-      Schema.fromJsonString(Schema.Array(Schema.String))
-    )(env.HOSTED_AGENTS);
+    const hosts = yield* hostedDids(env.HOSTED_AGENTS);
 
     if (did === null || !hosts.includes(did)) {
       return refuse(404);
-    }
-
-    if (nsid === DropTarget.Method.nsid) {
-      return yield* lookup(env, url);
     }
 
     const agent = env.AGENT.getByName(did);
@@ -211,12 +252,11 @@ export default {
   ) => {
     const url = new URL(request.url);
 
-    for (const nsid of [
-      statusMethod,
-      checkMethod,
-      dropMethod,
-      DropTarget.Method.nsid,
-    ]) {
+    if (url.pathname === DropTarget.Method.path) {
+      return Effect.runPromise(lookup(request, env, url));
+    }
+
+    for (const nsid of [statusMethod, checkMethod, dropMethod]) {
       if (url.pathname === `/xrpc/${nsid}`) {
         return Effect.runPromise(hostedRequest(request, env, url, nsid));
       }

@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off -- The test server must bind the loopback address itself.
+import { createServer } from "node:http";
+
 import { NodeHttpClient, NodeHttpServer } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import * as Health from "@rat-king/lexicon/mailbox.nameHealth";
@@ -18,6 +21,11 @@ import { authenticate, ReplayAuthority, staticResolver } from "../src/auth.ts";
 import { nameHealth } from "../src/name-health.ts";
 import { MailboxStore } from "../src/store.ts";
 import { testStoreFor } from "./helpers.ts";
+
+const loopback = NodeHttpServer.layer(createServer, {
+  host: "127.0.0.1",
+  port: 0,
+});
 
 it.effect.prop(
   "alarm retirement observations cross real HTTP, service authentication and mailbox storage without a fleet scan",
@@ -67,6 +75,11 @@ it.effect.prop(
         Effect.gen(function* requestPath() {
           const request = yield* HttpServerRequest.HttpServerRequest;
           const url = new URL(request.url, "http://fixture.invalid");
+
+          if (!url.pathname.startsWith("/xrpc/")) {
+            return HttpServerResponse.empty({ status: 404 });
+          }
+
           requests.push(url.pathname);
           expect(request.method).toBe("GET");
           expect(yield* request.text).toBe("");
@@ -116,7 +129,6 @@ it.effect.prop(
         yield* HttpServer.addressFormattedWith(Effect.succeed)
       );
 
-      serverUrl.hostname = "127.0.0.1";
       const endpoint = serverUrl.origin;
 
       const settings = {
@@ -186,5 +198,5 @@ it.effect.prop(
       const second = yield* observe;
       expect(second?.[0]?.retired).toBe(legacy ? null : !retired);
       expect(requests).toEqual([Health.Method.path, Health.Method.path]);
-    }).pipe(Effect.scoped, Effect.provide(NodeHttpServer.layerTest))
+    }).pipe(Effect.scoped, Effect.provide(loopback))
 );
