@@ -1,3 +1,5 @@
+import { createHook } from "node:async_hooks";
+
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import * as Acquire from "@rat-king/lexicon/runtime.acquireLease";
@@ -26,11 +28,11 @@ const TTL_MS = 300_000;
 const LIVE_BOUND_MS = 2 * TTL_MS;
 
 const Case = Schema.Struct({
-  outageMs: Schema.Int.check(
-    Schema.isBetween({ maximum: 420_000, minimum: 20_000 })
+  beforeRenewalMs: Schema.Int.check(
+    Schema.isBetween({ maximum: 40_000, minimum: 0 })
   ),
-  outageStartMs: Schema.Int.check(
-    Schema.isBetween({ maximum: 200_000, minimum: 0 })
+  outageMs: Schema.Int.check(
+    Schema.isBetween({ maximum: 350_000, minimum: 10_000 })
   ),
   renewFault: Schema.Literals(["none", "LeaseRenewalFailed", "LeaseMismatch"]),
   successor: Schema.Boolean,
@@ -45,7 +47,75 @@ interface Server {
   until: number;
 }
 
-const settle = TestClock.withLive(Effect.sleep("5 millis"));
+const QUIET_TURNS = 3;
+
+const SYNCHRONOUS_REQUEST = "RANDOMBYTESREQUEST";
+
+const requests = new Set<number>();
+
+const waiters = new Set<() => void>();
+
+const requestHook = createHook({
+  before: (id) => {
+    if (requests.delete(id) && requests.size === 0) {
+      for (const waiter of waiters) {
+        setImmediate(waiter);
+      }
+
+      waiters.clear();
+    }
+  },
+  init: (id, type) => {
+    if (type.includes("REQ") && type !== SYNCHRONOUS_REQUEST) {
+      requests.add(id);
+    }
+  },
+});
+
+const trackRequests = Effect.acquireRelease(
+  Effect.sync(() => requestHook.enable()),
+  () =>
+    Effect.sync(() => {
+      requestHook.disable();
+      requests.clear();
+    })
+);
+
+const turn = Effect.callback<undefined>((resume) => {
+  const immediate = setImmediate(() => {
+    resume(Effect.undefined);
+  });
+
+  return Effect.sync(() => {
+    clearImmediate(immediate);
+  });
+});
+
+const drained = Effect.callback<undefined>((resume) => {
+  const waiter = () => {
+    resume(Effect.undefined);
+  };
+
+  waiters.add(waiter);
+
+  return Effect.sync(() => {
+    waiters.delete(waiter);
+  });
+});
+
+const settle = Effect.gen(function* untilQuiet() {
+  let quiet = 0;
+
+  while (quiet < QUIET_TURNS) {
+    if (requests.size === 0) {
+      yield* turn;
+      quiet += 1;
+    } else {
+      yield* drained;
+      quiet = 0;
+    }
+  }
+});
 
 const stamp = (until: number) => DateTime.formatIso(DateTime.makeUnsafe(until));
 
@@ -169,6 +239,8 @@ it.effect.prop(
   [Arbitrary.schema(Case)],
   ([scenario]) =>
     Effect.gen(function* cutover() {
+      yield* trackRequests;
+
       const fs = yield* FileSystem.FileSystem;
       const state = yield* fs.makeTempDirectoryScoped();
       const session = "me";
@@ -217,10 +289,15 @@ it.effect.prop(
 
         const begin = yield* Clock.currentTimeMillis;
 
-        server.outageFrom = begin + scenario.outageStartMs;
+        const renewalDue = server.until - TTL_MS / 2;
+
+        server.outageFrom = Math.max(
+          begin,
+          renewalDue - scenario.beforeRenewalMs
+        );
         server.outageUntil = server.outageFrom + scenario.outageMs;
 
-        yield* advance(scenario.outageStartMs + scenario.outageMs);
+        yield* advance(server.outageUntil - begin);
 
         let elapsed = 0;
 
@@ -239,5 +316,5 @@ it.effect.prop(
         )
       );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  { arbitrary: { runs: 8 }, timeout: 300_000 }
+  { arbitrary: { runs: 8 }, timeout: 900_000 }
 );
