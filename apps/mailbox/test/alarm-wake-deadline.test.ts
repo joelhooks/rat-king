@@ -11,7 +11,7 @@ import {
 } from "../../../packages/mailbox-client/test/identity.ts";
 import { AlarmSettings } from "../../../stacks/nest/alarm-config.ts";
 import { rememberMailTargets } from "../../../stacks/nest/alarm-stranded.ts";
-import { collectWakeHealth } from "../../../stacks/nest/alarm-wake-collector.ts";
+import { checkWakeHealth } from "../../../stacks/nest/alarm-wake-collector.ts";
 import type { WakeTarget } from "../../../stacks/nest/alarm-wakes.ts";
 import { ShipSettings } from "../../../stacks/nest/ship-config.ts";
 import { StageConfig } from "../../../stacks/nest/stage-config.ts";
@@ -143,7 +143,7 @@ it.effect.prop(
         asked = [];
         directoryReads = 0;
 
-        const running = yield* collectWakeHealth(
+        const running = yield* checkWakeHealth(
           config,
           undefined,
           remembered
@@ -168,7 +168,14 @@ it.effect.prop(
         ];
 
         for (let pass = 0; pass < CYCLES; pass += 1) {
-          const seen = (yield* cycle(remembered)) ?? [];
+          const { cut, wakes } = yield* cycle(remembered);
+          const seen = wakes ?? [];
+
+          expect(cut).toEqual({
+            answered: 12,
+            total: new Set(["desk", ...remembered.map(({ name }) => name)])
+              .size,
+          });
 
           expect(seen).toHaveLength(12);
           expect(
@@ -187,7 +194,7 @@ it.effect.prop(
         );
 
         hung = true;
-        expect(yield* cycle(remembered)).toBeNull();
+        expect((yield* cycle(remembered)).wakes).toBeNull();
         expect(asked).toContain("desk");
       }).pipe(
         Random.withSeed(seed),

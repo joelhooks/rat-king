@@ -4,7 +4,10 @@ import { expect } from "vitest";
 
 import { MailboxClientError } from "../../../packages/mailbox-client/src/error.ts";
 import type { WakeSighting } from "../../../stacks/nest/alarm-wakes.ts";
-import { digestRetirementObservations } from "../../../stacks/nest/digest-mail-collector.ts";
+import {
+  digestMailLines,
+  digestRetirementObservations,
+} from "../../../stacks/nest/digest-mail-collector.ts";
 
 it.effect.prop(
   "the digest alone scans legacy retirement metadata once and never replaces authoritative per-name flags",
@@ -62,4 +65,43 @@ it.effect.prop(
         })
       );
     })
+);
+
+it.prop(
+  "the digest names a check that was cut short and counts abandoned mailboxes only when it can see the readers",
+  {
+    cut: Schema.UndefinedOr(
+      Schema.Struct({ answered: Schema.Int, total: Schema.Int })
+    ),
+    readersKnown: Schema.Boolean,
+  },
+  ({ cut, readersKnown }) => {
+    const now = 1_800_000_000_000;
+
+    const waiting = {
+      health: {
+        complete: true,
+        lastAck: null,
+        lease: null,
+        oldestWake: {
+          at: now - 5 * 3_600_000,
+          id: "fixture-id",
+          sender: "sender-invalid",
+        },
+        quietUnacked: 0,
+      },
+      name: "reader",
+      owner: null,
+      retired: false,
+    };
+
+    expect(digestMailLines([waiting], cut, readersKnown, now)).toEqual([
+      ...(cut === undefined
+        ? []
+        : [
+            `mail check cut short: read ${cut.answered} of ${cut.total} mailboxes, so waiting mail may be missing here`,
+          ]),
+      ...(readersKnown ? ["abandoned mailboxes: 1 (oldest 5h)"] : []),
+    ]);
+  }
 );

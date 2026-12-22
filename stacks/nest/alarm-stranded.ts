@@ -48,8 +48,9 @@ const waitingAge = (item: typeof WakeSighting.Type, now: number) => {
 
 const readerAlive = (item: typeof WakeSighting.Type) =>
   item.session !== undefined &&
-  item.health?.lease !== null &&
-  item.session !== item.health?.lease.holder
+  item.health !== null &&
+  item.health.lease !== null &&
+  item.session !== item.health.lease.holder
     ? undefined
     : item.alive;
 
@@ -67,7 +68,7 @@ export const quietMailNames = (
   new Set(
     (seen ?? []).flatMap((item) =>
       item.retired === true ||
-      item.retired === null ||
+      (item.retired === null && item.health !== null) ||
       !recentlyExisted(item, now)
         ? [item.name]
         : []
@@ -75,11 +76,14 @@ export const quietMailNames = (
   );
 
 export const strandedObservationExpired = (
+  name: string,
   state: AlarmStateValue | undefined,
   facts: typeof AlarmFacts.Type,
   now: number
 ) =>
-  (facts.wakes === null || facts.wakes === undefined) &&
+  (facts.wakes ?? []).every(
+    (item) => item.name !== name || item.health === null
+  ) &&
   state?.value === "firing" &&
   now - state.context.lastSent >= READER_EXISTENCE_MS;
 
@@ -144,6 +148,11 @@ export const mailReadings = (
 
     if (item.configured === true) {
       readings[`reader.absent/${item.name}`] = readerAbsence(item, now);
+    }
+
+    if (item.health === null) {
+      readings[`mail.owner/${item.name}`] = { status: "unknown" };
+      continue;
     }
 
     readings[`mail.owner/${item.name}`] =
