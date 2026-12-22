@@ -314,6 +314,86 @@ it.live(
 );
 
 it.live(
+  "a delivery-carrying thread-send crosses the real projection read and queues its original text",
+  () =>
+    integration((fixture) =>
+      Effect.gen(function* verifyThreadSend() {
+        const senderThreadId = "mcp:sender-thread";
+        const body = "Door check: please reply 'door check received'.";
+        const row = { attachments: [], createdAt, streaming: false, threadId };
+
+        const sent = {
+          ...row,
+          createdBy: "agent",
+          creationSource: "mcp",
+          delivery: {
+            sender: { label: "Example Project · Planning" },
+            wake: "now",
+          },
+          id: "message:mcp:request:thread-send:send",
+          nodeId: "node:run:sent",
+          role: "user",
+          runId: "run:sent",
+          senderThreadId,
+          text: body,
+          updatedAt: createdAt,
+        };
+
+        const earlier = {
+          ...row,
+          createdBy: "agent",
+          creationSource: "provider",
+          delivery: "async",
+          id: "earlier-reply",
+          role: "assistant",
+          runId: "run:earlier",
+          text: "earlier",
+        };
+
+        fixture.setProjection({
+          messages: [earlier, sent],
+          runs: [{ id: sent.runId, status: "running", userMessageId: sent.id }],
+          thread: { id: threadId },
+          turnItems: [
+            {
+              inputIntent: "turn_start",
+              messageId: sent.id,
+              runId: sent.runId,
+              type: "user_message",
+            },
+          ],
+        });
+
+        const shim = yield* fixture.shim;
+
+        expect(
+          yield* shim.command({
+            id: "prompt",
+            message: `[T3 Code: the agent in T3 thread "${senderThreadId}" sent this message, not the user.]\nSender label: "Example Project · Planning"\n\n${body}`,
+            streamingBehavior: "steer",
+            type: "prompt",
+          })
+        ).toMatchObject({ data: { disposition: "started" }, success: true });
+
+        const queued: Inbound = {
+          createdAt,
+          id: sent.id,
+          kind: "root",
+          runId: sent.runId,
+          senderThreadId,
+          text: body,
+          threadId,
+        };
+
+        expect(fixture.ledger.original(sent.id)).toEqual(queued);
+        fixture.finish(queued, "door check received");
+        expect(yield* shim.settle()).toMatchObject({ aborted: false });
+        expect(shim.outputs()).toEqual(["door check received"]);
+      })
+    )
+);
+
+it.live(
   "paired replies read SQLite after Ready, offer distinct native slots across notices and steers, and reject empty or oversized text",
   () =>
     integration((fixture) =>

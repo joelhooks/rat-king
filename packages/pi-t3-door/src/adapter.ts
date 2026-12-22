@@ -3,6 +3,7 @@ import { FetchHttpClient, HttpClient } from "effect/http";
 
 import { Id, InboundSchema } from "./contract.ts";
 import type { DoorConfig, Inbound } from "./contract.ts";
+import { threadSendPrompt } from "./sender-note.ts";
 
 const MessageSchema = Schema.Struct({
   attachments: Schema.Array(Schema.Unknown),
@@ -13,6 +14,7 @@ const MessageSchema = Schema.Struct({
   createdBy: Schema.String,
   creationSource: Schema.String,
   delegatedCompletion: Schema.optionalKey(Schema.Unknown),
+  delivery: Schema.optionalKey(Schema.Unknown),
   id: Schema.String,
   idleCompaction: Schema.optionalKey(Schema.Unknown),
   linkedSender: Schema.optionalKey(Schema.Unknown),
@@ -200,6 +202,18 @@ export const agentThreadSend = (message: Message): boolean =>
 export const admitted = (message: Message): boolean =>
   normalClient(message) || agentThreadSend(message);
 
+const promptText = (message: Message): string | undefined => {
+  const { senderThreadId } = message;
+
+  return agentThreadSend(message) && senderThreadId !== undefined
+    ? threadSendPrompt({
+        delivery: message.delivery,
+        senderThreadId,
+        text: message.text,
+      })
+    : message.text;
+};
+
 const relayableText = (
   message: Message,
   input: {
@@ -215,7 +229,7 @@ const relayableText = (
   Number.isFinite(Date.parse(message.createdAt)) &&
   Date.parse(message.createdAt) >= Date.parse(input.notBefore) &&
   message.attachments.length === 0 &&
-  message.text === input.rpcText;
+  promptText(message) === input.rpcText;
 
 export const runFinal = (status: string): boolean =>
   status === "completed" ||

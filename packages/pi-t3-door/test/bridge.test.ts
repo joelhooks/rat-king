@@ -258,6 +258,31 @@ const threadSend = (id: string, runId: string, text: string) => ({
   senderThreadId: sender,
 });
 
+const note = `[T3 Code: the agent in T3 thread "${sender}" sent this message, not the user.]`;
+
+const senderLabel = "Example Project · Planning";
+
+const copied = [{ label: "Reviewer", threadId: "mcp:copied" }];
+
+const dispatchDelivery = (
+  delivery: Schema.Json,
+  body: string,
+  rpcText: string
+) => {
+  const snapshot: Snapshot = {
+    ...fixture(body),
+    messages: [{ ...threadSend("user-2", "run-2", body), delivery }],
+  };
+
+  return matchDispatch(fakeView(snapshot), snapshot, {
+    activeRunId: undefined,
+    consumed: () => false,
+    notBefore: createdAt,
+    rpcText,
+    threadId: thread.id,
+  });
+};
+
 const refusedOnThreadSend = {
   attachments: ["file"],
   context: { guest: {} },
@@ -275,8 +300,10 @@ const refusedOnThreadSend = {
 it.effect.prop(
   "a thread-send relays under an agent header and its own provenance; Joel's web and mobile input keeps the plain header",
   [Arbitrary.schema(Schema.String)],
-  ([text]) =>
+  ([raw]) =>
     Effect.gen(function* relayThreadSend() {
+      const text = `Door check ${raw}`;
+      const wrapped = `${note}\n\n${text}`;
       const base = fixture(text);
 
       const input = {
@@ -292,7 +319,10 @@ it.effect.prop(
         messages: [threadSend("user-2", "run-2", text)],
       };
 
-      const relayed = yield* matchDispatch(fakeView(sent), sent, input);
+      const relayed = yield* matchDispatch(fakeView(sent), sent, {
+        ...input,
+        rpcText: wrapped,
+      });
 
       expect(label(relayed)).toBe(
         `[T3 Code: Switchboard thread · from agent thread ${sender} · unverified · msg user-2]\n\n${text}`
@@ -318,6 +348,14 @@ it.effect.prop(
         expect(label(joel)).toBe(
           `[T3 Code: Switchboard thread · unverified · msg user-2]\n\n${text}`
         );
+        expect(
+          yield* Effect.flip(
+            matchDispatch(fakeView(typed), typed, {
+              ...input,
+              rpcText: wrapped,
+            })
+          )
+        ).toBeInstanceOf(DoorFailure);
       }
 
       const { senderThreadId: _dropped, ...unsigned } = threadSend(
@@ -345,11 +383,64 @@ it.effect.prop(
       for (const { key, variant } of variants) {
         const snapshot = { ...base, messages: [variant] };
 
+        for (const rpcText of [text, wrapped]) {
+          expect(
+            yield* Effect.flip(
+              matchDispatch(fakeView(snapshot), snapshot, { ...input, rpcText })
+            ),
+            key
+          ).toBeInstanceOf(DoorFailure);
+        }
+      }
+    })
+);
+
+it.effect.prop(
+  "a thread-send matches only the prompt T3 builds from its own delivery fields, and relays the original text",
+  [Arbitrary.schema(Schema.String)],
+  ([raw]) =>
+    Effect.gen(function* matchSenderNote() {
+      const text = `Door check ${raw}`;
+      const labelled = `${note}\nSender label: "${senderLabel}"`;
+
+      const delivery = { sender: { label: senderLabel }, wake: "now" };
+
+      const accepted: [fields: Schema.Json, body: string, rpcText: string][] = [
+        [delivery, text, `${labelled}\n\n${text}`],
+        [{ wake: "now" }, text, `${note}\n\n${text}`],
+        [{ ...delivery, cc: [], recipients: [] }, "", labelled],
+        [
+          { ...delivery, cc: copied, recipients: copied },
+          text,
+          `${labelled}\nTo: ${JSON.stringify(copied)}\nCC: ${JSON.stringify(copied)}\n\n${text}`,
+        ],
+        [delivery, `/review ${raw}`, `/review ${raw}`],
+        [delivery, ` $deploy ${raw}`, ` $deploy ${raw}`],
+      ];
+
+      for (const [fields, body, rpcText] of accepted) {
+        expect(yield* dispatchDelivery(fields, body, rpcText)).toMatchObject({
+          senderThreadId: sender,
+          text: body,
+        });
+      }
+
+      const refused: [fields: Schema.Json, rpcText: string][] = [
+        [delivery, text],
+        [delivery, `${note}\n\n${text}`],
+        [{ wake: "now" }, `${labelled}\n\n${text}`],
+        [delivery, `${labelled}\n\n${text} `],
+        [delivery, `${labelled}\n${text}`],
+        [delivery, `${labelled.replace(sender, "mcp:other")}\n\n${text}`],
+        [delivery, `Context\n\nUser message:\n${labelled}\n\n${text}`],
+        [{ sender: { label: 5 } }, `${note}\nSender label: 5\n\n${text}`],
+        ["async", `${note}\n\n${text}`],
+      ];
+
+      for (const [fields, rpcText] of refused) {
         expect(
-          yield* Effect.flip(
-            matchDispatch(fakeView(snapshot), snapshot, input)
-          ),
-          key
+          yield* Effect.flip(dispatchDelivery(fields, text, rpcText)),
+          rpcText
         ).toBeInstanceOf(DoorFailure);
       }
     })
