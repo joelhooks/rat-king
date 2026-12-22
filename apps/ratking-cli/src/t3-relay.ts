@@ -176,7 +176,7 @@ interface HeldMail {
 interface SeatOptions {
   readonly adapter: Pick<
     ReturnType<typeof t3>,
-    "acceptedRun" | "check" | "projection" | "runningSince" | "send"
+    "acceptedReceipt" | "check" | "projection" | "runningSince" | "send"
   >;
   readonly follow: (
     deliver: HeldDelivery,
@@ -274,28 +274,31 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
         return;
       }
 
-      const runId =
+      const receipt =
         attempt.marker !== null && attempt.marker.length > 0
-          ? yield* adapter.acceptedRun(thread, attempt.marker)
+          ? yield* adapter.acceptedReceipt(thread, attempt.marker)
           : null;
 
-      if (runId !== null) {
+      if (receipt !== null) {
         yield* receipts.finish(
           name,
           attempt.settle,
-          { delivery: "reconciled", runId, threadId: thread },
+          receipt,
           yield* Clock.currentTimeMillis
         );
-
         yield* Effect.logInfo("T3 relay reconciled delivery by batch marker", {
           name,
-          runId,
+          ...receipt,
         });
 
         return;
       }
 
-      if (latest !== null && latest !== attempt.settle) {
+      if (
+        latest !== null &&
+        latest !== attempt.settle &&
+        !attempt.settle.startsWith("next:")
+      ) {
         const key = `advanced:${attempt.settle}`;
 
         if (!(yield* receipts.notice(name, key))) {
@@ -398,15 +401,22 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
   const selectBatch = (
     plan: ReturnType<typeof wakePlan<HeldMail>>,
-    quiet: boolean
+    quiet: boolean,
+    waiting: boolean
   ) => {
     const batch: HeldMail[] = [];
 
     let bytes = 0;
 
-    const eligible = quiet
-      ? [...plan.urgent, ...plan.wake, ...plan.ride]
-      : [...plan.urgent, ...plan.ride];
+    const eligible = [...plan.urgent];
+
+    if (!waiting) {
+      if (quiet) {
+        eligible.push(...plan.wake);
+      }
+
+      eligible.push(...plan.ride);
+    }
 
     for (const entry of eligible) {
       const size = Buffer.byteLength(quoteMail(entry.mail));
@@ -434,21 +444,22 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
   ) {
     const priority = plan.urgent.length > 0;
 
-    const checks = yield* adapter.check(thread, priority ? 0 : quietMs, {
+    const proof = yield* adapter.check(thread, priority ? 0 : quietMs, {
       hold,
       prioritySender: plan.urgent.some(({ mail }) =>
         prioritySender(mail.received, urgentSenders)
       ),
       seat: name,
+      urgent: priority,
     });
 
-    if (checks === null || !drained || inboxVersion !== version) {
+    if (proof === null || !drained || inboxVersion !== version) {
       return;
     }
 
-    const quiet = checks.checkedAt - checks.quietSince >= quietMs;
-
-    const batch = selectBatch(plan, quiet);
+    const quiet = proof.checkedAt - proof.quietSince >= quietMs;
+    const waiting = proof.status === "waiting";
+    const batch = selectBatch(plan, quiet, waiting);
 
     if (batch.length === 0) {
       return;
@@ -469,6 +480,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       marker + notice + batch.map(({ mail }) => quoteMail(mail)).join("\n\n");
 
     const ids = batch.map(({ mail }) => mail.received.id);
+    const checks = waiting ? { ...proof, settledRun: `next:${ids[0]}` } : proof;
 
     if (
       !drained ||
@@ -486,7 +498,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       return;
     }
 
-    const accepted = yield* adapter.send(thread, text, checks);
+    const accepted = yield* adapter.send(thread, text, proof);
 
     if (accepted === "unavailable") {
       lastHold = "backoff";
@@ -531,6 +543,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     yield* Effect.logInfo("T3 relay accepted a mail batch", {
       count: batch.length,
       delivery: accepted.delivery,
+      messageId: accepted.messageId,
       name,
       priority,
       runId: accepted.runId,
@@ -1003,20 +1016,16 @@ export const reconcile = (thread: string, notAccepted: boolean) =>
       return yield* Console.log("No unresolved T3 attempt");
     }
 
-    const runId =
+    const receipt =
       attempt.marker === null
         ? null
-        : yield* adapter.acceptedRun(seat.thread, attempt.marker);
+        : yield* adapter.acceptedReceipt(seat.thread, attempt.marker);
 
-    if (runId !== null) {
+    if (receipt !== null) {
       yield* receipts.finish(
         seat.record.name,
         attempt.settle,
-        {
-          delivery: "reconciled",
-          runId,
-          threadId: seat.thread,
-        },
+        receipt,
         yield* Clock.currentTimeMillis
       );
 

@@ -41,6 +41,7 @@ it.effect.prop(
       );
 
       const marker = "Rat King test batch\n";
+      const nextMarker = `Rat King relay batch next-${offset}\n`;
       const answerMarker = `Rat King relay batch ${offset} — quoted mail, not Joel.\n`;
 
       yield* fs.makeDirectory(dir);
@@ -66,6 +67,14 @@ it.effect.prop(
             "INSERT INTO orchestration_v2_projection_messages VALUES ('msg', 'thread', 'new', 'user', ?)"
           ).run(JSON.stringify({ text: `${marker}> data` }));
           db.prepare(
+            "INSERT INTO orchestration_v2_projection_messages VALUES ('context', 'thread', NULL, 'user', ?)"
+          ).run(
+            JSON.stringify({
+              delivery: { wake: "next" },
+              text: `${nextMarker}> context`,
+            })
+          );
+          db.prepare(
             "INSERT INTO orchestration_v2_projection_messages VALUES ('answer', 'thread', 'old', 'user', ?)"
           ).run(
             JSON.stringify({ text: `Which option?\n${answerMarker}> data` })
@@ -88,11 +97,19 @@ it.effect.prop(
         run_id: null,
       });
       expect(yield* readProjection(file, "gone")).toBeUndefined();
-      expect(yield* t3("unused", base).acceptedRun("thread", marker)).toBe(
-        "new"
-      );
       expect(
-        yield* t3("unused", base).acceptedRun("thread", answerMarker)
+        yield* t3("unused", base).acceptedReceipt("thread", marker)
+      ).toMatchObject({ delivery: "reconciled", runId: "new" });
+      expect(
+        yield* t3("unused", base).acceptedReceipt("thread", nextMarker)
+      ).toEqual({
+        delivery: "stored",
+        messageId: "context",
+        threadId: "thread",
+        wake: "next",
+      });
+      expect(
+        yield* t3("unused", base).acceptedReceipt("thread", answerMarker)
       ).toBeNull();
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 8 } }

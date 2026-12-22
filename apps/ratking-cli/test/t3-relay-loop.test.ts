@@ -29,7 +29,7 @@ import {
   Sink,
   Stream,
 } from "effect";
-import { ChildProcessSpawner } from "effect/process";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
@@ -126,6 +126,7 @@ interface Model {
 const launchNever = () => Effect.never;
 
 interface State {
+  check?: ReturnType<typeof t3>["check"];
   send?: ReturnType<typeof t3>["send"];
   failAck: boolean;
   gone: boolean;
@@ -226,16 +227,24 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
 
   const loop = relaySeat({
     adapter: {
-      acceptedRun: (target, marker) =>
+      acceptedReceipt: (target, marker) =>
         Effect.sync(() =>
           target === thread &&
           marker === lostMarker &&
           state.status === "proven"
-            ? "recovered"
+            ? {
+                delivery: "reconciled" as const,
+                runId: "recovered",
+                threadId: thread,
+              }
             : null
         ),
-      check: (_thread, quietMs) =>
+      check: (_thread, quietMs, gate) =>
         Effect.gen(function* check() {
+          if (state.check !== undefined) {
+            return yield* state.check(_thread, quietMs, gate);
+          }
+
           if (state.status === "fault") {
             return yield* thrown;
           }
@@ -1033,6 +1042,199 @@ it.effect.prop(
 const bytes = (value: string) =>
   Stream.succeed(new TextEncoder().encode(value));
 
+const sendFixture = (seed: (db: DatabaseSync) => void = () => {}) =>
+  Effect.gen(function* setup() {
+    const fs = yield* FileSystem.FileSystem;
+    const base = yield* fs.makeTempDirectoryScoped();
+    yield* fs.makeDirectory(`${base}/userdata`);
+    const db = new DatabaseSync(`${base}/userdata/statev2.sqlite`);
+
+    try {
+      db.exec(`
+          CREATE TABLE orchestration_v2_projection_threads (thread_id, archived_at, deleted_at, created_at, updated_at, payload_json);
+          CREATE TABLE orchestration_v2_projection_runs (thread_id, run_id, ordinal, status, completed_at, payload_json);
+          CREATE TABLE orchestration_v2_projection_runtime_requests (thread_id, status, kind);
+          CREATE TABLE orchestration_v2_projection_subagents (thread_id, run_id, status, completion_delivery_state, origin);
+          CREATE TABLE orchestration_v2_projection_provider_threads (thread_id, payload_json);
+          CREATE TABLE orchestration_v2_projection_turn_items (thread_id, type, status, payload_json);
+          CREATE TABLE orchestration_v2_projection_messages (thread_id, message_id, run_id, role, payload_json);
+          INSERT INTO orchestration_v2_projection_threads VALUES ('${thread}', NULL, NULL, '${date}', '${date}', '{}');
+          INSERT INTO orchestration_v2_projection_runs VALUES ('${thread}', 'settled', 1, 'completed', '${date}', '{}');
+        `);
+      seed(db);
+    } finally {
+      db.close();
+    }
+
+    return base;
+  });
+
+const fakeExit = (code: number, stdout: string, stderr = "") =>
+  ChildProcessSpawner.makeHandle({
+    all: Stream.empty,
+    exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(code)),
+    getInputFd: () => Sink.drain,
+    getOutputFd: () => Stream.empty,
+    isRunning: Effect.succeed(false),
+    kill: () => Effect.void,
+    pid: ChildProcessSpawner.ProcessId(1),
+    stderr: bytes(stderr),
+    stdin: Sink.drain,
+    stdout: bytes(stdout),
+    unref: Effect.succeed(Effect.void),
+  });
+
+it.effect.each([
+  "waiting on delegated tasks",
+  "waiting on approval",
+  "waiting on a question",
+  "unknown wait",
+])("urgent mail while %s never uses a plain send", (cause) =>
+  Effect.gen(function* parked() {
+    const base = yield* sendFixture((db) => {
+      db.exec(`UPDATE orchestration_v2_projection_runs SET status = 'waiting', completed_at = NULL;
+        INSERT INTO orchestration_v2_projection_subagents VALUES ('${thread}', 'settled', 'running', NULL, 'app_owned');
+        INSERT INTO orchestration_v2_projection_turn_items VALUES ('${thread}', 'subagent', 'running', '{}');`);
+
+      if (cause !== "waiting on delegated tasks") {
+        db.prepare(
+          "INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, 'pending', ?)"
+        ).run(thread, cause === "unknown wait" ? "future" : "command");
+      }
+
+      if (cause === "waiting on a question") {
+        db.prepare(
+          "INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, 'pending', 'user_input')"
+        ).run(thread);
+      }
+    });
+
+    const { actual, add, loop, receipts, state } = yield* modelRig();
+    const adapter = t3("fake-t3", base);
+    state.check = adapter.check;
+    state.send = adapter.send;
+    state.wake = "on";
+    const calls: string[][] = [];
+
+    const fake = ChildProcessSpawner.make((command) =>
+      Effect.sync(() => {
+        if (ChildProcess.isStandardCommand(command)) {
+          calls.push(command.args.map(String));
+        }
+
+        return fakeExit(
+          0,
+          JSON.stringify({
+            delivery: "stored",
+            messageId: "message:context",
+            threadId: thread,
+            wake: "next",
+          })
+        );
+      })
+    );
+
+    yield* Effect.forkScoped(
+      loop.pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, fake)
+      )
+    );
+    yield* tick;
+    yield* add(1);
+    yield* tick;
+    expect(calls).toEqual([]);
+    yield* add(2, "operator");
+    yield* tick;
+
+    const stored =
+      cause === "waiting on delegated tasks" || cause === "waiting on approval";
+
+    expect(calls).toEqual(
+      stored
+        ? [
+            [
+              "thread",
+              "send",
+              "--base-dir",
+              base,
+              "--json",
+              "--wake",
+              "next",
+              thread,
+              "-",
+            ],
+          ]
+        : []
+    );
+    expect(actual.acked).toEqual(stored ? [2] : []);
+    expect(yield* receipts.uncertain(record.name)).toBeNull();
+
+    if (stored) {
+      const context = (yield* receipts.mail(record.name)).find(
+        (row) => row.mailId === "mail-2"
+      );
+
+      expect(context?.acceptedAt).toBeTypeOf("number");
+      expect(context).toMatchObject({
+        messageId: "message:context",
+        runId: null,
+      });
+    }
+
+    yield* TestClock.adjust("17 minutes");
+    expect(actual.notices.join("\n")).toContain(
+      `held beyond deadline: ${cause}`
+    );
+    expect(actual.acked).toEqual(stored ? [2] : []);
+    expect(calls).toHaveLength(stored ? 1 : 0);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "a question arriving after the approval check prevents even a next-turn send",
+  () =>
+    Effect.gen(function* lateQuestion() {
+      const base = yield* sendFixture((db) => {
+        db.exec(`UPDATE orchestration_v2_projection_runs SET status = 'waiting', completed_at = NULL;
+        INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('${thread}', 'pending', 'file-change');`);
+      });
+
+      const adapter = t3("fake-t3", base);
+
+      const proof = yield* adapter.check(thread, 0, {
+        hold: () => Effect.void,
+        prioritySender: false,
+        seat: record.name,
+        urgent: true,
+      });
+
+      expect(proof).not.toBeNull();
+
+      if (proof === null) {
+        return;
+      }
+
+      const db = new DatabaseSync(`${base}/userdata/statev2.sqlite`);
+
+      try {
+        db.prepare(
+          "INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, 'pending', 'user_input')"
+        ).run(thread);
+      } finally {
+        db.close();
+      }
+
+      expect(yield* adapter.send(thread, "urgent", proof)).toBeNull();
+    }).pipe(
+      Effect.provideService(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make(() => Effect.die("Unexpected T3 call"))
+      ),
+      Effect.scoped,
+      Effect.provide(NodeServices.layer)
+    )
+);
+
 it.effect.each([
   "captured-swap",
   "settings-prefix",
@@ -1044,22 +1246,7 @@ it.effect.each([
   "wrong-exit",
 ])("T3 send during %s retries only a definite discovery failure", (mode) =>
   Effect.gen(function* swap() {
-    const fs = yield* FileSystem.FileSystem;
-    const base = yield* fs.makeTempDirectoryScoped();
-    yield* fs.makeDirectory(`${base}/userdata`);
-    const db = new DatabaseSync(`${base}/userdata/statev2.sqlite`);
-
-    try {
-      db.exec(`
-          CREATE TABLE orchestration_v2_projection_threads (thread_id, archived_at, deleted_at, created_at, updated_at);
-          CREATE TABLE orchestration_v2_projection_runs (thread_id, run_id, ordinal, status, completed_at);
-          CREATE TABLE orchestration_v2_projection_runtime_requests (thread_id, status);
-          INSERT INTO orchestration_v2_projection_threads VALUES ('${thread}', NULL, NULL, '${date}', '${date}');
-          INSERT INTO orchestration_v2_projection_runs VALUES ('${thread}', 'settled', 1, 'completed', '${date}');
-        `);
-    } finally {
-      db.close();
-    }
+    const base = yield* sendFixture();
 
     const directory = mode === "wrong-base" ? `${base}/other` : base;
 
@@ -1092,21 +1279,9 @@ it.effect.each([
         const failure = mode === "wrong-exit" ? 17 : captured.code;
         const output = mode === "stdout" ? accepted : captured.stdout;
 
-        return ChildProcessSpawner.makeHandle({
-          all: Stream.empty,
-          exitCode: Effect.succeed(
-            ChildProcessSpawner.ExitCode(ready ? 0 : failure)
-          ),
-          getInputFd: () => Sink.drain,
-          getOutputFd: () => Stream.empty,
-          isRunning: Effect.succeed(false),
-          kill: () => Effect.void,
-          pid: ChildProcessSpawner.ProcessId(1),
-          stderr: bytes(ready ? "" : (stderr.get(mode) ?? captured.stderr)),
-          stdin: Sink.drain,
-          stdout: bytes(ready ? accepted : output),
-          unref: Effect.succeed(Effect.void),
-        });
+        return ready
+          ? fakeExit(0, accepted)
+          : fakeExit(failure, output, stderr.get(mode) ?? captured.stderr);
       })
     );
 
