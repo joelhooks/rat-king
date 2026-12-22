@@ -31,7 +31,8 @@ const fixture = Effect.fn("Test.wakeObservation")(function* wakeFixture(
   n: number,
   body: typeof NameHealth.Output.Encoded = health,
   fallback?: (name: string) => Response,
-  lookup: readonly string[] = []
+  lookup: readonly string[] = [],
+  lookupStatus: 200 | 500 = 200
 ) {
   const signer = yield* identity("did:web:operator.example.invalid");
   const target = yield* identity("did:web:target.example.invalid");
@@ -115,7 +116,10 @@ const fixture = Effect.fn("Test.wakeObservation")(function* wakeFixture(
 
               return HttpClientResponse.fromWeb(
                 request,
-                Response.json({ names: row === undefined ? [] : [row] })
+                Response.json(
+                  { names: row === undefined ? [] : [row] },
+                  { status: lookupStatus }
+                )
               );
             }
 
@@ -504,11 +508,20 @@ it.effect.prop(
 );
 
 it.effect.prop(
-  "a desk absent from the directory snapshot and the live lookup names the failure without a health read",
-  cases,
-  ([base, alarm, ship, n]) =>
+  "a desk absent from the directory snapshot is reported as unknown only when the live lookup answered, and never gets a health read",
+  [...cases, Schema.Boolean],
+  ([base, alarm, ship, n, answered]) =>
     Effect.gen(function* unresolvedDesk() {
-      const { config, observe, seen } = yield* fixture(base, alarm, ship, n);
+      const { config, observe, seen } = yield* fixture(
+        base,
+        alarm,
+        ship,
+        n,
+        health,
+        undefined,
+        [],
+        answered ? 200 : 500
+      );
 
       const name = `missing-${n}`;
 
@@ -516,7 +529,9 @@ it.effect.prop(
 
       const logs: string[] = [];
 
-      const reason = "Desk wake name not in the alarm directory";
+      const reason = answered
+        ? "Desk wake name not in the alarm directory"
+        : "Desk wake name lookup on the mailbox failed";
 
       const sightings = yield* observe(
         collectDeskWakeHealth(

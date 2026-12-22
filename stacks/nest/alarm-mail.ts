@@ -1,5 +1,5 @@
 import { NodeHttpClient } from "@effect/platform-node";
-import { Effect, Option, Schema } from "effect";
+import { Effect, Schema } from "effect";
 import type { HttpClient } from "effect/http";
 
 import * as Wake from "../../packages/lexicon/src/desk.wake.ts";
@@ -80,22 +80,33 @@ export const lookupWindow = (
   return [...ordered.slice(start), ...ordered.slice(0, start)].slice(0, limit);
 };
 
+export interface DeskLookup {
+  readonly cycle: number;
+  readonly unanswered: Set<string>;
+}
+
 const completeDeskTargets =
   (
     config: StageConfigValue,
     names: readonly string[],
-    cycle: number
+    { cycle, unanswered }: DeskLookup
   ): CompleteNotificationTargets =>
   (identity, targets) =>
     Effect.gen(function* complete() {
       const known = new Set(targets.map(({ name }) => name));
       const found: Resolved[] = [];
 
+      const wanted = lookupWindow(
+        names.filter((name) => !known.has(name)),
+        cycle
+      );
+
+      for (const name of wanted) {
+        unanswered.add(name);
+      }
+
       yield* Effect.forEach(
-        lookupWindow(
-          names.filter((name) => !known.has(name)),
-          cycle
-        ),
+        wanted,
         (name) =>
           maintenanceRecipient(
             config.runtime.RAT_KING_ENDPOINT,
@@ -103,10 +114,11 @@ const completeDeskTargets =
             identity,
             name
           ).pipe(
-            Effect.timeoutOption(DESK_LOOKUP_TIMEOUT),
-            Effect.map(Option.getOrNull),
+            Effect.timeout(DESK_LOOKUP_TIMEOUT),
             Effect.tap((target) =>
               Effect.sync(() => {
+                unanswered.delete(name);
+
                 if (target !== null) {
                   found.push(target);
                 }
@@ -127,7 +139,7 @@ export const prepareAlarmMail = Effect.fn("Alarm.prepareMail")(
     text: string,
     skipUnknown?: boolean,
     purpose?: "maintenance" | "desk-wake",
-    cycle?: number
+    lookup?: DeskLookup
   ) {
     if (config.alarm === undefined || config.ship === undefined) {
       return yield* new FleetError({
@@ -156,7 +168,11 @@ export const prepareAlarmMail = Effect.fn("Alarm.prepareMail")(
     let complete: CompleteNotificationTargets | undefined;
 
     if (purpose === "desk-wake") {
-      complete = completeDeskTargets(config, names, cycle ?? 0);
+      complete = completeDeskTargets(
+        config,
+        names,
+        lookup ?? { cycle: 0, unanswered: new Set() }
+      );
     } else if (
       purpose === "maintenance" &&
       config.alarm.maintenanceLookup === true &&

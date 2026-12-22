@@ -166,13 +166,15 @@ export const collectDeskWakeHealth = Effect.fn("Alarm.collectDeskWakeHealth")(
       return [];
     }
 
+    const unanswered = new Set<string>();
+
     const { client, targets } = yield* prepareAlarmMail(
       config,
       [...desks],
       "",
       true,
       "desk-wake",
-      cycle
+      { cycle: cycle ?? 0, unanswered }
     );
 
     return yield* Effect.forEach(
@@ -184,7 +186,7 @@ export const collectDeskWakeHealth = Effect.fn("Alarm.collectDeskWakeHealth")(
           ? Effect.succeed<DeskWakeSighting>({
               health: null,
               name,
-              unavailable: "directory",
+              unavailable: unanswered.has(name) ? "lookup" : "directory",
             })
           : client.health(target.did, name).pipe(
               Effect.timeout("8 seconds"),
