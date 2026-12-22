@@ -21,6 +21,13 @@ import type {
   DeskWakeSighting,
   DeskWakeStateValue,
 } from "./alarm-desk-wake.ts";
+import {
+  HostedCursor,
+  hostedKey,
+  isHostedKey,
+  resetHosted,
+  trackHosted,
+} from "./alarm-hosted.ts";
 import { advanceAlarm, emptyAlarm } from "./alarm-machine.ts";
 import { PushAttempts } from "./alarm-push-state.ts";
 import type { AlarmRefused } from "./alarm-refusal.ts";
@@ -48,7 +55,7 @@ export const Delivery = Schema.Struct({
 const Notice = Schema.Struct({
   incident: Schema.Finite,
   key: AlarmKey,
-  kind: Schema.Literals(["fire", "clear", "maintenance"]),
+  kind: Schema.Literals(["fire", "clear", "maintenance", "history"]),
   recipients: Schema.Array(Schema.String),
   text: Schema.String,
 });
@@ -61,6 +68,7 @@ const MaintenanceNoticed = Schema.Struct({
 
 export const AlarmJournal = Schema.Struct({
   alarms: Schema.Record(Schema.String, AlarmState),
+  hosted: Schema.optionalKey(HostedCursor),
   instanceRecipients: Schema.optionalKey(Schema.Array(Schema.String)),
   mailRecipients: Schema.optionalKey(
     Schema.Record(Schema.String, Schema.Array(Schema.String))
@@ -138,6 +146,12 @@ export const alarmRecipients = (
   severity: typeof Severity.Type,
   downInstances: readonly string[] = []
 ) => {
+  if (isHostedKey(key)) {
+    const target = settings.hostedTarget;
+
+    return target && key === hostedKey(target.name) ? [target.owner] : [];
+  }
+
   if (
     key === "wake.unacked" ||
     key.startsWith("mail.owner/") ||
@@ -220,6 +234,7 @@ export const pageDue = (
   const incident = state.context.since;
 
   return (
+    !isHostedKey(key) &&
     key !== "wake.unacked" &&
     !key.startsWith("mail.owner/") &&
     !key.startsWith("mail.stranded/") &&
@@ -250,7 +265,7 @@ export const alarmText = (
 ) =>
   clear
     ? `✅ ${key} cleared after ${Math.max(0, Math.floor((now - state.context.since) / 1000))} seconds. SR 🐀`
-    : `🚨 ${key} ${state.context.severity}: ${summaries[key] ?? "Mail needs its reader"}. Evidence: ${evidence}. Since ${DateTime.formatIso(DateTime.makeUnsafe(state.context.since))}. Incident ${state.context.since}. SR 🐀`;
+    : `🚨 ${key} ${state.context.severity}: ${isHostedKey(key) ? "Hosted mail is overdue" : (summaries[key] ?? "Mail needs its reader")}. Evidence: ${evidence}. Since ${DateTime.formatIso(DateTime.makeUnsafe(state.context.since))}. Incident ${state.context.since}. SR 🐀`;
 
 export const maintenanceText = (key: AlarmKeyValue, evidence: string) =>
   `🛠️ ${key} quiet: ${evidence}. Not paged or broadcast; it alarms as usual if still down after the end plus grace. SR 🐀`;
@@ -428,6 +443,7 @@ const sendPending = Effect.fn("Alarm.sendPending")(function* sendPending<R>(
 
     if (
       result !== "sent" &&
+      !isHostedKey(delivery.key) &&
       result.successor !== undefined &&
       delivery.text !== undefined &&
       !rerouted.has(result.successor)
@@ -603,6 +619,10 @@ const alarmPage = (
   reading: AlarmReadingValue,
   now: number
 ) => {
+  if (isHostedKey(key)) {
+    return null;
+  }
+
   const incident = next.state.context.since;
 
   if (pageDue(pages, key, before, next.state, reading, now)) {
@@ -640,7 +660,10 @@ export const alarmCycle = Effect.fn("Alarm.cycle")(function* alarmCycle<R>(
   settings: AlarmSettingsValue,
   ports: AlarmPorts<R>
 ) {
-  const prior = retireStrandedMail(retireAlarms(start), facts, now);
+  const prior = resetHosted(
+    retireStrandedMail(retireAlarms(start), facts, now),
+    settings.hostedTarget
+  );
 
   const observation = observeAlarms(
     prior.sources,
@@ -687,6 +710,10 @@ export const alarmCycle = Effect.fn("Alarm.cycle")(function* alarmCycle<R>(
     if (reading.status === "maintenance") {
       current = noticeMaintenance(current, key, reading, now);
       continue;
+    }
+
+    if (isHostedKey(key)) {
+      current = trackHosted(current, settings.hostedTarget, facts.hosted, now);
     }
 
     const before = current.alarms[key] ?? emptyAlarm;

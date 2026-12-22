@@ -79,8 +79,10 @@ it.effect(
 
       const operator = yield* identity("did:web:operator.example.invalid");
 
+      const reader = yield* identity("did:web:reader.example.invalid");
+
       const docs = yield* Effect.all(
-        [...pair, desk, operator].map((entry) => document(entry))
+        [...pair, desk, operator, reader].map((entry) => document(entry))
       );
 
       let output = "";
@@ -139,6 +141,7 @@ it.effect(
             OPERATOR_DIDS: JSON.stringify([operator.did]),
             OPERATOR_FIXTURE: JSON.stringify(operator),
             PHASE: phase,
+            READER_FIXTURE: JSON.stringify(reader),
           }),
           { mode: 0o600 }
         );

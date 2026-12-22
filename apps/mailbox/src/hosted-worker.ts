@@ -169,7 +169,10 @@ const lookup = Effect.fn("Hosted.dropTarget")(
       return denied(401, "AuthRequired");
     }
 
-    if (!didAllowlist(env.OPERATOR_DIDS).includes(caller)) {
+    if (
+      caller === env.AGENT_STATUS_READER_DID ||
+      !didAllowlist(env.OPERATOR_DIDS).includes(caller)
+    ) {
       return denied(403, "Forbidden");
     }
 
@@ -232,7 +235,19 @@ const hostedRequest = Effect.fn("Hosted.request")(
       return refuse(401);
     }
 
-    if (!didAllowlist(env.OPERATOR_DIDS).includes(caller)) {
+    const did = url.searchParams.get("did");
+    const hosts = yield* hostedDids(env.HOSTED_AGENTS);
+
+    if (caller === env.AGENT_STATUS_READER_DID) {
+      if (
+        nsid !== statusMethod ||
+        url.searchParams.getAll("did").length !== 1 ||
+        hosts.length !== 1 ||
+        hosts[0] !== did
+      ) {
+        return refuse(403);
+      }
+    } else if (!didAllowlist(env.OPERATOR_DIDS).includes(caller)) {
       const desk = env.AGENT_NOTICE_DESK;
 
       if (
@@ -246,10 +261,6 @@ const hostedRequest = Effect.fn("Hosted.request")(
         return refuse(403);
       }
     }
-
-    const did = url.searchParams.get("did");
-
-    const hosts = yield* hostedDids(env.HOSTED_AGENTS);
 
     if (did === null || !hosts.includes(did)) {
       return refuse(404);

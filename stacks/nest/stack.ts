@@ -187,6 +187,9 @@ export const nestStack = (
             ),
             serviceDid,
             sidecar,
+            statusReaderDid: yield* Config.String(
+              "RAT_KING_AGENT_STATUS_READER_DID"
+            ).pipe(Config.withDefault("")),
             threadAnswers: yield* Config.String(
               "RAT_KING_AGENT_THREAD_ANSWERS"
             ).pipe(Config.withDefault("3")),

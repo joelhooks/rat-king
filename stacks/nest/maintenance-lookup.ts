@@ -123,6 +123,27 @@ const boundedResponse = Effect.fn("Maintenance.directoryResponse")(
   }
 );
 
+const boundedMailbox =
+  (endpoint: string, serviceDid: string, identity: IdentityValue) =>
+  <A, E>(request: Effect.Effect<A, E, Transport>) =>
+    request.pipe(
+      Effect.provide(
+        transportLayer(
+          endpoint,
+          `${serviceDid.replace(/#mailbox$/u, "")}#mailbox`,
+          identity
+        )
+      ),
+      Effect.provideServiceEffect(
+        HttpClient.HttpClient,
+        HttpClient.HttpClient.use((http) =>
+          Effect.succeed(
+            HttpClient.transformResponse(http, Effect.flatMap(boundedResponse))
+          )
+        )
+      )
+    );
+
 export const maintenanceRecipient = (
   endpoint: string,
   serviceDid: string,
@@ -130,19 +151,20 @@ export const maintenanceRecipient = (
   name: string
 ) =>
   findMaintenanceRecipient(name).pipe(
-    Effect.provide(
-      transportLayer(
-        endpoint,
-        `${serviceDid.replace(/#mailbox$/u, "")}#mailbox`,
-        identity
-      )
-    ),
-    Effect.provideServiceEffect(
-      HttpClient.HttpClient,
-      HttpClient.HttpClient.use((http) =>
-        Effect.succeed(
-          HttpClient.transformResponse(http, Effect.flatMap(boundedResponse))
-        )
-      )
-    )
+    boundedMailbox(endpoint, serviceDid, identity)
   );
+
+export const readHostedStatus = (
+  endpoint: string,
+  serviceDid: string,
+  identity: IdentityValue,
+  did: string
+) =>
+  Transport.use((transport) =>
+    transport.request({
+      input: undefined,
+      method: "GET",
+      nsid: "sh.mschf.ratking.agent.status",
+      params: { did },
+    })
+  ).pipe(boundedMailbox(endpoint, serviceDid, identity));

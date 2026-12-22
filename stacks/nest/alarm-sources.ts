@@ -23,6 +23,7 @@ import {
   LiveAlarmKey,
 } from "./alarm-config.ts";
 import type { AlarmReadingValue } from "./alarm-config.ts";
+import { HostedFact, hostedReadings } from "./alarm-hosted.ts";
 import {
   MAILBOX_INSTANCE,
   MaintenanceWindow,
@@ -184,6 +185,7 @@ export const AlarmFacts = Schema.Struct({
     Schema.Union([Schema.Literal("off"), RelayFact])
   ),
   health: Schema.NullOr(Schema.Int),
+  hosted: Schema.optionalKey(HostedFact),
   instances: Schema.optionalKey(Schema.Array(InstanceHealth)),
   maintenance: Schema.optionalKey(Schema.Array(MaintenanceWindow)),
   measurementFailed: Schema.Boolean,
@@ -1012,6 +1014,7 @@ export const observeAlarms = (
       disabled?.receipts === "off" ? off : shipChurnReading(facts, now),
     "ship.failed": disabled?.receipts === "off" ? off : shipReading(facts),
     "wake.unacked": ok,
+    ...hostedReadings(facts.hosted),
     ...mailReadings(facts.wakes, now),
   };
 

@@ -36,6 +36,7 @@ export const RuntimeConfig = Schema.Struct({
   RAT_KING_AGENT_MODEL: Schema.Literals(["faux", "gateway"]),
   RAT_KING_AGENT_NOTICE_DESK: OptionalText,
   RAT_KING_AGENT_SECRET_TEMPLATE: Text.check(Schema.isPattern(/\{agent\}/u)),
+  RAT_KING_AGENT_STATUS_READER_DID: OptionalText,
   RAT_KING_AGENT_THREAD_ANSWERS: OptionalText,
   RAT_KING_AGENT_THREAD_WINDOW_MS: OptionalText,
   RAT_KING_AGENT_UNSETTLED_MS: OptionalText,
@@ -232,6 +233,7 @@ const invalidSlotField = (config: StageConfigValue) => {
   const { alarm, mintHost, runtime, ship } = config;
 
   const slots = {
+    "alarm.hostedReaderSecret": alarm?.hostedReaderSecret,
     "alarm.notify.secret": alarm?.notify.secret,
     "alarm.push.secret": alarm?.push?.secret,
     "mintHost.secretName": mintHost?.secretName,

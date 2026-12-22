@@ -413,6 +413,7 @@ export class Agent extends ProductionAgent {
 interface Fixture extends Bindings {
   readonly DESK_FIXTURE: string;
   readonly OPERATOR_FIXTURE: string;
+  readonly READER_FIXTURE: string;
   readonly PHASE: string;
   readonly AGENT_IDENTITIES_CREDENTIAL: string;
   readonly AGENT: DurableObjectNamespace<Agent>;
@@ -484,6 +485,91 @@ const deskIdentity = (env: Fixture) =>
 
 const operatorIdentity = (env: Fixture) =>
   Schema.decodeEffect(Schema.fromJsonString(Identity))(env.OPERATOR_FIXTURE);
+
+const proveStatusReader = Effect.fn("Test.statusReader")(
+  function* proveStatusReader(env: Fixture) {
+    const reader = yield* Schema.decodeEffect(Schema.fromJsonString(Identity))(
+      env.READER_FIXTURE
+    );
+
+    const scoped = {
+      ...env,
+      AGENT_STATUS_READER_DID: reader.did,
+      HOSTED_AGENTS: JSON.stringify([first]),
+    };
+
+    yield* assert(
+      (yield* read(env, "status", reader)).status === 403,
+      "Unconfigured status reader admitted"
+    );
+    const result = yield* read(scoped, "status", reader);
+    yield* assert(
+      result.status === 200 &&
+        result.headers.get("cache-control") === "no-store",
+      "Dedicated status reader refused"
+    );
+    yield* assert(
+      (yield* read(scoped, "status", reader, { wrongMethod: true })).status ===
+        401,
+      "Reader token admitted for wrong method"
+    );
+    yield* assert(
+      (yield* read(scoped, "status", reader, { verb: "POST" })).status === 405,
+      "Status reader POST allowed"
+    );
+    yield* assert(
+      (yield* read(scoped, "status", reader, { ordinary: true })).status ===
+        404,
+      "Mailbox-only reader access"
+    );
+    yield* assert(
+      (yield* read(scoped, "status", reader, { duplicate: true })).status ===
+        403,
+      "Ambiguous status target allowed"
+    );
+    yield* assert(
+      (yield* read(
+        { ...env, AGENT_STATUS_READER_DID: reader.did },
+        "status",
+        reader
+      )).status === 403,
+      "Reader accepted multiple hosted DIDs"
+    );
+
+    for (const method of ["dropTarget", "checkActivation", "drop"] as const) {
+      const overlap = {
+        ...scoped,
+        OPERATOR_DIDS: JSON.stringify([reader.did]),
+      };
+
+      yield* assert(
+        (yield* read(overlap, method, reader, {
+          verb: method === "drop" ? "POST" : "GET",
+        })).status === 403,
+        "Operator overlap broadened reader access"
+      );
+    }
+
+    for (const did of [first, second, reader.did, null]) {
+      if (did !== first) {
+        yield* assert(
+          (yield* read(scoped, "status", reader, { did })).status === 403,
+          "Status reader escaped the configured DID"
+        );
+      }
+
+      for (const method of ["dropTarget", "checkActivation", "drop"] as const) {
+        yield* assert(
+          (yield* read(scoped, method, reader, {
+            did,
+            verb: method === "drop" ? "POST" : "GET",
+          })).status === 403,
+          "Status reader gained another hosted method"
+        );
+      }
+    }
+  }
+);
 
 const checkSetup = Effect.fn("Test.setup")(function* checkSetup(env: Fixture) {
   const desk = yield* deskIdentity(env);
@@ -1338,6 +1424,15 @@ const archive = Effect.fn("Test.archive")(function* archive(env: Fixture) {
     yield* Effect.promise(() =>
       inbox.ageRow(second, "no-receipt", "delivered")
     );
+    yield* Effect.promise(() =>
+      inbox.ageRow(
+        second,
+        "bad-delivery",
+        "delivered",
+        stamp(now - 400_000),
+        "not-a-time"
+      )
+    );
   }
 
   yield* Effect.promise(() => inbox.tickMailbox());
@@ -1448,6 +1543,10 @@ const configure = Effect.fn("Test.configure")(function* configure(
     if (env.PHASE !== "seed") {
       return false;
     }
+  }
+
+  if (env.PHASE === "seed") {
+    yield* proveStatusReader(env);
   }
 
   yield* archive(env);

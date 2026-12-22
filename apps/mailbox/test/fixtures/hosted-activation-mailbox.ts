@@ -104,14 +104,18 @@ export class Mailbox extends ProductionMailbox {
     sender: string,
     tid: string,
     state: "accepted" | "delivered" | "queued",
-    at?: string
+    at?: string,
+    deliveredAt = at
   ) {
     const stamp = { recordedAt: at, state };
     this.ctx.storage.sql.exec(
       "INSERT INTO messages(sender,tid,value) VALUES(?,?,?)",
       sender,
       tid,
-      JSON.stringify({ admission: stamp, current: stamp })
+      JSON.stringify({
+        admission: stamp,
+        current: { recordedAt: deliveredAt, state },
+      })
     );
   }
 
