@@ -47,9 +47,8 @@ import {
 import { clientLayer } from "./session.ts";
 import {
   direct,
-  fromOperator,
+  listedSender,
   judge,
-  prioritySender,
   threadRefs,
   urgent,
   wakePlan,
@@ -87,6 +86,7 @@ const RelayConfig = Schema.fromJsonString(
   Schema.Struct({
     maxHoldMinutes: Schema.optionalKey(PositiveInt),
     noticeDesk: Schema.optionalKey(AgentName),
+    personSenders: Schema.optionalKey(Schema.Array(AgentName)),
     probeSeat: Schema.optionalKey(ProbeSeat),
     probeSocket: Schema.optionalKey(Schema.NonEmptyString),
     quietMinutes: Schema.optionalKey(PositiveInt),
@@ -666,6 +666,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
   const startBatch = Effect.fn("T3Relay.startBatch")(function* startBatch({
     checks,
     heldCount,
+    personSenders,
     plan,
     priority,
     quietMs,
@@ -676,6 +677,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       Effect.Success<ReturnType<typeof adapter.check>>
     >;
     readonly heldCount: number;
+    readonly personSenders: readonly string[];
     readonly plan: ReturnType<typeof wakePlan<HeldMail>>;
     readonly priority: boolean;
     readonly quietMs: number;
@@ -697,7 +699,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
             ...plan,
             ride: [],
             urgent: plan.urgent.filter(({ mail }) =>
-              fromOperator(mail.received)
+              listedSender(mail.received, personSenders)
             ),
             wake: [],
           }
@@ -756,6 +758,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     function* deliverBatch({
       heldCount,
       pastMaxHold,
+      personSenders,
       plan,
       priority,
       quietMs,
@@ -766,6 +769,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     }: {
       readonly heldCount: number;
       readonly pastMaxHold: boolean;
+      readonly personSenders: readonly string[];
       readonly plan: ReturnType<typeof wakePlan<HeldMail>>;
       readonly priority: boolean;
       readonly quietMs: number;
@@ -777,7 +781,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       const startsSaved = unread.length > 0;
 
       const prioritySent = plan.urgent.some(({ mail }) =>
-        prioritySender(mail.received, urgentSenders)
+        listedSender(mail.received, urgentSenders)
       );
 
       const canSave = saveDue ? yield* adapter.saves : null;
@@ -787,8 +791,10 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
       const checks = yield* adapter.check(thread, quietWaived ? 0 : quietMs, {
         hold,
-        operator: plan.urgent.some(({ mail }) => fromOperator(mail.received)),
         pastMaxHold,
+        person: plan.urgent.some(({ mail }) =>
+          listedSender(mail.received, personSenders)
+        ),
         prioritySender:
           prioritySent || unread.some((saved) => saved.prioritySender === 1),
         seat: name,
@@ -803,6 +809,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
         yield* startBatch({
           checks,
           heldCount,
+          personSenders,
           plan,
           priority,
           quietMs,
@@ -816,11 +823,14 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
   );
 
   const readSaved = Effect.fn("T3Relay.readSaved")(function* readSaved() {
+    const before = yield* receipts.unread(name);
+
+    if (before.length === 0) {
+      return before;
+    }
+
     const notes = new Map(
-      (yield* receipts.unread(name)).map(({ messageId, settle }) => [
-        settle,
-        messageId,
-      ])
+      before.map(({ messageId, settle }) => [settle, messageId])
     );
 
     for (const [settle, messageId] of notes) {
@@ -894,7 +904,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
           const own =
             Verdicts.$is("Now")(verdict) &&
             direct(received) &&
-            !prioritySender(received, urgentSenders) &&
+            !listedSender(received, urgentSenders) &&
             (yield* ownThread(received));
 
           batch.push({
@@ -1062,7 +1072,9 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
     const version = inboxVersion;
 
-    const urgentSenders = policy?.urgentSenders ?? [];
+    const personSenders = config.personSenders ?? [];
+
+    const urgentSenders = [...personSenders, ...(policy?.urgentSenders ?? [])];
 
     const { batch, heldCount } = yield* collect(
       policy?.block ?? [],
@@ -1145,6 +1157,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
         yield* deliverBatch({
           heldCount,
           pastMaxHold,
+          personSenders,
           plan,
           priority,
           quietMs,

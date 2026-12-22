@@ -3,7 +3,6 @@ import { decodeAgentGraphBody } from "@rat-king/ratking-client/agentgraph";
 import {
   attend,
   formatReason,
-  isOperator,
   Reasons,
   Verdicts,
 } from "@rat-king/ratking-client/attend";
@@ -78,17 +77,10 @@ export const threadRefs = (received: Received) =>
     ].filter((id) => id !== undefined)
   );
 
-export const fromOperator = (received: Received) =>
-  received.verified && isOperator(received);
-
-export const prioritySender = (
-  received: Received,
-  senders: readonly string[]
-) =>
-  fromOperator(received) ||
-  (received.verified &&
-    direct(received) &&
-    senders.includes(received.sender ?? received.from));
+export const listedSender = (received: Received, senders: readonly string[]) =>
+  received.verified &&
+  direct(received) &&
+  senders.includes(received.sender ?? received.from);
 
 export const urgent = (
   received: Received,
@@ -97,7 +89,7 @@ export const urgent = (
   senders: readonly string[]
 ) =>
   Verdicts.$is("Now")(verdict) &&
-  (prioritySender(received, senders) || (ownThread && direct(received)));
+  (listedSender(received, senders) || (ownThread && direct(received)));
 
 export interface Judged {
   readonly verdict: Verdict;

@@ -118,7 +118,7 @@ export type HoldBound = "limit" | "turn";
 
 interface Gate {
   readonly seat: string;
-  readonly operator?: boolean;
+  readonly person?: boolean;
   readonly prioritySender: boolean;
   readonly urgent?: boolean;
   readonly pastMaxHold?: boolean;
@@ -406,11 +406,11 @@ export const t3 = (binary: string, base: string) => {
 
   const personHold = Effect.fn("T3Relay.personHold")(function* personHold(
     thread: string,
-    operator: boolean
+    person: boolean
   ) {
     const stopped = yield* stoppedWithoutNewerRun(thread);
 
-    if (stopped && !operator) {
+    if (stopped && !person) {
       return { hold: stoppedInT3, stopped };
     }
 
@@ -791,7 +791,7 @@ export const t3 = (binary: string, base: string) => {
       return null;
     }
 
-    const person = yield* personHold(threadId, gate.operator === true);
+    const person = yield* personHold(threadId, gate.person === true);
 
     if (person.hold !== undefined) {
       yield* gate.hold(person.hold);

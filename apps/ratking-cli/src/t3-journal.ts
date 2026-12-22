@@ -47,6 +47,8 @@ export const overdueAt = (now: number) => `${overduePrefix}${now}`;
 
 const isSaved = "settle >= 'next:' AND settle < 'next;'";
 
+const isUnread = `${isSaved} AND json_extract(receipt, '$.delivery') = 'stored' AND json_extract(receipt, '$.runId') IS NULL`;
+
 const Text = Schema.NullOr(Schema.String);
 
 const Whole = Schema.NullOr(Schema.Int);
@@ -494,8 +496,16 @@ export const journal = (db: DatabaseSync) => {
           : Schema.decodeUnknownSync(Attempt)(row);
       }),
     unread: (name: string) =>
-      local("Could not read mail saved in T3", () =>
-        Schema.decodeUnknownSync(Schema.Array(Unread))(
+      local("Could not read mail saved in T3", () => {
+        if (
+          prepare(
+            `SELECT 1 FROM deliveries WHERE name = ? AND ${isUnread} LIMIT 1`
+          ).get(name) === undefined
+        ) {
+          return [];
+        }
+
+        return Schema.decodeUnknownSync(Schema.Array(Unread))(
           prepare(
             `SELECT saved.settle, saved.messageId, saved.urgent, saved.prioritySender,
               t3_mail.mail_id AS mailId, t3_mail.seen_at AS seenAt,
@@ -507,14 +517,12 @@ export const journal = (db: DatabaseSync) => {
               FROM (SELECT name, settle, attempted, ids, json_extract(receipt, '$.messageId') AS messageId,
                 json_extract(checks, '$.urgent') IS 1 AS urgent,
                 json_extract(checks, '$.prioritySender') IS 1 AS prioritySender
-                FROM deliveries WHERE name = ? AND ${isSaved}
-                AND json_extract(receipt, '$.delivery') = 'stored'
-                AND json_extract(receipt, '$.runId') IS NULL) saved, json_each(saved.ids) item
+                FROM deliveries WHERE name = ? AND ${isUnread}) saved, json_each(saved.ids) item
               JOIN t3_mail ON t3_mail.name = saved.name AND t3_mail.mail_id = item.value AND t3_mail.verdict = 'Now'
               ORDER BY saved.attempted, t3_mail.seen_at, t3_mail.seq`
           ).all(name)
-        )
-      ),
+        );
+      }),
     urgentLimited: (name: string, now: number) =>
       local(
         "Could not read T3 urgent delivery rate",

@@ -186,6 +186,7 @@ interface State {
   gone: boolean;
   quietSince: number;
   allowlist?: readonly string[];
+  personSenders?: readonly string[];
   urgentSenders?: readonly string[];
   ready: boolean;
   noticeDesk?: string;
@@ -483,6 +484,10 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
         Object.assign(config, { threadAllowlist: state.allowlist });
       }
 
+      if (state.personSenders !== undefined) {
+        Object.assign(config, { personSenders: state.personSenders });
+      }
+
       if (state.noticeDesk !== undefined) {
         Object.assign(config, { noticeDesk: state.noticeDesk });
       }
@@ -649,6 +654,7 @@ it.effect.each(["advanced", "unchanged", "legacy next attempt"])(
   (mode) =>
     Effect.gen(function* recover() {
       const { actual, add, loop, receipts, state } = yield* modelRig();
+      state.urgentSenders = ["vip"];
       state.wake = "on";
       state.ready = true;
 
@@ -659,7 +665,7 @@ it.effect.each(["advanced", "unchanged", "legacy next attempt"])(
       state.status = mode === "unchanged" ? "lost" : "lost-advanced";
       const reader = yield* Effect.forkScoped(loop);
       yield* tick;
-      yield* add(1, "operator");
+      yield* add(1, "vip");
       yield* tick;
       expect(actual.attempts).toBe(1);
 
@@ -675,7 +681,7 @@ it.effect.each(["advanced", "unchanged", "legacy next attempt"])(
       yield* TestClock.adjust("2 hours");
       yield* Effect.forkScoped(loop);
       yield* tick;
-      yield* add(1, "operator");
+      yield* add(1, "vip");
       yield* tick;
       expect(actual.notices).toHaveLength(noticeCount + 1);
       expect(actual.notices.at(-1)).toContain("urgent mail stranded: 1 held");
@@ -696,19 +702,20 @@ it.effect(
   () =>
     Effect.gen(function* answered() {
       const { actual, add, loop, receipts, state } = yield* modelRig();
+      state.urgentSenders = ["vip"];
       state.wake = "on";
       state.ready = true;
       state.status = "answered";
       const reader = yield* Effect.forkScoped(loop);
       yield* tick;
-      yield* add(1, "operator");
+      yield* add(1, "vip");
       yield* tick;
       expect(actual.notices).toHaveLength(1);
       expect(actual.notices[0]).toContain("answered a pending question");
       yield* Fiber.interrupt(reader);
       yield* Effect.forkScoped(loop);
       yield* tick;
-      yield* add(1, "operator");
+      yield* add(1, "vip");
       yield* TestClock.adjust("3 minutes");
       expect(actual.notices).toHaveLength(2);
       expect(actual.notices[1]).toContain(
@@ -963,7 +970,7 @@ it.effect(
 );
 
 it.effect.prop(
-  "posts only an ask reply or verified operator within one pass, with receipts and the shared cap",
+  "posts only an ask reply or a listed person within one pass, with receipts and the shared cap",
   [Arbitrary.schema(Schema.Literals(["parent", "root"]))],
   ([relation]) =>
     Effect.gen(function* urgent() {
@@ -1013,13 +1020,16 @@ it.effect.prop(
         );
 
         state.ready = true;
+        state.personSenders = ["phone"];
         state.wake = "on";
         state.quietSince = yield* Clock.currentTimeMillis;
 
         yield* Effect.forkScoped(loop);
         yield* tick;
         yield* add(1, "peer");
-        yield* add(2, "joel", "unknown");
+        yield* add(2, "phone", "unknown");
+        yield* add(7, "operator");
+        yield* add(8, "joel");
         yield* tick;
         expect(actual.sent).toEqual([]);
 
@@ -1032,26 +1042,26 @@ it.effect.prop(
             : { thread: ask.delivered.id }
         );
         yield* tick;
-        expect(actual.sent).toEqual([[3, 1]]);
+        expect(actual.sent).toEqual([[3, 1, 7, 8]]);
         expect(yield* receipts.seen(record.name, "mail-3")).toBe("accepted");
 
         yield* tick;
-        expect(actual.sent).toEqual([[3, 1]]);
+        expect(actual.sent).toEqual([[3, 1, 7, 8]]);
 
-        state.settle = "operator-turn";
-        yield* add(4, "operator");
+        state.settle = "person-turn";
+        yield* add(4, "phone");
         yield* TestClock.adjust("30 seconds");
-        expect(actual.sent).toEqual([[3, 1], [4]]);
+        expect(actual.sent).toEqual([[3, 1, 7, 8], [4]]);
 
-        state.settle = "operator-turn-2";
-        yield* add(5, "joel");
+        state.settle = "person-turn-2";
+        yield* add(5, "phone");
         yield* TestClock.adjust("60 seconds");
-        expect(actual.sent).toEqual([[3, 1], [4], [5]]);
+        expect(actual.sent).toEqual([[3, 1, 7, 8], [4], [5]]);
 
         state.settle = "capped";
-        yield* add(6, "joel");
+        yield* add(6, "phone");
         yield* tick;
-        expect(actual.acked).toEqual([3, 1, 4, 5]);
+        expect(actual.acked).toEqual([3, 1, 7, 8, 4, 5]);
         expect(actual.attempts).toBe(3);
         expect(
           yield* receipts.state(record.name, yield* Clock.currentTimeMillis)
@@ -1312,13 +1322,13 @@ it.effect.each([
   "delegated task plus awaited monitor",
   "delegated task plus awaited command",
 ] as const)(
-  "%s preserves operator and urgent-sender delivery but restricts urgent replies",
+  "%s preserves person and urgent-sender delivery but restricts urgent replies and fleet alarms",
   (work) =>
     Effect.gen(function* priorityPaths() {
       const base = yield* backgroundFixture(work);
       const adapter = t3("fake-t3", base);
 
-      for (const sender of ["operator", "vip", "peer"]) {
+      for (const sender of ["phone", "vip", "peer", "operator"]) {
         const { actual, add, loop, state } = yield* modelRig(record, (id) =>
           Effect.succeed(id === "our-ask")
         );
@@ -1326,6 +1336,7 @@ it.effect.each([
         state.check = adapter.check;
         state.send = adapter.send;
         state.wake = "on";
+        state.personSenders = ["phone"];
         state.urgentSenders = ["vip"];
         const commands: string[][] = [];
 
@@ -1366,9 +1377,11 @@ it.effect.each([
         );
         yield* tick;
         yield* Fiber.interrupt(reader);
-        const priority = sender !== "peer";
+        const priority = sender === "phone" || sender === "vip";
 
-        const delivered = priority || work === "delegated task plus dev server";
+        const delivered =
+          priority ||
+          (sender === "peer" && work === "delegated task plus dev server");
 
         expect(commands.some((args) => args[1] === "show")).toBe(!priority);
         expect(actual.attempts).toBe(delivered ? 1 : 0);
@@ -3884,24 +3897,26 @@ const stoppedRig = Effect.fn("Test.stoppedRig")(function* stoppedRig() {
 });
 
 it.effect(
-  "after a Stop, verified operator mail goes through alone and everything else waits for the run it starts",
+  "after a Stop, a listed person's mail goes through alone and everything else waits for the run it starts",
   () =>
-    Effect.gen(function* operatorPastStop() {
+    Effect.gen(function* personPastStop() {
       const rig = yield* stoppedRig();
 
+      rig.state.personSenders = ["phone"];
       yield* rig.add(1);
       yield* rig.add(2, "vip");
-      yield* rig.add(3, "sender", "verified", { cc: true });
-      yield* rig.add(4, "operator", "unknown");
+      yield* rig.add(3, "phone", "verified", { cc: true });
+      yield* rig.add(4, "phone", "unknown");
+      yield* rig.add(5, "operator");
       yield* TestClock.adjust("5 minutes");
       expect(rig.posts).toEqual([]);
 
-      yield* rig.add(5, "operator");
+      yield* rig.add(6, "phone");
       yield* tick;
-      expect(rig.posts).toEqual([[5]]);
-      expect(rig.actual.acked).toEqual([5]);
+      expect(rig.posts).toEqual([[6]]);
+      expect(rig.actual.acked).toEqual([6]);
       yield* TestClock.adjust("5 minutes");
-      expect(rig.posts).toEqual([[5]]);
+      expect(rig.posts).toEqual([[6]]);
 
       inProjection(rig.base, (db) => {
         db.prepare(
@@ -3909,17 +3924,54 @@ it.effect(
         ).run(thread, date);
       });
       yield* tick;
-      expect(rig.posts).toEqual([[5], [2, 1, 3]]);
+      expect(rig.posts).toEqual([[6], [2, 1, 5, 3]]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each(["operator", "joel", "phone", "vip"])(
+  "with no people listed, a Stop holds mail signed %s however long it waits",
+  (sender) =>
+    Effect.gen(function* emptyList() {
+      const rig = yield* stoppedRig();
+
+      yield* rig.add(1, sender);
+      yield* TestClock.adjust("8 hours");
+      expect(rig.posts).toEqual([]);
+      expect(rig.actual.saved).toEqual([]);
+      expect(rig.actual.acked).toEqual([]);
+      expect(rig.loud()).toEqual([
+        expect.stringContaining("thread stopped in T3"),
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each(["operator", "joel", "phone"])(
+  "inside the quiet window, mail signed %s starts a turn only if that name is listed as a person",
+  (sender) =>
+    Effect.gen(function* quietWindow() {
+      const rig = yield* busyRig();
+
+      rig.state.personSenders = ["phone"];
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.turnEnds;
+      yield* rig.add(1, sender);
+      yield* TestClock.adjust("14 minutes");
+      expect(rig.actual.sent).toEqual(sender === "phone" ? [[1]] : []);
+      yield* TestClock.adjust("2 minutes");
+      expect(rig.actual.sent).toEqual([[1]]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
 it.effect(
-  "operator mail caught by a Stop pressed just before the send goes on the next pass, still alone",
+  "a person's mail caught by a Stop pressed just before the send goes on the next pass, still alone",
   () =>
     Effect.gen(function* lateStop() {
       const rig = yield* stoppedRig();
       let pressed = false;
 
+      rig.state.personSenders = ["phone"];
       inProjection(rig.base, (db) => {
         db.exec("DELETE FROM orchestration_v2_projection_turn_items");
       });
@@ -3939,7 +3991,7 @@ it.effect(
             ? Effect.succeed(null)
             : send(target, text, proof);
         });
-      yield* rig.add(1, "operator");
+      yield* rig.add(1, "phone");
       yield* rig.add(2, "vip");
       yield* TestClock.adjust(1);
       expect(pressed).toBe(true);
@@ -3950,17 +4002,18 @@ it.effect(
 );
 
 it.effect(
-  "a held queue still holds operator mail, so it never goes ahead of what is queued",
+  "a held queue still holds a listed person's mail, so it never goes ahead of what is queued",
   () =>
-    Effect.gen(function* operatorBehindQueue() {
+    Effect.gen(function* personBehindQueue() {
       const rig = yield* stoppedRig();
 
+      rig.state.personSenders = ["phone"];
       inProjection(rig.base, (db) => {
         db.prepare(
           `INSERT INTO orchestration_v2_projection_runs VALUES (?, 'held', 2, 'queued', NULL, '{"queueHeld":true}')`
         ).run(thread);
       });
-      yield* rig.add(1, "operator");
+      yield* rig.add(1, "phone");
       yield* TestClock.adjust("16 minutes");
       expect(rig.posts).toEqual([]);
       expect(rig.loud()).toEqual([

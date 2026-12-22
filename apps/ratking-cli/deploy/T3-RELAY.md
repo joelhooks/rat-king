@@ -29,12 +29,18 @@ A thread that is always busy never goes quiet, so mail that waited for quiet cou
 - **Size.** T3 gives a turn at most 16,000 characters of saved mail, oldest first, so a saved batch stops at 15,000 JSON-encoded characters. A turn started for saved mail stays under 100,000 characters, because a longer message would leave T3 less room for the saved mail. One longer message is cut, with the `ratking read` command that shows it in full.
 - **T3 restarts.** Saved mail is a row in T3's database with no run attached. A restart neither loses nor starts it. If T3 is down when a save is due, the mail stays held and the relay retries with backoff.
 
-A Stop in T3 holds agent mail, urgent mail and the turn for saved mail included, until a newer run starts there. Only verified operator mail goes through a Stop, because that is the person writing to their own thread. It goes alone; other held mail stays held until the run it starts. The relay checks for a Stop again just before sending. A Stop that T3 marked cancelled on retry doesn't count. A held T3 message queue holds all mail, operator mail included, until T3 or a person releases it.
+A Stop in T3 holds all mail, urgent mail and the turn for saved mail included, until a newer run starts there. The one exception is direct mail from a sender in `personSenders`, which goes alone; other held mail waits for the run it starts. The relay checks for a Stop again just before sending. A Stop that T3 marked cancelled on retry doesn't count. A held T3 message queue holds all mail, `personSenders` included, until T3 or a person releases it.
 
-Verified operator mail and direct mail from a sender in `threads.<name>.urgentSenders` skip that window. All mail waits for the active turn to settle. Urgent mail skips only the quiet window. Operator mail also goes through a Stop. Background work alone does not block these senders. The relay still applies verification, block and attention rules. The list uses exact names. For example:
+Two lists let a sender's verified, direct mail skip the quiet window. Copies and quiet mail never count.
+
+- `personSenders`, for the whole relay, is for a person's own signing names, such as their phone. Their mail also goes through a Stop. It is empty by default, and with it empty a Stop holds everything.
+- `threads.<name>.urgentSenders`, for one thread, skips only the quiet window, never a Stop. Anything listed here can start a turn while someone is typing.
+
+All mail waits for the active turn to settle. Background work alone does not block these senders. The relay still applies verification, block and attention rules. Both lists use exact names, and no name is special: `operator` signs fleet alarms, so its mail waits like any other. For example:
 
 ```json
 {
+  "personSenders": ["example-phone"],
   "threads": {
     "example/t3-aaaaaaaa": { "urgentSenders": ["example/alerts"] }
   }

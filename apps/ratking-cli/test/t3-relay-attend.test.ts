@@ -8,6 +8,7 @@ import { Arbitrary, Clock, Effect, Option, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
+import { listedSender } from "../src/t3-attend.ts";
 import { journal } from "../src/t3-journal.ts";
 import { relaySeat } from "../src/t3-relay.ts";
 import { RelayFault } from "../src/t3-wake.ts";
@@ -35,7 +36,7 @@ const Spec = Schema.Struct({
   own: Schema.Boolean,
   quiet: Schema.Boolean,
   role: Schema.Literals(["to", "cc"]),
-  sender: Schema.Literals(["peer", "joel"]),
+  sender: Schema.Literals(["peer", "phone", "operator"]),
 });
 
 type SpecValue = typeof Spec.Type;
@@ -55,7 +56,9 @@ const nowFor = (spec: SpecValue) =>
 
 const urgentFor = (spec: SpecValue) =>
   nowFor(spec) &&
-  (spec.sender === "joel" || (spec.own && spec.role === "to" && !spec.quiet));
+  (spec.sender === "phone" || spec.own) &&
+  spec.role === "to" &&
+  !spec.quiet;
 
 const laterFor = (spec: SpecValue) =>
   !nowFor(spec) && spec.digest && (spec.role === "cc" || spec.quiet);
@@ -218,6 +221,7 @@ const rig = Effect.fn("Test.attendRig")(function* makeRig(
       }).pipe(Effect.andThen(Effect.never)),
     gone: Effect.void,
     readConfig: Effect.sync(() => ({
+      personSenders: ["phone"],
       quietMinutes: state.quietMinutes,
       wakesPerHour: 60,
     })),
@@ -256,7 +260,7 @@ const Batch = Schema.Array(Spec).check(
 );
 
 it.effect.prop(
-  "only Now mail starts a turn; operator and own-thread replies skip the idle wait and carry waiting mail; Next rides and Later stays held",
+  "only Now mail starts a turn; a listed person and own-thread replies skip the idle wait and carry waiting mail; Next rides and Later stays held",
   [Arbitrary.schema(Batch), Arbitrary.schema(Schema.Boolean)],
   ([specs, idle]) =>
     Effect.gen(function* mixedBatch() {
@@ -359,7 +363,7 @@ it.effect(
       const { add, state } = yield* rig(15);
 
       yield* add(1, { ...ordinary, quiet: true });
-      yield* add(2, { ...ordinary, quiet: true, sender: "joel" });
+      yield* add(2, { ...ordinary, quiet: true, sender: "phone" });
       yield* TestClock.adjust("16 minutes");
 
       expect(state.sent).toEqual([]);
@@ -472,4 +476,23 @@ it.effect(
         [82, ...Array.from({ length: 31 }, (_, index) => index + 1)],
       ]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.each([
+  ["signed and direct", {}, true],
+  ["unsigned", { verified: false }, false],
+  ["a copy", { cc: true, copy: true }, false],
+  ["quiet", { quiet: true }, false],
+  ["from a longer name", { from: "phone-2" }, false],
+  ["from the same row in a project", { from: "project/phone" }, false],
+  ["only claiming the name", { sender: "peer" }, false],
+] as const)(
+  "mail that is %s is checked against the exact list",
+  (_, change, counts) => {
+    const { received } = mail(1, { ...ordinary, sender: "phone" });
+
+    Object.assign(received, change);
+    expect(listedSender(received, ["phone"])).toBe(counts);
+    expect(listedSender(received, [])).toBe(false);
+  }
 );
