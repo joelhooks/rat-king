@@ -111,6 +111,35 @@ interface Gate {
   readonly hold: (reason: string) => Effect.Effect<void>;
 }
 
+const onlyDelegatedTasks = ({
+  pendingBackgroundTasks: tasks = [],
+}: typeof ThreadView.Type) =>
+  tasks.some(({ kind }) => kind === "subagent") &&
+  tasks.every(
+    ({ kind, awaited }) =>
+      kind === "subagent" ||
+      ((kind === "command" || kind === "monitor") && awaited !== true)
+  );
+
+const onlyDelegatedTasksOrMonitors = ({
+  pendingBackgroundTasks: tasks = [],
+}: typeof ThreadView.Type) =>
+  tasks.some(
+    ({ kind, awaited }) =>
+      kind === "subagent" || (kind === "monitor" && awaited === true)
+  ) &&
+  tasks.every(
+    ({ kind, awaited }) =>
+      kind === "subagent" ||
+      kind === "monitor" ||
+      (kind === "command" && awaited !== true)
+  );
+
+export const stoppedInT3 = "thread stopped in T3";
+
+const ordinaryOnly = (gate: Gate | undefined): gate is Gate =>
+  gate !== undefined && gate.urgent !== true && !gate.prioritySender;
+
 const refusal = (
   thread: Pick<
     typeof ThreadView.Type,
@@ -171,6 +200,11 @@ export const wakeCheck = ({
       }
     : undefined;
 };
+
+interface WakeProof extends NonNullable<ReturnType<typeof wakeCheck>> {
+  readonly delegated?: boolean;
+  readonly haltOnStop?: boolean;
+}
 
 const requestCause = (file: string, threadId: string) =>
   local("Could not read T3 request kind", () => {
@@ -251,10 +285,27 @@ export const t3 = (binary: string, base: string) => {
           db
             .prepare(`SELECT 1 FROM orchestration_v2_projection_turn_items stop
               JOIN orchestration_v2_projection_runs r ON r.run_id = stop.run_id AND r.thread_id = stop.thread_id
-              WHERE stop.thread_id = ? AND stop.type = 'run_interrupt_request' AND NOT EXISTS (
+              WHERE stop.thread_id = ? AND stop.type = 'run_interrupt_request' AND stop.status <> 'cancelled' AND NOT EXISTS (
                 SELECT 1 FROM orchestration_v2_projection_runs later WHERE later.thread_id = r.thread_id
                   AND later.ordinal > r.ordinal AND later.status NOT IN ('queued', 'cancelled')
               ) LIMIT 1`)
+            .get(thread) !== undefined
+        );
+      } finally {
+        db.close();
+      }
+    });
+
+  const taskNeedsPerson = (thread: string) =>
+    local("Could not read T3 background work", () => {
+      const db = new DatabaseSync(file, { readOnly: true });
+
+      try {
+        return (
+          db
+            .prepare(`SELECT 1 FROM orchestration_v2_projection_provider_threads p,
+              json_each(p.payload_json, '$.pendingBackgroundTasks') task
+              WHERE p.thread_id = ? AND json_extract(task.value, '$.needsUserAction') = 1 LIMIT 1`)
             .get(thread) !== undefined
         );
       } finally {
@@ -331,7 +382,7 @@ export const t3 = (binary: string, base: string) => {
       !idle.has(current.status) ||
       current.activeRunId !== null);
 
-  const onlyDelegatedTasks = (
+  const finishedBehindTasks = (
     current: Snapshot,
     thread: typeof ThreadView.Type
   ) =>
@@ -341,19 +392,93 @@ export const t3 = (binary: string, base: string) => {
     thread.status === "waiting" &&
     thread.activeRunId === null &&
     thread.pendingRequestCount === 0 &&
-    (thread.pendingQuestionRequestIds?.length ?? 0) === 0 &&
-    thread.pendingBackgroundTasks !== undefined &&
-    thread.pendingBackgroundTasks.some((task) => task.kind === "subagent") &&
-    thread.pendingBackgroundTasks.every(
-      ({ kind, awaited }) =>
-        kind === "subagent" ||
-        ((kind === "command" || kind === "monitor") && awaited !== true)
-    );
+    (thread.pendingQuestionRequestIds?.length ?? 0) === 0;
+
+  const backgroundWait = (
+    current: Snapshot,
+    thread: typeof ThreadView.Type,
+    gate: Gate | undefined
+  ) => {
+    if (!finishedBehindTasks(current, thread)) {
+      return "none";
+    }
+
+    if (onlyDelegatedTasks(thread)) {
+      return "delegated";
+    }
+
+    return gate?.pastMaxHold === true && onlyDelegatedTasksOrMonitors(thread)
+      ? "monitored"
+      : "none";
+  };
+
+  const monitorHold = Effect.fn("T3Relay.monitorHold")(function* monitorHold(
+    threadId: string
+  ) {
+    if (yield* taskNeedsPerson(threadId)) {
+      return "waiting on a person";
+    }
+
+    return (yield* stoppedWithoutNewerRun(threadId)) ? stoppedInT3 : undefined;
+  });
+
+  const stoppedBeforeSend = (threadId: string, proof: WakeProof) =>
+    proof.haltOnStop === true
+      ? stoppedWithoutNewerRun(threadId).pipe(Effect.orElseSucceed(() => true))
+      : Effect.succeed(false);
 
   const fallbackReason = (row: Snapshot) =>
     row?.unknownRunStatus === 1
       ? "projection contains an unknown run status"
       : (row?.fallbackReason ?? "projection row or fields unavailable");
+
+  const proveFallback = Effect.fn("T3Relay.proveFallback")(
+    function* proveFallback({
+      gate,
+      projection: latest,
+      quietMs,
+      thread,
+      wait,
+    }: {
+      readonly gate: Gate | undefined;
+      readonly projection: typeof Projection.Type;
+      readonly quietMs: number;
+      readonly thread: typeof ThreadView.Type;
+      readonly wait: ReturnType<typeof backgroundWait>;
+    }) {
+      const delegated = wait === "delegated";
+      const monitored = wait === "monitored";
+
+      const released =
+        monitored ||
+        (delegated && (gate?.urgent === true || gate?.pastMaxHold === true));
+
+      const proof = wakeCheck({
+        now: yield* Clock.currentTimeMillis,
+        projection: latest,
+        quietMs,
+        thread: released ? { ...thread, status: "completed" } : thread,
+      });
+
+      if (proof === undefined) {
+        if (gate !== undefined) {
+          yield* gate.hold(
+            delegated ? "waiting on delegated tasks" : refusal(thread)
+          );
+        }
+
+        return null;
+      }
+
+      const accepted: WakeProof = {
+        ...proof,
+        delegated,
+        haltOnStop: monitored || ordinaryOnly(gate),
+      };
+
+      return accepted;
+    }
+  );
 
   const fallback = Effect.fn("T3Relay.fallback")(function* fallback(
     threadId: string,
@@ -387,29 +512,24 @@ export const t3 = (binary: string, base: string) => {
       return null;
     }
 
-    const delegated = onlyDelegatedTasks(current, thread);
+    const wait = backgroundWait(current, thread, gate);
 
-    const proof = wakeCheck({
-      now: yield* Clock.currentTimeMillis,
-      projection: latest,
-      quietMs,
-      thread:
-        delegated && (gate?.urgent === true || gate?.pastMaxHold === true)
-          ? { ...thread, status: "completed" }
-          : thread,
-    });
+    const blocked =
+      wait === "monitored" ? yield* monitorHold(threadId) : undefined;
 
-    if (proof === undefined) {
-      if (gate !== undefined) {
-        yield* gate.hold(
-          delegated ? "waiting on delegated tasks" : refusal(thread)
-        );
-      }
+    if (blocked !== undefined && gate !== undefined) {
+      yield* gate.hold(blocked);
 
       return null;
     }
 
-    return delegated ? { ...proof, delegated: true as const } : proof;
+    return yield* proveFallback({
+      gate,
+      projection: latest,
+      quietMs,
+      thread,
+      wait,
+    });
   });
 
   const check = Effect.fn("T3Relay.check")(function* check(
@@ -425,13 +545,8 @@ export const t3 = (binary: string, base: string) => {
       return null;
     }
 
-    if (
-      gate !== undefined &&
-      gate.urgent !== true &&
-      !gate.prioritySender &&
-      (yield* stoppedWithoutNewerRun(threadId))
-    ) {
-      yield* gate.hold("thread stopped in T3");
+    if (ordinaryOnly(gate) && (yield* stoppedWithoutNewerRun(threadId))) {
+      yield* gate.hold(stoppedInT3);
 
       return null;
     }
@@ -461,7 +576,13 @@ export const t3 = (binary: string, base: string) => {
         yield* gate.hold(refusal(row));
       }
 
-      return proof ?? null;
+      if (proof === undefined) {
+        return null;
+      }
+
+      const accepted: WakeProof = { ...proof, haltOnStop: ordinaryOnly(gate) };
+
+      return accepted;
     }
 
     return yield* fallback(threadId, quietMs, row, gate);
@@ -472,7 +593,7 @@ export const t3 = (binary: string, base: string) => {
   const send = Effect.fn("T3Relay.deliver")(function* send(
     threadId: string,
     text: string,
-    proof: NonNullable<ReturnType<typeof wakeCheck>>
+    proof: WakeProof
   ) {
     const latest = yield* readProbeProjection(file, threadId).pipe(
       Effect.orElseSucceed(() => null)
@@ -490,6 +611,10 @@ export const t3 = (binary: string, base: string) => {
       (latest.run_id ?? `initial:${latest.created_at}`) !== proof.settledRun
     ) {
       return null;
+    }
+
+    if (yield* stoppedBeforeSend(threadId, proof)) {
+      return "stopped" as const;
     }
 
     const sent = yield* runCommand(

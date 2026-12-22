@@ -63,7 +63,7 @@ import {
   probeUnavailable,
 } from "./t3-probe.ts";
 import { mailRow, mailView } from "./t3-view.ts";
-import { RelayFault, t3 } from "./t3-wake.ts";
+import { RelayFault, stoppedInT3, t3 } from "./t3-wake.ts";
 
 const PositiveInt = Schema.Int.check(Schema.isGreaterThan(0));
 
@@ -95,6 +95,11 @@ const interval = Schedule.spaced(sweep);
 const alarmAfter = 3;
 
 const strandedMargin = 15 * 60_000;
+
+const batchTextLimit = 110_000;
+
+const cutToFit = (text: string, id: string) =>
+  `${text.slice(0, batchTextLimit).replace(/\p{Surrogate}$/u, "")}\n> [cut to fit T3; read it all with ratking read ${id}]`;
 
 const hour = (now: number) => Math.floor(now / 3_600_000);
 
@@ -412,26 +417,35 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     );
   });
 
-  const selectBatch = (plan: ReturnType<typeof wakePlan<HeldMail>>) => {
+  const selectBatch = (
+    plan: ReturnType<typeof wakePlan<HeldMail>>,
+    header: string
+  ) => {
     const batch: HeldMail[] = [];
+
+    let text = header;
 
     let bytes = 0;
 
     for (const entry of [...plan.urgent, ...plan.wake, ...plan.ride]) {
-      const size = Buffer.byteLength(quoteMail(entry.mail));
+      const quote = quoteMail(entry.mail);
+      const size = Buffer.byteLength(quote);
+      const next = `${text}${batch.length === 0 ? "" : "\n\n"}${quote}`;
+      const tooLong = next.length > batchTextLimit;
 
       if (
         batch.length === 32 ||
-        (batch.length > 0 && bytes + size > 128 * 1024)
+        (batch.length > 0 && (tooLong || bytes + size > 128 * 1024))
       ) {
         break;
       }
 
       batch.push(entry);
       bytes += size;
+      text = tooLong ? cutToFit(next, entry.mail.received.id) : next;
     }
 
-    return batch;
+    return { batch, text };
   };
 
   const deliverBatch = Effect.fn("T3Relay.deliverBatch")(function* deliverBatch(
@@ -461,7 +475,6 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     }
 
     const quiet = checks.checkedAt - checks.quietSince >= quietMs;
-    const batch = selectBatch(plan);
 
     const nonce = yield* Effect.forEach([0, 1, 2, 3], () =>
       Random.nextIntBetween(0, 2 ** 32)
@@ -474,8 +487,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
         ? ""
         : `Held mail: ${heldCount} unsigned or unknown-sender message(s) not included.\n`;
 
-    const text =
-      marker + notice + batch.map(({ mail }) => quoteMail(mail)).join("\n\n");
+    const { batch, text } = selectBatch(plan, marker + notice);
 
     const ids = batch.map(({ mail }) => mail.received.id);
 
@@ -500,6 +512,13 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     if (accepted === "unavailable") {
       lastHold = "backoff";
       yield* receipts.unavailable(name, checks.settledRun, checks.checkedAt);
+
+      return;
+    }
+
+    if (accepted === "stopped") {
+      yield* receipts.clear(name, checks.settledRun);
+      yield* hold(stoppedInT3);
 
       return;
     }
