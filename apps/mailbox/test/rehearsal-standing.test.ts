@@ -1,7 +1,15 @@
 /* oxlint-disable typescript/promise-function-async -- The fake cells return the Effect runtime Promise directly. */
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { Effect, FileSystem, Logger, Path, Schema } from "effect";
+import {
+  Effect,
+  Fiber,
+  FileSystem,
+  Logger,
+  Path,
+  Schema,
+  Struct,
+} from "effect";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
@@ -10,12 +18,14 @@ import {
   pendingNameState,
   standingState,
 } from "../src/cell-name-state.ts";
+import { failure } from "../src/failure.ts";
 import { writeTicket } from "../src/issuer-name-state.ts";
 import { IssuerStore, issuerStore } from "../src/issuer-store.ts";
 import {
   NameCommand,
   NameState,
   Ticket,
+  TicketOutcome,
   TicketReply,
 } from "../src/name-state.ts";
 import type { NameStateValue, TicketValue } from "../src/name-state.ts";
@@ -502,13 +512,15 @@ it.effect.prop(
   { arbitrary: { runs: 60 }, timeout: 120_000 }
 );
 
-const Crowd = Schema.Int.check(Schema.isBetween({ maximum: 80, minimum: 0 }));
+const Crowd = Schema.Int.check(Schema.isBetween({ maximum: 100, minimum: 0 }));
 
-const Few = Schema.Int.check(Schema.isBetween({ maximum: 20, minimum: 0 }));
+const Few = Schema.Int.check(Schema.isBetween({ maximum: 5, minimum: 0 }));
 
 const Notice = Schema.Struct({ did: Schema.String, reason: Schema.String });
 
 const unused = () => Promise.reject(new Error("unused"));
+
+const silence = "Mailbox did not answer within 10 seconds";
 
 const at = (target: string, version: number) => ({
   did: target,
@@ -519,76 +531,191 @@ const at = (target: string, version: number) => ({
   version,
 });
 
+// oxlint-disable-next-line effect-tests/no-manual-effect-runtime-in-tests -- Stand in for an RPC promise that never settles.
+const hang = () => Effect.runPromise(Effect.never);
+
+const answer = (target: string) =>
+  Promise.resolve(
+    Schema.encodeSync(Schema.fromJsonString(TicketReply))({
+      outcome: TicketOutcome.cases.Applied.make({ cleared: true }),
+      state: at(target, 2),
+    })
+  );
+
+const groups = {
+  behind: { mailbox: 2, repaired: true },
+  finished: { mailbox: 1, repaired: true, ticket: "applies" },
+  garbled: {
+    mailbox: 1,
+    reason: () => String(failure("MailboxUnavailable", 503)),
+    ticket: "garbles",
+  },
+  guarded: {
+    mailbox: 1,
+    reason: () => `Error: ${nextDid} has no standing`,
+    ticket: "guards",
+  },
+  level: { mailbox: 1 },
+  mute: { mailbox: 1, reason: () => silence, ticket: "hangs" },
+  noticed: { issuer: 2, mailbox: 2, repaired: true, ticket: "applies" },
+  refused: {
+    mailbox: 1,
+    reason: (target: string) => `Error: ${target} refused`,
+    ticket: "refuses",
+  },
+  shut: {
+    mailbox: "closed",
+    reason: (target: string) => `Error: ${target} is closed`,
+  },
+  shutTicket: {
+    mailbox: "closed",
+    reason: (target: string) => `Error: ${target} is closed`,
+    ticket: "applies",
+  },
+  silent: { mailbox: "silent", reason: () => silence },
+} as const satisfies Record<
+  string,
+  {
+    readonly issuer?: number;
+    readonly mailbox: number | "closed" | "silent";
+    readonly reason?: (target: string) => string;
+    readonly repaired?: true;
+    readonly ticket?: "applies" | "garbles" | "guards" | "hangs" | "refuses";
+  }
+>;
+
+const settle = Effect.fn("Standing.settle")(function* settle<A, E, R>(
+  work: Effect.Effect<A, E, R>
+) {
+  const fiber = yield* Effect.forkChild(work);
+
+  while (fiber.pollUnsafe() === undefined) {
+    yield* Effect.yieldNow.pipe(Effect.repeat({ times: 9 }));
+    yield* TestClock.adjust("1 second");
+  }
+
+  return yield* Fiber.join(fiber);
+});
+
 it.effect.prop(
-  "a repair of many mailboxes finishes every one that answers, counts only those that disagreed, and names each stuck one with its reason",
-  { behind: Crowd, level: Crowd, shut: Crowd, ticketed: Few, waiting: Few },
-  ({ behind, level, shut, ticketed, waiting }) =>
+  "a repair of many mailboxes finishes every one that answers, counts only those it changed, and names each stuck one with its own reason",
+  {
+    behind: Crowd,
+    finished: Few,
+    garbled: Few,
+    guarded: Few,
+    level: Crowd,
+    mute: Few,
+    noticed: Few,
+    refused: Few,
+    shut: Crowd,
+    shutTicket: Few,
+    silent: Few,
+  },
+  (sizes) =>
     Effect.gen(function* crowded() {
       yield* TestClock.setTime(1000);
       const { sql } = yield* testStoreFor(issuerDid);
       const layer = issuerStore(sql);
       const issuer = yield* IssuerStore.pipe(Effect.provide(layer));
 
-      const groups = [
-        ...Array.from({ length: behind }, () => ({
-          ticket: false,
-          version: 2,
-        })),
-        ...Array.from({ length: level }, () => ({ ticket: false, version: 1 })),
-        ...Array.from({ length: shut }, () => ({ ticket: false, version: 0 })),
-        ...Array.from({ length: ticketed }, () => ({
-          ticket: true,
-          version: 0,
-        })),
-        ...Array.from({ length: waiting }, () => ({
-          ticket: true,
-          version: 1,
-        })),
-      ].map((group, n) => ({
-        ...group,
-        target: `did:web:n${n}.example.invalid`,
-      }));
-
-      const held = new Map(
-        groups.map(({ target, version }) => [target, version])
+      const members = Struct.keys(groups).flatMap((label) =>
+        Array.from({ length: sizes[label] }, (_, n) => ({
+          issuer: 1,
+          reason: undefined,
+          repaired: false,
+          ticket: undefined,
+          ...groups[label],
+          target: `did:web:${"reason" in groups[label] ? "a" : "b"}${n}.${label.toLowerCase()}.example.invalid`,
+        }))
       );
 
       yield* issuer.transaction((tx) => {
-        for (const { target } of groups) {
-          tx.observe(at(target, 1));
+        for (const member of members) {
+          tx.observe(at(member.target, member.issuer));
         }
       });
 
-      for (const { target, ticket } of groups) {
-        if (ticket) {
+      for (const { target, ticket } of members) {
+        if (ticket !== undefined) {
+          const base = {
+            command: NameCommand.cases.Clear.make({ name }),
+            did: target,
+            expectedVersion: 1,
+            opId: target,
+          };
+
           writeTicket(
             sql,
-            {
-              command: NameCommand.cases.Clear.make({ name }),
-              did: target,
-              expectedVersion: 1,
-              opId: target,
-            },
+            ticket === "guards"
+              ? {
+                  ...base,
+                  successorCheck: {
+                    did: nextDid,
+                    expected: "registered-unretired",
+                    name: "next",
+                    previous: null,
+                  },
+                }
+              : base,
             1000
           );
         }
       }
 
       planRepair(sql, "one");
+      const cellOf = new Map(members.map((member) => [member.target, member]));
+      const applied = new Set<string>();
 
       const cells = {
         getByName: (target: string) => ({
-          applyStandingTicket: unused,
-          repairStanding: () => {
-            const version = held.get(target) ?? 0;
+          applyStandingTicket: () => {
+            switch (cellOf.get(target)?.ticket) {
+              case "applies": {
+                applied.add(target);
 
-            return version === 0
+                return answer(target);
+              }
+
+              case "garbles": {
+                return Promise.resolve("{}");
+              }
+
+              case "guards": {
+                return answer(target);
+              }
+
+              case "hangs": {
+                return hang();
+              }
+
+              case "refuses":
+              case undefined: {
+                return Promise.reject(new Error(`${target} refused`));
+              }
+
+              default: {
+                return unused();
+              }
+            }
+          },
+          repairStanding: () => {
+            const mailbox = cellOf.get(target)?.mailbox;
+
+            if (mailbox === "silent") {
+              return hang();
+            }
+
+            return mailbox === undefined || mailbox === "closed"
               ? Promise.reject(new Error(`${target} is closed`))
               : Promise.resolve(
-                  Schema.encodeSync(StateJson)(at(target, version))
+                  Schema.encodeSync(StateJson)(
+                    at(target, applied.has(target) ? 2 : mailbox)
+                  )
                 );
           },
-          standing: unused,
+          standing: () =>
+            Promise.reject(new Error(`${target} has no standing`)),
           standingRevision: unused,
         }),
       };
@@ -603,26 +730,22 @@ it.effect.prop(
         }
       });
 
-      yield* repairTick(sql, cells).pipe(
-        Effect.repeat({ times: 19 }),
-        Effect.provide([layer, Logger.layer([capture])])
-      );
-      expect(repairProgress(sql)).toEqual({
-        remaining: shut + ticketed + waiting,
-        repaired: behind,
-      });
-      expect(named).toEqual(
-        new Map(
-          groups
-            .slice(behind + level)
-            .map(({ target, version }) => [
-              target,
-              version === 0
-                ? `Error: ${target} is closed`
-                : "Standing ticket is still pending",
-            ])
+      yield* settle(
+        repairTick(sql, cells).pipe(
+          Effect.andThen(Effect.sleep("6 seconds")),
+          Effect.repeat({ times: 35 }),
+          Effect.provide([layer, Logger.layer([capture])])
         )
       );
+
+      const stuck = members.filter(({ reason }) => reason !== undefined);
+      expect(repairProgress(sql)).toEqual({
+        remaining: stuck.length,
+        repaired: members.filter(({ repaired }) => repaired).length,
+      });
+      expect(named).toEqual(
+        new Map(stuck.map(({ reason, target }) => [target, reason?.(target)]))
+      );
     }).pipe(Effect.scoped),
-  { arbitrary: { runs: 8 }, timeout: 60_000 }
+  { arbitrary: { runs: 20 }, timeout: 120_000 }
 );

@@ -1,5 +1,5 @@
 /* oxlint-disable typescript/promise-function-async -- Lazy Durable Object RPC adapters. */
-import { Cause, Clock, Effect, Schema } from "effect";
+import { Cause, Clock, Effect, Result, Schema } from "effect";
 
 import { standingState } from "./cell-name-state.ts";
 import { IssuerStore } from "./issuer-store.ts";
@@ -84,7 +84,7 @@ export const repairStanding = Effect.fn("Rehearsal.repairStanding")(
 export const planRepair = (sql: Sql, watermark: string) => {
   sql.transaction(() => {
     sql.exec(
-      "CREATE TABLE IF NOT EXISTS standing_repair (did TEXT PRIMARY KEY, tries INTEGER NOT NULL)"
+      "CREATE TABLE IF NOT EXISTS standing_repair (did TEXT PRIMARY KEY, tries INTEGER NOT NULL, reason TEXT NOT NULL, version INTEGER)"
     );
     sql.exec(
       "CREATE TABLE IF NOT EXISTS standing_repair_seed (singleton INTEGER PRIMARY KEY CHECK(singleton=1), watermark TEXT NOT NULL, repaired INTEGER NOT NULL)"
@@ -100,7 +100,7 @@ export const planRepair = (sql: Sql, watermark: string) => {
     if (planned.length !== 0) {
       sql.exec("DELETE FROM standing_repair");
       sql.exec(
-        "INSERT INTO standing_repair SELECT did,0 FROM names UNION SELECT did,0 FROM name_state UNION SELECT did,0 FROM pending_ops"
+        "INSERT INTO standing_repair SELECT did,0,'Standing ticket is still pending',CASE WHEN did IN (SELECT did FROM pending_ops) THEN -1 WHEN seeded=1 THEN name_state.version END FROM (SELECT did FROM names UNION SELECT did FROM name_state UNION SELECT did FROM pending_ops) LEFT JOIN name_state USING(did)"
       );
     }
   });
@@ -147,20 +147,44 @@ const request = (
     : { floor, issuer, target };
 };
 
-const StalledRow = Schema.Struct({ did: Schema.String, tries: Schema.Int });
+const StalledRow = Schema.Struct({ did: Schema.String });
 
 const QueuedRow = Schema.Struct({ ...StalledRow.fields, floor: Schema.Int });
 
+const Tried = Schema.Struct({ reason: Schema.String, tries: Schema.Int });
+
+const Finished = Schema.Struct({ version: Schema.NullOr(Schema.Int) });
+
 const stuckAfter = 10;
+
+const answered = <A>(call: () => Promise<A>) =>
+  Effect.promise(call).pipe(
+    Effect.timeoutOrElse({
+      duration: "10 seconds",
+      orElse: () => Effect.die("Mailbox did not answer within 10 seconds"),
+    })
+  );
 
 const stalled = Effect.fn("Rehearsal.stalled")(function* stalled(
   sql: Sql,
-  { did, tries }: typeof StalledRow.Type,
-  reason: string
+  did: string,
+  latest: string
 ) {
-  sql.exec("UPDATE standing_repair SET tries=tries+1 WHERE did=?", did);
+  const [row] = [
+    ...sql.exec(
+      "UPDATE standing_repair SET tries=tries+1,reason=COALESCE(NULLIF(?,''),reason) WHERE did=? RETURNING reason,tries",
+      latest,
+      did
+    ),
+  ];
 
-  if ((tries + 1) % stuckAfter === 0) {
+  if (row === undefined) {
+    return;
+  }
+
+  const { reason, tries } = yield* Schema.decodeUnknownEffect(Tried)(row);
+
+  if (tries % stuckAfter === 0) {
     yield* Effect.logWarning("REHEARSAL_STANDING_STUCK", { did, reason });
   }
 });
@@ -172,7 +196,7 @@ const ask = Effect.fn("Rehearsal.askMailbox")(function* askMailbox(
 ) {
   const json = yield* Schema.encodeEffect(Request)(wanted);
 
-  const reply = yield* Effect.promise(() =>
+  const reply = yield* answered(() =>
     cells.getByName(did).repairStanding(json)
   );
 
@@ -226,6 +250,65 @@ const align = Effect.fn("Rehearsal.alignTickets")(function* alignTickets(
   return reasons;
 });
 
+const drain = Effect.fn("Rehearsal.drainTickets")(function* drain(
+  cells: RepairCells,
+  reasons: Map<string, string>
+) {
+  const store = yield* IssuerStore;
+  const context = yield* Effect.context();
+  const run = Effect.runPromiseWith(context);
+  const failed = new Map<string, string>();
+  let claimed: readonly TicketValue[] = [];
+
+  const relay = <A>(did: string, call: () => Promise<A>) =>
+    run(
+      answered(call).pipe(
+        Effect.tapCause((cause) =>
+          Effect.sync(() => {
+            failed.set(did, reasonOf(cause));
+          })
+        )
+      )
+    );
+
+  const watched = IssuerStore.of({
+    ...store,
+    transaction: (operation) =>
+      store.transaction((tx) =>
+        operation({
+          ...tx,
+          dueTickets: (now) => {
+            claimed = tx.dueTickets(now);
+
+            return claimed;
+          },
+        })
+      ),
+  });
+
+  const results = yield* drainTickets({
+    getByName: (did) => ({
+      applyStandingTicket: (json) =>
+        relay(did, () => cells.getByName(did).applyStandingTicket(json)),
+      standing: () => relay(did, () => cells.getByName(did).standing()),
+      standingRevision: () => cells.getByName(did).standingRevision(),
+    }),
+  }).pipe(Effect.provideService(IssuerStore, watched));
+
+  for (const [index, { did, successorCheck }] of claimed.entries()) {
+    const result = results[index];
+
+    if (result !== undefined && Result.isFailure(result)) {
+      reasons.set(
+        did,
+        failed.get(did) ??
+          failed.get(successorCheck?.did ?? did) ??
+          String(result.failure)
+      );
+    }
+  }
+});
+
 const reconcile = Effect.fn("Rehearsal.reconcile")(function* reconcile(
   sql: Sql,
   cells: RepairCells,
@@ -251,13 +334,17 @@ const reconcile = Effect.fn("Rehearsal.reconcile")(function* reconcile(
       }
     }
 
-    const finished = [
-      ...sql.exec("DELETE FROM standing_repair WHERE did=? RETURNING did", did),
+    const [planned] = [
+      ...sql.exec(
+        "DELETE FROM standing_repair WHERE did=? RETURNING version",
+        did
+      ),
     ];
 
     if (
-      finished.length !== 0 &&
-      (before === null ? reply.version !== 0 : !equal(before, reply))
+      planned !== undefined &&
+      Schema.decodeUnknownSync(Finished)(planned).version !==
+        (tx.observation(did)?.version ?? null)
     ) {
       sql.exec("UPDATE standing_repair_seed SET repaired=repaired+1");
     }
@@ -271,29 +358,22 @@ export const repairTick = Effect.fn("Rehearsal.repairTick")(
     }
 
     const reasons = yield* align(sql, cells);
-    yield* drainTickets(cells);
+    yield* drain(cells, reasons);
 
     const pending = Array.from(
-      sql.exec(
-        "SELECT did,tries FROM standing_repair JOIN pending_ops USING(did)"
-      ),
+      sql.exec("SELECT did FROM standing_repair JOIN pending_ops USING(did)"),
       (row) => Schema.decodeUnknownSync(StalledRow)(row)
     );
 
     yield* Effect.forEach(
       pending,
-      (row) =>
-        stalled(
-          sql,
-          row,
-          reasons.get(row.did) ?? "Standing ticket is still pending"
-        ),
+      ({ did }) => stalled(sql, did, reasons.get(did) ?? ""),
       { discard: true }
     );
 
     const queued = Array.from(
       sql.exec(
-        "SELECT did,tries,COALESCE(name_state.version,0) AS floor FROM standing_repair LEFT JOIN name_state USING(did) WHERE did NOT IN (SELECT did FROM pending_ops) ORDER BY tries,did LIMIT 64"
+        "SELECT did,COALESCE(name_state.version,0) AS floor FROM standing_repair LEFT JOIN name_state USING(did) WHERE did NOT IN (SELECT did FROM pending_ops) ORDER BY tries,did LIMIT 64"
       ),
       (row) => Schema.decodeUnknownSync(QueuedRow)(row)
     );
@@ -302,7 +382,7 @@ export const repairTick = Effect.fn("Rehearsal.repairTick")(
       queued,
       (row) =>
         reconcile(sql, cells, row).pipe(
-          Effect.catchCause((cause) => stalled(sql, row, reasonOf(cause)))
+          Effect.catchCause((cause) => stalled(sql, row.did, reasonOf(cause)))
         ),
       { concurrency: 8, discard: true }
     );

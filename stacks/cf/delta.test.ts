@@ -181,113 +181,135 @@ const send = (
     })
   );
 
+const replayed = Effect.fn("Delta.replayed")(
+  function* replayed({
+    after,
+    before,
+  }: Record<"after" | "before", typeof Rows.Type>) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const storage = yield* fs.makeTempDirectoryScoped();
+    const dir = yield* fs.makeTempDirectoryScoped();
+    const serve = yield* setup;
+    const origin = yield* serve(storage);
+    const name = "did:web:cfpreview-delta.test.invalid";
+
+    const post = (route: string, objects: Record<string, string>) =>
+      send(`${origin}${route}`, name, objects);
+
+    expect((yield* post("/classes", {})).status).toBe(200);
+
+    for (const binding of ["AGENT", "DESK", "ISSUER", "MAILBOX"] as const) {
+      const folder = path.join(storage, classes[binding]);
+
+      const files = (yield* fs.readDirectory(folder))
+        .filter((file) => file.endsWith(".sqlite"))
+        .map((file) => path.join(folder, file))
+        .filter((file) => digestOf(file) !== undefined);
+
+      const [origins] = files;
+      expect(files.length).toBe(1);
+
+      const blank = path.join(dir, `${binding}.sqlite`);
+      use(String(origins), true, (db) => {
+        db.prepare("VACUUM INTO ?").run(blank);
+      });
+      use(blank, false, (db) => {
+        db.exec("DROP TABLE replica_head; DROP TABLE replica_diverged");
+
+        for (const table of tables[binding]) {
+          db.exec(`DELETE FROM ${table}`);
+        }
+
+        const counted = db
+          .prepare("SELECT 1 FROM sqlite_schema WHERE name='sqlite_sequence'")
+          .get();
+
+        if (counted !== undefined) {
+          db.exec("DELETE FROM sqlite_sequence");
+        }
+      });
+
+      const seed = path.join(dir, `${binding}-seed.sqlite`);
+      const next = path.join(dir, `${binding}-next.sqlite`);
+      yield* fs.copyFile(blank, seed);
+      yield* fs.copyFile(blank, next);
+      fill(seed, binding, name, before);
+      fill(next, binding, name, after);
+
+      const target = {
+        binding,
+        name: binding === "ISSUER" ? "issuer" : name,
+      };
+
+      const cuts = [
+        { file: seed, previous: undefined, watermark: 3 },
+        { file: next, previous: seed, watermark: 4 },
+      ];
+
+      for (const { file, previous, watermark: n } of cuts) {
+        const mark = `0000000000000001:000000000000000${n}`;
+        const prior = `0000000000000001:000000000000000${n - 1}`;
+
+        const { body, head } = exportCell(
+          target,
+          mark,
+          file,
+          previous === undefined
+            ? undefined
+            : { file: previous, watermark: prior }
+        );
+
+        const key = pendingKey({
+          ...target,
+          previous: previous === undefined ? null : prior,
+          watermark: mark,
+        });
+
+        const sampled = yield* Clock.currentTimeMillis;
+
+        const result = yield* post("/", {
+          [key]: JSON.stringify({ body, digest: head.digest, sampled }),
+        });
+
+        expect(result.status, `${binding} ${n}`).toBe(200);
+        const live = files.find((held) => digestOf(held) === head.digest);
+        expect(live).toBeDefined();
+        expect(contents(String(live), tables[binding])).toEqual(
+          contents(file, tables[binding])
+        );
+      }
+    }
+  },
+  Effect.scoped,
+  Effect.provide([
+    NodeCrypto.layer,
+    NodeHttpClient.layerUndici,
+    NodeServices.layer,
+  ])
+);
+
+const at = (key: number, text: string) => ({
+  gap: false,
+  key,
+  stamp: key,
+  text,
+});
+
+it.live(
+  "a delta that inserts, updates and deletes rows in every table of each schema leaves a standby object with exactly the source rows",
+  () =>
+    replayed({
+      after: [at(1, "changed"), at(3, "kept"), at(4, "added")],
+      before: [at(1, "first"), at(2, "dropped"), at(3, "kept")],
+    }),
+  60_000
+);
+
 it.live.prop(
   "seeds and deltas exported from the hosted Agent, Desk, Issuer and Mailbox schemas leave a standby object with exactly the source rows under their source row ids",
   { after: Rows, before: Rows },
-  ({ after, before }) =>
-    Effect.gen(function* deltas() {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const storage = yield* fs.makeTempDirectoryScoped();
-      const dir = yield* fs.makeTempDirectoryScoped();
-      const serve = yield* setup;
-      const origin = yield* serve(storage);
-      const name = "did:web:cfpreview-delta.test.invalid";
-
-      const post = (route: string, objects: Record<string, string>) =>
-        send(`${origin}${route}`, name, objects);
-
-      expect((yield* post("/classes", {})).status).toBe(200);
-
-      for (const binding of ["AGENT", "DESK", "ISSUER", "MAILBOX"] as const) {
-        const folder = path.join(storage, classes[binding]);
-
-        const files = (yield* fs.readDirectory(folder))
-          .filter((file) => file.endsWith(".sqlite"))
-          .map((file) => path.join(folder, file))
-          .filter((file) => digestOf(file) !== undefined);
-
-        const [origins] = files;
-        expect(files.length).toBe(1);
-
-        const blank = path.join(dir, `${binding}.sqlite`);
-        use(String(origins), true, (db) => {
-          db.prepare("VACUUM INTO ?").run(blank);
-        });
-        use(blank, false, (db) => {
-          db.exec("DROP TABLE replica_head; DROP TABLE replica_diverged");
-
-          for (const table of tables[binding]) {
-            db.exec(`DELETE FROM ${table}`);
-          }
-
-          const counted = db
-            .prepare("SELECT 1 FROM sqlite_schema WHERE name='sqlite_sequence'")
-            .get();
-
-          if (counted !== undefined) {
-            db.exec("DELETE FROM sqlite_sequence");
-          }
-        });
-
-        const seed = path.join(dir, `${binding}-seed.sqlite`);
-        const next = path.join(dir, `${binding}-next.sqlite`);
-        yield* fs.copyFile(blank, seed);
-        yield* fs.copyFile(blank, next);
-        fill(seed, binding, name, before);
-        fill(next, binding, name, after);
-
-        const target = {
-          binding,
-          name: binding === "ISSUER" ? "issuer" : name,
-        };
-
-        const cuts = [
-          { file: seed, previous: undefined, watermark: 3 },
-          { file: next, previous: seed, watermark: 4 },
-        ];
-
-        for (const { file, previous, watermark: n } of cuts) {
-          const mark = `0000000000000001:000000000000000${n}`;
-          const prior = `0000000000000001:000000000000000${n - 1}`;
-
-          const { body, head } = exportCell(
-            target,
-            mark,
-            file,
-            previous === undefined
-              ? undefined
-              : { file: previous, watermark: prior }
-          );
-
-          const key = pendingKey({
-            ...target,
-            previous: previous === undefined ? null : prior,
-            watermark: mark,
-          });
-
-          const sampled = yield* Clock.currentTimeMillis;
-
-          const result = yield* post("/", {
-            [key]: JSON.stringify({ body, digest: head.digest, sampled }),
-          });
-
-          expect(result.status, `${binding} ${n}`).toBe(200);
-          const live = files.find((held) => digestOf(held) === head.digest);
-          expect(live).toBeDefined();
-          expect(contents(String(live), tables[binding])).toEqual(
-            contents(file, tables[binding])
-          );
-        }
-      }
-    }).pipe(
-      Effect.scoped,
-      Effect.provide([
-        NodeCrypto.layer,
-        NodeHttpClient.layerUndici,
-        NodeServices.layer,
-      ])
-    ),
+  replayed,
   { arbitrary: { runs: 3 }, timeout: 60_000 }
 );
 
