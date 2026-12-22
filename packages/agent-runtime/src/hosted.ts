@@ -35,6 +35,7 @@ import {
 import type { HostedLimits, LimitBindings } from "./hosted-limits.ts";
 import { journalSqlite } from "./journal-sqlite.ts";
 import {
+  Journal,
   AgentJournal,
   AgentKeys,
   AgentMailbox,
@@ -222,7 +223,50 @@ export interface HostedAdapter<Env extends HostedBindings> {
   readonly gatewayTimeoutMs?: number;
 }
 
+type DropTarget = Pick<Defs.MessageRefValue, "senderDid" | "messageId">;
+
 type DrainTail = Promise<void> | Promise<boolean>;
+
+const submittedRow = Schema.decodeUnknownOption(
+  Schema.Struct({
+    request_id: Schema.String,
+    value: Schema.fromJsonString(Journal.cases.submitted),
+  })
+);
+
+const submittedTargets = (sql: SqlStorage) => {
+  const candidates: DropTarget[] = [];
+
+  const rows = sql.exec(
+    "SELECT request_id, value FROM agent_loop WHERE CASE WHEN json_valid(value) THEN COALESCE(json_extract(value,'$._tag'),'') NOT IN ('acked','answered','failed','pending','replied','sealed','skipped','unanswered') ELSE 1 END"
+  );
+
+  for (const row of rows) {
+    const decoded = submittedRow(row);
+
+    if (Option.isNone(decoded)) {
+      return "MalformedJournal" as const;
+    }
+
+    const [senderDid, messageId, extra] = decoded.value.request_id.split("/");
+
+    const message = Schema.decodeUnknownOption(Defs.MessageRef)({
+      messageId,
+      senderDid,
+    });
+
+    if (extra !== undefined || Option.isNone(message)) {
+      return "MalformedJournal" as const;
+    }
+
+    candidates.push({
+      messageId: message.value.messageId,
+      senderDid: message.value.senderDid,
+    });
+  }
+
+  return { candidates };
+};
 
 const drainInterval = 60_000;
 
@@ -318,6 +362,7 @@ export const makeHostedAgent = <Env extends HostedBindings>(
     });
     private readonly mailbox = adapter.mailbox();
     private tail: DrainTail = Promise.resolve();
+    private operations = 0;
     private wakes = 0;
 
     private harness(limits: HostedLimits, incident: number) {
@@ -477,8 +522,50 @@ export const makeHostedAgent = <Env extends HostedBindings>(
       return Effect.runPromise(this.setup);
     }
 
+    private dropBlock() {
+      if (activationTime(this.env.AGENT_WAKE_SINCE) === null) {
+        return "InvalidWakeSince";
+      }
+
+      if (limitsFor(this.env) === null) {
+        return "InvalidLimits";
+      }
+
+      const tables = new Set(
+        [
+          ...this.ctx.storage.sql.exec(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('agent_loop','agent_loop_meta')"
+          ),
+        ].map((row) => row.name)
+      );
+
+      if (!tables.has("agent_loop_meta") || !(this.failures() > 0)) {
+        return "NoFailedDrain";
+      }
+
+      return tables.has("agent_loop") ? null : "MissingJournal";
+    }
+
+    dropTarget() {
+      if (this.operations > 0) {
+        return "AgentBusy" as const;
+      }
+
+      return this.dropBlock() ?? submittedTargets(this.ctx.storage.sql);
+    }
+
+    private async track<A>(task: Promise<A>) {
+      this.operations += 1;
+
+      try {
+        return await task;
+      } finally {
+        this.operations -= 1;
+      }
+    }
+
     drop(message: Defs.MessageRefValue) {
-      const task = this.dropAfter(this.tail, message);
+      const task = this.track(this.dropAfter(this.tail, message));
       this.tail = task;
 
       return task;
@@ -489,13 +576,8 @@ export const makeHostedAgent = <Env extends HostedBindings>(
       message: Defs.MessageRefValue
     ) {
       await Promise.allSettled([previous]);
-      const status = await this.status();
 
-      if (
-        status.consecutiveFailures === 0 ||
-        activationTime(this.env.AGENT_WAKE_SINCE) === null ||
-        limitsFor(this.env) === null
-      ) {
+      if (this.dropBlock() !== null) {
         return false;
       }
 
@@ -603,7 +685,7 @@ export const makeHostedAgent = <Env extends HostedBindings>(
     }
 
     override alarm(): Promise<void> {
-      const task = this.drain(this.tail);
+      const task = this.track(this.drain(this.tail));
       this.tail = task;
 
       return task;

@@ -17,6 +17,7 @@
     "./admin.listDocumentBackfills": "./src/admin.listDocumentBackfills.ts",
     "./admin.putDidDocument": "./src/admin.putDidDocument.ts",
     "./admin.seedFromMailbox": "./src/admin.seedFromMailbox.ts",
+    "./agent.dropTarget": "./src/agent.dropTarget.ts",
     "./agent.profile": "./src/agent.profile.ts",
     "./agentgraph.checkin": "./src/agentgraph.checkin.ts",
     "./agentgraph.envReport": "./src/agentgraph.envReport.ts",
