@@ -8,10 +8,16 @@ export const alarmJournalCap = 32 * 1024 * 1024;
 
 export const alarmJournalChunk = 64 * 1024;
 
-const invalidJournal = () =>
-  new FleetError({
-    reason: "Invalid alarm journal; refused to forget prior notifications",
-  });
+const invalidRecord =
+  "Invalid alarm journal; refused to forget prior notifications";
+
+const unsafeFile = "Alarm journal is not a private owned file";
+
+export const isJournalReadProblem = Schema.is(
+  Schema.Literals([invalidRecord, unsafeFile])
+);
+
+const invalidJournal = () => new FleetError({ reason: invalidRecord });
 
 const privateJournalSize = Effect.fn("Alarm.privateJournalSize")(
   function* privateJournalSize(file: string) {
@@ -24,9 +30,7 @@ const privateJournalSize = Effect.fn("Alarm.privateJournalSize")(
     const info = yield* fs.stat(file);
 
     if ((yield* fs.realPath(file)) !== file || info.mode % 0o1000 !== 0o600) {
-      return yield* new FleetError({
-        reason: "Alarm journal is not a private owned file",
-      });
+      return yield* new FleetError({ reason: unsafeFile });
     }
 
     return ByteSize.toBigInt(info.size);

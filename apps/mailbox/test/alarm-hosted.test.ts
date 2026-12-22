@@ -264,6 +264,21 @@ it.effect.prop(
           [Response.json({}), "bad reply"],
           [new Response("private response"), "bad reply"],
           [
+            new Response(
+              new ReadableStream<Uint8Array>({
+                pull(controller) {
+                  controller.error(new Error("private response"));
+                },
+                start(controller) {
+                  controller.enqueue(
+                    new TextEncoder().encode(JSON.stringify(settled))
+                  );
+                },
+              })
+            ),
+            "network",
+          ],
+          [
             Response.json({ ...settled, padding: "x".repeat(256 * 1024) }),
             "bad reply",
           ],
@@ -305,7 +320,7 @@ it.effect.prop(
           ])
         );
         expect(identities).toEqual(
-          Array.from({ length: 10 }, () => reader.did)
+          Array.from({ length: 11 }, () => reader.did)
         );
         expect(new Set(leases)).toEqual(new Set([secret]));
         expect(hostedReadings(timedOut.hosted)[key]?.status).toBe("unknown");
@@ -359,11 +374,19 @@ it.effect.prop(
         expect(refusal.reason).toContain("rerun alarm-check --require-hosted");
       }
 
-      const failed = yield* requireHostedReading(
-        settings,
-        name,
-        Effect.fail(new FleetError({ reason: "private measurement detail" }))
-      ).pipe(Effect.flip);
+      const refuseRead = (reason: string) =>
+        requireHostedReading(
+          settings,
+          name,
+          Effect.fail(new FleetError({ reason }))
+        ).pipe(Effect.flip);
+
+      const unsafe = "Alarm journal is not a private owned file";
+      expect((yield* refuseRead(unsafe)).reason).toContain(unsafe);
+
+      const failed = yield* refuseRead(
+        "Invalid alarm journal; refused to forget prior notifications: private measurement detail"
+      );
 
       expect(failed.reason).toContain("Alarm measurements unavailable");
       expect(failed.reason).toContain("rerun alarm-check --require-hosted");

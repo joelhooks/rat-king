@@ -297,16 +297,31 @@ globalThis.fetch = (url) => Promise.resolve(String(url) === ${JSON.stringify(sta
 `
       );
 
-      const enabled = yield* fixtureChild(args, home, {
+      const readHosted = fixtureChild(args, home, {
         CREDENTIALS_DIRECTORY: home,
         FIXTURE_CAPTURE: capture,
         RAT_KING_STAGE_CONFIG: stage,
       });
 
+      const enabled = yield* readHosted;
       expect(enabled.code, enabled.stdout + enabled.stderr).toBe(0);
       expect(enabled.stdout).toContain(
         `"hosted.unsettled/${name}":{"status":"ok"}`
       );
+
+      yield* fs.writeFileString(
+        `${home}/alarms.jsonl`,
+        "private journal detail\n",
+        { mode: 0o600 }
+      );
+      const broken = yield* readHosted;
+      const output = broken.stderr + broken.stdout;
+      expect(broken.code).not.toBe(0);
+      expect(output).toContain(
+        "Invalid alarm journal; refused to forget prior notifications"
+      );
+      expect(output).toContain(`rerun alarm-check --require-hosted ${name}`);
+      expect(output).not.toContain("private journal detail");
 
       const lines = (yield* fs.readFileString(capture)).trim().split("\n");
 
@@ -328,5 +343,5 @@ globalThis.fetch = (url) => Promise.resolve(String(url) === ${JSON.stringify(sta
       Effect.scoped,
       Effect.provide([Digest.layerWebCrypto, NodeServices.layer])
     ),
-  { arbitrary: { runs: 1 } }
+  { arbitrary: { maxShrinks: 0, runs: 1 } }
 );

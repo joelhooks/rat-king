@@ -5,6 +5,7 @@ import type { AlarmSettingsValue, AlarmReadingValue } from "./alarm-config.ts";
 import { isHostedDid } from "./alarm-config.ts";
 import type { HostedFact } from "./alarm-hosted.ts";
 import { HostedStatus, hostedKey } from "./alarm-hosted.ts";
+import { isJournalReadProblem } from "./alarm-journal.ts";
 import { readHostedStatus } from "./maintenance-lookup.ts";
 import { notificationDids, notificationIdentity } from "./ship-notify.ts";
 import { FleetError } from "./stage-config.ts";
@@ -34,8 +35,12 @@ export const requireHostedReading = Effect.fn("Alarm.requireHostedReading")(
     }
 
     const readings = yield* read.pipe(
-      Effect.mapError(() =>
-        retry("Alarm measurements unavailable: check the alarm worker logs")
+      Effect.mapError((error) =>
+        retry(
+          Schema.is(FleetError)(error) && isJournalReadProblem(error.reason)
+            ? error.reason
+            : "Alarm measurements unavailable: check the alarm worker logs"
+        )
       )
     );
 
@@ -65,7 +70,7 @@ const badReply = () =>
   unavailable("bad reply from agent.status; check the Worker response format");
 
 const requestFailed = () =>
-  unavailable("request failed; check mailbox connectivity");
+  unavailable("request failed; check network connectivity to the mailbox");
 
 const statusRead = Effect.fn("Alarm.hostedStatus")(
   function* statusRead(

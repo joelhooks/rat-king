@@ -104,7 +104,7 @@ const boundedResponse = Effect.fn("Maintenance.directoryResponse")(
         size += chunk.byteLength;
 
         if (size > 256 * 1024) {
-          return Effect.fail("Oversized mailbox reply");
+          return Effect.fail("Oversized mailbox reply" as const);
         }
 
         text += decoder.decode(chunk, { stream: true });
@@ -114,7 +114,9 @@ const boundedResponse = Effect.fn("Maintenance.directoryResponse")(
     ).pipe(Effect.result);
 
     if (Result.isFailure(read)) {
-      return empty();
+      return read.failure === "Oversized mailbox reply"
+        ? empty()
+        : yield* Effect.fail(read.failure);
     }
 
     return HttpClientResponse.fromWeb(
