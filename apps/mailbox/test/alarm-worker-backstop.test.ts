@@ -14,7 +14,7 @@ import { runModel } from "./record-retired-model.ts";
 import type { EffectCommand } from "./record-retired-model.ts";
 
 it.effect.prop(
-  "five consecutive failed cycles terminate the worker, success resets the count, and launchd keeps the launcher alive",
+  "a lasting fault exits the worker once per five failed cycles across restarts, success resets the count, and launchd keeps the launcher alive",
   [
     StageConfig,
     LaunchdAlarmSettings,
@@ -29,14 +29,14 @@ it.effect.prop(
   ([base, alarm, outcomes]) =>
     Effect.gen(function* proof() {
       const commands: EffectCommand<
-        { failures: number },
+        { failures: number; sinceExit: number },
         { heartbeat: typeof AlarmHeartbeat.Type | null }
       >[] = (
         [
           ...outcomes,
           "Alarm notifications unavailable",
           ...Array.from(
-            { length: 5 },
+            { length: 15 },
             () => "Alarm step facts.collect failed (FleetError)" as const
           ),
           "ok",
@@ -45,23 +45,28 @@ it.effect.prop(
         check: () => true,
         run: (model, real) =>
           Effect.gen(function* cycle() {
-            model.failures =
-              outcome === "Alarm step facts.collect failed (FleetError)"
-                ? model.failures + 1
-                : 0;
+            const failed =
+              outcome === "Alarm step facts.collect failed (FleetError)";
+
+            model.failures = failed ? model.failures + 1 : 0;
+            model.sinceExit = failed ? model.sinceExit + 1 : 0;
             real.heartbeat = nextAlarmHeartbeat(real.heartbeat, 0, outcome);
             expect(
               yield* checkAlarmWorkerHealth(real.heartbeat).pipe(
                 Effect.isFailure
               )
-            ).toBe(model.failures >= 5);
+            ).toBe(model.sinceExit === 5);
+            model.sinceExit %= 5;
             expect(real.heartbeat.consecutiveFailures).toBe(model.failures);
           }),
         toString: () => outcome,
       }));
 
       yield* runModel(
-        () => ({ model: { failures: 0 }, real: { heartbeat: null } }),
+        () => ({
+          model: { failures: 0, sinceExit: 0 },
+          real: { heartbeat: null },
+        }),
         commands
       );
 
