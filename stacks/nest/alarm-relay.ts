@@ -51,6 +51,9 @@ export type RelayFactValue = typeof RelayFact.Type;
 export const RelayHistory = Schema.Struct({
   firing: Schema.Boolean,
   passes: Schema.Array(RelayPass).check(Schema.isMaxLength(RELAY_CLEAN_PASSES)),
+  unfinished: Schema.optionalKey(
+    Schema.Struct({ seen: Millis, since: Millis })
+  ),
   unreadableSince: Schema.optionalKey(Millis),
 });
 
@@ -206,6 +209,22 @@ const unreadableSince = (
   return { unreadableSince: prior?.unreadableSince ?? now };
 };
 
+const unfinished = (
+  prior: RelayHistoryValue["unfinished"],
+  fact: RelayFactValue,
+  now: number
+) => {
+  if (isRunning(fact)) {
+    const watched = prior !== undefined && now - prior.seen <= RELAY_STALE_MS;
+
+    return { unfinished: { seen: now, since: watched ? prior.since : now } };
+  }
+
+  return fact === "unreadable" && prior !== undefined
+    ? { unfinished: prior }
+    : {};
+};
+
 export const trackRelay = (
   prior: RelayHistoryValue | undefined,
   fact: RelayFactValue | "off" | undefined,
@@ -229,6 +248,7 @@ export const trackRelay = (
   return {
     firing: recent >= RELAY_FAILURES || (prior?.firing === true && !clean),
     passes,
+    ...unfinished(prior?.unfinished, fact, now),
     ...unreadableSince(prior, fact, now),
   };
 };
@@ -271,6 +291,24 @@ const unreadableReading = (
     : { evidence: "front-desk relay unit state unreadable", status: "unknown" };
 };
 
+const runningReading = (
+  startedAt: number,
+  since: number | undefined,
+  now: number
+): AlarmReadingValue => {
+  if (now - startedAt > RELAY_HUNG_MS) {
+    return critical(
+      `front-desk relay run started ${iso(startedAt)} is still running`
+    );
+  }
+
+  return since !== undefined && now - since > RELAY_STALE_MS
+    ? critical(
+        `no finished front-desk relay run seen since ${iso(since)}; it was running at every readable check, so its results are unknown`
+      )
+    : { status: "ok" };
+};
+
 export const relayReading = (
   fact: RelayFactValue | "off" | undefined,
   history: RelayHistoryValue | undefined,
@@ -285,11 +323,7 @@ export const relayReading = (
   }
 
   if (isRunning(fact)) {
-    return now - fact.startedAt > RELAY_HUNG_MS
-      ? critical(
-          `front-desk relay run started ${iso(fact.startedAt)} is still running`
-        )
-      : { status: "ok" };
+    return runningReading(fact.startedAt, history?.unfinished?.since, now);
   }
 
   if (fact === "missing") {
