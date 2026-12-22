@@ -41,6 +41,10 @@ export const savedSettle = (mailId: string) => `${savedPrefix}${mailId}`;
 
 export const isSavedSettle = (settle: string) => settle.startsWith(savedPrefix);
 
+const overduePrefix = "overdue-at:";
+
+export const overdueAt = (now: number) => `${overduePrefix}${now}`;
+
 const isSaved = "settle >= 'next:' AND settle < 'next;'";
 
 const Text = Schema.NullOr(Schema.String);
@@ -355,6 +359,15 @@ export const journal = (db: DatabaseSync) => {
         });
       }),
     init: Effect.andThen(enableWal, init),
+    lastOverdue: (name: string) =>
+      local("Could not read the last T3 deadline notice", () => {
+        const row = prepare(
+          `SELECT MAX(CAST(substr(notice, ${overduePrefix.length + 1}) AS INTEGER)) AS at
+            FROM t3_notices WHERE name = ? AND notice >= '${overduePrefix}' AND notice < 'overdue-at;'`
+        ).get(name);
+
+        return Schema.decodeUnknownSync(Schema.Struct({ at: Whole }))(row).at;
+      }),
     mail: (name: string) =>
       local("Could not read T3 mail journal", () =>
         Schema.decodeUnknownSync(Schema.Array(StoredMail))(
@@ -404,12 +417,12 @@ export const journal = (db: DatabaseSync) => {
           "INSERT OR IGNORE INTO t3_seen VALUES (?, ?, 'quarantined')"
         ).run(name, id);
       }),
-    read: (name: string, settle: string, runId: string) =>
+    read: (name: string, settle: string, runId: string, now: number) =>
       local("Could not record the T3 turn that read saved mail", () => {
         prepare(
-          `UPDATE deliveries SET receipt = json_set(receipt, '$.runId', ?)
+          `UPDATE deliveries SET receipt = json_set(receipt, '$.runId', ?, '$.readAt', ?)
             WHERE name = ? AND settle = ? AND json_extract(receipt, '$.delivery') = 'stored'`
-        ).run(runId, name, settle);
+        ).run(runId, now, name, settle);
       }),
     seen: (name: string, id: string) =>
       local("Could not read T3 mail disposition", () => {
@@ -486,16 +499,18 @@ export const journal = (db: DatabaseSync) => {
           prepare(
             `SELECT saved.settle, saved.messageId, saved.urgent, saved.prioritySender,
               t3_mail.mail_id AS mailId, t3_mail.seen_at AS seenAt,
-              (SELECT MIN(turn.attempted) FROM deliveries turn
+              (SELECT MAX(turn.attempted) FROM deliveries turn
                 WHERE turn.name = saved.name AND turn.receipt IS NOT NULL AND turn.attempted >= saved.attempted
-                AND json_extract(turn.checks, '$.startsSaved') IS 1) AS wokenAt
+                AND json_extract(turn.checks, '$.startsSaved') IS 1
+                AND NOT EXISTS (SELECT 1 FROM deliveries done WHERE done.name = saved.name AND ${isSaved}
+                  AND json_extract(done.receipt, '$.readAt') > turn.attempted)) AS wokenAt
               FROM (SELECT name, settle, attempted, ids, json_extract(receipt, '$.messageId') AS messageId,
                 json_extract(checks, '$.urgent') IS 1 AS urgent,
                 json_extract(checks, '$.prioritySender') IS 1 AS prioritySender
                 FROM deliveries WHERE name = ? AND ${isSaved}
                 AND json_extract(receipt, '$.delivery') = 'stored'
                 AND json_extract(receipt, '$.runId') IS NULL) saved, json_each(saved.ids) item
-              JOIN t3_mail ON t3_mail.name = saved.name AND t3_mail.mail_id = item.value
+              JOIN t3_mail ON t3_mail.name = saved.name AND t3_mail.mail_id = item.value AND t3_mail.verdict = 'Now'
               ORDER BY saved.attempted, t3_mail.seen_at, t3_mail.seq`
           ).all(name)
         )

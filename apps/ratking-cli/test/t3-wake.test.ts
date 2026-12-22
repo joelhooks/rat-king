@@ -150,7 +150,7 @@ const fixture = (state: typeof Fixture.Type, pendingCount: number, items = 0) =>
         CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, role TEXT, payload_json TEXT);
         CREATE TABLE orchestration_v2_projection_provider_threads (thread_id TEXT, payload_json TEXT);
         CREATE TABLE orchestration_v2_projection_subagents (thread_id TEXT, run_id TEXT, status TEXT, completion_delivery_state TEXT, origin TEXT);
-        CREATE TABLE orchestration_v2_projection_turn_items (thread_id TEXT, type TEXT, status TEXT, payload_json TEXT);
+        CREATE TABLE orchestration_v2_projection_turn_items (thread_id TEXT, type TEXT, status TEXT, payload_json TEXT, run_id TEXT);
         CREATE INDEX items_type_status ON orchestration_v2_projection_turn_items(thread_id, type, status);
         INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('other-thread', 'pending'), ('thread-1', 'resolved');
       `);
@@ -174,7 +174,7 @@ const fixture = (state: typeof Fixture.Type, pendingCount: number, items = 0) =>
       );
 
       db.prepare(`WITH RECURSIVE seq(n) AS (SELECT 1 WHERE ? > 0 UNION ALL SELECT n+1 FROM seq WHERE n < ?)
-        INSERT INTO orchestration_v2_projection_turn_items SELECT 'thread-1', 'assistant_message', 'completed', '{}' FROM seq`).run(
+        INSERT INTO orchestration_v2_projection_turn_items SELECT 'thread-1', 'assistant_message', 'completed', '{}', NULL FROM seq`).run(
         items,
         items
       );

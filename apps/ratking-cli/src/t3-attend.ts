@@ -78,13 +78,17 @@ export const threadRefs = (received: Received) =>
     ].filter((id) => id !== undefined)
   );
 
+export const fromOperator = (received: Received) =>
+  received.verified && isOperator(received);
+
 export const prioritySender = (
   received: Received,
   senders: readonly string[]
 ) =>
-  received.verified &&
-  (isOperator(received) ||
-    (direct(received) && senders.includes(received.sender ?? received.from)));
+  fromOperator(received) ||
+  (received.verified &&
+    direct(received) &&
+    senders.includes(received.sender ?? received.from));
 
 export const urgent = (
   received: Received,
