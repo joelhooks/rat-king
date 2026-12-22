@@ -357,7 +357,12 @@ const retireStrandedMail = (
     (key.startsWith("mail.stranded/") &&
       (quiet.has(key.slice("mail.stranded/".length)) ||
         journal.alarms[key]?.context.severity === "critical" ||
-        strandedObservationExpired(journal.alarms[key], facts, now)));
+        strandedObservationExpired(
+          key.slice("mail.stranded/".length),
+          journal.alarms[key],
+          facts,
+          now
+        )));
 
   return {
     ...journal,

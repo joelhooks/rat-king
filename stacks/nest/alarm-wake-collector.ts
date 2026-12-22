@@ -11,7 +11,8 @@ const observeWakes = Effect.fn("Alarm.observeWakes")(function* observeWakes(
   config: StageConfigValue,
   readers: readonly (typeof WakeTarget.Type)[] | undefined,
   previous: readonly (typeof WakeTarget.Type)[],
-  finished: (typeof WakeSighting.Type)[]
+  finished: (typeof WakeSighting.Type)[],
+  progress: { total: number }
 ) {
   const configured = config.alarm?.wakeTargets ?? [];
 
@@ -29,6 +30,8 @@ const observeWakes = Effect.fn("Alarm.observeWakes")(function* observeWakes(
   if (unique.length === 0) {
     return [];
   }
+
+  progress.total = unique.length;
 
   const prepared = yield* prepareAlarmMail(
     config,
@@ -96,38 +99,51 @@ const observeWakes = Effect.fn("Alarm.observeWakes")(function* observeWakes(
   return finished;
 }, Effect.scoped);
 
-export const collectWakeHealth = Effect.fn("Alarm.collectWakeHealth")(
-  function* collectWakeHealth(
+export interface MailCheck {
+  readonly cut?: { readonly answered: number; readonly total: number };
+  readonly wakes: readonly (typeof WakeSighting.Type)[] | null;
+}
+
+export const checkWakeHealth = Effect.fn("Alarm.checkWakeHealth")(
+  function* checkWakeHealth(
     config: StageConfigValue,
     readers?: readonly (typeof WakeTarget.Type)[],
     previous: readonly (typeof WakeTarget.Type)[] = []
   ) {
     const finished: (typeof WakeSighting.Type)[] = [];
+    const progress = { total: 0 };
 
     const complete = yield* observeWakes(
       config,
       readers,
       previous,
-      finished
+      finished,
+      progress
     ).pipe(Effect.timeoutOption("15 seconds"));
 
     if (Option.isSome(complete)) {
-      return complete.value;
+      return { wakes: complete.value } satisfies MailCheck;
     }
 
     const answered = finished.filter((item) => item.health !== null);
 
+    const cut = { answered: answered.length, total: progress.total };
+
     yield* Console.error(
-      JSON.stringify({
-        alarm: "mail-health-partial",
-        answered: answered.length,
-      })
+      JSON.stringify({ alarm: "mail-health-partial", ...cut })
     );
 
-    return answered.length === 0 ? null : answered;
+    return {
+      cut,
+      wakes: answered.length === 0 ? null : answered,
+    } satisfies MailCheck;
   },
-  Effect.orElseSucceed(() => null)
+  Effect.orElseSucceed((): MailCheck => ({ wakes: null }))
 );
+
+export const collectWakeHealth = (
+  ...args: Parameters<typeof checkWakeHealth>
+) => checkWakeHealth(...args).pipe(Effect.map(({ wakes }) => wakes));
 
 export const collectDeskWakeHealth = Effect.fn("Alarm.collectDeskWakeHealth")(
   function* collectDeskWakeHealth(

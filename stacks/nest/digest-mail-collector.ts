@@ -1,4 +1,4 @@
-import { Clock, Effect } from "effect";
+import { Clock, Effect, Option } from "effect";
 import { FetchHttpClient } from "effect/http";
 
 import { secretStoreLayer } from "../../apps/mailbox/cli/secrets.ts";
@@ -10,7 +10,8 @@ import {
   abandonedMailLines,
   strandedMailLines,
 } from "./alarm-stranded.ts";
-import { collectWakeHealth } from "./alarm-wake-collector.ts";
+import { checkWakeHealth } from "./alarm-wake-collector.ts";
+import type { MailCheck } from "./alarm-wake-collector.ts";
 import type { WakeSighting } from "./alarm-wakes.ts";
 import type { StageConfigValue } from "./stage-config.ts";
 
@@ -38,16 +39,29 @@ export const digestRetirementObservations = Effect.fn(
       }));
 });
 
+export const digestMailLines = (
+  seen: readonly (typeof WakeSighting.Type)[],
+  cut: MailCheck["cut"],
+  readersKnown: boolean,
+  now: number
+) => [
+  ...(cut === undefined
+    ? []
+    : [
+        `mail check cut short: read ${cut.answered} of ${cut.total} mailboxes, so waiting mail may be missing here`,
+      ]),
+  ...strandedMailLines(seen, now),
+  ...busyMailLines(seen, now),
+  ...(readersKnown ? abandonedMailLines(seen, now) : []),
+];
+
 export const collectDigestWaitingMail = Effect.fn(
   "Nest.collectDigestWaitingMail"
 )(
   function* collectDigestWaitingMail(config: StageConfigValue) {
     const readers = yield* Effect.forEach(
       config.alarm?.readerHeartbeats ?? [],
-      (source) =>
-        collectReaderHeartbeats(source).pipe(
-          Effect.orElseSucceed(() => ({ targets: [] }))
-        ),
+      (source) => collectReaderHeartbeats(source).pipe(Effect.option),
       { concurrency: "unbounded" }
     );
 
@@ -55,9 +69,11 @@ export const collectDigestWaitingMail = Effect.fn(
       config.runtime.RAT_KING_STATE_DIR
     ).pipe(Effect.orElseSucceed(() => null));
 
-    const wakes = yield* collectWakeHealth(
+    const { cut, wakes } = yield* checkWakeHealth(
       config,
-      readers.flatMap((reader) => reader.targets),
+      readers.flatMap((reader) =>
+        Option.isSome(reader) ? reader.value.targets : []
+      ),
       previous?.sources.wakeTargets
     );
 
@@ -71,11 +87,12 @@ export const collectDigestWaitingMail = Effect.fn(
 
     const now = yield* Clock.currentTimeMillis;
 
-    return [
-      ...strandedMailLines(observations, now),
-      ...busyMailLines(observations, now),
-      ...abandonedMailLines(observations, now),
-    ];
+    return digestMailLines(
+      observations,
+      cut,
+      readers.length > 0 && readers.every(Option.isSome),
+      now
+    );
   },
   (effect) =>
     effect.pipe(Effect.provide([FetchHttpClient.layer, secretStoreLayer({})]))
