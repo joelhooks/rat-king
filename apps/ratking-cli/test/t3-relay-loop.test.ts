@@ -25,6 +25,7 @@ import {
   Logger,
   Option,
   Path,
+  Random,
   Result,
   Schema,
   Sink,
@@ -76,7 +77,7 @@ const mail = (
     readonly thread?: string;
     readonly probe?: boolean;
     readonly cc?: boolean;
-    readonly bulk?: number;
+    readonly bulk?: string;
   }
 ): Peeked => {
   const item: Peeked = {
@@ -85,7 +86,7 @@ const mail = (
       body:
         refs.probe === true
           ? `${T3_PROBE_MARKER}mail-${id}`
-          : `body-${id}${"x".repeat(refs.bulk ?? 0)}`,
+          : `body-${id}${refs.bulk ?? ""}`,
       cc: refs.cc ?? false,
       copy: refs.cc ?? false,
       did: `did:example:${from}`,
@@ -113,6 +114,8 @@ const mail = (
   return item;
 };
 
+const T3_TEXT_LIMIT = 120_000;
+
 const modelStore = Effect.acquireRelease(
   Effect.sync(() => new DatabaseSync(":memory:")),
   (db) =>
@@ -126,7 +129,7 @@ interface Model {
   readonly notices: string[];
   readonly routed: { desk: string; summary: string }[];
   readonly headers: string[];
-  readonly sizes: number[];
+  readonly texts: string[];
   readonly sent: number[][];
   attempts: number;
 }
@@ -168,7 +171,7 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
     notices: [],
     routed: [],
     sent: [],
-    sizes: [],
+    texts: [],
   };
 
   const state: State = {
@@ -318,6 +321,12 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
             });
           }
 
+          if (text.length > T3_TEXT_LIMIT) {
+            return yield* new RelayFault({
+              reason: "T3 acceptance is unknown",
+            });
+          }
+
           if (state.status === "answered") {
             return {
               delivery: "answered" as const,
@@ -332,7 +341,7 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
 
           sentAt.push(now);
           actual.sent.push(ids);
-          actual.sizes.push(Buffer.byteLength(text));
+          actual.texts.push(text);
           actual.headers.push(text.split("\n").slice(0, 2).join("\n"));
 
           return {
@@ -1372,7 +1381,9 @@ it.effect.prop(
     Arbitrary.schema(
       Schema.Int.check(Schema.isBetween({ maximum: 40, minimum: 1 }))
     ),
-    Arbitrary.schema(Schema.Literals([0, 9000])),
+    Arbitrary.schema(
+      Schema.Literals(["", "x".repeat(9000), "\u6F22".repeat(9000)])
+    ),
   ],
   ([size, bulk]) =>
     Effect.gen(function* rideAlong() {
@@ -1409,11 +1420,17 @@ it.effect.prop(
       expect(first).toEqual([100, ...ordinary.slice(0, carried)]);
       expect(actual.acked).toEqual(first);
       expect(first.length).toBeLessThanOrEqual(32);
-      expect(actual.sizes[0]).toBeLessThan(129 * 1024);
+      const [sent = ""] = actual.texts;
+      expect(sent.length).toBeLessThanOrEqual(110_000);
+      expect(Buffer.byteLength(sent)).toBeLessThan(129 * 1024);
 
       if (carried < size) {
+        const next = `${sent}${bulk}`;
+
         expect(
-          first.length === 32 || (actual.sizes[0] ?? 0) + bulk > 128 * 1024
+          first.length === 32 ||
+            next.length > 109_000 ||
+            Buffer.byteLength(next) > 127 * 1024
         ).toBe(true);
       }
 
@@ -1480,25 +1497,61 @@ const none: readonly { readonly kind: string; readonly awaited?: boolean }[] =
 
 const Held = Schema.Literals([
   "a resumed thread after a Stop",
+  "a retried run whose Stop T3 cancelled",
   "a run in progress",
   "a run stopped after it finished",
   "a stopped run",
+  "a stopped run with a queued run",
   "a stopped run with its queued run cancelled",
   "an approval",
   "an awaited command",
+  "an awaited monitor",
+  "an awaited monitor and command",
+  "an awaited monitor and provider task",
+  "an awaited monitor during an approval",
+  "an awaited monitor on a stopped thread",
+  "an awaited monitor that needs a person",
+  "another thread's Stop",
   "delegated tasks and a dev server",
   "delegated tasks and an awaited command",
+  "delegated tasks and an awaited monitor",
   "nothing but the quiet window",
 ]);
 
 const released = new Set<typeof Held.Type>([
   "a resumed thread after a Stop",
+  "a retried run whose Stop T3 cancelled",
+  "an awaited monitor",
+  "another thread's Stop",
   "delegated tasks and a dev server",
+  "delegated tasks and an awaited monitor",
   "nothing but the quiet window",
 ]);
 
+const stoppedWork = new Set<typeof Held.Type>([
+  "a run stopped after it finished",
+  "a stopped run",
+  "a stopped run with a queued run",
+  "a stopped run with its queued run cancelled",
+  "an awaited monitor on a stopped thread",
+]);
+
+const awaitedMonitor = [{ awaited: true, kind: "monitor" }] as const;
+
 const heldTasks = new Map<typeof Held.Type, typeof none>([
   ["an awaited command", background["awaited command"]],
+  ["an awaited monitor", awaitedMonitor],
+  [
+    "an awaited monitor and command",
+    [...awaitedMonitor, ...background["awaited command"]],
+  ],
+  [
+    "an awaited monitor and provider task",
+    [...awaitedMonitor, ...background["provider task"]],
+  ],
+  ["an awaited monitor during an approval", awaitedMonitor],
+  ["an awaited monitor on a stopped thread", awaitedMonitor],
+  ["an awaited monitor that needs a person", awaitedMonitor],
   [
     "delegated tasks and a dev server",
     background["delegated task plus dev server"],
@@ -1507,7 +1560,21 @@ const heldTasks = new Map<typeof Held.Type, typeof none>([
     "delegated tasks and an awaited command",
     background["delegated task plus awaited command"],
   ],
+  [
+    "delegated tasks and an awaited monitor",
+    background["delegated task plus awaited monitor"],
+  ],
 ]);
+
+const stopRun = (
+  db: DatabaseSync,
+  target: { readonly run: string; readonly thread: string },
+  status = "completed"
+) => {
+  db.prepare(
+    "INSERT INTO orchestration_v2_projection_turn_items VALUES (?, 'run_interrupt_request', ?, '{}', ?)"
+  ).run(target.thread, status, target.run);
+};
 
 const heldFixture = (work: typeof Held.Type) =>
   sendFixture((db) => {
@@ -1515,13 +1582,17 @@ const heldFixture = (work: typeof Held.Type) =>
       "UPDATE orchestration_v2_projection_runs SET completed_at = '1969-12-31T23:59:00.000Z'"
     );
 
-    const tasks = heldTasks.get(work) ?? none;
+    const tasks = (heldTasks.get(work) ?? none).map((task) =>
+      work === "an awaited monitor that needs a person"
+        ? { ...task, needsUserAction: true }
+        : task
+    );
 
     db.prepare(
       "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?)"
     ).run(thread, JSON.stringify({ pendingBackgroundTasks: tasks }));
 
-    if (work === "an approval") {
+    if (work.endsWith("an approval")) {
       db.prepare(
         "INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, 'pending', 'command')"
       ).run(thread);
@@ -1533,10 +1604,19 @@ const heldFixture = (work: typeof Held.Type) =>
       );
     }
 
-    if (work.includes("Stop") || work.includes("stopped")) {
-      db.prepare(
-        "INSERT INTO orchestration_v2_projection_turn_items VALUES (?, 'run_interrupt_request', 'completed', '{}', 'settled')"
-      ).run(thread);
+    if (stoppedWork.has(work) || work === "a resumed thread after a Stop") {
+      stopRun(db, { run: "settled", thread });
+    }
+
+    if (work === "a retried run whose Stop T3 cancelled") {
+      stopRun(db, { run: "settled", thread }, "cancelled");
+    }
+
+    if (work === "another thread's Stop") {
+      db.exec(
+        `INSERT INTO orchestration_v2_projection_runs VALUES ('other', 'other-run', 1, 'interrupted', '${date}', '{}')`
+      );
+      stopRun(db, { run: "other-run", thread: "other" });
     }
 
     if (work.startsWith("a stopped run")) {
@@ -1548,6 +1628,10 @@ const heldFixture = (work: typeof Held.Type) =>
     const later = db.prepare(
       `INSERT INTO orchestration_v2_projection_runs VALUES (?, 'later', 2, ?, '1969-12-31T23:59:30.000Z', '{"startedAt":"1969-12-31T23:59:10.000Z"}')`
     );
+
+    if (work === "a stopped run with a queued run") {
+      later.run(thread, "queued");
+    }
 
     if (work === "a stopped run with its queued run cancelled") {
       later.run(thread, "cancelled");
@@ -1602,6 +1686,240 @@ it.effect.each(Held.literals)(
       expect(actual.acked).toEqual(released.has(work) ? [1] : []);
       yield* TestClock.adjust("6 hours");
       expect(actual.attempts).toBe(released.has(work) ? 1 : 0);
+
+      const stranded = actual.notices.filter((notice) =>
+        notice.includes("stranded")
+      );
+
+      expect(stranded).toHaveLength(released.has(work) ? 0 : 1);
+
+      if (stoppedWork.has(work)) {
+        expect(stranded[0]).toContain("thread stopped in T3");
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+const acceptSends =
+  (
+    sends: string[],
+    tasks: typeof none,
+    onShow: Effect.Effect<void> = Effect.void
+  ) =>
+  (command: ChildProcess.Command) =>
+    Effect.gen(function* acceptSend() {
+      if (!ChildProcess.isStandardCommand(command)) {
+        return yield* Effect.die("Unexpected T3 command");
+      }
+
+      if (command.args[1] === "show") {
+        yield* onShow;
+
+        return waitingShow(tasks);
+      }
+
+      sends.push("send");
+
+      return fakeExit(
+        0,
+        JSON.stringify({ delivery: "started", runId: "new", threadId: thread })
+      );
+    });
+
+it.effect.each([
+  "delegated tasks and a dev server",
+  "an awaited monitor",
+] as const)(
+  "a Stop during thread show halts ordinary mail behind %s without delaying the next priority turn",
+  (work) =>
+    Effect.gen(function* lateStop() {
+      const base = yield* heldFixture(work);
+      const adapter = t3("fake-t3", base);
+      const { actual, add, loop, receipts, state } = yield* modelRig();
+      state.check = adapter.check;
+      state.send = adapter.send;
+      state.wake = "on";
+      state.urgentSenders = ["vip"];
+      const sends: string[] = [];
+      let stopped = false;
+
+      const fake = ChildProcessSpawner.make(
+        acceptSends(
+          sends,
+          heldTasks.get(work) ?? none,
+          Effect.gen(function* stopAsHoldExpires() {
+            const now = yield* Clock.currentTimeMillis;
+
+            if (stopped || now < 15_000 + 30 * 60_000) {
+              return;
+            }
+
+            stopped = true;
+            const db = new DatabaseSync(`${base}/userdata/statev2.sqlite`);
+
+            try {
+              stopRun(db, { run: "settled", thread });
+            } finally {
+              db.close();
+            }
+          })
+        )
+      );
+
+      yield* Effect.forkScoped(
+        loop.pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, fake)
+        )
+      );
+      yield* tick;
+      yield* add(1);
+      yield* TestClock.adjust("29 minutes");
+      expect(stopped).toBe(false);
+      yield* TestClock.adjust("2 minutes");
+      expect(stopped).toBe(true);
+      expect(sends).toEqual([]);
+      expect(yield* receipts.uncertain(record.name)).toBeNull();
+      const now = yield* Clock.currentTimeMillis;
+      expect(yield* receipts.state(record.name, now)).toEqual({
+        deadline: 0,
+        recent: 0,
+        uncertain: false,
+      });
+      yield* add(2, "vip");
+      yield* tick;
+      expect(sends).toEqual(["send"]);
+      expect(actual.acked).toEqual([2, 1]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([true, false])(
+  "an ask reply behind an awaited monitor waits, then leaves with ordinary mail past its maximum hold unless the thread is stopped: %s",
+  (stopped) =>
+    Effect.gen(function* replyBehindMonitor() {
+      const base = yield* heldFixture(
+        stopped
+          ? "an awaited monitor on a stopped thread"
+          : "an awaited monitor"
+      );
+
+      const adapter = t3("fake-t3", base);
+
+      const { actual, add, loop, state } = yield* modelRig(record, (id) =>
+        Effect.succeed(id === "our-ask")
+      );
+
+      state.check = adapter.check;
+      state.send = adapter.send;
+      state.wake = "on";
+      const sends: string[] = [];
+
+      yield* Effect.forkScoped(
+        loop.pipe(
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            ChildProcessSpawner.make(acceptSends(sends, awaitedMonitor))
+          )
+        )
+      );
+      yield* tick;
+      yield* add(1);
+      yield* add(2, "peer", "verified", { replyTo: "our-ask" });
+      yield* TestClock.adjust("29 minutes");
+      expect(sends).toEqual([]);
+      yield* TestClock.adjust("2 minutes");
+      expect(actual.acked).toEqual(stopped ? [] : [2, 1]);
+      expect(actual.attempts).toBe(stopped ? 0 : 1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each(["", "x"])(
+  "large mail never makes a batch T3 refuses: priority goes first and a single oversized message is cut with a way to read it (offset '%s')",
+  (offset) =>
+    Effect.gen(function* largeMail() {
+      const { actual, add, loop, receipts, state } = yield* modelRig();
+      state.ready = true;
+      state.wake = "on";
+      state.quietSince = 0;
+      state.urgentSenders = ["vip"];
+      yield* Effect.forkScoped(loop.pipe(Random.withSeed("large mail")));
+      yield* tick;
+      yield* add(1, "sender", "verified", { bulk: "x".repeat(62_000) });
+      yield* add(2, "sender", "verified", { bulk: "x".repeat(62_000) });
+      yield* add(3, "sender", "verified", {
+        bulk: `${offset}${"\u{1F400}".repeat(65_000)}`,
+      });
+      yield* add(4, "vip");
+      yield* tick;
+      expect(actual.sent).toEqual([[4, 1]]);
+
+      for (const id of [5, 6]) {
+        yield* TestClock.adjust("2 minutes");
+        state.settle = `settled-${id}`;
+        yield* add(id, "vip");
+        yield* tick;
+      }
+
+      expect(actual.sent).toEqual([[4, 1], [5, 2], [6]]);
+      state.settle = "quiet";
+      state.quietSince = -86_400_000;
+      yield* TestClock.adjust("61 minutes");
+      expect(actual.sent.at(-1)).toEqual([3]);
+      expect(actual.texts.at(-1)).toContain("ratking read mail-3");
+      expect(actual.texts.at(-1)).not.toMatch(/\p{Surrogate}/u);
+      expect(yield* receipts.uncertain(record.name)).toBeNull();
+      expect(actual.acked).toEqual([4, 1, 5, 2, 6, 3]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect("stranded mail is reported even while every pass fails", () =>
+  Effect.gen(function* failingPass() {
+    const { actual, add, loop, state } = yield* modelRig();
+    state.ready = true;
+    state.wake = "on";
+    state.status = "fault";
+    yield* Effect.forkScoped(loop);
+    yield* tick;
+    yield* add(1);
+    yield* TestClock.adjust("2 hours");
+    expect(actual.attempts).toBe(0);
+    expect(
+      actual.notices.filter((notice) => notice.includes("stranded"))
+    ).toHaveLength(1);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "a backlog delivered in parts across a restart stays one stranded episode",
+  () =>
+    Effect.gen(function* partialBacklog() {
+      const { actual, add, loop, state } = yield* modelRig();
+      state.ready = true;
+      state.wake = "on";
+      state.status = "running";
+
+      const alarms = () =>
+        actual.notices.filter((notice) => notice.includes("stranded"));
+
+      const ids = Array.from({ length: 40 }, (_, index) => index + 1);
+      const reader = yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* Effect.forEach(ids, (id) => add(id), { discard: true });
+      yield* TestClock.adjust("46 minutes");
+      expect(alarms()).toHaveLength(1);
+      state.status = "idle";
+      yield* tick;
+      expect(actual.sent).toEqual([ids.slice(0, 32)]);
+      state.status = "running";
+      state.settle = "second";
+      yield* tick;
+      yield* Fiber.interrupt(reader);
+      yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* Effect.forEach(ids.slice(32), (id) => add(id), { discard: true });
+      yield* TestClock.adjust("1 hour");
+      expect(alarms()).toHaveLength(1);
+      state.status = "idle";
+      yield* tick;
+      expect(actual.acked).toEqual(ids);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
