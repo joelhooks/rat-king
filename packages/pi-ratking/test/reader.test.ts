@@ -10,6 +10,7 @@ import {
   Duration,
   Effect,
   FileSystem,
+  Layer,
   Option,
   Path,
   Predicate,
@@ -22,6 +23,10 @@ import { expect } from "vitest";
 import { sealed } from "../../envelope/test/helpers.ts";
 import { document, identity } from "../../mailbox-client/test/identity.ts";
 import { statusText } from "../src/tool.ts";
+import {
+  fakeMailbox as acceptingMailbox,
+  quietSocket,
+} from "./fake-mailbox.ts";
 import { harness } from "./harness.ts";
 
 const facts = {
@@ -217,6 +222,72 @@ it.live(
       });
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   60_000
+);
+
+const Fence = Schema.Struct({
+  generation: Schema.Int,
+  leaseId: Schema.String,
+});
+
+it.live.prop(
+  "a free mailbox lease goes live at once whatever session the local lease file names, and only our own session's file is offered as resume",
+  [
+    Schema.Boolean,
+    Schema.Int.check(Schema.isBetween({ maximum: 99, minimum: 1 })),
+  ],
+  ([own, generation]) =>
+    Effect.gen(function* staleLeaseProof() {
+      const fs = yield* FileSystem.FileSystem;
+      const state = yield* fs.makeTempDirectoryScoped();
+      const mailbox = acceptingMailbox("accept");
+      const offered: Option.Option<typeof Fence.Type>[] = [];
+
+      const http = HttpClient.make((request) => {
+        if (
+          request.url.endsWith(".acquireLease") &&
+          Predicate.isTagged(request.body, "Uint8Array")
+        ) {
+          offered.push(
+            Schema.decodeUnknownOption(Schema.fromJsonString(Fence))(
+              new TextDecoder().decode(request.body.body)
+            )
+          );
+        }
+
+        return mailbox.http.execute(request);
+      });
+
+      const saved = { generation, leaseId: "3mxjs56afmy5b" };
+
+      yield* fs.makeDirectory(`${state}/leases`);
+      yield* fs.writeFileString(
+        `${state}/leases/tester.json`,
+        JSON.stringify({
+          ...saved,
+          did: "did:web:tester.agents.example.invalid",
+          session: own ? facts.session : "quit-session",
+        })
+      );
+
+      yield* Effect.gen(function* proof() {
+        const ratking = yield* RatKing;
+
+        yield* ratking.run(facts, () => Effect.void);
+        yield* eventually(
+          ratking.status.pipe(
+            Effect.filterOrFail(({ reader }) => ReaderState.$is("Live")(reader))
+          )
+        );
+      }).pipe(
+        Effect.provide(
+          harness(state, http).pipe(Layer.provideMerge(quietSocket))
+        ),
+        Effect.scoped
+      );
+
+      expect(offered).toEqual([own ? Option.some(saved) : Option.none()]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 6 }, timeout: 60_000 }
 );
 
 const touchedMailbox = (calls: readonly string[]) =>

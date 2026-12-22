@@ -840,6 +840,8 @@ export const piHost = (pi: ExtensionAPI): PiHost => {
         history = () => ctx.sessionManager.getEntries();
         shown = shownCursor();
         const entries = ctx.sessionManager.getEntries();
+        const names = parseNameEntries(entries);
+        const session = ctx.sessionManager.getSessionId();
 
         const Counter = Schema.Struct({ n: Schema.Int });
 
@@ -861,9 +863,13 @@ export const piHost = (pi: ExtensionAPI): PiHost => {
           interactive: interactiveSession(ctx),
           isIdle: () => ctx.isIdle(),
           mode: ctx.mode,
-          names: parseNameEntries(entries),
+          names,
           parentSession: await Effect.runPromise(
-            parentSessionId(ctx.sessionManager.getHeader()?.parentSession).pipe(
+            parentSessionId(
+              ctx.sessionManager.getHeader()?.parentSession,
+              session,
+              names
+            ).pipe(
               Effect.provide(NodeServices.layer),
               Effect.map(Option.getOrUndefined)
             )
@@ -877,7 +883,7 @@ export const piHost = (pi: ExtensionAPI): PiHost => {
           rememberTurn: (n) => {
             pi.appendEntry("ratking.turn", { n });
           },
-          session: ctx.sessionManager.getSessionId(),
+          session,
           sessionName: () => pi.getSessionName(),
           shownTurns: shownTurnKeys(ctx.sessionManager.getEntries()),
           status: (text) => {
