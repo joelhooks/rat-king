@@ -95,6 +95,16 @@ const SendResult = Schema.fromJsonString(
 
 export type AcceptedWake = typeof Accepted.Type;
 
+const Saved = Schema.Struct({
+  delivery: Schema.Literal("stored"),
+  messageId: Schema.NonEmptyString,
+  threadId: Schema.NonEmptyString,
+});
+
+const SaveResult = Schema.fromJsonString(Saved);
+
+export type SavedMail = typeof Saved.Type;
+
 const idle = new Set([
   "idle",
   "completed",
@@ -202,6 +212,10 @@ export const stoppedInT3 = "thread stopped in T3";
 const ordinaryOnly = (gate: Gate | undefined): gate is Gate =>
   gate !== undefined && gate.urgent !== true && !gate.prioritySender;
 
+const turnUnsettled = "thread active or not settled";
+
+const insideQuietWindow = "quiet window or projection mismatch";
+
 const refusal = (
   thread: Pick<
     typeof ThreadView.Type,
@@ -213,13 +227,15 @@ const refusal = (
   }
 
   if (thread.activeRunId !== null || !idle.has(thread.status)) {
-    return thread.status === "waiting"
-      ? "unknown wait"
-      : "thread active or not settled";
+    return thread.status === "waiting" ? "unknown wait" : turnUnsettled;
   }
 
-  return "quiet window or projection mismatch";
+  return insideQuietWindow;
 };
+
+const endsAtMaxHold = (reason: string, gate: Gate) =>
+  ordinaryOnly(gate) &&
+  (reason === turnUnsettled || reason === insideQuietWindow);
 
 export const wakeCheck = ({
   thread,
@@ -312,6 +328,20 @@ const serverNotRunning = (sent: CommandResult, base: string) => {
   );
 };
 
+const sameThread = <A extends { readonly threadId: string }>(
+  receipt: A,
+  threadId: string
+) =>
+  receipt.threadId === threadId
+    ? Effect.succeed(receipt)
+    : Effect.fail(
+        new RelayFault({
+          reason: "T3 acceptance is for a different thread",
+        })
+      );
+
+const supportTtl = 600_000;
+
 export const t3 = (binary: string, base: string) => {
   const file = projectionFile(base);
 
@@ -400,6 +430,93 @@ export const t3 = (binary: string, base: string) => {
       }
     });
 
+  const savedMessage = (thread: string, marker: string) =>
+    local("Could not look for mail saved in T3", () => {
+      const db = new DatabaseSync(file, { readOnly: true });
+
+      try {
+        const row = db
+          .prepare(`SELECT message_id AS messageId FROM orchestration_v2_projection_messages
+            WHERE thread_id = ? AND role = 'user' AND json_extract(payload_json, '$.delivery.wake') = 'next'
+              AND substr(json_extract(payload_json, '$.text'), 1, length(?)) = ? LIMIT 1`)
+          .get(thread, marker, marker);
+
+        return Schema.is(Schema.String)(row?.messageId) ? row.messageId : null;
+      } finally {
+        db.close();
+      }
+    });
+
+  const readBy = (thread: string, messageId: string) =>
+    local("Could not check whether a T3 turn read saved mail", () => {
+      const db = new DatabaseSync(file, { readOnly: true });
+
+      try {
+        const row = db
+          .prepare(`SELECT attempt.run_id AS runId
+            FROM orchestration_v2_projection_run_attempts attempt,
+              json_each(attempt.payload_json, '$.contextMessageIds') context
+            WHERE attempt.thread_id = ? AND json_valid(attempt.payload_json)
+              AND json_array_length(attempt.payload_json, '$.contextMessageIds') > 0
+              AND context.value = ? AND EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_provider_turns turn
+                WHERE turn.thread_id = attempt.thread_id AND turn.run_attempt_id = attempt.attempt_id
+                  AND turn.status <> 'pending' AND turn.started_at IS NOT NULL
+                  AND json_extract(turn.payload_json, '$.nativeTurnRef') IS NOT NULL
+                  AND json_extract(turn.payload_json, '$.promptDropped') IS NOT 1
+              ) LIMIT 1`)
+          .get(thread, messageId);
+
+        return Schema.is(Schema.String)(row?.runId) ? row.runId : null;
+      } finally {
+        db.close();
+      }
+    });
+
+  let support: { readonly at: number; readonly saves: boolean } | undefined;
+
+  const readSupport = Effect.fn("T3Relay.readSupport")(function* readSupport() {
+    const { code, stdout } = yield* runCommand(
+      [binary, "thread", "send", "--help"],
+      undefined,
+      { timeoutMs: 15_000 }
+    );
+
+    const found =
+      code === 0 && /--wake\b[^\n]*\(choices:[^)\n]*\bnext\b/u.test(stdout);
+
+    support = { at: yield* Clock.currentTimeMillis, saves: found };
+
+    return found;
+  });
+
+  const saves = Effect.gen(function* saves() {
+    const now = yield* Clock.currentTimeMillis;
+
+    return support !== undefined && now - support.at < supportTtl
+      ? support.saves
+      : yield* readSupport();
+  });
+
+  const savable = Effect.fn("T3Relay.savable")(function* savable(
+    threadId: string
+  ) {
+    const row = yield* readProbeProjection(file, threadId).pipe(
+      Effect.orElseSucceed(() => null)
+    );
+
+    return (
+      row !== undefined &&
+      row !== null &&
+      row.archived_at === null &&
+      row.deleted_at === null &&
+      row.pendingRequestCount === 0 &&
+      !(yield* stoppedWithoutNewerRun(threadId).pipe(
+        Effect.orElseSucceed(() => true)
+      ))
+    );
+  });
+
   const show = Effect.fn("T3Relay.show")(function* show(
     threadId: string,
     timeoutMs: number
@@ -443,6 +560,11 @@ export const t3 = (binary: string, base: string) => {
       current.pendingRequestCount !== 0 ||
       !idle.has(current.status) ||
       current.activeRunId !== null);
+
+  const onlyRunning = (current: Snapshot) =>
+    current?.status === "running" &&
+    current.unknownRunStatus === 0 &&
+    current.pendingRequestCount === 0;
 
   const finishedBehindTasks = (
     current: Snapshot,
@@ -504,10 +626,11 @@ export const t3 = (binary: string, base: string) => {
 
       if (proof === undefined) {
         if (gate !== undefined) {
-          yield* gate.hold(
-            waiting?.label ?? refusal(settled),
-            waiting !== undefined && waiting.releases !== "never"
-          );
+          const reason = refusal(settled);
+
+          yield* waiting === undefined
+            ? gate.hold(reason, endsAtMaxHold(reason, gate))
+            : gate.hold(waiting.label, waiting.releases !== "never");
         }
 
         return null;
@@ -551,7 +674,10 @@ export const t3 = (binary: string, base: string) => {
 
     if (row?.unknownRunStatus === 1 || fallbackBlocked(current)) {
       if (gate !== undefined) {
-        yield* gate.hold("projection busy, pending or unknown");
+        yield* gate.hold(
+          "projection busy, pending or unknown",
+          ordinaryOnly(gate) && onlyRunning(current)
+        );
       }
 
       return null;
@@ -628,7 +754,9 @@ export const t3 = (binary: string, base: string) => {
       });
 
       if (proof === undefined && gate !== undefined) {
-        yield* gate.hold(refusal(row));
+        const reason = refusal(row);
+
+        yield* gate.hold(reason, endsAtMaxHold(reason, gate));
       }
 
       if (proof === undefined) {
@@ -645,35 +773,23 @@ export const t3 = (binary: string, base: string) => {
 
   let outage = false;
 
-  const send = Effect.fn("T3Relay.deliver")(function* send(
+  const post = Effect.fn("T3Relay.post")(function* post(
     threadId: string,
     text: string,
-    proof: WakeProof
+    flags: readonly string[] = []
   ) {
-    const latest = yield* readProbeProjection(file, threadId).pipe(
-      Effect.orElseSucceed(() => null)
-    );
-
-    if (
-      latest === undefined ||
-      latest === null ||
-      latest.archived_at !== null ||
-      latest.deleted_at !== null ||
-      latest.pendingRequestCount !== 0 ||
-      latest.activeRunId !== null ||
-      !idle.has(latest.status) ||
-      latest.status !== proof.status ||
-      (latest.run_id ?? `initial:${latest.created_at}`) !== proof.settledRun
-    ) {
-      return null;
-    }
-
-    if (yield* stoppedBeforeSend(threadId, proof)) {
-      return "stopped" as const;
-    }
-
     const sent = yield* runCommand(
-      [binary, "thread", "send", "--base-dir", base, "--json", threadId, "-"],
+      [
+        binary,
+        "thread",
+        "send",
+        "--base-dir",
+        base,
+        "--json",
+        ...flags,
+        threadId,
+        "-",
+      ],
       new TextEncoder().encode(text),
       { captureStderrTail: true }
     );
@@ -705,16 +821,77 @@ export const t3 = (binary: string, base: string) => {
       });
     }
 
-    const receipt = yield* Schema.decodeEffect(SendResult)(sent.stdout);
-
-    if (receipt.threadId !== threadId) {
-      return yield* new RelayFault({
-        reason: "T3 acceptance is for a different thread",
-      });
-    }
-
-    return receipt;
+    return { stdout: sent.stdout };
   });
 
-  return { acceptedRun, check, projection, runningSince, send };
+  const save = Effect.fn("T3Relay.save")(function* save(
+    threadId: string,
+    text: string
+  ) {
+    if (!((yield* savable(threadId)) && (yield* readSupport()))) {
+      return "blocked" as const;
+    }
+
+    const sent = yield* post(threadId, text, ["--wake", "next"]);
+
+    if (sent === null || sent === "unavailable") {
+      return sent;
+    }
+
+    return yield* sameThread(
+      yield* Schema.decodeEffect(SaveResult)(sent.stdout),
+      threadId
+    );
+  });
+
+  const send = Effect.fn("T3Relay.deliver")(function* send(
+    threadId: string,
+    text: string,
+    proof: WakeProof
+  ) {
+    const latest = yield* readProbeProjection(file, threadId).pipe(
+      Effect.orElseSucceed(() => null)
+    );
+
+    if (
+      latest === undefined ||
+      latest === null ||
+      latest.archived_at !== null ||
+      latest.deleted_at !== null ||
+      latest.pendingRequestCount !== 0 ||
+      latest.activeRunId !== null ||
+      !idle.has(latest.status) ||
+      latest.status !== proof.status ||
+      (latest.run_id ?? `initial:${latest.created_at}`) !== proof.settledRun
+    ) {
+      return null;
+    }
+
+    if (yield* stoppedBeforeSend(threadId, proof)) {
+      return "stopped" as const;
+    }
+
+    const sent = yield* post(threadId, text);
+
+    if (sent === null || sent === "unavailable") {
+      return sent;
+    }
+
+    return yield* sameThread(
+      yield* Schema.decodeEffect(SendResult)(sent.stdout),
+      threadId
+    );
+  });
+
+  return {
+    acceptedRun,
+    check,
+    projection,
+    readBy,
+    runningSince,
+    save,
+    savedMessage,
+    saves,
+    send,
+  };
 };

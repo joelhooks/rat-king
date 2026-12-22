@@ -183,7 +183,11 @@ const rig = Effect.fn("Test.attendRig")(function* makeRig(
           run_id: "settled",
           updated_at: date,
         }),
+      readBy: () => Effect.succeed(null),
       runningSince: () => Effect.succeed(null),
+      save: () => Effect.succeed("blocked"),
+      savedMessage: () => Effect.succeed(null),
+      saves: Effect.succeed(false),
       send: (_thread, text) =>
         Clock.currentTimeMillis.pipe(
           Effect.map((now) => {
