@@ -5,6 +5,7 @@ import type { HttpClient } from "effect/http";
 import * as Wake from "../../packages/lexicon/src/desk.wake.ts";
 import type { SendOutcome } from "../../packages/mailbox-client/src/index.ts";
 import { SendOutcomes } from "../../packages/mailbox-client/src/index.ts";
+import { readDirectoryEntries } from "../../packages/ratking-client/src/directory.ts";
 import type { Resolved } from "../../packages/ratking-client/src/directory.ts";
 import { encodePayload } from "../../packages/ratking-client/src/payload.ts";
 import type { AlarmKeyValue } from "./alarm-config.ts";
@@ -216,10 +217,22 @@ export const prepareAlarmDeliveries = Effect.fn("Alarm.prepareDeliveries")(
       prepared.targets.some((item) => item.name === name)
     );
 
-    if (resolved.length === 0 && !over) {
-      return yield* new FleetError({
-        reason: "Alarm recipient could not be resolved",
-      });
+    if (resolved.length === 0) {
+      const directory = config.alarm?.notify.directory;
+
+      if (!over || directory === undefined) {
+        return yield* new FleetError({
+          reason: "Alarm recipient could not be resolved",
+        });
+      }
+
+      const entries = yield* readDirectoryEntries(directory).pipe(
+        Effect.orElseSucceed(() => ({}))
+      );
+
+      if (Object.keys(entries).length === 0) {
+        return yield* new FleetError({ reason: "Alarm directory unavailable" });
+      }
     }
 
     const dropped = names.length - resolved.length;
