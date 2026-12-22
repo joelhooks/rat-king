@@ -413,7 +413,7 @@ const mailDispatchAllowed = (
   facts: typeof AlarmFacts.Type,
   now: number
 ) => {
-  if (!key.startsWith("mail.")) {
+  if (!key.startsWith("mail.owner/") && !key.startsWith("mail.stranded/")) {
     return true;
   }
 
