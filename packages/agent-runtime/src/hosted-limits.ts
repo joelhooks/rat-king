@@ -76,18 +76,16 @@ export const retryDelay = (failures: number) =>
 
 export const pauseAfter = 6;
 
-export const hostedLimits = (
-  sql: {
-    readonly exec: (
-      query: string,
-      ...values: (string | number)[]
-    ) => Iterable<
-      Record<string, string | number | bigint | null | ArrayBuffer | Uint8Array>
-    >;
-  },
-  config: NonNullable<ReturnType<typeof limitsFor>>,
-  now = clock
-) => {
+interface LimitSql {
+  readonly exec: (
+    query: string,
+    ...values: (string | number)[]
+  ) => Iterable<
+    Record<string, string | number | bigint | null | ArrayBuffer | Uint8Array>
+  >;
+}
+
+export const createLimitTables = (sql: LimitSql) => {
   sql.exec(
     "CREATE TABLE IF NOT EXISTS agent_usage (day INTEGER PRIMARY KEY, requests INTEGER NOT NULL)"
   );
@@ -104,6 +102,14 @@ export const hostedLimits = (
   sql.exec(
     "CREATE TABLE IF NOT EXISTS agent_episodes (id INTEGER PRIMARY KEY AUTOINCREMENT,root TEXT UNIQUE NOT NULL,clean INTEGER NOT NULL)"
   );
+};
+
+export const hostedLimits = (
+  sql: LimitSql,
+  config: NonNullable<ReturnType<typeof limitsFor>>,
+  now = clock
+) => {
+  createLimitTables(sql);
   const heldRoots = new Set<string>();
 
   const queue = (id: string, kind: typeof Kind.Type) => {

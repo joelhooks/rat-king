@@ -1,6 +1,6 @@
 /* oxlint-disable typescript/promise-function-async -- Model adapters return Effect runtime promises. */
 import { it } from "@effect/vitest";
-import { Arbitrary, Effect, Schema } from "effect";
+import { Arbitrary, Effect, flow, Option, Schema } from "effect";
 import { asyncModelRun } from "fast-check";
 import { expect } from "vitest";
 
@@ -10,6 +10,7 @@ import type {
   PeerLookupPermit,
   ReceiptDraft,
 } from "../src/peer-lookup-evidence.ts";
+import { omitted } from "../src/replica.ts";
 import type { Sql } from "../src/sqlite.ts";
 import { testStoreFor } from "./helpers.ts";
 
@@ -612,5 +613,77 @@ it.effect(
         yield* store.reserveLookup(unknown, issuerCommit, issuerCommit, 0)
       ).toBeNull();
       expect(txCount).toBe(before);
+    }).pipe(Effect.scoped)
+);
+
+it.effect.prop(
+  "a reservation made before a promotion changes nothing in the promoted issuer, even after the same window is armed and reserved again",
+  {
+    armed: Schema.Boolean,
+    kind: Schema.Literals(kinds),
+    later: Schema.Int.check(Schema.isBetween({ maximum: 9999, minimum: 1 })),
+    staged: Schema.Boolean,
+  },
+  ({ armed, kind, later, staged }) =>
+    Effect.gen(function* reservedBefore() {
+      const before = yield* testStoreFor(serviceDid);
+      const after = yield* testStoreFor(serviceDid);
+
+      const old = yield* IssuerStore.pipe(
+        Effect.provide(issuerStore(before.sql))
+      );
+
+      const promoted = yield* IssuerStore.pipe(
+        Effect.provide(issuerStore(after.sql))
+      );
+
+      const reserve = Effect.fn("Test.reserve")(function* reserve(
+        store: typeof IssuerStore.Service,
+        now: number
+      ) {
+        yield* store.transaction(({ peerLookup }) =>
+          peerLookup.arm(armDraft(initialId, now), now)
+        );
+
+        return yield* store
+          .reserveLookup(
+            claim(initialId, kind),
+            issuerCommit,
+            issuerCommit,
+            now
+          )
+          .pipe(
+            Effect.flatMap(flow(Option.fromNullishOr, Effect.fromOption)),
+            Effect.orDie
+          );
+      });
+
+      const permit = yield* reserve(old, 0);
+
+      if (armed) {
+        const next = yield* reserve(promoted, later);
+        expect(next.reservationId).toBe(permit.reservationId);
+
+        if (staged) {
+          yield* promoted.transaction(({ peerLookup }) =>
+            peerLookup.stage(next, draft(next), later)
+          );
+        }
+      }
+
+      const held = () =>
+        omitted.ISSUER.map((table) => [
+          ...after.sql.exec(`SELECT * FROM ${table}`),
+        ]);
+
+      const untouched = held();
+
+      yield* promoted.transaction(({ peerLookup }) => {
+        peerLookup.stage(permit, draft(permit), later);
+        peerLookup.confirm(permit, later);
+        peerLookup.seal(permit, later);
+      });
+
+      expect(held()).toEqual(untouched);
     }).pipe(Effect.scoped)
 );

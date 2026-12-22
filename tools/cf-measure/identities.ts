@@ -86,6 +86,25 @@ export const document = (identity: typeof Identity.Type) => ({
   ],
 });
 
+export const freshInputs = Effect.fn("Measure.freshInputs")(
+  function* freshInputs(count: number) {
+    const random = yield* SecureRandom.SecureRandom;
+    const run = yield* random.uuidV4();
+
+    const did = (name: string) =>
+      `did:web:cfpreview-${run}-${name}.test.invalid`;
+
+    return {
+      hosted: yield* makeIdentity(did("hosted")),
+      readers: yield* Effect.forEach(
+        Array.from({ length: count }),
+        (_, index) => makeIdentity(did(`reader-${index}`))
+      ),
+      service: yield* makeIdentity(did("service")),
+    };
+  }
+);
+
 export const generate = Effect.fn("Measure.generate")(function* generate(
   directory: string,
   count: number
@@ -104,17 +123,7 @@ export const generate = Effect.fn("Measure.generate")(function* generate(
     path.basename(directory)
   );
 
-  const random = yield* SecureRandom.SecureRandom;
-  const run = yield* random.uuidV4();
-  const did = (name: string) => `did:web:cfpreview-${run}-${name}.test.invalid`;
-
-  const inputs = {
-    hosted: yield* makeIdentity(did("hosted")),
-    readers: yield* Effect.forEach(Array.from({ length: count }), (_, index) =>
-      makeIdentity(did(`reader-${index}`))
-    ),
-    service: yield* makeIdentity(did("service")),
-  };
+  const inputs = yield* freshInputs(count);
 
   yield* fs.makeDirectory(target, { mode: 0o700 });
 

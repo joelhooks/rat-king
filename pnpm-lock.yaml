@@ -235,6 +235,12 @@ importers:
       '@rat-king/alchemy-nest':
         specifier: workspace:*
         version: link:packages/alchemy-nest
+      '@rat-king/lexicon':
+        specifier: workspace:*
+        version: link:packages/lexicon
+      '@rat-king/mailbox':
+        specifier: workspace:*
+        version: link:apps/mailbox
       '@types/node':
         specifier: 24.19.2
         version: 24.19.2

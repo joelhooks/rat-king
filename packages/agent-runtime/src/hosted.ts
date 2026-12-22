@@ -27,6 +27,7 @@ import {
 import type { Scope } from "effect";
 
 import {
+  createLimitTables,
   hostedLimits,
   limitsFor,
   pauseAfter,
@@ -373,13 +374,24 @@ export const makeHostedAgent = <Env extends HostedBindings>(
     private drainInProgress = false;
     private wakes = 0;
 
+    protected openStorage() {
+      const { sql } = this.ctx.storage;
+      sql.exec(
+        "CREATE TABLE IF NOT EXISTS agent_loop (request_id TEXT PRIMARY KEY, value TEXT NOT NULL)"
+      );
+      sql.exec(
+        "CREATE TABLE IF NOT EXISTS agent_loop_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+      );
+      createLimitTables(sql);
+
+      return openDurableObjectSqliteStorage(this.ctx.storage);
+    }
+
     private harness(limits: HostedLimits, incident: number) {
       const silenceMs = adapter.gatewaySilenceMs ?? 45_000;
       const timeoutMs = adapter.gatewayTimeoutMs ?? 300_000;
-      this.ctx.storage.sql.exec(
-        "CREATE TABLE IF NOT EXISTS agent_loop (request_id TEXT PRIMARY KEY, value TEXT NOT NULL)"
-      );
-      const { env, ctx } = this;
+      const { env } = this;
+      const connect = this.openStorage.bind(this);
 
       return Layer.unwrap(
         Effect.gen(function* hostedHarness() {
@@ -389,7 +401,7 @@ export const makeHostedAgent = <Env extends HostedBindings>(
                 operation: "open",
                 reason: "Cannot open hosted storage",
               }),
-            try: () => openDurableObjectSqliteStorage(ctx.storage),
+            try: connect,
           });
 
           const access = yield* ModelAccess;

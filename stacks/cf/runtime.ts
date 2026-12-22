@@ -4,18 +4,19 @@ import { AlchemyContextLive } from "alchemy/AlchemyContext";
 import { provideFreshArtifactStore } from "alchemy/Artifacts";
 import { AuthProviders } from "alchemy/Auth/AuthProvider";
 import { AuthProvidersLive } from "alchemy/Auth/Registry";
-import { deploy } from "alchemy/Deploy";
+import { applyAndRender, deploy } from "alchemy/Deploy";
 import { destroy } from "alchemy/Destroy";
 import { evalStack } from "alchemy/EvalStack";
 import { layerNonInteractive } from "alchemy/Interaction";
 import * as Plan from "alchemy/Plan";
 import { localState } from "alchemy/State/LocalState";
-import { Config, Effect, Layer, Redacted } from "effect";
+import { Config, Effect, flow, Layer, Redacted, Schema } from "effect";
 import { FetchHttpClient } from "effect/http";
 
 import { refuse } from "../../packages/alchemy-nest/src/files.ts";
 import { workerName } from "./projection.ts";
-import { preview } from "./stack.ts";
+import { generation, reviewPlan, safePlan } from "./review.ts";
+import { mailboxStack } from "./stack.ts";
 import { teardownProbe } from "./teardown.ts";
 
 export type Action =
@@ -29,8 +30,60 @@ export type Action =
 export const offlineFetch: typeof fetch = () =>
   Promise.reject(new Error("OFFLINE_HTTP_REFUSED"));
 
-export const run = (action: Action, offline: boolean) =>
+const replicaResponse = (input: RequestInfo | URL, init?: RequestInit) => {
+  const url = new URL(input instanceof Request ? input.url : input);
+
+  const absent =
+    init?.method === "GET" &&
+    url.href ===
+      "https://api.cloudflare.com/client/v4/accounts/00000000000000000000000000000000/r2/buckets/rat-king-replica-snapshots";
+
+  return Response.json(
+    {
+      errors: [
+        absent
+          ? { code: 10_006, message: "NoSuchBucket" }
+          : { code: 10_000, message: "OFFLINE_HTTP_REFUSED" },
+      ],
+      messages: [],
+      result: null,
+      success: false,
+    },
+    { status: absent ? 404 : 403 }
+  );
+};
+
+const emptyReplicaFetch: typeof fetch = flow(
+  replicaResponse,
+  Effect.succeed,
+  Effect.runPromise
+);
+
+export const run = (
+  action: Action,
+  offline: boolean,
+  target: "preview" | "standby" | "rehearsal"
+) =>
   Effect.gen(function* runPreview() {
+    const stage = target === "preview" ? "preview" : "replica";
+    const definition = mailboxStack(target);
+
+    if (offline && target !== "preview") {
+      if (
+        action !== "plan" ||
+        (yield* Config.String("CLOUDFLARE_ACCOUNT_ID")) !==
+          "00000000000000000000000000000000"
+      ) {
+        return yield* refuse(
+          "Offline replica plans require the synthetic zero account"
+        );
+      }
+
+      yield* Effect.log(
+        "OFFLINE_FIXTURE: synthetic account, R2 bucket absent; not a live diff"
+      );
+    }
+
     if (action === "teardown-probe") {
       const labels = yield* Effect.gen(function* authenticatedProbe() {
         const credentials = yield* yield* Cloudflare.Credentials;
@@ -72,59 +125,96 @@ export const run = (action: Action, offline: boolean) =>
       return yield* Effect.void;
     }
 
-    if (action === "deploy") {
-      yield* deploy({ stack: preview, stage: "preview" });
-      yield* Effect.log("PREVIEW_DEPLOYED");
+    if (action === "deploy" && target === "preview") {
+      yield* deploy({ stack: definition, stage });
+      yield* Effect.log(`${target.toUpperCase()}_DEPLOYED`);
 
       return yield* Effect.void;
     }
 
     if (action === "destroy") {
-      yield* destroy({ stack: preview, stage: "preview" });
+      yield* destroy({ stack: definition, stage });
       yield* Effect.log("PREVIEW_DESTROYED");
 
       return yield* Effect.void;
     }
 
-    const plan = yield* evalStack(
-      preview,
+    return yield* evalStack(
+      definition,
       (stack) =>
         Effect.gen(function* previewPlan() {
-          yield* Effect.log(
-            JSON.stringify({
-              graph: Object.values(stack.resources).map((resource) => ({
-                id: resource.LogicalId,
-                type: resource.Type,
-              })),
-              stage: stack.stage,
-            })
-          );
+          const graph = JSON.stringify({
+            graph: Object.values(stack.resources).map((resource) => ({
+              crons:
+                resource.Type === "Cloudflare.Worker"
+                  ? Schema.decodeUnknownSync(
+                      Schema.Struct({
+                        crons: Schema.optional(Schema.Array(Schema.String)),
+                      })
+                    )(resource.Props).crons
+                  : undefined,
+              id: resource.LogicalId,
+              type: resource.Type,
+            })),
+            stage: stack.stage,
+          });
 
-          return yield* action === "destroy-plan"
+          yield* Effect.log(graph);
+
+          const plan = yield* action === "destroy-plan"
             ? Plan.destroy(stack)
             : Plan.make(stack);
+
+          const summary = {
+            ...Plan.describePlan(plan),
+            generations: Object.entries(plan.resources).map(([fqn, node]) =>
+              generation(fqn, node.state)
+            ),
+          };
+
+          yield* Effect.log(JSON.stringify(summary));
+
+          if (action === "destroy-plan") {
+            return yield* Effect.void;
+          }
+
+          if (target === "preview" || offline) {
+            return yield* safePlan(summary)
+              ? Effect.void
+              : refuse("POC plan refuses delete or replace");
+          }
+
+          const context = JSON.stringify({
+            account: yield* Config.String("CLOUDFLARE_ACCOUNT_ID"),
+            commit: yield* Config.String("RAT_KING_COMMIT"),
+            fixture: Redacted.value(
+              yield* Config.Redacted("RAT_KING_REPLICA_FIXTURE")
+            ),
+            graph,
+            target,
+            version: yield* Config.String("RAT_KING_VERSION"),
+          });
+
+          yield* reviewPlan(
+            "replica-plan.sha256",
+            summary,
+            context,
+            action === "deploy"
+              ? {
+                  apply: () => applyAndRender(plan),
+                  expected: yield* Config.String("RAT_KING_CF_REVIEWED_PLAN"),
+                }
+              : undefined
+          );
+
+          if (action === "deploy") {
+            yield* Effect.log(`${target.toUpperCase()}_DEPLOYED`);
+          }
+
+          return yield* Effect.void;
         }),
-      { stage: "preview" }
+      { stage }
     );
-
-    const summary = Plan.describePlan(plan);
-
-    const actions = Object.values(summary.resources).map(
-      (resource) => resource.action
-    );
-
-    if (
-      action === "plan" &&
-      actions.some((entry) => entry === "delete" || entry === "replace")
-    ) {
-      return yield* refuse("POC plan refuses delete or replace");
-    }
-
-    yield* Effect.log(
-      JSON.stringify({ actions, resources: Object.keys(summary.resources) })
-    );
-
-    return yield* Effect.void;
   }).pipe(
     provideFreshArtifactStore,
     Effect.provide(
@@ -146,5 +236,14 @@ export const run = (action: Action, offline: boolean) =>
         )
       )
     ),
-    Effect.provideService(FetchHttpClient.Fetch, offline ? offlineFetch : fetch)
+    Effect.provideService(
+      FetchHttpClient.Fetch,
+      offline
+        ? {
+            preview: offlineFetch,
+            rehearsal: emptyReplicaFetch,
+            standby: emptyReplicaFetch,
+          }[target]
+        : fetch
+    )
   );
