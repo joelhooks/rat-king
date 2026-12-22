@@ -14,7 +14,7 @@ Two people work in turn. The **account operator** holds the Cloudflare credentia
 
 ## Before the first live step
 
-Both operators use a clean checkout of **the same commit**. The Worker is deployed from it before the relay starts. A Worker from an older release does not know every table this relay sends and would quarantine the cuts. Each scheduled pass writes the Worker's table list and the time as the R2 object `contract`. The relay reads it and publishes nothing unless it matches its own and is less than five minutes old. `closed` checks the same thing.
+Both operators use a clean checkout of **the same commit**. The Worker is deployed from it before the relay starts. A Worker from an older release does not know every table this relay sends and would quarantine the cuts. Each scheduled pass writes the Worker's table list and the time as the R2 object `contract`. The relay reads it and publishes nothing unless it matches its own and is less than five minutes old. `closed` checks the same thing. The relay also logs `REPLICA_STANDBY_FAULT` when the standby stops finishing its passes, fails or quarantines a cut, or falls behind. The probe in section 1 quarantines a cut on purpose, so expect that line if the relay is running before `clean`.
 
 Rehearse offline, with the examples built as in REPLICA.md plus `relay_cell`:
 

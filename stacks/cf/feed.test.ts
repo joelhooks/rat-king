@@ -210,5 +210,5 @@ it.live.prop(
         }
       }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  { arbitrary: { runs: 1 }, timeout: 120_000 }
+  { arbitrary: { runs: 2 }, timeout: 240_000 }
 );

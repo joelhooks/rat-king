@@ -18,11 +18,13 @@ if(path.basename(process.argv[1])==='rclone'){
  const [source,out,base,previous,opened]=process.argv.slice(2);
  const file=base?source:path.join(source,'state.json');
  const state=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):{};
+ const epoch=name=>/^e(0|[1-9][0-9]*)$/.test(name) && BigInt(name.slice(1))<2n**64n;
+ const strange=!base && fs.readdirSync(source).some(name=>name!=='state.json' && name!=='retired.json' && !epoch(name));
  const n=base?Number(path.basename(source).slice(0,16)):state.mark||Number(process.env.SEED_MARK||1);
  fs.appendFileSync(path.join(root,'calls'),(base?'cut ':'whole ')+n+'\\n');
  const lap=new Int32Array(new SharedArrayBuffer(4));
  while(state.gate && !fs.existsSync(path.join(root,'gate')))Atomics.wait(lap,0,0,20);
- if(state.fault==='decode' || (base && Number(previous.split(':')[1])+1!==n))process.exit(2);
+ if(strange || state.fault==='decode' || (base && Number(previous.split(':')[1])+1!==n))process.exit(2);
  const db=new DatabaseSync(out);
  if(state.fault==='table')db.exec('CREATE TABLE unexpected(key TEXT PRIMARY KEY)');
  if(process.env.MAILBOX){
@@ -43,5 +45,5 @@ await Effect.runPromise(runFeed(step=>Effect.sync(()=>{if(step===process.env.INT
 export const mark = (n: number, epoch = 1) =>
   `${String(epoch).padStart(16, "0")}:${String(n).padStart(16, "0")}`;
 
-export const object = (n: number) =>
-  `${String(n).padStart(16, "0")}-${String(n).padStart(16, "0")}.ltx`;
+export const object = (n: number, from = n) =>
+  `${String(from).padStart(16, "0")}-${String(n).padStart(16, "0")}.ltx`;

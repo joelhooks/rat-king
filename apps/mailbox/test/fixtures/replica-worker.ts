@@ -68,7 +68,7 @@ export default {
         }
 
         if (new URL(request.url).pathname === "/drill") {
-          return Response.json(yield* scheduledPass(env, objects));
+          return Response.json(yield* scheduledPass(env, objects, probe));
         }
 
         const stub: DurableObjectStub<Mailbox> = env.MAILBOX.getByName(name);
@@ -137,11 +137,12 @@ export default {
             ),
             get: flow(lookup, Effect.succeed, Effect.runPromise),
             list: flow(
-              constant({
-                objects: Object.keys(objects).map((key) => ({
-                  key,
-                  uploaded: { getTime: constant(now) },
-                })),
+              ({ prefix }: { readonly prefix: string }) => ({
+                objects: [...Object.keys(objects), ...poison].flatMap((key) =>
+                  key.startsWith(prefix)
+                    ? [{ key, uploaded: { getTime: constant(now) } }]
+                    : []
+                ),
                 truncated: false,
               }),
               Effect.succeed,

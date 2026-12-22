@@ -9,6 +9,13 @@ import { cellKey, pendingKey } from "../../apps/mailbox/src/replica.ts";
 import { textDigest } from "../../packages/alchemy-nest/src/files.ts";
 import { beacon, contract, harness, mark, object, standin } from "./standin.ts";
 
+const healthy = {
+  failed: 0,
+  lagMs: 300_000,
+  quarantined: false,
+  queued: 300,
+};
+
 const good = {
   binding: "AUTH_TOKENS",
   name: "did:web:cfpreview-good.test.invalid",
@@ -153,10 +160,28 @@ const relay = Effect.gen(function* relayFixture() {
       )
     );
 
-    logs.push(yield* feed.stdout.pipe(Stream.decodeText(), Stream.mkString));
+    const turn = logs.push("") - 1;
+    yield* feed.stdout.pipe(
+      Stream.decodeText(),
+      Stream.runForEach((text) =>
+        Effect.sync(() => {
+          logs[turn] = `${logs[turn]}${text}`;
+        })
+      )
+    );
 
     return yield* feed.exitCode;
   }, Effect.scoped);
+
+  const place = Effect.fn("test.place")(function* place(
+    cell: Cell,
+    level: string,
+    name: string
+  ) {
+    const folder = path.join(ltx(cell), level);
+    yield* fs.makeDirectory(path.join(folder, "0000"), { recursive: true });
+    yield* fs.writeFileString(path.join(folder, "0000", name), "{}");
+  });
 
   const cache = (cell: Cell) =>
     path.join(root, textDigest(`${cellKey(cell)}:${cell.scope}`));
@@ -195,8 +220,10 @@ const relay = Effect.gen(function* relayFixture() {
       fs.writeFileString(inventory, JSON.stringify(cells)),
     listing: (text: string) => fs.writeFileString(inventory, text),
     logs,
-    lose: (cell: Cell) => fs.remove(ltx(cell), { recursive: true }),
+    lose: (cell: Cell, level = "") =>
+      fs.remove(path.join(ltx(cell), level), { recursive: true }),
     path,
+    place,
     published: (cell: Cell, from: number | null, to: number) =>
       fs.exists(
         path.join(
@@ -218,9 +245,15 @@ const relay = Effect.gen(function* relayFixture() {
 
 const until = (check: Effect.Effect<boolean>) =>
   Effect.gen(function* poll() {
-    for (let attempt = 0; attempt < 600 && !(yield* check); attempt += 1) {
+    for (let attempt = 0; attempt < 600; attempt += 1) {
+      if (yield* check) {
+        return true;
+      }
+
       yield* Effect.sleep("50 millis");
     }
+
+    return false;
   });
 
 const wait = (effect: Effect.Effect<void>) =>
@@ -350,7 +383,7 @@ it.live.prop(
 );
 
 it.live.prop(
-  "a head, outbox or image that disagrees is held without retrying until the documented repair, and other cells keep publishing",
+  "a head, outbox or image that disagrees is held without retrying until the documented repair, whatever else arrives for it, and other cells keep publishing",
   { first: Schema.Boolean },
   ({ first }) =>
     every(
@@ -382,11 +415,12 @@ it.live.prop(
 
         yield* feed.chain(bad, { mark: 2 });
         yield* feed.forget;
+        const published = yield* feed.fs.readFileString(feed.head(bad));
 
         expect(
           yield* feed.run(
             "tail",
-            [event(good, 2, 2000)],
+            [written(bad.scope, "junk", 1500), event(good, 2, 2000)],
             { RETRY: "20 millis" },
             wait(
               until(
@@ -398,6 +432,7 @@ it.live.prop(
           )
         ).toBe(1);
         expect(yield* feed.calls).toBe("cut 2\n");
+        expect(yield* feed.fs.readFileString(feed.head(bad))).toBe(published);
         expect(yield* feed.held).toMatchObject([
           {
             reason:
@@ -637,7 +672,7 @@ it.live.prop(
 );
 
 it.live.prop(
-  "an object the relay cannot place holds only its own cell, and the cell returns from its whole chain",
+  "an object the relay cannot place holds only its own cell; a stray file never blocks its return, a stray epoch folder does until it is removed",
   { first: Schema.Boolean },
   ({ first }) =>
     every(
@@ -654,17 +689,19 @@ it.live.prop(
         expect(yield* feed.run("seed")).toBe(0);
         const scope = kind === "scope" ? "Odd Class:é/facets/a" : bad.scope;
 
-        const odd = {
-          epoch: written(scope, object(2), 1000, { level: "e01" }),
-          filename: written(scope, "scratch.tmp", 1000),
-          huge: written(scope, object(2), 1000, { level: `e${2n ** 64n}` }),
-          order: written(
-            scope,
-            `${"2".padStart(16, "0")}-${"1".padStart(16, "0")}.ltx`,
-            1000
-          ),
-          scope: written(scope, object(2), 1000),
+        const [level, name] = {
+          epoch: ["e01", object(2)] as const,
+          filename: ["e1", "scratch.tmp"] as const,
+          huge: [`e${2n ** 64n}`, object(2)] as const,
+          order: ["e1", object(1, 2)] as const,
+          scope: ["e1", object(2)] as const,
         }[kind];
+
+        const odd = written(scope, name, 1000, { level });
+
+        if (kind !== "scope") {
+          yield* feed.place(bad, level, name);
+        }
 
         expect(yield* feed.run("tail", [odd, event(good, 2, 2000)])).toBe(1);
         expect(yield* feed.cursor).toBe(instant(2000));
@@ -682,6 +719,16 @@ it.live.prop(
 
         if (kind !== "scope") {
           yield* feed.chain(bad, { mark: 2 });
+
+          if (kind === "epoch" || kind === "huge") {
+            expect(yield* feed.run("tail")).toBe(1);
+            expect(yield* feed.held).toMatchObject([
+              { reason: reasons.decode, scope },
+            ]);
+            expect(yield* feed.published(bad, 1, 2)).toBe(false);
+            yield* feed.lose(bad, level);
+          }
+
           expect(yield* feed.run("tail")).toBe(0);
           expect(yield* feed.held).toEqual([]);
           expect(yield* feed.published(bad, 1, 2)).toBe(true);
@@ -890,4 +937,129 @@ it.live.prop(
       })
     ),
   { arbitrary: { runs: 2 }, timeout: 240_000 }
+);
+
+it.live.prop(
+  "a contract that changes during a long seed or reseed stops it before the next cell is published",
+  { first: Schema.Boolean },
+  ({ first }) =>
+    every(
+      ["reseed", "seed"] as const,
+      Effect.fnUntraced(function* lengthy(mode) {
+        const feed = yield* relay;
+        const [one, two] = first ? [good, bad] : [bad, good];
+        const next = mode === "seed" ? 1 : 2;
+        yield* feed.inventory(one, two);
+
+        if (mode === "reseed") {
+          yield* feed.chain(one, { mark: 1 });
+          yield* feed.chain(two, { mark: 1 });
+          expect(yield* feed.run("seed")).toBe(0);
+        }
+
+        yield* feed.chain(one, { mark: next });
+        yield* feed.chain(two, { gate: true, mark: next });
+        yield* feed.forget;
+
+        const [code] = yield* Effect.all(
+          [
+            feed.run(mode, [], {
+              REPLICA_DISCARD_APPROVED: "true",
+              RETRY: "20 millis",
+            }),
+            until(
+              feed.calls.pipe(
+                Effect.map((calls) => calls === `whole ${next}\n`.repeat(2))
+              )
+            ).pipe(
+              Effect.andThen(feed.agree(older)),
+              Effect.andThen(Effect.sleep("50 millis")),
+              Effect.andThen(
+                feed.fs.writeFileString(feed.path.join(feed.root, "gate"), "")
+              )
+            ),
+          ],
+          { concurrency: "unbounded" }
+        );
+
+        expect(code).toBe(1);
+        expect(feed.logs.at(-1)).toContain(refusals.differs);
+        expect(yield* feed.published(one, null, next)).toBe(true);
+        expect(yield* feed.published(two, null, next)).toBe(false);
+        expect(
+          yield* feed.fs.exists(feed.path.join(feed.cache(two), "outbox"))
+        ).toBe(false);
+        expect(yield* feed.held).toEqual([]);
+      })
+    ),
+  { arbitrary: { runs: 2 }, timeout: 240_000 }
+);
+
+it.live(
+  "an idle relay logs once when the standby stops finishing, fails, quarantines or falls behind, and once when it recovers, and never stops for it",
+  () =>
+    every(
+      [
+        { change: { failed: 1 }, fault: "Cuts failed" },
+        { change: { finished: -300_001 }, fault: "No finished pass" },
+        { change: { lagMs: 300_001 }, fault: "Lag too long" },
+        { change: { quarantined: true }, fault: "Cuts quarantined" },
+        { change: { queued: 301 }, fault: "Backlog too large" },
+        { change: undefined, fault: "No finished pass" },
+      ],
+      Effect.fnUntraced(function* ailing({ change, fault }) {
+        const feed = yield* relay;
+        const now = yield* Clock.currentTimeMillis;
+        const well = beacon(now, { ...healthy, finished: now });
+
+        const unwell =
+          change === undefined
+            ? beacon(now)
+            : beacon(now, {
+                ...healthy,
+                ...change,
+                finished: now + (change.finished ?? 0),
+              });
+
+        yield* feed.inventory(good);
+        yield* feed.chain(good, { mark: 1 });
+        yield* feed.cut(good, 2);
+        yield* feed.agree(constant(well));
+        expect(yield* feed.run("seed")).toBe(0);
+
+        const noticed: boolean[] = [];
+
+        const logged = (text: string) =>
+          until(
+            Effect.sync(() => feed.logs.at(-1)?.includes(text) === true)
+          ).pipe(Effect.map((met) => noticed.push(met)));
+
+        expect(
+          yield* feed.run(
+            "tail",
+            [],
+            { RETRY: "20 millis" },
+            Stream.fromEffect(
+              Effect.gen(function* decline() {
+                yield* feed.agree(constant(unwell));
+                yield* logged("REPLICA_STANDBY_FAULT");
+                yield* Effect.sleep("300 millis");
+                yield* feed.agree(constant(well));
+                yield* logged("REPLICA_STANDBY_RECOVERED");
+
+                return event(good, 2, 2000);
+              }).pipe(Effect.orDie)
+            )
+          )
+        ).toBe(0);
+        expect(noticed).toEqual([true, true]);
+        const [log = ""] = feed.logs.slice(-1);
+        expect(feed.logs[0]).not.toContain("REPLICA_STANDBY_");
+        expect(log.split("REPLICA_STANDBY_FAULT")).toHaveLength(2);
+        expect(log.split("REPLICA_STANDBY_RECOVERED")).toHaveLength(2);
+        expect(log).toContain(fault);
+        expect(yield* feed.published(good, 1, 2)).toBe(true);
+      })
+    ),
+  { timeout: 240_000 }
 );

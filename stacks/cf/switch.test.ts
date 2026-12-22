@@ -227,5 +227,5 @@ it.live.prop(
         NodeServices.layer,
       ])
     ),
-  { arbitrary: { runs: 1 }, timeout: 60_000 }
+  { arbitrary: { runs: 3 }, timeout: 180_000 }
 );

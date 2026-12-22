@@ -7,11 +7,13 @@ import {
   pairing,
   pendingKey,
   Snapshot,
+  standbyFaults,
 } from "@rat-king/mailbox/replica";
 import {
   Cause,
   Clock,
   Config,
+  Duration,
   Effect,
   FileSystem,
   Option,
@@ -21,7 +23,6 @@ import {
   Stdio,
   Stream,
 } from "effect";
-import type { Duration } from "effect";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import { isPlatformError } from "effect/PlatformError";
 import type { PlatformError } from "effect/PlatformError";
@@ -296,24 +297,45 @@ export const runFeed = (
       });
     });
 
+    let seen = 0;
+    let alarmed = "";
+
+    const watch = Effect.fn("Replica.watchStandby")(function* watch(
+      text: string,
+      now: number
+    ) {
+      const { faults, pass } = standbyFaults(text, now);
+      const next = faults.join(", ");
+
+      if (next !== alarmed) {
+        alarmed = next;
+        yield* next === ""
+          ? Effect.log("REPLICA_STANDBY_RECOVERED")
+          : Effect.logError("REPLICA_STANDBY_FAULT", { faults, ...pass });
+      }
+    });
+
     const paired = Effect.fn("Replica.paired")(function* paired() {
       const file = yield* fs.makeTempFileScoped({ directory: root });
       yield* command(["copyto", `${target}/contract`, file], () =>
         refuse("Standby contract unavailable")
       );
 
-      const verdict = pairing(
-        yield* fs.readFileString(file),
-        yield* Clock.currentTimeMillis
-      );
+      const text = yield* fs.readFileString(file);
+      const now = yield* Clock.currentTimeMillis;
+      const verdict = pairing(text, now);
 
       if (verdict === "stale") {
         return yield* refuse("Standby contract is stale");
       }
 
-      return yield* verdict === "paired"
-        ? Effect.void
-        : refuse("Standby contract differs from this relay");
+      if (verdict === "differs") {
+        return yield* refuse("Standby contract differs from this relay");
+      }
+
+      seen = now;
+
+      return yield* watch(text, now);
     }, Effect.scoped);
 
     yield* paired();
@@ -597,6 +619,13 @@ export const runFeed = (
             fault
           );
 
+          if (
+            (yield* Clock.currentTimeMillis) - seen >=
+            Duration.toMillis(delay)
+          ) {
+            yield* paired();
+          }
+
           yield* fs.rename(file, path.join(cache, mark));
           yield* after("image");
           yield* commit(
@@ -619,6 +648,8 @@ export const runFeed = (
 
     const retry = Effect.fn("Replica.retry")(
       function* retry() {
+        yield* paired();
+
         const due = holds
           .due(yield* Clock.currentTimeMillis)
           .flatMap(({ sampled, scope }) => {
@@ -626,10 +657,6 @@ export const runFeed = (
 
             return cell === undefined ? [] : [{ cell, sampled }];
           });
-
-        if (due.length > 0) {
-          yield* paired();
-        }
 
         for (const { cell, sampled } of due) {
           const reach = yield* holds.begin(cell.scope);

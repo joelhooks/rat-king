@@ -5,6 +5,7 @@ import {
   cellKey,
   fauxCell,
   maxBytes,
+  passCuts,
   pendingKey,
   Snapshot,
 } from "./replica.ts";
@@ -238,7 +239,7 @@ export const drain = Effect.fn("Replica.drain")(function* drain(
   let applied = 0;
   let failed = 0;
   let retained = 0;
-  const selected = order(items).slice(0, 300);
+  const selected = order(items).slice(0, passCuts);
   const blocked = new Set<string>();
   let examined = 0;
 

@@ -2,10 +2,12 @@ import { DatabaseSync } from "node:sqlite";
 
 import { NodeServices } from "@effect/platform-node";
 import { expect, it } from "@effect/vitest";
-import { Config, Effect, FileSystem, Path, Schema } from "effect";
+import { Effect, FileSystem, Path, Schema } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { exportCell } from "./export.ts";
+
+const bin = process.env.REPLICA_TEST_BIN ?? "";
 
 const first = "0000000000000001-0000000000000001.ltx";
 
@@ -41,14 +43,6 @@ it.live.prop(
   },
   ({ order, retired }) =>
     Effect.gen(function* chains() {
-      const bin = yield* Config.String("REPLICA_TEST_BIN").pipe(
-        Config.withDefault("")
-      );
-
-      if (bin === "") {
-        return yield* Effect.logWarning("REPLICA_TEST_BIN unset");
-      }
-
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -98,10 +92,8 @@ it.live.prop(
         expect(yield* run("restore", [root, refused])).toBe("");
         expect(yield* fs.exists(refused)).toBe(false);
       }
-
-      return yield* Effect.void;
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  { arbitrary: { runs: 5 }, timeout: 60_000 }
+  { arbitrary: { runs: 5 }, skip: bin === "", timeout: 60_000 }
 );
 
 const Row = Schema.Int.check(Schema.isBetween({ maximum: 2000, minimum: 1 }));
@@ -124,14 +116,6 @@ it.live.prop(
   { fenced: Row, successor: Row },
   ({ fenced, successor }) =>
     Effect.gen(function* fork() {
-      const bin = yield* Config.String("REPLICA_TEST_BIN").pipe(
-        Config.withDefault("")
-      );
-
-      if (bin === "") {
-        return yield* Effect.logWarning("REPLICA_TEST_BIN unset");
-      }
-
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -229,8 +213,55 @@ it.live.prop(
         { name: "_litestream_lock" },
         { name: "_litestream_seq" },
       ]);
-
-      return yield* Effect.void;
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  { arbitrary: { runs: 5 }, timeout: 60_000 }
+  { arbitrary: { runs: 5 }, skip: bin === "", timeout: 60_000 }
+);
+
+it.live.skipIf(bin === "")(
+  "a file celld would not name never changes the image, and a folder it would not name refuses the whole cell until it is removed",
+  () =>
+    Effect.gen(function* strays() {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const dir = yield* fs.makeTempDirectoryScoped();
+
+      const run = (binary: string, args: string[]) =>
+        spawner.string(
+          ChildProcess.make(path.join(bin, binary), args, { stderr: "ignore" })
+        );
+
+      yield* run("fixture", [dir]);
+      const root = path.join(dir, "ltx");
+      const level = path.join(root, "e1/0000");
+      const seed = yield* fs.readFile(path.join(level, first));
+
+      const image = Effect.gen(function* image() {
+        const out = path.join(yield* fs.makeTempDirectoryScoped(), "image");
+        const mark = (yield* run("restore", [root, out])).trim();
+
+        return mark === "" ? mark : `${mark} ${JSON.stringify(subject(out))}`;
+      });
+
+      const whole = yield* image;
+      expect(whole).toContain("original");
+
+      for (const name of [
+        "scratch.tmp",
+        "0000000000000002-0000000000000001.ltx",
+      ]) {
+        yield* fs.writeFile(path.join(level, name), seed);
+        expect(yield* image, name).toBe(whole);
+        yield* fs.remove(path.join(level, name));
+      }
+
+      for (const name of ["e01", `e${2n ** 64n}`, "e+1", "e1.old", "other"]) {
+        const stray = path.join(root, name);
+        yield* fs.makeDirectory(path.join(stray, "0000"), { recursive: true });
+        yield* fs.writeFile(path.join(stray, "0000", first), seed);
+        expect(yield* image, name).toBe("");
+        yield* fs.remove(stray, { recursive: true });
+        expect(yield* image, name).toBe(whole);
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );

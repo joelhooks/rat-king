@@ -55,12 +55,50 @@ export const tables = {
 
 export const contract = JSON.stringify({ rows: "rowid", tables });
 
+const Pass = Schema.Struct({
+  failed: Schema.Int,
+  finished: Schema.Int,
+  lagMs: Schema.Int,
+  quarantined: Schema.Boolean,
+  queued: Schema.Int,
+});
+
 const Beacon = Schema.fromJsonString(
-  Schema.Struct({ contract: Schema.String, sampled: Schema.Int })
+  Schema.Struct({
+    contract: Schema.String,
+    pass: Schema.optional(Pass),
+    sampled: Schema.Int,
+  })
 );
 
-export const beacon = (sampled: number) =>
-  JSON.stringify({ contract, sampled });
+export const beacon = (sampled: number, pass?: typeof Pass.Type) =>
+  JSON.stringify({ contract, pass, sampled });
+
+export const lastPass = (text: string) =>
+  Option.getOrUndefined(Schema.decodeOption(Beacon)(text))?.pass;
+
+const settled = 300_000;
+
+export const passCuts = 300;
+
+export const standbyFaults = (text: string, now: number) => {
+  const pass = lastPass(text);
+
+  const faults =
+    pass === undefined
+      ? ["No finished pass"]
+      : (
+          [
+            ["No finished pass", now - pass.finished > settled],
+            ["Cuts failed", pass.failed > 0],
+            ["Cuts quarantined", pass.quarantined],
+            ["Backlog too large", pass.queued > passCuts],
+            ["Lag too long", pass.lagMs > settled],
+          ] as const
+        ).flatMap(([reason, raised]) => (raised ? [reason] : []));
+
+  return { faults, pass };
+};
 
 export const pairing = (text: string, now: number) => {
   const held = Schema.decodeOption(Beacon)(text);
@@ -69,7 +107,7 @@ export const pairing = (text: string, now: number) => {
     return "differs";
   }
 
-  return Math.abs(now - held.value.sampled) > 300_000 ? "stale" : "paired";
+  return Math.abs(now - held.value.sampled) > settled ? "stale" : "paired";
 };
 
 export const Cell = Schema.Struct({

@@ -8,19 +8,24 @@ import { expect, it } from "@effect/vitest";
 import { textDigest } from "@rat-king/alchemy-nest/plan-tools";
 import {
   Clock,
-  Config,
   ConfigProvider,
   DateTime,
   Effect,
+  Option,
   Path,
   Redacted,
   Schema,
+  Stream,
 } from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-import { beacon } from "../../apps/mailbox/src/replica.ts";
-import { freshInputs } from "../../tools/cf-measure/identities.ts";
+import {
+  beacon,
+  lastPass,
+  standbyFaults,
+} from "../../apps/mailbox/src/replica.ts";
+import { freshInputs, Inputs } from "../../tools/cf-measure/identities.ts";
 import { serveLocal } from "../../tools/cf-measure/local.ts";
 import { connect } from "../../tools/cf-replica/drill/cloud.ts";
 import { cron, price, proveCron } from "../../tools/cf-replica/drill/meters.ts";
@@ -33,9 +38,12 @@ import {
   mark,
   mint,
   probeStatus,
+  readTag,
   start,
   status,
 } from "../../tools/cf-replica/drill/probe.ts";
+
+const bin = process.env.REPLICA_TEST_BIN ?? "";
 
 const commit = "c".repeat(40);
 
@@ -225,7 +233,7 @@ it.effect(
 );
 
 it.live(
-  "the drill accepts what the real standby does with its probe, and refuses it once any one fact is wrong",
+  "the drill accepts what the real standby does with its probe and refuses it once any one fact is wrong, and the standby reports each pass and still inspects when a pass fails",
   () =>
     Effect.gen(function* drilled() {
       const site = quietSite();
@@ -233,13 +241,13 @@ it.live(
       const inputs = yield* freshInputs(2);
       const origin = yield* serveLocal(inputs, "[]", "replica");
 
-      const pass = Effect.gen(function* pass() {
+      const pass = Effect.fn("test.pass")(function* pass(broken: string) {
         const answer = yield* Effect.promise(
           fetch.bind(globalThis, `${origin}/drill`, {
             body: JSON.stringify({
               name: "",
               objects: site.objects,
-              probe: "",
+              probe: broken,
             }),
             method: "POST",
           })
@@ -248,6 +256,11 @@ it.live(
         site.objects = yield* Schema.decodeUnknownEffect(Objects)(
           yield* Effect.promise(answer.json.bind(answer))
         );
+
+        return standbyFaults(
+          site.objects.contract ?? "",
+          yield* Clock.currentTimeMillis
+        ).faults;
       });
 
       const tag = yield* mint;
@@ -264,7 +277,7 @@ it.live(
         "No standby contract yet"
       );
       expect(site.objects).toEqual({});
-      yield* pass;
+      expect(yield* pass("")).toEqual([]);
       expect(yield* closed(cloud)).toEqual([
         "STANDBY_CLOSED_PASS",
         "CONTRACT_PAIRED_PASS",
@@ -309,7 +322,7 @@ it.live(
       expect(yield* refusal(check(cloud, tag))).toContain(
         "Not empty: pending/"
       );
-      yield* pass;
+      expect(yield* pass("")).toEqual(["Cuts failed", "Cuts quarantined"]);
       expect(yield* check(cloud, tag)).toEqual([
         "HEAD_FENCE_ALARM_PASS",
         "R2_CONDITIONS_PASS",
@@ -373,7 +386,13 @@ it.live(
       ).toBe("Faux cells only");
 
       const [queued = ""] = yield* inspect(cloud, cell);
-      yield* pass;
+      expect(yield* pass("")).toEqual([]);
+      const last = lastPass(site.objects.contract ?? "");
+      const [another = ""] = yield* inspect(cloud, cell);
+      yield* pass("pending/");
+      expect(last).toBeDefined();
+      expect(lastPass(site.objects.contract ?? "")).toEqual(last);
+      expect(site.objects).toHaveProperty([`status/${another.slice(-36)}`]);
       const later = queued.replace("INSPECTION_QUEUED ", "");
       expect(yield* probeStatus(cloud, later, tag)).toEqual([
         `PROBE_FENCE_ALARM_PASS ${mark(2)}`,
@@ -729,18 +748,10 @@ it.effect.prop(
   { arbitrary: { runs: 60 } }
 );
 
-it.live(
+it.live.skipIf(bin === "")(
   "the relay, raw pipe and verification scripts pass offline and stop where they should",
   () =>
     Effect.gen(function* rehearsed() {
-      const bin = yield* Config.String("REPLICA_TEST_BIN").pipe(
-        Config.withDefault("")
-      );
-
-      if (bin === "") {
-        return;
-      }
-
       const path = yield* Path.Path;
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
@@ -757,4 +768,70 @@ it.live(
 
       expect(output.trimEnd().split("\n").at(-1)).toBe("REHEARSAL_PASS");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.live(
+  "the installed drill command mints tags and fixtures with no environment, and every command that would reach Cloudflare refuses without an account",
+  () =>
+    Effect.gen(function* installed() {
+      const path = yield* Path.Path;
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+
+      const file = path.resolve(
+        import.meta.dirname,
+        "../../tools/cf-replica/drill/cli.ts"
+      );
+
+      const drill = (...args: string[]) =>
+        Effect.gen(function* invoke() {
+          const child = yield* spawner.spawn(
+            ChildProcess.make(process.execPath, [file, ...args], {
+              env: {
+                HOME: process.env.HOME ?? "",
+                PATH: process.env.PATH ?? "",
+              },
+            })
+          );
+
+          const text = yield* child.all.pipe(
+            Stream.decodeText(),
+            Stream.mkString
+          );
+
+          return { code: yield* child.exitCode, text };
+        }).pipe(Effect.scoped);
+
+      const planned = yield* drill("plan");
+      const tag = planned.text.trim().replace("PROBE_TAG ", "");
+      expect(planned.code).toBe(0);
+      expect(yield* refusal(readTag(tag))).toBe("passed");
+
+      const minted = yield* drill("fixture");
+      expect(minted.code).toBe(0);
+      expect(
+        Option.isSome(
+          Schema.decodeOption(Schema.fromJsonString(Inputs))(minted.text)
+        )
+      ).toBe(true);
+
+      const target = ["AUTH_TOKENS", "did:web:cfpreview-x.test.invalid"];
+
+      for (const args of [
+        ["credential"],
+        ["closed"],
+        ["cron"],
+        ["start", tag],
+        ["check", tag],
+        ["clean", tag],
+        ["inspect", ...target],
+        ["status", tag, ...target, "seed"],
+        ["probe-status", tag, tag],
+        ["cost", "1", "1", tag],
+      ]) {
+        const { code, text } = yield* drill(...args);
+        expect(code, args[0]).toBe(1);
+        expect(text, args[0]).toContain("Inject CLOUDFLARE_ACCOUNT_ID");
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+  { timeout: 120_000 }
 );

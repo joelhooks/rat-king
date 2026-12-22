@@ -118,11 +118,12 @@ export const openHolds = Effect.fn("Replica.holds")(function* openHolds(
     get: (scope: string) => held.get(scope),
     hold: Effect.fn("Replica.hold")(function* hold(
       scope: string,
-      { reason, retry }: Pick<CellFault, "reason" | "retry">,
+      problem: Pick<CellFault, "reason" | "retry">,
       seen: Pick<Held, "sampled" | "watermark">
     ) {
       flights.delete(scope);
       const old = held.get(scope);
+      const { reason, retry } = old?.retry === false ? old : problem;
       const attempts = old === undefined ? 0 : old.attempts + 1;
       const now = yield* Clock.currentTimeMillis;
       yield* save({

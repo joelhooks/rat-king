@@ -10,7 +10,7 @@ import type { Mailbox } from "./replica-mailbox.ts";
 import { drain } from "./replica-queue.ts";
 import type { Queue } from "./replica-queue.ts";
 import { inspectReplica } from "./replica-status.ts";
-import { beacon } from "./replica.ts";
+import { beacon, lastPass } from "./replica.ts";
 
 export { Mailbox } from "./replica-mailbox.ts";
 
@@ -32,24 +32,56 @@ export interface ReplicaBindings {
 }
 
 const advertise = Effect.fn("Replica.advertise")(function* advertise(
-  bucket: Queue
+  bucket: Queue,
+  pass: ReturnType<typeof lastPass>
 ) {
   const now = yield* Clock.currentTimeMillis;
 
-  return yield* Effect.promise(constant(bucket.put("contract", beacon(now))));
+  return yield* Effect.promise(
+    constant(bucket.put("contract", beacon(now, pass)))
+  );
 });
 
-export const syncReplica = (env: ReplicaBindings) =>
-  advertise(env.REPLICA).pipe(
-    Effect.andThen(
-      drain(env.REPLICA, (cut, body, digest) => {
-        const target = env[cut.binding].getByName(cut.name);
+export const syncReplica = Effect.fn("Replica.sync")(
+  function* syncReplica(env: ReplicaBindings) {
+    const bucket = env.REPLICA;
+    const held = yield* Effect.promise(constant(bucket.get("contract")));
 
-        return Effect.promise(constant(target.restore(body, digest)));
-      })
-    ),
-    Effect.catchCause(() => Effect.fail("REPLICA_SYNC_FAILED"))
-  );
+    yield* advertise(
+      bucket,
+      held === null
+        ? undefined
+        : lastPass(yield* Effect.promise(held.text.bind(held)))
+    );
+
+    const drained = yield* drain(bucket, (cut, body, digest) => {
+      const target = env[cut.binding].getByName(cut.name);
+
+      return Effect.promise(constant(target.restore(body, digest)));
+    });
+
+    const { failed, lagMs, queued } = drained;
+
+    const poison = yield* Effect.promise(
+      constant(bucket.list({ limit: 1, prefix: "poison/" }))
+    );
+
+    yield* advertise(bucket, {
+      failed,
+      finished: yield* Clock.currentTimeMillis,
+      lagMs,
+      quarantined: poison.objects.length > 0,
+      queued,
+    });
+
+    return drained;
+  },
+  Effect.catchCause(() =>
+    Effect.logError("REPLICA_SYNC_FAILED", { reason: "Pass failed" }).pipe(
+      Effect.andThen(Effect.fail("REPLICA_SYNC_FAILED"))
+    )
+  )
+);
 
 export default {
   fetch: (request: Request) =>
@@ -65,7 +97,7 @@ export default {
       Effect.runPromise(
         syncReplica(env).pipe(
           Effect.tap((result) => Effect.logInfo("REPLICA_SYNC", result)),
-          Effect.tap(() => inspectReplica(env))
+          Effect.ensuring(Effect.orDie(inspectReplica(env)))
         )
       )
     );
