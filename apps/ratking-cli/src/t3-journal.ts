@@ -74,6 +74,9 @@ const upsertMail = `INSERT INTO t3_mail (name, mail_id, seq, seen_at, sender, ro
     OR t3_mail.reason IS NOT excluded.reason
     OR (t3_mail.digest_due_at IS NULL AND excluded.digest_due_at IS NOT NULL))`;
 
+const retryAt = (now: number, count: number) =>
+  now + Math.min(900_000, 15_000 * 2 ** (count - 1));
+
 export const journal = (db: DatabaseSync) => {
   const statements = new Map<string, StatementSync>();
 
@@ -155,6 +158,9 @@ export const journal = (db: DatabaseSync) => {
       CREATE TABLE IF NOT EXISTS t3_backoff_streak (
         name TEXT PRIMARY KEY, count INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS t3_outage (
+        name TEXT PRIMARY KEY, count INTEGER NOT NULL, until_ms INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS t3_seen (
         name TEXT NOT NULL, id TEXT NOT NULL, disposition TEXT NOT NULL, PRIMARY KEY(name, id)
       );
@@ -200,10 +206,11 @@ export const journal = (db: DatabaseSync) => {
 
           const count = Integer("count")(streak).count ?? 1;
 
+          prepare("DELETE FROM t3_outage WHERE name = ?").run(name);
           prepare("INSERT INTO t3_backoffs VALUES (?, ?, ?)").run(
             name,
             now,
-            now + Math.min(900_000, 15_000 * 2 ** (count - 1))
+            retryAt(now, count)
           );
           prepare(
             "DELETE FROM deliveries WHERE name = ? AND settle = ? AND receipt IS NULL"
@@ -299,6 +306,7 @@ export const journal = (db: DatabaseSync) => {
             "UPDATE deliveries SET receipt = ? WHERE name = ? AND settle = ? AND receipt IS NULL"
           ).run(JSON.stringify(receipt), name, settle);
 
+          prepare("DELETE FROM t3_outage WHERE name = ?").run(name);
           prepare(`INSERT INTO t3_urgent SELECT name, ? FROM deliveries
             WHERE name = ? AND settle = ? AND json_extract(checks, '$.urgent') IS 1
             ON CONFLICT(name) DO UPDATE SET accepted_at = MAX(accepted_at, excluded.accepted_at)`).run(
@@ -381,14 +389,39 @@ export const journal = (db: DatabaseSync) => {
         );
 
         const deadline = prepare(
-          "SELECT COALESCE(MAX(until_ms), 0) AS deadline FROM t3_backoffs WHERE name = ?"
-        ).get(name);
+          `SELECT COALESCE(MAX(until_ms), 0) AS deadline FROM (
+            SELECT until_ms FROM t3_backoffs WHERE name = ?
+            UNION ALL SELECT until_ms FROM t3_outage WHERE name = ?
+          )`
+        ).get(name, name);
 
         return {
           deadline: Integer("deadline")(deadline).deadline ?? 0,
           recent: Integer("count")(recent).count ?? 0,
           uncertain,
         };
+      }),
+    unavailable: (name: string, settle: string, now: number) =>
+      local("Could not defer T3 wake during outage", () => {
+        transaction(() => {
+          const previous = prepare(
+            "SELECT count FROM t3_outage WHERE name = ?"
+          ).get(name);
+
+          const count =
+            previous === undefined
+              ? 1
+              : (Integer("count")(previous).count ?? 0) + 1;
+
+          prepare("INSERT OR REPLACE INTO t3_outage VALUES (?, ?, ?)").run(
+            name,
+            count,
+            retryAt(now, count)
+          );
+          prepare(
+            "DELETE FROM deliveries WHERE name = ? AND settle = ? AND receipt IS NULL"
+          ).run(name, settle);
+        });
       }),
     uncertain: (name: string) =>
       local("Could not read unresolved T3 attempt", () => {
