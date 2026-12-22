@@ -5,6 +5,7 @@ import { inspectReplica } from "../../src/replica-status.ts";
 import standby, { syncReplica } from "../../src/replica-worker.ts";
 import type { ReplicaBindings } from "../../src/replica-worker.ts";
 import type { Agent } from "./replica-agent.ts";
+import type { AuthTokens } from "./replica-authtokens.ts";
 import type { Desk } from "./replica-desk.ts";
 import type { Issuer } from "./replica-issuer.ts";
 import type { Mailbox } from "./replica-mailbox.ts";
@@ -17,7 +18,7 @@ export { Desk } from "./replica-desk.ts";
 
 export { Issuer } from "./replica-issuer.ts";
 
-export { AuthTokens } from "../../src/replica-worker.ts";
+export { AuthTokens } from "./replica-authtokens.ts";
 
 const Input = Schema.Struct({
   name: Schema.String,
@@ -32,6 +33,7 @@ export default {
       env: {
         MAILBOX: DurableObjectNamespace<Mailbox>;
         AGENT: DurableObjectNamespace<Agent>;
+        AUTH_TOKENS: DurableObjectNamespace<AuthTokens>;
         DESK: DurableObjectNamespace<Desk>;
         ISSUER: DurableObjectNamespace<Issuer>;
       } & ReplicaBindings
@@ -197,6 +199,17 @@ export default {
         }
 
         const synced = yield* syncReplica(bindings);
+
+        if (new URL(request.url).pathname === "/tokens") {
+          const held: DurableObjectStub<AuthTokens> =
+            env.AUTH_TOKENS.getByName(name);
+
+          return Response.json({
+            applied: synced.applied,
+            failed: synced.failed,
+            rows: yield* Effect.promise(constant(held.rows())),
+          });
+        }
 
         if (synced.failed > 0) {
           return new Response(null, { status: 409 });

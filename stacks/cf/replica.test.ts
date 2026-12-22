@@ -10,7 +10,10 @@ import { Clock, Config, Effect, FileSystem, Path, Schema } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { pendingKey } from "../../apps/mailbox/src/replica.ts";
-import { exerciseModel } from "../../apps/mailbox/test/fixtures/replica-model.ts";
+import {
+  exerciseModel,
+  History,
+} from "../../apps/mailbox/test/fixtures/replica-model.ts";
 import { document, makeIdentity } from "../../tools/cf-measure/identities.ts";
 import { serveLocal } from "../../tools/cf-measure/local.ts";
 import { exportCell } from "./export.ts";
@@ -25,12 +28,10 @@ const Result = Schema.Struct({
 it.live.prop(
   "a restored replay fence works in workerd, replay is a no-op and older cuts cannot replace a newer cut",
   {
+    history: History,
     probe: Schema.NonEmptyString,
-    steps: Schema.Array(
-      Schema.Int.check(Schema.isBetween({ maximum: 6, minimum: 1 }))
-    ).check(Schema.isMaxLength(15)),
   },
-  ({ probe, steps }) =>
+  ({ history, probe }) =>
     Effect.gen(function* restoreTest() {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -124,14 +125,11 @@ it.live.prop(
         poison: [poison.replace("pending/", "poison/")],
         receipts: [false, false],
       });
-      yield* exerciseModel(origin, "did:web:cfpreview-model.test.invalid", [
-        1,
-        3,
-        2,
-        2,
-        1,
-        ...steps,
-      ]);
+      yield* exerciseModel(
+        origin,
+        "did:web:cfpreview-model.test.invalid",
+        history
+      );
       const cell = { binding: "AUTH_TOKENS", name: service.did } as const;
 
       const updated = path.join(dir, "updated.sqlite");
