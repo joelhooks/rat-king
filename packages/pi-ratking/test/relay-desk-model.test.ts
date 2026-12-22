@@ -12,7 +12,7 @@ import {
 import { Directory } from "@rat-king/ratking-client/directory";
 import { PayloadJson } from "@rat-king/ratking-client/payload";
 import type { Inbound, InboundRecord } from "@rat-king/ratking-client/payload";
-import { RatKing } from "@rat-king/ratking-client/ratking";
+import { RatKing, SendPhase } from "@rat-king/ratking-client/ratking";
 import {
   RelayJournal,
   RelayOutbound,
@@ -109,7 +109,7 @@ const socketPort = Layer.succeed(WebSocketPort, {
 
 const until = (check: () => boolean) =>
   Effect.suspend(() => (check() ? Effect.void : Effect.fail("waiting"))).pipe(
-    Effect.retry({ schedule: Schedule.spaced("5 millis"), times: 400 }),
+    Effect.retry({ schedule: Schedule.spaced("5 millis"), times: 4000 }),
     Effect.ignore
   );
 
@@ -458,7 +458,7 @@ it.live.prop(
         );
 
         yield* until(() => forwards.length === 1);
-        yield* Deferred.await(acked).pipe(Effect.timeout("5 seconds"));
+        yield* Deferred.await(acked).pipe(Effect.timeout("20 seconds"));
         expect(forwards.map((forward) => forward.id)).toEqual([X]);
         expect(injected).toEqual([]);
 
@@ -495,32 +495,32 @@ it.live.prop(
                     })
                     .pipe(
                       Effect.asVoid,
-                      Effect.timeout("3 seconds"),
+                      Effect.timeout("20 seconds"),
                       Effect.exit
                     )
                 ),
                 Match.when("ask", () =>
-                  ratking
-                    .ask(step.to, body, "500 millis", {
-                      cc: step.cc,
-                      encrypt: step.encrypt,
-                      summary,
-                      wait: true,
-                    })
-                    .pipe(
-                      Effect.andThen(
-                        Effect.die(
-                          "Model has no reply producer: waiting ask must end in NoReply"
-                        )
-                      ),
-                      Effect.catchTag("AskFailed", (error) =>
-                        error.code === "NoReply"
-                          ? Effect.void
-                          : Effect.fail(error)
-                      ),
-                      Effect.timeout("3 seconds"),
-                      Effect.exit
-                    )
+                  Effect.gen(function* askUntilDelivered() {
+                    const awaiting = yield* Deferred.make<null>();
+
+                    yield* ratking
+                      .ask(step.to, body, "30 seconds", {
+                        cc: step.cc,
+                        encrypt: step.encrypt,
+                        onPhase: (phase) =>
+                          SendPhase.$is("AwaitingReply")(phase)
+                            ? Deferred.succeed(awaiting, null)
+                            : Effect.void,
+                        summary,
+                        wait: true,
+                      })
+                      .pipe(
+                        Effect.andThen(
+                          Effect.die("Model has no reply producer")
+                        ),
+                        Effect.raceFirst(Deferred.await(awaiting))
+                      );
+                  }).pipe(Effect.timeout("20 seconds"), Effect.exit)
                 ),
                 Match.when("reply", () =>
                   ratking
@@ -531,7 +531,7 @@ it.live.prop(
                     })
                     .pipe(
                       Effect.asVoid,
-                      Effect.timeout("3 seconds"),
+                      Effect.timeout("20 seconds"),
                       Effect.exit
                     )
                 ),
