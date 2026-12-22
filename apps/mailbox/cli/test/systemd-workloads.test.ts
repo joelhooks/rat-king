@@ -40,6 +40,7 @@ const fixture = Effect.fn("Test.scopedWorkload")(function* fixture(
   const home = yield* fs.makeTempDirectoryScoped();
 
   const {
+    hostedReaderSecret: _hostedReader,
     page: _page,
     push: _push,
     readerHeartbeats: _remote,
@@ -314,5 +315,5 @@ it.effect.prop(
       expect(legacy.stdout).toContain("Secret-store command refused");
       expect(yield* fs.readFileString(fallback)).toBe(`${home}/secrets`);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  { arbitrary: { runs: 3 } }
+  { arbitrary: { maxShrinks: 5, runs: 3 } }
 );
