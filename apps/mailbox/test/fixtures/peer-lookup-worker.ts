@@ -16,7 +16,6 @@ import { bundle } from "../../src/bundle.ts";
 import { Issuer as LiveIssuer } from "../../src/issuer-object.ts";
 import { issuerInstance } from "../../src/issuer-policy.ts";
 import {
-  armCheckMillis,
   armPeerLookupNsid,
   closePeerLookupNsid,
   discardPeerLookupNsid,
@@ -87,11 +86,16 @@ export class Issuer extends LiveIssuer {
   private readonly stageGate = Latch.makeUnsafe();
   private readonly staged = Latch.makeUnsafe();
   private readonly armFailures = new Set<string>();
+  private readonly heldArms = new Set<string>();
 
   releaseLookupFixtures() {
     this.reserveGate.openUnsafe();
     this.armGate.openUnsafe();
     this.stageGate.openUnsafe();
+  }
+
+  holdsArmCheck(correlationId: string) {
+    return this.heldArms.has(correlationId);
   }
 
   awaitStagedFixture() {
@@ -119,9 +123,13 @@ export class Issuer extends LiveIssuer {
 
     if (claim.correlationId.startsWith("arm-timeout-")) {
       this.armFailures.add(claim.correlationId);
+      this.heldArms.add(claim.correlationId);
 
       return Effect.runPromise(
         this.armGate.await.pipe(
+          Effect.andThen(
+            Effect.sync(() => this.heldArms.delete(claim.correlationId))
+          ),
           Effect.andThen(
             Effect.promise(() => super.activePeerLookup(claim, workerCommit))
           )
@@ -1261,6 +1269,9 @@ export default {
             const id = prefix + uuidV4Unsafe();
             yield* arm(id);
             const failed = yield* negative(absent, id);
+
+            const held = yield* Effect.promise(() => issuer.holdsArmCheck(id));
+
             yield* failed.flush;
 
             const expected =
@@ -1269,14 +1280,20 @@ export default {
             const retry = yield* negative(absent, id);
             yield* retry.flush;
             const state = yield* read(id);
+
+            const broken = Object.entries({
+              "the failed lookup keeps the wire": failed.wire === baseline.wire,
+              "the reply does not wait for a stuck arm check":
+                held === (prefix === "arm-timeout-"),
+              "the retry keeps the wire": retry.wire === baseline.wire,
+              "the window gathers no rows": state.rows?.length === 0,
+              "the window is inconclusive": state.state === "inconclusive",
+              [`the window blames ${expected}`]: state.reason === expected,
+            }).flatMap(([claim, holds]) => (holds ? [] : [claim]));
+
             yield* check(
-              failed.wire === baseline.wire &&
-                retry.wire === baseline.wire &&
-                failed.elapsed < armCheckMillis * 2 &&
-                state.state === "inconclusive" &&
-                state.reason === expected &&
-                state.rows?.length === 0,
-              `Failed admission must preserve the wire and prevent later clean evidence: ${prefix}`
+              broken.length === 0,
+              `Failed admission ${prefix}: not true that ${broken.join("; ")} (window ${state.state}, ${state.reason}, ${state.rows?.length} rows)`
             );
           }
         }
