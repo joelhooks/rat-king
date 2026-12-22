@@ -3,7 +3,7 @@ import type { HostedBindings } from "@rat-king/agent-runtime/hosted";
 import { Journal } from "@rat-king/agent-runtime/mailbox-loop";
 /* oxlint-disable typescript/promise-function-async -- Direct workerd RPC returns a Promise. */
 import * as Defs from "@rat-king/lexicon/defs";
-import { Clock, DateTime, Effect, Schema } from "effect";
+import { Clock, Effect, Schema } from "effect";
 import { flow } from "effect/Function";
 import { HttpClient } from "effect/http";
 
@@ -21,8 +21,11 @@ import {
   noticeSender,
   resolveAgentKey,
   resolveNoticeDesk,
+  resolveDeskName,
 } from "../../src/agent-mailbox.ts";
+import { base64url, serviceToken } from "../../src/auth.ts";
 import type { Bindings } from "../../src/bindings.ts";
+import hosted from "../../src/hosted-worker.ts";
 import { TestFailure } from "../celld.ts";
 import type { Mailbox } from "./hosted-activation-mailbox.ts";
 
@@ -36,27 +39,72 @@ export { Mailbox } from "./hosted-activation-mailbox.ts";
 
 let calls = 0;
 
+const gatewayResponse = (
+  call: number,
+  signal: AbortSignal | null | undefined
+) => {
+  if (call === 1) {
+    return Promise.reject(new TypeError("connection refused"));
+  }
+
+  if (call === 7) {
+    return Effect.runPromise(Effect.never, signal ? { signal } : {});
+  }
+
+  const code = [0, 0, 429, 500, 502, 503, 504][call] ?? (call === 11 ? 400 : 0);
+
+  if (code !== 0) {
+    return Promise.resolve(
+      Response.json(
+        { error: { message: "rejected", type: "request_error" } },
+        { status: code }
+      )
+    );
+  }
+
+  const headers = { "content-type": "text/event-stream" };
+
+  const partial =
+    'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"answer"},"finish_reason":null}]}\n\n';
+
+  if (call === 8) {
+    return Promise.resolve(
+      new Response(
+        new ReadableStream({
+          pull(controller) {
+            controller.error(new TypeError("stream dropped"));
+          },
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(partial));
+          },
+        }),
+        { headers }
+      )
+    );
+  }
+
+  const finish = call === 12 ? "content_filter" : "stop";
+  const end = `data: {"choices":[{"index":0,"delta":{},"finish_reason":"${finish}"}]}\n\ndata: [DONE]\n\n`;
+
+  return Promise.resolve(
+    new Response(call === 9 ? partial : partial + end, { headers })
+  );
+};
+
 const ProductionAgent = makeHostedAgent<Bindings & HostedBindings>({
-  desk: resolveNoticeDesk,
+  desk: resolveDeskName,
+  gatewayTimeoutMs: 150,
+  liveDesk: resolveNoticeDesk,
   mailbox: () => {
     const cache = {};
 
     return (env, did, signing) => agentMailbox(env, did, signing, cache);
   },
   noticeSender,
-  outbound: () => {
+  outbound: (_input, init) => {
     calls += 1;
 
-    if (calls <= 2) {
-      return Promise.reject(new TypeError("connection refused"));
-    }
-
-    return Promise.resolve(
-      Response.json(
-        { error: { message: "refused", type: "invalid_request_error" } },
-        { status: 400 }
-      )
-    );
+    return gatewayResponse(calls, init?.signal);
   },
   resolve: resolveAgentKey,
 });
@@ -75,6 +123,7 @@ export class Agent extends ProductionAgent {
 
     if (ctx.id.name === second) {
       Object.assign(rest, {
+        AGENT_DAILY_REQUESTS: "20",
         AGENT_MODEL: "gateway",
         MODEL_GATEWAY_BASE_URL: "https://gateway.example.invalid/v1",
         MODEL_GATEWAY_CREDENTIAL: "fixture",
@@ -115,7 +164,7 @@ export class Agent extends ProductionAgent {
 
   exhaustOnSubmission() {
     this.ctx.storage.sql.exec(
-      "CREATE TRIGGER drain_cap AFTER INSERT ON agent_threads WHEN (SELECT value FROM agent_loop_meta WHERE key='failures')='1' BEGIN INSERT OR REPLACE INTO agent_usage VALUES (CAST(unixepoch()/86400 AS INTEGER),10); END"
+      "CREATE TRIGGER drain_cap AFTER INSERT ON agent_threads WHEN (SELECT value FROM agent_loop_meta WHERE key='failures')='1' BEGIN INSERT OR REPLACE INTO agent_usage VALUES (CAST(unixepoch()/86400 AS INTEGER),20); END"
     );
   }
   restoreCap() {
@@ -161,6 +210,7 @@ export class Agent extends ProductionAgent {
 }
 
 interface Fixture extends Bindings {
+  readonly DESK_FIXTURE: string;
   readonly PHASE: string;
   readonly AGENT_IDENTITIES_CREDENTIAL: string;
   readonly AGENT: DurableObjectNamespace<Agent>;
@@ -169,6 +219,121 @@ interface Fixture extends Bindings {
 
 const assert = (condition: boolean, message: string) =>
   condition ? Effect.void : Effect.fail(new TestFailure({ message }));
+
+const read = Effect.fn("Test.hostedRead")(function* read(
+  env: Fixture,
+  method: "status" | "checkActivation",
+  caller?: typeof Identity.Type
+) {
+  const nsid = `sh.mschf.ratking.agent.${method}`;
+  const url = new URL(`/xrpc/${nsid}`, "https://mail.example.invalid");
+  url.searchParams.set("did", first);
+  const headers = new Headers();
+
+  if (caller) {
+    const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+
+    const token = yield* serviceToken(
+      {
+        aud: `${env.SERVICE_DID}#mailbox`,
+        exp: now + 60,
+        iat: now,
+        iss: caller.did,
+        jti: base64url(crypto.getRandomValues(new Uint8Array(16))),
+        lxm: nsid,
+      },
+      yield* importSigning(caller)
+    );
+
+    headers.set("authorization", `Bearer ${token}`);
+  }
+
+  return yield* Effect.promise(() =>
+    hosted.fetch(new Request(url, { headers }), env)
+  );
+});
+
+const deskIdentity = (env: Fixture) =>
+  Schema.decodeEffect(Schema.fromJsonString(Identity))(env.DESK_FIXTURE);
+
+const checkSetup = Effect.fn("Test.setup")(function* checkSetup(env: Fixture) {
+  const desk = yield* deskIdentity(env);
+
+  const [recipient, operator] = yield* Schema.decodeEffect(
+    Schema.fromJsonString(Schema.Tuple([Identity, Identity]))
+  )(env.AGENT_IDENTITIES_CREDENTIAL);
+
+  yield* assert(
+    (yield* read(env, "status")).status === 401,
+    "Anonymous agent status was not refused"
+  );
+  yield* assert(
+    (yield* read(env, "status", recipient)).status ===
+      (env.PHASE === "bad-signing" ? 401 : 403),
+    "Non-operator agent status was not refused"
+  );
+  yield* assert(
+    (yield* read(env, "status", operator)).status === 200,
+    "Operator could not read idle status"
+  );
+  yield* assert(
+    (yield* read(env, "checkActivation", operator)).status === 503,
+    "Offline notice desk cleared activation"
+  );
+
+  yield* Effect.scoped(
+    Effect.gen(function* live() {
+      yield* agentMailbox(env, desk.did, yield* importSigning(desk));
+      const response = yield* read(env, "checkActivation", operator);
+      yield* assert(
+        response.status === (env.PHASE === "seed" ? 200 : 503),
+        `Invalid activation result ${env.PHASE}: ${response.status}`
+      );
+    })
+  );
+  yield* assert(
+    (yield* read(env, "checkActivation", operator)).status === 503,
+    "Desk release did not revoke preflight"
+  );
+});
+
+const checkStatus = Effect.fn("Test.status")(function* checkStatus(
+  env: Fixture,
+  paused: boolean
+) {
+  const response = yield* read(env, "status", yield* deskIdentity(env));
+  yield* assert(
+    response.status === 200 &&
+      response.headers.get("cache-control") === "no-store",
+    "Desk could not read private status"
+  );
+
+  const status = yield* Schema.decodeUnknownEffect(
+    Schema.Struct({
+      consecutiveFailures: Schema.Int,
+      nextDrainAt: Schema.NullOr(Schema.Number),
+      oldestDeliveredAgeMs: Schema.NullOr(Schema.Number),
+      paused: Schema.Boolean,
+      pausedSince: Schema.NullOr(Schema.Number),
+      queuedNotices: Schema.Int,
+      requestsToday: Schema.Int,
+    })
+  )(yield* Effect.promise(() => response.json()), {
+    onExcessProperty: "error",
+  });
+
+  yield* assert(
+    status.paused === paused &&
+      status.consecutiveFailures === (paused ? 6 : 1) &&
+      status.requestsToday === 2 &&
+      status.queuedNotices === 0 &&
+      status.oldestDeliveredAgeMs !== null &&
+      status.oldestDeliveredAgeMs >= 0 &&
+      (status.pausedSince !== null) === paused &&
+      (status.nextDrainAt === null) === paused,
+    "Wrong aggregate agent status"
+  );
+});
 
 const provePause = Effect.fn("Test.provePause")(function* provePause(
   env: Fixture,
@@ -181,6 +346,7 @@ const provePause = Effect.fn("Test.provePause")(function* provePause(
   yield* Effect.promise(() => agent.makeDue());
   yield* Effect.promise(() => agent.tick());
   const partial = yield* Effect.promise(() => agent.evidence());
+  yield* checkStatus(env, false);
 
   yield* assert(
     partial.diagnostic[0]?.value === "list" &&
@@ -219,6 +385,7 @@ const provePause = Effect.fn("Test.provePause")(function* provePause(
   yield* Effect.promise(() => agent.makeDue());
   yield* Effect.promise(() => agent.tick());
   const paused = yield* Effect.promise(() => agent.counters());
+  yield* checkStatus(env, true);
   yield* assert(
     (yield* Effect.promise(() => agent.due())) === null &&
       (yield* Effect.promise(() => mailbox.redeliveries())) === 8 &&
@@ -255,11 +422,22 @@ const proveNoticeRecovery = Effect.fn("Test.noticeRecovery")(
         }
 
         const queued = yield* Effect.promise(() => agent.counters());
+        const response = yield* read(env, "status", yield* deskIdentity(env));
+        yield* Schema.decodeUnknownEffect(
+          Schema.Struct({
+            nextDrainAt: Schema.Null,
+            paused: Schema.Literal(true),
+            pausedSince: Schema.Number,
+            queuedNotices: Schema.Literal(1),
+          })
+        )(yield* Effect.promise(() => response.json()));
+        const alarm = Number(yield* Effect.promise(() => agent.due()));
+        const now = yield* Clock.currentTimeMillis;
         yield* assert(
           queued.queued === 1 &&
             queued.failures === 6 &&
-            Number(yield* Effect.promise(() => agent.due())) >=
-              (yield* Clock.currentTimeMillis) + 3_595_000,
+            alarm >= now + 3_595_000 &&
+            alarm <= now + 3_605_000,
           "A competing lease silenced the paused agent"
         );
       })
@@ -295,25 +473,114 @@ const proveGateway = Effect.fn("Test.gateway")(function* gateway(env: Fixture) {
   );
   yield* Effect.promise(() => peer.restoreCap());
 
-  for (let n = 1; n <= 3; n += 1) {
+  const inbox = env.MAILBOX.getByName(first);
+  const before = yield* Effect.promise(() => inbox.countMail());
+
+  for (let n = 1; n <= 10; n += 1) {
+    if (n > 6) {
+      yield* Effect.promise(() => peer.wake());
+    }
+
     yield* Effect.promise(() => peer.makeDue());
     yield* Effect.promise(() => peer.tick());
     const status = yield* Effect.promise(() => peer.counters());
     const evidence = yield* Effect.promise(() => peer.evidence());
+    const done = n === 10;
     yield* assert(
-      status.requests === 10 + n &&
+      status.requests === 20 + n &&
         status.calls === n &&
         status.sent === 2 &&
-        status.failures === (n === 3 ? 0 : n) &&
+        status.failures === (done ? 0 : Math.min(6, n)) &&
         evidence.submissions.length === 1 &&
         evidence.journal.some(
           ({ value }) =>
             Schema.is(Schema.String)(value) &&
-            value.includes(n === 3 ? '"failed"' : '"submitted"')
-        ),
+            value.includes(done ? '"acked"' : '"submitted"')
+        ) &&
+        (yield* Effect.promise(() => inbox.countMail())) ===
+          before + Number(done),
       `Gateway outcome ${n}: ${JSON.stringify(status)} ${JSON.stringify(evidence.diagnostic)}`
     );
   }
+});
+
+const gatewayCases = Effect.fn("Test.gatewayCases")(function* gatewayCases(
+  env: Fixture,
+  recipient: typeof Identity.Type,
+  sender: typeof Identity.Type
+) {
+  const peer = env.AGENT.getByName(second);
+
+  const outgoing = yield* prepare({
+    endpoint: "https://mail.example.invalid",
+    own: yield* ownIdentity(recipient),
+    peers: [yield* document(sender)],
+    serviceDid: env.SERVICE_DID,
+  }).pipe(
+    Effect.provideService(
+      HttpClient.HttpClient,
+      HttpClient.make(() => Effect.die("No outbound HTTP"))
+    )
+  );
+
+  for (let n = 0; n < 3; n += 1) {
+    const question = yield* outgoing.seal(second, "stub gateway", {
+      encrypt: true,
+    });
+
+    yield* Effect.scoped(
+      Effect.gen(function* ask() {
+        const client = yield* agentMailbox(
+          env,
+          first,
+          yield* importSigning(recipient)
+        );
+
+        yield* client.send(question);
+      })
+    );
+
+    if (n === 0) {
+      yield* proveGateway(env);
+      continue;
+    }
+
+    yield* Effect.promise(() => peer.makeDue());
+    yield* Effect.promise(() => peer.tick());
+    const result = yield* Effect.promise(() => peer.evidence());
+    yield* assert(
+      result.journal.filter(
+        ({ value }) =>
+          Schema.is(Schema.String)(value) && value.includes('"failed"')
+      ).length === n &&
+        (yield* Effect.promise(() => peer.counters())).failures === 0,
+      "HTTP 400 or provider refusal retried"
+    );
+  }
+});
+
+const configure = Effect.fn("Test.configure")(function* configure(
+  env: Fixture
+) {
+  if (env.PHASE !== "restart") {
+    yield* checkSetup(env);
+
+    if (env.PHASE !== "seed") {
+      return false;
+    }
+  }
+
+  for (const name of ["missing", "invalid", "zero", "unset"]) {
+    const disabled = env.AGENT.getByName(name);
+    yield* Effect.tryPromise(() => disabled.wake()).pipe(Effect.flip);
+    yield* Effect.promise(() => disabled.tick());
+    yield* assert(
+      (yield* Effect.promise(() => disabled.due())) === null,
+      "Disabled agent armed an alarm"
+    );
+  }
+
+  return true;
 });
 
 export default {
@@ -321,14 +588,8 @@ export default {
     Effect.fn("Test.hostedActivation")(function* hostedActivation(
       ...[, env]: readonly [controller: unknown, env: Fixture]
     ) {
-      for (const name of ["missing", "invalid", "zero", "unset"]) {
-        const disabled = env.AGENT.getByName(name);
-        yield* Effect.tryPromise(() => disabled.wake()).pipe(Effect.flip);
-        yield* Effect.promise(() => disabled.tick());
-        yield* assert(
-          (yield* Effect.promise(() => disabled.due())) === null,
-          "Disabled agent armed an alarm"
-        );
+      if (!(yield* configure(env))) {
+        return yield* Effect.void;
       }
 
       const [recipient, sender] = yield* Schema.decodeEffect(
@@ -356,25 +617,6 @@ export default {
       const signing = yield* importSigning(sender);
 
       if (env.PHASE === "seed") {
-        yield* Effect.tryPromise(() => agent.wake()).pipe(Effect.flip);
-
-        const expiresAt = DateTime.formatIso(
-          DateTime.makeUnsafe((yield* Clock.currentTimeMillis) + 60_000)
-        );
-
-        yield* Effect.promise(() =>
-          desk.acquireLease(
-            JSON.stringify({
-              did: "did:web:desk.example.invalid",
-              expiresAt,
-              harness: {
-                $type: "sh.mschf.ratking.runtime.lease#other",
-                kind: "fixture",
-                sessionId: "desk",
-              },
-            })
-          )
-        );
         yield* Effect.scoped(
           Effect.gen(function* sendBatch() {
             const client = yield* agentMailbox(env, second, signing);
@@ -398,6 +640,21 @@ export default {
         yield* assert(
           (yield* Effect.promise(() => mailbox.wakeEvidence())).length === 12,
           "Lost wake evidence retried or changed admission"
+        );
+        yield* assert(
+          (yield* Effect.promise(() => agent.due())) !== null,
+          "A sleeping desk blocked the wake"
+        );
+        const fixture = yield* deskIdentity(env);
+        yield* Effect.scoped(
+          Effect.gen(function* restartDesk() {
+            yield* agentMailbox(
+              env,
+              fixture.did,
+              yield* importSigning(fixture)
+            );
+            yield* Effect.promise(() => agent.wake());
+          })
         );
         yield* Effect.promise(() => mailbox.backdateAdmission());
         const start = yield* Clock.currentTimeMillis;
@@ -485,6 +742,11 @@ export default {
         held.requests === 10 && held.sent === 2,
         "Restart reset the budget or repeated a notice"
       );
+      yield* assert(
+        (yield* Effect.promise(() => agent.evidence())).submissions.length ===
+          10,
+        "A capped agent submitted new work"
+      );
       yield* Effect.promise(() => agent.nextWindow());
       yield* Effect.promise(() => agent.makeDue());
       yield* Effect.promise(() => agent.tick());
@@ -560,34 +822,7 @@ export default {
       yield* provePause(env, done.submissions.length);
       yield* proveNoticeRecovery(env, yield* importSigning(recipient));
 
-      const outgoing = yield* prepare({
-        endpoint: "https://mail.example.invalid",
-        own: yield* ownIdentity(recipient),
-        peers: [yield* document(sender)],
-        serviceDid: env.SERVICE_DID,
-      }).pipe(
-        Effect.provideService(
-          HttpClient.HttpClient,
-          HttpClient.make(() => Effect.die("No outbound HTTP"))
-        )
-      );
-
-      const question = yield* outgoing.seal(second, "stub gateway", {
-        encrypt: true,
-      });
-
-      yield* Effect.scoped(
-        Effect.gen(function* ask() {
-          const client = yield* agentMailbox(
-            env,
-            first,
-            yield* importSigning(recipient)
-          );
-
-          yield* client.send(question);
-        })
-      );
-      yield* proveGateway(env);
+      yield* gatewayCases(env, recipient, sender);
 
       return yield* Effect.void;
     }),

@@ -402,5 +402,6 @@ export const drainMailbox = Effect.fn("Agent.drainMailbox")(
     policy.limits?.drained();
 
     return { more: false, retryAt };
-  }
+  },
+  Effect.tap(() => AgentHarness.use((harness) => harness.finishCompaction()))
 );

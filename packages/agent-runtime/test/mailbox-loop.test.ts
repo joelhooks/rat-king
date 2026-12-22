@@ -73,6 +73,7 @@ it.effect.prop(
         },
       }));
 
+      const settled: number[] = [];
       yield* drainMailbox({
         wakeSince: Date.parse("2020-01-01T00:00:00Z"),
       }).pipe(
@@ -121,7 +122,10 @@ it.effect.prop(
                 }),
             }),
             Layer.succeed(AgentHarness, {
-              finishCompaction: () => Effect.void,
+              finishCompaction: () =>
+                Effect.sync(() => {
+                  settled.push(acknowledged.length + failures.length);
+                }),
               reconcile: () => Effect.void,
               resume: () => Effect.void,
               submit: ({ content }) =>
@@ -139,6 +143,7 @@ it.effect.prop(
         )
       );
 
+      expect(settled).toEqual([3]);
       expect(submitted).toEqual(["input-0", "input-2"]);
       expect(replies).toEqual([senderDid, senderDid]);
       expect(acknowledged).toEqual([ids[0], ids[2]]);

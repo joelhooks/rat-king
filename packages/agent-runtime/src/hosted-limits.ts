@@ -57,7 +57,7 @@ const Wire = Schema.fromJsonString(Defs.EncryptedEnvelope);
 
 const reasons = {
   gateway:
-    "The model gateway is unreachable. Mail is held for retry. After six failures the agent pauses; send a new message after recovery to resume.",
+    "The model gateway is unavailable or the answer was interrupted. Mail is held for retry. After six failures the agent pauses; send a new message after recovery to resume.",
   paused:
     "Six drains failed. Mail is held. The next wake resumes processing; send a new message to wake this agent.",
   quota:
@@ -315,7 +315,7 @@ export const hostedLimits = (
         Effect.fail(
           new HarnessFailure({
             operation: "gateway",
-            reason: "Model gateway connection failed; submission held",
+            reason: "Model gateway interrupted; submission held",
           })
         )
       );

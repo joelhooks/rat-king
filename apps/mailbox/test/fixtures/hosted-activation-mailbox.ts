@@ -1,4 +1,4 @@
-import { Mailbox as ProductionMailbox } from "../../src/worker.ts";
+import { Mailbox as ProductionMailbox } from "../../src/hosted-worker.ts";
 import { TestFailure } from "../celld.ts";
 
 export class Mailbox extends ProductionMailbox {

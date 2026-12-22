@@ -48,7 +48,7 @@ const rpc = <A>(operation: string, run: () => Promise<A>) =>
     try: run,
   });
 
-const resolveDeskName = Effect.fn("AgentMailbox.noticeDesk")(
+export const resolveDeskName = Effect.fn("AgentMailbox.noticeDesk")(
   function* resolveNoticeDesk(env: Bindings, name: string) {
     const validated = yield* Schema.decodeEffect(AgentName)(name);
     const { ISSUER: issuers, ISSUER_DID_TEMPLATE: template } = env;
