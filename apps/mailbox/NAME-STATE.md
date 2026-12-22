@@ -1,6 +1,6 @@
 # Deploy the standing projection
 
-Mailbox cells still own leases and enforced retirements. The Issuer owns only the enumerable copy. `observedAt` records when the source captured standing, not a promise that a reader can acquire a lease. A missing or conflicting projection row is `unknown`. `recordRetired` still writes only the legacy index; it does not assert cell retirement and is not a source for the projection.
+Mailbox cells still own leases and enforced retirements. The Issuer owns only the enumerable copy. `observedAt` records when the source captured standing, not a promise that a reader can acquire a lease. A missing or conflicting projection row is `unknown`. `recordRetired` still writes only the legacy index; it does not assert cell retirement and is not a source for the projection. The Issuer drops an index entry when it accepts unretired standing for that DID captured at or after the entry's `retiredAt`, so a holder who takes the lease again leaves no stale entry.
 
 ## Before enabling a view: cover its enumeration signers
 
