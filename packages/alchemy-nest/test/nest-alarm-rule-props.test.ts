@@ -444,7 +444,9 @@ it.prop(
     });
 
     expect(strandedReading(item, now)).toEqual({ status: "ok" });
-    expect(quietMailNames([item], now)).toEqual(new Set([item.name]));
+    expect(quietMailNames({ readers: null, wakes: [item] }, now)).toEqual(
+      new Set([item.name])
+    );
   }
 );
 
@@ -552,7 +554,7 @@ it.prop(
       ...(configured ? { configured: true } : undefined),
     });
 
-    const readings = mailReadings([item], now);
+    const readings = mailReadings({ readers: null, wakes: [item] }, now);
     expect(Object.hasOwn(readings, `reader.absent/${name}`)).toBe(configured);
     expect(readings[`mail.stranded/${name}`]).toEqual({ status: "ok" });
   }

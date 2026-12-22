@@ -258,9 +258,13 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
   });
 
   let lastHold: string | undefined;
+  let boundedHold = false;
+  let looked = false;
 
-  const hold = (reason: string) =>
+  const hold = (reason: string, bounded = false) =>
     Effect.gen(function* recordHold() {
+      boundedHold = bounded;
+
       if (reason !== lastHold) {
         lastHold = reason;
         yield* Effect.logInfo("T3 relay holding mail", { name, reason });
@@ -511,6 +515,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
     if (accepted === "unavailable") {
       lastHold = "backoff";
+      boundedHold = false;
       yield* receipts.unavailable(name, checks.settledRun, checks.checkedAt);
 
       return;
@@ -556,6 +561,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       yield* Clock.currentTimeMillis
     );
     lastHold = undefined;
+    boundedHold = false;
     yield* Effect.logInfo("T3 relay accepted a mail batch", {
       count: batch.length,
       delivery: accepted.delivery,
@@ -739,6 +745,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     const attempt = Effect.gen(function* attemptDelivery() {
       if (!plan.trigger) {
         lastHold = undefined;
+        boundedHold = false;
 
         return true;
       }
@@ -753,13 +760,20 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       const cap = config.wakesPerHour ?? 6;
       const blocked = wakeBlock(bar, now, cap);
 
-      const overdue = batch.find(
-        ({ judged }) =>
-          Verdicts.$is("Now")(judged.verdict) &&
-          now - judged.seenAt >= 120_000 + (judged.urgent ? 0 : quietMs)
-      );
+      const overdue = batch.find(({ judged }) => {
+        const patience = judged.urgent ? 0 : quietMs;
 
-      if (overdue !== undefined) {
+        return (
+          Verdicts.$is("Now")(judged.verdict) &&
+          now - judged.seenAt >= 120_000 + (boundedHold ? maxHoldMs : patience)
+        );
+      });
+
+      const firstLook = !looked;
+
+      looked = true;
+
+      if (overdue !== undefined && !firstLook) {
         yield* alarm(
           `overdue:${overdue.item.mail.received.id}`,
           overdueCause(now).pipe(
