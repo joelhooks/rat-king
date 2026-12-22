@@ -1,0 +1,86 @@
+{
+  "lexicon": 1,
+  "id": "sh.mschf.ratking.agent.dropTarget",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "Only a configured operator can read the single submitted question still delivered after a hosted drain failure. The result is not a reservation. A drop rechecks the exact sender and message.",
+      "parameters": {
+        "type": "params",
+        "required": [
+          "did"
+        ],
+        "properties": {
+          "did": {
+            "type": "string",
+            "format": "did"
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "senderDid",
+            "messageId"
+          ],
+          "properties": {
+            "senderDid": {
+              "type": "string",
+              "format": "did"
+            },
+            "messageId": {
+              "type": "string",
+              "format": "tid"
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "InvalidRequest"
+        },
+        {
+          "name": "AuthRequired"
+        },
+        {
+          "name": "Forbidden"
+        },
+        {
+          "name": "NotHosted"
+        },
+        {
+          "name": "MethodNotAllowed"
+        },
+        {
+          "name": "AgentBusy"
+        },
+        {
+          "name": "InvalidWakeSince"
+        },
+        {
+          "name": "InvalidLimits"
+        },
+        {
+          "name": "NoFailedDrain"
+        },
+        {
+          "name": "MissingJournal"
+        },
+        {
+          "name": "MalformedJournal"
+        },
+        {
+          "name": "NoDropTarget"
+        },
+        {
+          "name": "AmbiguousTarget"
+        },
+        {
+          "name": "MailboxUnavailable"
+        }
+      ]
+    }
+  }
+}

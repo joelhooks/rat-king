@@ -20,6 +20,7 @@ import { agentMailbox, hostedAdapter } from "../../src/agent-mailbox.ts";
 import { base64url, serviceToken } from "../../src/auth.ts";
 import type { Bindings } from "../../src/bindings.ts";
 import hosted from "../../src/hosted-worker.ts";
+import ordinary from "../../src/worker.ts";
 import { TestFailure } from "../celld.ts";
 import type { Mailbox } from "./hosted-activation-mailbox.ts";
 
@@ -34,6 +35,12 @@ export { Mailbox } from "./hosted-activation-mailbox.ts";
 let calls = 0;
 
 const transient = [
+  "retired",
+  "retiredFrame",
+  404,
+  "retired",
+  "retiredFrame",
+  404,
   "refused",
   429,
   500,
@@ -109,6 +116,14 @@ const delayed = (mode: "steady" | "silence" | "endless") => {
   return new Response(stream, { headers: headersSse });
 };
 
+const retired = {
+  error: {
+    code: "model_not_found",
+    message: "Unknown model",
+    type: "invalid_request_error",
+  },
+};
+
 const frames = {
   context:
     'data: {"error":{"code":"context_length_exceeded","message":"too long"}}\n\n',
@@ -119,8 +134,12 @@ const frames = {
     'data: {"error":{"type":"invalid_request_error","message":"bad input"}}\n\n',
   overload: `${partial}data: {"error":{"message":"Overloaded","type":"overloaded_error","code":529}}\n\n`,
   proxy: `${partial}data: {"error":{"message":"upstream connect error","type":"server_error","code":502}}\n\ndata: [DONE]\n\n`,
+  retiredFrame: `${partial}data: ${JSON.stringify(retired)}\n\ndata: [DONE]\n\n`,
   truncated: partial,
 };
+
+const isFrame = (mode: string | undefined): mode is keyof typeof frames =>
+  mode !== undefined && Object.hasOwn(frames, mode);
 
 const gatewayResponse = (
   call: number,
@@ -137,7 +156,15 @@ const gatewayResponse = (
     );
   }
 
+  if (isFrame(mode)) {
+    return Promise.resolve(new Response(frames[mode], { headers: headersSse }));
+  }
+
   switch (mode) {
+    case "retired": {
+      return Promise.resolve(Response.json(retired, { status: 400 }));
+    }
+
     case "refused": {
       return Promise.reject(new TypeError("connection refused"));
     }
@@ -185,18 +212,9 @@ const gatewayResponse = (
       );
     }
 
-    case undefined:
-    case "credential":
-    case "context":
-    case "filter":
-    case "invalid":
-    case "overload":
-    case "proxy":
-    case "truncated": {
+    case undefined: {
       return Promise.resolve(
-        new Response(mode === undefined ? partial + success : frames[mode], {
-          headers: headersSse,
-        })
+        new Response(partial + success, { headers: headersSse })
       );
     }
 
@@ -264,6 +282,71 @@ export class Agent extends ProductionAgent {
     );
   }
 
+  private lookupFault: "fail" | "busy" | undefined;
+
+  nextLookup(fault: "fail" | "busy") {
+    this.lookupFault = fault;
+  }
+
+  override dropTarget() {
+    const fault = this.lookupFault;
+    this.lookupFault = undefined;
+
+    if (fault === "fail") {
+      throw new TestFailure({ message: "Fixture agent unavailable" });
+    }
+
+    if (fault === "busy") {
+      this.ctx.waitUntil(super.alarm());
+    }
+
+    return super.dropTarget();
+  }
+
+  hideJournal(hidden: boolean) {
+    this.ctx.storage.sql.exec(
+      hidden
+        ? "ALTER TABLE agent_loop RENAME TO hidden_loop"
+        : "ALTER TABLE hidden_loop RENAME TO agent_loop"
+    );
+  }
+
+  submission(
+    from: string,
+    to: string,
+    op: "move" | "copy" | "remove" | "bad" | "invalid"
+  ) {
+    const { sql } = this.ctx.storage;
+
+    if (op === "move") {
+      sql.exec(
+        "UPDATE agent_loop SET request_id=? WHERE request_id=?",
+        to,
+        from
+      );
+    } else if (op === "remove") {
+      sql.exec("DELETE FROM agent_loop WHERE request_id=?", to);
+    } else if (op === "copy") {
+      sql.exec(
+        "INSERT INTO agent_loop SELECT ?,value FROM agent_loop WHERE request_id=?",
+        to,
+        from
+      );
+    } else {
+      sql.exec(
+        "INSERT INTO agent_loop VALUES (?,?)",
+        to,
+        op === "bad" ? '{"_tag":"submitted"}' : "{"
+      );
+    }
+
+    return [
+      ...sql.exec(
+        "SELECT request_id FROM agent_loop WHERE CASE WHEN json_valid(value) THEN json_extract(value,'$._tag')='submitted' ELSE 0 END"
+      ),
+    ].length;
+  }
+
   crashAtPause() {
     this.ctx.storage.sql.exec(
       "UPDATE agent_loop_meta SET value='6' WHERE key='failures'"
@@ -322,6 +405,7 @@ export class Agent extends ProductionAgent {
 
 interface Fixture extends Bindings {
   readonly DESK_FIXTURE: string;
+  readonly OPERATOR_FIXTURE: string;
   readonly PHASE: string;
   readonly AGENT_IDENTITIES_CREDENTIAL: string;
   readonly AGENT: DurableObjectNamespace<Agent>;
@@ -333,17 +417,28 @@ const assert = (condition: boolean, message: string) =>
 
 const read = Effect.fn("Test.hostedRead")(function* read(
   env: Fixture,
-  method: "status" | "checkActivation" | "drop",
+  method: "status" | "checkActivation" | "drop" | "dropTarget",
   caller?: typeof Identity.Type,
   options: {
-    readonly did?: string;
+    readonly did?: string | null;
+    readonly duplicate?: boolean;
+    readonly wrongMethod?: boolean;
+    readonly ordinary?: boolean;
     readonly body?: string;
     readonly verb?: string;
   } = {}
 ) {
   const nsid = `sh.mschf.ratking.agent.${method}`;
   const url = new URL(`/xrpc/${nsid}`, "https://mail.example.invalid");
-  url.searchParams.set("did", options.did ?? first);
+
+  if (options.did !== null) {
+    url.searchParams.set("did", options.did ?? first);
+  }
+
+  if (options.duplicate === true) {
+    url.searchParams.append("did", first);
+  }
+
   const headers = new Headers();
 
   if (caller) {
@@ -356,7 +451,8 @@ const read = Effect.fn("Test.hostedRead")(function* read(
         iat: now,
         iss: caller.did,
         jti: base64url(crypto.getRandomValues(new Uint8Array(16))),
-        lxm: nsid,
+        lxm:
+          options.wrongMethod === true ? "sh.mschf.ratking.agent.drop" : nsid,
       },
       yield* importSigning(caller)
     );
@@ -365,7 +461,7 @@ const read = Effect.fn("Test.hostedRead")(function* read(
   }
 
   return yield* Effect.promise(() =>
-    hosted.fetch(
+    (options.ordinary === true ? ordinary : hosted).fetch(
       new Request(url, {
         body: options.body ?? null,
         headers,
@@ -379,10 +475,15 @@ const read = Effect.fn("Test.hostedRead")(function* read(
 const deskIdentity = (env: Fixture) =>
   Schema.decodeEffect(Schema.fromJsonString(Identity))(env.DESK_FIXTURE);
 
+const operatorIdentity = (env: Fixture) =>
+  Schema.decodeEffect(Schema.fromJsonString(Identity))(env.OPERATOR_FIXTURE);
+
 const checkSetup = Effect.fn("Test.setup")(function* checkSetup(env: Fixture) {
   const desk = yield* deskIdentity(env);
 
-  const [recipient, operator] = yield* Schema.decodeEffect(
+  const operator = yield* operatorIdentity(env);
+
+  const [recipient] = yield* Schema.decodeEffect(
     Schema.fromJsonString(Schema.Tuple([Identity, Identity]))
   )(env.AGENT_IDENTITIES_CREDENTIAL);
 
@@ -639,11 +740,194 @@ const proveGateway = Effect.fn("Test.gateway")(function* gateway(env: Fixture) {
   }
 });
 
+const refusedTarget = Effect.fn("Test.refusedTarget")(function* refusedTarget(
+  env: Fixture,
+  reason: string,
+  code = 409,
+  options: Parameters<typeof read>[3] = {}
+) {
+  const response = yield* read(
+    env,
+    "dropTarget",
+    yield* operatorIdentity(env),
+    { did: second, ...options }
+  );
+
+  yield* assert(
+    response.status === code &&
+      response.headers.get("cache-control") === "no-store" &&
+      (yield* Effect.promise(() => response.text())) ===
+        JSON.stringify({ error: reason }),
+    `Expected ${reason} (${code}), got ${response.status}`
+  );
+});
+
+const targetRouting = Effect.fn("Test.targetRouting")(function* targetRouting(
+  env: Fixture
+) {
+  yield* refusedTarget(env, "NoFailedDrain");
+  yield* refusedTarget(env, "InvalidRequest", 400, { did: null });
+  yield* refusedTarget(env, "InvalidRequest", 400, { did: "bad" });
+  yield* refusedTarget(env, "InvalidRequest", 400, { duplicate: true });
+  yield* refusedTarget(env, "NotHosted", 404, {
+    did: "did:web:other.example.invalid",
+  });
+  yield* refusedTarget(env, "AuthRequired", 401, { wrongMethod: true });
+  yield* refusedTarget(env, "MethodNotAllowed", 405, { verb: "POST" });
+  yield* assert(
+    (yield* read(env, "dropTarget", yield* operatorIdentity(env), {
+      did: second,
+      ordinary: true,
+    })).status === 404,
+    "Lookup on mailbox-only worker"
+  );
+  const peer = env.AGENT.getByName(second);
+  yield* Effect.promise(() => peer.nextLookup("fail"));
+  yield* refusedTarget(env, "MailboxUnavailable", 503);
+  yield* Effect.promise(() => peer.nextLookup("busy"));
+  yield* refusedTarget(env, "AgentBusy");
+});
+
+const lookupTarget = Effect.fn("Test.lookupTarget")(function* lookupTarget(
+  env: Fixture,
+  stuck: Defs.MessageRefValue
+) {
+  const operator = yield* operatorIdentity(env);
+
+  const agents = yield* Schema.decodeEffect(
+    Schema.fromJsonString(Schema.Tuple([Identity, Identity]))
+  )(env.AGENT_IDENTITIES_CREDENTIAL);
+
+  for (const caller of [undefined, ...agents, yield* deskIdentity(env)]) {
+    for (const method of ["dropTarget", "drop"] as const) {
+      const response = yield* read(
+        env,
+        method,
+        caller,
+        method === "drop"
+          ? { body: JSON.stringify(stuck), did: second, verb: "POST" }
+          : { did: second }
+      );
+
+      yield* assert(
+        response.status === (caller ? 403 : 401) &&
+          (yield* Effect.promise(() => response.text())) ===
+            (method === "drop"
+              ? ""
+              : JSON.stringify({
+                  error: caller ? "Forbidden" : "AuthRequired",
+                })),
+        "Non-operator could inspect or drop a question"
+      );
+    }
+  }
+
+  const response = yield* read(env, "dropTarget", operator, { did: second });
+  yield* assert(
+    response.status === 200 &&
+      response.headers.get("cache-control") === "no-store",
+    "Operator could not look up a private target"
+  );
+  const body = yield* Effect.promise(() => response.text());
+
+  const found = yield* Schema.decodeEffect(
+    Schema.fromJsonString(
+      Schema.Struct({
+        messageId: Schema.String,
+        senderDid: Schema.String,
+      })
+    ),
+    { onExcessProperty: "error" }
+  )(body);
+
+  yield* assert(
+    found.senderDid === stuck.senderDid && found.messageId === stuck.messageId,
+    "Wrong submitted question"
+  );
+
+  return body;
+});
+
+const key = (ref: Defs.MessageRefValue) => `${ref.senderDid}/${ref.messageId}`;
+
+const journalCases = Effect.fn("Test.journalCases")(function* journalCases(
+  env: Fixture,
+  stuck: Defs.MessageRefValue,
+  next: Defs.MessageRefValue,
+  race: Defs.MessageRefValue
+) {
+  const peer = env.AGENT.getByName(second);
+  const mailbox = env.MAILBOX.getByName(second);
+
+  const change = (
+    op: Parameters<Agent["submission"]>[2],
+    to: string,
+    from = key(stuck)
+  ) => Effect.promise(() => peer.submission(from, to, op));
+
+  const operator = yield* operatorIdentity(env);
+  yield* Effect.promise(() => peer.hideJournal(true));
+  yield* refusedTarget(env, "MissingJournal");
+  yield* assert(
+    (yield* read(env, "drop", operator, {
+      body: JSON.stringify(stuck),
+      did: second,
+      verb: "POST",
+    })).status === 409,
+    "Drop without journal"
+  );
+  yield* Effect.promise(() => peer.hideJournal(false));
+
+  for (const [op, id] of [
+    ["copy", "bad"],
+    ["copy", `${key(stuck)}/extra`],
+    ["copy", "bad/bad"],
+    ["bad", key(race)],
+    ["invalid", key(race)],
+  ] as const) {
+    yield* change(op, id);
+    yield* refusedTarget(env, "MalformedJournal");
+    yield* change("remove", id);
+  }
+
+  yield* change("copy", key(next));
+  yield* refusedTarget(env, "AmbiguousTarget");
+  yield* change("remove", key(next));
+  yield* Effect.promise(() => mailbox.nextLookup("timeout"));
+  yield* refusedTarget(env, "MailboxUnavailable", 503);
+  yield* Effect.promise(() => mailbox.nextLookup("fail"));
+  yield* refusedTarget(env, "MailboxUnavailable", 503);
+
+  const count = yield* change("move", key(race));
+  const status = yield* Effect.promise(() => peer.status());
+  yield* assert(
+    count === 1 &&
+      status.consecutiveFailures > 0 &&
+      (yield* Effect.promise(() => mailbox.receipt(race.messageId))).state ===
+        "delivered",
+    "Expected exactly one submitted live target"
+  );
+  yield* Effect.promise(() => mailbox.nextLookup("settle"));
+  yield* refusedTarget(env, "NoDropTarget");
+  yield* assert(
+    (yield* Effect.promise(() => mailbox.receipt(race.messageId))).state ===
+      "failed",
+    "Lookup did not race settlement"
+  );
+  yield* refusedTarget(env, "NoDropTarget");
+  yield* change("copy", key(stuck), key(race));
+  const body = yield* lookupTarget(env, stuck);
+  yield* change("remove", key(race));
+
+  return body;
+});
+
 const proveDrop = Effect.fn("Test.proveDrop")(function* proveDrop(
   env: Fixture,
   operator: typeof Identity.Type,
   stuck: Defs.MessageRefValue,
-  next: Defs.MessageRefValue
+  next: Defs.MessageRefValue,
+  race: Defs.MessageRefValue
 ) {
   const peer = env.AGENT.getByName(second);
   const mailbox = env.MAILBOX.getByName(second);
@@ -667,15 +951,7 @@ const proveDrop = Effect.fn("Test.proveDrop")(function* proveDrop(
   const drop = (caller: typeof Identity.Type | undefined, body: string) =>
     read(env, "drop", caller, { body, did: second, verb: "POST" });
 
-  const body = JSON.stringify(stuck);
-  yield* assert(
-    (yield* drop(undefined, body)).status === 401,
-    "Anonymous drop accepted"
-  );
-  yield* assert(
-    (yield* drop(yield* deskIdentity(env), body)).status === 403,
-    "Notice desk could drop mail"
-  );
+  const body = yield* journalCases(env, stuck, next, race);
   yield* assert(
     (yield* read(env, "drop", operator, { did: second })).status === 405,
     "GET dropped mail"
@@ -706,6 +982,7 @@ const proveDrop = Effect.fn("Test.proveDrop")(function* proveDrop(
     (yield* drop(operator, body)).status === 409,
     "Repeated drop affected another question"
   );
+  yield* refusedTarget(env, "NoDropTarget");
   const resume = yield* read(env, "status", operator, { did: second });
   yield* Schema.decodeUnknownEffect(
     Schema.Struct({
@@ -792,7 +1069,7 @@ const gatewayCases = Effect.fn("Test.gatewayCases")(function* gatewayCases(
     );
   }
 
-  const [stuck, next] = yield* Effect.scoped(
+  const [stuck, next, race] = yield* Effect.scoped(
     Effect.gen(function* queued() {
       const client = yield* agentMailbox(
         env,
@@ -836,11 +1113,12 @@ const gatewayCases = Effect.fn("Test.gatewayCases")(function* gatewayCases(
         "Age measured newest delivery"
       );
 
-      return [older, newer] as const;
+      return [older, newer, yield* inject()] as const;
     })
   );
 
-  yield* proveDrop(env, sender, stuck, next);
+  yield* targetRouting(env);
+  yield* proveDrop(env, yield* operatorIdentity(env), stuck, next, race);
 });
 
 const configure = Effect.fn("Test.configure")(function* configure(
@@ -856,6 +1134,18 @@ const configure = Effect.fn("Test.configure")(function* configure(
 
   for (const name of ["missing", "invalid", "zero", "unset"]) {
     const disabled = env.AGENT.getByName(name);
+
+    const reason = yield* Effect.promise<ReturnType<Agent["dropTarget"]>>(() =>
+      disabled.dropTarget()
+    );
+
+    yield* assert(
+      reason ===
+        (name === "missing" || name === "invalid"
+          ? "InvalidWakeSince"
+          : "InvalidLimits"),
+      "Misconfigured agent reported no target"
+    );
     yield* Effect.tryPromise(() => disabled.wake()).pipe(Effect.flip);
     yield* Effect.promise(() => disabled.tick());
     yield* assert(

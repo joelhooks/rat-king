@@ -1,7 +1,44 @@
+/* oxlint-disable typescript/promise-function-async -- Keep direct workerd RPC promise boundaries. */
+import { Effect } from "effect";
+
 import { Mailbox as ProductionMailbox } from "../../src/hosted-worker.ts";
 import { TestFailure } from "../celld.ts";
 
 export class Mailbox extends ProductionMailbox {
+  private lookupFault: "fail" | "settle" | "timeout" | undefined;
+
+  nextLookup(fault: "fail" | "settle" | "timeout") {
+    this.lookupFault = fault;
+  }
+
+  override deliveredTargets(
+    messages: Parameters<ProductionMailbox["deliveredTargets"]>[0]
+  ) {
+    const fault = this.lookupFault;
+    this.lookupFault = undefined;
+
+    if (fault === "fail") {
+      throw new TestFailure({ message: "Fixture mailbox unavailable" });
+    }
+
+    if (fault === "timeout") {
+      return Effect.runPromise(Effect.sleep("7 seconds").pipe(Effect.as([])));
+    }
+
+    const [message] = messages;
+
+    if (fault === "settle" && message && messages.length === 1) {
+      return this.settle(
+        message.senderDid,
+        message.messageId,
+        "fail",
+        "Fixture settled"
+      ).then(() => super.deliveredTargets(messages));
+    }
+
+    return super.deliveredTargets(messages);
+  }
+
   override recordWake(
     sender: string,
     tid: string,

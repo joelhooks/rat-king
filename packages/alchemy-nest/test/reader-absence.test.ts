@@ -86,7 +86,7 @@ for (const mode of ["live lease", "empty backlog"] as const) {
           io.ports
         );
 
-        expect(journal.alarms[key]?.value).toBe("ok");
+        expect(journal.alarms[key]).toBeUndefined();
         expect(io.sent).toEqual([]);
         expect(io.pages).toEqual([]);
       })

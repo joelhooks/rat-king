@@ -17,7 +17,7 @@ This app calls `@rat-king/ratking-client` directly. It does not shell out to the
 | `whoami` | `{}` | Public name and DID only. |
 | `send` | `to`, `summary`, `message`; optional `cc`, `ccOnPurpose`, `encrypt`, `quiet` | Signed plaintext by default. Set `encrypt: true` for sensitive mail. CC copies are quiet. |
 | `ask` | Send fields; optional `dueBy` | Asynchronous ask. Quiet asks are refused. The reply arrives as mail. |
-| `reply` | `replyTo`, `summary`, `message`; optional `to`, `replyAll`, `encrypt`, `quiet` | Reply to a full message id. Reply-all is the client default. |
+| `reply` | `replyTo`, `summary`, `message`; optional `to`, `cc`, `ccOnPurpose`, `replyAll`, `encrypt`, `quiet` | Reply to a full message id. Reply-all is the client default; `cc` adds names, each with a quiet copy. |
 | `inbox` | Optional nonnegative `after` sequence | Peek without acquiring a lease or acknowledging. Continue with `after: throughSeq` while `hasMore` is true. |
 | `read` | `id` | Read a full id from mailbox history. No acknowledgement. |
 | `ack` | Nonempty `ids` array | Settle only selected unsettled ids under a short lease. Refuse `LeaseHeld` when another reader owns the name. |

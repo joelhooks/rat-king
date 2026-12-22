@@ -27,10 +27,11 @@ const requestError = Schema.Literals([
 ]);
 
 const transientStatus = (status: number) =>
-  [401, 403, 408, 429].includes(status) || status >= 500;
+  [401, 403, 404, 408, 429].includes(status) || status >= 500;
 
 const gatewayCode = Schema.Union([
   Schema.Literals([
+    "model_not_found",
     "authentication_error",
     "permission_error",
     "rate_limit_exceeded",
@@ -41,7 +42,7 @@ const gatewayCode = Schema.Union([
     Schema.isPattern(/api[_-]?key|credential|unauthorized/iu)
   ),
   Schema.Number.check(Schema.makeFilter(transientStatus)),
-  Schema.String.check(Schema.isPattern(/^(?:401|403|408|429|5\d\d)$/u)),
+  Schema.String.check(Schema.isPattern(/^(?:401|403|404|408|429|5\d\d)$/u)),
 ]);
 
 const gatewayError = Schema.is(
@@ -131,20 +132,40 @@ const complete = (text: string) => {
   return done;
 };
 
+const missingModel = Schema.is(
+  Schema.Union([
+    Schema.Struct({ code: Schema.Literal("model_not_found") }),
+    Schema.Struct({ type: Schema.Literal("model_not_found") }),
+  ])
+);
+
+const retiredModel = (body: string) => {
+  const parsed = frame(body);
+
+  if (Option.isNone(parsed)) {
+    return false;
+  }
+
+  const { value } = parsed;
+
+  return missingModel(withError(value) ? value.error : value);
+};
+
 const finishStream = Effect.fn("Gateway.finishStream")(function* finishStream(
   response: Response,
   silenceMs: number
 ) {
-  if (!response.ok) {
+  if (!response.ok && (response.status < 400 || response.body === null)) {
     return response;
   }
 
   if (
-    response.headers
-      .get("content-type")
-      ?.split(";")[0]
-      ?.trim()
-      .toLowerCase() !== "text/event-stream" ||
+    (response.ok &&
+      response.headers
+        .get("content-type")
+        ?.split(";")[0]
+        ?.trim()
+        .toLowerCase() !== "text/event-stream") ||
     response.body === null
   ) {
     return yield* unavailable();
@@ -196,7 +217,7 @@ const finishStream = Effect.fn("Gateway.finishStream")(function* finishStream(
 
   text += decoder.decode();
 
-  if (!complete(text)) {
+  if (response.ok ? !complete(text) : retiredModel(text)) {
     return yield* unavailable();
   }
 

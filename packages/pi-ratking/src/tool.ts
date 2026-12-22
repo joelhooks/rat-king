@@ -446,7 +446,7 @@ A send whose body, summary, attachments or record carries a credential (private 
 
 Address agents by Rat King name (for example switchboard, or project/row). list defaults to non-retired names, hides session/probe/canary names, and marks role targets. match filters names (a trailing / means prefix). status: live, idle, retired or unknown (or an array) selects observed standing. Live means the projected lease has not expired; unknown means standing was not verified. Degraded directories can return index-only results. Short or empty pages can still have a cursor. all: true includes retired and ephemeral names and DIDs without waking readers. Default pages use limit and offset; explicit status/all pages return cursor: for continuation with the same filters, up to 100 names and under 4 KB.
 
-send and ask accept cc: ["name", ...]. to: is for whoever must act, and wakes them unless quiet: true requests next-turn or digest delivery. quiet is not for asks. cc: is for whoever should know: a quiet copy that does not wake. A send whose message or summary addresses a cc'd name (@name, or an "ask for name" line) is refused; pass ccOnPurpose: true if the cc is deliberate. reply defaults to reply-all; replyAll: false answers only the sender. To answer a message that arrived before this Pi's reader last started, add to: the asker's name. handled with replyTo confirms a relayed original to its desk without replying to the sender.
+send, ask and reply accept cc: ["name", ...]. to: is for whoever must act, and wakes them unless quiet: true requests next-turn or digest delivery. quiet is not for asks. cc: is for whoever should know: a quiet copy that does not wake. A send whose message or summary addresses a cc'd name (@name, or an "ask for name" line) is refused; pass ccOnPurpose: true if the cc is deliberate. reply defaults to reply-all, and its cc adds names; replyAll: false answers only the sender and any cc. To answer a message that arrived before this Pi's reader last started, add to: the asker's name. handled with replyTo confirms a relayed original to its desk without replying to the sender.
 
 Give every send, ask and reply a summary: one line, at most 280 characters; longer is trimmed and the full text leads the message. Lead with the point or the ask. Phones and compact views show it first; the message holds the detail.
 ${summarySubjectGuidance}
@@ -1040,6 +1040,7 @@ export const runAction = Effect.fn("RatKing.runAction")(function* runAction(
           dispatching(
             {
               ...encryption,
+              cc: params.cc ?? [],
               replyAll: params.replyAll ?? true,
               to: params.to,
             },

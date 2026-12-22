@@ -243,9 +243,7 @@ const expected = (specs: readonly SpecValue[], idle: boolean) => {
 
   const starts = urgent.length > 0 || (idle && wake.length > 0);
 
-  return starts
-    ? [[...urgent, ...(idle ? wake : []), ...ride].map(({ id }) => id)]
-    : [];
+  return starts ? [[...urgent, ...wake, ...ride].map(({ id }) => id)] : [];
 };
 
 const Batch = Schema.Array(Spec).check(
@@ -254,7 +252,7 @@ const Batch = Schema.Array(Spec).check(
 );
 
 it.effect.prop(
-  "only Now mail starts a turn; operator and own-thread replies skip the idle wait; Next rides and Later stays held",
+  "only Now mail starts a turn; operator and own-thread replies skip the idle wait and carry waiting mail; Next rides and Later stays held",
   [Arbitrary.schema(Batch), Arbitrary.schema(Schema.Boolean)],
   ([specs, idle]) =>
     Effect.gen(function* mixedBatch() {

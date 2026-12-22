@@ -5,7 +5,7 @@ The Rat King command line. It is a client of `@rat-king/ratking-client`, the sam
 ```
 ratking send  --to <name> [--cc <name>]... [--summary <line>] (--body <text|-> | --record <file> --type <nsid>) [--encrypt] [--cc-on-purpose] [--allow-secret]
 ratking ask   --to <name> --body <text|-> [--summary <line>] [--wait --timeout <s>] [--due-by <epoch-ms>] [--encrypt] [--allow-secret]
-ratking reply <id> --body <text|-> [--summary <line>] [--only-sender] [--to <asker>] [--encrypt] [--allow-secret]
+ratking reply <id> --body <text|-> [--cc <name>]... [--summary <line>] [--only-sender] [--to <asker>] [--encrypt] [--allow-secret]
 ratking inbox [--all] [--after <seq>] [--hold]
 ratking inbox export --message-id <id> [--sender <did>] [--out <file>]
 ratking envelope verify <file> --sender <did> [--recipient <did>] [--key <jwk-file>]

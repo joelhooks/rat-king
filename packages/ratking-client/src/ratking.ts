@@ -840,6 +840,7 @@ export class RatKing extends Context.Service<
       options?: Pick<
         SendOptions,
         | "allowSecret"
+        | "cc"
         | "ccOnPurpose"
         | "encrypt"
         | "kind"
@@ -3971,6 +3972,18 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       )
     );
 
+  const recipientsFor = (
+    record: Received,
+    ownName: string,
+    options?: Pick<SendOptions, "cc"> & { readonly replyAll?: boolean }
+  ) =>
+    replyRecipients(
+      record,
+      ownName,
+      options?.replyAll ?? true,
+      (options?.cc ?? []).map((name) => canonicalName(settings.reserved, name))
+    );
+
   const confirmHandled = Effect.fn("RatKing.confirmHandled")(
     function* confirmHandled(id: string) {
       const record = yield* threads.lookup(id);
@@ -6293,10 +6306,10 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
       const own = yield* awaitSelf;
 
-      const recipients = replyRecipients(
+      const recipients = recipientsFor(
         { ...record.value, from: sender.value },
         own.name,
-        options?.replyAll ?? true
+        options
       );
 
       const [target] = recipients;

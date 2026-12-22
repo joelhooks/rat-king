@@ -68,9 +68,10 @@ export interface ThreadsApi {
 export const replyRecipients = (
   record: Received,
   self: string,
-  replyAll = true
-) =>
-  [
+  replyAll = true,
+  copies: readonly string[] = []
+) => {
+  const participants = [
     ...new Set(
       replyAll
         ? [
@@ -81,6 +82,16 @@ export const replyRecipients = (
         : [record.from]
     ),
   ].filter((name) => name !== self);
+
+  return participants.length === 0
+    ? participants
+    : [
+        ...new Set([
+          ...participants,
+          ...copies.filter((name) => name !== self),
+        ]),
+      ];
+};
 
 const keep = 200;
 
