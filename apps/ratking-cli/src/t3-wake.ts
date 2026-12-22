@@ -564,7 +564,10 @@ export const t3 = (binary: string, base: string) => {
     const released = releasedBy(wait, gate);
 
     const blocked =
-      released && wait?.delegated !== true
+      gate !== undefined &&
+      wait !== undefined &&
+      wait.releases !== "never" &&
+      wait.delegated !== true
         ? yield* monitorHold(threadId)
         : undefined;
 

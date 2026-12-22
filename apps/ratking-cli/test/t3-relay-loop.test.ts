@@ -1504,6 +1504,7 @@ const Held = Schema.Literals([
   "a pull request watch on a stopped thread",
   "delegated tasks and a pull request watch",
   "three pull request watches",
+  "a monitor with a lookalike watch id",
   "delegated tasks on a stopped thread",
   "a resumed thread after a Stop",
   "a retried run whose Stop T3 cancelled",
@@ -1528,6 +1529,7 @@ const Held = Schema.Literals([
 ]);
 
 const released = new Set<typeof Held.Type>([
+  "a monitor with a lookalike watch id",
   "a pull request watch",
   "a pull request watch and an awaited monitor",
   "delegated tasks and a pull request watch",
@@ -1559,6 +1561,11 @@ const watchTask = {
   taskId: "pull-request-watch:1",
 } as const;
 
+const lookalikeWatch = {
+  ...watchTask,
+  taskId: `monitor:${watchTask.taskId}`,
+};
+
 const heldTasks = new Map<typeof Held.Type, typeof none>([
   ["a pull request watch", [watchTask]],
   [
@@ -1579,6 +1586,7 @@ const heldTasks = new Map<typeof Held.Type, typeof none>([
     [watchTask, { kind: "subagent" }],
   ],
   ["three pull request watches", [watchTask, watchTask, watchTask]],
+  ["a monitor with a lookalike watch id", [lookalikeWatch]],
   ["delegated tasks on a stopped thread", [{ kind: "subagent" }]],
   ["an awaited command", background["awaited command"]],
   ["an awaited monitor", awaitedMonitor],
@@ -1891,6 +1899,7 @@ it.effect.each([
 it.effect.each([
   ["an ask reply", "an awaited monitor"],
   ["an ask reply", "a pull request watch and an awaited monitor"],
+  ["an ask reply", "a monitor with a lookalike watch id"],
   ["an ask reply", "an awaited monitor on a stopped thread"],
   ["an ask reply", "an awaited monitor that needs a person"],
   ["an ask reply", "a pull request watch and an awaited command"],
@@ -1959,6 +1968,47 @@ it.effect(
       expect(actual.notices[0]).toContain(
         "quiet window or projection mismatch"
       );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
+  [
+    "an ask reply",
+    "an awaited monitor that needs a person",
+    "waiting on a person",
+    2,
+  ],
+  [
+    "an ask reply",
+    "an awaited monitor on a stopped thread",
+    "thread stopped in T3",
+    2,
+  ],
+  [
+    "ordinary mail",
+    "an awaited monitor that needs a person",
+    "waiting on a person",
+    17,
+  ],
+] as const)(
+  "%s behind %s is reported as %s after %s minutes, not at the maximum hold",
+  ([kind, work, label, minutes]) =>
+    Effect.gen(function* realReason() {
+      const { actual, add, loop } = yield* heldRig(work);
+      yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* add(
+        1,
+        "peer",
+        "verified",
+        kind === "an ask reply" ? { replyTo: "our-ask" } : {}
+      );
+      yield* TestClock.adjust(`${minutes - 1} minutes`);
+      expect(actual.notices).toEqual([]);
+      yield* TestClock.adjust("2 minutes");
+      expect(actual.notices).toHaveLength(1);
+      expect(actual.notices[0]).toContain(`beyond deadline: ${label}; 1`);
+      expect(actual.attempts).toBe(0);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
