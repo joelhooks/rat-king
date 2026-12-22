@@ -71,7 +71,7 @@ export class Mailbox extends BaseMailbox {
 
         yield* store.transaction((tx) => {
           validLease(tx, { generation, leaseId }, now);
-          timer?.skip(messages, now);
+          timer?.skip(messages);
         });
       }).pipe(Effect.provide(this.store))
     );
@@ -110,7 +110,7 @@ export class Mailbox extends BaseMailbox {
 
   oldestDeliveredAt() {
     const [row] = this.ctx.storage.sql.exec(
-      "SELECT MIN(json_extract(value,'$.current.recordedAt')) AS oldest FROM messages WHERE json_extract(value,'$.current.state')='delivered'"
+      "SELECT MIN(strftime('%Y-%m-%dT%H:%M:%fZ',json_extract(value,'$.current.recordedAt'))) AS oldest FROM messages WHERE json_extract(value,'$.current.state')='delivered'"
     );
 
     return Schema.decodeUnknownSync(Schema.NullOr(Schema.String))(row?.oldest);

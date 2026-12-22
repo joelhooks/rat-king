@@ -1,5 +1,8 @@
-import { unsettledThreshold } from "@rat-king/agent-runtime/hosted";
-import { Effect, Option, Schema } from "effect";
+import {
+  activationTime,
+  unsettledThreshold,
+} from "@rat-king/agent-runtime/hosted";
+import { DateTime, Effect, Option, Schema } from "effect";
 
 import type { Bindings } from "./bindings.ts";
 
@@ -35,6 +38,11 @@ export const unsettledAlarm = (ctx: DurableObjectState, env: Bindings) => {
 
   const { sql } = ctx.storage;
   const thresholdMs = unsettledThreshold(env) || 900_000;
+  const cutoff = activationTime(env.AGENT_WAKE_SINCE);
+
+  const since =
+    cutoff === null ? "" : DateTime.formatIso(DateTime.makeUnsafe(cutoff));
+
   sql.exec(
     "CREATE TABLE IF NOT EXISTS hosted_age (singleton INTEGER PRIMARY KEY CHECK(singleton=1), firing INTEGER NOT NULL, episodes INTEGER NOT NULL, lastFiredAt INTEGER)"
   );
@@ -44,12 +52,17 @@ export const unsettledAlarm = (ctx: DurableObjectState, env: Bindings) => {
   );
 
   const observation = (now: number) => {
-    const [row] = sql.exec(`SELECT
+    const [row] = sql.exec(
+      `SELECT
       CASE json_extract(value,'$.current.state') WHEN 'delivered' THEN 'delivered' ELSE 'admitted' END AS kind,
-      CASE json_extract(value,'$.current.state') WHEN 'delivered' THEN json_extract(value,'$.current.recordedAt') ELSE json_extract(value,'$.admission.recordedAt') END AS at
+      strftime('%Y-%m-%dT%H:%M:%fZ', CASE json_extract(value,'$.current.state') WHEN 'delivered' THEN json_extract(value,'$.current.recordedAt') ELSE json_extract(value,'$.admission.recordedAt') END) AS at
       FROM messages WHERE json_extract(value,'$.current.state') IN ('accepted','queued','delivered')
+      AND at IS NOT NULL
+      AND strftime('%Y-%m-%dT%H:%M:%fZ',json_extract(value,'$.admission.recordedAt')) >= ?
       AND NOT EXISTS (SELECT 1 FROM hosted_skips s WHERE s.sender=messages.sender AND s.tid=messages.tid)
-      ORDER BY at, kind LIMIT 1`);
+      ORDER BY at, kind LIMIT 1`,
+      since
+    );
 
     const item = row && oldest(row);
     const ageMs = item ? Math.max(0, now - Date.parse(item.at)) : null;
@@ -101,13 +114,22 @@ export const unsettledAlarm = (ctx: DurableObjectState, env: Bindings) => {
   };
 
   return {
-    deadline,
+    deadline: (now: number, fire: boolean) => {
+      try {
+        return deadline(now, fire);
+      } catch {
+        Effect.runSync(
+          Effect.logWarning("Hosted mailbox age check unavailable")
+        );
+
+        return now + 60_000;
+      }
+    },
     skip(
       messages: readonly {
         readonly senderDid: string;
         readonly messageId: string;
-      }[],
-      now: number
+      }[]
     ) {
       sql.exec(
         `INSERT OR IGNORE INTO hosted_skips
@@ -116,8 +138,6 @@ export const unsettledAlarm = (ctx: DurableObjectState, env: Bindings) => {
           AND m.tid=json_extract(skipped.value,'$.messageId')`,
         JSON.stringify(messages)
       );
-
-      deadline(now, false);
     },
     status(now: number) {
       const { episodes, lastFiredAt } = history();

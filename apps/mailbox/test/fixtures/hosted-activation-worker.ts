@@ -3,6 +3,7 @@ import type { HostedBindings } from "@rat-king/agent-runtime/hosted";
 import { Journal } from "@rat-king/agent-runtime/mailbox-loop";
 /* oxlint-disable typescript/promise-function-async -- Direct workerd RPC returns a Promise. */
 import * as Defs from "@rat-king/lexicon/defs";
+import * as Lease from "@rat-king/lexicon/runtime.lease";
 import { Clock, DateTime, Effect, Schema } from "effect";
 import { flow } from "effect/Function";
 import { HttpClient } from "effect/http";
@@ -1289,6 +1290,155 @@ const gatewayCases = Effect.fn("Test.gatewayCases")(function* gatewayCases(
   yield* proveDrop(env, yield* operatorIdentity(env), stuck, next, race);
 });
 
+const stamp = (now: number) => DateTime.formatIso(DateTime.makeUnsafe(now));
+
+const archive = Effect.fn("Test.archive")(function* archive(env: Fixture) {
+  const did = "did:web:archive.example.invalid";
+  const inbox = env.MAILBOX.getByName(did);
+  const now = yield* Clock.currentTimeMillis;
+  const seed = env.PHASE === "seed";
+
+  if (seed) {
+    yield* Effect.promise(() => inbox.ageRow(second, "legacy", "accepted"));
+    yield* Effect.promise(() =>
+      inbox.ageRow(second, "invalid", "accepted", "not-a-time")
+    );
+    yield* Effect.promise(() =>
+      inbox.ageRow(second, "before", "accepted", "2019-12-31T23:59:59.999Z")
+    );
+  } else {
+    const recovered = yield* Effect.promise(() => inbox.ageAlarm());
+    yield* assert(
+      recovered !== null &&
+        recovered > now + 200_000 &&
+        recovered <= now + 300_000,
+      "No startup deadline for queued mail"
+    );
+  }
+
+  const issued = yield* Effect.promise(() =>
+    inbox.acquireLease(
+      JSON.stringify({
+        did,
+        expiresAt: stamp(now + 60_000),
+        harness: {
+          $type: "sh.mschf.ratking.runtime.lease#other",
+          kind: "hosted",
+          sessionId: did,
+        },
+      })
+    )
+  );
+
+  const { generation, leaseId } = yield* Schema.decodeEffect(
+    Schema.fromJsonString(Lease.Main)
+  )(issued);
+
+  if (!seed) {
+    yield* Effect.promise(() =>
+      inbox.ageRow(second, "no-receipt", "delivered")
+    );
+  }
+
+  yield* Effect.promise(() => inbox.tickMailbox());
+  const ages = yield* Effect.promise(() => inbox.ages());
+  yield* assert(
+    ages.oldestDeliveredAgeMs === null &&
+      ages.unsettled?.kind === (seed ? null : "admitted") &&
+      ages.unsettled.episodes === 0,
+    "Invalid or pre-cutoff clocks affected the alarm"
+  );
+
+  if (seed) {
+    yield* Effect.promise(() => inbox.corruptAge(true));
+    yield* Effect.promise(() =>
+      inbox.releaseLease(JSON.stringify({ did, generation, leaseId }))
+    );
+    yield* Effect.promise(() => inbox.corruptAge(false));
+    yield* Effect.promise(() =>
+      inbox.ageRow(second, "waiting", "queued", stamp(now))
+    );
+    yield* Effect.promise(() => inbox.forgetAlarm());
+
+    return yield* Effect.void;
+  }
+
+  const old = yield* Schema.decodeEffect(Defs.MessageRef)({
+    messageId: "3m7x2ka4xv22a",
+    senderDid: second,
+  });
+
+  yield* Effect.promise(() =>
+    inbox.ageRow(second, old.messageId, "accepted", stamp(now - 400_000))
+  );
+  yield* Effect.promise(() => inbox.tickMailbox());
+  yield* Effect.promise(() => inbox.forgetAlarm());
+
+  const refused = yield* Effect.tryPromise(() =>
+    inbox.recordSkips([old], leaseId, generation + 1)
+  ).pipe(Effect.isFailure);
+
+  yield* assert(refused, "Skip accepted with a stale lease generation");
+  const stale = yield* Effect.promise(() => inbox.ages());
+  yield* assert(
+    stale.unsettled?.overdue === true && stale.unsettled.episodes === 1,
+    "Stale reader could hide overdue mail"
+  );
+  yield* Effect.promise(() => inbox.recordSkips([old], leaseId, generation));
+  const rearmed = yield* Effect.promise(() => inbox.ageAlarm());
+  const remaining = yield* Effect.promise(() => inbox.ages());
+  yield* assert(
+    rearmed !== null &&
+      rearmed > now + 200_000 &&
+      rearmed <= now + 300_000 &&
+      remaining.unsettled?.overdue === false &&
+      remaining.unsettled.kind === "admitted",
+    "Skip needed a lease release to rearm younger mail"
+  );
+
+  return yield* Effect.void;
+});
+
+const readableHistory = Effect.fn("Test.readableHistory")(
+  function* readableHistory(env: Fixture, recipient: typeof Identity.Type) {
+    const readable = yield* Effect.scoped(
+      Effect.gen(function* list() {
+        const client = yield* agentMailbox(
+          env,
+          first,
+          yield* importSigning(recipient)
+        );
+
+        return yield* client.pending();
+      })
+    );
+
+    yield* assert(
+      readable.length === 2 &&
+        readable[0]?.admittedAt === "2019-12-31T23:59:59.999Z" &&
+        readable[1]?.admittedAt === undefined,
+      "Old mail was settled or removed"
+    );
+  }
+);
+
+const retrySkipped = Effect.fn("Test.retrySkipped")(function* retrySkipped(
+  env: Fixture
+) {
+  const peer = env.AGENT.getByName(second);
+  const inbox = env.MAILBOX.getByName(second);
+  yield* Effect.promise(() => inbox.failSkip());
+  yield* Effect.promise(() => peer.tick());
+  const firstTry = yield* aggregate(env, second);
+  yield* assert(
+    firstTry.unsettled.kind === "admitted",
+    "Skip failure not exercised"
+  );
+  yield* Effect.promise(() => peer.makeDue());
+  yield* Effect.promise(() => peer.tick());
+  yield* cleared(env, second, 0);
+});
+
 const configure = Effect.fn("Test.configure")(function* configure(
   env: Fixture
 ) {
@@ -1299,6 +1449,8 @@ const configure = Effect.fn("Test.configure")(function* configure(
       return false;
     }
   }
+
+  yield* archive(env);
 
   for (const name of ["missing", "invalid", "zero", "unset"]) {
     const disabled = env.AGENT.getByName(name);
@@ -1368,19 +1520,19 @@ export default {
               senderDid: first,
             });
 
-            for (let index = 0; index < 13; index += 1) {
+            for (let index = 0; index < 14; index += 1) {
               yield* client.send(
                 yield* mail.seal(
                   first,
                   `request ${index}`,
-                  index < 5 ? { encrypt: true, replyTo } : { encrypt: true }
+                  index < 6 ? { encrypt: true, replyTo } : { encrypt: true }
                 )
               );
             }
           })
         );
         yield* assert(
-          (yield* Effect.promise(() => mailbox.wakeEvidence())).length === 12,
+          (yield* Effect.promise(() => mailbox.wakeEvidence())).length === 13,
           "Lost wake evidence retried or changed admission"
         );
         yield* assert(
@@ -1404,7 +1556,7 @@ export default {
         const batch = yield* Effect.promise(() => agent.evidence());
         const deadline = yield* Effect.promise(() => agent.deadline());
         yield* assert(
-          batch.journal.length === 12 &&
+          batch.journal.length === 13 &&
             batch.submissions.length === 10 &&
             batch.journal.filter(
               (row) =>
@@ -1445,7 +1597,7 @@ export default {
             const pending = yield* client.pending();
             const last = pending.at(-1);
 
-            if (!last || pending.length !== 3) {
+            if (!last || pending.length !== 4) {
               return yield* new TestFailure({
                 message: "Expected old mail and two fresh questions",
               });
@@ -1502,33 +1654,16 @@ export default {
       );
       yield* assert(
         done.submissions.length === 12 &&
-          done.journal.length === 13 &&
+          done.journal.length === 14 &&
           (yield* Effect.promise(() => agent.counters())).requests === 12 &&
           (yield* Effect.promise(() => agent.due())) === null,
         `Continuation did not finish remaining mail after redelivery: ${JSON.stringify(done.diagnostic)}`
       );
 
-      const readable = yield* Effect.scoped(
-        Effect.gen(function* list() {
-          const client = yield* agentMailbox(
-            env,
-            first,
-            yield* importSigning(recipient)
-          );
-
-          return yield* client.pending();
-        })
-      );
-
-      yield* assert(
-        readable.length === 1 &&
-          readable[0]?.admittedAt === "2019-12-31T23:59:59.999Z",
-        "Old mail was settled or removed"
-      );
-      yield* Effect.promise(() => peer.tick());
+      yield* readableHistory(env, recipient);
+      yield* retrySkipped(env);
       const replies = yield* Effect.promise(() => peer.evidence());
       yield* cleared(env, first, 1);
-      yield* cleared(env, second, 0);
       yield* Effect.promise(() =>
         desk.backdateOutstanding("accepted", "2021-01-01T00:00:00.000Z")
       );

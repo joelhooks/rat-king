@@ -328,16 +328,21 @@ export class Mailbox extends DurableObject<Bindings> {
               Effect.gen(function* mailboxCommit() {
                 const result = operation();
 
-                if (shouldArm()) {
+                const outbox = shouldArm();
+
+                if (outbox || deadlineFor) {
                   const alarm = yield* Effect.promise(() => tx.getAlarm());
                   const now = yield* Clock.currentTimeMillis;
 
                   const deadline = Math.min(
-                    now + 1000,
+                    outbox ? now + 1000 : Number.POSITIVE_INFINITY,
                     deadlineFor?.(now, false) ?? Number.POSITIVE_INFINITY
                   );
 
-                  if (alarm === null || alarm > deadline) {
+                  if (
+                    Number.isFinite(deadline) &&
+                    (alarm === null || alarm > deadline)
+                  ) {
                     yield* Effect.promise(() => tx.setAlarm(deadline));
                   }
                 }

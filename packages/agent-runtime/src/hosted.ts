@@ -343,7 +343,7 @@ const proveKeys = Effect.fn("Hosted.proveKeys")(
   )
 );
 
-const activationTime = (value: string | undefined) => {
+export const activationTime = (value: string | undefined) => {
   if (
     value === undefined ||
     !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/u.test(value)

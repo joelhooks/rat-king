@@ -61,11 +61,13 @@ The hosted Worker alone exposes these two monitoring GETs under `/xrpc/`. Use a 
 
 **Oldest unsettled mail.** Set `RAT_KING_AGENT_UNSETTLED_MS` to a positive decimal integer in milliseconds. The default is 900000 (15 minutes). An invalid setting disables hosted drains; the mailbox still monitors at the default. Only hosted mailboxes run this check. Their storage alarm shares the earliest deadline with socket and outbox work. It does not call the agent, the model or the notice desk.
 
+The mailbox ignores admissions before the fixed activation cutoff and rows without usable admission or current delivery times. This includes older mail with no `recordedAt`. It does not change the messages or infer their age. If the age check itself fails, the mailbox logs `Hosted mailbox age check unavailable` and requests a retry within a minute rather than failing the mail operation.
+
 The mailbox logs `Hosted mailbox has overdue mail` once while any eligible item stays overdue. It stores the episode count and last firing time in its own database. Once no item is overdue, a later crossing starts another episode. No question is failed, dropped or retried by this alarm.
 
 Authenticated `agent.status` adds:
 
-- `unsettled.kind` and `ageMs`: the older of the oldest unhanded admission (`admitted`) and the oldest outstanding delivery (`delivered`), or both null. Delivery starts the receipt clock; redelivery does not restart it. Thread and request holds still count. Once the agent records a verified automatic reply or pre-activation skip, it remains readable but no longer counts.
+- `unsettled.kind` and `ageMs`: the older of the oldest unhanded admission (`admitted`) and the oldest outstanding delivery (`delivered`), or both null. Delivery starts the receipt clock; redelivery does not restart it. Thread and request holds still count. The agent reports verified skips under its reader lease. The mailbox excludes them without settling them and arms the next deadline in that transaction, even if the lease release never arrives. If a report fails, the next drain repeats it from the journal.
 - `unsettled.thresholdMs` and `overdue`: the current limit and whether the oldest age has reached it. `episodes` is cumulative. `lastFiredAt` is Unix milliseconds or null until the first warning. Reading status does not fire an alarm.
 - `drainInProgress`: true during execution, not while waiting to retry or sending a pause-only notice. Ten answers at five minutes each can exceed the warning threshold. Check activity before treating a slow drain as stuck. If the agent cannot answer status, monitor the mailbox warning independently.
 

@@ -105,6 +105,7 @@ it.effect(
         );
 
         const hosts = pair.map((entry) => entry.did);
+        hosts.push("did:web:archive.example.invalid");
 
         if (phase === "hosted-desk") {
           hosts.push(desk.did);
@@ -164,7 +165,13 @@ it.effect(
           /Hosted mailbox snapshot unavailable; no inputs reconciled/gu
         )
       ).toHaveLength(6);
-      expect(output.match(/Hosted mailbox has overdue mail/gu)).toHaveLength(3);
+      expect(output.match(/Hosted mailbox has overdue mail/gu)).toHaveLength(4);
+      expect(
+        output.match(/Hosted mailbox age check unavailable/gu)
+      ).toHaveLength(1);
+      expect(output.match(/Hosted skip evidence unavailable/gu)).toHaveLength(
+        1
+      );
       expect(
         output.match(/Hosted wake attempt could not be recorded/gu)
       ).toHaveLength(1);
