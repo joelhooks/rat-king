@@ -16,13 +16,7 @@ import {
   prepare,
 } from "../../../../packages/mailbox-client/src/prepare.ts";
 import { document } from "../../../../packages/mailbox-client/test/identity.ts";
-import {
-  agentMailbox,
-  noticeSender,
-  resolveAgentKey,
-  resolveNoticeDesk,
-  resolveDeskName,
-} from "../../src/agent-mailbox.ts";
+import { agentMailbox, hostedAdapter } from "../../src/agent-mailbox.ts";
 import { base64url, serviceToken } from "../../src/auth.ts";
 import type { Bindings } from "../../src/bindings.ts";
 import hosted from "../../src/hosted-worker.ts";
@@ -39,74 +33,188 @@ export { Mailbox } from "./hosted-activation-mailbox.ts";
 
 let calls = 0;
 
+const transient = [
+  "refused",
+  429,
+  500,
+  502,
+  503,
+  504,
+  "hang",
+  "cut",
+  "truncated",
+  401,
+  403,
+  408,
+  520,
+  522,
+  529,
+  599,
+  "html",
+  "overload",
+  "proxy",
+  "credential",
+  "oversize",
+  "silence",
+  "endless",
+] as const;
+
+const finalErrors = [400, "filter", "invalid", "context"] as const;
+
+const responses = [
+  ...transient,
+  "steady",
+  ...finalErrors,
+  401,
+  401,
+  401,
+  401,
+  401,
+  401,
+] as const;
+
+const headersSse = { "content-type": "text/event-stream" };
+
+const partial =
+  'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"answer"},"finish_reason":null}]}\n\n';
+
+const end = (finish: string) =>
+  `data: {"choices":[{"index":0,"delta":{},"finish_reason":"${finish}"}]}\n\ndata: [DONE]\n\n`;
+
+const success = end("stop");
+
+const delayed = (mode: "steady" | "silence" | "endless") => {
+  let count = 0;
+
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      return Effect.runPromise(
+        Effect.gen(function* produce() {
+          yield* Effect.sleep(mode === "silence" ? 350 : 65);
+          count += 1;
+
+          if (count === (mode === "endless" ? 18 : 6)) {
+            controller.enqueue(new TextEncoder().encode(success));
+            controller.close();
+
+            return;
+          }
+
+          controller.enqueue(new TextEncoder().encode(partial));
+        })
+      );
+    },
+  });
+
+  return new Response(stream, { headers: headersSse });
+};
+
+const frames = {
+  context:
+    'data: {"error":{"code":"context_length_exceeded","message":"too long"}}\n\n',
+  credential:
+    'data: {"error":{"type":"invalid_request_error","code":"invalid_credentials"}}\n\n',
+  filter: partial + end("content_filter"),
+  invalid:
+    'data: {"error":{"type":"invalid_request_error","message":"bad input"}}\n\n',
+  overload: `${partial}data: {"error":{"message":"Overloaded","type":"overloaded_error","code":529}}\n\n`,
+  proxy: `${partial}data: {"error":{"message":"upstream connect error","type":"server_error","code":502}}\n\ndata: [DONE]\n\n`,
+  truncated: partial,
+};
+
 const gatewayResponse = (
   call: number,
   signal: AbortSignal | null | undefined
 ) => {
-  if (call === 1) {
-    return Promise.reject(new TypeError("connection refused"));
-  }
+  const mode = responses[call - 1];
 
-  if (call === 7) {
-    return Effect.runPromise(Effect.never, signal ? { signal } : {});
-  }
-
-  const code = [0, 0, 429, 500, 502, 503, 504][call] ?? (call === 11 ? 400 : 0);
-
-  if (code !== 0) {
+  if (Schema.is(Schema.Number)(mode)) {
     return Promise.resolve(
       Response.json(
         { error: { message: "rejected", type: "request_error" } },
-        { status: code }
+        { status: mode }
       )
     );
   }
 
-  const headers = { "content-type": "text/event-stream" };
+  switch (mode) {
+    case "refused": {
+      return Promise.reject(new TypeError("connection refused"));
+    }
 
-  const partial =
-    'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"answer"},"finish_reason":null}]}\n\n';
+    case "hang": {
+      return Effect.runPromise(Effect.never, signal ? { signal } : {});
+    }
 
-  if (call === 8) {
-    return Promise.resolve(
-      new Response(
-        new ReadableStream({
-          pull(controller) {
-            controller.error(new TypeError("stream dropped"));
-          },
-          start(controller) {
-            controller.enqueue(new TextEncoder().encode(partial));
-          },
-        }),
-        { headers }
-      )
-    );
+    case "html": {
+      return Promise.resolve(
+        new Response("<html>offline</html>", {
+          headers: { "content-type": "text/html" },
+        })
+      );
+    }
+
+    case "cut": {
+      return Promise.resolve(
+        new Response(
+          new ReadableStream({
+            pull(controller) {
+              controller.error(new TypeError("stream dropped"));
+            },
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(partial));
+            },
+          }),
+          { headers: headersSse }
+        )
+      );
+    }
+
+    case "steady":
+    case "silence":
+    case "endless": {
+      return Promise.resolve(delayed(mode));
+    }
+
+    case "oversize": {
+      return Promise.resolve(
+        new Response(
+          `:${"x".repeat(4 * 1024 * 1024)}\n\n${partial}${success}`,
+          { headers: headersSse }
+        )
+      );
+    }
+
+    case undefined:
+    case "credential":
+    case "context":
+    case "filter":
+    case "invalid":
+    case "overload":
+    case "proxy":
+    case "truncated": {
+      return Promise.resolve(
+        new Response(mode === undefined ? partial + success : frames[mode], {
+          headers: headersSse,
+        })
+      );
+    }
+
+    default: {
+      return Promise.reject(new Error("Unexpected fixture response"));
+    }
   }
-
-  const finish = call === 12 ? "content_filter" : "stop";
-  const end = `data: {"choices":[{"index":0,"delta":{},"finish_reason":"${finish}"}]}\n\ndata: [DONE]\n\n`;
-
-  return Promise.resolve(
-    new Response(call === 9 ? partial : partial + end, { headers })
-  );
 };
 
 const ProductionAgent = makeHostedAgent<Bindings & HostedBindings>({
-  desk: resolveDeskName,
-  gatewayTimeoutMs: 150,
-  liveDesk: resolveNoticeDesk,
-  mailbox: () => {
-    const cache = {};
-
-    return (env, did, signing) => agentMailbox(env, did, signing, cache);
-  },
-  noticeSender,
+  ...hostedAdapter,
+  gatewaySilenceMs: 200,
+  gatewayTimeoutMs: 750,
   outbound: (_input, init) => {
     calls += 1;
 
     return gatewayResponse(calls, init?.signal);
   },
-  resolve: resolveAgentKey,
 });
 
 export class Agent extends ProductionAgent {
@@ -123,7 +231,7 @@ export class Agent extends ProductionAgent {
 
     if (ctx.id.name === second) {
       Object.assign(rest, {
-        AGENT_DAILY_REQUESTS: "20",
+        AGENT_DAILY_REQUESTS: "60",
         AGENT_MODEL: "gateway",
         MODEL_GATEWAY_BASE_URL: "https://gateway.example.invalid/v1",
         MODEL_GATEWAY_CREDENTIAL: "fixture",
@@ -164,7 +272,7 @@ export class Agent extends ProductionAgent {
 
   exhaustOnSubmission() {
     this.ctx.storage.sql.exec(
-      "CREATE TRIGGER drain_cap AFTER INSERT ON agent_threads WHEN (SELECT value FROM agent_loop_meta WHERE key='failures')='1' BEGIN INSERT OR REPLACE INTO agent_usage VALUES (CAST(unixepoch()/86400 AS INTEGER),20); END"
+      "CREATE TRIGGER drain_cap AFTER INSERT ON agent_threads WHEN (SELECT value FROM agent_loop_meta WHERE key='failures')='1' BEGIN INSERT OR REPLACE INTO agent_usage VALUES (CAST(unixepoch()/86400 AS INTEGER),60); END"
     );
   }
   restoreCap() {
@@ -186,6 +294,9 @@ export class Agent extends ProductionAgent {
     return {
       calls,
       failures: read("SELECT value FROM agent_loop_meta WHERE key='failures'"),
+      pausedSince: read(
+        "SELECT value FROM agent_loop_meta WHERE key='paused_since'"
+      ),
       queued: read(
         "SELECT COUNT(*) AS value FROM agent_notices WHERE envelope IS NULL OR envelope<>''"
       ),
@@ -222,12 +333,17 @@ const assert = (condition: boolean, message: string) =>
 
 const read = Effect.fn("Test.hostedRead")(function* read(
   env: Fixture,
-  method: "status" | "checkActivation",
-  caller?: typeof Identity.Type
+  method: "status" | "checkActivation" | "drop",
+  caller?: typeof Identity.Type,
+  options: {
+    readonly did?: string;
+    readonly body?: string;
+    readonly verb?: string;
+  } = {}
 ) {
   const nsid = `sh.mschf.ratking.agent.${method}`;
   const url = new URL(`/xrpc/${nsid}`, "https://mail.example.invalid");
-  url.searchParams.set("did", first);
+  url.searchParams.set("did", options.did ?? first);
   const headers = new Headers();
 
   if (caller) {
@@ -249,7 +365,14 @@ const read = Effect.fn("Test.hostedRead")(function* read(
   }
 
   return yield* Effect.promise(() =>
-    hosted.fetch(new Request(url, { headers }), env)
+    hosted.fetch(
+      new Request(url, {
+        body: options.body ?? null,
+        headers,
+        method: options.verb ?? "GET",
+      }),
+      env
+    )
   );
 });
 
@@ -271,6 +394,16 @@ const checkSetup = Effect.fn("Test.setup")(function* checkSetup(env: Fixture) {
     (yield* read(env, "status", recipient)).status ===
       (env.PHASE === "bad-signing" ? 401 : 403),
     "Non-operator agent status was not refused"
+  );
+  yield* assert(
+    (yield* read(env, "status", operator, {
+      did: "did:web:other.example.invalid",
+    })).status === 404,
+    "Non-hosted status allowed"
+  );
+  yield* assert(
+    (yield* read(env, "status", operator, { verb: "POST" })).status === 405,
+    "POST allowed for status"
   );
   yield* assert(
     (yield* read(env, "status", operator)).status === 200,
@@ -311,6 +444,7 @@ const checkStatus = Effect.fn("Test.status")(function* checkStatus(
   const status = yield* Schema.decodeUnknownEffect(
     Schema.Struct({
       consecutiveFailures: Schema.Int,
+      lastDrop: Schema.Null,
       nextDrainAt: Schema.NullOr(Schema.Number),
       oldestDeliveredAgeMs: Schema.NullOr(Schema.Number),
       paused: Schema.Boolean,
@@ -345,15 +479,15 @@ const provePause = Effect.fn("Test.provePause")(function* provePause(
   yield* Effect.promise(() => mailbox.breakSnapshot());
   yield* Effect.promise(() => agent.makeDue());
   yield* Effect.promise(() => agent.tick());
-  const partial = yield* Effect.promise(() => agent.evidence());
+  const interrupted = yield* Effect.promise(() => agent.evidence());
   yield* checkStatus(env, false);
 
   yield* assert(
-    partial.diagnostic[0]?.value === "list" &&
-      partial.drain[0]?.value === "failed" &&
-      partial.submissions.length === submitted &&
+    interrupted.diagnostic[0]?.value === "list" &&
+      interrupted.drain[0]?.value === "failed" &&
+      interrupted.submissions.length === submitted &&
       (yield* Effect.promise(() => agent.due())) !== null,
-    `Incomplete snapshot was treated as authoritative: ${JSON.stringify(partial.diagnostic)}`
+    `Incomplete snapshot was treated as authoritative: ${JSON.stringify(interrupted.diagnostic)}`
   );
 
   for (const [index, delay] of [
@@ -399,7 +533,8 @@ const provePause = Effect.fn("Test.provePause")(function* provePause(
   yield* Effect.promise(() => agent.tick());
   const recovered = yield* Effect.promise(() => agent.counters());
   yield* assert(
-    recovered.requests === 13 &&
+    recovered.pausedSince === 0 &&
+      recovered.requests === 13 &&
       recovered.failures === 0 &&
       recovered.sent === 3,
     `Wake lost held mail or counter reset: ${JSON.stringify(recovered)}`
@@ -476,7 +611,7 @@ const proveGateway = Effect.fn("Test.gateway")(function* gateway(env: Fixture) {
   const inbox = env.MAILBOX.getByName(first);
   const before = yield* Effect.promise(() => inbox.countMail());
 
-  for (let n = 1; n <= 10; n += 1) {
+  for (let n = 1; n <= transient.length + 1; n += 1) {
     if (n > 6) {
       yield* Effect.promise(() => peer.wake());
     }
@@ -485,9 +620,9 @@ const proveGateway = Effect.fn("Test.gateway")(function* gateway(env: Fixture) {
     yield* Effect.promise(() => peer.tick());
     const status = yield* Effect.promise(() => peer.counters());
     const evidence = yield* Effect.promise(() => peer.evidence());
-    const done = n === 10;
+    const done = n === transient.length + 1;
     yield* assert(
-      status.requests === 20 + n &&
+      status.requests === 60 + n &&
         status.calls === n &&
         status.sent === 2 &&
         status.failures === (done ? 0 : Math.min(6, n)) &&
@@ -502,6 +637,105 @@ const proveGateway = Effect.fn("Test.gateway")(function* gateway(env: Fixture) {
       `Gateway outcome ${n}: ${JSON.stringify(status)} ${JSON.stringify(evidence.diagnostic)}`
     );
   }
+});
+
+const proveDrop = Effect.fn("Test.proveDrop")(function* proveDrop(
+  env: Fixture,
+  operator: typeof Identity.Type,
+  stuck: Defs.MessageRefValue,
+  next: Defs.MessageRefValue
+) {
+  const peer = env.AGENT.getByName(second);
+  const mailbox = env.MAILBOX.getByName(second);
+  const before = yield* Effect.promise(() => peer.counters());
+  const originals = yield* Effect.promise(() => peer.evidence());
+
+  for (let i = 1; i <= 6; i += 1) {
+    yield* Effect.promise(() => peer.makeDue());
+    yield* Effect.promise(() => peer.tick());
+    const held = yield* Effect.promise(() => peer.counters());
+    yield* assert(
+      held.failures === i &&
+        held.sent === before.sent + 1 &&
+        held.calls === before.calls + i &&
+        (yield* Effect.promise(() => peer.evidence())).submissions.length ===
+          originals.submissions.length + 1,
+      "Bad gateway credential consumed another question"
+    );
+  }
+
+  const drop = (caller: typeof Identity.Type | undefined, body: string) =>
+    read(env, "drop", caller, { body, did: second, verb: "POST" });
+
+  const body = JSON.stringify(stuck);
+  yield* assert(
+    (yield* drop(undefined, body)).status === 401,
+    "Anonymous drop accepted"
+  );
+  yield* assert(
+    (yield* drop(yield* deskIdentity(env), body)).status === 403,
+    "Notice desk could drop mail"
+  );
+  yield* assert(
+    (yield* read(env, "drop", operator, { did: second })).status === 405,
+    "GET dropped mail"
+  );
+  yield* assert(
+    (yield* drop(operator, "{}")).status === 400,
+    "Unspecified drop allowed"
+  );
+  yield* assert(
+    (yield* drop(operator, JSON.stringify({ ...stuck, senderDid: second })))
+      .status === 409,
+    "Wrong sender accepted"
+  );
+  yield* assert(
+    (yield* drop(operator, JSON.stringify(next))).status === 409,
+    "Unsubmitted question dropped"
+  );
+  const paused = yield* Effect.promise(() => peer.status());
+  yield* assert(
+    paused.paused && paused.pausedSince !== null && paused.lastDrop === null,
+    "Six 401s failed to pause"
+  );
+  yield* assert(
+    (yield* drop(operator, body)).status === 200,
+    "Operator could not release a stuck question"
+  );
+  yield* assert(
+    (yield* drop(operator, body)).status === 409,
+    "Repeated drop affected another question"
+  );
+  const resume = yield* read(env, "status", operator, { did: second });
+  yield* Schema.decodeUnknownEffect(
+    Schema.Struct({
+      lastDrop: Schema.Struct({
+        at: Schema.Number,
+        reason: Schema.Literal("Operator dropped a stuck question"),
+      }),
+      nextDrainAt: Schema.Number,
+      paused: Schema.Literal(false),
+      pausedSince: Schema.Null,
+    })
+  )(yield* Effect.promise(() => resume.json()));
+  const failed = yield* Effect.promise(() => mailbox.receipt(stuck.messageId));
+  yield* assert(
+    failed.state === "failed" &&
+      failed.detail === "Operator dropped a stuck question",
+    "Dropped question lost failure receipt"
+  );
+  yield* Effect.promise(() => peer.makeDue());
+  yield* Effect.promise(() => peer.tick());
+  const after = yield* Effect.promise(() => peer.counters());
+  const evidence = yield* Effect.promise(() => peer.evidence());
+  yield* assert(
+    after.calls === before.calls + 7 &&
+      after.failures === 0 &&
+      evidence.submissions.length === originals.submissions.length + 2 &&
+      (yield* Effect.promise(() => mailbox.receipt(next.messageId))).state ===
+        "acked",
+    `Drop failed to unblock later mail: ${JSON.stringify(after)} ${JSON.stringify(evidence.diagnostic)}`
+  );
 });
 
 const gatewayCases = Effect.fn("Test.gatewayCases")(function* gatewayCases(
@@ -523,7 +757,7 @@ const gatewayCases = Effect.fn("Test.gatewayCases")(function* gatewayCases(
     )
   );
 
-  for (let n = 0; n < 3; n += 1) {
+  for (let n = 0; n <= finalErrors.length; n += 1) {
     const question = yield* outgoing.seal(second, "stub gateway", {
       encrypt: true,
     });
@@ -557,6 +791,56 @@ const gatewayCases = Effect.fn("Test.gatewayCases")(function* gatewayCases(
       "HTTP 400 or provider refusal retried"
     );
   }
+
+  const [stuck, next] = yield* Effect.scoped(
+    Effect.gen(function* queued() {
+      const client = yield* agentMailbox(
+        env,
+        first,
+        yield* importSigning(recipient)
+      );
+
+      const reader = yield* agentMailbox(
+        env,
+        second,
+        yield* importSigning(sender)
+      );
+
+      const inject = Effect.fnUntraced(function* inject() {
+        const question = yield* outgoing.seal(second, "held input", {
+          encrypt: true,
+        });
+
+        yield* client.send(question);
+
+        const message = yield* Schema.decodeEffect(Defs.MessageRef)({
+          messageId: question.aad.messageId,
+          senderDid: first,
+        });
+
+        yield* reader.inject(message);
+
+        return message;
+      });
+
+      const older = yield* inject();
+      yield* Effect.sleep(20);
+      const newer = yield* inject();
+      const mailbox = env.MAILBOX.getByName(second);
+      const oldest = yield* Effect.promise(() => mailbox.oldestDeliveredAt());
+      yield* assert(
+        oldest ===
+          (yield* Effect.promise(() => mailbox.receipt(older.messageId))).at &&
+          oldest !==
+            (yield* Effect.promise(() => mailbox.receipt(newer.messageId))).at,
+        "Age measured newest delivery"
+      );
+
+      return [older, newer] as const;
+    })
+  );
+
+  yield* proveDrop(env, sender, stuck, next);
 });
 
 const configure = Effect.fn("Test.configure")(function* configure(
