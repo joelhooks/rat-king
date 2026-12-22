@@ -496,7 +496,17 @@ export const issuerStore = (sql: Sql) => {
         ? undefined
         : seededProjection(decodeProjection(row));
     },
-    observe: (state) => observeName(sql, state),
+    observe: (state) => {
+      const version = observeName(sql, state);
+      sql.exec(
+        `DELETE FROM retired WHERE did=? AND retired_at<=
+        (SELECT observed_at FROM name_state WHERE did=? AND seeded=1 AND retirement_json='null')`,
+        state.did,
+        state.did
+      );
+
+      return version;
+    },
     parentName: (did) =>
       Array.from(
         sql.exec(

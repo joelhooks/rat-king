@@ -257,7 +257,7 @@ const predict = Effect.fn("Standing.predict")(function* predict(
     successorRetired
   );
 
-  return { floor, own, pending: ticket !== undefined, wanted };
+  return { floor, own, wanted };
 });
 
 const advance = Effect.fn("Standing.advance")(function* advance(
@@ -349,18 +349,12 @@ const promoted = Effect.fn("Standing.promoted")(
       successorRetired: scenario.retired,
     });
 
-    const { floor, own, pending, wanted } = yield* predict(
-      replica,
-      scenario.retired
-    );
+    const { floor, own, wanted } = yield* predict(replica, scenario.retired);
 
     const entry = replica.issuer.transaction(
       (tx) => tx.retiredEntry(name)?.retiredAt
     );
 
-    const listed = yield* entry;
-    const known = (yield* replica.observation)?.retirement?.retiredAt;
-    const leftover = listed === known ? undefined : listed;
     planRepair(replica.index.sql, "one");
     let remaining = -1;
 
@@ -387,11 +381,7 @@ const promoted = Effect.fn("Standing.promoted")(
       expect(yield* replica.observation).toEqual(
         settled.version === 0 ? null : settled
       );
-      expect(
-        settled.retirement === null
-          ? [leftover, ...(pending ? [undefined] : [])]
-          : [settled.retirement.retiredAt]
-      ).toContain(yield* entry);
+      expect(yield* entry).toBe(settled.retirement?.retiredAt);
     });
 
     yield* agrees();
