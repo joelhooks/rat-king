@@ -68,6 +68,7 @@ export const StoredMail = Schema.Struct({
   runId: Text,
   seenAt: Schema.Int,
   sender: Text,
+  senderLabel: Text,
   seq: Whole,
   summary: Text,
   verdict: Schema.Literals(["Now", "Next", "Later", "Never"]),
@@ -77,6 +78,7 @@ export interface MailRow {
   readonly mailId: string;
   readonly seq: number;
   readonly sender: string;
+  readonly senderLabel?: string;
   readonly role: "to" | "copy";
   readonly quiet: boolean;
   readonly verdict: VerdictTag;
@@ -94,14 +96,19 @@ const decodeDisposition = Schema.decodeUnknownSync(
   })
 );
 
+const labelArrives =
+  "t3_mail.sender_label IS NULL AND excluded.sender_label IS NOT NULL AND t3_mail.sender IS excluded.sender";
+
 const upsertMail = `INSERT INTO t3_mail (name, mail_id, seq, seen_at, sender, role, quiet, verdict, reason,
-  digest_due_at, summary, kind, ask_expires_at, reply_all)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  digest_due_at, summary, kind, ask_expires_at, reply_all, sender_label)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   ON CONFLICT(name, mail_id) DO UPDATE SET verdict = excluded.verdict, reason = excluded.reason,
-  digest_due_at = COALESCE(t3_mail.digest_due_at, excluded.digest_due_at)
+  digest_due_at = COALESCE(t3_mail.digest_due_at, excluded.digest_due_at),
+  sender_label = CASE WHEN ${labelArrives} THEN excluded.sender_label ELSE t3_mail.sender_label END
   WHERE t3_mail.accepted_at IS NULL AND (t3_mail.verdict IS NOT excluded.verdict
     OR t3_mail.reason IS NOT excluded.reason
-    OR (t3_mail.digest_due_at IS NULL AND excluded.digest_due_at IS NOT NULL))`;
+    OR (t3_mail.digest_due_at IS NULL AND excluded.digest_due_at IS NOT NULL)
+    OR (${labelArrives}))`;
 
 const retryAt = (now: number, count: number) =>
   now + Math.min(900_000, 15_000 * 2 ** (count - 1));
@@ -138,7 +145,8 @@ export const journal = (db: DatabaseSync) => {
       row.summary,
       row.kind,
       row.askExpiresAt ?? null,
-      JSON.stringify(row.replyAll)
+      JSON.stringify(row.replyAll),
+      row.senderLabel ?? null
     );
 
   const transaction = <A>(run: () => A) => {
@@ -156,6 +164,11 @@ export const journal = (db: DatabaseSync) => {
       throw error;
     }
   };
+
+  const storesLabels = () =>
+    prepare(
+      "SELECT 1 FROM pragma_table_info('t3_mail') WHERE name = 'sender_label'"
+    ).get() !== undefined;
 
   const enableWal = local(
     "Could not enable WAL for the T3 delivery journal",
@@ -215,6 +228,12 @@ export const journal = (db: DatabaseSync) => {
         FROM deliveries, json_each(deliveries.ids) WHERE receipt IS NOT NULL
         ORDER BY attempted, json_each.key;
     `);
+
+    transaction(() => {
+      if (!storesLabels()) {
+        db.exec("ALTER TABLE t3_mail ADD COLUMN sender_label TEXT");
+      }
+    });
   });
 
   return {
@@ -375,6 +394,7 @@ export const journal = (db: DatabaseSync) => {
         Schema.decodeUnknownSync(Schema.Array(StoredMail))(
           prepare(
             `SELECT mail_id AS mailId, seq, seen_at AS seenAt, sender, role, quiet, verdict, reason,
+              ${storesLabels() ? "sender_label" : "NULL"} AS senderLabel,
               digest_due_at AS dueAt, summary, kind, ask_expires_at AS askExpiresAt, reply_all AS replyAll,
               run_id AS runId, message_id AS messageId, accepted_at AS acceptedAt,
               EXISTS (SELECT 1 FROM t3_seen WHERE t3_seen.name = t3_mail.name AND t3_seen.id = t3_mail.mail_id

@@ -10,11 +10,61 @@ type QuoteEntry = Peeked["received"] extends infer Mail
 
 const plain = (value: string) => value.replaceAll(/\p{Bidi_Control}/gu, "");
 
+const LABEL_MAX = 64;
+
+const words = (text: string) =>
+  text
+    .normalize("NFKD")
+    .replaceAll(/\p{M}/gu, "")
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u);
+
+const claimsAnotherName = (label: string, sender: string) =>
+  words(label).some((word) => word === "joel" || word === "operator") ||
+  (/\p{Script=Latin}/u.test(label) &&
+    /[\p{Script=Cyrillic}\p{Script=Greek}]/u.test(label)) ||
+  (label.match(/[a-z\d-]+\/[a-z\d-]+/giu) ?? []).some(
+    (name) => name.toLowerCase() !== sender
+  );
+
+export const senderLabel = (received: QuoteEntry): string | undefined => {
+  if ("record" in received || !received.verified) {
+    return undefined;
+  }
+
+  const text = Option.getOrElse(received.label, () => "")
+    .replaceAll(/[\p{Cc}\p{Zl}\p{Zp}<>[\]`*\\]/gu, " ")
+    .replaceAll(
+      /(?<![\p{Extended_Pictographic}\p{Emoji_Modifier}]|\uFE0F)\u200D|\u200D(?!\p{Extended_Pictographic})|(?!\u200D|\uFE0F)[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu,
+      ""
+    )
+    .replaceAll(/\s+/gu, " ")
+    .trim();
+
+  let label = "";
+
+  for (const { segment } of new Intl.Segmenter().segment(text)) {
+    if (label.length + segment.length > LABEL_MAX) {
+      break;
+    }
+
+    label += segment;
+  }
+
+  label = label.trim();
+
+  return /[\p{L}\p{N}\p{Extended_Pictographic}]/u.test(label) &&
+    !claimsAnotherName(text, received.from)
+    ? label
+    : undefined;
+};
+
 export const quoteMail = ({ received }: { readonly received: QuoteEntry }) => {
   const header = plain(
     JSON.stringify({
       id: received.id,
       sender: received.from,
+      senderLabel: senderLabel(received),
       summary:
         "record" in received
           ? "Typed Rat King record"
