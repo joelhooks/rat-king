@@ -25,6 +25,7 @@ import {
   Logger,
   Option,
   Path,
+  Result,
   Schema,
   Sink,
   Stream,
@@ -74,13 +75,15 @@ const mail = (
     readonly replyTo?: string;
     readonly thread?: string;
     readonly probe?: boolean;
+    readonly cc?: boolean;
   }
 ): Peeked => {
   const item: Peeked = {
     encrypted: false,
     received: {
       body: refs.probe === true ? `${T3_PROBE_MARKER}mail-${id}` : `body-${id}`,
-      cc: false,
+      cc: refs.cc ?? false,
+      copy: refs.cc ?? false,
       did: `did:example:${from}`,
       from,
       id: `mail-${id}`,
@@ -227,16 +230,12 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
 
   const loop = relaySeat({
     adapter: {
-      acceptedReceipt: (target, marker) =>
+      acceptedRun: (target, marker) =>
         Effect.sync(() =>
           target === thread &&
           marker === lostMarker &&
           state.status === "proven"
-            ? {
-                delivery: "reconciled" as const,
-                runId: "recovered",
-                threadId: thread,
-              }
+            ? "recovered"
             : null
         ),
       check: (_thread, quietMs, gate) =>
@@ -504,14 +503,19 @@ it.effect.prop(
   { arbitrary: { runs: 4 } }
 );
 
-it.effect.each(["advanced", "unchanged"])(
+it.effect.each(["advanced", "unchanged", "legacy next attempt"])(
   "%s thread waits for marker proof after lost receipt without repeating alarms or sending again",
   (mode) =>
     Effect.gen(function* recover() {
       const { actual, add, loop, receipts, state } = yield* modelRig();
       state.wake = "on";
       state.ready = true;
-      state.status = mode === "advanced" ? "lost-advanced" : "lost";
+
+      if (mode === "legacy next attempt") {
+        state.settle = "next:mail-1";
+      }
+
+      state.status = mode === "unchanged" ? "lost" : "lost-advanced";
       const reader = yield* Effect.forkScoped(loop);
       yield* tick;
       yield* add(1, "operator");
@@ -1084,129 +1088,161 @@ const fakeExit = (code: number, stdout: string, stderr = "") =>
     unref: Effect.succeed(Effect.void),
   });
 
+const delegatedFixture = (db: DatabaseSync) => {
+  db.exec(`UPDATE orchestration_v2_projection_runs SET ordinal = 3, completed_at = '1969-12-31T23:00:00.000Z';
+    INSERT INTO orchestration_v2_projection_runs VALUES ('earlier', '${thread}', 1, 'completed', '1969-12-31T22:00:00.000Z', '{}');
+    INSERT INTO orchestration_v2_projection_subagents VALUES
+      ('${thread}', 'earlier', 'running', NULL, 'app_owned'),
+      ('${thread}', 'settled', 'running', NULL, 'app_owned');
+    INSERT INTO orchestration_v2_projection_turn_items VALUES
+      ('${thread}', 'subagent', 'running', '{}'),
+      ('${thread}', 'subagent', 'running', '{}');`);
+};
+
+const waitingShow = (mixed: boolean) =>
+  fakeExit(
+    0,
+    JSON.stringify({
+      thread: {
+        activeRunId: null,
+        archived: false,
+        latestRunId: "settled",
+        pendingBackgroundTasks: [
+          { kind: "subagent", runId: "earlier" },
+          { kind: mixed ? "command" : "subagent", runId: "settled" },
+        ],
+        pendingRequestCount: 0,
+        status: "waiting",
+        threadId: thread,
+      },
+    })
+  );
+
 it.effect.each([
   "waiting on delegated tasks",
   "waiting on approval",
   "waiting on a question",
   "unknown wait",
-])("urgent mail while %s never uses a plain send", (cause) =>
-  Effect.gen(function* parked() {
-    const base = yield* sendFixture((db) => {
-      db.exec(`UPDATE orchestration_v2_projection_runs SET status = 'waiting', completed_at = NULL;
-        INSERT INTO orchestration_v2_projection_subagents VALUES ('${thread}', 'settled', 'running', NULL, 'app_owned');
-        INSERT INTO orchestration_v2_projection_turn_items VALUES ('${thread}', 'subagent', 'running', '{}');`);
+])(
+  "urgent ask reply while %s wakes only a completed parent with just delegated work",
+  (cause) =>
+    Effect.gen(function* parked() {
+      const base = yield* sendFixture((db) => {
+        delegatedFixture(db);
 
-      if (cause !== "waiting on delegated tasks") {
-        db.prepare(
-          "INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, 'pending', ?)"
-        ).run(thread, cause === "unknown wait" ? "future" : "command");
-      }
-
-      if (cause === "waiting on a question") {
-        db.prepare(
-          "INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, 'pending', 'user_input')"
-        ).run(thread);
-      }
-    });
-
-    const { actual, add, loop, receipts, state } = yield* modelRig();
-    const adapter = t3("fake-t3", base);
-    state.check = adapter.check;
-    state.send = adapter.send;
-    state.wake = "on";
-    const calls: string[][] = [];
-
-    const fake = ChildProcessSpawner.make((command) =>
-      Effect.sync(() => {
-        if (ChildProcess.isStandardCommand(command)) {
-          calls.push(command.args.map(String));
+        if (
+          cause === "waiting on approval" ||
+          cause === "waiting on a question"
+        ) {
+          db.prepare(
+            "INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, 'pending', 'command')"
+          ).run(thread);
         }
 
-        return fakeExit(
-          0,
-          JSON.stringify({
-            delivery: "stored",
-            messageId: "message:context",
-            threadId: thread,
-            wake: "next",
-          })
-        );
-      })
-    );
+        if (cause === "waiting on a question") {
+          db.prepare(
+            "INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, 'pending', 'user_input')"
+          ).run(thread);
+        }
+      });
 
-    yield* Effect.forkScoped(
-      loop.pipe(
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, fake)
-      )
-    );
-    yield* tick;
-    yield* add(1);
-    yield* tick;
-    expect(calls).toEqual([]);
-    yield* add(2, "operator");
-    yield* tick;
-
-    const stored =
-      cause === "waiting on delegated tasks" || cause === "waiting on approval";
-
-    expect(calls).toEqual(
-      stored
-        ? [
-            [
-              "thread",
-              "send",
-              "--base-dir",
-              base,
-              "--json",
-              "--wake",
-              "next",
-              thread,
-              "-",
-            ],
-          ]
-        : []
-    );
-    expect(actual.acked).toEqual(stored ? [2] : []);
-    expect(yield* receipts.uncertain(record.name)).toBeNull();
-
-    if (stored) {
-      const context = (yield* receipts.mail(record.name)).find(
-        (row) => row.mailId === "mail-2"
+      const { actual, add, loop, receipts, state } = yield* modelRig(
+        record,
+        (id) => Effect.succeed(id === "our-ask")
       );
 
-      expect(context?.acceptedAt).toBeTypeOf("number");
-      expect(context).toMatchObject({
-        messageId: "message:context",
-        runId: null,
-      });
-    }
+      const adapter = t3("fake-t3", base);
+      state.check = adapter.check;
+      state.send = adapter.send;
+      state.wake = "on";
+      const sends: string[][] = [];
 
-    yield* TestClock.adjust("17 minutes");
-    expect(actual.notices.join("\n")).toContain(
-      `held beyond deadline: ${cause}`
-    );
-    expect(actual.acked).toEqual(stored ? [2] : []);
-    expect(calls).toHaveLength(stored ? 1 : 0);
-  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+      const fake = ChildProcessSpawner.make((command) =>
+        Effect.sync(() => {
+          if (!ChildProcess.isStandardCommand(command)) {
+            throw new Error("Unexpected T3 command");
+          }
+
+          if (command.args[1] === "show") {
+            return waitingShow(cause === "unknown wait");
+          }
+
+          sends.push(command.args.map(String));
+
+          return fakeExit(
+            0,
+            JSON.stringify({
+              delivery: "started",
+              messageId: "message:urgent",
+              runId: "new",
+              threadId: thread,
+            })
+          );
+        })
+      );
+
+      yield* Effect.forkScoped(
+        loop.pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, fake)
+        )
+      );
+      yield* tick;
+      yield* add(1);
+      yield* add(3, "peer", "verified", { cc: true });
+      yield* tick;
+      expect(sends).toEqual([]);
+      yield* add(2, "peer", "verified", { replyTo: "our-ask" });
+      yield* tick;
+      const sent = cause === "waiting on delegated tasks";
+      expect(sends).toEqual(
+        sent
+          ? [["thread", "send", "--base-dir", base, "--json", thread, "-"]]
+          : []
+      );
+      expect(actual.acked).toEqual(sent ? [2] : []);
+      expect(yield* receipts.uncertain(record.name)).toBeNull();
+
+      if (sent) {
+        const rows = yield* receipts.mail(record.name);
+        expect(rows.find((row) => row.mailId === "mail-2")).toMatchObject({
+          messageId: "message:urgent",
+          runId: "new",
+        });
+        expect(rows.find((row) => row.mailId === "mail-3")).toMatchObject({
+          acceptedAt: null,
+          verdict: "Next",
+        });
+      }
+
+      yield* TestClock.adjust("17 minutes");
+      expect(actual.notices.join("\n")).toContain(
+        `held beyond deadline: ${cause}`
+      );
+      expect(actual.acked).toEqual(sent ? [2] : []);
+      expect(sends).toHaveLength(sent ? 1 : 0);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
-it.effect(
-  "a question arriving after the approval check prevents even a next-turn send",
-  () =>
-    Effect.gen(function* lateQuestion() {
-      const base = yield* sendFixture((db) => {
-        db.exec(`UPDATE orchestration_v2_projection_runs SET status = 'waiting', completed_at = NULL;
-        INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('${thread}', 'pending', 'file-change');`);
-      });
-
+it.effect.each(["question", "stored"])(
+  "a late %s cannot settle an urgent wake during delegation",
+  (mode) =>
+    Effect.gen(function* lateChange() {
+      const base = yield* sendFixture(delegatedFixture);
       const adapter = t3("fake-t3", base);
 
-      const proof = yield* adapter.check(thread, 0, {
-        hold: () => Effect.void,
-        prioritySender: false,
-        seat: record.name,
-        urgent: true,
-      });
+      const fake = ChildProcessSpawner.make(() =>
+        Effect.succeed(waitingShow(false))
+      );
+
+      const proof = yield* adapter
+        .check(thread, 0, {
+          hold: () => Effect.void,
+          seat: record.name,
+          urgent: true,
+        })
+        .pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, fake)
+        );
 
       expect(proof).not.toBeNull();
 
@@ -1214,25 +1250,45 @@ it.effect(
         return;
       }
 
-      const db = new DatabaseSync(`${base}/userdata/statev2.sqlite`);
+      if (mode === "question") {
+        const db = new DatabaseSync(`${base}/userdata/statev2.sqlite`);
 
-      try {
-        db.prepare(
-          "INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, 'pending', 'user_input')"
-        ).run(thread);
-      } finally {
-        db.close();
+        try {
+          db.prepare(
+            "INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, 'pending', 'user_input')"
+          ).run(thread);
+        } finally {
+          db.close();
+        }
       }
 
-      expect(yield* adapter.send(thread, "urgent", proof)).toBeNull();
-    }).pipe(
-      Effect.provideService(
-        ChildProcessSpawner.ChildProcessSpawner,
-        ChildProcessSpawner.make(() => Effect.die("Unexpected T3 call"))
-      ),
-      Effect.scoped,
-      Effect.provide(NodeServices.layer)
-    )
+      const send = ChildProcessSpawner.make(() =>
+        Effect.succeed(
+          fakeExit(
+            0,
+            JSON.stringify({
+              delivery: "stored",
+              messageId: "context",
+              threadId: thread,
+              wake: "next",
+            })
+          )
+        )
+      );
+
+      const result = yield* adapter
+        .send(thread, "urgent", proof)
+        .pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, send),
+          Effect.result
+        );
+
+      if (mode === "question") {
+        expect(Result.getOrThrow(result)).toBeNull();
+      } else {
+        expect(Result.isFailure(result)).toBe(true);
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
 it.effect.each([

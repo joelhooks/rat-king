@@ -5,7 +5,7 @@ import { Effect, Schema } from "effect";
 
 import type { VerdictTag } from "./t3-attend.ts";
 import { local } from "./t3-wake.ts";
-import type { AcceptedWake, WakeProof } from "./t3-wake.ts";
+import type { AcceptedWake, wakeCheck } from "./t3-wake.ts";
 
 const Integer = (key: string) =>
   Schema.decodeUnknownSync(Schema.Struct({ [key]: Schema.Int }));
@@ -229,7 +229,7 @@ export const journal = (db: DatabaseSync) => {
       }),
     begin: (
       name: string,
-      checks: WakeProof,
+      checks: NonNullable<ReturnType<typeof wakeCheck>>,
       ids: readonly string[],
       marker: string,
       urgent = false
@@ -295,7 +295,7 @@ export const journal = (db: DatabaseSync) => {
             WHERE name = ? AND accepted_at IS NULL AND mail_id IN (SELECT value FROM json_each(
               (SELECT ids FROM deliveries WHERE name = ? AND settle = ? AND receipt IS NULL)))`
           ).run(
-            receipt.runId ?? null,
+            receipt.runId,
             "messageId" in receipt ? (receipt.messageId ?? null) : null,
             acceptedAt,
             name,

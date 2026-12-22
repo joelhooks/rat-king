@@ -183,6 +183,78 @@ it.live.prop(
 );
 
 it.effect.prop(
+  "an accepted message without a run keeps its receipt and verdict across observation and settlement",
+  [
+    Arbitrary.schema(
+      Schema.Int.check(Schema.isBetween({ maximum: 1000, minimum: 1 }))
+    ),
+  ],
+  ([at]) =>
+    Effect.gen(function* protectedReceipt() {
+      const db = yield* store;
+      const receipts = journal(db);
+      yield* receipts.init;
+      db.prepare(`INSERT INTO t3_mail (name, mail_id, seen_at, verdict, reason, accepted_at, message_id)
+      VALUES (?, 'accepted', 0, 'Now', 'urgent', ?, 'original')`).run(
+        SEAT.name,
+        at
+      );
+      yield* receipts.observe(
+        SEAT.name,
+        {
+          kind: "message",
+          mailId: "accepted",
+          quiet: true,
+          reason: "changed",
+          replyAll: [],
+          role: "to",
+          sender: "sender",
+          seq: 1,
+          summary: "redelivery",
+          verdict: "Next",
+        },
+        at + 1
+      );
+      yield* receipts.begin(
+        SEAT.name,
+        {
+          activeRunId: null,
+          checkedAt: at + 2,
+          pendingRequestCount: 0,
+          projectionSchema: 120,
+          quietMs: 0,
+          quietSince: 0,
+          settledRun: "later",
+          status: "completed",
+        },
+        ["accepted"],
+        "marker"
+      );
+      yield* receipts.finish(
+        SEAT.name,
+        "later",
+        {
+          delivery: "started",
+          messageId: "replacement",
+          runId: "new",
+          threadId: SEAT.thread,
+        },
+        at + 3
+      );
+      expect(yield* receipts.mail(SEAT.name)).toMatchObject([
+        {
+          acceptedAt: at,
+          messageId: "original",
+          reason: "urgent",
+          runId: null,
+          verdict: "Now",
+        },
+      ]);
+    }).pipe(Effect.scoped),
+  { arbitrary: { runs: 3 } }
+);
+
+it.effect.prop(
   "a nullable journal fixture repairs a missing verdict or reason without resetting the original observation",
   [Arbitrary.schema(Schema.Literals(["verdict", "reason"]))],
   ([missing]) =>
