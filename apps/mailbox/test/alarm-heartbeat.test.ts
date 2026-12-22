@@ -145,6 +145,45 @@ it.effect.prop(
 );
 
 it.effect.prop(
+  "whatever mix of failures a worker cycles through, the digest reports it from the fifth in a row or 30 minutes without a healthy cycle",
+  [
+    Schema.Array(
+      Schema.Literals([
+        "ok",
+        "Alarm notifications unavailable",
+        "Alarm step cycle failed (TimeoutError)",
+        "Alarm step facts.collect failed (FleetError)",
+      ])
+    ).check(Schema.isMinLength(1), Schema.isMaxLength(6)),
+  ],
+  ([pattern]) =>
+    Effect.sync(() => {
+      const model = { failures: 0, unhealthySince: Number.POSITIVE_INFINITY };
+      let heartbeat: typeof AlarmHeartbeat.Type | null = null;
+
+      for (let minute = 0; minute < 45; minute += 1) {
+        const outcome = pattern[minute % pattern.length] ?? "ok";
+        const at = minute * 60_000;
+
+        const healthy = outcome === "ok";
+        const outage = outcome === "Alarm notifications unavailable";
+
+        model.failures = healthy || outage ? 0 : model.failures + 1;
+        model.unhealthySince = healthy
+          ? Number.POSITIVE_INFINITY
+          : Math.min(model.unhealthySince, at);
+
+        heartbeat = nextAlarmHeartbeat(heartbeat, at, outcome);
+
+        expect(alarmHeartbeatFailure(heartbeat, at) !== null).toBe(
+          model.failures >= 5 || at - model.unhealthySince >= 30 * 60_000
+        );
+      }
+    }),
+  { arbitrary: { runs: 200 } }
+);
+
+it.effect.prop(
   "cycle outcomes reset on success, survive private atomic replacement and restarts, and withhold input values",
   [
     Schema.Array(AlarmHeartbeat.fields.outcome).check(

@@ -62,19 +62,17 @@ export const nextAlarmHeartbeat = (
   at: number,
   outcome: typeof Outcome.Type
 ): typeof AlarmHeartbeat.Type => {
-  if (outcome === "Alarm notifications unavailable") {
-    return {
-      at,
-      consecutiveFailures: 0,
-      degradedSince: previous?.degradedSince ?? at,
-      outcome,
-    };
+  if (outcome === "ok") {
+    return { at, consecutiveFailures: 0, outcome };
   }
 
   return {
     at,
     consecutiveFailures:
-      outcome === "ok" ? 0 : (previous?.consecutiveFailures ?? 0) + 1,
+      outcome === "Alarm notifications unavailable"
+        ? 0
+        : (previous?.consecutiveFailures ?? 0) + 1,
+    degradedSince: previous?.degradedSince ?? at,
     outcome,
   };
 };
@@ -132,16 +130,15 @@ export const alarmHeartbeatFailure = (
     return "alarm worker: heartbeat older than 5 minutes";
   }
 
+  if (heartbeat.consecutiveFailures >= 5) {
+    return `alarm worker: ${heartbeat.consecutiveFailures} cycles failed in a row (${heartbeat.outcome})`;
+  }
+
   if (
-    heartbeat.outcome === "Alarm notifications unavailable" &&
     heartbeat.degradedSince !== undefined &&
     now - heartbeat.degradedSince >= 30 * 60_000
   ) {
-    return "alarm worker: notifications unavailable for at least 30 minutes";
-  }
-
-  if (heartbeat.consecutiveFailures >= 5) {
-    return `alarm worker: ${heartbeat.consecutiveFailures} cycles failed in a row (${heartbeat.outcome})`;
+    return `alarm worker: no healthy cycle for at least 30 minutes (${heartbeat.outcome})`;
   }
 
   return null;
