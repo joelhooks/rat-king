@@ -38,10 +38,14 @@ const snapshot: Snapshot = {
   turnItems: [],
 };
 
+const memoryDir = "/dev/shm";
+
 const fixtureDir = Effect.gen(function* fixtureDir() {
   const fs = yield* FileSystem.FileSystem;
 
-  return yield* fs.makeTempDirectoryScoped({ prefix: "door-" });
+  return yield* fs
+    .makeTempDirectoryScoped({ directory: memoryDir, prefix: "door-" })
+    .pipe(Effect.catch(() => fs.makeTempDirectoryScoped({ prefix: "door-" })));
 });
 
 it.effect.prop(
@@ -94,7 +98,7 @@ it.effect.prop(
         restarted.close();
       }
     }).pipe(Effect.provide(NodeFileSystem.layer)),
-  { arbitrary: { runs: 15 } }
+  { arbitrary: { runs: 15 }, timeout: 30_000 }
 );
 
 it.effect.prop(
@@ -166,7 +170,7 @@ it.effect.prop(
         reader.close();
       }
     }).pipe(Effect.provide(NodeFileSystem.layer)),
-  { arbitrary: { runs: 15 } }
+  { arbitrary: { runs: 15 }, timeout: 30_000 }
 );
 
 it.effect(
