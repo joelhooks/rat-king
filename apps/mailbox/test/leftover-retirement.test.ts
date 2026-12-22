@@ -14,6 +14,10 @@ const operator = "did:web:operator.example.invalid";
 
 const holder = "did:web:holder.example.invalid";
 
+const bystander = "did:web:bystander.example.invalid";
+
+const active = "did:web:active.example.invalid";
+
 const name = "holder";
 
 const unused = () => Promise.reject(new Error("unused"));
@@ -143,7 +147,7 @@ const Seen = Schema.Struct({
 });
 
 it.effect.prop(
-  "a retirement record is dropped only when the holder's newest undisputed standing is unretired and no older than the record",
+  "a retirement record is dropped only when its own holder's newest undisputed standing is unretired and no older than the record",
   {
     retiredAt: At,
     seen: Schema.Array(Seen).check(Schema.isMaxLength(4)),
@@ -151,6 +155,26 @@ it.effect.prop(
   ({ retiredAt, seen }) =>
     Effect.gen(function* dropped() {
       const store = yield* retired(retiredAt);
+
+      const other = {
+        by: operator,
+        did: bystander,
+        name: "bystander",
+        retiredAt,
+      };
+
+      yield* IssuerStore.use((db) =>
+        db.transaction((tx) => {
+          tx.retire(other);
+          tx.observe({
+            ...standing,
+            did: active,
+            observedAt: 3,
+            retirement: null,
+            version: 1,
+          });
+        })
+      ).pipe(Effect.provide(store));
 
       let newest = {
         observedAt: retiredAt,
@@ -177,7 +201,10 @@ it.effect.prop(
               version: next.version,
             });
 
-            return tx.retiredEntry(name) !== undefined;
+            return {
+              bystander: tx.retiredEntry(other.name) !== undefined,
+              holder: tx.retiredEntry(name) !== undefined,
+            };
           })
         ).pipe(Effect.provide(store));
 
@@ -193,7 +220,7 @@ it.effect.prop(
         recorded =
           (recorded || next.recordedAgain) &&
           (!newest.trusted || newest.retired || newest.observedAt < retiredAt);
-        expect(kept).toBe(recorded);
+        expect(kept).toEqual({ bystander: true, holder: recorded });
       }
     }).pipe(Effect.scoped),
   { arbitrary: { runs: 1000 } }
