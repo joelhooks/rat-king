@@ -34,6 +34,12 @@ export { Mailbox } from "./hosted-activation-mailbox.ts";
 let calls = 0;
 
 const transient = [
+  "retired",
+  "retiredFrame",
+  404,
+  "retired",
+  "retiredFrame",
+  404,
   "refused",
   429,
   500,
@@ -109,6 +115,14 @@ const delayed = (mode: "steady" | "silence" | "endless") => {
   return new Response(stream, { headers: headersSse });
 };
 
+const retired = {
+  error: {
+    code: "model_not_found",
+    message: "Unknown model",
+    type: "invalid_request_error",
+  },
+};
+
 const frames = {
   context:
     'data: {"error":{"code":"context_length_exceeded","message":"too long"}}\n\n',
@@ -119,8 +133,12 @@ const frames = {
     'data: {"error":{"type":"invalid_request_error","message":"bad input"}}\n\n',
   overload: `${partial}data: {"error":{"message":"Overloaded","type":"overloaded_error","code":529}}\n\n`,
   proxy: `${partial}data: {"error":{"message":"upstream connect error","type":"server_error","code":502}}\n\ndata: [DONE]\n\n`,
+  retiredFrame: `${partial}data: ${JSON.stringify(retired)}\n\ndata: [DONE]\n\n`,
   truncated: partial,
 };
+
+const isFrame = (mode: string | undefined): mode is keyof typeof frames =>
+  mode !== undefined && Object.hasOwn(frames, mode);
 
 const gatewayResponse = (
   call: number,
@@ -137,7 +155,15 @@ const gatewayResponse = (
     );
   }
 
+  if (isFrame(mode)) {
+    return Promise.resolve(new Response(frames[mode], { headers: headersSse }));
+  }
+
   switch (mode) {
+    case "retired": {
+      return Promise.resolve(Response.json(retired, { status: 400 }));
+    }
+
     case "refused": {
       return Promise.reject(new TypeError("connection refused"));
     }
@@ -185,18 +211,9 @@ const gatewayResponse = (
       );
     }
 
-    case undefined:
-    case "credential":
-    case "context":
-    case "filter":
-    case "invalid":
-    case "overload":
-    case "proxy":
-    case "truncated": {
+    case undefined: {
       return Promise.resolve(
-        new Response(mode === undefined ? partial + success : frames[mode], {
-          headers: headersSse,
-        })
+        new Response(partial + success, { headers: headersSse })
       );
     }
 
