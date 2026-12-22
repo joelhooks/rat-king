@@ -1,5 +1,5 @@
-import { Effect, Schema, Stream } from "effect";
-import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
+import { Effect, Result, Schema, Stream } from "effect";
+import { HttpClient, HttpClientResponse } from "effect/http";
 
 import * as ListNames from "../../packages/lexicon/src/identity.listNames.ts";
 import { Transport } from "../../packages/lexicon/src/transport.ts";
@@ -85,36 +85,37 @@ export const findMaintenanceRecipient = Effect.fn("Maintenance.lookup")(
 
 const boundedResponse = Effect.fn("Maintenance.directoryResponse")(
   function* boundedResponse(response: HttpClientResponse.HttpClientResponse) {
-    const failure = () =>
-      new HttpClientError.HttpClientError({
-        reason: new HttpClientError.DecodeError({
-          description: "Maintenance directory response refused",
-          request: response.request,
-          response,
-        }),
-      });
+    const empty = () =>
+      HttpClientResponse.fromWeb(
+        response.request,
+        new Response(null, { status: response.status })
+      );
 
     if (response.status !== 200) {
-      return yield* failure();
+      return empty();
     }
 
     let size = 0;
     let text = "";
     const decoder = new TextDecoder();
 
-    yield* Stream.runForEach(response.stream, (chunk) =>
+    const read = yield* Stream.runForEach(response.stream, (chunk) =>
       Effect.suspend(() => {
         size += chunk.byteLength;
 
         if (size > 256 * 1024) {
-          return Effect.fail(failure());
+          return Effect.fail("Oversized mailbox reply");
         }
 
         text += decoder.decode(chunk, { stream: true });
 
         return Effect.void;
       })
-    );
+    ).pipe(Effect.result);
+
+    if (Result.isFailure(read)) {
+      return empty();
+    }
 
     return HttpClientResponse.fromWeb(
       response.request,

@@ -3,6 +3,7 @@ import { promisify } from "node:util";
 import { it } from "@effect/vitest";
 import {
   Clock,
+  Console,
   Deferred,
   Effect,
   Fiber,
@@ -23,7 +24,10 @@ import {
   identity,
 } from "../../../packages/mailbox-client/test/identity.ts";
 import { AlarmSettings } from "../../../stacks/nest/alarm-config.ts";
-import { hostedProbe } from "../../../stacks/nest/alarm-hosted-collector.ts";
+import {
+  hostedProbe,
+  requireHostedReading,
+} from "../../../stacks/nest/alarm-hosted-collector.ts";
 import { hostedReadings } from "../../../stacks/nest/alarm-hosted.ts";
 import { AlarmRefused } from "../../../stacks/nest/alarm-refusal.ts";
 import type { AlarmFacts } from "../../../stacks/nest/alarm-sources.ts";
@@ -32,6 +36,7 @@ import {
   alarmCycle,
   emptyJournal,
   pageDue,
+  runAlarmCycle,
 } from "../../../stacks/nest/alarm.ts";
 import type { AlarmPorts } from "../../../stacks/nest/alarm.ts";
 import { FleetError, StageConfig } from "../../../stacks/nest/stage-config.ts";
@@ -105,6 +110,7 @@ it.effect.prop(
         ...stage,
         alarm: {
           ...other,
+          enabled: true,
           hostedReaderSecret: secret,
           hostedTarget,
           notify: { directory: "/example/directory", secret: "alarm.invalid" },
@@ -212,8 +218,11 @@ it.effect.prop(
         directory = JSON.stringify(entries);
         expect(leases).toEqual([]);
         signer = peer;
-        const unknown = { hosted: { name, status: null } };
-        expect(yield* poll).toEqual(unknown);
+        const mismatch = yield* poll;
+        expect(mismatch.hosted?.status).toBeNull();
+        expect(mismatch.hosted?.reason).toContain(
+          "RAT_KING_AGENT_STATUS_READER_DID"
+        );
         expect(calls).toEqual([]);
         signer = reader;
         const settled = sample(7, false, busy);
@@ -223,18 +232,51 @@ it.effect.prop(
         });
         expect(yield* poll).toEqual({ hosted: { name, status: settled } });
 
-        for (const failure of [
-          Response.json(settled, { status: 403 }),
-          Response.json(settled, { status: 503 }),
-          Response.json({
-            ...settled,
-            unsettled: { ...settled.unsettled, ageMs: 1 },
-          }),
-          Response.json({}),
-          new Response("not JSON"),
-        ]) {
+        const fresh = poll.pipe(
+          Effect.map(({ hosted }) => hostedReadings(hosted))
+        );
+
+        const gate = requireHostedReading(config.alarm, name, fresh);
+
+        for (const overdue of [false, true]) {
+          answer = Response.json(sample(8, overdue, busy));
+          expect((yield* gate)[key]?.status).toBe(overdue ? "firing" : "ok");
+        }
+
+        directory = JSON.stringify({ desk: entries.desk });
+        const changed = yield* gate.pipe(Effect.flip);
+        expect(changed.reason).toContain("RAT_KING_REMOTE_DID");
+        expect(changed.reason).toContain(
+          `alarm-check --require-hosted ${name}`
+        );
+        directory = JSON.stringify(entries);
+
+        for (const [failure, reason] of [
+          [Response.json(settled, { status: 403 }), "HTTP 403"],
+          [Response.json(settled, { status: 503 }), "HTTP 503"],
+          [
+            Response.json({
+              ...settled,
+              unsettled: { ...settled.unsettled, ageMs: 1 },
+            }),
+            "bad reply",
+          ],
+          [Response.json({}), "bad reply"],
+          [new Response("private response"), "bad reply"],
+          [
+            Response.json({ ...settled, padding: "x".repeat(256 * 1024) }),
+            "bad reply",
+          ],
+        ] as const) {
           answer = failure;
-          expect(yield* poll).toEqual(unknown);
+          const failureRead = yield* gate.pipe(Effect.flip);
+          expect(failureRead.reason).toContain(reason);
+          expect(failureRead.reason).not.toMatch(
+            /private response|configuration/u
+          );
+          expect(failureRead.reason).toContain(
+            `rerun alarm-check --require-hosted ${name}`
+          );
         }
 
         const redirects: (string | undefined)[] = [];
@@ -249,20 +291,24 @@ it.effect.prop(
         );
 
         expect(redirects).toEqual(["error"]);
-        expect(redirect).toEqual(unknown);
+        expect(redirect.hosted?.status).toBeNull();
+        expect(redirect.hosted?.reason).toContain("request failed");
         answer = null;
         const stalled = yield* poll.pipe(Effect.forkChild);
         yield* Deferred.await(started);
         yield* TestClock.adjust("5 seconds");
-        expect(yield* Fiber.join(stalled)).toEqual(unknown);
+        const timedOut = yield* Fiber.join(stalled);
+        expect(timedOut.hosted?.reason).toContain("timeout");
         expect(new Set(calls)).toEqual(
           new Set([
             `GET https://mailbox.invalid/xrpc/${method}?did=${encodeURIComponent(did)}`,
           ])
         );
-        expect(identities).toEqual(Array.from({ length: 7 }, () => reader.did));
+        expect(identities).toEqual(
+          Array.from({ length: 10 }, () => reader.did)
+        );
         expect(new Set(leases)).toEqual(new Set([secret]));
-        expect(hostedReadings(unknown.hosted)[key]?.status).toBe("unknown");
+        expect(hostedReadings(timedOut.hosted)[key]?.status).toBe("unknown");
       }).pipe(
         Effect.provide(
           FileSystem.layerNoop({
@@ -289,6 +335,100 @@ it.effect.prop(
       );
     }),
   { arbitrary: { runs: 4 } }
+);
+
+it.effect.prop(
+  "required hosted read refuses a different or disabled target, missing data and failed measurements",
+  [AlarmSettings],
+  ([base]) =>
+    Effect.gen(function* requireCurrent() {
+      const settings = { ...base, enabled: true, hostedTarget };
+      const blocked = Effect.die("must not poll another target");
+
+      for (const request of [
+        requireHostedReading(settings, "other", blocked),
+        requireHostedReading({ ...settings, enabled: false }, name, blocked),
+        requireHostedReading(settings, name, Effect.succeed({})),
+        requireHostedReading(
+          settings,
+          name,
+          Effect.succeed({ [key]: { status: "off" as const } })
+        ),
+      ]) {
+        const refusal = yield* request.pipe(Effect.flip);
+        expect(refusal.reason).toContain("rerun alarm-check --require-hosted");
+      }
+
+      const failed = yield* requireHostedReading(
+        settings,
+        name,
+        Effect.fail(new FleetError({ reason: "private measurement detail" }))
+      ).pipe(Effect.flip);
+
+      expect(failed.reason).toContain("Alarm measurements unavailable");
+      expect(failed.reason).toContain("rerun alarm-check --require-hosted");
+      expect(failed.reason).not.toMatch(
+        /private measurement detail|configuration/u
+      );
+    }),
+  { arbitrary: { runs: 3 } }
+);
+
+it.effect.prop(
+  "six-minute episodes stay uncapped and count each queued warning and clear across restarts",
+  [AlarmSettings],
+  ([base]) =>
+    Effect.gen(function* count() {
+      const settings = { ...base, hostedTarget, renotifyMinutes: 120 };
+
+      const ports: AlarmPorts<never> = {
+        prepare: () => Effect.succeed([]),
+        save: () => Effect.void,
+        send: () => Effect.die("nothing prepared"),
+        unavailable: Effect.void,
+      };
+
+      const wire = Schema.fromJsonString(AlarmJournal);
+      let journal = emptyJournal;
+
+      for (let minute = 0; minute < 18; minute += 1) {
+        const prior = journal;
+        const episode = Math.floor(minute / 6) + 1;
+        const status = sample(episode, minute % 6 === 0, false);
+        const lines: string[] = [];
+        yield* TestClock.setTime(minute * 60_000);
+        journal = yield* runAlarmCycle(
+          prior,
+          Effect.succeed({ ...healthy, hosted: { name, status } }),
+          () => Effect.succeed([]),
+          settings,
+          ports
+        ).pipe(
+          Effect.provideService(Console.Console, {
+            ...console,
+            log: (line: string) => {
+              lines.push(line);
+            },
+          }),
+          Effect.flatMap(Schema.encodeEffect(wire)),
+          Effect.flatMap(Schema.decodeEffect(wire))
+        );
+
+        if (minute % 6 === 0 || minute % 6 === 5) {
+          expect(lines).toEqual([
+            JSON.stringify({
+              alarm: "hosted-owner-notices",
+              clearsTotal: minute % 6 === 5 ? episode : episode - 1,
+              key,
+              warningsTotal: episode,
+            }),
+          ]);
+        } else {
+          expect(lines).toEqual([]);
+        }
+      }
+    }),
+  { arbitrary: { runs: 3 } }
 );
 
 const testEnvelope = Schema.decodeUnknownEffect(Defs.EncryptedEnvelope)({

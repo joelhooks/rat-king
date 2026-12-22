@@ -38,16 +38,62 @@ export const HostedFact = Schema.Struct({
 export const HostedCursor = Schema.Struct({
   ...HostedTarget.fields,
   awaitingCount: Schema.optionalKey(Schema.Boolean),
+  clears: Schema.optionalKey(Count),
   episodes: Count,
   goodReads: Schema.optionalKey(Count),
   lastSummaryAt: Schema.optionalKey(Count),
   reported: Schema.optionalKey(Count),
+  warnings: Schema.optionalKey(Count),
 });
 
-export const hostedKey = (name: string): AlarmKeyValue =>
+export const hostedKey = (name: string): `hosted.unsettled/${string}` =>
   `hosted.unsettled/${name}`;
 
 export const isHostedKey = (key: string) => key.startsWith("hosted.unsettled/");
+
+export const countHostedNotice = (
+  journal: AlarmJournalValue,
+  key: AlarmKeyValue,
+  kind: "fire" | "clear"
+): AlarmJournalValue => {
+  const cursor = journal.hosted;
+
+  if (!cursor || key !== hostedKey(cursor.name)) {
+    return journal;
+  }
+
+  const counter = kind === "fire" ? "warnings" : "clears";
+
+  return {
+    ...journal,
+    hosted: { ...cursor, [counter]: (cursor[counter] ?? 0) + 1 },
+  };
+};
+
+export const hostedNoticeLog = (
+  prior: AlarmJournalValue,
+  current: AlarmJournalValue
+) => {
+  const cursor = current.hosted;
+
+  if (
+    !cursor ||
+    (cursor.name === prior.hosted?.name &&
+      cursor.owner === prior.hosted.owner &&
+      cursor.warnings === prior.hosted.warnings &&
+      cursor.clears === prior.hosted.clears) ||
+    (cursor.warnings === undefined && cursor.clears === undefined)
+  ) {
+    return null;
+  }
+
+  return {
+    alarm: "hosted-owner-notices",
+    clearsTotal: cursor.clears ?? 0,
+    key: hostedKey(cursor.name),
+    warningsTotal: cursor.warnings ?? 0,
+  };
+};
 
 export const hostedReadings = (fact: typeof HostedFact.Type | undefined) => {
   const readings: Partial<Record<AlarmKeyValue, AlarmReadingValue>> = {};

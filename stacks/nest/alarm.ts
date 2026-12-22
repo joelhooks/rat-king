@@ -23,7 +23,9 @@ import type {
 } from "./alarm-desk-wake.ts";
 import {
   HostedCursor,
+  countHostedNotice,
   hostedKey,
+  hostedNoticeLog,
   deferHostedClear,
   isHostedKey,
   resetHosted,
@@ -828,6 +830,7 @@ export const alarmCycle = Effect.fn("Alarm.cycle")(function* alarmCycle<R>(
       text,
     };
 
+    current = countHostedNotice(current, key, next.notice);
     current = rememberMailRecipients(current, notice);
 
     const notices = current.notices.filter(
@@ -895,12 +898,20 @@ export const runAlarmCycle = Effect.fn("Alarm.runCycle")(
       { concurrency: "unbounded" }
     );
 
-    return yield* alarmCycle(
+    const current = yield* alarmCycle(
       journal,
       observations,
       yield* Clock.currentTimeMillis,
       settings,
       ports
     );
+
+    const counts = hostedNoticeLog(prior, current);
+
+    if (counts !== null) {
+      yield* Console.log(JSON.stringify(counts));
+    }
+
+    return current;
   }
 );
