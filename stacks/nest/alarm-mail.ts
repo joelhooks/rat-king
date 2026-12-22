@@ -203,6 +203,20 @@ export const prepareAlarmMail = Effect.fn("Alarm.prepareMail")(
   }
 );
 
+export const checkAlarmDirectory = Effect.fn("Alarm.checkDirectory")(
+  function* checkAlarmDirectory(directory: string) {
+    const entries = yield* readDirectoryEntries(directory).pipe(
+      Effect.orElseSucceed(() => ({}))
+    );
+
+    if (Object.keys(entries).length === 0) {
+      return yield* new FleetError({ reason: "Alarm directory unavailable" });
+    }
+
+    return yield* Effect.void;
+  }
+);
+
 export const prepareAlarmDeliveries = Effect.fn("Alarm.prepareDeliveries")(
   function* prepareAlarmDeliveries(
     config: StageConfigValue,
@@ -226,13 +240,7 @@ export const prepareAlarmDeliveries = Effect.fn("Alarm.prepareDeliveries")(
         });
       }
 
-      const entries = yield* readDirectoryEntries(directory).pipe(
-        Effect.orElseSucceed(() => ({}))
-      );
-
-      if (Object.keys(entries).length === 0) {
-        return yield* new FleetError({ reason: "Alarm directory unavailable" });
-      }
+      yield* checkAlarmDirectory(directory);
     }
 
     const dropped = names.length - resolved.length;

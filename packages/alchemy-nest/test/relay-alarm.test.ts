@@ -1,6 +1,6 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { Arbitrary, Effect, Fiber, FileSystem, Schema } from "effect";
+import { Arbitrary, Clock, Effect, Fiber, FileSystem, Schema } from "effect";
 import { FetchHttpClient } from "effect/http";
 import { TestClock } from "effect/testing";
 import * as fc from "fast-check";
@@ -463,16 +463,101 @@ describe("collectRelay through a fake command", () => {
     "reads a running unit's start time from the properties it asks for",
     () =>
       Effect.gen(function* running() {
-        const fact = yield* collectRelayWith(
+        const pending = yield* collectRelayWith(
           systemctlShow(
             sloatCapture.replace(
               "ActiveState=inactive",
               "ActiveState=activating"
             )
           )
-        )(settings);
+        )(settings).pipe(Effect.forkChild);
 
-        expect(fact).toEqual({ startedAt: 1_797_212_100_000 });
+        yield* TestClock.adjust("10 seconds");
+
+        expect(yield* Fiber.join(pending)).toEqual({
+          startedAt: 1_797_212_100_000,
+        });
+      })
+  );
+
+  it.effect.prop(
+    "three cycles that each start mid-run read the relay as it finished, even when looks in between fail or the finish is later than the cycle's clock, unless the run or the failed looks last past the limit",
+    {
+      blind: Schema.Int.check(
+        Schema.isBetween({ maximum: 12_000, minimum: 0 })
+      ),
+      early: Schema.Boolean,
+      length: Schema.Int.check(
+        Schema.isBetween({ maximum: 12_000, minimum: 1 })
+      ),
+      succeeds: Schema.Boolean,
+    },
+    ({ blind, early, length, succeeds }) =>
+      Effect.gen(function* lockedPhase() {
+        const settled = Math.max(blind, length);
+        const last = start + 2 * minute;
+
+        let fact: RelayFactValue = "never";
+        let history: RelayHistoryValue | undefined;
+        let now = start;
+
+        for (let cycle = 0; cycle < 3; cycle += 1) {
+          const began = start + cycle * minute;
+
+          yield* TestClock.setTime(began);
+
+          const pending = yield* collectRelayWith(() =>
+            Effect.gen(function* showUnit() {
+              const elapsed = (yield* Clock.currentTimeMillis) - began;
+
+              if (elapsed > 0 && elapsed < blind) {
+                return { code: 1, stdout: "" };
+              }
+
+              return {
+                code: 0,
+                stdout: show(
+                  elapsed < length
+                    ? {
+                        ActiveState: "activating",
+                        InactiveExitTimestamp: `@${began / 1000}`,
+                        LoadState: "loaded",
+                      }
+                    : {
+                        ActiveState: succeeds ? "inactive" : "failed",
+                        InactiveEnterTimestamp: `@${Math.floor((began + length) / 1000)}`,
+                        InvocationID: invocation(cycle),
+                        LoadState: "loaded",
+                        Result: succeeds ? "success" : "exit-code",
+                      }
+                ),
+              };
+            })
+          )(settings).pipe(Effect.forkChild);
+
+          for (let second = 0; second < 10; second += 1) {
+            yield* TestClock.adjust("1 second");
+          }
+
+          expect(pending.pollUnsafe()).toBeDefined();
+
+          fact = yield* Fiber.join(pending);
+          now = early ? began : yield* Clock.currentTimeMillis;
+          history = trackRelay(history, fact, now);
+        }
+
+        if (settled > 10_000) {
+          expect(fact).toEqual({ startedAt: last });
+          expect(history?.passes).toEqual([]);
+        } else if (settled <= 8000) {
+          expect(fact).toMatchObject({
+            at: Math.floor((last + length) / 1000) * 1000,
+          });
+          expect(history?.passes).toHaveLength(3);
+          expect(severityOf(relayReading(fact, history, now))).toBe(
+            succeeds ? "ok" : "critical"
+          );
+        }
       })
   );
 

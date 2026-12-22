@@ -16,6 +16,10 @@ export const RELAY_HUNG_MS = 300_000;
 
 export const RELAY_UNREADABLE_MS = 600_000;
 
+export const RELAY_LOOK_AGAIN_MS = 2000;
+
+export const RELAY_LOOK_LIMIT_MS = 10_000;
+
 const Millis = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 
 export const RelayUnit = Schema.NonEmptyString.check(
@@ -153,15 +157,32 @@ export const collectRelayWith =
       argv: readonly [string, ...string[]]
     ) => Effect.Effect<CommandResult, E, R>
   ) =>
-  (settings: RelaySettingsValue) =>
-    run(relayCommand(settings)).pipe(
+  (settings: RelaySettingsValue) => {
+    const look = run(relayCommand(settings)).pipe(
       Effect.map((result): RelayFactValue =>
         result.code === 0 ? relayFactOf(result.stdout) : "unreadable"
       ),
       Effect.timeout("10 seconds"),
-      Effect.orElseSucceed((): RelayFactValue => "unreadable"),
+      Effect.orElseSucceed((): RelayFactValue => "unreadable")
+    );
+
+    const settle = (running: RelayFactValue) =>
+      Effect.sleep(RELAY_LOOK_AGAIN_MS).pipe(
+        Effect.andThen(look),
+        Effect.repeat({
+          while: (fact) => isRunning(fact) || fact === "unreadable",
+        }),
+        Effect.timeout(RELAY_LOOK_LIMIT_MS),
+        Effect.orElseSucceed(() => running)
+      );
+
+    return look.pipe(
+      Effect.flatMap((fact) =>
+        isRunning(fact) ? settle(fact) : Effect.succeed(fact)
+      ),
       Effect.withSpan("Alarm.collectRelay")
     );
+  };
 
 export const collectRelay = collectRelayWith((argv) => runCommand(argv));
 

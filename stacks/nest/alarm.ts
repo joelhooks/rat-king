@@ -12,6 +12,7 @@ import type {
 import {
   DeskWakeState,
   applySleepDrops,
+  clearDesks,
   collectDeskWake,
   emptyDeskWake,
   readNames,
@@ -180,7 +181,12 @@ export const alarmRecipients = (
   }
 
   const [prefix] = Object.keys(settings.owners)
-    .filter((candidate) => key === candidate || key.startsWith(`${candidate}.`))
+    .filter(
+      (candidate) =>
+        key === candidate ||
+        key.startsWith(`${candidate}.`) ||
+        (candidate === "mail.wake" && key.startsWith("mail.wake/"))
+    )
     .toSorted((a, b) => b.length - a.length);
 
   const owner = prefix === undefined ? undefined : settings.owners[prefix];
@@ -715,6 +721,16 @@ export const deskWakeReadings = (journal: AlarmJournalValue) => {
   return readings;
 };
 
+export const firingKeys = (journal: AlarmJournalValue) =>
+  Object.entries(journal.alarms)
+    .filter(([, state]) => state.value === "firing")
+    .map(([key]) => key);
+
+const openWakeNames = (journal: AlarmJournalValue) =>
+  firingKeys(journal).flatMap((key) =>
+    key.startsWith("mail.wake/") ? [key.slice("mail.wake/".length)] : []
+  );
+
 export type DeskHealthRead<R> = (
   names: readonly string[],
   cycle: number
@@ -767,23 +783,27 @@ const observeDeskWake = Effect.fn("Alarm.observeDeskWake")(
 
     const names = readNames(configured, registered.state);
 
+    const left = openWakeNames(journal).filter((name) => !names.includes(name));
+
     if (
       names.length === 0 &&
       drops.length === 0 &&
+      left.length === 0 &&
       journal.wakeOnMail === undefined
     ) {
       return journal;
     }
 
-    const cycle = registered.state.lookups ?? 0;
+    const state = clearDesks(registered.state, left);
+    const cycle = state.lookups ?? 0;
     const sightings = names.length === 0 ? [] : yield* read(names, cycle);
 
     const wakeOnMail = yield* collectDeskWake(
       configured,
       sightings,
       names.length === 0
-        ? registered.state
-        : { ...registered.state, lookups: (cycle + 1) % 1_000_000_000 },
+        ? state
+        : { ...state, lookups: (cycle + 1) % 1_000_000_000 },
       now,
       deskWake,
       (pending) => ports.save({ ...journal, wakeOnMail: pending })
@@ -829,11 +849,6 @@ const alarmPage = (
 
   return null;
 };
-
-export const firingKeys = (journal: AlarmJournalValue) =>
-  Object.entries(journal.alarms)
-    .filter(([, state]) => state.value === "firing")
-    .map(([key]) => key);
 
 export const alarmCycle = Effect.fn("Alarm.cycle")(function* alarmCycle<R>(
   start: AlarmJournalValue,

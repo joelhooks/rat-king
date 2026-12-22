@@ -18,6 +18,21 @@ export const alarmCycleStatus = (): AlarmCycleStatus => ({ outcome: "ok" });
 
 const OUTAGE = "Alarm notifications unavailable";
 
+const recordOutage = (status: AlarmCycleStatus) => {
+  if (status.outcome === "ok") {
+    status.outcome = OUTAGE;
+  }
+};
+
+export const recordDirectoryFault = (status: AlarmCycleStatus) => {
+  if (
+    status.outcome === "ok" ||
+    status.outcome === "Alarm step notifications.prepare failed (FleetError)"
+  ) {
+    status.outcome = OUTAGE;
+  }
+};
+
 export const recordWorkFailure = (
   status: AlarmCycleStatus,
   failure: FleetError
@@ -74,9 +89,7 @@ export const alarmDeliveryRetry = () => {
     }).pipe(
       Effect.catchTag("FleetError", (failure) => {
         if (failure.reason === unavailable.reason) {
-          if (status.outcome === "ok") {
-            status.outcome = OUTAGE;
-          }
+          recordOutage(status);
 
           return Effect.fail(failure);
         }

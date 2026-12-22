@@ -19,6 +19,7 @@ import {
 import { hostedProbe } from "./alarm-hosted-collector.ts";
 import { readAlarmJournal, saveAlarmJournal } from "./alarm-journal.ts";
 import {
+  checkAlarmDirectory,
   deskWakeMail,
   prepareAlarmDeliveries,
   prepareMaintenanceNotice,
@@ -30,6 +31,7 @@ import {
   alarmCycleReporter,
   alarmCycleStatus,
   alarmDeliveryRetry,
+  recordDirectoryFault,
   recordWorkFailure,
   runAlarmPass,
   runAlarmWork,
@@ -399,6 +401,19 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
           `${recordWorkFailure(status, error)}; input values withheld`
         )
       );
+      track("directory-check");
+
+      yield* checkAlarmDirectory(settings.notify.directory).pipe(
+        Effect.timeout("5 seconds"),
+        Effect.catch(() => {
+          recordDirectoryFault(status);
+
+          return Console.error(
+            "Alarm directory missing, empty or unreadable; no notice can be sent"
+          );
+        })
+      );
+
       track("heartbeat-write");
 
       heartbeat = nextAlarmHeartbeat(
