@@ -38,6 +38,7 @@ export class AgentHarness extends Context.Service<
     readonly wait: (
       id: SubmissionIdValue
     ) => Effect.Effect<SettlementValue, HarnessFailure>;
+    readonly finishCompaction: () => Effect.Effect<void, HarnessFailure>;
     readonly reconcile: (
       canAbandon: (
         requestId: string,

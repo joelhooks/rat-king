@@ -75,18 +75,58 @@ it.effect(
         identity(`did:web:${name}.example.invalid`)
       );
 
-      const docs = yield* Effect.all(pair.map((entry) => document(entry)));
+      const desk = yield* identity("did:web:desk.example.invalid");
+
+      const docs = yield* Effect.all(
+        [...pair, desk].map((entry) => document(entry))
+      );
+
       let output = "";
 
-      for (const phase of ["seed", "restart"]) {
+      for (const phase of [
+        "bad-signing",
+        "bad-agreement",
+        "hosted-desk",
+        "no-desk-key",
+        "seed",
+        "restart",
+      ]) {
+        const identities = pair.map((entry, index) =>
+          index === 0
+            ? {
+                ...entry,
+                agreement:
+                  phase === "bad-agreement" ? desk.agreement : entry.agreement,
+                signing: phase === "bad-signing" ? desk.signing : entry.signing,
+              }
+            : entry
+        );
+
+        const hosts = pair.map((entry) => entry.did);
+
+        if (phase === "hosted-desk") {
+          hosts.push(desk.did);
+        }
+
+        const documents = docs.map((entry) =>
+          entry.id === desk.did && phase === "no-desk-key"
+            ? { ...entry, keyAgreement: [] }
+            : entry
+        );
+
         yield* fs.writeFileString(
           `${root}/config.capnp`,
           config({
-            AGENT_IDENTITIES_CREDENTIAL: JSON.stringify(pair),
+            AGENT_DAILY_REQUESTS: "10",
+            AGENT_IDENTITIES_CREDENTIAL: JSON.stringify(identities),
             AGENT_MODEL: "faux",
+            AGENT_NOTICE_DESK: "desk",
             AGENT_WAKE_SINCE: "2020-01-01T00:00:00Z",
-            DID_DOCUMENTS: JSON.stringify(docs),
-            HOSTED_AGENTS: JSON.stringify(pair.map((entry) => entry.did)),
+            DESK_FIXTURE: JSON.stringify(desk),
+            DID_DOCUMENTS: JSON.stringify(documents),
+            HOSTED_AGENTS: JSON.stringify(hosts),
+            ISSUER_DID_TEMPLATE: "did:web:{agent}.example.invalid",
+            OPERATOR_DIDS: JSON.stringify(["did:web:two.example.invalid"]),
             PHASE: phase,
           }),
           { mode: 0o600 }
@@ -113,7 +153,7 @@ it.effect(
         output.match(
           /Hosted mailbox snapshot unavailable; no inputs reconciled/gu
         )
-      ).toHaveLength(1);
+      ).toHaveLength(6);
       expect(
         output.match(/Hosted wake attempt could not be recorded/gu)
       ).toHaveLength(1);

@@ -6,14 +6,16 @@ import { Effect } from "effect";
 
 import { durableSqlite } from "../src/sqlite.ts";
 
+export const sqliteFixture = Effect.acquireRelease(
+  Effect.sync(() => new DatabaseSync(":memory:")),
+  (owned) =>
+    Effect.sync(() => {
+      owned.close();
+    })
+);
+
 export const restartStorage = Effect.gen(function* restartStorage() {
-  const db = yield* Effect.acquireRelease(
-    Effect.sync(() => new DatabaseSync(":memory:")),
-    (owned) =>
-      Effect.sync(() => {
-        owned.close();
-      })
-  );
+  const db = yield* sqliteFixture;
 
   const makeExecutor = () =>
     durableSqlite({

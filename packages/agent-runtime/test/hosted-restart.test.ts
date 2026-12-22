@@ -1,4 +1,5 @@
 /* oxlint-disable typescript/promise-function-async -- Direct SDK Promise thunks and scripted faux responses. */
+
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import {
@@ -23,6 +24,7 @@ import {
   recipientDid,
   senderDid,
 } from "../../envelope/test/helpers.ts";
+import { hostedLimits } from "../src/hosted-limits.ts";
 import {
   AgentJournal,
   AgentKeys,
@@ -37,7 +39,7 @@ import {
   RequestId,
   SubmissionId,
 } from "../src/port.ts";
-import { restartStorage } from "./restart-storage.ts";
+import { restartStorage, sqliteFixture } from "./restart-storage.ts";
 
 const model = { modelId: "faux-1", provider: "faux" };
 
@@ -96,6 +98,104 @@ const interrupt = (storage: SqliteStorage, respond: FauxResponseFactory) =>
     return { harness, root };
   });
 
+const budgetFixture = Effect.gen(function* budgetFixture() {
+  const db = yield* sqliteFixture;
+  let now = 1000;
+
+  const meter = (requestCap: number) =>
+    hostedLimits(
+      { exec: (query, ...values) => db.prepare(query).all(...values) },
+      { answers: 3, desk: "desk", requestCap, windowMs: 600_000 },
+      () => now
+    );
+
+  const usage = () =>
+    db
+      .prepare("SELECT requests FROM agent_usage ORDER BY day")
+      .all()
+      .map((row) => row.requests);
+
+  return {
+    advance: () => {
+      now += 86_400_000;
+    },
+    meter,
+    usage,
+  };
+});
+
+it.live(
+  "a refused Pi retry pauses rather than failing the input and the next day resumes the same submission",
+  () =>
+    Effect.gen(function* retry() {
+      const { meter, usage, advance } = yield* budgetFixture;
+      const executor = yield* restartStorage;
+
+      const storage = yield* Effect.promise(() =>
+        SqliteStorage.open(executor())
+      );
+
+      const limits = meter(1);
+
+      const options = runtime(
+        (_ctx, stream) =>
+          limits.charge(stream?.signal) ??
+          fauxAssistantMessage("", {
+            errorMessage: "429 overloaded",
+            stopReason: "error",
+          })
+      );
+
+      options.settings.retry.enabled = true;
+      options.settings.retry.maxRetries = 1;
+
+      const id = yield* Effect.gen(function* trigger() {
+        const harness = yield* AgentHarness;
+        yield* harness.resume(next);
+
+        const submission = yield* harness.submit({
+          content: "one question",
+          requestId: next,
+        });
+
+        const outcome = yield* harness
+          .wait(submission)
+          .pipe(Effect.raceFirst(limits.exhausted));
+
+        expect(outcome).toBe(true);
+
+        return submission;
+      }).pipe(
+        Effect.provide(piDurableLayer(storage, options, model, agent, true))
+      );
+
+      expect(usage()).toEqual([1]);
+      expect(meter(1).available()).toBe(false);
+      advance();
+      const fresh = meter(1);
+
+      const reopened = yield* Effect.promise(() =>
+        SqliteStorage.open(executor())
+      );
+
+      const resumed = runtime(
+        (_ctx, stream) => fresh.charge(stream?.signal) ?? answer
+      );
+
+      yield* Effect.gen(function* settle() {
+        const harness = yield* AgentHarness;
+        yield* harness.resume(next);
+        expect(yield* harness.wait(id)).toMatchObject({
+          answer: "Faux agent answer.",
+        });
+      }).pipe(
+        Effect.provide(piDurableLayer(reopened, resumed, model, agent, true))
+      );
+      expect(usage()).toEqual([1, 1]);
+    }),
+  10_000
+);
+
 const sendNext = Effect.gen(function* sendNext() {
   const harness = yield* AgentHarness;
   yield* harness.resume(next);
@@ -114,6 +214,8 @@ it.live(
   "an interrupted automatic compaction resumes after restart without blocking the next input",
   () =>
     Effect.gen(function* restart() {
+      const { meter, usage } = yield* budgetFixture;
+      const limits = meter(20);
       const executor = yield* restartStorage;
       const started = yield* Deferred.make<boolean>();
 
@@ -126,9 +228,10 @@ it.live(
           const { harness, root } = yield* interrupt(
             storage,
             (_context, options) =>
-              options?.cacheRetention === "none"
+              limits.charge(options?.signal) ??
+              (options?.cacheRetention === "none"
                 ? hold(started, options.signal)
-                : answer
+                : answer)
           );
 
           for (let i = 0; i < 3; i += 1) {
@@ -171,9 +274,16 @@ it.live(
         SqliteStorage.open(executor())
       );
 
+      expect(usage()).toEqual([4]);
       const resumed = yield* Deferred.make<boolean>();
 
       const options = runtime((_context, stream) => {
+        const holdRequest = limits.charge(stream?.signal);
+
+        if (holdRequest) {
+          return holdRequest;
+        }
+
         if (stream?.cacheRetention === "none") {
           Deferred.doneUnsafe(resumed, Effect.succeed(true));
 
@@ -191,6 +301,75 @@ it.live(
           Effect.provide(piDurableLayer(reopened, options, model, agent, true))
         )
       );
+      expect(usage()).toEqual([6]);
+    }),
+  15_000
+);
+
+it.live(
+  "scoped drains let summaries finish without spending repeated requests",
+  () =>
+    Effect.gen(function* compaction() {
+      const executor = yield* restartStorage;
+      let summaries = 0;
+      let completed = 0;
+
+      const options = runtime((_context, stream) => {
+        if (stream?.cacheRetention !== "none") {
+          return answer;
+        }
+
+        summaries += 1;
+
+        const timer = AbortSignal.timeout(75);
+
+        const done = stream.signal
+          ? AbortSignal.any([stream.signal, timer])
+          : timer;
+
+        // @effect-diagnostics newPromise:off -- Pi's faux provider awaits a cancellable response outside Effect.
+        // oxlint-disable-next-line promise/avoid-new -- Distinguish summary completion from cancellation at harness close.
+        return new Promise<typeof answer>((resolve) => {
+          done.addEventListener(
+            "abort",
+            () => {
+              if (timer.aborted) {
+                completed += 1;
+              }
+
+              resolve(fauxAssistantMessage("summary"));
+            },
+            { once: true }
+          );
+        });
+      });
+
+      for (let i = 0; i < 6; i += 1) {
+        const storage = yield* Effect.promise(() =>
+          SqliteStorage.open(executor())
+        );
+
+        const requestId = RequestId.make(`sender/${i}`);
+        yield* Effect.scoped(
+          Effect.gen(function* drain() {
+            const harness = yield* AgentHarness;
+            yield* harness.resume(requestId);
+
+            const id = yield* harness.submit({
+              content: "word ".repeat(20_000),
+              requestId,
+            });
+
+            yield* harness.wait(id);
+            yield* harness.finishCompaction();
+          }).pipe(
+            Effect.provide(piDurableLayer(storage, options, model, agent, true))
+          )
+        );
+      }
+
+      expect(completed).toBeGreaterThan(0);
+      expect(summaries).toBe(completed);
     }),
   15_000
 );
@@ -223,8 +402,13 @@ const interruptedInput = Effect.gen(function* interruptedInput() {
 
   const { keys, envelope } = yield* sealed();
 
+  const parent = {
+    messageId: payload("3m7x2ka4xv22f").aad.messageId,
+    senderDid: envelope.aad.recipientDid,
+  };
+
   const fresh = yield* seal({
-    payload: payload("3m7x2ka4xv22b"),
+    payload: { ...payload("3m7x2ka4xv22b"), replyTo: parent },
     recipientKey: keys.recipient.publicKey,
     recipientKeyId: `${recipientDid}#encryption`,
     signingKey: keys.sender.privateKey,
@@ -243,7 +427,13 @@ const interruptedInput = Effect.gen(function* interruptedInput() {
   const replies: string[] = [];
 
   const services = (
-    snapshot: "failed" | "eligible" | "settled" | "unowned" | "mismatch"
+    snapshot:
+      | "failed"
+      | "eligible"
+      | "settled"
+      | "unowned"
+      | "mismatch"
+      | "held"
   ) =>
     Layer.mergeAll(
       Layer.succeed(AgentKeys, {
@@ -258,15 +448,22 @@ const interruptedInput = Effect.gen(function* interruptedInput() {
         signing: keys.sender.privateKey,
       }),
       Layer.succeed(AgentJournal, {
-        read: (requestId) =>
-          Effect.succeed(
+        read: (requestId) => {
+          if (snapshot === "held" && requestId !== abandoned) {
+            return Effect.succeed(
+              Journal.cases.pending.make({ replyId: "3m7x2ka4xv22d" })
+            );
+          }
+
+          return Effect.succeed(
             requestId === abandoned && snapshot !== "unowned"
               ? Journal.cases.submitted.make({
                   id: snapshot === "mismatch" ? SubmissionId.make(id + 1) : id,
                   replyId: "3m7x2ka4xv22c",
                 })
               : undefined
-          ),
+          );
+        },
         replyId: () => Effect.succeed("3m7x2ka4xv22d"),
         write: () => Effect.void,
       }),
@@ -287,6 +484,9 @@ const interruptedInput = Effect.gen(function* interruptedInput() {
                   admittedAt: "2026-01-01T00:00:00Z",
                   envelope: snapshot === "eligible" ? envelope : fresh,
                 },
+                ...(snapshot === "held"
+                  ? [{ admittedAt: "2026-01-01T00:00:01Z", envelope }]
+                  : []),
               ]),
         send: (reply) =>
           Effect.sync(() => {
@@ -297,13 +497,97 @@ const interruptedInput = Effect.gen(function* interruptedInput() {
 
   return {
     calls,
+    held: services("held"),
     id,
     layer: piDurableLayer(reopened, options, model, agent, true),
+    parent,
     replies,
     run: (snapshot: Parameters<typeof services>[0], wakeSince = 0) =>
       drainMailbox({ wakeSince }).pipe(Effect.provide(services(snapshot))),
+    switching: piDurableLayer(
+      reopened,
+      options,
+      { ...model, provider: "other" },
+      agent,
+      true
+    ),
   };
 });
+
+it.live("a model switch cannot replace an interrupted submission", () =>
+  Effect.gen(function* switching() {
+    const fixture = yield* interruptedInput;
+
+    const failure = yield* AgentHarness.pipe(
+      Effect.provide(fixture.switching),
+      Effect.flip
+    );
+
+    expect(failure).toMatchObject({
+      reason: "Model switch requires an idle harness",
+    });
+    expect(fixture.calls).toEqual([]);
+  })
+);
+
+it.live(
+  "a held follow-up schedules its own retry after the interrupted question settles",
+  () =>
+    Effect.gen(function* held() {
+      const { meter } = yield* budgetFixture;
+      const fixture = yield* interruptedInput;
+      const limits = meter(25);
+
+      for (let i = 0; i < 3; i += 1) {
+        limits.reserve(`prior-${i}`, `reply-${i}`, fixture.parent);
+      }
+
+      const result = yield* drainMailbox({ limits, wakeSince: 0 }).pipe(
+        Effect.provide([fixture.held, fixture.layer])
+      );
+
+      expect(result).toEqual({ more: false, retryAt: 601_000 });
+      expect(fixture.replies).toEqual(["3m7x2ka4xv22c"]);
+    })
+);
+
+it.live(
+  "an older held thread cannot displace an interrupted submission after its window opens",
+  () =>
+    Effect.gen(function* older() {
+      const { meter, advance } = yield* budgetFixture;
+      const limits = meter(25);
+      const fixture = yield* interruptedInput;
+
+      for (let i = 0; i < 3; i += 1) {
+        limits.reserve(`prior-${i}`, `reply-${i}`, fixture.parent);
+      }
+
+      expect(
+        limits.reserve(
+          `${senderDid}/3m7x2ka4xv22b`,
+          "3m7x2ka4xv22d",
+          fixture.parent
+        )
+      ).toBeDefined();
+      advance();
+      const refreshed: string[] = [];
+      const reopened = meter(25);
+      yield* drainMailbox({
+        limits: {
+          ...reopened,
+          answered: (id) => {
+            refreshed.push(id);
+            reopened.answered(id);
+          },
+        },
+        wakeSince: 0,
+      }).pipe(Effect.provide([fixture.held, fixture.layer]));
+      expect(refreshed).toEqual([abandoned, `${senderDid}/3m7x2ka4xv22b`]);
+      expect(fixture.replies).toEqual(["3m7x2ka4xv22c", "3m7x2ka4xv22d"]);
+      expect(fixture.calls).toHaveLength(2);
+    })
+);
 
 it.live(
   "a settled mailbox input is aborted before scheduler restart and the next question is answered",

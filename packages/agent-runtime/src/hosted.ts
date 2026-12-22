@@ -7,7 +7,10 @@ import {
 } from "@earendil-works/pi-ai/providers/faux";
 import { createRegistry } from "@earendil-works/pi-durable";
 import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
+import { open, seal, suite } from "@rat-king/envelope";
+import { equalBytes } from "@rat-king/envelope/canonical";
 import { cryptoOperation } from "@rat-king/envelope/webcrypto";
+import * as Defs from "@rat-king/lexicon/defs";
 import { DurableObject } from "cloudflare:workers";
 import {
   Cause,
@@ -17,13 +20,19 @@ import {
   DateTime,
   Effect,
   Layer,
-  ManagedRuntime,
   Redacted,
   Option,
   Schema,
 } from "effect";
 import type { Scope } from "effect";
 
+import {
+  hostedLimits,
+  limitsFor,
+  pauseAfter,
+  retryDelay,
+} from "./hosted-limits.ts";
+import type { HostedLimits, LimitBindings } from "./hosted-limits.ts";
 import { journalSqlite } from "./journal-sqlite.ts";
 import {
   AgentJournal,
@@ -38,7 +47,7 @@ import { piDurableLayer } from "./pi-durable.ts";
 import { HarnessFailure } from "./port.ts";
 import { durableSqlite } from "./sqlite.ts";
 
-export interface HostedBindings {
+export interface HostedBindings extends LimitBindings {
   readonly HOSTED_AGENTS: string;
   readonly AGENT_WAKE_SINCE?: string;
   readonly AGENT_IDENTITIES_CREDENTIAL: string;
@@ -66,7 +75,13 @@ const Identity = Schema.Struct({
 
 const Identities = Schema.Array(Identity);
 
-const guardedModelLayer = (env: HostedBindings, outbound: typeof fetch) =>
+const guardedModelLayer = (
+  env: HostedBindings,
+  outbound: typeof fetch,
+  limits: HostedLimits,
+  incident: number,
+  timeoutMs: number
+) =>
   Layer.effect(
     ModelAccess,
     Effect.gen(function* guardedModel() {
@@ -87,16 +102,20 @@ const guardedModelLayer = (env: HostedBindings, outbound: typeof fetch) =>
 
         const models = createModels();
         const faux = fauxProvider({ api: "faux" });
+
+        const answer = (signal: AbortSignal | undefined) =>
+          limits.charge(signal) ?? fauxAssistantMessage("Faux agent answer.");
+
         models.setProvider(
           createProvider({
             api: {
               stream: (model, context, options) => {
-                faux.setResponses([fauxAssistantMessage("Faux agent answer.")]);
+                faux.setResponses([() => answer(options?.signal)]);
 
                 return faux.provider.stream(model, context, options);
               },
               streamSimple: (model, context, options) => {
-                faux.setResponses([fauxAssistantMessage("Faux agent answer.")]);
+                faux.setResponses([() => answer(options?.signal)]);
 
                 return faux.provider.streamSimple(model, context, options);
               },
@@ -139,15 +158,29 @@ const guardedModelLayer = (env: HostedBindings, outbound: typeof fetch) =>
         });
       }
 
-      const fetch = originFetch(baseUrl, outbound);
+      const transport = (signal: AbortSignal | undefined) =>
+        originFetch(baseUrl, outbound, limits.charge, {
+          disconnected: () => {
+            limits.disconnected(incident);
+          },
+          signal,
+          timeoutMs,
+        });
+
       const models = createModels();
       models.setProvider(
         createProvider({
           api: {
             stream: (model, context, options) =>
-              provider.stream(model, context, { ...options, fetch }),
+              provider.stream(model, context, {
+                ...options,
+                fetch: transport(options?.signal),
+              }),
             streamSimple: (model, context, options) =>
-              provider.streamSimple(model, context, { ...options, fetch }),
+              provider.streamSimple(model, context, {
+                ...options,
+                fetch: transport(options?.signal),
+              }),
           },
           auth: provider.auth,
           id: provider.id,
@@ -161,16 +194,96 @@ const guardedModelLayer = (env: HostedBindings, outbound: typeof fetch) =>
   );
 
 export interface HostedAdapter<Env extends HostedBindings> {
-  readonly mailbox: (
+  readonly liveDesk: (
+    env: Env,
+    name: string
+  ) => Effect.Effect<string, HarnessFailure>;
+  readonly desk: (
+    env: Env,
+    name: string
+  ) => Effect.Effect<string, HarnessFailure>;
+  readonly noticeSender: (
+    env: Env,
+    did: string,
+    signing: CryptoKey
+  ) => Pick<LoopMailbox, "send">;
+  readonly mailbox: () => (
     env: Env,
     did: string,
     signing: CryptoKey
   ) => Effect.Effect<LoopMailbox, HarnessFailure, Scope.Scope>;
   readonly resolve: (env: Env) => LoopKeys["resolve"];
   readonly outbound: typeof fetch;
+  readonly gatewayTimeoutMs?: number;
 }
 
 const drainInterval = 60_000;
+
+const proveKeys = Effect.fn("Hosted.proveKeys")(
+  function* proveKeys(keys: LoopKeys) {
+    const recipientKeyId = `${keys.did}#encryption`;
+    const signingKeyId = `${keys.did}#atproto`;
+    const challenge = crypto.getRandomValues(new Uint8Array(32));
+
+    const recipientKey = yield* keys.resolve(
+      keys.did,
+      recipientKeyId,
+      "keyAgreement"
+    );
+
+    const signingKey = yield* keys.resolve(
+      keys.did,
+      signingKeyId,
+      "authentication"
+    );
+
+    const payload = yield* Schema.decodeUnknownEffect(
+      Schema.toType(Defs.SigningPayload)
+    )({
+      aad: {
+        messageId: "3m7x2ka4xv22a",
+        recipientDid: keys.did,
+        recipientKeyId,
+        senderDid: keys.did,
+      },
+      body: challenge,
+      suite,
+      version: 1,
+    });
+
+    const envelope = yield* seal({
+      payload,
+      recipientKey,
+      recipientKeyId,
+      signingKey: keys.signing,
+      signingKeyId,
+    });
+
+    const opened = yield* open({
+      envelope,
+      recipientDid: keys.did,
+      recipientKey: keys.agreement,
+      recipientKeyId,
+      resolveSigningKey: () => Effect.succeed(signingKey),
+    });
+
+    if (!equalBytes(opened.body, challenge)) {
+      return yield* new HarnessFailure({
+        operation: "identity",
+        reason: "Agent key proof failed",
+      });
+    }
+
+    return yield* Effect.void;
+  },
+  Effect.mapError(
+    () =>
+      new HarnessFailure({
+        operation: "identity",
+        reason: "Published and configured agent keys must match",
+      })
+  )
+);
 
 const activationTime = (value: string | undefined) => {
   if (
@@ -196,53 +309,53 @@ export const makeHostedAgent = <Env extends HostedBindings>(
       sql: this.ctx.storage.sql,
       transaction: (operation) => this.ctx.storage.transaction(operation),
     });
-    private runtime: Awaited<ReturnType<HostedAgent["open"]>> | undefined;
+    private readonly mailbox = adapter.mailbox();
     private tail: Promise<void> = Promise.resolve();
     private wakes = 0;
 
-    private async open() {
+    private harness(limits: HostedLimits, incident: number) {
+      const timeoutMs = adapter.gatewayTimeoutMs ?? 45_000;
       this.ctx.storage.sql.exec(
         "CREATE TABLE IF NOT EXISTS agent_loop (request_id TEXT PRIMARY KEY, value TEXT NOT NULL)"
       );
-      const storage = await openDurableObjectSqliteStorage(this.ctx.storage);
-      const { env } = this;
+      const { env, ctx } = this;
 
-      const runtime = ManagedRuntime.make(
-        Layer.unwrap(
-          Effect.gen(function* hostedHarness() {
-            const access = yield* ModelAccess;
+      return Layer.unwrap(
+        Effect.gen(function* hostedHarness() {
+          const storage = yield* Effect.tryPromise({
+            catch: () =>
+              new HarnessFailure({
+                operation: "open",
+                reason: "Cannot open hosted storage",
+              }),
+            try: () => openDurableObjectSqliteStorage(ctx.storage),
+          });
 
-            return piDurableLayer(
-              storage,
-              {
-                models: access.models,
-                registry: createRegistry(),
-                settings: {
-                  retry: { baseDelayMs: 0, enabled: false, maxRetries: 0 },
-                  stream: { maxRetries: 0, timeoutMs: 45_000 },
-                },
+          const access = yield* ModelAccess;
+
+          return piDurableLayer(
+            storage,
+            {
+              models: access.models,
+              registry: createRegistry(),
+              settings: {
+                retry: { baseDelayMs: 0, enabled: false, maxRetries: 0 },
+                stream: { maxRetries: 0, timeoutMs },
               },
-              access.model,
-              {
-                thinkingLevel: access.model.provider === "faux" ? "off" : "low",
-              },
-              true
-            );
-          })
-        ).pipe(
-          Layer.provide(guardedModelLayer(env, adapter.outbound)),
-          Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown(env)))
-        )
+            },
+            access.model,
+            {
+              thinkingLevel: access.model.provider === "faux" ? "off" : "low",
+            },
+            true
+          );
+        })
+      ).pipe(
+        Layer.provide(
+          guardedModelLayer(env, adapter.outbound, limits, incident, timeoutMs)
+        ),
+        Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown(env)))
       );
-
-      try {
-        await runtime.context();
-
-        return runtime;
-      } catch (error) {
-        await runtime.dispose();
-        throw error;
-      }
     }
 
     private readonly keys = Effect.gen({ self: this }, function* agentKeys() {
@@ -302,6 +415,103 @@ export const makeHostedAgent = <Env extends HostedBindings>(
 
     private readonly journal = journalSqlite(this.database);
 
+    private readonly verified = Effect.gen(
+      { self: this },
+      function* verified() {
+        const keys = yield* this.keys;
+        yield* proveKeys(keys);
+
+        const hosts = yield* Schema.decodeEffect(
+          Schema.fromJsonString(Schema.Array(Schema.String))
+        )(this.env.HOSTED_AGENTS);
+
+        return { hosts, keys };
+      }
+    );
+
+    private readonly setup = Effect.gen({ self: this }, function* setup() {
+      const config = limitsFor(this.env);
+
+      if (
+        config === null ||
+        activationTime(this.env.AGENT_WAKE_SINCE) === null
+      ) {
+        return yield* new HarnessFailure({
+          operation: "configure",
+          reason:
+            "Missing or invalid hosted activation cutoff, request budget, desk or thread limits",
+        });
+      }
+
+      const { keys, hosts } = yield* this.verified;
+      const desk = yield* adapter.liveDesk(this.env, config.desk);
+
+      if (hosts.includes(desk)) {
+        return yield* new HarnessFailure({
+          operation: "configure",
+          reason: "Notice desk cannot be hosted",
+        });
+      }
+
+      yield* keys.resolve(desk, `${desk}#encryption`, "keyAgreement");
+
+      return { ready: true };
+    });
+
+    checkActivation() {
+      return Effect.runPromise(this.setup);
+    }
+
+    async status() {
+      const alarm = await this.ctx.storage.getAlarm();
+      const now = Effect.runSync(Clock.currentTimeMillis);
+      const { sql } = this.ctx.storage;
+
+      const tables = new Set(
+        [...sql.exec("SELECT name FROM sqlite_master WHERE type='table'")].map(
+          (row) => row.name
+        )
+      );
+
+      const meta = new Map(
+        tables.has("agent_loop_meta")
+          ? [
+              ...sql.exec(
+                "SELECT key,value FROM agent_loop_meta WHERE key IN ('failures','last_drain','paused_since')"
+              ),
+            ].map((row) => [row.key, row.value] as const)
+          : []
+      );
+
+      const paused = meta.get("last_drain") === "paused";
+
+      return {
+        consecutiveFailures: Number(meta.get("failures") ?? 0),
+        nextDrainAt: paused ? null : alarm,
+        paused,
+        pausedSince: paused ? Number(meta.get("paused_since")) || null : null,
+        queuedNotices: tables.has("agent_notices")
+          ? Number(
+              [
+                ...sql.exec(
+                  "SELECT count(*) AS n FROM agent_notices WHERE envelope IS NULL OR envelope<>''"
+                ),
+              ][0]?.n
+            )
+          : 0,
+        requestsToday: tables.has("agent_usage")
+          ? Number(
+              [
+                ...sql.exec(
+                  "SELECT requests FROM agent_usage WHERE day=?",
+                  Math.floor(now / 86_400_000)
+                ),
+              ][0]?.requests ?? 0
+            )
+          : 0,
+      };
+    }
+
     private nextDrainAt() {
       const { sql } = this.ctx.storage;
 
@@ -318,8 +528,8 @@ export const makeHostedAgent = <Env extends HostedBindings>(
         : Schema.decodeUnknownSync(Schema.NumberFromString)(row.value);
     }
 
-    private reserveDrain(now: number) {
-      const next = now + drainInterval;
+    private reserveDrain(now: number, delay = drainInterval) {
+      const next = now + delay;
 
       this.ctx.storage.sql.exec(
         "INSERT INTO agent_loop_meta VALUES ('next_drain_at',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -335,18 +545,156 @@ export const makeHostedAgent = <Env extends HostedBindings>(
       return this.tail;
     }
 
+    private failures() {
+      const [row] = this.ctx.storage.sql.exec(
+        "SELECT value FROM agent_loop_meta WHERE key='failures'"
+      );
+
+      return Number(row?.value ?? 0);
+    }
+
+    private meta(key: string, value: string) {
+      this.ctx.storage.sql.exec(
+        "INSERT INTO agent_loop_meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        key,
+        value
+      );
+    }
+
+    private async pause(
+      limits: HostedLimits,
+      incident: number,
+      generation: number
+    ) {
+      limits.pause(incident);
+      this.ctx.storage.sql.exec(
+        "INSERT OR IGNORE INTO agent_loop_meta VALUES ('paused_since',?)",
+        String(Effect.runSync(Clock.currentTimeMillis))
+      );
+      this.meta("last_drain", "paused");
+
+      if (limits.hasNotices()) {
+        await this.ctx.storage.setAlarm(
+          Effect.runSync(Clock.currentTimeMillis) + 3_600_000
+        );
+        await Effect.runPromise(
+          Effect.gen({ self: this }, function* notify() {
+            const keys = yield* this.keys;
+
+            const hosts = yield* Schema.decodeEffect(
+              Schema.fromJsonString(Schema.Array(Schema.String))
+            )(this.env.HOSTED_AGENTS);
+
+            yield* limits.flush(
+              keys,
+              this.journal,
+              adapter.noticeSender(this.env, keys.did, keys.signing),
+              (name) => adapter.desk(this.env, name),
+              hosts
+            );
+          }).pipe(
+            Effect.catchCause(() =>
+              Effect.logWarning(
+                "Paused agent notice unavailable; retrying in one hour"
+              )
+            )
+          )
+        );
+      }
+
+      if (generation === this.wakes && !limits.hasNotices()) {
+        await this.ctx.storage.deleteAlarm();
+      }
+    }
+
+    private execute(
+      limits: HostedLimits,
+      wakeSince: number,
+      attempt: number,
+      incident: number
+    ) {
+      return Effect.runPromise(
+        Effect.gen({ self: this }, function* run() {
+          const { keys, hosts } = yield* this.verified;
+
+          const mailbox = yield* this.mailbox(this.env, keys.did, keys.signing);
+
+          const flush = limits.flush(
+            keys,
+            this.journal,
+            mailbox,
+            (name) => adapter.desk(this.env, name),
+            hosts
+          );
+
+          const held = { more: true, retryAt: undefined };
+
+          const result = yield* drainMailbox({ limits, wakeSince }).pipe(
+            Effect.raceFirst(limits.exhausted.pipe(Effect.as(held))),
+            Effect.provide([
+              this.harness(limits, incident),
+              Layer.succeed(AgentKeys, keys),
+              Layer.succeed(AgentJournal, this.journal),
+              Layer.succeed(AgentMailbox, mailbox),
+            ]),
+            Effect.tapCause(() =>
+              Effect.sync(() => {
+                if (attempt >= pauseAfter) {
+                  limits.pause(incident);
+                }
+              })
+            ),
+            Effect.ensuring(flush)
+          );
+
+          return result;
+        }).pipe(
+          Effect.scoped,
+          Effect.tapCause((cause) =>
+            Effect.sync(() => {
+              const error = Cause.findErrorOption(cause);
+              this.meta(
+                "diagnostic",
+                Option.isSome(error) && Schema.is(HarnessFailure)(error.value)
+                  ? error.value.operation
+                  : "Defect"
+              );
+            })
+          )
+        )
+      );
+    }
+
     private async drain(previous: Promise<void>): Promise<void> {
       await Promise.allSettled([previous]);
 
       const wakeSince = activationTime(this.env.AGENT_WAKE_SINCE);
+      const config = limitsFor(this.env);
 
-      if (wakeSince === null) {
+      if (wakeSince === null || config === null) {
         return;
       }
 
       const generation = this.wakes;
       const now = Effect.runSync(Clock.currentTimeMillis);
       const due = this.nextDrainAt();
+      const failures = this.failures();
+
+      const [completed] = this.ctx.storage.sql.exec(
+        "SELECT value FROM agent_loop_meta WHERE key='completed'"
+      );
+
+      const incident = Number(completed?.value ?? 0);
+
+      if (failures >= pauseAfter) {
+        await this.pause(
+          hostedLimits(this.ctx.storage.sql, config),
+          incident,
+          generation
+        );
+
+        return;
+      }
 
       if (now < due) {
         await this.ctx.storage.setAlarm(due);
@@ -354,87 +702,88 @@ export const makeHostedAgent = <Env extends HostedBindings>(
         return;
       }
 
-      this.reserveDrain(now);
-      const afterLeaseExpiryMs = 65_000;
-      await this.ctx.storage.setAlarm(now + afterLeaseExpiryMs);
+      const limits = hostedLimits(this.ctx.storage.sql, config);
+      const attempt = failures + 1;
+      this.meta("failures", String(attempt));
+      const recovery = this.reserveDrain(now, retryDelay(attempt));
+      await this.ctx.storage.setAlarm(recovery);
 
       try {
-        this.runtime ??= await this.open();
-
-        const { more } = await this.runtime.runPromise(
-          Effect.gen({ self: this }, function* drain() {
-            const keys = yield* this.keys;
-
-            return yield* drainMailbox({ wakeSince }).pipe(
-              Effect.provide([
-                Layer.succeed(AgentKeys, keys),
-                Layer.succeed(AgentJournal, this.journal),
-                Layer.effect(
-                  AgentMailbox,
-                  adapter.mailbox(this.env, keys.did, keys.signing)
-                ),
-              ]),
-              Effect.scoped
-            );
-          }).pipe(
-            Effect.tapCause((cause) =>
-              Effect.sync(() => {
-                const error = Cause.findErrorOption(cause);
-
-                const tag =
-                  Option.isSome(error) &&
-                  Schema.is(Schema.Struct({ _tag: Schema.String }))(error.value)
-                    ? error.value._tag
-                    : "Defect";
-
-                const operation =
-                  Option.isSome(error) && Schema.is(HarnessFailure)(error.value)
-                    ? error.value.operation
-                    : tag;
-
-                this.ctx.storage.sql.exec(
-                  "INSERT INTO agent_loop_meta VALUES ('diagnostic',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                  operation
-                );
-              })
-            )
-          )
+        const { more, retryAt } = await this.execute(
+          limits,
+          wakeSince,
+          attempt,
+          incident
         );
 
-        this.ctx.storage.sql.exec(
-          "INSERT INTO agent_loop_meta VALUES ('last_drain','done') ON CONFLICT(key) DO UPDATE SET value='done'"
-        );
+        this.meta("failures", "0");
+        this.meta("last_drain", "done");
         this.ctx.storage.sql.exec(
           "INSERT INTO agent_loop_meta VALUES ('completed','1') ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT)"
         );
 
-        const next = this.reserveDrain(Effect.runSync(Clock.currentTimeMillis));
+        const finished = Effect.runSync(Clock.currentTimeMillis);
 
-        await (more || generation !== this.wakes
-          ? this.ctx.storage.setAlarm(next)
-          : this.ctx.storage.deleteAlarm());
+        const next = this.reserveDrain(
+          finished,
+          limits.available()
+            ? drainInterval
+            : Math.max(drainInterval, limits.nextDay() - finished)
+        );
+
+        if (more || generation !== this.wakes) {
+          await this.ctx.storage.setAlarm(next);
+        } else if (retryAt === undefined) {
+          await this.ctx.storage.deleteAlarm();
+        } else {
+          await this.ctx.storage.setAlarm(Math.max(next, retryAt));
+        }
       } catch {
         const failedAt = Effect.runSync(Clock.currentTimeMillis);
-        this.reserveDrain(failedAt);
-        await this.ctx.storage.setAlarm(failedAt + afterLeaseExpiryMs);
-        this.ctx.storage.sql.exec(
-          "INSERT INTO agent_loop_meta VALUES ('last_drain','failed') ON CONFLICT(key) DO UPDATE SET value='failed'"
-        );
+        const retry = this.reserveDrain(failedAt, retryDelay(attempt));
+        this.meta("failures", String(attempt));
+        this.meta("last_drain", "failed");
+
+        if (attempt >= pauseAfter) {
+          limits.pause(incident);
+
+          if (generation === this.wakes) {
+            await this.pause(limits, incident, generation);
+
+            return;
+          }
+
+          this.meta("failures", String(pauseAfter - 1));
+        }
+
+        await this.ctx.storage.setAlarm(retry);
       }
     }
 
-    wake(): Promise<void> {
-      if (activationTime(this.env.AGENT_WAKE_SINCE) === null) {
+    async wake(): Promise<void> {
+      if (
+        activationTime(this.env.AGENT_WAKE_SINCE) === null ||
+        limitsFor(this.env) === null
+      ) {
         throw new HarnessFailure({
           operation: "wake",
-          reason: "Missing or invalid AGENT_WAKE_SINCE",
+          reason: "Missing or invalid hosted configuration",
         });
       }
 
       this.wakes += 1;
+      const due = this.nextDrainAt();
 
-      return this.ctx.storage.setAlarm(
-        Math.max(this.nextDrainAt(), Effect.runSync(Clock.currentTimeMillis))
+      if (this.failures() >= pauseAfter) {
+        this.ctx.storage.sql.exec(
+          "DELETE FROM agent_loop_meta WHERE key='paused_since'"
+        );
+        this.meta("last_drain", "resuming");
+        this.meta("failures", String(pauseAfter - 1));
+      }
+
+      await this.ctx.storage.setAlarm(
+        Math.max(due, Effect.runSync(Clock.currentTimeMillis))
       );
     }
 
