@@ -17,22 +17,29 @@ const NAME = "reader-a";
 
 const KEYS = [`mail.stranded/${NAME}`, `mail.owner/${NAME}`] as const;
 
-type Read = "blind" | "drained" | "failed" | "missed" | "waiting";
+type Read =
+  | "blind"
+  | "blind-drained"
+  | "blind-partial"
+  | "drained"
+  | "failed"
+  | "missed"
+  | "waiting";
+
+const isBlind = (read: Read) => read.startsWith("blind");
 
 const sighting = (
   now: number,
   read: Exclude<Read, "missed">,
   name = NAME
 ): typeof WakeSighting.Type => ({
-  ...(read === "blind"
-    ? undefined
-    : { alive: true, session: "session-invalid" }),
+  ...(isBlind(read) ? undefined : { alive: true, session: "session-invalid" }),
   configured: true,
   health:
     read === "failed"
       ? null
       : {
-          complete: true,
+          complete: read !== "blind-partial",
           lastAck: null,
           lease: {
             expiresAt: now + MINUTE,
@@ -41,7 +48,7 @@ const sighting = (
             pane: null,
           },
           oldestWake:
-            read === "drained"
+            read !== "waiting" && read !== "blind"
               ? null
               : {
                   at: at - STRANDED_MAIL_MS - 1,
@@ -57,11 +64,16 @@ const sighting = (
   unackedMinutes: 15,
 });
 
-const tick = (now: number, read: Read, others: readonly string[] = []) => ({
+const tick = (
+  now: number,
+  read: Read,
+  others: readonly string[] = [],
+  partial = isBlind(read)
+) => ({
   at: now,
   facts: {
     ...healthy,
-    readers: { complete: read !== "blind", seen: [] },
+    readers: { complete: !partial, seen: [] },
     wakes: [
       ...(read === "missed" ? [] : [sighting(now, read)]),
       ...others.map((name) => sighting(now, "waiting", name)),
@@ -69,24 +81,31 @@ const tick = (now: number, read: Read, others: readonly string[] = []) => ({
   },
 });
 
-const Unchecked = Schema.Literals(["blind", "failed", "missed"]);
+const Unchecked = Schema.Literals([
+  "blind",
+  "blind-partial",
+  "failed",
+  "missed",
+]);
 
 it.effect.prop(
-  "reads that fail, miss a name or cannot see its reader neither clear, drop nor repeat a firing mail alarm; the next good read decides",
+  "reads that fail, miss a name or cannot see its reader neither clear, drop nor repeat a firing mail alarm; the next good read decides, even while another host cannot be read",
   {
-    drained: Schema.Boolean,
+    good: Schema.Literals(["blind-drained", "drained", "waiting"]),
+    partial: Schema.Boolean,
     reads: Schema.Array(Unchecked).check(
       Schema.isMinLength(1),
       Schema.isMaxLength(20)
     ),
   },
-  ({ drained, reads }) =>
+  ({ good, partial, reads }) =>
     Effect.gen(function* heldThroughFailures() {
       const { ports, sent } = recorder();
+      const drained = good !== "waiting";
 
       const firing = yield* runTicks(
         emptyJournal,
-        [tick(at, "waiting")],
+        [tick(at, "waiting", [], partial)],
         ports
       );
 
@@ -110,7 +129,9 @@ it.effect.prop(
         [
           tick(
             at + (reads.length + 1) * MINUTE,
-            drained ? "drained" : "waiting"
+            good,
+            [],
+            partial || isBlind(good)
           ),
         ],
         ports
@@ -213,5 +234,47 @@ it.effect.prop(
       }
 
       expect(sent).toEqual([]);
+    })
+);
+
+it.effect.prop(
+  "a configured reader that is absent still pages while its host cannot be read",
+  {
+    minutes: Schema.Int.check(Schema.isBetween({ maximum: 600, minimum: 16 })),
+    unread: Schema.Boolean,
+  },
+  ({ minutes, unread }) =>
+    Effect.gen(function* absent() {
+      const { pages, ports, sent } = recorder();
+      const { health, ...seen } = sighting(at, "blind");
+
+      const facts = {
+        ...healthy,
+        readers: { complete: !unread, seen: [] },
+        wakes: [
+          {
+            ...seen,
+            health: health && {
+              ...health,
+              lease: null,
+              oldestUndeliveredAt: at - minutes * MINUTE,
+              undelivered: 1,
+            },
+            page: true,
+          },
+        ],
+      };
+
+      yield* runTicks(
+        emptyJournal,
+        [
+          { at, facts },
+          { at: at + 11 * MINUTE, facts },
+        ],
+        ports
+      );
+
+      expect(sent.map(({ key }) => key)).toEqual([`reader.absent/${NAME}`]);
+      expect(pages).toHaveLength(1);
     })
 );
