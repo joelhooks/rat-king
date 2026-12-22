@@ -232,21 +232,10 @@ it.live.prop(
 
         expect(next.trim()).toBe(second);
 
-        const continued = yield* spawner.string(
-          ChildProcess.make(path.join(bin, "restore"), [
-            path.join(dir, "0000000000000002-0000000000000002.ltx"),
-            path.join(dir, "epoch.sqlite"),
-            file,
-            mark,
-            "2",
-          ])
-        );
-
-        expect(continued.trim()).toBe("0000000000000002:0000000000000002");
-
-        for (const [input, cursor] of [
-          [updated, mark],
-          [file, second],
+        for (const [input, cursor, epoch] of [
+          [updated, mark, "1"],
+          [file, second, "1"],
+          [file, mark, "2"],
         ] as const) {
           const code = yield* spawner.exitCode(
             ChildProcess.make(
@@ -256,7 +245,7 @@ it.live.prop(
                 path.join(dir, "refused.sqlite"),
                 input,
                 cursor,
-                "2",
+                epoch,
               ],
               { stderr: "ignore" }
             )

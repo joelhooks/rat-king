@@ -28,6 +28,18 @@ const recipient = (file: string, name: string) => {
   }
 };
 
+const snapshot = (file: string, copy: string) => {
+  const db = new DatabaseSync(file, { readOnly: true });
+
+  try {
+    db.prepare("VACUUM INTO ?").run(copy);
+
+    return copy;
+  } finally {
+    db.close();
+  }
+};
+
 const mark = (n: number) => `0000000000000001:000000000000000${n}`;
 
 const identity = (n: string) =>
@@ -87,11 +99,16 @@ it.live.prop(
       ) {
         const watermark = mark(version);
 
+        const image = snapshot(
+          file,
+          path.join(yield* fs.makeTempDirectoryScoped(), "image.sqlite")
+        );
+
         const { body, head } = exportCell(
           cell,
           watermark,
-          file,
-          previous === null ? undefined : { file, watermark: previous }
+          image,
+          previous === null ? undefined : { file: image, watermark: previous }
         );
 
         expect(body).not.toContain(payload);

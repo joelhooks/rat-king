@@ -3,44 +3,12 @@ import { expect, it } from "@effect/vitest";
 import { Effect, FileSystem, Path, Schema, Stream } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-import { pendingKey, tables } from "../../apps/mailbox/src/replica.ts";
+import { pendingKey } from "../../apps/mailbox/src/replica.ts";
 import { Inventory } from "./feed.ts";
-
-const standin = `#!/usr/bin/env node
-const fs=require('node:fs'),path=require('node:path'),{DatabaseSync}=require('node:sqlite');
-const root=process.env.REPLICA_SCRATCH;
-if(path.basename(process.argv[1])==='rclone'){
- const [op,src,dst]=process.argv.slice(4);
- const map=p=>path.isAbsolute(p)?p:path.join(root,p);
- fs.mkdirSync(path.dirname(map(dst)),{recursive:true});
- fs.cpSync(map(src),map(dst),{recursive:op==='copy'});
-}else{
- const [source,out,base,previous]=process.argv.slice(2);
- const n=base?Number(path.basename(source).slice(0,16)):Number(process.env.SEED_MARK||1);
- if(base && Number(previous.split(':')[1])+1!==n)process.exit(2);
- const db=new DatabaseSync(out);
- if(process.env.MAILBOX){
- for(const table of ${JSON.stringify(tables.MAILBOX)}){
- db.exec(table==='traffic'?'CREATE TABLE traffic(seq INTEGER PRIMARY KEY AUTOINCREMENT)':'CREATE TABLE '+table+'(key TEXT PRIMARY KEY,value TEXT)');}
- db.prepare("INSERT INTO metadata VALUES('recipient',?)").run(process.env.MAILBOX);db.close();
- }else{
- db.exec('CREATE TABLE tokens (issuer TEXT NOT NULL,jti TEXT NOT NULL,exp INTEGER NOT NULL,PRIMARY KEY(issuer,jti))');
- db.prepare('INSERT INTO tokens VALUES(?,?,?)').run('sample',String(n),100);db.close();}
- console.log('0000000000000001:'+String(n).padStart(16,'0'));
-}`;
-
-const harness = `import {runFeed} from './feed.ts';
-import {Effect} from 'effect';
-import {NodeServices} from '@effect/platform-node';
-await Effect.runPromise(runFeed(step=>Effect.sync(()=>{if(step===process.env.INTERRUPT)process.exit(77);})).pipe(Effect.scoped,Effect.provide(NodeServices.layer)));`;
+import { harness, mark, object, standin } from "./standin.ts";
 
 const stamp = (n: number, suffix: number) =>
   String(1_800_000_000_000_000_000n + BigInt(n + suffix));
-
-const mark = (n: number) => `0000000000000001:${String(n).padStart(16, "0")}`;
-
-const object = (n: number) =>
-  `${String(n).padStart(16, "0")}-${String(n).padStart(16, "0")}.ltx`;
 
 const cell = {
   binding: "AUTH_TOKENS",
@@ -75,7 +43,7 @@ const phases = [
 ];
 
 it.live.prop(
-  "every interrupted relay boundary recovers before a different window and cursor replay, and a lost or skipped object rebuilds from the whole chain or stops",
+  "every interrupted relay boundary recovers before a different window and cursor replay, and a lost or skipped object rebuilds from the whole chain",
   { suffix: Schema.Int.check(Schema.isBetween({ maximum: 999, minimum: 1 })) },
   ({ suffix }) =>
     Effect.gen(function* crashes() {
@@ -117,7 +85,7 @@ it.live.prop(
         yield* fs.makeDirectory(source, { recursive: true });
 
         for (const n of [2, 3]) {
-          yield* fs.writeFileString(path.join(source, object(n)), "fixture");
+          yield* fs.writeFileString(path.join(source, object(n)), "{}");
         }
 
         const run = (
@@ -185,13 +153,6 @@ it.live.prop(
 
         const before = keys.length;
 
-        for (const behind of [1, 4]) {
-          expect(yield* run("tail", [5], "", "", false, behind)).toBe(1);
-          expect(yield* fs.readFileString(path.join(root, "resume-ns"))).toBe(
-            stamp(3, suffix)
-          );
-        }
-
         expect(yield* run("tail", [5, 4], "", "", false, 6)).toBe(0);
         expect(yield* fs.readFileString(path.join(root, "resume-ns"))).toBe(
           stamp(4, suffix)
@@ -228,7 +189,8 @@ it.live.prop(
             77
           );
           expect(yield* run("seed", [], "", mailbox.name)).toBe(1);
-          expect(yield* run("seed", [], "", mailbox.name, true)).toBe(0);
+          expect(yield* run("seed", [], "", mailbox.name, true)).toBe(1);
+          expect(yield* run("seed", [], "", mailbox.name, true, 2)).toBe(0);
 
           const key = pendingKey({
             ...mailbox,

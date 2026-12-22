@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 
 import { textDigest } from "@rat-king/alchemy-nest/plan-tools";
 import {
@@ -10,6 +11,16 @@ import {
 import type { Cell } from "@rat-king/mailbox/replica";
 import { Schema } from "effect";
 
+import { fault } from "./holds.ts";
+
+const sealed = (file: string) => {
+  const url = pathToFileURL(file);
+  url.searchParams.set("immutable", "1");
+  url.searchParams.set("mode", "ro");
+
+  return url.href;
+};
+
 export const exportCell = (
   cell: typeof Cell.Type,
   watermark: string,
@@ -17,58 +28,60 @@ export const exportCell = (
   base?: { readonly file: string; readonly watermark: string }
 ) => {
   if (!fauxCell(cell)) {
-    throw new Error("Faux cells only");
+    throw fault("Faux cells only");
   }
 
-  const db = new DatabaseSync(file, { allowExtension: false, readOnly: true });
+  const db = new DatabaseSync(sealed(file), {
+    allowExtension: false,
+    readOnly: true,
+  });
 
   try {
     db.exec("PRAGMA trusted_schema=OFF; BEGIN");
     const [check] = db.prepare("PRAGMA quick_check").all();
 
     if (check?.quick_check !== "ok") {
-      throw new Error("Invalid SQLite");
+      throw fault("Invalid SQLite");
     }
 
     if (base !== undefined) {
-      db.prepare("ATTACH DATABASE ? AS prior").run(base.file);
+      db.prepare("ATTACH DATABASE ? AS prior").run(sealed(base.file));
     }
 
     const expected = tables[cell.binding];
 
     const actual = db
       .prepare(
-        "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*' AND name NOT GLOB '_cf_*' ORDER BY name"
+        "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*' AND name NOT GLOB '_cf_*' AND name NOT IN ('_litestream_seq','_litestream_lock') ORDER BY name"
       )
       .all()
       .map((row) => row.name);
 
     if (JSON.stringify(actual) !== JSON.stringify(expected.toSorted())) {
-      throw new Error("Unexpected tables");
+      throw fault("Unexpected tables");
     }
+
+    const sequenced =
+      db
+        .prepare("SELECT 1 FROM sqlite_schema WHERE name='sqlite_sequence'")
+        .get() === undefined
+        ? []
+        : db.prepare("SELECT name,seq FROM sqlite_sequence").all();
 
     const data = Object.fromEntries(
       expected.map((name) => {
         const info = db.prepare(`PRAGMA table_info(${name})`).all();
 
         if (!info.some((row) => Number(row.pk) > 0)) {
-          throw new Error("Unkeyed replica table");
+          throw fault("Unkeyed replica table");
         }
 
-        if (name === "traffic" || name === "peer_lookup_slots") {
-          const key = name === "traffic" ? "seq" : "reservation_id";
+        const issued = sequenced.find((row) => row.name === name);
 
-          const issued = db
-            .prepare("SELECT seq FROM sqlite_sequence WHERE name=?")
-            .get(name);
+        const highest = db.prepare(`SELECT max(rowid) AS n FROM ${name}`).get();
 
-          const highest = db
-            .prepare(`SELECT max(${key}) AS n FROM ${name}`)
-            .get();
-
-          if (Number(issued?.seq ?? 0) > Number(highest?.n ?? 0)) {
-            throw new Error("Unrepresented sequence high water");
-          }
+        if (Number(issued?.seq ?? 0) > Number(highest?.n ?? 0)) {
+          throw fault("Unrepresented sequence high water");
         }
 
         const columns = info.map((row) => row.name);
@@ -107,7 +120,7 @@ export const exportCell = (
     );
 
     if (new TextEncoder().encode(body).length > maxBytes) {
-      throw new Error("Oversize snapshot");
+      throw fault("Oversize snapshot");
     }
 
     return {

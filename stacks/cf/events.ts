@@ -84,7 +84,11 @@ export const eventCut = (line: string) => {
 export type Cut = NonNullable<ReturnType<typeof eventCut>["cut"]>;
 
 export const windowCuts = (lines: readonly string[]) => {
-  const groups = new Map<string, { sampled: number; cuts: Cut[] }>();
+  const groups = new Map<
+    string,
+    { sampled: number; cuts: Cut[]; watermark: string }
+  >();
+
   let tsNs = "";
 
   for (const line of lines) {
@@ -100,9 +104,15 @@ export const windowCuts = (lines: readonly string[]) => {
     const group = groups.get(cut.scope) ?? {
       cuts: [],
       sampled: Number(BigInt(tsNs) / 1_000_000n),
+      watermark: cut.watermark,
     };
 
     group.cuts.push(cut);
+
+    if (cut.watermark > group.watermark) {
+      group.watermark = cut.watermark;
+    }
+
     groups.set(cut.scope, group);
   }
 

@@ -73,7 +73,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let data = fs::read(&root)?;
         let decoded = ltx::decode_file(&data)?;
         let header = decoded.header;
-        if epoch < u64::from_str_radix(old_epoch, 16)?
+        if epoch != u64::from_str_radix(old_epoch, 16)?
             || header.min_txid.0
                 != u64::from_str_radix(old_tx, 16)?
                     .checked_add(1)
