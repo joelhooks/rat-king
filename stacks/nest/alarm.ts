@@ -291,10 +291,10 @@ const withAlarmState = (
   journal: AlarmJournalValue,
   key: AlarmKeyValue,
   state: AlarmStateValue
-): AlarmJournalValue => ({
-  ...journal,
-  alarms: { ...journal.alarms, [key]: state },
-});
+): AlarmJournalValue =>
+  state.value === "ok"
+    ? journal
+    : { ...journal, alarms: { ...journal.alarms, [key]: state } };
 
 const instanceRecoveryRecipients = (
   journal: AlarmJournalValue,
@@ -334,7 +334,9 @@ const live = ({ key }: { readonly key: string }) => !retiredKeys.has(key);
 const retireAlarms = (journal: AlarmJournalValue): AlarmJournalValue => ({
   ...journal,
   alarms: Object.fromEntries(
-    Object.entries(journal.alarms).filter(([key]) => !retiredKeys.has(key))
+    Object.entries(journal.alarms).filter(
+      ([key, state]) => !retiredKeys.has(key) && state.value === "firing"
+    )
   ),
   notices: journal.notices.filter(live),
   pages: journal.pages.filter(live),
@@ -361,6 +363,11 @@ const retireStrandedMail = (
     ...journal,
     alarms: Object.fromEntries(
       Object.entries(journal.alarms).filter(([key]) => !discard(key))
+    ),
+    mailRecipients: Object.fromEntries(
+      Object.entries(journal.mailRecipients ?? {}).filter(
+        ([key, recipients]) => recipients.length > 0 && !discard(key)
+      )
     ),
     notices: journal.notices.filter((notice) => !discard(notice.key)),
     pages: journal.pages.filter(
