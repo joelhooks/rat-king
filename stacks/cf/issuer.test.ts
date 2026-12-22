@@ -150,6 +150,7 @@ it.live.prop(
               objects: { ...store, ...added },
               probe: "",
             }),
+            headers: { connection: "close" },
             method: "POST",
           })
         );

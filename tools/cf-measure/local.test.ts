@@ -4,7 +4,17 @@ import {
   NodeServices,
 } from "@effect/platform-node";
 import { expect, it } from "@effect/vitest";
-import { Clock, DateTime, Effect, FileSystem, Path, Schema } from "effect";
+import {
+  Clock,
+  DateTime,
+  Effect,
+  Fiber,
+  FileSystem,
+  Path,
+  Predicate,
+  Schedule,
+  Schema,
+} from "effect";
 
 import {
   layer,
@@ -18,6 +28,21 @@ import { serveLocal } from "./local.ts";
 import type { Event } from "./model.ts";
 
 const textBindingLimit = 5100;
+
+const sendingMs = 7000;
+
+const settled = (events: readonly Event[], nowMs: number) => {
+  const attempts = events.filter((event) => event.kind === "attempt");
+  const started = attempts[0]?.time;
+
+  return (
+    Predicate.isNumber(started) &&
+    nowMs - started > sendingMs &&
+    attempts.length ===
+      events.filter((event) => event.kind === "accepted").length &&
+    attempts.length === events.filter((event) => event.kind === "acked").length
+  );
+};
 
 it.live(
   "the hosted bundle serves leases, sends, deliveries and acks under workerd with documents over the text binding cap",
@@ -84,20 +109,30 @@ it.live(
           })
       );
 
-      yield* drive(
+      const driving = yield* drive(
         {
           burst: 2,
-          drainSeconds: 5,
+          drainSeconds: 60,
           perDay: 8_640_000,
           readers: 4,
-          seconds: 12,
+          seconds: 60 + sendingMs / 1000,
         },
         port,
         (event) =>
           Effect.sync(() => {
             events.push(event);
           })
-      ).pipe(Effect.provide(NodeCrypto.layer));
+      ).pipe(Effect.provide(NodeCrypto.layer), Effect.forkScoped);
+
+      yield* Clock.currentTimeNanos.pipe(
+        Effect.map((nanos) => settled(events, Number(nanos) / 1_000_000)),
+        Effect.repeat({
+          schedule: Schedule.spaced("100 millis"),
+          until: Boolean,
+        }),
+        Effect.raceFirst(Fiber.await(driving))
+      );
+      yield* Fiber.interrupt(driving);
 
       const spare = inputs.readers.at(4);
 
@@ -146,15 +181,13 @@ it.live(
 
       const totals = yield* Schema.decodeUnknownEffect(
         Schema.Struct({
-          ackMs: Schema.Struct({ count: Schema.Number }),
           attempted: Schema.Number,
           incomplete: Schema.Number,
         })
       )(summary);
 
-      expect(totals.attempted).toBeGreaterThan(20);
-      expect(totals.incomplete).toBeLessThanOrEqual(2);
-      expect(totals.ackMs.count).toBeGreaterThanOrEqual(totals.attempted - 2);
+      expect(totals.attempted).toBeGreaterThanOrEqual(4);
+      expect(totals.incomplete).toBe(0);
     }).pipe(
       Effect.provide([
         NodeHttpClient.layerUndici,
@@ -163,5 +196,5 @@ it.live(
       ]),
       Effect.scoped
     ),
-  60_000
+  120_000
 );

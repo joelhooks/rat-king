@@ -170,3 +170,65 @@ it.effect(
       });
     })
 );
+
+it.effect.prop(
+  "a send under way when sending stops still finishes and counts as complete, and one that never answers ends with the run and counts as incomplete",
+  {
+    burst: Schema.Int.check(Schema.isBetween({ maximum: 4, minimum: 1 })),
+    lag: Schema.Int.check(Schema.isBetween({ maximum: 4900, minimum: 1 })),
+    stuck: Schema.Boolean,
+  },
+  ({ burst, lag, stuck }) =>
+    Effect.gen(function* lateSends() {
+      const events: Event[] = [];
+      const handlers = new Map<number, Parameters<DriverPort["read"]>[2]>();
+      const ready = yield* Deferred.make<boolean>();
+
+      const port: DriverPort = {
+        read: (index, leased, receive) =>
+          Effect.sync(() => {
+            handlers.set(index, receive);
+          }).pipe(
+            Effect.andThen(leased),
+            Effect.andThen(Deferred.succeed(ready, true)),
+            Effect.andThen(Effect.never)
+          ),
+        send: (_from, to, body) =>
+          (stuck ? Effect.never : Effect.sleep(lag)).pipe(
+            Effect.andThen(
+              Effect.suspend(
+                () => handlers.get(to)?.(body, Effect.void) ?? Effect.void
+              )
+            ),
+            Effect.mapError(
+              () =>
+                new MailboxClientError({ error: "FakeReceive", reason: "fake" })
+            )
+          ),
+      };
+
+      const fiber = yield* drive(
+        {
+          burst,
+          drainSeconds: 5,
+          perDay: 864_000 * burst,
+          readers: 2,
+          seconds: 10,
+        },
+        port,
+        (event) =>
+          Effect.sync(() => {
+            events.push(event);
+          })
+      ).pipe(Effect.provide(NodeCrypto.layer), Effect.forkScoped);
+
+      yield* Deferred.await(ready);
+      yield* TestClock.adjust("10 seconds");
+      yield* Fiber.join(fiber);
+
+      expect(events.at(-1)).toMatchObject({
+        incomplete: stuck ? burst : 0,
+        kind: "summary",
+      });
+    })
+);
