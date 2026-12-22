@@ -79,8 +79,10 @@ it.effect(
 
       const operator = yield* identity("did:web:operator.example.invalid");
 
+      const reader = yield* identity("did:web:reader.example.invalid");
+
       const docs = yield* Effect.all(
-        [...pair, desk, operator].map((entry) => document(entry))
+        [...pair, desk, operator, reader].map((entry) => document(entry))
       );
 
       let output = "";
@@ -105,6 +107,7 @@ it.effect(
         );
 
         const hosts = pair.map((entry) => entry.did);
+        hosts.push("did:web:archive.example.invalid");
 
         if (phase === "hosted-desk") {
           hosts.push(desk.did);
@@ -116,6 +119,12 @@ it.effect(
             : entry
         );
 
+        const threshold: Record<string, string> = {};
+
+        if (phase === "restart") {
+          threshold.AGENT_UNSETTLED_MS = "300000";
+        }
+
         yield* fs.writeFileString(
           `${root}/config.capnp`,
           config({
@@ -123,14 +132,17 @@ it.effect(
             AGENT_IDENTITIES_CREDENTIAL: JSON.stringify(identities),
             AGENT_MODEL: "faux",
             AGENT_NOTICE_DESK: "desk",
+            ...threshold,
             AGENT_WAKE_SINCE: "2020-01-01T00:00:00Z",
             DESK_FIXTURE: JSON.stringify(desk),
             DID_DOCUMENTS: JSON.stringify(documents),
             HOSTED_AGENTS: JSON.stringify(hosts),
             ISSUER_DID_TEMPLATE: "did:web:{agent}.example.invalid",
+            OBSERVER_DIDS: JSON.stringify([reader.did]),
             OPERATOR_DIDS: JSON.stringify([operator.did]),
             OPERATOR_FIXTURE: JSON.stringify(operator),
             PHASE: phase,
+            READER_FIXTURE: JSON.stringify(reader),
           }),
           { mode: 0o600 }
         );
@@ -157,6 +169,13 @@ it.effect(
           /Hosted mailbox snapshot unavailable; no inputs reconciled/gu
         )
       ).toHaveLength(6);
+      expect(output.match(/Hosted mailbox has overdue mail/gu)).toHaveLength(4);
+      expect(
+        output.match(/Hosted mailbox age check unavailable/gu)
+      ).toHaveLength(1);
+      expect(output.match(/Hosted skip evidence unavailable/gu)).toHaveLength(
+        1
+      );
       expect(
         output.match(/Hosted wake attempt could not be recorded/gu)
       ).toHaveLength(1);

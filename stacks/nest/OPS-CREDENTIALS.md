@@ -7,6 +7,7 @@ Systemd provides `CREDENTIALS_DIRECTORY`. Each configured reference is the ID to
 | Consumer | Config reference | Mounted value |
 | --- | --- | --- |
 | Nest alarm | `RAT_KING_STAGE_CONFIG` → `alarm.notify.secret` | Signer identity JSON |
+| Nest alarm with a hosted target | `alarm.hostedReaderSecret` | Separate identity JSON for the single hosted status read, never the notification or operator key |
 | Nest alarm with optional push | `alarm.push.secret` | Push credential, only if push is enabled |
 | Nest operator reads | `runtime.RAT_KING_OPERATOR_IDENTITY`; named health uses `alarm.notify.secret` | Operator identity JSON |
 | Billing relay | `RAT_KING_BILLING_PULL_SLOT`; fixed `rat_king_script_billing-alerts_identity` | Pull token; signer identity JSON |

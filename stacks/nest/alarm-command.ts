@@ -16,6 +16,7 @@ import {
   readAlarmHeartbeat,
   writeAlarmHeartbeat,
 } from "./alarm-heartbeat.ts";
+import { hostedProbe } from "./alarm-hosted-collector.ts";
 import { readAlarmJournal, saveAlarmJournal } from "./alarm-journal.ts";
 import {
   deskWakeMail,
@@ -133,6 +134,7 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
     }
 
     const settings = config.alarm;
+    const hosted = hostedProbe(config);
     const { maintenanceInbox, page } = settings;
     const launch = settings.systemd ?? settings.launchd;
     const fs = yield* FileSystem.FileSystem;
@@ -212,15 +214,22 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
           readAlarmJournal(directory)
         );
 
-        const facts = collectAlarmFacts(
-          config,
-          health,
-          deploy,
-          (readers) =>
-            collectWakeHealth(config, readers, prior.sources.wakeTargets),
-          windows,
-          withLiveness(liveness)
+        const facts = Effect.all(
+          [
+            hosted,
+            collectAlarmFacts(
+              config,
+              health,
+              deploy,
+              (readers) =>
+                collectWakeHealth(config, readers, prior.sources.wakeTargets),
+              windows,
+              withLiveness(liveness)
+            ),
+          ],
+          { concurrency: 2 }
         ).pipe(
+          Effect.map(([extra, measured]) => ({ ...measured, ...extra })),
           (effect) => alarmStep("facts.collect", effect),
           Effect.tap((observed) =>
             Effect.gen(function* reportFacts() {
@@ -231,6 +240,17 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
               );
 
               yield* reportMissing(observed);
+
+              if (observed.hosted?.status === null) {
+                yield* Console.log(
+                  JSON.stringify({
+                    hosted: observed.hosted.name,
+                    reason:
+                      observed.hosted.reason ?? "Hosted status unavailable",
+                    status: "unknown",
+                  })
+                );
+              }
             })
           )
         );
@@ -456,6 +476,8 @@ export const alarmReadings = Effect.fn("Alarm.readings")(
       yield* fs.realPath(config.runtime.RAT_KING_STATE_DIR)
     );
 
+    const hosted = hostedProbe(config);
+
     const facts = yield* collectAlarmFacts(
       config,
       health,
@@ -468,7 +490,7 @@ export const alarmReadings = Effect.fn("Alarm.readings")(
 
     const { readings } = observeAlarms(
       prior.sources,
-      facts,
+      { ...facts, ...(yield* hosted) },
       yield* Clock.currentTimeMillis,
       firingKeys(prior)
     );

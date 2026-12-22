@@ -82,8 +82,10 @@ it.effect(
         ...hostedInput(documents, true),
         dailyRequests: "217",
         noticeDesk: "work/desk",
+        statusReaderDid: "did:web:reader.example.invalid",
         threadAnswers: "7",
         threadWindowMs: "123000",
+        unsettledMs: "456000",
         wakeSince: "2026-01-01T00:00:00Z",
       });
 
@@ -102,8 +104,10 @@ it.effect(
       expect(configured).toMatchObject({
         AGENT_DAILY_REQUESTS: "217",
         AGENT_NOTICE_DESK: "work/desk",
+        AGENT_STATUS_READER_DID: "did:web:reader.example.invalid",
         AGENT_THREAD_ANSWERS: "7",
         AGENT_THREAD_WINDOW_MS: "123000",
+        AGENT_UNSETTLED_MS: "456000",
         AGENT_WAKE_SINCE: "2026-01-01T00:00:00Z",
       });
       expect(Object.keys(configured)).not.toContain("DID_DOCUMENTS");
@@ -111,6 +115,9 @@ it.effect(
         Math.max(...Object.values(configured).map((value) => value.length))
       ).toBeLessThan(textBindingLimit);
       expect(prepared.bundle).toContain("did:web:n39.invalid#encryption");
+      expect(hostedVars(hostedInput(documents, false))).not.toHaveProperty(
+        "AGENT_STATUS_READER_DID"
+      );
       expect(hostedVars(hostedInput(documents, false)).DID_DOCUMENTS).toBe(
         documents
       );

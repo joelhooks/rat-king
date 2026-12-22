@@ -187,12 +187,18 @@ export const nestStack = (
             ),
             serviceDid,
             sidecar,
+            statusReaderDid: yield* Config.String(
+              "RAT_KING_AGENT_STATUS_READER_DID"
+            ).pipe(Config.withDefault("")),
             threadAnswers: yield* Config.String(
               "RAT_KING_AGENT_THREAD_ANSWERS"
             ).pipe(Config.withDefault("3")),
             threadWindowMs: yield* Config.String(
               "RAT_KING_AGENT_THREAD_WINDOW_MS"
             ).pipe(Config.withDefault("600000")),
+            unsettledMs: yield* Config.String(
+              "RAT_KING_AGENT_UNSETTLED_MS"
+            ).pipe(Config.withDefault("900000")),
             wakeSince: yield* Config.String("RAT_KING_AGENT_WAKE_SINCE").pipe(
               Config.withDefault("")
             ),

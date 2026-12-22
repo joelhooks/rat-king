@@ -84,6 +84,32 @@ export type CompleteNotificationTargets = (
   HttpClient.HttpClient | FileSystem.FileSystem | Path.Path
 >;
 
+export const notificationIdentity = Effect.fn("Ship.notificationIdentity")(
+  function* notificationIdentity(slot: string) {
+    const store = yield* SecretStore;
+    const secret = yield* step("lease", store.lease(slot));
+
+    const identity = yield* step(
+      "identity-json",
+      Schema.decodeEffect(Schema.fromJsonString(Identity))(secret)
+    );
+
+    return identity;
+  }
+);
+
+export const notificationDids = (directory: string) =>
+  readDirectoryEntries(directory).pipe(
+    Effect.map(
+      (entries) =>
+        new Map(
+          Object.entries(entries)
+            .filter(([, entry]) => entry.did === entry.document.id)
+            .map(([name, entry]) => [name, entry.did])
+        )
+    )
+  );
+
 export const prepareShipNotification = Effect.fn("Ship.prepareNotification")(
   function* prepareShipNotification(
     config: StageConfigValue,
@@ -164,13 +190,7 @@ export const prepareShipNotification = Effect.fn("Ship.prepareNotification")(
       )
     );
 
-    const store = yield* SecretStore;
-    const secret = yield* step("lease", store.lease(ship.notify.secret));
-
-    const identity = yield* step(
-      "identity-json",
-      Schema.decodeEffect(Schema.fromJsonString(Identity))(secret)
-    );
+    const identity = yield* notificationIdentity(ship.notify.secret);
 
     const targets =
       completeTargets === undefined

@@ -157,6 +157,11 @@ import {
 } from "./traffic-store.ts";
 import { lastTurnStart } from "./turn-starts.ts";
 
+const ordinaryCaller = (env: Bindings, issuer: string) =>
+  issuer === env.AGENT_STATUS_READER_DID
+    ? Effect.fail(failure("Forbidden", 403))
+    : Effect.void;
+
 const TurnStartKey = Schema.Struct({
   did: Schema.String,
   name: Schema.String,
@@ -242,7 +247,10 @@ const flushTraffic = Effect.fn("Traffic.flush")(function* flush(
 });
 
 export class Mailbox extends DurableObject<Bindings> {
-  private readonly store;
+  protected readonly store;
+  protected readonly extraDeadline:
+    | ((now: number, fire: boolean) => number)
+    | undefined;
   private readonly sql;
   private readonly feedSockets;
   private readonly lookupScope: AsyncLocalStorage<LookupDispatchObservation>;
@@ -289,6 +297,7 @@ export class Mailbox extends DurableObject<Bindings> {
           Effect.tapError((error) =>
             logSocketClaimsFailure(SubscribeTraffic.Method.nsid, error)
           ),
+          Effect.tap((claims) => ordinaryCaller(env, claims.iss)),
           Effect.tap((claims) =>
             storageOperation(() => {
               trafficPermission(
@@ -317,25 +326,38 @@ export class Mailbox extends DurableObject<Bindings> {
       },
       env.DELEGATION === "true",
       {
-        transaction: (operation, shouldArm) =>
-          ctx.storage.transaction((tx) =>
+        transaction: (operation, shouldArm) => {
+          const deadlineFor = this.extraDeadline;
+
+          return ctx.storage.transaction((tx) =>
             Effect.runPromise(
               Effect.gen(function* mailboxCommit() {
                 const result = operation();
 
-                if (shouldArm()) {
+                const outbox = shouldArm();
+
+                if (outbox || deadlineFor) {
                   const alarm = yield* Effect.promise(() => tx.getAlarm());
                   const now = yield* Clock.currentTimeMillis;
 
-                  if (alarm === null || alarm > now + 1000) {
-                    yield* Effect.promise(() => tx.setAlarm(now + 1000));
+                  const deadline = Math.min(
+                    outbox ? now + 1000 : Number.POSITIVE_INFINITY,
+                    deadlineFor?.(now, false) ?? Number.POSITIVE_INFINITY
+                  );
+
+                  if (
+                    Number.isFinite(deadline) &&
+                    (alarm === null || alarm > deadline)
+                  ) {
+                    yield* Effect.promise(() => tx.setAlarm(deadline));
                   }
                 }
 
                 return result;
               })
             )
-          ),
+          );
+        },
       }
     );
 
@@ -1272,7 +1294,8 @@ export class Mailbox extends DurableObject<Bindings> {
             ),
             Effect.tapError((error) =>
               logSocketClaimsFailure(Subscribe.Method.nsid, error)
-            )
+            ),
+            Effect.tap((caller) => ordinaryCaller(this.env, caller))
           );
 
           if (issuer !== attachment.recipientDid || issuer === trafficDid) {
@@ -1399,6 +1422,8 @@ export class Mailbox extends DurableObject<Bindings> {
       return this.feedSockets.alarm();
     }
 
+    this.extraDeadline?.(Effect.runSync(Clock.currentTimeMillis), true);
+
     return Effect.runPromise(
       this.flushNameState().pipe(
         Effect.andThen(flushTraffic(this.sql, this.env)),
@@ -1419,7 +1444,9 @@ export class Mailbox extends DurableObject<Bindings> {
   }
 
   private mailboxAlarm() {
-    let deadline = Number.POSITIVE_INFINITY;
+    let deadline =
+      this.extraDeadline?.(Effect.runSync(Clock.currentTimeMillis), true) ??
+      Number.POSITIVE_INFINITY;
 
     for (const socket of this.ctx.getWebSockets()) {
       const attachment = Schema.decodeUnknownSync(SocketAttachment)(
@@ -2243,7 +2270,10 @@ const handleRequest = (
       authorization: request.headers.get("authorization"),
       now: yield* Clock.currentTimeMillis,
       nsid,
-    }).pipe(Effect.provide(Layer.merge(documents, replayLayer(env))));
+    }).pipe(
+      Effect.provide(Layer.merge(documents, replayLayer(env))),
+      Effect.tap((caller) => ordinaryCaller(env, caller))
+    );
 
     if (evidenceAdmin) {
       return yield* peerLookupAdmin(

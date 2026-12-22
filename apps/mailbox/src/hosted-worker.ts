@@ -10,15 +10,84 @@ import { hostedAdapter, resolveDeskName } from "./agent-mailbox.ts";
 import { authenticate } from "./auth.ts";
 import type { Bindings } from "./bindings.ts";
 import { didAllowlist, documentsLayer } from "./documents.ts";
+import { validLease } from "./lease.ts";
 import { replayLayer } from "./replay.ts";
+import { MailboxStore } from "./store.ts";
+import { unsettledAlarm } from "./unsettled.ts";
 import worker, { Mailbox as BaseMailbox } from "./worker.ts";
 
-export const Agent = makeHostedAgent<Bindings & HostedBindings>({
+export const Agent = makeHostedAgent<HostedMailboxBindings & HostedBindings>({
   ...hostedAdapter,
   outbound: globalThis.fetch.bind(globalThis),
 });
 
+export interface HostedMailboxBindings extends Bindings {
+  readonly MAILBOX: DurableObjectNamespace<Mailbox>;
+}
+
 export class Mailbox extends BaseMailbox {
+  private readonly age;
+  protected override readonly extraDeadline;
+
+  constructor(ctx: DurableObjectState, env: Bindings) {
+    super(ctx, env);
+    this.age = unsettledAlarm(ctx, env);
+    const timer = this.age;
+    this.extraDeadline = timer?.deadline;
+
+    if (timer) {
+      void ctx.blockConcurrencyWhile(() =>
+        Effect.runPromise(
+          Effect.gen(function* recoverDeadline() {
+            const scheduled = yield* Effect.promise(() =>
+              ctx.storage.getAlarm()
+            );
+
+            const due = timer.deadline(yield* Clock.currentTimeMillis, false);
+
+            if (
+              Number.isFinite(due) &&
+              (scheduled === null || due < scheduled)
+            ) {
+              yield* Effect.promise(() => ctx.storage.setAlarm(due));
+            }
+          })
+        )
+      );
+    }
+  }
+
+  recordSkips(
+    messages: readonly Pick<Defs.MessageRefValue, "senderDid" | "messageId">[],
+    leaseId: string,
+    generation: number
+  ) {
+    const timer = this.age;
+
+    return Effect.runPromise(
+      Effect.gen(function* markSkipped() {
+        const store = yield* MailboxStore;
+        const now = yield* Clock.currentTimeMillis;
+
+        yield* store.transaction((tx) => {
+          validLease(tx, { generation, leaseId }, now);
+          timer?.skip(messages);
+        });
+      }).pipe(Effect.provide(this.store))
+    );
+  }
+
+  ages() {
+    const now = Effect.runSync(Clock.currentTimeMillis);
+    const oldest = this.oldestDeliveredAt();
+
+    return {
+      oldestDeliveredAgeMs:
+        oldest === null ? null : Math.max(0, now - Date.parse(oldest)),
+      unsettled: this.age?.status(now),
+    };
+  }
+
   deliveredTargets(
     messages: readonly Pick<Defs.MessageRefValue, "senderDid" | "messageId">[]
   ) {
@@ -41,7 +110,7 @@ export class Mailbox extends BaseMailbox {
 
   oldestDeliveredAt() {
     const [row] = this.ctx.storage.sql.exec(
-      "SELECT MIN(json_extract(value,'$.current.recordedAt')) AS oldest FROM messages WHERE json_extract(value,'$.current.state')='delivered'"
+      "SELECT MIN(strftime('%Y-%m-%dT%H:%M:%fZ',json_extract(value,'$.current.recordedAt'))) AS oldest FROM messages WHERE json_extract(value,'$.current.state')='delivered'"
     );
 
     return Schema.decodeUnknownSync(Schema.NullOr(Schema.String))(row?.oldest);
@@ -100,7 +169,10 @@ const lookup = Effect.fn("Hosted.dropTarget")(
       return denied(401, "AuthRequired");
     }
 
-    if (!didAllowlist(env.OPERATOR_DIDS).includes(caller)) {
+    if (
+      caller === env.AGENT_STATUS_READER_DID ||
+      !didAllowlist(env.OPERATOR_DIDS).includes(caller)
+    ) {
       return denied(403, "Forbidden");
     }
 
@@ -146,6 +218,11 @@ const lookup = Effect.fn("Hosted.dropTarget")(
   Effect.catchCause(() => Effect.succeed(denied(503, "MailboxUnavailable")))
 );
 
+const singleStatusTarget = (url: URL, hosts: readonly string[]) =>
+  url.searchParams.getAll("did").length === 1 &&
+  hosts.length === 1 &&
+  hosts[0] === url.searchParams.get("did");
+
 const hostedRequest = Effect.fn("Hosted.request")(
   function* hostedRequest(
     request: Request,
@@ -163,7 +240,18 @@ const hostedRequest = Effect.fn("Hosted.request")(
       return refuse(401);
     }
 
-    if (!didAllowlist(env.OPERATOR_DIDS).includes(caller)) {
+    const did = url.searchParams.get("did");
+    const hosts = yield* hostedDids(env.HOSTED_AGENTS);
+
+    if (caller === env.AGENT_STATUS_READER_DID) {
+      if (
+        nsid !== statusMethod ||
+        didAllowlist(env.OBSERVER_DIDS).includes(caller) ||
+        !singleStatusTarget(url, hosts)
+      ) {
+        return refuse(403);
+      }
+    } else if (!didAllowlist(env.OPERATOR_DIDS).includes(caller)) {
       const desk = env.AGENT_NOTICE_DESK;
 
       if (
@@ -177,10 +265,6 @@ const hostedRequest = Effect.fn("Hosted.request")(
         return refuse(403);
       }
     }
-
-    const did = url.searchParams.get("did");
-
-    const hosts = yield* hostedDids(env.HOSTED_AGENTS);
 
     if (did === null || !hosts.includes(did)) {
       return refuse(404);
@@ -217,18 +301,20 @@ const hostedRequest = Effect.fn("Hosted.request")(
 
     const status = yield* Effect.tryPromise(() => agent.status());
 
-    const oldest = yield* Effect.tryPromise(() =>
-      env.MAILBOX.getByName(did).oldestDeliveredAt()
+    const mailbox = env.MAILBOX.getByName(did);
+
+    const { oldestDeliveredAgeMs, unsettled } = yield* Effect.tryPromise(() =>
+      mailbox.ages()
     );
 
-    const oldestDeliveredAgeMs =
-      oldest === null
-        ? null
-        : Math.max(0, (yield* Clock.currentTimeMillis) - Date.parse(oldest));
+    if (!unsettled) {
+      return refuse(503);
+    }
 
     return Response.json(
       {
         consecutiveFailures: status.consecutiveFailures,
+        drainInProgress: status.drainInProgress,
         lastDrop: status.lastDrop,
         nextDrainAt: status.nextDrainAt,
         oldestDeliveredAgeMs,
@@ -236,6 +322,7 @@ const hostedRequest = Effect.fn("Hosted.request")(
         pausedSince: status.pausedSince,
         queuedNotices: status.queuedNotices,
         requestsToday: status.requestsToday,
+        unsettled,
       },
       { headers }
     );

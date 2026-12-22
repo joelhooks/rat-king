@@ -59,6 +59,9 @@ export const preview = Stack(
           threadWindowMs: yield* Config.String(
             "RAT_KING_AGENT_THREAD_WINDOW_MS"
           ).pipe(Config.withDefault("600000")),
+          unsettledMs: yield* Config.String("RAT_KING_AGENT_UNSETTLED_MS").pipe(
+            Config.withDefault("900000")
+          ),
           wakeSince: yield* Config.String("RAT_KING_AGENT_WAKE_SINCE").pipe(
             Config.withDefault("")
           ),
