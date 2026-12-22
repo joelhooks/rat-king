@@ -1,4 +1,8 @@
 {
   "extends": "../nest/tsconfig.json",
-  "include": ["*.ts", "../../tools/cf-measure/*.ts"]
+  "include": [
+    "*.ts",
+    "../../tools/cf-measure/*.ts",
+    "../../tools/cf-replica/drill/*.ts"
+  ]
 }

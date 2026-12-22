@@ -1,44 +1,21 @@
-import { Clock, Effect, flow, Option, Schema } from "effect";
+import { Cause, Clock, Effect, flow, Option, Schema } from "effect";
 import { constant } from "effect/Function";
 
 import type { Queue } from "./replica-queue.ts";
+import { standing } from "./replica-restore.ts";
 import type { ReplicaBindings } from "./replica-worker.ts";
 import { Cell, fauxCell } from "./replica.ts";
 import { trafficDid } from "./traffic-store.ts";
 
 export const localStatus = flow(
   (ctx: DurableObjectState) =>
-    Effect.gen(function* readLocal() {
-      const alarm = yield* Effect.promise(
-        ctx.storage.getAlarm.bind(ctx.storage, {})
-      );
-
-      const { sql } = ctx.storage;
-
-      const tables = new Set(
-        Array.from(
-          sql.exec(
-            "SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('replica_head','replica_diverged')"
-          ),
-          (row) => row.name
-        )
-      );
-
-      const [head] = tables.has("replica_head")
-        ? sql.exec("SELECT watermark FROM replica_head WHERE id=1")
-        : [];
-
-      const diverged =
-        tables.has("replica_diverged") &&
-        sql.exec("SELECT id FROM replica_diverged").toArray().length !== 0;
-
-      return {
+    Effect.promise(ctx.storage.getAlarm.bind(ctx.storage, {})).pipe(
+      Effect.map((alarm) => ({
         alarm,
-        diverged,
         name: ctx.id.name ?? null,
-        watermark: head?.watermark ?? null,
-      };
-    }),
+        ...standing(ctx),
+      }))
+    ),
   Effect.runPromise
 );
 
@@ -92,7 +69,15 @@ const probe = Effect.fn("Replica.challenge")(function* challenge(
 });
 
 export const inspectReplica = Effect.fn("Replica.inspect")(function* inspect(
-  env: ReplicaBindings
+  env: Pick<ReplicaBindings, "REPLICA"> &
+    Record<
+      typeof Cell.Type.binding,
+      {
+        readonly getByName: (name: string) => {
+          readonly replicaStatus: ReturnType<typeof localStatus>;
+        };
+      }
+    >
 ) {
   const bucket = env.REPLICA;
 
@@ -107,20 +92,39 @@ export const inspectReplica = Effect.fn("Replica.inspect")(function* inspect(
     yield* Effect.promise(constant(bucket.delete(key)));
   });
 
-  for (const { key } of page.objects) {
-    if (!key.startsWith("inspect/")) {
-      continue;
+  const answer = Effect.fn("Replica.answerInspection")(function* answer(
+    key: string,
+    value:
+      | { readonly failed: string }
+      | (typeof RequestBody.Type & Awaited<ReturnType<typeof localStatus>>)
+  ) {
+    const sampled = yield* Clock.currentTimeMillis;
+
+    const saved = yield* Effect.promise(
+      constant(
+        bucket.put(
+          `status/${key.slice(8)}`,
+          JSON.stringify({ ...value, sampled })
+        )
+      )
+    );
+
+    if (saved === null) {
+      return yield* Effect.fail("Failed to publish status");
     }
 
+    return yield* Effect.promise(constant(bucket.delete(key)));
+  });
+
+  const examine = Effect.fn("Replica.examine")(function* examine(key: string) {
     if (!/^inspect\/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u.test(key)) {
-      yield* discard(key);
-      continue;
+      return yield* discard(key);
     }
 
     const item = yield* Effect.promise(constant(bucket.get(key)));
 
     if (item === null) {
-      continue;
+      return yield* Effect.void;
     }
 
     const decoded =
@@ -131,8 +135,7 @@ export const inspectReplica = Effect.fn("Replica.inspect")(function* inspect(
           );
 
     if (Option.isNone(decoded)) {
-      yield* discard(key);
-      continue;
+      return yield* discard(key);
     }
 
     const request = decoded.value;
@@ -141,8 +144,7 @@ export const inspectReplica = Effect.fn("Replica.inspect")(function* inspect(
       !fauxCell(request) &&
       !(request.binding === "MAILBOX" && request.name === trafficDid)
     ) {
-      yield* discard(key);
-      continue;
+      return yield* discard(key);
     }
 
     const status = yield* Effect.promise(
@@ -157,22 +159,29 @@ export const inspectReplica = Effect.fn("Replica.inspect")(function* inspect(
       yield* probe(bucket, key.slice(8));
     }
 
-    const sampled = yield* Clock.currentTimeMillis;
+    return yield* answer(key, { ...status, ...request });
+  });
 
-    const saved = yield* Effect.promise(
-      constant(
-        bucket.put(
-          `status/${key.slice(8)}`,
-          JSON.stringify({ ...request, ...status, sampled })
+  for (const { key } of page.objects) {
+    if (key.startsWith("inspect/")) {
+      yield* examine(key).pipe(
+        Effect.catchCause((cause) => {
+          const failure = Cause.squash(cause);
+
+          const failed = Schema.is(Schema.String)(failure)
+            ? failure
+            : "Inspection failed";
+
+          return Effect.logError("REPLICA_INSPECTION_FAILED", {
+            key,
+            reason: failed,
+          }).pipe(Effect.andThen(answer(key, { failed })));
+        }),
+        Effect.catchCause(() =>
+          Effect.logError("REPLICA_INSPECTION_UNANSWERED", { key })
         )
-      )
-    );
-
-    if (saved === null) {
-      return yield* Effect.fail("Failed to publish status");
+      );
     }
-
-    yield* Effect.promise(constant(bucket.delete(key)));
   }
 
   return yield* Effect.void;

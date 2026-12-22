@@ -33,13 +33,13 @@ node stacks/cf/cli.ts destroy
 node stacks/cf/cli.ts teardown-probe
 ```
 
-- `plan` evaluates the real resource graph, then calls Alchemy's stock planner. Delete and replace actions are refused.
+- `plan` evaluates the real resource graph, then calls Alchemy's stock planner. It refuses a plan that deletes, replaces or orphans a resource or a binding, or that finds an unfinished replacement or a retained older generation in the state. `deploy` does not repeat this check for the preview stage, so inspect `plan` first.
 - `deploy` requires approval and `RAT_KING_CF_OFFLINE_PLAN=false`.
 - `destroy-plan` describes the graph to delete. Offline mode makes no network calls; network-enabled planning requires approval.
 - `destroy` requires approval and offline mode disabled. Inspect the destroy plan first.
-- `teardown-probe` requires approval and offline mode disabled. It makes GET requests only, checking the script's settings and every page of account Durable Object namespaces. Only the specific script-not-found response proves script absence. Authentication errors, malformed responses and incomplete pagination never pass. Pagination stops on a short page (fewer than 100 entries) or a validated `total_pages` boundary when supplied, with a hard 1000-page cap. Missing `total_pages` is allowed; malformed metadata fails closed. Output uses pass/fail labels with sanitised HTTP status, error codes or schema/step names on failure, never response bodies or identifiers. A namespace failure preserves a proven worker PASS; failure exits nonzero.
+- `teardown-probe` requires approval and offline mode disabled. It makes GET requests only, checking the script's settings and every page of account Durable Object namespaces. Only the specific script-not-found response proves script absence. Authentication errors, malformed responses and incomplete pagination never pass. Pagination stops on a short page (fewer than 100 entries) or a validated `total_pages` boundary when supplied, with a hard 1000-page cap. Missing `total_pages` is allowed; malformed metadata fails closed. Output uses pass/fail labels with sanitised HTTP status, error codes or schema/step names on failure, never response bodies or identifiers. A namespace failure preserves a proven worker PASS; failure exits nonzero. After the pagination fix in `6ad1339`, one live read-only run following the preview teardown printed `WORKER_ABSENT_PASS` and `NAMESPACES_ABSENT_PASS`.
 
-For the later live phase, set both approval and offline inputs explicitly, use fresh external state and private files, inspect `plan`, deploy, prove the recipient behavior, inspect `destroy-plan`, destroy, then run the probe. No live action has been qualified.
+For the later live phase, set both approval and offline inputs explicitly, use fresh external state and private files, inspect `plan`, deploy, prove the recipient behavior, inspect `destroy-plan`, destroy, then run the probe. One preview has been deployed, tested, destroyed and probed this way. The standing replica has its own runbook, [REPLICA.md](REPLICA.md).
 
 ## Projection and source evidence
 
@@ -64,7 +64,7 @@ Proven locally:
 - Generated fake HTTP properties check teardown absence, pagination and refusal to mistake HTTP failures for absence.
 - A real offline invocation builds the hosted bundle and evaluates the stock Worker resource graph. The stock planner then requires a live read of the Worker subdomain. The rejecting transport produces `OFFLINE_HTTP_REFUSED`; no rendered action plan is claimed.
 
-Not tested: live account authentication, script upload, platform runtime compatibility, workers.dev readback, secret custody on Cloudflare, migration execution, encrypted recipient behavior, no-change live plan, live destroy or live teardown. Offline graph construction is not deployment proof.
+Not covered by these local tests: live account authentication, script upload, platform runtime compatibility, workers.dev readback, secret custody on Cloudflare, migration execution, encrypted recipient behavior, no-change live plan, live destroy or live teardown. Offline graph construction is not deployment proof.
 
 ## Local rehearsal under workerd
 

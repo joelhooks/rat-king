@@ -213,7 +213,13 @@ it.live.prop(
           ).body
         ).data.tokens;
 
-      const token = (row: number, exp: number) => ["fixture", id(row), exp];
+      const token = (row: number, exp: number) => [
+        row,
+        "fixture",
+        id(row),
+        exp,
+      ];
+
       expect(cut(rebuilt, seed, old)).toEqual({
         removed: [token(successor, 100)],
         rows: [token(successor, 777)],

@@ -1,6 +1,16 @@
 import { refuse, textDigest } from "@rat-king/alchemy-nest/plan-tools";
 import { Snapshot } from "@rat-king/mailbox/replica";
-import { Clock, Duration, Effect, FileSystem, Path, Schema } from "effect";
+import {
+  Clock,
+  Duration,
+  Effect,
+  FileSystem,
+  Path,
+  Schema,
+  Semaphore,
+} from "effect";
+
+import type { Cut } from "./events.ts";
 
 export class CellFault extends Schema.TaggedError<CellFault>()("CellFault", {
   reason: Schema.String,
@@ -37,7 +47,7 @@ interface Held {
 
 const longest = 60;
 
-const later = (left: string | null, right: string | null) =>
+export const later = (left: string | null, right: string | null) =>
   left === null || (right !== null && right > left) ? right : left;
 
 export const openHolds = Effect.fn("Replica.holds")(function* openHolds(
@@ -48,6 +58,12 @@ export const openHolds = Effect.fn("Replica.holds")(function* openHolds(
   const path = yield* Path.Path;
   const dir = path.join(root, "held");
   const held = new Map<string, Held>();
+  const flights = new Map<string, Cut[]>();
+  const lock = yield* Semaphore.make(1);
+
+  const exclusive = <A, E, R>(change: Effect.Effect<A, E, R>) =>
+    lock.withPermit(change);
+
   const file = (scope: string) => path.join(dir, textDigest(scope));
   const pause = Duration.toMillis(delay);
   yield* fs.makeDirectory(dir, { mode: 0o700, recursive: true });
@@ -77,14 +93,26 @@ export const openHolds = Effect.fn("Replica.holds")(function* openHolds(
     held.set(scope, next);
   }, Effect.scoped);
 
+  const clear = Effect.fn("Replica.clearHold")(function* clear(scope: string) {
+    flights.delete(scope);
+
+    if (held.has(scope)) {
+      yield* fs.remove(file(scope));
+      held.delete(scope);
+      yield* Effect.log("REPLICA_RELEASED", { scope });
+    }
+  });
+
   return {
-    clear: Effect.fn("Replica.clearHold")(function* clear(scope: string) {
-      if (held.has(scope)) {
-        yield* fs.remove(file(scope));
-        held.delete(scope);
-        yield* Effect.log("REPLICA_RELEASED", { scope });
-      }
-    }),
+    begin: (scope: string) =>
+      exclusive(
+        Effect.sync(() => {
+          flights.set(scope, []);
+
+          return held.get(scope)?.watermark ?? null;
+        })
+      ),
+    clear: (scope: string) => exclusive(clear(scope)),
     due: (now: number) =>
       [...held.values()].filter((hold) => hold.retry && hold.due <= now),
     get: (scope: string) => held.get(scope),
@@ -93,6 +121,7 @@ export const openHolds = Effect.fn("Replica.holds")(function* openHolds(
       { reason, retry }: Pick<CellFault, "reason" | "retry">,
       seen: Pick<Held, "sampled" | "watermark">
     ) {
+      flights.delete(scope);
       const old = held.get(scope);
       const attempts = old === undefined ? 0 : old.attempts + 1;
       const now = yield* Clock.currentTimeMillis;
@@ -106,15 +135,43 @@ export const openHolds = Effect.fn("Replica.holds")(function* openHolds(
         watermark: later(old?.watermark ?? null, seen.watermark),
       });
       yield* Effect.logError("REPLICA_HELD", { reason, retry, scope });
-    }),
+    }, exclusive),
     raise: Effect.fn("Replica.raiseHold")(function* raise(
-      hold: Held,
-      watermark: string
+      scope: string,
+      watermark: string | null,
+      cuts: readonly Cut[]
     ) {
+      const hold = held.get(scope);
+
+      if (hold === undefined) {
+        return false;
+      }
+
       if (later(hold.watermark, watermark) !== hold.watermark) {
         yield* save({ ...hold, watermark });
       }
-    }),
+
+      flights.get(scope)?.push(...cuts);
+
+      return true;
+    }, exclusive),
+    release: Effect.fn("Replica.releaseHold")(function* release(scope: string) {
+      const missed = flights.get(scope);
+
+      if (missed === undefined) {
+        return [];
+      }
+
+      if (missed.length > 0) {
+        flights.set(scope, []);
+
+        return missed;
+      }
+
+      yield* clear(scope);
+
+      return [];
+    }, exclusive),
     size: () => held.size,
   };
 });

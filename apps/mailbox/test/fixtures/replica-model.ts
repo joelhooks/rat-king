@@ -31,7 +31,7 @@ export const History = Schema.Struct({
   ),
 });
 
-type Row = readonly [string, string, number];
+type Row = readonly [number, string, string, number];
 
 interface Cut {
   readonly previous: string | null;
@@ -48,7 +48,9 @@ interface Model {
 const Reply = Schema.Struct({
   applied: Schema.Int,
   failed: Schema.Int,
-  rows: Schema.Array(Schema.Tuple([Schema.String, Schema.String, Schema.Int])),
+  rows: Schema.Array(
+    Schema.Tuple([Schema.Int, Schema.String, Schema.String, Schema.Int])
+  ),
 });
 
 const without = (rows: readonly Row[], other: readonly Row[]) =>
@@ -65,7 +67,9 @@ const deliver = Effect.fn("Model.deliver")(function* deliver(
 
   const snapshot = {
     binding: "AUTH_TOKENS",
-    data: { tokens: { columns: ["issuer", "jti", "exp"], removed, rows } },
+    data: {
+      tokens: { columns: ["rowid", "issuer", "jti", "exp"], removed, rows },
+    },
     name,
     previous,
     watermark: mark(to),
@@ -119,8 +123,8 @@ export const exerciseModel = (
 ) => {
   const states = versions.map((tokens) =>
     [...new Map(tokens.map(({ exp, jti }) => [jti, exp]))]
-      .toSorted(([a], [b]) => a - b)
-      .map(([jti, exp]): Row => ["fixture", `t${jti}`, exp])
+      .toSorted(([a], [b]) => b - a)
+      .map(([jti, exp]): Row => [9 - jti, "fixture", `t${jti}`, exp])
   );
 
   const state = (index: number) => states[index] ?? [];
@@ -148,7 +152,7 @@ export const exerciseModel = (
         ? model.held
         : {
             ...model.held,
-            rows: [...model.held.rows, ["fixture", "forged", 1]],
+            rows: [...model.held.rows, [10, "fixture", "forged", 1]],
           };
     };
 

@@ -14,6 +14,32 @@ export const diverge = (ctx: DurableObjectState) => {
   ctx.storage.sql.exec("INSERT OR IGNORE INTO replica_diverged VALUES(1)");
 };
 
+export const standing = (ctx: DurableObjectState) => {
+  const { sql } = ctx.storage;
+
+  const present = new Set(
+    Array.from(
+      sql.exec(
+        "SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('replica_head','replica_diverged')"
+      ),
+      (row) => row.name
+    )
+  );
+
+  const [head] = present.has("replica_head")
+    ? sql.exec<{ watermark: string }>(
+        "SELECT watermark FROM replica_head WHERE id=1"
+      )
+    : [];
+
+  return {
+    diverged:
+      present.has("replica_diverged") &&
+      sql.exec("SELECT id FROM replica_diverged").toArray().length !== 0,
+    watermark: head?.watermark ?? null,
+  };
+};
+
 const requiresSeed = (
   snapshot: typeof Snapshot.Type,
   current: { watermark: string } | undefined
@@ -78,10 +104,13 @@ export const restore = (
     for (const name of names) {
       const table = snapshot.data[name];
 
-      const columns = Array.from(
-        sql.exec<{ name: string }>(`PRAGMA table_info(${name})`),
-        (row) => row.name
-      );
+      const columns = [
+        "rowid",
+        ...Array.from(
+          sql.exec<{ name: string }>(`PRAGMA table_info(${name})`),
+          (row) => row.name
+        ),
+      ];
 
       if (
         table === undefined ||
@@ -90,11 +119,15 @@ export const restore = (
         throw new Error("Snapshot schema mismatch");
       }
 
+      const quoted = columns.map(
+        (column) => `"${column.replaceAll('"', '""')}"`
+      );
+
       if (snapshot.previous === null) {
         sql.exec(`DELETE FROM ${name}`);
       } else {
-        const predicate = columns
-          .map((column) => `"${column.replaceAll('"', '""')}" IS ?`)
+        const predicate = quoted
+          .map((column) => `${column} IS ?`)
           .join(" AND ");
 
         for (const row of table.removed) {
@@ -107,7 +140,7 @@ export const restore = (
         }
       }
 
-      const insert = `INSERT INTO ${name} VALUES (${columns.map(() => "?").join(",")})`;
+      const insert = `INSERT INTO ${name} (${quoted.join(",")}) VALUES (${columns.map(() => "?").join(",")})`;
 
       for (const row of table.rows) {
         sql.exec(insert, ...row);

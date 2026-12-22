@@ -9,7 +9,7 @@ import { expect, it } from "@effect/vitest";
 import { Clock, Config, Effect, FileSystem, Path, Schema } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-import { pendingKey } from "../../apps/mailbox/src/replica.ts";
+import { contract, pendingKey } from "../../apps/mailbox/src/replica.ts";
 import {
   exerciseModel,
   History,
@@ -121,6 +121,7 @@ it.live.prop(
       );
 
       expect(yield* Effect.promise(cron.json.bind(cron))).toEqual({
+        contract: { opening: "contract", published: contract, repeated: false },
         pending: 0,
         poison: [poison.replace("pending/", "poison/")],
         receipts: [false, false],

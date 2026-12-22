@@ -33,76 +33,87 @@ export const verifyAlarm = (
   );
 };
 
+const target = {
+  AGENT: "agent_loop_meta",
+  AUTH_TOKENS: "tokens",
+  DESK: "desk_metadata",
+  ISSUER: "hosts",
+  MAILBOX: "metadata",
+};
+
+export const seed = "0000000000000001:0000000000000001";
+
+export const tail = "0000000000000001:0000000000000002";
+
+export const cutBody = (
+  ctx: DurableObjectState,
+  binding: typeof Cell.Type.binding,
+  marker: string,
+  watermark: typeof seed | typeof tail
+) => {
+  const initial = watermark === seed;
+  const table = target[binding];
+
+  const row = (value: string) =>
+    binding === "ISSUER" ? [1, value] : [1, "marker", value];
+
+  const data = Object.fromEntries(
+    tables[binding].map((key) => {
+      const columns = [
+        "rowid",
+        ...Array.from(
+          ctx.storage.sql.exec(`PRAGMA table_info(${key})`),
+          (entry) => entry.name
+        ),
+      ];
+
+      return [
+        key,
+        {
+          columns,
+          removed:
+            !initial && key === table
+              ? [row(binding === "MAILBOX" ? "hydrated" : "seed")]
+              : [],
+          rows: key === table ? [row(initial ? "seed" : marker)] : [],
+        },
+      ];
+    })
+  );
+
+  return JSON.stringify({
+    binding,
+    data,
+    name: ctx.id.name,
+    previous: initial ? null : seed,
+    watermark,
+  });
+};
+
 export const exercise = (
   ctx: DurableObjectState,
   binding: typeof Cell.Type.binding,
   marker: string
 ) => {
-  const table = {
-    AGENT: "agent_loop_meta",
-    AUTH_TOKENS: "tokens",
-    DESK: "desk_metadata",
-    ISSUER: "hosts",
-    MAILBOX: "metadata",
-  }[binding];
-
-  const { name } = ctx.id;
-  const seed = "0000000000000001:0000000000000001";
-  const tail = "0000000000000001:0000000000000002";
-
-  const row = (value: string) =>
-    binding === "ISSUER" ? [value] : ["marker", value];
-
-  for (const watermark of [seed, tail]) {
-    const initial = watermark === seed;
-
-    if (initial && binding === "MAILBOX") {
-      continue;
+  for (const watermark of [seed, tail] as const) {
+    if (watermark === tail || binding !== "MAILBOX") {
+      restore(
+        ctx,
+        binding,
+        cutBody(ctx, binding, marker, watermark),
+        watermark
+      );
     }
-
-    const data = Object.fromEntries(
-      tables[binding].map((key) => {
-        const columns = Array.from(
-          ctx.storage.sql.exec(`PRAGMA table_info(${key})`),
-          (entry) => entry.name
-        );
-
-        const rows = key === table ? [row(initial ? "seed" : marker)] : [];
-
-        if (initial && key === "metadata" && name !== undefined) {
-          rows.push(["recipient", name]);
-        }
-
-        return [
-          key,
-          {
-            columns,
-            removed:
-              !initial && key === table
-                ? [row(binding === "MAILBOX" ? "hydrated" : "seed")]
-                : [],
-            rows,
-          },
-        ];
-      })
-    );
-
-    const body = JSON.stringify({
-      binding,
-      data,
-      name,
-      previous: initial ? null : seed,
-      watermark,
-    });
-
-    restore(ctx, binding, body, watermark);
   }
 
   const column = binding === "ISSUER" ? "did" : "value";
 
   return (
     ctx.storage.sql
-      .exec(`SELECT count(*) AS count FROM ${table} WHERE ${column}=?`, marker)
+      .exec(
+        `SELECT count(*) AS count FROM ${target[binding]} WHERE ${column}=?`,
+        marker
+      )
       .one().count === 1
   );
 };

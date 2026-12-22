@@ -19,10 +19,15 @@ const tokens = (
     db.exec(
       "CREATE TABLE tokens (issuer TEXT NOT NULL,jti TEXT NOT NULL,exp INTEGER NOT NULL,PRIMARY KEY(issuer,jti))"
     );
-    const insert = db.prepare("INSERT INTO tokens VALUES('fixture',?,?)");
+
+    const insert = db.prepare(
+      "INSERT INTO tokens(rowid,issuer,jti,exp) VALUES(?,'fixture',?,?)"
+    );
+
+    const places = ids.toSorted();
 
     for (const id of ids) {
-      insert.run(id, exp);
+      insert.run(places.indexOf(id) + 1, id, exp);
     }
   } finally {
     db.close();
@@ -30,7 +35,7 @@ const tokens = (
 };
 
 it.live.prop(
-  "the same logical cut has byte-identical rows and removals across physical rewrites",
+  "the same rows under the same row ids export byte-identical rows and removals, in whatever order they were written",
   { suffix: Schema.String },
   ({ suffix }) =>
     Effect.gen(function* deterministic() {

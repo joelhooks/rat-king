@@ -95,21 +95,32 @@ const fill = (
   file: string,
   binding: keyof typeof classes,
   recipient: string,
-  rows: typeof Rows.Type
+  rows: typeof Rows.Type,
+  names: readonly string[] = tables[binding]
 ) => {
   const unique = [...new Map(rows.map((row) => [row.key, row])).values()];
 
   use(file, false, (db) => {
-    for (const table of tables[binding]) {
+    for (const table of names) {
       const columns = columnsOf(db, table);
       const single = columns.some((column) => column.name === "singleton");
+      const keys = columns.filter((column) => column.pk > 0);
+      const placed = keys.length === 1 && keys[0]?.type === "INTEGER";
+
+      const slots = [
+        ...(placed ? [] : ["rowid"]),
+        ...columns.map((column) => `"${column.name}"`),
+      ];
 
       const insert = db.prepare(
-        `INSERT INTO ${table} VALUES(${columns.map(() => "?").join(",")})`
+        `INSERT INTO ${table}(${slots.join(",")}) VALUES(${slots.map(() => "?").join(",")})`
       );
 
       for (const row of single ? unique.slice(0, 1) : unique) {
-        insert.run(...columns.map((column) => cellValue(table, column, row)));
+        insert.run(
+          ...(placed ? [] : [50 - 7 * row.key]),
+          ...columns.map((column) => cellValue(table, column, row))
+        );
       }
     }
 
@@ -119,18 +130,12 @@ const fill = (
   });
 };
 
-const contents = (file: string, binding: keyof typeof classes) =>
+const contents = (file: string, names: readonly string[]) =>
   use(file, true, (db) =>
-    tables[binding].map((table) => {
-      const width = columnsOf(db, table).length;
-
-      const order = Array.from({ length: width }, (_, index) => index + 1);
-
-      return [
-        table,
-        db.prepare(`SELECT * FROM ${table} ORDER BY ${order.join(",")}`).all(),
-      ];
-    })
+    names.map((table) => [
+      table,
+      db.prepare(`SELECT rowid AS place,* FROM ${table} ORDER BY rowid`).all(),
+    ])
   );
 
 const digestOf = (file: string) =>
@@ -144,8 +149,29 @@ const digestOf = (file: string) =>
       : db.prepare("SELECT digest FROM replica_head").get()?.digest;
   });
 
+const setup = Effect.gen(function* standbyInputs() {
+  const hosted = yield* makeIdentity("did:web:cfpreview-host.test.invalid");
+  const service = yield* makeIdentity("did:web:cfpreview-service.test.invalid");
+  const documents = JSON.stringify([document(hosted), document(service)]);
+
+  return (storage: string) =>
+    serveLocal({ hosted, readers: [], service }, documents, "replica", storage);
+});
+
+const send = (
+  url: string,
+  name: string,
+  objects: Record<string, string> = {}
+) =>
+  Effect.promise(
+    fetch.bind(globalThis, url, {
+      body: JSON.stringify({ name, objects, probe: "delta" }),
+      method: "POST",
+    })
+  );
+
 it.live.prop(
-  "seeds and deltas exported from the hosted Agent, Desk and Mailbox schemas leave a standby object with exactly the source rows",
+  "seeds and deltas exported from the hosted Agent, Desk and Mailbox schemas leave a standby object with exactly the source rows under their source row ids",
   { after: Rows, before: Rows },
   ({ after, before }) =>
     Effect.gen(function* deltas() {
@@ -153,28 +179,12 @@ it.live.prop(
       const path = yield* Path.Path;
       const storage = yield* fs.makeTempDirectoryScoped();
       const dir = yield* fs.makeTempDirectoryScoped();
-      const hosted = yield* makeIdentity("did:web:cfpreview-host.test.invalid");
-
-      const service = yield* makeIdentity(
-        "did:web:cfpreview-service.test.invalid"
-      );
-
-      const origin = yield* serveLocal(
-        { hosted, readers: [], service },
-        JSON.stringify([document(hosted), document(service)]),
-        "replica",
-        storage
-      );
-
+      const serve = yield* setup;
+      const origin = yield* serve(storage);
       const name = "did:web:cfpreview-delta.test.invalid";
 
       const post = (route: string, objects: Record<string, string>) =>
-        Effect.promise(
-          fetch.bind(globalThis, `${origin}${route}`, {
-            body: JSON.stringify({ name, objects, probe: "delta" }),
-            method: "POST",
-          })
-        );
+        send(`${origin}${route}`, name, objects);
 
       expect((yield* post("/classes", {})).status).toBe(200);
 
@@ -251,8 +261,8 @@ it.live.prop(
           expect(result.status, `${binding} ${n}`).toBe(200);
           const live = files.find((held) => digestOf(held) === head.digest);
           expect(live).toBeDefined();
-          expect(contents(String(live), binding)).toEqual(
-            contents(file, binding)
+          expect(contents(String(live), tables[binding])).toEqual(
+            contents(file, tables[binding])
           );
         }
       }
@@ -265,4 +275,158 @@ it.live.prop(
       ])
     ),
   { arbitrary: { runs: 3 }, timeout: 60_000 }
+);
+
+const published = {
+  agent_episodes:
+    "CREATE TABLE agent_episodes (id INTEGER PRIMARY KEY AUTOINCREMENT,root TEXT UNIQUE NOT NULL,clean INTEGER NOT NULL)",
+  agent_loop:
+    "CREATE TABLE agent_loop (request_id TEXT PRIMARY KEY, value TEXT NOT NULL)",
+  agent_loop_meta:
+    "CREATE TABLE agent_loop_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+  agent_notices:
+    "CREATE TABLE agent_notices (id TEXT PRIMARY KEY, kind TEXT NOT NULL, envelope TEXT)",
+  agent_threads:
+    "CREATE TABLE agent_threads (request TEXT PRIMARY KEY, reply TEXT UNIQUE NOT NULL, root TEXT NOT NULL, started INTEGER NOT NULL)",
+  agent_usage:
+    "CREATE TABLE agent_usage (day INTEGER PRIMARY KEY, requests INTEGER NOT NULL)",
+};
+
+const Lazy = Schema.Literals([
+  "agent_episodes",
+  "agent_loop",
+  "agent_loop_meta",
+  "agent_notices",
+  "agent_threads",
+  "agent_usage",
+]);
+
+const definitions = (file: string) =>
+  use(file, true, (db) =>
+    Object.fromEntries(
+      Lazy.literals.map((table) => [
+        table,
+        db.prepare("SELECT sql FROM sqlite_schema WHERE name=?").get(table)
+          ?.sql,
+      ])
+    )
+  );
+
+it.live.prop(
+  "a hosted Agent opens a database written by the published release, keeps every row and adds only the tables it lacks",
+  { existing: Schema.Array(Lazy), rows: Rows },
+  ({ existing, rows }) =>
+    Effect.gen(function* reopened() {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const storage = yield* fs.makeTempDirectoryScoped();
+      const serve = yield* setup;
+      const name = "did:web:cfpreview-reopened.test.invalid";
+      const kept = [...new Set(existing)];
+
+      const open = Effect.scoped(
+        Effect.gen(function* openAgent() {
+          const response = yield* send(
+            `${yield* serve(storage)}/inspect`,
+            name,
+            {
+              "inspect/01234567-89ab-cdef-0123-456789abcdef": JSON.stringify({
+                binding: "AGENT",
+                name,
+              }),
+            }
+          );
+
+          expect(
+            yield* Effect.promise(response.json.bind(response))
+          ).toMatchObject({ binding: "AGENT", diverged: false, name });
+        })
+      );
+
+      yield* open;
+      const folder = path.join(storage, "Agent");
+
+      const [found, ...others] = (yield* fs.readDirectory(folder)).filter(
+        (entry) => entry.endsWith(".sqlite") && entry !== "metadata.sqlite"
+      );
+
+      expect(others).toEqual([]);
+      const file = path.join(folder, String(found));
+      expect(definitions(file)).toEqual(published);
+      use(file, false, (db) => {
+        for (const table of Lazy.literals) {
+          db.exec(`DROP TABLE ${table}`);
+        }
+
+        for (const table of kept) {
+          db.exec(published[table]);
+        }
+      });
+      fill(file, "AGENT", name, rows, kept);
+
+      const durable = tables.AGENT.filter(
+        (table) => !Lazy.literals.some((lazy) => lazy === table)
+      );
+
+      const before = contents(file, [...kept, ...durable]);
+      yield* open;
+      expect(contents(file, [...kept, ...durable])).toEqual(before);
+      expect(definitions(file)).toEqual(published);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide([
+        NodeCrypto.layer,
+        NodeHttpClient.layerUndici,
+        NodeServices.layer,
+      ])
+    ),
+  { arbitrary: { runs: 4 }, timeout: 120_000 }
+);
+
+const Standing = Schema.Struct({
+  diverged: Schema.Boolean,
+  watermark: Schema.NullOr(Schema.String),
+});
+
+it.live.prop(
+  "a mailbox opened before its cold seed was published takes the seed on its next cut or inspection, even after a rehearsal opened it",
+  { suffix: Schema.Int.check(Schema.isBetween({ maximum: 999, minimum: 1 })) },
+  ({ suffix }) =>
+    Effect.gen(function* late() {
+      const fs = yield* FileSystem.FileSystem;
+      const serve = yield* setup;
+      const origin = yield* serve(yield* fs.makeTempDirectoryScoped());
+
+      for (const [index, query] of [
+        "",
+        "rehearsed",
+        "delta",
+        "rehearsed&delta",
+      ].entries()) {
+        const response = yield* send(
+          `${origin}/late?${query}`,
+          `did:web:cfpreview-late-${suffix}-${index}.test.invalid`
+        );
+
+        expect(
+          yield* Schema.decodeUnknownEffect(
+            Schema.Struct({ after: Standing, before: Standing })
+          )(yield* Effect.promise(response.json.bind(response)))
+        ).toEqual({
+          after: {
+            diverged: false,
+            watermark: `0000000000000001:000000000000000${query.includes("delta") ? 2 : 1}`,
+          },
+          before: { diverged: false, watermark: null },
+        });
+      }
+    }).pipe(
+      Effect.scoped,
+      Effect.provide([
+        NodeCrypto.layer,
+        NodeHttpClient.layerUndici,
+        NodeServices.layer,
+      ])
+    ),
+  { arbitrary: { runs: 2 }, timeout: 60_000 }
 );

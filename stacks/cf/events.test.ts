@@ -43,6 +43,7 @@ it.prop(
       expect(event(from, level)).toMatchObject({
         cut: {
           name: entry.name,
+          rewrite: from !== null,
           scope: "Mailbox:abc",
           watermark: `${epoch.toString(16).padStart(16, "0")}:0000000000000002`,
         },
@@ -95,15 +96,63 @@ it.prop(
 );
 
 it.prop(
-  "one window keeps every transaction in order per cell and checkpoints through the last event",
+  "an object at level zero under any scope is either a cut or marks its scope odd, and is never passed over",
+  {
+    level: Schema.Union([
+      Schema.Literals(["e1", "e01", "e18446744073709551616"]),
+      Schema.NonEmptyString,
+    ]),
+    name: Schema.Union([
+      Schema.Literals([
+        "0000000000000001-0000000000000002.ltx",
+        "0000000000000002-0000000000000001.ltx",
+      ]),
+      Schema.String,
+    ]),
+    scope: Schema.NonEmptyString,
+  },
+  ({ level, name, scope }) => {
+    const folder = level.replaceAll("/", "_");
+
+    const event = eventCut(
+      JSON.stringify({
+        directory: `/buckets/faux-cells/cells/${scope}/ltx/${folder}/0000`,
+        eventNotification: { newEntry: { name } },
+        tsNs: "1800000000000000000",
+      })
+    );
+
+    const sound =
+      folder === "e1" && name === "0000000000000001-0000000000000002.ltx";
+
+    if (/^e[1-9]\d*$/u.test(folder) && folder !== "e1") {
+      expect(event.cut?.scope ?? event.odd).toBe(scope);
+    } else {
+      expect(event.cut?.scope).toBe(sound ? scope : undefined);
+      expect(event.odd).toBe(sound ? undefined : scope);
+    }
+  }
+);
+
+it.prop(
+  "one window keeps every transaction in order per cell, marks the cells with an odd object and checkpoints through the last event",
   {
     cells: Schema.Array(Schema.Literals(["a", "b", "c"])).check(
       Schema.isMinLength(1),
       Schema.isMaxLength(100)
     ),
+    odd: Schema.Array(Schema.Literals(["a", "b", "c"])),
   },
-  ({ cells }) => {
+  ({ cells, odd }) => {
     const start = 1_800_000_000_000_000_000n;
+
+    const junk = odd.map((scope) =>
+      JSON.stringify({
+        directory: `/buckets/faux-cells/cells/Mailbox:${scope}/ltx/e1/0000`,
+        eventNotification: { newEntry: { name: "junk" } },
+        tsNs: String(start),
+      })
+    );
 
     const lines = cells.map((scope, index) => {
       const tx = (index + 1).toString(16).padStart(16, "0");
@@ -115,15 +164,15 @@ it.prop(
       });
     });
 
-    const { groups, tsNs } = windowCuts(lines);
+    const { groups, tsNs } = windowCuts([...junk, ...lines]);
     expect(tsNs).toBe(String(start + BigInt(cells.length - 1)));
-    expect(groups.size).toBe(new Set(cells).size);
+    expect(groups.size).toBe(new Set([...cells, ...odd]).size);
 
-    for (const scope of new Set(cells)) {
+    for (const scope of new Set([...cells, ...odd])) {
+      const group = groups.get(`Mailbox:${scope}`);
+      expect(group?.odd).toBe(odd.includes(scope));
       expect(
-        groups
-          .get(`Mailbox:${scope}`)
-          ?.cuts.map((cut) => Number.parseInt(cut.watermark.slice(-16), 16))
+        group?.cuts.map((cut) => Number.parseInt(cut.watermark.slice(-16), 16))
       ).toEqual(
         cells.flatMap((cell, index) => (cell === scope ? [index + 1] : []))
       );

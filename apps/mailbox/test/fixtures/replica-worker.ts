@@ -7,6 +7,7 @@ import type { ReplicaBindings } from "../../src/replica-worker.ts";
 import type { Agent } from "./replica-agent.ts";
 import type { AuthTokens } from "./replica-authtokens.ts";
 import type { Desk } from "./replica-desk.ts";
+import { scheduledPass } from "./replica-drill.ts";
 import type { Issuer } from "./replica-issuer.ts";
 import type { Mailbox } from "./replica-mailbox.ts";
 
@@ -66,15 +67,40 @@ export default {
           return Response.json(results);
         }
 
+        if (new URL(request.url).pathname === "/drill") {
+          return Response.json(yield* scheduledPass(env, objects));
+        }
+
         const stub: DurableObjectStub<Mailbox> = env.MAILBOX.getByName(name);
+        const { pathname, searchParams } = new URL(request.url);
+
+        if (pathname === "/late") {
+          return Response.json(
+            yield* Effect.promise(
+              constant(
+                stub.late(
+                  searchParams.has("rehearsed"),
+                  searchParams.has("delta")
+                )
+              )
+            )
+          );
+        }
+
         const cold = yield* Effect.promise(constant(stub.probe()));
 
         const pending = new Map(Object.entries(objects));
         const poison = new Set<string>();
         const reports: string[] = [];
+        const trace: string[] = [];
+        let published = probe;
 
         const lookup = (key: string) => {
-          const value = pending.get(key);
+          if (key.startsWith("pending/")) {
+            trace.push("read");
+          }
+
+          const value = key === "contract" ? published : pending.get(key);
 
           return value === undefined
             ? null
@@ -140,6 +166,11 @@ export default {
                     reports.push(value);
                   }
 
+                  if (key === "contract" && Schema.is(Schema.String)(value)) {
+                    published = value;
+                    trace.push("contract");
+                  }
+
                   if (key.startsWith("poison/")) {
                     poison.add(key);
                   }
@@ -191,7 +222,15 @@ export default {
             );
           }
 
+          const [opening] = trace.splice(0);
+          yield* syncReplica(bindings);
+
           return Response.json({
+            contract: {
+              opening,
+              published,
+              repeated: trace.includes("contract"),
+            },
             pending: pending.size,
             poison: [...poison],
             receipts,

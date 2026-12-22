@@ -1,11 +1,12 @@
 import { NodeServices } from "@effect/platform-node";
 import { expect, it } from "@effect/vitest";
 import { Effect, FileSystem, Path, Schema, Stream } from "effect";
+import type { Scope } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { cellKey, pendingKey } from "../../apps/mailbox/src/replica.ts";
 import { textDigest } from "../../packages/alchemy-nest/src/files.ts";
-import { harness, mark, object, standin } from "./standin.ts";
+import { contract, harness, mark, object, standin } from "./standin.ts";
 
 const good = {
   binding: "AUTH_TOKENS",
@@ -21,12 +22,26 @@ const bad = {
 
 type Cell = typeof good | typeof bad;
 
-const event = (cell: Cell, n: number, stamp: number, epoch = 1) =>
+const instant = (stamp: number) =>
+  String(1_800_000_000_000_000_000n + BigInt(stamp));
+
+const written = (
+  scope: string,
+  name: string,
+  stamp: number,
+  { level = "e1", rewrite = false } = {}
+) =>
   JSON.stringify({
-    directory: `/buckets/faux-cells/cells/${cell.scope}/ltx/e${epoch}/0000`,
-    eventNotification: { newEntry: { name: object(n) } },
-    tsNs: String(1_800_000_000_000_000_000n + BigInt(stamp)),
+    directory: `/buckets/faux-cells/cells/${scope}/ltx/${level}/0000`,
+    eventNotification: {
+      newEntry: { name },
+      oldEntry: rewrite ? { name } : null,
+    },
+    tsNs: instant(stamp),
   });
+
+const event = (cell: Cell, n: number, stamp: number, epoch = 1) =>
+  written(cell.scope, object(n), stamp, { level: `e${epoch}` });
 
 const Held = Schema.fromJsonString(
   Schema.Struct({
@@ -46,6 +61,12 @@ const relay = Effect.gen(function* relayFixture() {
   const inventory = path.join(dir, "inventory");
   yield* fs.makeDirectory(target, { recursive: true });
 
+  const agree = (text = contract) =>
+    fs.writeFileString(path.join(target, "contract"), text);
+
+  yield* agree();
+  const logs: string[] = [];
+
   const install = (binary: string) =>
     fs.writeFileString(path.join(dir, binary), standin, { mode: 0o700 });
 
@@ -57,7 +78,13 @@ const relay = Effect.gen(function* relayFixture() {
 
   const chain = Effect.fn("test.chain")(function* chain(
     cell: Cell,
-    state: { mark: number; epoch?: number; fault?: string }
+    state: {
+      readonly epoch?: number;
+      readonly fault?: string;
+      readonly gate?: boolean;
+      readonly mark: number;
+      readonly value?: string;
+    }
   ) {
     yield* fs.makeDirectory(ltx(cell), { recursive: true });
     yield* fs.writeFileString(
@@ -80,13 +107,13 @@ const relay = Effect.gen(function* relayFixture() {
     );
   });
 
-  const run = (
+  const run = Effect.fn("test.run")(function* run(
     mode: "reseed" | "seed" | "tail",
     lines: readonly string[] = [],
-    env: Record<string, string> = {},
-    during: Effect.Effect<void> = Effect.void
-  ) =>
-    spawner.exitCode(
+    env: Record<string, string | undefined> = {},
+    during: Stream.Stream<string> = Stream.empty
+  ) {
+    const feed = yield* spawner.spawn(
       ChildProcess.make(
         process.execPath,
         ["--input-type=module", "-e", harness, "feed", mode],
@@ -101,24 +128,34 @@ const relay = Effect.gen(function* relayFixture() {
           },
           stderr: "ignore",
           stdin: Stream.fromIterable(lines).pipe(
-            Stream.map((line) => new TextEncoder().encode(`${line}\n`)),
-            Stream.concat(Stream.fromEffect(during).pipe(Stream.drain))
+            Stream.concat(during),
+            Stream.map((line) => new TextEncoder().encode(`${line}\n`))
           ),
-          stdout: "ignore",
         }
       )
     );
 
+    logs.push(yield* feed.stdout.pipe(Stream.decodeText(), Stream.mkString));
+
+    return yield* feed.exitCode;
+  }, Effect.scoped);
+
   const cache = (cell: Cell) =>
-    path.join(root, textDigest(JSON.stringify(cell)));
+    path.join(root, textDigest(`${cellKey(cell)}:${cell.scope}`));
+
+  const calls = path.join(root, "calls");
 
   return {
+    agree,
     cache,
+    calls: fs.readFileString(calls).pipe(Effect.orElseSucceed(() => "")),
     chain,
     cursor: fs
       .readFileString(path.join(root, "resume-ns"))
       .pipe(Effect.orElseSucceed(() => "")),
     cut,
+    disagree: fs.remove(path.join(target, "contract")),
+    forget: fs.writeFileString(calls, ""),
     fs,
     head: (cell: Cell) => path.join(target, "heads", textDigest(cellKey(cell))),
     held: Effect.gen(function* heldCells() {
@@ -138,6 +175,8 @@ const relay = Effect.gen(function* relayFixture() {
     install,
     inventory: (...cells: readonly Cell[]) =>
       fs.writeFileString(inventory, JSON.stringify(cells)),
+    listing: (text: string) => fs.writeFileString(inventory, text),
+    logs,
     lose: (cell: Cell) => fs.remove(ltx(cell), { recursive: true }),
     path,
     published: (cell: Cell, from: number | null, to: number) =>
@@ -164,6 +203,22 @@ const until = (check: Effect.Effect<boolean>) =>
     }
   });
 
+const wait = (effect: Effect.Effect<void>) =>
+  Stream.fromEffect(effect).pipe(Stream.drain);
+
+const Mark = Schema.Int.check(Schema.isBetween({ maximum: 99, minimum: 1 }));
+
+const every = <A, E>(
+  cases: readonly A[],
+  body: (
+    each: A
+  ) => Effect.Effect<void, E, NodeServices.NodeServices | Scope.Scope>
+) =>
+  Effect.forEach(cases, (each) => Effect.scoped(body(each)), {
+    concurrency: 3,
+    discard: true,
+  }).pipe(Effect.provide(NodeServices.layer));
+
 const reasons = {
   behind: "Rebuilt image is behind its event",
   copy: "Source copy failed",
@@ -175,226 +230,282 @@ const reasons = {
 
 it.live.prop(
   "a faulty cell is held while the others keep publishing, and it returns only once its whole chain reaches the newest event it missed",
-  {
-    fault: Schema.Literals([
-      "behind",
-      "copy",
-      "decode",
-      "table",
-      "unmapped",
-      "unseeded",
-    ]),
-    first: Schema.Boolean,
-    running: Schema.Boolean,
-  },
-  ({ fault, first, running }) =>
-    Effect.gen(function* poison() {
-      const feed = yield* relay;
-      const absent = fault === "unmapped" || fault === "unseeded";
-      yield* feed.chain(good, { mark: 1 });
-      yield* feed.chain(bad, { mark: 1 });
-      yield* feed.inventory(...(absent ? [good] : [good, bad]));
-      expect(yield* feed.run("seed")).toBe(0);
+  { first: Schema.Boolean, running: Schema.Boolean },
+  ({ first, running }) =>
+    every(
+      ["behind", "copy", "decode", "table", "unmapped", "unseeded"] as const,
+      Effect.fnUntraced(function* poison(fault) {
+        const feed = yield* relay;
+        const absent = fault === "unmapped" || fault === "unseeded";
+        yield* feed.chain(good, { mark: 1 });
+        yield* feed.chain(bad, { mark: 1 });
+        yield* feed.inventory(...(absent ? [good] : [good, bad]));
+        expect(yield* feed.run("seed")).toBe(0);
 
-      if (fault === "unseeded") {
-        yield* feed.inventory(good, bad);
-      }
-
-      const broken = fault === "decode" || fault === "table";
-
-      yield* fault === "copy"
-        ? feed.lose(bad)
-        : feed.chain(bad, broken ? { fault, mark: 3 } : { mark: 1 });
-
-      for (const n of [2, 3]) {
-        yield* feed.cut(good, n);
-
-        if (broken) {
-          yield* feed.cut(bad, n, fault);
+        if (fault === "unseeded") {
+          yield* feed.inventory(good, bad);
         }
 
-        const cells = first ? [bad, good] : [good, bad];
+        const broken = fault === "decode" || fault === "table";
 
-        expect(
-          yield* feed.run(
-            "tail",
-            cells.map((cell, index) => event(cell, n, n * 1000 + index * 100))
-          )
-        ).toBe(1);
-        expect(yield* feed.cursor).toBe(
-          String(1_800_000_000_000_000_100n + BigInt(n * 1000))
-        );
-        expect(yield* feed.published(good, n - 1, n)).toBe(true);
+        yield* fault === "copy"
+          ? feed.lose(bad)
+          : feed.chain(bad, broken ? { fault, mark: 3 } : { mark: 1 });
 
-        const [hold, ...rest] = yield* feed.held;
+        for (const n of [2, 3]) {
+          yield* feed.cut(good, n);
 
-        expect(rest).toEqual([]);
-        expect(hold).toEqual({
-          reason:
-            fault === "unseeded" && n === 3 ? reasons.behind : reasons[fault],
-          scope: bad.scope,
-          watermark: mark(n),
-        });
-        expect(
-          yield* feed.fs.exists(feed.path.join(feed.cache(bad), "outbox"))
-        ).toBe(false);
-      }
+          if (broken) {
+            yield* feed.cut(bad, n, fault);
+          }
 
-      yield* feed.inventory(good, bad);
-      yield* feed.chain(bad, { mark: 2 });
-      expect(yield* feed.run("tail")).toBe(1);
-      expect(yield* feed.held).toMatchObject([
-        { reason: reasons.behind, watermark: mark(3) },
-      ]);
+          const cells = first ? [bad, good] : [good, bad];
 
-      if (running) {
-        yield* feed.cut(good, 4);
-        const before = yield* feed.cursor;
+          expect(
+            yield* feed.run(
+              "tail",
+              cells.map((cell, index) => event(cell, n, n * 1000 + index * 100))
+            )
+          ).toBe(1);
+          expect(yield* feed.cursor).toBe(
+            String(1_800_000_000_000_000_100n + BigInt(n * 1000))
+          );
+          expect(yield* feed.published(good, n - 1, n)).toBe(true);
 
-        expect(
-          yield* feed.run(
-            "tail",
-            [event(good, 4, 4000)],
-            { RETRY: "100 millis" },
-            Effect.gen(function* heal() {
-              yield* until(
-                feed.cursor.pipe(Effect.map((cursor) => cursor !== before))
-              );
-              yield* feed.chain(bad, { mark: 3 });
-              yield* until(
-                feed.held.pipe(Effect.map((held) => held.length === 0))
-              );
-            }).pipe(Effect.orDie)
-          )
-        ).toBe(0);
-        expect(yield* feed.published(good, 3, 4)).toBe(true);
-      } else {
-        yield* feed.chain(bad, { mark: 3 });
-        expect(yield* feed.run("tail")).toBe(0);
-      }
+          const [hold, ...rest] = yield* feed.held;
 
-      expect(yield* feed.held).toEqual([]);
-      expect(yield* feed.published(bad, absent ? null : 1, 3)).toBe(true);
-      expect(yield* feed.fs.readFileString(feed.head(bad))).toBe(mark(3));
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  { arbitrary: { runs: 8 }, timeout: 240_000 }
+          expect(rest).toEqual([]);
+          expect(hold).toEqual({
+            reason:
+              fault === "unseeded" && n === 3 ? reasons.behind : reasons[fault],
+            scope: bad.scope,
+            watermark: mark(n),
+          });
+          expect(
+            yield* feed.fs.exists(feed.path.join(feed.cache(bad), "outbox"))
+          ).toBe(false);
+        }
+
+        yield* feed.inventory(good, bad);
+        yield* feed.chain(bad, { mark: 2 });
+        expect(yield* feed.run("tail")).toBe(1);
+        expect(yield* feed.held).toMatchObject([
+          { reason: reasons.behind, watermark: mark(3) },
+        ]);
+
+        if (running) {
+          yield* feed.cut(good, 4);
+          const before = yield* feed.cursor;
+
+          expect(
+            yield* feed.run(
+              "tail",
+              [event(good, 4, 4000)],
+              { RETRY: "100 millis" },
+              wait(
+                Effect.gen(function* heal() {
+                  yield* until(
+                    feed.cursor.pipe(Effect.map((cursor) => cursor !== before))
+                  );
+                  yield* feed.chain(bad, { mark: 3 });
+                  yield* until(
+                    feed.held.pipe(Effect.map((held) => held.length === 0))
+                  );
+                }).pipe(Effect.orDie)
+              )
+            )
+          ).toBe(0);
+          expect(yield* feed.published(good, 3, 4)).toBe(true);
+        } else {
+          yield* feed.chain(bad, { mark: 3 });
+          expect(yield* feed.run("tail")).toBe(0);
+        }
+
+        expect(yield* feed.held).toEqual([]);
+        expect(yield* feed.published(bad, absent ? null : 1, 3)).toBe(true);
+        expect(yield* feed.fs.readFileString(feed.head(bad))).toBe(mark(3));
+      })
+    ),
+  { arbitrary: { runs: 3 }, timeout: 240_000 }
 );
 
 it.live.prop(
   "a head, outbox or image that disagrees is held without retrying until the documented repair, and other cells keep publishing",
-  { kind: Schema.Literals(["head", "outbox", "image"]) },
-  ({ kind }) =>
-    Effect.gen(function* disagreement() {
-      const feed = yield* relay;
-      yield* feed.inventory(bad, good);
+  { first: Schema.Boolean },
+  ({ first }) =>
+    every(
+      ["head", "outbox", "image"] as const,
+      Effect.fnUntraced(function* disagreement(kind) {
+        const feed = yield* relay;
+        yield* feed.inventory(...(first ? [bad, good] : [good, bad]));
 
-      for (const cell of [good, bad]) {
-        yield* feed.chain(cell, { mark: 1 });
-        yield* feed.cut(cell, 2);
-      }
+        for (const cell of [good, bad]) {
+          yield* feed.chain(cell, { mark: 1 });
+          yield* feed.cut(cell, 2);
+        }
 
-      expect(yield* feed.run("seed")).toBe(0);
-      const staged = feed.path.join(feed.cache(bad), mark(2));
+        expect(yield* feed.run("seed")).toBe(0);
+        const staged = feed.path.join(feed.cache(bad), mark(2));
 
-      if (kind === "head") {
-        yield* feed.fs.writeFileString(feed.head(bad), mark(9));
-      } else if (kind === "image") {
-        yield* feed.fs.remove(feed.path.join(feed.cache(bad), mark(1)));
-      } else {
+        if (kind === "head") {
+          yield* feed.fs.writeFileString(feed.head(bad), mark(9));
+        } else if (kind === "image") {
+          yield* feed.fs.remove(feed.path.join(feed.cache(bad), mark(1)));
+        } else {
+          expect(
+            yield* feed.run("tail", [event(bad, 2, 1000)], {
+              INTERRUPT: "journal",
+            })
+          ).toBe(77);
+          yield* feed.fs.writeFileString(staged, "damaged");
+        }
+
+        yield* feed.chain(bad, { mark: 2 });
+        yield* feed.forget;
+
         expect(
-          yield* feed.run("tail", [event(bad, 2, 1000)], {
-            INTERRUPT: "journal",
-          })
-        ).toBe(77);
-        yield* feed.fs.writeFileString(staged, "damaged");
-      }
+          yield* feed.run(
+            "tail",
+            [event(good, 2, 2000)],
+            { RETRY: "20 millis" },
+            wait(
+              until(
+                feed
+                  .published(good, 1, 2)
+                  .pipe(Effect.orElseSucceed(() => false))
+              ).pipe(Effect.andThen(Effect.sleep("1 second")))
+            )
+          )
+        ).toBe(1);
+        expect(yield* feed.calls).toBe("cut 2\n");
+        expect(yield* feed.held).toMatchObject([
+          {
+            reason:
+              kind === "outbox"
+                ? "Invalid cell export"
+                : "Unreconciled published head",
+            scope: bad.scope,
+          },
+        ]);
 
-      yield* feed.chain(bad, { mark: 2 });
-      const calls = feed.path.join(feed.root, "calls");
-      yield* feed.fs.writeFileString(calls, "");
+        if (kind === "head") {
+          yield* feed.fs.writeFileString(feed.head(bad), mark(1));
+        } else if (kind === "image") {
+          yield* feed.fs.writeFileString(
+            feed.path.join(feed.cache(bad), mark(1)),
+            ""
+          );
+          yield* feed.inventory(bad);
+          expect(
+            yield* feed.run("reseed", [], { REPLICA_DISCARD_APPROVED: "true" })
+          ).toBe(0);
+          yield* feed.inventory(good, bad);
+        } else {
+          yield* feed.fs.remove(feed.path.join(feed.cache(bad), "outbox"));
+          yield* feed.fs.remove(staged);
+        }
 
-      expect(
-        yield* feed.run(
-          "tail",
-          [event(good, 2, 2000)],
-          { RETRY: "20 millis" },
-          until(
-            feed.published(good, 1, 2).pipe(Effect.orElseSucceed(() => false))
-          ).pipe(Effect.andThen(Effect.sleep("1 second")))
-        )
-      ).toBe(1);
-      expect(yield* feed.fs.readFileString(calls)).toBe("cut 2\n");
-      expect(yield* feed.held).toMatchObject([
-        {
-          reason:
-            kind === "outbox"
-              ? "Invalid cell export"
-              : "Unreconciled published head",
-          scope: bad.scope,
-        },
-      ]);
-
-      if (kind === "head") {
-        yield* feed.fs.writeFileString(feed.head(bad), mark(1));
-      } else if (kind === "image") {
-        yield* feed.fs.writeFileString(
-          feed.path.join(feed.cache(bad), mark(1)),
-          ""
+        expect(yield* feed.run("tail")).toBe(0);
+        expect(yield* feed.held).toEqual([]);
+        expect(yield* feed.published(bad, kind === "image" ? null : 1, 2)).toBe(
+          true
         );
-        yield* feed.inventory(bad);
-        expect(
-          yield* feed.run("reseed", [], { REPLICA_DISCARD_APPROVED: "true" })
-        ).toBe(0);
-        yield* feed.inventory(good, bad);
-      } else {
-        yield* feed.fs.remove(feed.path.join(feed.cache(bad), "outbox"));
-        yield* feed.fs.remove(staged);
-      }
-
-      expect(yield* feed.run("tail")).toBe(0);
-      expect(yield* feed.held).toEqual([]);
-      expect(yield* feed.published(bad, kind === "image" ? null : 1, 2)).toBe(
-        true
-      );
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  { arbitrary: { runs: 6 }, timeout: 120_000 }
+      })
+    ),
+  { arbitrary: { runs: 2 }, timeout: 240_000 }
 );
 
+const faults = new Map<string, Record<string, string | undefined>>([
+  ["environment", { REPLICA_SCRATCH: undefined }],
+  ["source", { FAIL_SOURCE: "1" }],
+  ["target", { FAIL_TARGET: "1" }],
+]);
+
+const refusals = {
+  absent: "Standby contract unavailable",
+  decoder: "NotFound in ChildProcess.spawn",
+  differs: "Standby contract differs from this relay",
+  disk: "in FileSystem.open",
+  environment: "Missing or invalid environment",
+  event: "Invalid metadata event",
+  inventory: "Invalid configuration file",
+  source: "Source store unavailable",
+  target: "Object transfer failed",
+};
+
 it.live.prop(
-  "a fault every cell shares stops the relay with the cursor unmoved and nothing held",
-  { kind: Schema.Literals(["target", "decoder", "event"]) },
-  ({ kind }) =>
-    Effect.gen(function* shared() {
-      const feed = yield* relay;
-      yield* feed.inventory(good, bad);
+  "a fault every cell shares stops the relay with a logged reason, the cursor unmoved and nothing held",
+  { first: Schema.Boolean },
+  ({ first }) =>
+    every(
+      [
+        "absent",
+        "decoder",
+        "differs",
+        "disk",
+        "environment",
+        "event",
+        "inventory",
+        "source",
+        "target",
+      ] as const,
+      Effect.fnUntraced(function* shared(kind) {
+        const feed = yield* relay;
+        yield* feed.inventory(good, bad);
 
-      for (const cell of [good, bad]) {
-        yield* feed.chain(cell, { mark: 1 });
-        yield* feed.cut(cell, 2);
-      }
+        for (const cell of [good, bad]) {
+          yield* feed.chain(cell, { mark: 1 });
+          yield* feed.cut(cell, 2);
+        }
 
-      expect(yield* feed.run("seed")).toBe(0);
-      const lines = [event(bad, 2, 1000), event(good, 2, 2000)];
+        expect(yield* feed.run("seed")).toBe(0);
+        const [one, two] = first ? [bad, good] : [good, bad];
+        const lines = [event(one, 2, 1000), event(two, 2, 2000)];
 
-      if (kind === "decoder") {
-        yield* feed.uninstall("replica-restore");
-      }
+        const probe = feed.path.join(feed.root, "probe");
 
-      expect(
-        yield* feed.run(
-          "tail",
-          kind === "event" ? [...lines, "tail filer: closed"] : lines,
-          kind === "target" ? { FAIL_TARGET: "1" } : {}
-        )
-      ).toBe(1);
-      expect(yield* feed.cursor).toBe("");
-      expect(yield* feed.held).toEqual([]);
-      yield* feed.install("replica-restore");
-      expect(yield* feed.run("tail", lines)).toBe(0);
-      expect(yield* feed.published(good, 1, 2)).toBe(true);
-      expect(yield* feed.published(bad, 1, 2)).toBe(true);
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  { arbitrary: { runs: 6 }, timeout: 120_000 }
+        if (kind === "decoder") {
+          yield* feed.uninstall("replica-restore");
+        } else if (kind === "absent") {
+          yield* feed.disagree;
+        } else if (kind === "differs") {
+          yield* feed.agree(contract.replace("rowid", "order"));
+        } else if (kind === "inventory") {
+          yield* feed.listing("[]");
+        } else if (kind === "disk") {
+          yield* feed.fs.makeDirectory(probe);
+          yield* feed.lose(bad);
+        }
+
+        expect(
+          yield* feed.run(
+            "tail",
+            kind === "event" ? [...lines, "tail filer: closed"] : lines,
+            faults.get(kind) ?? {}
+          )
+        ).toBe(1);
+        const log = feed.logs.at(-1);
+        expect(log).toContain("REPLICA_FEED_REFUSED");
+        expect(log).toContain(refusals[kind]);
+        expect(log).not.toContain(feed.root);
+        expect(yield* feed.cursor).toBe("");
+        expect(yield* feed.held).toEqual([]);
+
+        if (kind === "disk") {
+          yield* feed.fs.remove(probe, { recursive: true });
+          yield* feed.chain(bad, { mark: 1 });
+          yield* feed.cut(bad, 2);
+        }
+
+        yield* feed.install("replica-restore");
+        yield* feed.agree();
+        yield* feed.inventory(good, bad);
+        expect(yield* feed.run("tail", lines)).toBe(0);
+        expect(yield* feed.published(good, 1, 2)).toBe(true);
+        expect(yield* feed.published(bad, 1, 2)).toBe(true);
+      })
+    ),
+  { arbitrary: { runs: 2 }, timeout: 240_000 }
 );
 
 it.live.prop(
@@ -417,10 +528,271 @@ it.live.prop(
           event(good, 3, 3000, 2),
         ])
       ).toBe(0);
-      expect(
-        yield* feed.fs.readFileString(feed.path.join(feed.root, "calls"))
-      ).toBe("whole 1\ncut 2\nwhole 3\n");
+      expect(yield* feed.calls).toBe("whole 1\ncut 2\nwhole 3\n");
       expect(yield* feed.fs.readFileString(feed.head(good))).toBe(mark(3, 2));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 2 }, timeout: 60_000 }
+);
+
+it.live.prop(
+  "a seed publishes nothing until the standby advertises this relay's own contract",
+  { held: Mark },
+  ({ held }) =>
+    every(
+      ["absent", "differs"] as const,
+      Effect.fnUntraced(function* unpaired(kind) {
+        const feed = yield* relay;
+        yield* feed.inventory(good);
+        yield* feed.chain(good, { mark: held });
+
+        yield* kind === "absent"
+          ? feed.disagree
+          : feed.agree(contract.replace("rowid", "order"));
+
+        expect(yield* feed.run("seed")).toBe(1);
+        expect(feed.logs.at(-1)).toContain(refusals[kind]);
+        expect(yield* feed.published(good, null, held)).toBe(false);
+        yield* feed.agree();
+        expect(yield* feed.run("seed")).toBe(0);
+        expect(yield* feed.published(good, null, held)).toBe(true);
+      })
+    ),
+  { arbitrary: { runs: 2 }, timeout: 240_000 }
+);
+
+it.live.prop(
+  "a standby contract that changes while the relay runs stops it before the next window or retry",
+  { first: Schema.Boolean },
+  ({ first }) =>
+    every(
+      [false, true],
+      Effect.fnUntraced(function* changed(retry) {
+        const feed = yield* relay;
+        yield* feed.inventory(...(first ? [bad, good] : [good, bad]));
+
+        for (const cell of [good, bad]) {
+          yield* feed.chain(cell, { mark: 1 });
+          yield* feed.cut(good, 2);
+          yield* feed.cut(good, 3);
+        }
+
+        expect(yield* feed.run("seed")).toBe(0);
+
+        if (retry) {
+          expect(yield* feed.run("tail", [event(bad, 2, 1000)])).toBe(1);
+        }
+
+        const turned = until(
+          feed.cursor.pipe(Effect.map((cursor) => cursor === instant(2000)))
+        ).pipe(
+          Effect.andThen(feed.agree("older").pipe(Effect.orDie)),
+          Effect.as(retry ? [] : [event(good, 3, 3000)])
+        );
+
+        expect(
+          yield* feed.run(
+            "tail",
+            [event(good, 2, 2000)],
+            retry ? { RETRY: "100 millis" } : {},
+            Stream.fromIterableEffect(turned).pipe(Stream.concat(Stream.never))
+          )
+        ).toBe(1);
+        expect(feed.logs.at(-1)).toContain(refusals.differs);
+        expect(yield* feed.cursor).toBe(instant(2000));
+        expect(yield* feed.published(good, 1, 2)).toBe(true);
+        expect(yield* feed.published(good, 2, 3)).toBe(false);
+      })
+    ),
+  { arbitrary: { runs: 2 }, timeout: 240_000 }
+);
+
+it.live.prop(
+  "an object the relay cannot place holds only its own cell, and the cell returns from its whole chain",
+  { first: Schema.Boolean },
+  ({ first }) =>
+    every(
+      ["epoch", "filename", "huge", "order", "scope"] as const,
+      Effect.fnUntraced(function* oddity(kind) {
+        const feed = yield* relay;
+        yield* feed.inventory(...(first ? [bad, good] : [good, bad]));
+
+        for (const cell of [good, bad]) {
+          yield* feed.chain(cell, { mark: 1 });
+          yield* feed.cut(cell, 2);
+        }
+
+        expect(yield* feed.run("seed")).toBe(0);
+        const scope = kind === "scope" ? "Odd Class:é/facets/a" : bad.scope;
+
+        const odd = {
+          epoch: written(scope, object(2), 1000, { level: "e01" }),
+          filename: written(scope, "scratch.tmp", 1000),
+          huge: written(scope, object(2), 1000, { level: `e${2n ** 64n}` }),
+          order: written(
+            scope,
+            `${"2".padStart(16, "0")}-${"1".padStart(16, "0")}.ltx`,
+            1000
+          ),
+          scope: written(scope, object(2), 1000),
+        }[kind];
+
+        expect(yield* feed.run("tail", [odd, event(good, 2, 2000)])).toBe(1);
+        expect(yield* feed.cursor).toBe(instant(2000));
+        expect(yield* feed.published(good, 1, 2)).toBe(true);
+        expect(yield* feed.held).toEqual([
+          {
+            reason:
+              kind === "scope"
+                ? reasons.unmapped
+                : "Unrecognised source object",
+            scope,
+            watermark: kind === "scope" ? mark(2) : null,
+          },
+        ]);
+
+        if (kind !== "scope") {
+          yield* feed.chain(bad, { mark: 2 });
+          expect(yield* feed.run("tail")).toBe(0);
+          expect(yield* feed.held).toEqual([]);
+          expect(yield* feed.published(bad, 1, 2)).toBe(true);
+        }
+      })
+    ),
+  { arbitrary: { runs: 2 }, timeout: 240_000 }
+);
+
+it.live.prop(
+  "a rewritten transaction at or below the published head is read again, and a changed one holds the cell until its source moves on",
+  { at: Schema.Literals([1, 2]) },
+  ({ at }) =>
+    every(
+      [
+        { changed: false, rewrite: false },
+        { changed: false, rewrite: true },
+        { changed: true, rewrite: false },
+        { changed: true, rewrite: true },
+      ],
+      Effect.fnUntraced(function* rewritten({ changed, rewrite }) {
+        const feed = yield* relay;
+        yield* feed.inventory(good);
+        yield* feed.chain(good, { mark: 1 });
+        yield* feed.cut(good, 2);
+        expect(yield* feed.run("seed")).toBe(0);
+        expect(yield* feed.run("tail", [event(good, 2, 1000)])).toBe(0);
+        yield* feed.chain(good, {
+          mark: 2,
+          value: changed ? "rewritten" : "",
+        });
+        yield* feed.forget;
+        const found = rewrite && changed;
+
+        expect(
+          yield* feed.run("tail", [
+            written(good.scope, object(at), 2000, { rewrite }),
+          ])
+        ).toBe(found ? 1 : 0);
+        expect(yield* feed.calls).toBe(rewrite ? "whole 2\n" : "");
+        expect(yield* feed.held).toMatchObject(
+          found ? [{ reason: "Source rewrote its published head" }] : []
+        );
+        expect(yield* feed.fs.readFileString(feed.head(good))).toBe(mark(2));
+        yield* feed.chain(good, { mark: 3 });
+        yield* feed.cut(good, 3);
+        expect(yield* feed.run("tail", [event(good, 3, 3000)])).toBe(0);
+        expect(yield* feed.held).toEqual([]);
+        expect(yield* feed.published(good, 2, 3)).toBe(true);
+      })
+    ),
+  { arbitrary: { runs: 3 }, timeout: 240_000 }
+);
+
+it.live.prop(
+  "a held cell's rebuild never delays another cell, and what arrives for it meanwhile is published or keeps it held",
+  { first: Schema.Boolean },
+  ({ first }) =>
+    every(
+      ["cut", "none", "odd", "seed"] as const,
+      Effect.fnUntraced(function* overlap(arrival) {
+        const feed = yield* relay;
+        yield* feed.inventory(...(arrival === "seed" ? [bad] : [good, bad]));
+        yield* feed.chain(good, { mark: 1 });
+        yield* feed.chain(bad, { mark: 1 });
+        yield* feed.cut(good, 2);
+        yield* feed.cut(bad, 3);
+        expect(yield* feed.run("seed")).toBe(0);
+        yield* feed.inventory(...(first ? [bad, good] : [good, bad]));
+        expect(yield* feed.run("tail", [event(bad, 2, 1000)])).toBe(1);
+        yield* feed.chain(bad, { gate: true, mark: 2 });
+        yield* feed.forget;
+        const seeding = arrival === "seed";
+
+        const lines = [
+          event(good, 2, 2000),
+          ...(arrival === "cut" ? [event(bad, 3, 3000)] : []),
+          ...(arrival === "odd" ? [written(bad.scope, "junk", 3000)] : []),
+        ];
+
+        const started = until(
+          feed.calls.pipe(Effect.map((calls) => calls.includes("whole 2")))
+        );
+
+        const ahead = seeding
+          ? feed.published(good, null, 1)
+          : feed.cursor.pipe(
+              Effect.map(
+                (cursor) =>
+                  cursor ===
+                  instant(arrival === "cut" || arrival === "odd" ? 3000 : 2000)
+              )
+            );
+
+        let passed = false;
+
+        const open = until(
+          started.pipe(Effect.andThen(ahead), Effect.orDie)
+        ).pipe(
+          Effect.andThen(ahead),
+          Effect.tap((seen) =>
+            Effect.sync(() => {
+              passed = seen;
+            })
+          ),
+          Effect.andThen(
+            feed.fs.writeFileString(feed.path.join(feed.root, "gate"), "")
+          ),
+          Effect.orDie
+        );
+
+        const [code] = yield* Effect.all(
+          [
+            seeding
+              ? feed.run("seed")
+              : feed.run(
+                  "tail",
+                  [],
+                  { RETRY: "1 hour" },
+                  Stream.fromIterableEffect(
+                    started.pipe(Effect.as(lines))
+                  ).pipe(Stream.concat(wait(open)))
+                ),
+            seeding ? open : Effect.void,
+          ],
+          { concurrency: "unbounded" }
+        );
+
+        expect(passed).toBe(true);
+        expect(code).toBe(arrival === "odd" ? 1 : 0);
+        expect(yield* feed.published(bad, 1, 2)).toBe(true);
+        expect(yield* feed.held).toMatchObject(
+          arrival === "odd" ? [{ reason: "Unrecognised source object" }] : []
+        );
+        expect(yield* feed.fs.readFileString(feed.head(bad))).toBe(
+          mark(arrival === "cut" ? 3 : 2)
+        );
+        expect(
+          yield* feed.published(good, seeding ? null : 1, seeding ? 1 : 2)
+        ).toBe(true);
+      })
+    ),
+  { arbitrary: { runs: 2 }, timeout: 240_000 }
 );

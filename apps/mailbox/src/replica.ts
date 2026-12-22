@@ -53,6 +53,8 @@ export const tables = {
   ],
 };
 
+export const contract = JSON.stringify({ rows: "rowid", tables });
+
 export const Cell = Schema.Struct({
   binding: Schema.Literals([
     "MAILBOX",

@@ -84,7 +84,7 @@ export const exportCell = (
           throw fault("Unrepresented sequence high water");
         }
 
-        const columns = info.map((row) => row.name);
+        const columns = ["rowid", ...info.map((row) => row.name)];
 
         const order = columns.map((_, index) => index + 1).join(",");
 
@@ -92,8 +92,8 @@ export const exportCell = (
           db
             .prepare(
               base === undefined
-                ? `SELECT * FROM ${name} ORDER BY rowid`
-                : `SELECT * FROM ${source}.${name} EXCEPT SELECT * FROM ${other}.${name} ORDER BY ${order}`
+                ? `SELECT rowid AS rowid,* FROM ${name} ORDER BY 1`
+                : `SELECT rowid AS rowid,* FROM ${source}.${name} EXCEPT SELECT rowid AS rowid,* FROM ${other}.${name} ORDER BY ${order}`
             )
             .all()
             .map((row) => columns.map((column) => row[String(column)]));
@@ -131,6 +131,9 @@ export const exportCell = (
         name: cell.name,
         watermark,
       },
+      same: Object.values(data).every(
+        ({ removed, rows }) => removed.length === 0 && rows.length === 0
+      ),
     };
   } finally {
     db.close();

@@ -5,7 +5,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { pendingKey } from "../../apps/mailbox/src/replica.ts";
 import { Inventory } from "./feed.ts";
-import { harness, mark, object, standin } from "./standin.ts";
+import { contract, harness, mark, object, standin } from "./standin.ts";
 
 const stamp = (n: number, suffix: number) =>
   String(1_800_000_000_000_000_000n + BigInt(n + suffix));
@@ -82,6 +82,7 @@ it.live.prop(
         );
 
         yield* fs.makeDirectory(target, { recursive: true });
+        yield* fs.writeFileString(path.join(target, "contract"), contract);
         yield* fs.makeDirectory(source, { recursive: true });
 
         for (const n of [2, 3]) {

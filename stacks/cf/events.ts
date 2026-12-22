@@ -1,5 +1,7 @@
 import { Schema } from "effect";
 
+import { later } from "./holds.ts";
+
 const Event = Schema.Struct({
   directory: Schema.String,
   eventNotification: Schema.Struct({
@@ -12,12 +14,15 @@ const Event = Schema.Struct({
       )
     ),
     newParentPath: Schema.optional(Schema.String),
+    oldEntry: Schema.optional(Schema.Unknown),
   }),
   tsNs: Schema.String.check(Schema.isPattern(/^\d{16,20}$/u)),
 });
 
 const pathPattern =
-  /^\/buckets\/faux-cells\/cells\/(?<scope>[a-zA-Z0-9:_-]+)\/ltx\/e(?<epoch>\d+)\/0000$/u;
+  /^\/buckets\/faux-cells\/cells\/(?<scope>.+)\/ltx\/(?<level>[^/]+)\/0000$/su;
+
+const epochName = /^e(?<epoch>0|[1-9]\d{0,19})$/u;
 
 const filename = /^(?<lo>[0-9a-f]{16})-(?<hi>[0-9a-f]{16})\.ltx$/u;
 
@@ -47,14 +52,14 @@ export const eventCut = (line: string) => {
     Schema.fromJsonString(Event)
   )(line.replace(time, '$1"$2"'));
 
-  const { newEntry, newParentPath = "" } = eventNotification;
+  const { newEntry, newParentPath = "", oldEntry } = eventNotification;
 
-  const [, scope, epoch] =
+  const [, scope, level] =
     pathPattern.exec(newParentPath === "" ? directory : newParentPath) ?? [];
 
   if (
     scope === undefined ||
-    epoch === undefined ||
+    level === undefined ||
     newEntry === undefined ||
     newEntry === null ||
     newEntry.isDirectory === true
@@ -64,8 +69,16 @@ export const eventCut = (line: string) => {
 
   const [, lo, hi] = filename.exec(newEntry.name) ?? [];
 
-  if (lo === undefined || hi === undefined || hi < lo) {
-    throw new Error("Unrecognised level zero object");
+  const [, epoch] = epochName.exec(level) ?? [];
+
+  if (
+    epoch === undefined ||
+    BigInt(epoch) >= 2n ** 64n ||
+    lo === undefined ||
+    hi === undefined ||
+    hi < lo
+  ) {
+    return { odd: scope, tsNs };
   }
 
   return {
@@ -74,6 +87,7 @@ export const eventCut = (line: string) => {
       hi,
       lo,
       name: newEntry.name,
+      rewrite: oldEntry !== undefined && oldEntry !== null,
       scope,
       watermark: `${BigInt(epoch).toString(16).padStart(16, "0")}:${hi}`,
     },
@@ -86,7 +100,7 @@ export type Cut = NonNullable<ReturnType<typeof eventCut>["cut"]>;
 export const windowCuts = (lines: readonly string[]) => {
   const groups = new Map<
     string,
-    { sampled: number; cuts: Cut[]; watermark: string }
+    { cuts: Cut[]; odd: boolean; sampled: number; watermark: string | null }
   >();
 
   let tsNs = "";
@@ -95,25 +109,27 @@ export const windowCuts = (lines: readonly string[]) => {
     const event = eventCut(line);
     ({ tsNs } = event);
 
-    if (event.cut === undefined) {
+    const scope = event.cut?.scope ?? event.odd;
+
+    if (scope === undefined) {
       continue;
     }
 
-    const { cut } = event;
-
-    const group = groups.get(cut.scope) ?? {
+    const group = groups.get(scope) ?? {
       cuts: [],
+      odd: false,
       sampled: Number(BigInt(tsNs) / 1_000_000n),
-      watermark: cut.watermark,
+      watermark: null,
     };
 
-    group.cuts.push(cut);
-
-    if (cut.watermark > group.watermark) {
-      group.watermark = cut.watermark;
+    if (event.cut === undefined) {
+      group.odd = true;
+    } else {
+      group.cuts.push(event.cut);
+      group.watermark = later(group.watermark, event.cut.watermark);
     }
 
-    groups.set(cut.scope, group);
+    groups.set(scope, group);
   }
 
   if (tsNs === "") {

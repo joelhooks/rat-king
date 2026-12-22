@@ -10,9 +10,9 @@ export class AuthTokens extends BaseAuthTokens {
   rows() {
     return Array.from(
       this.ctx.storage.sql.exec(
-        "SELECT issuer,jti,exp FROM tokens ORDER BY jti"
+        "SELECT rowid AS place,issuer,jti,exp FROM tokens ORDER BY rowid"
       ),
-      ({ exp, issuer, jti }) => [issuer, jti, exp]
+      ({ exp, issuer, jti, place }) => [place, issuer, jti, exp]
     );
   }
 }

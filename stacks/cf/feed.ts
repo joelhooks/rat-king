@@ -3,21 +3,26 @@ import { refuse, textDigest } from "@rat-king/alchemy-nest/plan-tools";
 import {
   Cell,
   cellKey,
+  contract,
   fauxCell,
   pendingKey,
   Snapshot,
 } from "@rat-king/mailbox/replica";
 import {
+  Cause,
   Clock,
   Config,
   Effect,
   FileSystem,
   Path,
   Schema,
+  Semaphore,
   Stdio,
   Stream,
 } from "effect";
 import type { Duration } from "effect";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import { isPlatformError } from "effect/PlatformError";
 import type { PlatformError } from "effect/PlatformError";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
@@ -36,6 +41,11 @@ export const Inventory = Schema.NonEmptyArray(
 );
 
 type Entry = (typeof Inventory.Type)[number];
+
+interface Image {
+  readonly file: string;
+  readonly watermark: string;
+}
 
 const headFile = (cell: Entry) => textDigest(cellKey(cell));
 
@@ -173,7 +183,7 @@ export const runFeed = (
     );
 
     const location = (cell: Entry) =>
-      path.join(root, textDigest(JSON.stringify(cell)));
+      path.join(root, textDigest(`${cellKey(cell)}:${cell.scope}`));
 
     const publish = Effect.fn("Replica.publish")(function* publish(
       cell: Entry,
@@ -279,6 +289,20 @@ export const runFeed = (
       });
     });
 
+    const paired = Effect.fn("Replica.paired")(function* paired() {
+      const file = yield* fs.makeTempFileScoped({ directory: root });
+      yield* command(["copyto", `${target}/contract`, file], () =>
+        refuse("Standby contract unavailable")
+      );
+
+      if ((yield* fs.readFileString(file)) !== contract) {
+        return yield* refuse("Standby contract differs from this relay");
+      }
+
+      return yield* Effect.void;
+    }, Effect.scoped);
+
+    yield* paired();
     const heads = yield* fs.makeTempDirectoryScoped({ directory: root });
     yield* store(["copy", target, heads, "--include", "/heads/*"]);
 
@@ -329,27 +353,51 @@ export const runFeed = (
       );
     }
 
-    const image = Effect.fn("Replica.image")(function* image(source: string) {
-      const dir = yield* fs.makeTempDirectoryScoped({ directory: root });
-      const ltx = path.join(dir, "ltx");
-      const file = path.join(dir, "seed.sqlite");
-      yield* fetch(["copy", source, ltx]);
-      const watermark = yield* decode([ltx, file]);
-      let bytes = 0;
+    const bench = yield* Semaphore.make(1);
 
-      for (const entry of yield* fs.readDirectory(ltx, { recursive: true })) {
-        if (entry.endsWith(".ltx")) {
-          bytes += Number((yield* fs.stat(path.join(ltx, entry))).size);
+    const sound = Effect.fn("Replica.sound")(
+      function* sound() {
+        yield* command(["lsf", "source:faux-cells", "--max-depth", "1"], () =>
+          refuse("Source store unavailable")
+        );
+        const file = path.join(root, "probe");
+        const handle = yield* fs.open(file, { flag: "w", mode: 0o600 });
+        yield* handle.writeAll(
+          yield* SecureRandom.SecureRandom.use((random) =>
+            random.randomBytes(1_048_576)
+          ).pipe(Effect.provide(SecureRandom.layerWebCrypto))
+        );
+        yield* handle.sync;
+        yield* fs.remove(file);
+      },
+      Effect.scoped,
+      (check) => bench.withPermit(check)
+    );
+
+    const image = Effect.fn("Replica.image")(
+      function* image(source: string) {
+        const dir = yield* fs.makeTempDirectoryScoped({ directory: root });
+        const ltx = path.join(dir, "ltx");
+        const file = path.join(dir, "seed.sqlite");
+        yield* fetch(["copy", source, ltx]);
+        const watermark = yield* decode([ltx, file]);
+        let bytes = 0;
+
+        for (const entry of yield* fs.readDirectory(ltx, { recursive: true })) {
+          if (entry.endsWith(".ltx")) {
+            bytes += Number((yield* fs.stat(path.join(ltx, entry))).size);
+          }
         }
-      }
 
-      return { bytes, file, watermark };
-    });
+        return { bytes, file, watermark };
+      },
+      Effect.tapErrorTag("CellFault", sound)
+    );
 
     const extend = Effect.fn("Replica.extend")(function* extend(
       source: string,
       cut: Cut,
-      base: { readonly file: string; readonly watermark: string }
+      base: Image
     ) {
       const dir = yield* fs.makeTempDirectoryScoped({ directory: root });
       const ltx = path.join(dir, cut.name);
@@ -369,6 +417,75 @@ export const runFeed = (
       }
 
       return { bytes: Number((yield* fs.stat(ltx)).size), file, watermark };
+    });
+
+    const follow = Effect.fn("Replica.follow")(function* follow(
+      cell: Entry,
+      base: Image | undefined,
+      reach: string | null,
+      cuts?: readonly Cut[]
+    ) {
+      const source = `source:faux-cells/cells/${cell.scope}/ltx`;
+      const spent = { ltxBytes: 0, transactions: 0 };
+      let latest = base;
+      let rewritten = false;
+
+      const whole = Effect.fn("Replica.whole")(function* whole(
+        least: string | null
+      ) {
+        const next = yield* image(source);
+
+        if (least !== null && next.watermark < least) {
+          return yield* fault("Rebuilt image is behind its event");
+        }
+
+        return next;
+      });
+
+      const advance = Effect.fn("Replica.replaceImage")(function* advance(
+        next: Image & { readonly bytes: number }
+      ) {
+        if (latest !== undefined && latest !== base) {
+          yield* fs.remove(latest.file);
+        }
+
+        latest = next;
+        spent.ltxBytes += next.bytes;
+      });
+
+      for (const cut of cuts ?? []) {
+        if (latest === undefined) {
+          return yield* fault("Missing seed");
+        }
+
+        if (cut.watermark <= latest.watermark) {
+          rewritten ||= cut.rewrite;
+          continue;
+        }
+
+        const rebuild = (event: string) =>
+          Effect.log(event, {
+            binding: cell.binding,
+            watermark: cut.watermark,
+          }).pipe(Effect.andThen(whole(cut.watermark)));
+
+        yield* advance(
+          yield* epochOf(cut.watermark) === epochOf(latest.watermark)
+            ? extend(source, cut, latest).pipe(
+                Effect.catchTag("CellFault", () => rebuild("REPLICA_REBUILD"))
+              )
+            : rebuild("REPLICA_EPOCH")
+        );
+        spent.transactions += 1;
+      }
+
+      if (cuts === undefined || rewritten) {
+        yield* advance(
+          yield* whole(cuts === undefined ? reach : (latest?.watermark ?? null))
+        );
+      }
+
+      return { latest, spent };
     });
 
     const relay = (
@@ -391,67 +508,12 @@ export const runFeed = (
             return yield* refuse("Reseed requires a published baseline");
           }
 
-          const source = `source:faux-cells/cells/${cell.scope}/ltx`;
-
           const base =
             prior === null
               ? undefined
               : { file: path.join(cache, prior), watermark: prior };
 
-          let latest = base;
-          let transactions = 0;
-          let ltxBytes = 0;
-
-          const whole = Effect.fn("Replica.whole")(function* whole(
-            least: string | null
-          ) {
-            const next = yield* image(source);
-
-            if (least !== null && next.watermark < least) {
-              return yield* fault("Rebuilt image is behind its event");
-            }
-
-            return next;
-          });
-
-          if (cuts === undefined) {
-            const next = yield* whole(reach);
-            latest = next;
-            ltxBytes = next.bytes;
-          } else {
-            for (const cut of cuts) {
-              if (latest === undefined) {
-                return yield* fault("Missing seed");
-              }
-
-              if (cut.watermark <= latest.watermark) {
-                continue;
-              }
-
-              const rebuild = (event: string) =>
-                Effect.log(event, {
-                  binding: cell.binding,
-                  watermark: cut.watermark,
-                }).pipe(Effect.andThen(whole(cut.watermark)));
-
-              const next = yield* epochOf(cut.watermark) ===
-              epochOf(latest.watermark)
-                ? extend(source, cut, latest).pipe(
-                    Effect.catchTag("CellFault", () =>
-                      rebuild("REPLICA_REBUILD")
-                    )
-                  )
-                : rebuild("REPLICA_EPOCH");
-
-              if (latest !== base) {
-                yield* fs.remove(latest.file);
-              }
-
-              latest = next;
-              ltxBytes += next.bytes;
-              transactions += 1;
-            }
-          }
+          const { latest, spent } = yield* follow(cell, base, reach, cuts);
 
           if (latest === undefined || latest === base) {
             return yield* Effect.void;
@@ -466,16 +528,21 @@ export const runFeed = (
               );
             }
 
-            return yield* mark === prior
+            if (mark < prior) {
+              return yield* fault("Source is behind its published head");
+            }
+
+            const { same } = yield* rendered(cell, mark, file, base, fault);
+
+            return yield* same
               ? Effect.void
-              : fault("Source is behind its published head");
+              : fault("Source rewrote its published head");
           }
 
           yield* Effect.log("REPLICA_IMAGE", {
             binding: cell.binding,
             imageBytes: Number((yield* fs.stat(file)).size),
-            ltxBytes,
-            transactions,
+            ...spent,
           });
 
           const ready = yield* rendered(
@@ -504,23 +571,43 @@ export const runFeed = (
         })
       );
 
-    const retry = Effect.fn("Replica.retry")(function* retry() {
-      for (const hold of holds.due(yield* Clock.currentTimeMillis)) {
-        const { sampled, scope, watermark } = hold;
-        const cell = byScope.get(scope);
+    const turn = yield* Semaphore.make(1);
 
-        if (cell !== undefined) {
+    const retry = Effect.fn("Replica.retry")(
+      function* retry() {
+        const due = holds
+          .due(yield* Clock.currentTimeMillis)
+          .flatMap(({ sampled, scope }) => {
+            const cell = byScope.get(scope);
+
+            return cell === undefined ? [] : [{ cell, sampled }];
+          });
+
+        if (due.length > 0) {
+          yield* paired();
+        }
+
+        for (const { cell, sampled } of due) {
+          const reach = yield* holds.begin(cell.scope);
+
           yield* isolate(
             cell,
             sampled,
-            watermark,
-            relay(cell, sampled, watermark).pipe(
-              Effect.andThen(holds.clear(scope))
-            )
+            reach,
+            Effect.gen(function* rejoin() {
+              yield* relay(cell, sampled, reach);
+              let missed = yield* holds.release(cell.scope);
+
+              while (missed.length > 0) {
+                yield* relay(cell, sampled, null, missed);
+                missed = yield* holds.release(cell.scope);
+              }
+            })
           );
         }
-      }
-    });
+      },
+      (pass) => turn.withPermit(pass)
+    );
 
     if (reseed) {
       for (const cell of inventory) {
@@ -538,8 +625,6 @@ export const runFeed = (
     );
 
     if (process.argv[2] === "seed") {
-      yield* retry();
-
       for (const cell of inventory) {
         if (holds.get(cell.scope) === undefined) {
           const sampled = yield* Clock.currentTimeMillis;
@@ -547,14 +632,14 @@ export const runFeed = (
         }
       }
 
+      yield* retry();
+
       return yield* settled;
     }
 
     if (process.argv[2] !== "tail") {
       return yield* refuse("Expected seed, reseed or tail");
     }
-
-    yield* retry();
 
     const advance = Effect.fn("Replica.advance")(function* advance(
       lines: readonly string[]
@@ -564,18 +649,24 @@ export const runFeed = (
         try: () => windowCuts(lines),
       });
 
-      for (const [scope, { sampled, cuts, watermark }] of groups) {
-        const cell = byScope.get(scope);
-        const held = holds.get(scope);
+      if (groups.size > 0) {
+        yield* paired();
+      }
 
-        if (held !== undefined) {
-          yield* holds.raise(held, watermark);
-        } else if (cell === undefined) {
-          yield* holds.hold(scope, fault("Unmapped cell"), {
-            sampled,
-            watermark,
-          });
-        } else {
+      for (const [scope, { cuts, odd, sampled, watermark }] of groups) {
+        const cell = byScope.get(scope);
+
+        if (cell === undefined || odd) {
+          yield* holds.hold(
+            scope,
+            fault(
+              cell === undefined
+                ? "Unmapped cell"
+                : "Unrecognised source object"
+            ),
+            { sampled, watermark }
+          );
+        } else if (!(yield* holds.raise(scope, watermark, cuts))) {
           yield* isolate(
             cell,
             sampled,
@@ -592,32 +683,67 @@ export const runFeed = (
 
     const stdio = yield* Stdio.Stdio;
 
-    yield* stdio.stdin.pipe(
+    const consume = stdio.stdin.pipe(
       Stream.decodeText(),
       Stream.splitLines,
       Stream.mapAccum(() => "", joinEvent, {
         onHalt: (held) => (held === "" ? [] : [held]),
       }),
       Stream.groupedWithin(256, "5 seconds"),
-      Stream.map(advance),
-      Stream.merge(Stream.tick(delay).pipe(Stream.map(retry)), {
-        haltStrategy: "left",
-      }),
-      Stream.runForEach((step) => step)
+      Stream.runForEach(advance)
+    );
+
+    yield* consume.pipe(
+      Effect.andThen(retry()),
+      Effect.raceFirst(
+        retry().pipe(Effect.andThen(Effect.sleep(delay)), Effect.forever)
+      )
     );
 
     return yield* settled;
   });
 
+const Refusal = Schema.Struct({
+  _tag: Schema.Literal("HostError"),
+  reason: Schema.String,
+});
+
+const refusal = (cause: Cause.Cause<unknown>) => {
+  if (Cause.hasInterruptsOnly(cause)) {
+    return "Interrupted";
+  }
+
+  const failure = Cause.squash(cause);
+
+  if (Schema.is(Refusal)(failure)) {
+    return failure.reason;
+  }
+
+  if (isPlatformError(failure)) {
+    const { _tag, method, module } = failure.reason;
+
+    return `${_tag} in ${module}.${method}`;
+  }
+
+  if (failure instanceof Config.ConfigError) {
+    return "Missing or invalid environment";
+  }
+
+  return Schema.isSchemaError(failure)
+    ? "Invalid configuration file"
+    : "Unexpected failure";
+};
+
+export const reported = <A, E, R>(feed: Effect.Effect<A, E, R>) =>
+  feed.pipe(
+    Effect.onError((cause) =>
+      Effect.logError("REPLICA_FEED_REFUSED", { reason: refusal(cause) })
+    ),
+    Effect.catchCause(() => Effect.fail(refuse("REPLICA_FEED_FAILED")))
+  );
+
 if (import.meta.main) {
   NodeRuntime.runMain(
-    runFeed().pipe(
-      Effect.scoped,
-      Effect.provide(NodeServices.layer),
-      Effect.tapErrorTag("HostError", ({ reason }) =>
-        Effect.logError("REPLICA_FEED_REFUSED", { reason })
-      ),
-      Effect.catchCause(() => Effect.fail(refuse("REPLICA_FEED_FAILED")))
-    )
+    runFeed().pipe(Effect.scoped, Effect.provide(NodeServices.layer), reported)
   );
 }

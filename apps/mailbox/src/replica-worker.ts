@@ -10,6 +10,7 @@ import type { Mailbox } from "./replica-mailbox.ts";
 import { drain } from "./replica-queue.ts";
 import type { Queue } from "./replica-queue.ts";
 import { inspectReplica } from "./replica-status.ts";
+import { contract } from "./replica.ts";
 
 export { Mailbox } from "./replica-mailbox.ts";
 
@@ -30,12 +31,34 @@ export interface ReplicaBindings {
   readonly REPLICA: Queue;
 }
 
-export const syncReplica = (env: ReplicaBindings) =>
-  drain(env.REPLICA, (cut, body, digest) => {
-    const target = env[cut.binding].getByName(cut.name);
+const advertise = Effect.fn("Replica.advertise")(function* advertise(
+  bucket: Queue
+) {
+  const held = yield* Effect.promise(constant(bucket.get("contract")));
 
-    return Effect.promise(constant(target.restore(body, digest)));
-  }).pipe(Effect.catchCause(() => Effect.fail("REPLICA_SYNC_FAILED")));
+  if (
+    held !== null &&
+    (yield* Effect.promise(held.text.bind(held))) === contract
+  ) {
+    return yield* Effect.void;
+  }
+
+  yield* Effect.promise(constant(bucket.put("contract", contract)));
+
+  return yield* Effect.logInfo("REPLICA_CONTRACT_PUBLISHED");
+});
+
+export const syncReplica = (env: ReplicaBindings) =>
+  advertise(env.REPLICA).pipe(
+    Effect.andThen(
+      drain(env.REPLICA, (cut, body, digest) => {
+        const target = env[cut.binding].getByName(cut.name);
+
+        return Effect.promise(constant(target.restore(body, digest)));
+      })
+    ),
+    Effect.catchCause(() => Effect.fail("REPLICA_SYNC_FAILED"))
+  );
 
 export default {
   fetch: (request: Request) =>
