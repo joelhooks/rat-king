@@ -19,7 +19,7 @@ import {
 } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-import { windowCuts } from "./events.ts";
+import { joinEvent, windowCuts } from "./events.ts";
 import type { Cut } from "./events.ts";
 import { exportCell } from "./export.ts";
 import { externalFile } from "./inputs.ts";
@@ -248,6 +248,52 @@ export const runFeed = (
       yield* publish(cell, remote);
     }
 
+    const image = Effect.fn("Replica.image")(function* image(source: string) {
+      const dir = yield* fs.makeTempDirectoryScoped({ directory: root });
+      const ltx = path.join(dir, "ltx");
+      const file = path.join(dir, "seed.sqlite");
+      yield* command(["copy", source, ltx]);
+      const watermark = yield* decode([ltx, file]);
+      let bytes = 0;
+
+      for (const entry of yield* fs.readDirectory(ltx, { recursive: true })) {
+        if (entry.endsWith(".ltx")) {
+          bytes += Number((yield* fs.stat(path.join(ltx, entry))).size);
+        }
+      }
+
+      return { bytes, file, watermark };
+    });
+
+    const extend = Effect.fn("Replica.extend")(function* extend(
+      source: string,
+      cut: Cut,
+      base: { readonly file: string; readonly watermark: string }
+    ) {
+      const dir = yield* fs.makeTempDirectoryScoped({ directory: root });
+      const ltx = path.join(dir, cut.name);
+      const file = path.join(dir, "next.sqlite");
+      yield* command([
+        "copyto",
+        `${source}/e${cut.epoch}/0000/${cut.name}`,
+        ltx,
+      ]);
+
+      const watermark = yield* decode([
+        ltx,
+        file,
+        base.file,
+        base.watermark,
+        cut.epoch,
+      ]);
+
+      if (watermark !== cut.watermark) {
+        return yield* refuse("Tail mismatch");
+      }
+
+      return { bytes: Number((yield* fs.stat(ltx)).size), file, watermark };
+    });
+
     const relay = (cell: Entry, sampled: number, cuts?: readonly Cut[]) =>
       Effect.scoped(
         Effect.gen(function* relayCell() {
@@ -269,7 +315,6 @@ export const runFeed = (
             return yield* Effect.void;
           }
 
-          const dir = yield* fs.makeTempDirectoryScoped({ directory: root });
           const source = `source:faux-cells/cells/${cell.scope}/ltx`;
 
           const base =
@@ -282,20 +327,9 @@ export const runFeed = (
           let ltxBytes = 0;
 
           if (cuts === undefined) {
-            const ltx = path.join(dir, "ltx");
-            const file = path.join(dir, "seed.sqlite");
-            yield* command(["copy", source, ltx]);
-            latest = { file, watermark: yield* decode([ltx, file]) };
-
-            for (const entry of yield* fs.readDirectory(ltx, {
-              recursive: true,
-            })) {
-              if (entry.endsWith(".ltx")) {
-                ltxBytes += Number(
-                  (yield* fs.stat(path.join(ltx, entry))).size
-                );
-              }
-            }
+            const seed = yield* image(source);
+            latest = seed;
+            ltxBytes = seed.bytes;
           } else {
             for (const cut of cuts) {
               if (latest === undefined) {
@@ -306,32 +340,25 @@ export const runFeed = (
                 continue;
               }
 
-              const ltx = path.join(dir, cut.name);
-              const next = path.join(dir, cut.watermark);
-              yield* command([
-                "copyto",
-                `${source}/e${cut.epoch}/0000/${cut.name}`,
-                ltx,
-              ]);
-              ltxBytes += Number((yield* fs.stat(ltx)).size);
+              const next = yield* extend(source, cut, latest).pipe(
+                Effect.catch(() =>
+                  Effect.logWarning("REPLICA_REBUILD", {
+                    binding: cell.binding,
+                    watermark: cut.watermark,
+                  }).pipe(Effect.andThen(image(source)))
+                )
+              );
 
-              const watermark = yield* decode([
-                ltx,
-                next,
-                latest.file,
-                latest.watermark,
-                cut.epoch,
-              ]);
-
-              if (watermark !== cut.watermark) {
-                return yield* refuse("Tail mismatch");
+              if (next.watermark < cut.watermark) {
+                return yield* refuse("Rebuilt image is behind its event");
               }
 
               if (latest !== base) {
                 yield* fs.remove(latest.file);
               }
 
-              latest = { file: next, watermark };
+              latest = next;
+              ltxBytes += next.bytes;
               transactions += 1;
             }
           }
@@ -388,6 +415,9 @@ export const runFeed = (
     return yield* stdio.stdin.pipe(
       Stream.decodeText(),
       Stream.splitLines,
+      Stream.mapAccum(() => "", joinEvent, {
+        onHalt: (held) => (held === "" ? [] : [held]),
+      }),
       Stream.groupedWithin(256, "5 seconds"),
       Stream.runForEach((lines) =>
         Effect.scoped(

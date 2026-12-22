@@ -75,7 +75,7 @@ const phases = [
 ];
 
 it.live.prop(
-  "every interrupted relay boundary recovers before a different window and cursor replay",
+  "every interrupted relay boundary recovers before a different window and cursor replay, and a lost or skipped object rebuilds from the whole chain or stops",
   { suffix: Schema.Int.check(Schema.isBetween({ maximum: 999, minimum: 1 })) },
   ({ suffix }) =>
     Effect.gen(function* crashes() {
@@ -94,11 +94,15 @@ it.live.prop(
       yield* fs.writeFileString(inventory, JSON.stringify([cell]));
 
       const line = (n: number) =>
-        JSON.stringify({
-          directory: `/buckets/faux-cells/cells/${cell.scope}/ltx/e1/0000`,
-          eventNotification: { newEntry: { name: object(n) } },
-          tsNs: stamp(n, suffix),
-        });
+        JSON.stringify(
+          {
+            directory: `/buckets/faux-cells/cells/${cell.scope}/ltx/e1/0000`,
+            eventNotification: { newEntry: { name: object(n) } },
+            tsNs: stamp(n, suffix),
+          },
+          null,
+          n % 2 === 0 ? 2 : 0
+        );
 
       for (const phase of phases) {
         const root = path.join(dir, phase);
@@ -121,7 +125,8 @@ it.live.prop(
           steps: number[],
           interrupt = "",
           mailbox = "",
-          discard = false
+          discard = false,
+          whole = mode === "reseed" ? 2 : 1
         ) =>
           spawner.exitCode(
             ChildProcess.make(
@@ -137,7 +142,7 @@ it.live.prop(
                   REPLICA_FEED_APPROVED: "true",
                   REPLICA_INVENTORY: inventory,
                   REPLICA_SCRATCH: root,
-                  SEED_MARK: mode === "reseed" ? "2" : "1",
+                  SEED_MARK: String(whole),
                 },
                 stderr: "inherit",
                 stdin: Stream.succeed(
@@ -177,6 +182,31 @@ it.live.prop(
         );
 
         expect(keys.toSorted()).toEqual(expected.toSorted());
+
+        const before = keys.length;
+
+        for (const behind of [1, 4]) {
+          expect(yield* run("tail", [5], "", "", false, behind)).toBe(1);
+          expect(yield* fs.readFileString(path.join(root, "resume-ns"))).toBe(
+            stamp(3, suffix)
+          );
+        }
+
+        expect(yield* run("tail", [5, 4], "", "", false, 6)).toBe(0);
+        expect(yield* fs.readFileString(path.join(root, "resume-ns"))).toBe(
+          stamp(4, suffix)
+        );
+
+        const rebuilt = (yield* fs.readDirectory(target, {
+          recursive: true,
+        })).filter(
+          (key) => key.startsWith("pending/") && key.split("/").length === 4
+        );
+
+        expect(rebuilt.length).toBe(before + 1);
+        expect(rebuilt).toContain(
+          pendingKey({ ...cell, previous: mark(3), watermark: mark(6) })
+        );
 
         if (phase === "cursor") {
           const mailbox = {

@@ -11,7 +11,7 @@ const Event = Schema.Struct({
         })
       )
     ),
-    oldEntry: Schema.optional(Schema.NullOr(Schema.Unknown)),
+    newParentPath: Schema.optional(Schema.String),
   }),
   tsNs: Schema.String.check(Schema.isPattern(/^\d{16,20}$/u)),
 });
@@ -23,21 +23,41 @@ const filename = /^(?<lo>[0-9a-f]{16})-(?<hi>[0-9a-f]{16})\.ltx$/u;
 
 const time = /(?<field>"tsNs"\s*:\s*)(?<stamp>\d+)(?=[,}\s])/u;
 
+export const joinEvent = (
+  held: string,
+  line: string
+): readonly [string, readonly string[]] => {
+  if (held === "") {
+    const text = line.trim();
+
+    if (text === "" || text === "{") {
+      return [text, []];
+    }
+
+    return ["", [text]];
+  }
+
+  const text = `${held}\n${line}`;
+
+  return line.trimEnd() === "}" ? ["", [text]] : [text, []];
+};
+
 export const eventCut = (line: string) => {
   const { directory, eventNotification, tsNs } = Schema.decodeSync(
     Schema.fromJsonString(Event)
   )(line.replace(time, '$1"$2"'));
 
-  const { newEntry, oldEntry } = eventNotification;
-  const [, scope, epoch] = pathPattern.exec(directory) ?? [];
+  const { newEntry, newParentPath = "" } = eventNotification;
+
+  const [, scope, epoch] =
+    pathPattern.exec(newParentPath === "" ? directory : newParentPath) ?? [];
 
   if (
     scope === undefined ||
     epoch === undefined ||
     newEntry === undefined ||
     newEntry === null ||
-    newEntry.isDirectory === true ||
-    (oldEntry !== undefined && oldEntry !== null)
+    newEntry.isDirectory === true
   ) {
     return { tsNs };
   }

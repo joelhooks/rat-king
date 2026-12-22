@@ -1,10 +1,10 @@
 import { expect, it } from "@effect/vitest";
 import { Schema } from "effect";
 
-import { eventCut, windowCuts } from "./events.ts";
+import { eventCut, joinEvent, windowCuts } from "./events.ts";
 
 it.prop(
-  "filer level zero creates keep the exact nanosecond resume cursor; GC, renames and compactions do not replay",
+  "filer level zero creates, overwrites and renames into place keep the exact nanosecond resume cursor; GC, renames away and compactions do not replay",
   {
     epoch: Schema.Int.check(
       Schema.isBetween({ maximum: 1_000_000, minimum: 1 })
@@ -21,29 +21,76 @@ it.prop(
       name: "0000000000000002-0000000000000002.ltx",
     };
 
-    const event = (level: string, create: boolean, remove: boolean) =>
+    const folder = (level: string) =>
+      `/buckets/faux-cells/cells/Mailbox:abc/ltx/e${epoch}/${level}`;
+
+    const event = (from: string | null, to: string | null) =>
       eventCut(
         JSON.stringify({
-          directory: `/buckets/faux-cells/cells/Mailbox:abc/ltx/e${epoch}/${level}`,
+          directory: from ?? to,
           eventNotification: {
-            newEntry: create ? entry : null,
-            oldEntry: remove ? entry : null,
+            newEntry: to === null ? null : entry,
+            newParentPath: to ?? "",
+            oldEntry: from === null ? null : entry,
           },
           tsNs,
         }).replace(`"${tsNs}"`, tsNs)
       );
 
-    expect(event("0000", true, false)).toMatchObject({
-      cut: {
-        name: entry.name,
-        scope: "Mailbox:abc",
-        watermark: `${epoch.toString(16).padStart(16, "0")}:0000000000000002`,
-      },
-      tsNs,
-    });
-    expect(event("0000", false, true)).toEqual({ tsNs });
-    expect(event("0000", true, true)).toEqual({ tsNs });
-    expect(event("0001", true, false)).toEqual({ tsNs });
+    const level = folder("0000");
+
+    for (const from of [null, level, "/buckets/faux-cells/tmp"]) {
+      expect(event(from, level)).toMatchObject({
+        cut: {
+          name: entry.name,
+          scope: "Mailbox:abc",
+          watermark: `${epoch.toString(16).padStart(16, "0")}:0000000000000002`,
+        },
+        tsNs,
+      });
+    }
+
+    expect(event(level, null)).toEqual({ tsNs });
+    expect(event(level, "/buckets/faux-cells/tmp")).toEqual({ tsNs });
+    expect(event(null, folder("0001"))).toEqual({ tsNs });
+  }
+);
+
+it.prop(
+  "indented and compact filer events both frame whole, and a cut-off event never parses",
+  {
+    events: Schema.Array(
+      Schema.Struct({
+        blank: Schema.Boolean,
+        indented: Schema.Boolean,
+        text: Schema.String,
+      })
+    ).check(Schema.isMaxLength(20)),
+  },
+  ({ events }) => {
+    const source = events.map(({ text }) => ({
+      eventNotification: { newEntry: { extended: { text } }, oldEntry: null },
+    }));
+
+    const lines = events.flatMap(({ blank, indented }, index) => [
+      ...JSON.stringify(source[index], null, indented ? 2 : 0).split("\n"),
+      ...(blank ? [""] : []),
+    ]);
+
+    const seen: unknown[] = [];
+    let held = "";
+
+    for (const line of [...lines, "{", '  "tsNs": "1"']) {
+      const [next, whole] = joinEvent(held, line);
+      held = next;
+
+      for (const text of whole) {
+        seen.push(JSON.parse(text));
+      }
+    }
+
+    expect(seen).toEqual(source);
+    expect(() => eventCut(held)).toThrow();
   }
 );
 

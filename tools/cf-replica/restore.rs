@@ -34,11 +34,25 @@ fn image_checksum(
     Ok(rolling)
 }
 
+fn retired_below(root: &std::path::Path) -> Result<u64, Box<dyn std::error::Error>> {
+    let file = root.join("retired.json");
+    if !file.try_exists()? {
+        return Ok(0);
+    }
+    let body = fs::read_to_string(file)?;
+    Ok(body
+        .trim()
+        .strip_prefix("{\"retired_below\":")
+        .and_then(|rest| rest.strip_suffix('}'))
+        .ok_or("invalid retired mark")?
+        .parse()?)
+}
+
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
     let root = PathBuf::from(args.next().ok_or("missing epoch root")?);
     let out = PathBuf::from(args.next().ok_or("missing destination")?);
-    if out.try_exists()? || (root.is_dir() && root.join("retired.json").try_exists()?) {
+    if out.try_exists()? {
         return Err("not a fresh restore".into());
     }
     if let Some(base) = args.next() {
@@ -95,10 +109,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("{epoch:016x}:{:016x}", header.max_txid.0);
         return Ok(());
     }
+    let retired = retired_below(&root)?;
     let store = Arc::new(LocalFileSystem::new_with_prefix(&root)?);
     let mut epochs = Vec::new();
     for entry in fs::read_dir(&root)? {
         let entry = entry?;
+        if entry.file_name() == "retired.json" {
+            continue;
+        }
         let path = entry
             .file_name()
             .into_string()
@@ -109,6 +127,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .parse::<u64>()?;
         if !entry.file_type()?.is_dir() || path != format!("e{epoch}") {
             return Err("invalid epoch".into());
+        }
+        if epoch < retired {
+            continue;
         }
         epochs.push((
             epoch,
@@ -121,6 +142,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             ),
         ));
     }
+    epochs.sort_by_key(|(epoch, _)| *epoch);
     let chain = EpochChain::build(epochs).await?;
     let txid = chain.max_txid();
     let epoch = chain
