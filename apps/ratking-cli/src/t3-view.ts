@@ -1,5 +1,6 @@
 import { Verdicts } from "@rat-king/ratking-client/attend";
 import type { Verdict } from "@rat-king/ratking-client/attend";
+import { senderLabel } from "@rat-king/ratking-client/quoted-mail";
 import { DateTime, Effect, Option, Schema } from "effect";
 
 import { reasonText } from "./t3-attend.ts";
@@ -62,6 +63,12 @@ export const mailRow = (
     verdict: verdict._tag,
   };
 
+  const label = senderLabel(received);
+
+  if (label !== undefined) {
+    Object.assign(row, { senderLabel: label });
+  }
+
   if (Verdicts.$is("Later")(verdict)) {
     Object.assign(row, { window: verdict.window });
   }
@@ -92,6 +99,7 @@ export const ViewRow = Schema.Struct({
   runId: Schema.optionalKey(Schema.String),
   seenAt: Schema.String,
   sender: Schema.optionalKey(Schema.String),
+  senderLabel: Schema.optionalKey(Schema.String),
   summary: Schema.optionalKey(Schema.String),
   threadId: Schema.String,
   verdict: Schema.Literals(["Now", "Next", "Later", "Never"]),
@@ -158,6 +166,10 @@ export const viewRow = (
         ...(all.length > 1 ? [{ scope: "all" as const, to: all }] : []),
       ],
     });
+  }
+
+  if (stored.senderLabel !== null) {
+    Object.assign(row, { senderLabel: stored.senderLabel });
   }
 
   if (stored.role !== null) {

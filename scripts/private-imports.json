@@ -153,7 +153,10 @@
     "@rat-king/ratking-client/t3-enrollment",
     "@rat-king/ratking-client/t3-projection"
   ],
-  "apps/ratking-cli/src/t3-view.ts": ["@rat-king/ratking-client/attend"],
+  "apps/ratking-cli/src/t3-view.ts": [
+    "@rat-king/ratking-client/attend",
+    "@rat-king/ratking-client/quoted-mail"
+  ],
   "apps/ratking-cli/src/t3-wake.ts": [
     "@rat-king/ratking-client/process",
     "@rat-king/ratking-client/t3-projection"

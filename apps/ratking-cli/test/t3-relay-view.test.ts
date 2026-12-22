@@ -412,6 +412,7 @@ const Mail = Schema.Struct({
   ),
   copy: Schema.Boolean,
   dismiss: Schema.Boolean,
+  label: Schema.Literals(["", "\u{1F3AA} Barnum", "Joel", "A\u202Eda\n"]),
   later: Schema.Boolean,
   quiet: Schema.Boolean,
 });
@@ -428,13 +429,20 @@ const received = (
   from: "peer",
   id: `mail-${index}`,
   kind: spec.ask ? "ask" : "message",
-  label: Option.none(),
+  label: Option.liftPredicate(spec.label, (label) => label !== ""),
   quiet: spec.quiet,
   replyTo: Option.none(),
   summary: Option.some(`line one\nline\u202Etwo ${index}`),
   to: SEAT.name,
   verified: true,
 });
+
+const shownLabel = {
+  "": undefined,
+  "A\u202Eda\n": "Ada",
+  Joel: undefined,
+  "\u{1F3AA} Barnum": "\u{1F3AA} Barnum",
+};
 
 const dismissal = (spec: typeof Mail.Type) =>
   spec.dismiss && !spec.accept ? true : undefined;
@@ -534,6 +542,10 @@ it.effect.prop(
         mails.map((_, index) => `mail-${index}`)
       );
 
+      expect(rows.map(({ senderLabel }) => senderLabel)).toEqual(
+        mails.map(({ label }) => shownLabel[label])
+      );
+
       for (const [index, spec] of mails.entries()) {
         const row = rows[index];
 
@@ -569,4 +581,95 @@ it.effect.prop(
       }
     }).pipe(Effect.scoped),
   { arbitrary: { runs: 60 } }
+);
+
+const heldRow = {
+  kind: "message",
+  mailId: "held",
+  quiet: false,
+  reason: "to",
+  replyAll: [],
+  role: "to" as const,
+  sender: "peer",
+  seq: 1,
+  summary: "held",
+  verdict: "Now" as const,
+};
+
+const release37 = `CREATE TABLE t3_seen (
+  name TEXT NOT NULL, id TEXT NOT NULL, disposition TEXT NOT NULL, PRIMARY KEY(name, id)
+);
+CREATE TABLE t3_mail (
+  name TEXT NOT NULL, mail_id TEXT NOT NULL, seq INTEGER, seen_at INTEGER NOT NULL,
+  sender TEXT, role TEXT, quiet INTEGER, verdict TEXT NOT NULL, reason TEXT NOT NULL,
+  digest_due_at INTEGER, summary TEXT, kind TEXT, ask_expires_at TEXT, reply_all TEXT,
+  run_id TEXT, message_id TEXT, accepted_at INTEGER,
+  PRIMARY KEY(name, mail_id)
+);`;
+
+const release37Insert = `INSERT INTO t3_mail (name, mail_id, seq, seen_at, sender, role, quiet, verdict, reason,
+  digest_due_at, summary, kind, ask_expires_at, reply_all)
+  VALUES (?, ?, 1, 10, ?, 'to', 0, 'Now', 'to', NULL, 'held', 'message', NULL, '[]')`;
+
+it.effect(
+  "a journal from release 37 gains labels only for mail read again, never for delivered mail or another sender",
+  () =>
+    Effect.gen(function* upgrade() {
+      const db = yield* store;
+      const receipts = journal(db);
+
+      const labels = receipts
+        .mail(SEAT.name)
+        .pipe(
+          Effect.map((rows) =>
+            Object.fromEntries(
+              rows.map(({ mailId, senderLabel }) => [mailId, senderLabel])
+            )
+          )
+        );
+
+      db.exec(release37);
+
+      const insert = db.prepare(release37Insert);
+
+      for (const id of ["held", "delivered", "other"]) {
+        insert.run(SEAT.name, id, id === "other" ? "someone" : "peer");
+      }
+
+      db.exec(
+        "UPDATE t3_mail SET accepted_at = 20 WHERE mail_id = 'delivered'"
+      );
+
+      const none = { delivered: null, held: null, other: null };
+
+      expect(yield* labels).toEqual(none);
+      yield* receipts.init;
+      yield* receipts.init;
+      expect(yield* labels).toEqual(none);
+
+      for (const mailId of ["held", "delivered", "other"]) {
+        yield* receipts.observe(
+          SEAT.name,
+          { ...heldRow, mailId, senderLabel: "Barnum" },
+          30
+        );
+      }
+
+      expect(yield* labels).toEqual({ ...none, held: "Barnum" });
+
+      yield* receipts.observe(
+        SEAT.name,
+        { ...heldRow, senderLabel: "Changed" },
+        40
+      );
+      yield* receipts.observe(SEAT.name, heldRow, 50);
+      expect(yield* labels).toEqual({ ...none, held: "Barnum" });
+
+      insert.run(SEAT.name, "rolled-back", "peer");
+      expect(yield* labels).toEqual({
+        ...none,
+        held: "Barnum",
+        "rolled-back": null,
+      });
+    }).pipe(Effect.scoped)
 );
