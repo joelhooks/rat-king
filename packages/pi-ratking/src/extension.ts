@@ -745,6 +745,7 @@ export interface SessionStart {
   readonly connectionName?: string;
   readonly onReaderState?: (reader: ReaderState) => void;
   readonly names?: readonly NameEntryValue[];
+  readonly parentNotice?: string | undefined;
   readonly parentSession?: string | undefined;
   readonly rememberName?: (entry: NameEntryValue) => void;
   readonly shownTurns?: readonly string[];
@@ -847,6 +848,23 @@ export const piHost = (pi: ExtensionAPI): PiHost => {
           ctx.ui.notify(message, "warning");
         };
 
+        let parentNotice: string | undefined;
+
+        const parentSession = await Effect.runPromise(
+          parentSessionId(
+            ctx.sessionManager.getHeader()?.parentSession,
+            session,
+            names,
+            (message) => {
+              parentNotice = message;
+              warn(message);
+            }
+          ).pipe(
+            Effect.provide(NodeServices.layer),
+            Effect.map(Option.getOrUndefined)
+          )
+        );
+
         const Counter = Schema.Struct({ n: Schema.Int });
 
         let turnCount = 0;
@@ -868,17 +886,8 @@ export const piHost = (pi: ExtensionAPI): PiHost => {
           isIdle: () => ctx.isIdle(),
           mode: ctx.mode,
           names,
-          parentSession: await Effect.runPromise(
-            parentSessionId(
-              ctx.sessionManager.getHeader()?.parentSession,
-              session,
-              names,
-              warn
-            ).pipe(
-              Effect.provide(NodeServices.layer),
-              Effect.map(Option.getOrUndefined)
-            )
-          ),
+          parentNotice,
+          parentSession,
           rememberName: (entry) => {
             pi.appendEntry(NAME_ENTRY, entry);
           },
@@ -2754,6 +2763,10 @@ export const ratkingExtension = (options: ExtensionOptions) =>
                   stopMs: afterStop - began,
                 })
               );
+
+              if (start.parentNotice !== undefined) {
+                yield* Effect.logWarning(start.parentNotice);
+              }
 
               recordHit = (verdict) =>
                 countFilterHit(verdict).pipe(

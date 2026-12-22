@@ -74,6 +74,34 @@ const realTick = TestClock.withLive(Effect.sleep("2 millis"));
 
 const settle = TestClock.withLive(Effect.sleep("25 millis"));
 
+const countedFiles = (fs: FileSystem.FileSystem) => {
+  let busy = 0;
+
+  const counted = <A, E, R>(operation: Effect.Effect<A, E, R>) =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => {
+        busy += 1;
+      }),
+      () => operation,
+      () =>
+        Effect.sync(() => {
+          busy -= 1;
+        })
+    );
+
+  return {
+    files: {
+      ...fs,
+      makeDirectory: (...args) => counted(fs.makeDirectory(...args)),
+      readFileString: (...args) => counted(fs.readFileString(...args)),
+      remove: (...args) => counted(fs.remove(...args)),
+      rename: (...args) => counted(fs.rename(...args)),
+      writeFileString: (...args) => counted(fs.writeFileString(...args)),
+    } satisfies FileSystem.FileSystem,
+    idle: realTick.pipe(Effect.repeat({ until: () => busy === 0 })),
+  };
+};
+
 const idleSocket = WebSocketPort.of({
   connect: () => {
     const events = new EventTarget();
@@ -181,6 +209,7 @@ it.effect.prop(
       const fs = yield* FileSystem.FileSystem;
       const state = yield* fs.makeTempDirectoryScoped();
       const file = `${state}/readers/tester.json`;
+      const { files, idle } = countedFiles(fs);
       const control = { broken: false };
       const footers: (string | undefined)[] = [];
 
@@ -242,7 +271,7 @@ it.effect.prop(
           Effect.gen(function* advanceClock() {
             for (let second = 0; second < seconds; second += 1) {
               yield* TestClock.adjust("1 second");
-              yield* realTick;
+              yield* idle;
             }
           });
 
@@ -261,6 +290,7 @@ it.effect.prop(
                 }
 
                 yield* settle;
+                yield* idle;
 
                 const beat = yield* readBeat;
                 const status = yield* ratking.status;
@@ -344,7 +374,9 @@ it.effect.prop(
             [...quiet, ...steps, ...outage].map(command)
           )
         );
-      }).pipe(Effect.provide(harness(state, fakeMailbox(control))));
+      }).pipe(
+        Effect.provide(harness(state, fakeMailbox(control), [], {}, files))
+      );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 4 }, timeout: 240_000 }
 );
