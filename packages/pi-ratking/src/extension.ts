@@ -1127,7 +1127,7 @@ const parameters = Type.Object({
     Type.Array(
       Type.String({
         description:
-          "Additional recipient names for send and ask. A cc gets a quiet copy and does not wake.",
+          "Additional recipient names for send, ask and reply. A cc gets a quiet copy and does not wake.",
       })
     )
   ),

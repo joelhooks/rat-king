@@ -109,10 +109,20 @@
     },
     {
       "name": "reply",
-      "description": "Reply by full message id, to all thread participants by default.",
+      "description": "Reply by full message id, to all thread participants by default. cc adds names, each with a quiet copy.",
       "inputSchema": {
         "type": "object",
         "properties": {
+          "cc": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "ccOnPurpose": {
+            "type": "boolean"
+          },
           "encrypt": {
             "type": "boolean"
           },
