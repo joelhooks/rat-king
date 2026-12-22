@@ -753,6 +753,11 @@ it.live(
       const notices: (Inbound | InboundRecord)[] = [];
       const reports: FlushReport[] = [];
 
+      const delivered = () =>
+        reports.flatMap((report) =>
+          report.delivered.map((entry) => entry.messageId)
+        );
+
       yield* Effect.gen(function* drive() {
         const ratking = yield* RatKing;
 
@@ -805,28 +810,10 @@ it.live(
 
         expect(admittedIds(wire)).toEqual([kept.id]);
 
-        let parked: readonly string[] = [kept.id];
+        yield* awaitTrue(() => delivered().length > 0);
 
-        yield* awaitTrue(() => parked.length === 0).pipe(
-          Effect.raceFirst(
-            parkedIds(state).pipe(
-              Effect.tap((ids) =>
-                Effect.sync(() => {
-                  parked = ids;
-                })
-              ),
-              Effect.repeat(Schedule.spaced("20 millis")),
-              Effect.orDie
-            )
-          )
-        );
-
-        expect(parked).toEqual([]);
-        expect(
-          reports.flatMap((report) =>
-            report.delivered.map((entry) => entry.messageId)
-          )
-        ).toEqual([kept.id]);
+        expect(delivered()).toEqual([kept.id]);
+        expect(yield* parkedIds(state)).toEqual([]);
         expect((yield* ratking.status).outbox?.failed).toBe(1);
       }).pipe(withPeer, Effect.provide(harness(state, http)));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
