@@ -2,9 +2,9 @@ import { plaintextBody } from "@rat-king/envelope/signed";
 import * as Defs from "@rat-king/lexicon/defs";
 import type * as Pending from "@rat-king/lexicon/device.pendingPush";
 import * as Register from "@rat-king/lexicon/device.register";
+import { PayloadJson } from "@rat-king/mailbox-client/payload";
 import { Clock, Effect, Option, Schema } from "effect";
 
-import { PayloadJson } from "../../../packages/mailbox-client/src/payload.ts";
 import { failure } from "./failure.ts";
 import type { Sql } from "./sqlite.ts";
 import { Lease, storageOperation } from "./store.ts";

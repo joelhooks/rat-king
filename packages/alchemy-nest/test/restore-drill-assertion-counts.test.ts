@@ -2,8 +2,29 @@ import { it } from "@effect/vitest";
 import { Arbitrary, Data, Effect, Schema } from "effect";
 import { expect } from "vitest";
 
-import { requireMailboxCounts } from "../../../stacks/nest/restore-drill-proof-assertion.ts";
+import {
+  requireIssuerName,
+  requireMailboxCounts,
+} from "../../../stacks/nest/restore-drill-proof-assertion.ts";
 import { proofFailureMetadata } from "../../../stacks/nest/restore-drill-proof-errors.ts";
+
+it.effect.prop(
+  "a restored proof needs the actual issuer identity, never a substitute for a missing record",
+  [Schema.Int, Schema.Boolean],
+  ([name, present]) =>
+    Effect.gen(function* issuer() {
+      const did = `did:web:reader${name}.example.invalid`;
+      const proof = requireIssuerName(present ? { did } : undefined);
+
+      if (present) {
+        expect(yield* proof).toBe(did);
+      } else {
+        expect((yield* Effect.flip(proof)).assertionCode).toBe(
+          "PROOF_NAME_NOT_IN_ISSUER"
+        );
+      }
+    })
+);
 
 const Count = Schema.Int.check(
   Schema.isBetween({ maximum: 100_000, minimum: 0 })

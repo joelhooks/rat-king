@@ -22,6 +22,7 @@ import { Deployment } from "../../../packages/alchemy-nest/src/deployment.ts";
 import { makeFakeShell } from "../../../packages/alchemy-nest/src/fake-shell.ts";
 import { textDigest } from "../../../packages/alchemy-nest/src/files.ts";
 import { HostShell } from "../../../packages/alchemy-nest/src/host-shell.ts";
+import { localExec } from "../../../packages/alchemy-nest/src/local-exec.ts";
 import { SystemdUnitProvider } from "../../../packages/alchemy-nest/src/providers.ts";
 import { SecretSource } from "../../../packages/alchemy-nest/src/secret-source.ts";
 import {
@@ -31,6 +32,7 @@ import {
   UnitSchema,
 } from "../../../packages/alchemy-nest/src/systemd.ts";
 import { renderProviders } from "../../../packages/alchemy-nest/test/instance-render.ts";
+import { mirrorHealth } from "../../../stacks/nest/mirror-health.ts";
 import { mailboxManifest } from "../../../stacks/nest/prepared-manifest.ts";
 import {
   restoreDrillService,
@@ -66,6 +68,8 @@ const payload = {
 const home = "/home/example";
 
 const service = "rat-king-restore-drill.service";
+
+const mirrorMode = (resume: boolean) => (resume ? "resume" : "seed");
 
 const timer = "rat-king-restore-drill.timer";
 
@@ -149,15 +153,18 @@ it.effect(
 
       const stack = nestStack(undefined, payload, { providers, state });
 
-      const run = (enabled: boolean, sliceMax?: string) =>
+      const run = (enabled: boolean, sliceMax?: string, resume = false) =>
         deploy({ stack, stage: "fixture" }).pipe(
           Effect.provideService(
             ConfigProvider.ConfigProvider,
             ConfigProvider.fromUnknown({
               RATS_NEST_INSTANCE: inventory,
               RAT_KING_BACKUP_ROOT: "/srv/example/backup",
+              RAT_KING_BUCKET_FSYNC: enabled ? String(!resume) : undefined,
+              RAT_KING_CELLS_MIRROR: enabled ? mirrorMode(resume) : undefined,
               RAT_KING_DOCUMENTS: documents,
               RAT_KING_LIVE_NODE: "example",
+              RAT_KING_MIRROR_ROOT: "/srv/example/mirror",
               RAT_KING_OPERATOR_DIDS: JSON.stringify([did]),
               RAT_KING_RESTORE_DRILL_WEEKLY: enabled
                 ? JSON.stringify(weekly)
@@ -172,17 +179,17 @@ it.effect(
           Effect.orDie
         );
 
-      const refused = yield* run(false, "11G").pipe(
+      const refused = yield* run(false, "30064771071").pipe(
         Effect.sandbox,
         Effect.flip
       );
 
       expect(Cause.pretty(refused)).toContain(
-        "FleetMemoryBudgetRefused: RAT_KING_SLICE_MEMORY_MAX=11G"
+        "FleetMemoryBudgetRefused: RAT_KING_SLICE_MEMORY_MAX=30064771071"
       );
       expect(yield* host.calls()).toHaveLength(0);
 
-      yield* run(false, "15G");
+      yield* run(false, "28G");
 
       const unitText = (name: string) =>
         host.shell
@@ -208,11 +215,11 @@ it.effect(
 
       expect(
         renderUnit(yield* Schema.decodeUnknownEffect(UnitSchema)(celld))
-      ).toContain("MemoryHigh=6G\nMemoryMax=7G\n");
-      expect(weed).toContain("MemoryHigh=8G\n");
-      expect(weed).toContain("MemoryMax=9G\n");
+      ).toContain("MemoryHigh=16G\nMemoryMax=18G\n");
+      expect(weed).toContain("MemoryHigh=12G\n");
+      expect(weed).toContain("MemoryMax=14G\n");
       expect(backup).toContain("MemoryMax=4G\n");
-      expect(slice).toContain("MemoryMax=15G\n");
+      expect(slice).toContain("MemoryMax=28G\n");
 
       expect(
         yield* host.shell.stat(`${unitDirectory}/${service}`)
@@ -222,7 +229,64 @@ it.effect(
         yield* host.shell.stat(`${unitDirectory}/${timer}`)
       ).toBeUndefined();
 
+      const storage = [
+        "rat-king-bucket-fsync.service",
+        "rat-king-cells-mirror.service",
+      ];
+
+      for (const unit of storage) {
+        expect(
+          yield* host.shell.stat(`${unitDirectory}/${unit}`)
+        ).toBeUndefined();
+      }
+
       yield* run(true);
+
+      const fsync = yield* unitText("rat-king-bucket-fsync.service");
+      const mirror = yield* unitText("rat-king-cells-mirror.service");
+
+      expect(fsync).toContain(
+        '127.0.0.1:19333 127.0.0.1:18888 "rat-king-cells" true'
+      );
+      expect(fsync).toContain("PartOf=rat-king-seaweedfs.service");
+      expect(mirror).toContain(
+        'seed "/srv/example/backup" "/srv/example/mirror"'
+      );
+      expect(mirror).not.toContain("-ignore404Error=false");
+
+      yield* run(true, undefined, true);
+      expect(yield* unitText("rat-king-bucket-fsync.service")).toContain(
+        '"rat-king-cells" false'
+      );
+      expect(yield* unitText("rat-king-cells-mirror.service")).toContain(
+        'resume "/srv/example/backup"'
+      );
+
+      if (process.platform === "linux") {
+        const result = yield* (yield* localExec).exec([
+          "python3",
+          new URL("storage-unit-fixture.py", import.meta.url).pathname,
+          mirrorHealth,
+          fsync,
+          yield* unitText("rat-king-bucket-fsync.service"),
+          mirror,
+          yield* unitText("rat-king-cells-mirror.service"),
+        ]);
+
+        expect(result.stdout).toBe("verified\n");
+        expect(result.code).toBe(0);
+      }
+
+      const changes = yield* host.calls();
+
+      for (const unit of storage) {
+        expect(
+          changes.some(
+            ({ argv }) => argv.includes(unit) && argv.includes("restart")
+          )
+        ).toBe(true);
+      }
+
       expect(yield* unitText("rat-king-seaweedfs.service")).toBe(weed);
 
       const timerState = yield* readUnit(
@@ -251,6 +315,15 @@ it.effect(
 
       expect(revised).toMatchObject({ active: false, enabled: false });
 
+      yield* run(false);
+
+      for (const unit of storage) {
+        expect(
+          yield* host.shell.stat(`${unitDirectory}/${unit}`)
+        ).toBeUndefined();
+      }
+
+      expect(JSON.stringify(saved)).not.toContain("replication.toml");
       const calls = yield* host.calls();
 
       expect(

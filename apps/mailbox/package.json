@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "exports": {
+    "./replica": "./src/replica.ts"
+  },
   "dependencies": {
     "@rat-king/agent-runtime": "workspace:*",
     "@rat-king/envelope": "workspace:*",

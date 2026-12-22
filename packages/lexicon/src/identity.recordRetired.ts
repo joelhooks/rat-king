@@ -2,7 +2,7 @@ import * as Schema from "effect/Schema";
 
 import * as Runtime from "./runtime.ts";
 
-export const Result = Schema.StructWithRest(
+export const Result = Runtime.lexObject(
   Schema.Struct({
     name: Runtime.lexString({ maxLength: 128, type: "string" }),
     outcome: Runtime.lexString({
@@ -11,8 +11,7 @@ export const Result = Schema.StructWithRest(
     }).pipe(
       Schema.decodeTo(Schema.Literals(["recorded", "already", "unknown"]))
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type ResultValue = typeof Result.Type;
@@ -21,25 +20,23 @@ export const Params = Schema.Undefined;
 
 export type ParamsValue = typeof Params.Type;
 
-export const Input = Schema.StructWithRest(
+export const Input = Runtime.lexObject(
   Schema.Struct({
     names: Schema.Array(
       Runtime.lexString({ maxLength: 128, type: "string" })
     ).check(Schema.isMinLength(1), Schema.isMaxLength(100)),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type InputValue = typeof Input.Type;
 
-export const Output = Schema.StructWithRest(
+export const Output = Runtime.lexObject(
   Schema.Struct({
     results: Schema.Array(Result).check(
       Schema.isMinLength(0),
       Schema.isMaxLength(100)
     ),
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type OutputValue = typeof Output.Type;

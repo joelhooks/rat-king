@@ -3,9 +3,9 @@ import { plaintextBody } from "@rat-king/envelope/signed";
 import * as Defs from "@rat-king/lexicon/defs";
 import * as Health from "@rat-king/lexicon/mailbox.nameHealth";
 import { XrpcFailure } from "@rat-king/lexicon/xrpc-failure";
+import { PayloadJson } from "@rat-king/mailbox-client/payload";
 import { DateTime, Effect, Option, Schema } from "effect";
 
-import { PayloadJson } from "../../../packages/mailbox-client/src/payload.ts";
 import { failure } from "./failure.ts";
 import type { Sql } from "./sqlite.ts";
 import { Lease, storageOperation } from "./store.ts";
@@ -178,7 +178,7 @@ export const nameHealth = Effect.fn("Mailbox.nameHealth")(
       sql.transaction(() => ({
         ack: [
           ...sql.exec(
-            "SELECT json_extract(value,'$.current.recordedAt') AS value FROM messages WHERE json_extract(value,'$.current.state')='acked' AND json_type(value,'$.current.recordedAt')='text' ORDER BY json_extract(value,'$.current.recordedAt') DESC LIMIT 1"
+            "SELECT value FROM metadata WHERE key='lastAckAt' AND value <> ''"
           ),
         ],
         lease: [...sql.exec("SELECT value FROM lease WHERE singleton=1")],

@@ -24,6 +24,9 @@ export class SecretStore extends Context.Service<
   SecretStore,
   {
     readonly exists: (name: string) => Effect.Effect<boolean, SecretError>;
+    readonly firstExisting?: (
+      names: readonly string[]
+    ) => Effect.Effect<string | undefined, SecretError>;
     readonly lease: (
       name: string
     ) => Effect.Effect<Redacted.Redacted, SecretError>;
@@ -39,11 +42,20 @@ export const locateIdentitySecret = Effect.fn("RatKing.locateIdentitySecret")(
     const store = yield* SecretStore;
     const fleet = secretName(name);
 
+    const script = scriptSecretName(name);
+
+    if (
+      Object.hasOwn(store, "firstExisting") &&
+      store.firstExisting !== undefined
+    ) {
+      const selected = yield* store.firstExisting([fleet, script]);
+
+      return { held: selected !== undefined, secret: selected ?? fleet };
+    }
+
     if (yield* store.exists(fleet)) {
       return { held: true, secret: fleet };
     }
-
-    const script = scriptSecretName(name);
 
     return (yield* store.exists(script))
       ? { held: true, secret: script }
@@ -121,15 +133,8 @@ export const secretStoreLayer = Layer.effect(
         )
       );
 
-    return SecretStore.of({
-      add: Effect.fn("SecretStore.add")(function* add(name, value) {
-        yield* run(
-          "Secret store refused the new identity",
-          ["add", name],
-          Redacted.value(value)
-        );
-      }),
-      exists: Effect.fn("SecretStore.exists")(function* exists(name) {
+    const firstExisting = Effect.fn("SecretStore.firstExisting")(
+      function* firstExisting(names: readonly string[]) {
         const listing = yield* Schema.decodeEffect(
           Schema.fromJsonString(Listing)
         )(yield* run("Cannot list the secret store", ["list"])).pipe(
@@ -139,8 +144,24 @@ export const secretStoreLayer = Layer.effect(
           )
         );
 
-        return listing.result.secrets.some((secret) => secret.name === name);
+        return names.find((name) =>
+          listing.result.secrets.some((secret) => secret.name === name)
+        );
+      }
+    );
+
+    return SecretStore.of({
+      add: Effect.fn("SecretStore.add")(function* add(name, value) {
+        yield* run(
+          "Secret store refused the new identity",
+          ["add", name],
+          Redacted.value(value)
+        );
       }),
+      exists: Effect.fn("SecretStore.exists")(function* exists(name) {
+        return (yield* firstExisting([name])) !== undefined;
+      }),
+      firstExisting,
       lease: Effect.fn("SecretStore.lease")(function* lease(name) {
         return Redacted.make(
           yield* run("Secret store refused the identity lease", [

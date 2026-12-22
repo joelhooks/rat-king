@@ -5,6 +5,7 @@ import { Socket } from "node:net";
 import { lowS } from "@rat-king/envelope";
 import type { ManagedIdentity } from "@rat-king/mailbox-client/identity";
 import * as Config from "effect/Config";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import { constVoid } from "effect/Function";
 import * as Schema from "effect/Schema";
@@ -100,8 +101,6 @@ const makeChannel = (socket: Socket) => {
   );
 };
 
-const channels = new Map<number, ReturnType<typeof makeChannel>>();
-
 const grantSocket = (fd: number): Socket => {
   if (fd < 3 || !fstatSync(fd).isSocket()) {
     throw grantFailure();
@@ -110,25 +109,33 @@ const grantSocket = (fd: number): Socket => {
   return new Socket({ fd, readable: true, writable: true });
 };
 
-const channelFor = (fd: number) =>
-  Effect.try({
-    catch: grantFailure,
-    try: () => {
-      const current = channels.get(fd);
+const makeSignerChannels = () => {
+  const channels = new Map<number, Exchange>();
 
-      if (current !== undefined) {
-        return current;
-      }
+  return (fd: number) =>
+    Effect.try({
+      catch: grantFailure,
+      try: () => {
+        const current = channels.get(fd);
 
-      const channel = makeChannel(grantSocket(fd));
+        if (current !== undefined) {
+          return current;
+        }
 
-      channels.set(fd, channel);
+        const channel = makeChannel(grantSocket(fd));
 
-      return channel;
-    },
-  });
+        channels.set(fd, channel);
+
+        return channel;
+      },
+    });
+};
 
 type Exchange = ReturnType<typeof makeChannel>;
+
+const SignerChannels = Context.Reference("RatKing.SignerChannels", {
+  defaultValue: makeSignerChannels,
+});
 
 export const identityFromGrant = Effect.fn("DeskSigner.identity")(
   function* identityFromGrant(exchange: Exchange, name: string, did: string) {
@@ -168,7 +175,7 @@ export const identityFromGrant = Effect.fn("DeskSigner.identity")(
 
 export const bindDeskSigner = Effect.fn("DeskSigner.bind")(
   function* bindDeskSigner(fd: number, name: string, did: string) {
-    const exchange = yield* channelFor(fd);
+    const exchange = yield* SignerChannels.use((channelFor) => channelFor(fd));
 
     return yield* identityFromGrant(exchange, name, did);
   }

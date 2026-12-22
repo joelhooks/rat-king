@@ -44,6 +44,14 @@ it.effect.prop(
       expect(displayed.skips("unseen", turn)).toBe(false);
       failing = false;
       yield* displayed.shown(id, turn);
+      const first = saved;
+      yield* displayed.shown(id, turn);
+      yield* displayed.shown(id);
+      expect(saved).toEqual(first);
+      expect(saved.shownIds).toEqual([...new Set([...journal.shownIds, id])]);
+      expect(saved.shownTurns).toEqual([
+        ...new Set([...journal.shownTurns, turn]),
+      ]);
 
       const reloaded = yield* readerJournal({
         pending: Effect.succeed(journal.pending),

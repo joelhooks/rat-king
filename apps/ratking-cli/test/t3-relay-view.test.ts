@@ -8,13 +8,15 @@ import type { Peeked } from "@rat-king/ratking-client/ratking";
 import {
   Arbitrary,
   Effect,
+  FileSystem,
   Option,
+  Path,
   Result,
   Schema,
   Sink,
   Stream,
 } from "effect";
-import { ChildProcessSpawner } from "effect/process";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { expect } from "vitest";
 
 import { journal } from "../src/t3-journal.ts";
@@ -29,6 +31,201 @@ const store = Effect.acquireRelease(
     Effect.sync(() => {
       db.close();
     })
+);
+
+it.effect(
+  "refuses a temporary database that silently stays in rollback mode",
+  () =>
+    Effect.gen(function* refused() {
+      const db = yield* Effect.acquireRelease(
+        Effect.sync(() => new DatabaseSync("")),
+        (connection) =>
+          Effect.sync(() => {
+            connection.close();
+          })
+      );
+
+      expect(yield* Effect.isFailure(journal(db).init)).toBe(true);
+    }).pipe(Effect.scoped)
+);
+
+it.live.prop(
+  "recovers a committed cursor from the WAL when the writer dies before close",
+  [
+    Arbitrary.schema(
+      Schema.Int.check(Schema.isBetween({ maximum: 1000, minimum: 1 }))
+    ),
+  ],
+  ([seq]) =>
+    Effect.gen(function* replayWal() {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+
+      const file = path.join(
+        yield* fs.makeTempDirectoryScoped(),
+        "wake.sqlite"
+      );
+
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+
+      const writer = yield* spawner.spawn(
+        ChildProcess.make(
+          process.execPath,
+          [
+            "--input-type=module",
+            "-e",
+            `
+    import { DatabaseSync } from "node:sqlite";
+    import { Effect } from "effect";
+    const { journal } = await import(process.argv[1]);
+    const db = new DatabaseSync(process.argv[2]);
+    const receipts = journal(db);
+    Effect.runSync(receipts.init);
+    Effect.runSync(receipts.checkpoint(process.argv[3], Number(process.argv[4])));
+    process.kill(process.pid, "SIGKILL");
+  `,
+            new URL("../src/t3-journal.ts", import.meta.url).href,
+            file,
+            SEAT.name,
+            String(seq),
+          ],
+          { stdin: "ignore" }
+        )
+      );
+
+      const failure = yield* Effect.flip(writer.exitCode).pipe(
+        Effect.timeout("10 seconds")
+      );
+
+      expect(failure.message).toContain("SIGKILL");
+      expect(yield* fs.exists(`${file}-wal`)).toBe(true);
+
+      const db = yield* Effect.acquireRelease(
+        Effect.sync(() => new DatabaseSync(file)),
+        (connection) =>
+          Effect.sync(() => {
+            connection.close();
+          })
+      );
+
+      const receipts = journal(db);
+      yield* receipts.init;
+      expect(yield* receipts.cursor(SEAT.name)).toBe(seq);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 2 } }
+);
+
+it.live.prop(
+  "reopening a full-sync WAL preserves the cursor and first deadline without rewriting unchanged observations",
+  [
+    Arbitrary.schema(
+      Schema.Int.check(Schema.isBetween({ maximum: 1000, minimum: 1 }))
+    ),
+  ],
+  ([seq]) =>
+    Effect.gen(function* restart() {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+
+      const file = path.join(
+        yield* fs.makeTempDirectoryScoped(),
+        "wake.sqlite"
+      );
+
+      const open = Effect.acquireRelease(
+        Effect.sync(() => new DatabaseSync(file)),
+        (db) =>
+          Effect.sync(() => {
+            db.close();
+          })
+      );
+
+      const row = {
+        kind: "message",
+        mailId: "held",
+        quiet: false,
+        reason: "digest",
+        replyAll: [],
+        role: "to" as const,
+        sender: "sender",
+        seq,
+        summary: "held",
+        verdict: "Later" as const,
+        window: seq,
+      };
+
+      yield* Effect.scoped(
+        Effect.gen(function* persist() {
+          const db = yield* open;
+          const receipts = journal(db);
+          yield* receipts.init;
+          expect(db.prepare("PRAGMA journal_mode").get()).toEqual({
+            journal_mode: "wal",
+          });
+          expect(db.prepare("PRAGMA synchronous").get()).toEqual({
+            synchronous: 2,
+          });
+          yield* receipts.checkpoint(SEAT.name, seq - 1);
+          yield* receipts.observe(SEAT.name, row, 10);
+        })
+      );
+      const db = yield* open;
+      const receipts = journal(db);
+      yield* receipts.init;
+      const changes = db.prepare("SELECT total_changes() AS count");
+      const before = changes.get();
+      yield* receipts.checkpoint(SEAT.name, 0);
+      expect(yield* receipts.cursor(SEAT.name)).toBe(seq - 1);
+      expect(yield* receipts.observe(SEAT.name, row, 100)).toEqual({
+        dueAt: 10 + seq,
+        seenAt: 10,
+      });
+      expect(changes.get()).toEqual(before);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 3 } }
+);
+
+it.effect.prop(
+  "a nullable journal fixture repairs a missing verdict or reason without resetting the original observation",
+  [Arbitrary.schema(Schema.Literals(["verdict", "reason"]))],
+  ([missing]) =>
+    Effect.gen(function* repair() {
+      const db = yield* store;
+      const receipts = journal(db);
+
+      yield* receipts.init;
+      db.exec(`CREATE TABLE nullable_mail AS SELECT * FROM t3_mail;
+      DROP TABLE t3_mail;
+      ALTER TABLE nullable_mail RENAME TO t3_mail;
+      CREATE UNIQUE INDEX mail_key ON t3_mail(name, mail_id);`);
+      db.prepare(
+        `INSERT INTO t3_mail (name, mail_id, seen_at, verdict, reason) VALUES (?, 'held', 10, ?, ?)`
+      ).run(
+        SEAT.name,
+        missing === "verdict" ? null : "Now",
+        missing === "reason" ? null : "urgent"
+      );
+      yield* receipts.observe(
+        SEAT.name,
+        {
+          kind: "message",
+          mailId: "held",
+          quiet: false,
+          reason: "urgent",
+          replyAll: [],
+          role: "to",
+          sender: "sender",
+          seq: 1,
+          summary: "held",
+          verdict: "Now",
+        },
+        20
+      );
+      expect(
+        db.prepare("SELECT verdict, reason, seen_at FROM t3_mail").get()
+      ).toEqual({ reason: "urgent", seen_at: 10, verdict: "Now" });
+    }).pipe(Effect.scoped),
+  { arbitrary: { runs: 8 } }
 );
 
 const legacySchema = `CREATE TABLE deliveries (

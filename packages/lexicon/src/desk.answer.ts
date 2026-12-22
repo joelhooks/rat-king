@@ -2,15 +2,15 @@ import * as Schema from "effect/Schema";
 
 import * as Runtime from "./runtime.ts";
 
-export const Main = Schema.StructWithRest(
+export const Main = Runtime.lexObject(
   Schema.Struct({
     $type: Schema.Literal("sh.mschf.ratking.desk.answer"),
     inReplyTo: Runtime.lexString({ format: "tid", type: "string" }).pipe(
       Schema.brand("Lexicon:tid")
     ),
-    itemId: Runtime.lexString({ type: "string" }),
-    note: Schema.optionalKey(Runtime.lexString({ type: "string" })),
-    project: Runtime.lexString({ type: "string" }),
+    itemId: Schema.String,
+    note: Schema.optionalKey(Schema.String),
+    project: Schema.String,
     rows: Schema.optionalKey(Runtime.DataMap),
     specificsHash: Schema.optionalKey(
       Runtime.lexString({
@@ -27,8 +27,7 @@ export const Main = Schema.StructWithRest(
       })
     ),
     values: Runtime.DataMap,
-  }),
-  [Schema.Record(Schema.String, Runtime.Data)]
+  })
 );
 
 export type MainValue = typeof Main.Type;

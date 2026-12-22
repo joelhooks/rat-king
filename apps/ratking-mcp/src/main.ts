@@ -4,7 +4,10 @@ import { directoryLayer } from "@rat-king/ratking-client/directory";
 import { issuerLayer } from "@rat-king/ratking-client/issuer";
 import { ratKingLayer } from "@rat-king/ratking-client/ratking";
 import { secretStoreLayer } from "@rat-king/ratking-client/secrets";
-import { Effect, Layer, Logger } from "effect";
+import { Owner } from "@rat-king/work-domain";
+import { workClientHttp } from "@rat-king/work-host/api";
+import { workRegistration } from "@rat-king/work-host/mcp";
+import { Config, Effect, Layer, Logger, Option, Schema } from "effect";
 import { McpProtocol, McpServer } from "effect/ai";
 import { FetchHttpClient } from "effect/http";
 
@@ -20,8 +23,30 @@ export const clientLayer = ratKingLayer.pipe(
   Layer.provide(Layer.merge(NodeServices.layer, FetchHttpClient.layer))
 );
 
+const optionalWorkRegistration = (name: string) =>
+  Layer.unwrap(
+    Effect.gen(function* configureOptionalWork() {
+      const url = yield* Config.option(
+        Config.NonEmptyString("RATKING_WORK_URL")
+      );
+
+      const token = yield* Config.option(
+        Config.Redacted("RATKING_WORK_BEARER")
+      );
+
+      if (Option.isNone(url) || Option.isNone(token)) {
+        return Layer.empty;
+      }
+
+      const owner = yield* Schema.decodeEffect(Owner)(name);
+      const client = yield* workClientHttp(url.value, token.value);
+
+      return workRegistration({ client, owner });
+    })
+  ).pipe(Layer.provide(FetchHttpClient.layer));
+
 const configuredServer = (name: string) =>
-  registration(name).pipe(
+  Layer.mergeAll(registration(name), optionalWorkRegistration(name)).pipe(
     Layer.provide(clientLayer),
     Layer.provide(
       McpServer.layerStdio({

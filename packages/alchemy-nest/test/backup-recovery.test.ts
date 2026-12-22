@@ -25,6 +25,7 @@ const bounded = new Set([
   "cgroup",
   "publish-gate",
   "pack",
+  "pack-pauses",
   "gzip local",
   "share-open",
   "share-copy",
@@ -98,7 +99,7 @@ const labelOf = (argv: readonly string[]) => {
 const publication = (label: string) =>
   label.startsWith("share-") ||
   label.startsWith("gzip") ||
-  ["pack", "cleanup", "retention"].includes(label);
+  ["pack", "pack-pauses", "cleanup", "retention"].includes(label);
 
 const violationsOf = (model: Model, label: string) => {
   const [verb, unit] = label.split(" ");
@@ -208,7 +209,9 @@ it.effect.prop(
 
       const clean =
         faulted === -1 ||
-        ["cgroup", "publish-gate", "retention"].includes(calls[faulted] ?? "");
+        ["cgroup", "publish-gate", "pack-pauses", "retention"].includes(
+          calls[faulted] ?? ""
+        );
 
       expect(Exit.isSuccess(exit)).toBe(clean);
 

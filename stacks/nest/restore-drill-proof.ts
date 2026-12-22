@@ -2,7 +2,16 @@
 import { networkInterfaces } from "node:os";
 
 import { NodeServices, NodeCrypto } from "@effect/platform-node";
-import { Clock, Effect, Exit, FileSystem, Schema, Layer } from "effect";
+import {
+  Clock,
+  Effect,
+  Exit,
+  FileSystem,
+  Schema,
+  Layer,
+  Option,
+  Ref,
+} from "effect";
 import type { Cause } from "effect";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import { FetchHttpClient, HttpBody, HttpClient } from "effect/http";
@@ -132,12 +141,16 @@ const writeMetadata = Effect.fn("writeMetadata")(function* writeMetadata(
   yield* fs.writeFileString(path, data, { mode: 0o600 });
 });
 
-const progress = createProofProgress(
-  Effect.fn("reportProgress")(function* reportProgress(state: ProofProgress) {
-    yield* Effect.logInfo(JSON.stringify({ proofProgress: state }));
-    yield* writeMetadata(`${root}/proof-progress.json`, JSON.stringify(state));
-  })
-);
+const makeProgress = () =>
+  createProofProgress(
+    Effect.fn("reportProgress")(function* reportProgress(state: ProofProgress) {
+      yield* Effect.logInfo(JSON.stringify({ proofProgress: state }));
+      yield* writeMetadata(
+        `${root}/proof-progress.json`,
+        JSON.stringify(state)
+      );
+    })
+  );
 
 type RequestFailure =
   | HttpClientError.HttpClientError
@@ -145,16 +158,15 @@ type RequestFailure =
   | Schema.SchemaError
   | Cause.TimeoutError;
 
-const proofFailures: ProofFailure[] = [];
+interface Fixture {
+  readonly restore: Effect.Effect<void, RequestFailure>;
+  readonly reload: Effect.Effect<void, RequestFailure>;
+}
 
-let fixture:
-  | {
-      readonly restore: Effect.Effect<void, RequestFailure>;
-      readonly reload: Effect.Effect<void, RequestFailure>;
-    }
-  | undefined;
-
-const program = Effect.gen(function* restoreProof() {
+const program = Effect.fnUntraced(function* restoreProof(
+  progress: ReturnType<typeof makeProgress>,
+  fixture: Ref.Ref<Option.Option<Fixture>>
+) {
   yield* progress.run(
     "namespace",
     Effect.suspend(() =>
@@ -267,10 +279,11 @@ const program = Effect.gen(function* restoreProof() {
     Effect.asVoid
   );
 
-  fixture = {
-    reload,
-    restore: put(loaded.original),
-  };
+  yield* Ref.set(
+    fixture,
+    Option.some({ reload, restore: put(loaded.original) })
+  );
+
   const probeDid = "did:web:restore-drill.invalid";
 
   const signingKey = yield* progress.run(
@@ -561,29 +574,47 @@ const program = Effect.gen(function* restoreProof() {
   );
 });
 
-const cleanup = Effect.suspend(() => {
-  const acquired = fixture;
+const run = Effect.gen(function* runProof() {
+  const progress = makeProgress();
+  const fixture = yield* Ref.make(Option.none<Fixture>());
+  const proofFailures = yield* Ref.make<readonly ProofFailure[]>([]);
 
-  return acquired === undefined
-    ? Effect.void
-    : progress
-        .run("restore-auth", acquired.restore)
-        .pipe(Effect.andThen(progress.run("restore-reload", acquired.reload)));
-});
+  const cleanup = Ref.get(fixture).pipe(
+    Effect.flatMap(
+      Option.match({
+        onNone: () => Effect.void,
+        onSome: (acquired) =>
+          progress
+            .run("restore-auth", acquired.restore)
+            .pipe(
+              Effect.andThen(progress.run("restore-reload", acquired.reload))
+            ),
+      })
+    )
+  );
 
-const report = Effect.fn("reportFailure")(function* reportFailure(
-  failure: ProofFailure
-) {
-  proofFailures.push(failure);
-  yield* Effect.logError(JSON.stringify(failure));
-  yield* writeMetadata(
-    `${root}/proof-errors.json`,
-    JSON.stringify(proofFailures)
+  const report = Effect.fn("reportFailure")(function* reportFailure(
+    failure: ProofFailure
+  ) {
+    const failures = yield* Ref.updateAndGet(proofFailures, (prior) => [
+      ...prior,
+      failure,
+    ]);
+
+    yield* Effect.logError(JSON.stringify(failure));
+    yield* writeMetadata(`${root}/proof-errors.json`, JSON.stringify(failures));
+  });
+
+  return yield* withProofCleanup(
+    program(progress, fixture),
+    cleanup,
+    report,
+    progress.snapshot
   );
 });
 
 const exit = await Effect.runPromiseExit(
-  withProofCleanup(program, cleanup, report, progress.snapshot).pipe(
+  run.pipe(
     Effect.provide([
       Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
       FetchHttpClient.layer,

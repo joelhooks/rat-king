@@ -1,10 +1,13 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
+import * as Defs from "@rat-king/lexicon/defs";
 import { Directory } from "@rat-king/ratking-client/directory";
 import * as Outbox from "@rat-king/ratking-client/outbox";
 import { ProcessProbe } from "@rat-king/ratking-client/process-probe";
 import { HeartbeatJson } from "@rat-king/ratking-client/reader-health";
+import { readReceipts } from "@rat-king/ratking-client/receipt-ledger";
 import {
+  Clock,
   ConfigProvider,
   Console,
   DateTime,
@@ -20,6 +23,95 @@ import { harness } from "../../../packages/pi-ratking/test/harness.ts";
 import { cliLogger, runRatking } from "../src/main.ts";
 import { Wiring } from "../src/session.ts";
 import { captured, fakeMailbox, people, seeded } from "./fixture.ts";
+
+it.live.prop(
+  "a CLI-only send repairs accepted receipts without replaying or expiring unrelated parked mail",
+  [Schema.Boolean],
+  ([expired]) =>
+    Effect.gen(function* localRepair() {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const state = yield* fs.makeTempDirectoryScoped();
+      const paths = Outbox.outboxPaths(path, state, "tester");
+      const who = yield* people;
+      const mailbox = fakeMailbox([]);
+      const wiring = harness(state, mailbox.http, [], { secrets: seeded(who) });
+      yield* Directory.use((directory) =>
+        directory.record("peer", who.peerDocument)
+      ).pipe(Effect.provide(wiring));
+
+      const now = yield* Clock.currentTimeMillis;
+      const id = "222222222222a";
+
+      for (const messageId of [id, "222222222222b"]) {
+        const envelope = yield* Schema.decodeUnknownEffect(
+          Defs.EncryptedEnvelope
+        )({
+          aad: {
+            messageId,
+            recipientDid: who.peer.did,
+            recipientKeyId: `${who.peer.did}#encryption`,
+            senderDid: who.tester.did,
+          },
+          ciphertext: { $bytes: "AQ==" },
+          enc: { $bytes: "AQ==" },
+          suite: { aeadId: 0, kdfId: 0, kemId: 0 },
+          version: 1,
+        });
+
+        const entry: Outbox.OutboxEntryValue = {
+          deliverBy: expired ? now : now + 60_000,
+          envelope,
+          from: "tester",
+          heldUntil: 0,
+          intent: { wakeReason: "to", woke: true },
+          messageId,
+          queuedAt: now,
+          reason: "parked",
+          senderDid: who.tester.did,
+          to: "peer",
+          version: 1,
+        };
+
+        const file = yield* Outbox.enqueue(paths, entry, 0);
+
+        if (messageId === id) {
+          yield* Outbox.deferReceipt(file, entry, {
+            acceptedAt: now,
+            ackedAt: "unknown",
+            from: "tester",
+            id,
+            recipientGeneration: "unknown",
+            senderSession: "original",
+            seq: 1,
+            to: "peer",
+          });
+        }
+      }
+
+      yield* runRatking([
+        "send",
+        "--as",
+        "tester",
+        "--to",
+        "peer",
+        "--body",
+        "new mail",
+        "--json",
+      ]).pipe(
+        Effect.provideService(Console.Console, captured().console),
+        Effect.provideService(Wiring, wiring)
+      );
+
+      expect(mailbox.sends).toHaveLength(1);
+      expect(yield* readReceipts(state, { from: "tester" })).toContainEqual(
+        expect.objectContaining({ id, senderSession: "original" })
+      );
+      expect(yield* Outbox.count(paths)).toBe(1);
+      expect(yield* fs.exists(paths.failed)).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 4 }, timeout: 30_000 }
+);
 
 const LIVE_PID = 4242;
 

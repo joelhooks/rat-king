@@ -13,6 +13,7 @@ import { AlarmSourcesOff } from "./alarm-config.ts";
 import { BACKUP_OWNER, backupCover } from "./alarm-maintenance.ts";
 import { nodeService, storeService } from "./backup.ts";
 import { healthScript } from "./health-script.ts";
+import { mirrorHealth } from "./mirror-health.ts";
 import {
   readStopMemoryJournal,
   rememberStopMemory,
@@ -153,6 +154,7 @@ export const Facts = Schema.Struct({
       foreign: Schema.optionalKey(Schema.Array(Schema.String)),
     })
   ),
+  mirrorLagSeconds: Schema.optionalKey(Count),
   objectHistory: Schema.optionalKey(Schema.Array(ObjectSample)),
   observedAt: Instant,
   retention: Schema.NullOr(Run),
@@ -232,7 +234,7 @@ const planned = (finding: string) =>
 const millis = (instant: DateTime.Utc | null) =>
   instant === null ? undefined : DateTime.toEpochMillis(instant);
 
-const backupStopping = (facts: HealthFacts) => {
+const backupStopping = (facts: HealthFacts, graceMs = 0) => {
   const run = facts.backup.lastRun;
   const start = millis(run?.startedAt ?? null);
   const end = millis(run?.endedAt ?? null);
@@ -246,7 +248,7 @@ const backupStopping = (facts: HealthFacts) => {
           start,
         });
 
-  return cover !== undefined && cover.start <= at && at <= cover.end;
+  return cover !== undefined && cover.start <= at && at <= cover.end + graceMs;
 };
 
 const insideBackupRun = (enteredAt: number, facts: HealthFacts) => {
@@ -555,6 +557,20 @@ const backupFindings = (facts: HealthFacts): Findings => {
   const failures: string[] = [];
   const warnings: string[] = [];
   const { newest, lastRun } = facts.backup;
+  const maintenance: string[] = [];
+
+  const mirror = backupStopping(facts, Duration.toMillis(Duration.minutes(5)))
+    ? maintenance
+    : failures;
+
+  if ("backup.mirror" in facts.unavailable) {
+    mirror.push("cells mirror unavailable");
+  } else if (
+    facts.mirrorLagSeconds !== undefined &&
+    facts.mirrorLagSeconds > 300
+  ) {
+    mirror.push(`cells mirror cursor ${facts.mirrorLagSeconds}s behind`);
+  }
 
   if (newest === null && !("backup.newest" in facts.unavailable)) {
     failures.push("no complete backup");
@@ -590,7 +606,7 @@ const backupFindings = (facts: HealthFacts): Findings => {
     warnings.push(`backup stop ${lastRun.stopMs} ms`);
   }
 
-  return { failures, warnings };
+  return { failures, maintenance, warnings };
 };
 
 const statusOf = (findings: Findings): typeof Status.Type => {
@@ -650,9 +666,9 @@ export const assess = (
     },
     {
       failures: [],
-      warnings: Object.entries(facts.unavailable).map(
-        ([field, reason]) => `${field} unavailable: ${reason}`
-      ),
+      warnings: Object.entries(facts.unavailable)
+        .filter(([field]) => field !== "backup.mirror")
+        .map(([field, reason]) => `${field} unavailable: ${reason}`),
     },
   ];
 
@@ -925,6 +941,7 @@ const Slots = Schema.fromJsonString(
 
 export interface HealthInput {
   readonly backupRoot: string;
+  readonly mirrorRoot?: string | undefined;
   readonly bucket: string;
   readonly dataRoot: string;
   readonly healthUrl: string;
@@ -1193,6 +1210,23 @@ export const collectHealth = Effect.fn("Nest.health")(function* collectHealth(
       health: field("health", health),
       lastRun: field("backup.lastRun", lastRun),
       listeners: field("listeners", listeners),
+      mirror:
+        input.mirrorRoot === undefined
+          ? Effect.succeed(null)
+          : field(
+              "backup.mirror",
+              stdout([
+                "/usr/bin/python3",
+                "-c",
+                mirrorHealth,
+                input.mirrorRoot,
+                input.bucket,
+              ]).pipe(
+                Effect.flatMap(
+                  Schema.decodeEffect(Schema.fromJsonString(Count))
+                )
+              )
+            ),
       newest: field("backup.newest", newest),
       nextRun: field(
         "backup.nextRun",
@@ -1229,7 +1263,10 @@ export const collectHealth = Effect.fn("Nest.health")(function* collectHealth(
     DateTime.toEpochMillis(observedAt)
   );
 
+  const lag = facts.mirror === null ? {} : { mirrorLagSeconds: facts.mirror };
+
   return {
+    ...lag,
     backup: {
       lastRun: facts.lastRun?.run ?? null,
       newest: facts.newest,

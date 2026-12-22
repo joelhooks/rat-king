@@ -2,10 +2,30 @@ import { it } from "@effect/vitest";
 import { Effect, Schema } from "effect";
 import { expect } from "vitest";
 
-import { stageOwnedUnit } from "../../../stacks/nest/ship-unit-stage.ts";
+import {
+  expectedRestarts,
+  stageOwnedUnit,
+} from "../../../stacks/nest/ship-unit-stage.ts";
 import { makeFakeShell } from "../src/fake-shell.ts";
 import { textDigest } from "../src/files.ts";
 import { renderUnit, unitPath } from "../src/systemd.ts";
+
+it.prop(
+  "changing the weed unit announces a storage and dependent celld restart",
+  [Schema.Boolean, Schema.Boolean],
+  ([scoped, changed]) => {
+    const resource = {
+      action: changed ? "update" : "noop",
+      fqn: scoped ? "fleet/store/server" : "store/server",
+      resourceType: "RatsNest.SystemdUnit",
+    };
+
+    expect(expectedRestarts([resource])).toEqual({
+      celld: changed,
+      seaweedfs: changed,
+    });
+  }
+);
 
 it.effect.prop(
   "unit staging writes the new declaration before control, but never overwrites foreign drift",

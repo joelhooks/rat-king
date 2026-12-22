@@ -59,23 +59,19 @@ export type RetirementValue = typeof Retirement.Type;
 
 export type Event = List.OutputValue["events"][number];
 
-export interface Transaction {
+export interface ReadTransaction {
   readonly admissionsThrough: (
     through: number,
     limit: number
   ) => readonly Message[];
   readonly attentionPreferences: () => Prefs.MainValue | undefined;
   readonly attentionStatus: () => Status.MainValue | undefined;
-  readonly setAttentionPreferences: (prefs: Prefs.MainValue) => void;
-  readonly setAttentionStatus: (status: Status.MainValue) => void;
   readonly admissionsById: (id: string) => readonly Message[];
   readonly delivered: () => readonly Message[];
   readonly pendingDelegations: () => readonly Message[];
   readonly recipient: () => string;
   readonly get: (sender: string, tid: string) => Message | undefined;
-  readonly put: (message: Message) => void;
   readonly watermark: () => number;
-  readonly append: (event: Event) => void;
   readonly events: (
     after: number,
     through: number,
@@ -86,17 +82,27 @@ export interface Transaction {
     limit: number
   ) => readonly Message[];
   readonly lease: () => LeaseValue | undefined;
-  readonly setLease: (lease: LeaseValue) => void;
-  readonly cursorSecret: () => Uint8Array;
   readonly document: () => Defs.DidDocumentValue | undefined;
-  readonly setDocument: (document: Defs.DidDocumentValue) => void;
   readonly retirement: () => RetirementValue | undefined;
+}
+
+export interface Transaction extends ReadTransaction {
+  readonly setAttentionPreferences: (prefs: Prefs.MainValue) => void;
+  readonly setAttentionStatus: (status: Status.MainValue) => void;
+  readonly put: (message: Message) => void;
+  readonly append: (event: Event) => void;
+  readonly setLease: (lease: LeaseValue) => void;
+  readonly setDocument: (document: Defs.DidDocumentValue) => void;
   readonly setRetirement: (retirement: RetirementValue | undefined) => void;
 }
 
 export class MailboxStore extends Context.Service<
   MailboxStore,
   {
+    readonly cursorSecret: () => Uint8Array;
+    readonly readTransaction: <A>(
+      operation: (tx: ReadTransaction) => A
+    ) => Effect.Effect<A, XrpcFailure>;
     readonly transaction: <A>(
       operation: (tx: Transaction) => A
     ) => Effect.Effect<A, XrpcFailure>;

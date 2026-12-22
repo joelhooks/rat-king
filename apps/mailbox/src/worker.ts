@@ -102,7 +102,6 @@ import { mailboxCall } from "./name-tickets.ts";
 import {
   observeIssuerRead,
   lookupReach,
-  sameLookupDid,
   withLookupBindings,
 } from "./peer-lookup-dispatch.ts";
 import type { LookupDispatchObservation } from "./peer-lookup-dispatch.ts";
@@ -204,6 +203,7 @@ const unknownPosition = () => ({});
 
 const RouteResult = Schema.Struct({
   body: Schema.String,
+  replayed: Schema.optionalKey(Schema.Boolean),
   seq: Schema.optionalKey(Schema.Int),
   status: Schema.Int,
 });
@@ -215,22 +215,6 @@ const MessagePosition = Schema.Struct({
     messageId: Schema.String,
     senderDid: Schema.String,
   }),
-});
-
-const armTraffic = Effect.fn("Traffic.arm")(function* arm(
-  ctx: DurableObjectState,
-  lookupWake: AsyncLocalStorage<() => void>
-) {
-  const now = yield* Clock.currentTimeMillis;
-  const alarm = yield* Effect.promise(() => ctx.storage.getAlarm());
-
-  if (alarm === null || alarm > now + 1000) {
-    yield* Effect.promise(() => {
-      lookupWake.getStore()?.();
-
-      return ctx.storage.setAlarm(now + 1000);
-    });
-  }
 });
 
 const flushTraffic = Effect.fn("Traffic.flush")(function* flush(
@@ -261,7 +245,6 @@ export class Mailbox extends DurableObject<Bindings> {
   private readonly store;
   private readonly sql;
   private readonly feedSockets;
-  private readonly lookupWake = new AsyncLocalStorage<() => void>();
   private readonly lookupScope: AsyncLocalStorage<LookupDispatchObservation>;
 
   constructor(ctx: DurableObjectState, bindings: Bindings) {
@@ -332,25 +315,21 @@ export class Mailbox extends DurableObject<Bindings> {
           ctx.waitUntil(Effect.runPromise(this.flushNameState()));
         }
       },
-      armTraffic(this.ctx, this.lookupWake),
       env.DELEGATION === "true",
       {
-        transaction: (operation, staged) =>
+        transaction: (operation, shouldArm) =>
           ctx.storage.transaction((tx) =>
             Effect.runPromise(
-              Effect.gen(function* standingCommit() {
+              Effect.gen(function* mailboxCommit() {
                 const result = operation();
 
-                if (
-                  staged() &&
-                  env.ISSUER !== undefined &&
-                  recipient !== trafficDid
-                ) {
+                if (shouldArm()) {
                   const alarm = yield* Effect.promise(() => tx.getAlarm());
                   const now = yield* Clock.currentTimeMillis;
-                  yield* Effect.promise(() =>
-                    tx.setAlarm(Math.min(alarm ?? Infinity, now + 1000))
-                  );
+
+                  if (alarm === null || alarm > now + 1000) {
+                    yield* Effect.promise(() => tx.setAlarm(now + 1000));
+                  }
                 }
 
                 return result;
@@ -359,7 +338,32 @@ export class Mailbox extends DurableObject<Bindings> {
           ),
       }
     );
+
+    if (recipient !== trafficDid && this.hasPendingOutbox()) {
+      void ctx.blockConcurrencyWhile(() =>
+        Effect.runPromise(
+          Effect.gen(function* recoverOutboxAlarm() {
+            const alarm = yield* Effect.promise(() => ctx.storage.getAlarm());
+
+            if (alarm === null) {
+              const now = yield* Clock.currentTimeMillis;
+              yield* Effect.promise(() => ctx.storage.setAlarm(now + 1000));
+            }
+          })
+        )
+      );
+    }
   }
+
+  private hasPendingOutbox() {
+    return (
+      [...this.sql.exec("SELECT 1 FROM traffic_outbox LIMIT 1")].length > 0 ||
+      this.hasPendingDelegations() ||
+      (this.env.ISSUER !== undefined &&
+        [...this.sql.exec("SELECT 1 FROM name_outbox LIMIT 1")].length > 0)
+    );
+  }
+
   recordTraffic(json: string) {
     const entries = Schema.decodeUnknownSync(
       Schema.fromJsonString(
@@ -519,7 +523,7 @@ export class Mailbox extends DurableObject<Bindings> {
       Effect.gen(function* publicAttentionStatus() {
         const store = yield* MailboxStore;
 
-        return yield* store.transaction((tx) =>
+        return yield* store.readTransaction((tx) =>
           JSON.stringify(tx.attentionStatus() ?? defaultStatus())
         );
       }).pipe(Effect.provide(this.store))
@@ -600,18 +604,13 @@ export class Mailbox extends DurableObject<Bindings> {
           return yield* failure("Forbidden", 403);
         }
 
-        yield* acceptDelegated(copy);
-        const store = yield* MailboxStore;
+        const admission = yield* acceptDelegated(copy);
 
-        const receipt = yield* store.transaction(
-          (tx) => tx.get(copy.envelope.aad.senderDid, copy.copyId)?.admission
-        );
-
-        if (receipt !== undefined) {
+        if (Option.isSome(admission)) {
           yield* wakeHosted(
             env,
             copy.delegateDid,
-            JSON.stringify({ receipt }),
+            JSON.stringify({ receipt: admission.value }),
             ctx
           );
         }
@@ -624,14 +623,21 @@ export class Mailbox extends DurableObject<Bindings> {
   route(request: XrpcRequest, issuer: string) {
     const { env } = this;
 
-    const layer = mailboxHandlers({
-      delegation: env.DELEGATION === "true",
-      operators: didAllowlist(this.env.OPERATOR_DIDS),
-      resolvers: didAllowlist(this.env.LEASE_RESOLVERS),
-      staticDocuments: Schema.decodeSync(
-        Schema.fromJsonString(Schema.Array(Defs.DidDocument))
-      )(documentsJson(this.env)),
-    }).pipe(
+    let replayed = false;
+
+    const layer = mailboxHandlers(
+      {
+        delegation: env.DELEGATION === "true",
+        operators: didAllowlist(this.env.OPERATOR_DIDS),
+        resolvers: didAllowlist(this.env.LEASE_RESOLVERS),
+        staticDocuments: Schema.decodeSync(
+          Schema.fromJsonString(Schema.Array(Defs.DidDocument))
+        )(documentsJson(this.env)),
+      },
+      () => {
+        replayed = true;
+      }
+    ).pipe(
       Layer.provide(
         Layer.succeed(SenderFence, {
           check: Effect.fn("SenderFence.check")(function* check(
@@ -716,6 +722,7 @@ export class Mailbox extends DurableObject<Bindings> {
       }).pipe(
         Effect.map((response) => ({
           body: JSON.stringify(response.body) ?? "",
+          replayed,
           status: response.status,
         })),
         Effect.provide(serverLayer.pipe(Layer.provide(layer))),
@@ -750,7 +757,7 @@ export class Mailbox extends DurableObject<Bindings> {
     return Schema.decodeUnknownEffect(MessagePosition)(request.input).pipe(
       Effect.flatMap(({ message }) =>
         MailboxStore.use((store) =>
-          store.transaction((tx) => {
+          store.readTransaction((tx) => {
             const stored = tx.get(message.senderDid, message.messageId);
 
             return stored === undefined ? {} : { seq: stored.admission.seq };
@@ -834,7 +841,9 @@ export class Mailbox extends DurableObject<Bindings> {
         const store = yield* MailboxStore;
         const now = yield* Clock.currentTimeMillis;
 
-        return yield* store.transaction((tx) => presenceOf(tx.lease(), now));
+        return yield* store.readTransaction((tx) =>
+          presenceOf(tx.lease(), now)
+        );
       }).pipe(Effect.provide(this.store))
     );
   }
@@ -872,7 +881,7 @@ export class Mailbox extends DurableObject<Bindings> {
   standingRevision() {
     return Effect.runPromise(
       MailboxStore.use((store) =>
-        store.transaction((tx) =>
+        store.readTransaction((tx) =>
           Schema.encodeSync(Schema.fromJsonString(NameState))(
             standingState(this.sql, tx)
           )
@@ -968,7 +977,7 @@ export class Mailbox extends DurableObject<Bindings> {
   retirement() {
     return Effect.runPromise(
       MailboxStore.use((store) =>
-        store.transaction((tx) => {
+        store.readTransaction((tx) => {
           const current = tx.retirement();
 
           return current === undefined
@@ -985,7 +994,7 @@ export class Mailbox extends DurableObject<Bindings> {
 
     return Effect.runPromise(
       MailboxStore.use((store) =>
-        store.transaction((tx) => {
+        store.readTransaction((tx) => {
           const { exists, retirement } = standingOf(tx, staticDocuments);
 
           return {
@@ -1005,7 +1014,7 @@ export class Mailbox extends DurableObject<Bindings> {
   }
   private readRegisteredDocument() {
     return MailboxStore.use((store) =>
-      store.transaction((tx) => {
+      store.readTransaction((tx) => {
         const document = tx.document();
 
         return document === undefined ? undefined : JSON.stringify(document);
@@ -1019,20 +1028,11 @@ export class Mailbox extends DurableObject<Bindings> {
 
   observedRegisteredDocument(candidate: string) {
     const trace = newLookupTrace();
-    const recipient = this.ctx.id.name;
-
-    const observe = () => {
-      if (recipient !== undefined && sameLookupDid(recipient, candidate)) {
-        trace.wake = "attempted";
-      }
-    };
 
     return this.lookupScope.run({ candidate, trace }, () =>
-      this.lookupWake.run(observe, () =>
-        Effect.runPromise(
-          this.readRegisteredDocument().pipe(
-            Effect.map((document) => ({ document, reach: lookupReach(trace) }))
-          )
+      Effect.runPromise(
+        this.readRegisteredDocument().pipe(
+          Effect.map((document) => ({ document, reach: lookupReach(trace) }))
         )
       )
     );
@@ -1171,7 +1171,7 @@ export class Mailbox extends DurableObject<Bindings> {
 
           const store = yield* MailboxStore;
           const now = yield* Clock.currentTimeMillis;
-          yield* store.transaction((tx) => {
+          yield* store.readTransaction((tx) => {
             if (params.recipientDid !== tx.recipient()) {
               throw failure("Forbidden", 403);
             }
@@ -1281,7 +1281,7 @@ export class Mailbox extends DurableObject<Bindings> {
 
           const store = yield* MailboxStore;
           const now = yield* Clock.currentTimeMillis;
-          yield* store.transaction((tx) => {
+          yield* store.readTransaction((tx) => {
             validLease(tx, attachment, now);
 
             const current = Schema.decodeUnknownSync(SocketAttachment)(
@@ -1442,12 +1442,7 @@ export class Mailbox extends DurableObject<Bindings> {
       }
     }
 
-    if (
-      pendingTraffic(this.sql).length > 0 ||
-      this.hasPendingDelegations() ||
-      (this.env.ISSUER !== undefined &&
-        pendingNameState(this.sql) !== undefined)
-    ) {
+    if (this.hasPendingOutbox()) {
       deadline = Math.min(
         deadline,
         Effect.runSync(Clock.currentTimeMillis) + 1000
@@ -2199,7 +2194,7 @@ const handleRequest = (
   env: Bindings,
   scope: RequestScope,
   context?: Pick<ExecutionContext, "waitUntil">
-) =>
+): Effect.Effect<Response, Schema.SchemaError | XrpcFailure> =>
   Effect.gen(function* handle() {
     const url = new URL(request.url);
 
@@ -2416,7 +2411,11 @@ const handleRequest = (
 
     yield* cacheDirectoryDocument(nsid, response, env, transport);
 
-    if (nsid === Send.Method.nsid && response.status === 200) {
+    if (
+      nsid === Send.Method.nsid &&
+      response.status === 200 &&
+      response.replayed !== true
+    ) {
       yield* wakeHosted(env, recipient, response.body, context).pipe(
         Effect.ignore
       );
@@ -2429,7 +2428,7 @@ export const fetchRequest = (
   request: Request,
   env: Bindings,
   context?: Pick<ExecutionContext, "waitUntil">
-) => {
+): Effect.Effect<Response, Schema.SchemaError> => {
   const nsid = new URL(request.url).pathname.slice("/xrpc/".length);
 
   const scope: RequestScope = {
@@ -2464,7 +2463,8 @@ export default {
     request: Request,
     env: Bindings,
     context?: Pick<ExecutionContext, "waitUntil">
-  ) => Effect.runPromise(fetchRequest(request, env, context)),
+  ): Promise<Response> =>
+    Effect.runPromise(fetchRequest(request, env, context)),
   scheduled: (
     _controller: ScheduledController,
     env: Bindings,

@@ -11,10 +11,12 @@ import { Directory } from "@rat-king/ratking-client/directory";
 import {
   didFor,
   provisionLabel,
+  scriptSecretName,
   secretName,
 } from "@rat-king/ratking-client/name";
 import { PayloadJson } from "@rat-king/ratking-client/payload";
 import { Inbox, RatKing } from "@rat-king/ratking-client/ratking";
+import { readReceipts } from "@rat-king/ratking-client/receipt-ledger";
 import {
   Arbitrary,
   Deferred,
@@ -379,7 +381,7 @@ it.live.prop(
 
 it.live.prop(
   "command issuer registration works through ratking send in both secret modes",
-  [Arbitrary.schema(Schema.Literals(["systemd", "agent-secrets"]))],
+  [Arbitrary.schema(Schema.Literals(["systemd", "agent-secrets", "script"]))],
   ([secretMode]) =>
     Effect.gen(function* commandIssuerModes() {
       const fs = yield* FileSystem.FileSystem;
@@ -415,6 +417,7 @@ it.live.prop(
       );
 
       const markerPath = path.join(workspace, "registered.txt");
+      const calls = path.join(workspace, "store-calls.txt");
 
       const issuerScript = path.join(workspace, "issuer.mjs");
 
@@ -433,7 +436,10 @@ it.live.prop(
         { mode: 0o700 }
       );
 
-      const senderSecretName = secretName("tester");
+      const senderSecretName =
+        secretMode === "script"
+          ? scriptSecretName("tester")
+          : secretName("tester");
 
       const senderJson = JSON.stringify(sender);
 
@@ -448,7 +454,8 @@ it.live.prop(
       };
 
       const env = {
-        RAT_KING_SECRET_SOURCE: secretMode,
+        RAT_KING_SECRET_SOURCE:
+          secretMode === "script" ? "agent-secrets" : secretMode,
       };
 
       if (secretMode === "systemd") {
@@ -462,6 +469,14 @@ it.live.prop(
       } else {
         const secretsBin = path.join(workspace, "fake-secrets.mjs");
 
+        const available =
+          secretMode === "script"
+            ? [{ name: senderSecretName }]
+            : [
+                { name: scriptSecretName("tester") },
+                { name: senderSecretName },
+              ];
+
         const secretFile = path.join(workspace, "sender-secret.json");
 
         yield* fs.writeFileString(secretFile, senderJson, { mode: 0o600 });
@@ -472,8 +487,9 @@ it.live.prop(
             `#!${process.execPath}`,
             'import * as fs from "node:fs";',
             "const args = process.argv.slice(2).filter((arg) => arg !== '--no-update-check');",
+            `fs.appendFileSync(${JSON.stringify(calls)}, args[0] + "\\n");`,
             'if (args[0] === "list") {',
-            `  process.stdout.write(JSON.stringify({ ok: true, result: { secrets: [{ name: ${JSON.stringify(senderSecretName)} }] } }));`,
+            `  process.stdout.write(JSON.stringify({ ok: true, result: { secrets: ${JSON.stringify(available)} } }));`,
             "  process.exit(0);",
             "}",
             `if (args[0] === "lease" && args[1] === ${JSON.stringify(senderSecretName)}) {`,
@@ -513,6 +529,10 @@ it.live.prop(
       expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
 
       expect(yield* fs.readFileString(markerPath)).toBe(sender.did);
+
+      if (secretMode !== "systemd") {
+        expect(yield* fs.readFileString(calls)).toBe("list\nlease\n");
+      }
 
       expect(mailbox.sends).toHaveLength(1);
 
@@ -963,6 +983,9 @@ it.live.prop(
       const report = yield* Schema.decodeUnknownEffect(
         Schema.fromJsonString(SentReport)
       )(result.stdout.trim());
+
+      const receipts = yield* readReceipts(stateDir, { from: t3Row });
+      expect(receipts.map((row) => row.id)).toEqual([report.delivered.id]);
 
       const indexedFile = path.join(
         stateDir,

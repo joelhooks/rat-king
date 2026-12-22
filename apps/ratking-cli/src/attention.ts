@@ -11,6 +11,7 @@ import { Clock, DateTime, Effect, Option, Predicate, Schema } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
 
 import { Usage } from "./faults.ts";
+import { locateRead } from "./inbox.ts";
 import type { Report } from "./output.ts";
 import { withField } from "./output.ts";
 import { commonFlags, named, toggle } from "./session.ts";
@@ -390,6 +391,15 @@ const verdictFields = (verdict: Verdict) => ({
   window: Predicate.isTagged(verdict, "Later") ? verdict.window : null,
 });
 
+export const attentionMessage = (id: string) =>
+  locateRead(id, Number.MAX_SAFE_INTEGER).pipe(
+    Effect.catchTag("AskFailed", (failure) =>
+      failure.code === "NoSuchMessage"
+        ? Effect.succeed(null)
+        : Effect.fail(failure)
+    )
+  );
+
 const testCommand = Command.make(
   "test",
   {
@@ -411,17 +421,11 @@ const testCommand = Command.make(
         const levers = { ...stored, enabled: true };
         const at = yield* Clock.currentTimeMillis;
 
-        const peeked = Option.isSome(args.message)
-          ? yield* inbox.peek({ all: true })
-          : { messages: [] };
+        const found = Option.isSome(args.message)
+          ? yield* attentionMessage(args.message.value)
+          : null;
 
-        const found = peeked.messages.find(
-          (entry) =>
-            Option.isSome(args.message) &&
-            entry.received.id.startsWith(args.message.value)
-        );
-
-        if (Option.isSome(args.message) && found === undefined) {
+        if (Option.isSome(args.message) && found === null) {
           return yield* usage(
             `No message ${args.message.value} in ${me.name}'s mailbox`,
             "an id or id prefix from ratking inbox --all",

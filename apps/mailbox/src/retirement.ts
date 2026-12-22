@@ -1,7 +1,12 @@
 import { DateTime } from "effect";
 
 import { failure } from "./failure.ts";
-import type { LeaseValue, RetirementValue, Transaction } from "./store.ts";
+import type {
+  LeaseValue,
+  RetirementValue,
+  ReadTransaction,
+  Transaction,
+} from "./store.ts";
 
 export const isoTime = (millis: number) =>
   DateTime.formatIso(DateTime.makeUnsafe(millis));
@@ -13,7 +18,7 @@ export const retiredMessage = (retirement: RetirementValue) =>
       : `current row is ${retirement.successor}`
   }`;
 
-export const refuseRetired = (tx: Transaction) => {
+export const refuseRetired = (tx: ReadTransaction) => {
   const retirement = tx.retirement();
 
   if (retirement !== undefined) {
@@ -22,7 +27,7 @@ export const refuseRetired = (tx: Transaction) => {
 };
 
 export const standingOf = (
-  tx: Transaction,
+  tx: ReadTransaction,
   staticDocuments: readonly { readonly id: string }[]
 ) => {
   const recipient = tx.recipient();

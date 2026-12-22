@@ -80,6 +80,7 @@ import type { Listed, Resolved } from "./directory.ts";
 import { quietAsk, reasonOf } from "./errors.ts";
 import type { QuietAsk } from "./errors.ts";
 import {
+  attachIdentity,
   claimName,
   ensureIdentity,
   IdentityError,
@@ -105,6 +106,7 @@ import {
   provisionLabel,
   verifiedSender,
 } from "./name.ts";
+import { failureNotice, failureTitle } from "./outbox-view.ts";
 import * as Outbox from "./outbox.ts";
 import type { FlushReport, OutboxSummary, WakeIntentValue } from "./outbox.ts";
 import {
@@ -155,6 +157,7 @@ import {
 } from "./reader-liveness.ts";
 import type { IntakeBudget } from "./reader-liveness.ts";
 import { readerStore } from "./reader-store.ts";
+import * as Ledger from "./receipt-ledger.ts";
 import { RECEIVED_MAIL_TTL_MS, receivedMail } from "./received-mail.ts";
 import type { ReceivedMail } from "./received-mail.ts";
 import { recentMap } from "./recent.ts";
@@ -2465,6 +2468,16 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       Effect.provideService(Path.Path, path)
     );
 
+  const clientSession = `client-${yield* Clock.currentTimeMillis}-${yield* Random.nextInt}`;
+
+  const originatingSession = Effect.gen(function* originatingSession() {
+    const facts = yield* Ref.get(session);
+
+    return Option.isSome(facts)
+      ? facts.value.session
+      : Option.getOrElse(yield* Ledger.senderSession, () => clientSession);
+  });
+
   const outboxCount = (name: string) =>
     Outbox.count(outboxOf(name)).pipe(
       withFiles,
@@ -2499,6 +2512,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         queuedAt: now,
         reason: Option.getOrElse(place.stalled, () => "in flight"),
         senderDid: own.did,
+        senderSession: yield* originatingSession,
         to,
         version: 1,
       };
@@ -2694,17 +2708,26 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       const timing = yield* OutboxTiming;
       let stalls = 0;
 
-      for (;;) {
-        const ceiling = Math.min(timing.tickCapMs, timing.tickMs * 2 ** stalls);
+      const ticks = Schedule.forever.pipe(
+        Schedule.addDelay(() =>
+          Random.nextBetween(0.5, 1).pipe(
+            Effect.map((share) => {
+              const ceiling = Math.min(
+                timing.tickCapMs,
+                timing.tickMs * 2 ** stalls
+              );
 
-        const share = yield* Random.nextBetween(0.5, 1);
+              return Duration.millis(Math.round(ceiling * share));
+            })
+          )
+        )
+      );
 
-        yield* Effect.sleep(Duration.millis(Math.round(ceiling * share)));
-
+      return yield* Effect.gen(function* flushPending() {
         if ((yield* outboxCount(own.name)) === 0) {
           stalls = 0;
 
-          continue;
+          return;
         }
 
         yield* Outbox.markFlushed(outboxOf(own.name), timing.flushFloorMs).pipe(
@@ -2720,7 +2743,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           (failure) =>
             deliver(
               {
-                body: `🐀 NOT DELIVERED: ${failure.code}. ${failure.reason}. Message ${failure.messageId.slice(0, 8)} to ${failure.to === "" ? "an unknown recipient" : failure.to} left the outbox undelivered; resend it if it still matters.`,
+                body: `🐀 ${failureNotice(failure)}`,
                 cc: false,
                 copy: true,
                 did:
@@ -2732,7 +2755,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
                 noReply: true,
                 replyTo: Option.none(),
                 summary: Option.some(
-                  `NOT DELIVERED from the outbox: ${failure.code}`
+                  `${failureTitle(failure)} from the outbox: ${failure.code}`
                 ),
                 verified: true,
               },
@@ -2744,7 +2767,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         if (report.delivered.length > 0 || report.failed.length > 0) {
           yield* Effect.sync(() => facts.onOutbox?.(report));
         }
-      }
+      }).pipe(Effect.schedule(ticks), Effect.asVoid);
     });
 
   const attention = yield* attentionReader(
@@ -3711,6 +3734,34 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
           const outcome = yield* attempt(1);
 
+          if (SendOutcomes.$is("Accepted")(outcome)) {
+            const row = Ledger.admission(
+              {
+                from: own.name,
+                senderSession: yield* originatingSession,
+                to: targetRow(target),
+              },
+              outcome.receipt,
+              yield* Clock.currentTimeMillis
+            );
+
+            const recorded = yield* Ledger.recordReceipt(
+              settings.state,
+              row
+            ).pipe(withFiles);
+
+            if (!recorded && Option.isSome(parked)) {
+              yield* Outbox.deferReceipt(
+                parked.value.file,
+                parked.value.entry,
+                row
+              ).pipe(withFiles);
+              inFlight.delete(parked.value.file);
+
+              return Option.some(outcome);
+            }
+          }
+
           if (Option.isSome(parked)) {
             if (SendOutcomes.$is("Uncertain")(outcome)) {
               yield* parkEntry(parked.value, outcome.error.reason);
@@ -4569,20 +4620,20 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
   const attach = Effect.fn("RatKing.attach")(function* attach(
     requested: string
   ) {
-    const located = yield* locate(requested);
+    const name = canonicalName(settings.reserved, requested);
 
-    if (!located.held) {
-      return yield* refused("NoIdentity")(
-        `This machine holds no key for ${located.name} (secret ${located.secret})`
+    if (!Schema.is(AgentName)(name)) {
+      return yield* refused("UnknownName")(
+        `${requested} is not a valid Rat King name`
       );
     }
 
-    const identity = yield* ensureIdentity(located.name, undefined, true).pipe(
+    const { identity, secret } = yield* attachIdentity(name).pipe(
       services,
       Effect.mapError((error) => refused("NoIdentity")(reasonOf(error)))
     );
 
-    const own: Self = { did: identity.did, identity, name: located.name };
+    const own: Self = { did: identity.did, identity, name };
     const journal = yield* openJournal(own);
 
     yield* Deferred.succeed(asks, journal);
@@ -4594,7 +4645,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     return {
       did: own.did,
       name: own.name,
-      secret: located.secret,
+      secret,
     } satisfies Attached;
   });
 
@@ -6128,21 +6179,31 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
       const known = new Set((yield* directory.list).map((entry) => entry.name));
 
-      for (const entry of names) {
-        if (
+      const missing = names.filter(
+        (entry) =>
           !known.has(entry.name) &&
           !isReserved(settings.reserved, entry.name) &&
           entry.document.id === entry.did
-        ) {
-          yield* directory
-            .record(entry.name, entry.document, entry.parent)
-            .pipe(
+      );
+
+      if (missing.length > 0) {
+        const individually = Effect.forEach(
+          missing,
+          (entry) =>
+            directory.record(entry.name, entry.document, entry.parent).pipe(
               Effect.tapError(() =>
                 Effect.logWarning("Rat King directory entry not recorded")
               ),
               Effect.ignore
-            );
-        }
+            ),
+          { discard: true }
+        );
+
+        yield* directory.recordMany === undefined
+          ? individually
+          : directory
+              .recordMany(missing)
+              .pipe(Effect.catch(() => individually));
       }
 
       const listed = yield* directory.list;
@@ -6491,6 +6552,48 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
               .find(id)
               .pipe(Effect.orElseSucceed(() => Option.none<ReceivedMail>()));
 
+            const findArrival = Effect.fnUntraced(function* findArrival() {
+              if (!isMessageId(id)) {
+                return null;
+              }
+
+              let beforeSeq: number | undefined;
+
+              while (true) {
+                const page = yield* readPage({
+                  id,
+                  scope: "history",
+                  ...(beforeSeq === undefined ? undefined : { beforeSeq }),
+                });
+
+                if (page.unreadable.some((entry) => entry.id === id)) {
+                  return yield* refused("NotAttempted")(
+                    "A matching message could not be verified"
+                  );
+                }
+
+                const match = page.messages
+                  .filter(({ received }) => received.id === id)
+                  .toSorted((a, b) => a.seq - b.seq)
+                  .at(0);
+
+                if (match !== undefined || page.nextBeforeSeq === undefined) {
+                  return match;
+                }
+
+                if (
+                  beforeSeq !== undefined &&
+                  page.nextBeforeSeq >= beforeSeq
+                ) {
+                  return yield* refused("NotAttempted")(
+                    "Mailbox cursor did not move backwards"
+                  );
+                }
+
+                beforeSeq = page.nextBeforeSeq;
+              }
+            });
+
             const found: Option.Option<{
               readonly received: Inbound | InboundRecord;
               readonly source: FilterArrival["source"];
@@ -6500,11 +6603,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
                   source: "journal",
                 })
               : Option.map(
-                  Option.fromNullishOr(
-                    (yield* peek({ all: true })).messages.find(
-                      ({ received }) => received.id === id
-                    )
-                  ),
+                  Option.fromNullishOr(yield* findArrival()),
                   ({ received }) => ({ received, source: "mailbox" })
                 );
 

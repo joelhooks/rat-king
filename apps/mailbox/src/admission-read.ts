@@ -23,7 +23,7 @@ export const getAdmission = Effect.fn("Mailbox.getAdmission")(
     const { senderDid, recipientDid, messageId } = ref;
     const store = yield* MailboxStore;
 
-    return yield* store.transaction((tx): Admission.OutputValue => {
+    return yield* store.readTransaction((tx): Admission.OutputValue => {
       if (tx.recipient() !== recipientDid) {
         throw failure("Forbidden", 403);
       }

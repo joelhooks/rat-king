@@ -254,10 +254,14 @@ export const withProofCleanup = <A, E, R, E2, R2, E3, R3>(
     Effect.tapCause((cause) => notify("cleanup", cause))
   );
 
-  return work.pipe(
-    Effect.tapCause((cause) =>
-      notify("primary", cause).pipe(Effect.andThen(Effect.ignoreCause(release)))
-    ),
-    Effect.tap(() => release)
+  return Effect.uninterruptibleMask((restore) =>
+    restore(work).pipe(
+      Effect.tapCause((cause) =>
+        notify("primary", cause).pipe(
+          Effect.andThen(Effect.ignoreCause(release))
+        )
+      ),
+      Effect.tap(() => release)
+    )
   );
 };

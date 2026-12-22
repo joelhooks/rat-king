@@ -1,15 +1,14 @@
 import { DatabaseSync } from "node:sqlite";
 
-import { Schema } from "effect";
-
+import { textDigest } from "@rat-king/alchemy-nest/plan-tools";
 import {
   fauxCell,
   maxBytes,
   Snapshot,
   tables,
-} from "../../apps/mailbox/src/replica.ts";
-import type { Cell } from "../../apps/mailbox/src/replica.ts";
-import { textDigest } from "../../packages/alchemy-nest/src/files.ts";
+} from "@rat-king/mailbox/replica";
+import type { Cell } from "@rat-king/mailbox/replica";
+import { Schema } from "effect";
 
 export const exportCell = (
   cell: typeof Cell.Type,

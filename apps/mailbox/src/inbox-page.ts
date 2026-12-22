@@ -5,7 +5,7 @@ import { Clock, Effect, Schema } from "effect";
 import { failure } from "./failure.ts";
 import { transitionMessage } from "./mailbox.ts";
 import { MailboxStore } from "./store.ts";
-import type { Message, Transaction } from "./store.ts";
+import type { Message, ReadTransaction } from "./store.ts";
 
 const wireMessage = ({ admission, current, envelope }: Message) => ({
   admissionSeq: admission.seq,
@@ -14,7 +14,7 @@ const wireMessage = ({ admission, current, envelope }: Message) => ({
 });
 
 const snapshot = (
-  tx: Transaction,
+  tx: ReadTransaction,
   limit: number,
   through: number,
   latestSeq: number
@@ -31,7 +31,7 @@ const snapshot = (
 };
 
 const incremental = (
-  tx: Transaction,
+  tx: ReadTransaction,
   after: number,
   limit: number,
   latestSeq: number
@@ -68,7 +68,7 @@ export const listPage = Effect.fn("Mailbox.listPage")(function* listPage(
 
   const store = yield* MailboxStore;
 
-  return yield* store.transaction((tx): ListPage.OutputValue => {
+  return yield* store.readTransaction((tx): ListPage.OutputValue => {
     if (tx.recipient() !== params.recipientDid) {
       throw failure("Forbidden", 403);
     }
