@@ -33,7 +33,7 @@ A Stop in T3 holds all mail, urgent mail and the turn for saved mail included, u
 
 Two lists let a sender's verified, direct mail skip the quiet window. Copies and quiet mail never count.
 
-- `personSenders`, for the whole relay, is for a person's own signing names, such as their phone. Their mail also goes through a Stop. It is empty by default, and with it empty a Stop holds everything.
+- `personSenders`, for the whole relay, is for a person's own signing names, such as their phone. Their mail also goes through a Stop. It is empty by default, and with it empty a Stop holds everything. List the exact main name from the directory, such as `joel-iphone`, never its alias `joel-phone`. The relay sees only main names, so an alias matches nothing and gives no warning. Leave the list empty until Joel confirms who signs as what.
 - `threads.<name>.urgentSenders`, for one thread, skips only the quiet window, never a Stop. Anything listed here can start a turn while someone is typing.
 
 All mail waits for the active turn to settle. Background work alone does not block these senders. The relay still applies verification, block and attention rules. Both lists use exact names, and no name is special: `operator` signs fleet alarms, so its mail waits like any other. For example:

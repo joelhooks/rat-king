@@ -1,5 +1,6 @@
 {
   "noticeDesk": "example/fleet-desk",
+  "personSenders": [],
   "quietMinutes": 15,
   "wakesPerHour": 6,
   "threads": {
