@@ -54,11 +54,15 @@ export const syncReplica = Effect.fn("Replica.sync")(
         : lastPass(yield* Effect.promise(held.text.bind(held)))
     );
 
-    const drained = yield* drain(bucket, (cut, body, digest) => {
-      const target = env[cut.binding].getByName(cut.name);
-
-      return Effect.promise(constant(target.restore(body, digest)));
-    });
+    const drained = yield* drain(bucket, (cut, body, digest, parts) =>
+      Effect.promise(
+        constant(
+          cut.binding === "ISSUER"
+            ? env.ISSUER.getByName(cut.name).restore(body, digest, parts)
+            : env[cut.binding].getByName(cut.name).restore(body, digest)
+        )
+      )
+    );
 
     const { failed, lagMs, queued } = drained;
 

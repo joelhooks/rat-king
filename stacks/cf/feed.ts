@@ -5,6 +5,7 @@ import {
   cellKey,
   fauxCell,
   pairing,
+  partKey,
   pendingKey,
   Snapshot,
   standbyFaults,
@@ -37,7 +38,6 @@ import { externalFile } from "./inputs.ts";
 export const Inventory = Schema.NonEmptyArray(
   Schema.Struct({
     ...Cell.fields,
-    binding: Schema.Literals(["MAILBOX", "AGENT", "DESK", "AUTH_TOKENS"]),
     scope: Schema.String.check(Schema.isPattern(/^[a-zA-Z0-9:_-]+$/u)),
   })
 );
@@ -268,6 +268,18 @@ export const runFeed = (
       yield* after("pointer");
 
       if (remote !== watermark) {
+        for (const { body, digest } of cut.parts) {
+          const part = yield* fs.makeTempFileScoped({ directory: root });
+          yield* fs.writeFileString(part, body, { mode: 0o600 });
+          yield* store([
+            "copyto",
+            part,
+            `${target}/${partKey({ ...cell, watermark }, digest)}`,
+            "--ignore-times",
+          ]);
+          yield* after("part");
+        }
+
         yield* store([
           "copyto",
           snapshot,
@@ -292,7 +304,10 @@ export const runFeed = (
       }
 
       return yield* Effect.log("REPLICA_PUBLISHED", {
-        bytes: new TextEncoder().encode(cut.body).length,
+        bytes: [cut.body, ...cut.parts.map(({ body }) => body)].reduce(
+          (total, text) => total + new TextEncoder().encode(text).length,
+          0
+        ),
         elapsedMs: (yield* Clock.currentTimeMillis) - sampled,
       });
     });

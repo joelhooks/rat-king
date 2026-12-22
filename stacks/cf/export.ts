@@ -4,7 +4,10 @@ import { pathToFileURL } from "node:url";
 import { textDigest } from "@rat-king/alchemy-nest/plan-tools";
 import {
   fauxCell,
+  fauxDid,
   maxBytes,
+  maxParts,
+  omitted,
   Snapshot,
   tables,
 } from "@rat-king/mailbox/replica";
@@ -19,6 +22,71 @@ const sealed = (file: string) => {
   url.searchParams.set("mode", "ro");
 
   return url.href;
+};
+
+const size = (text: string) => new TextEncoder().encode(text).length;
+
+type Data = typeof Snapshot.Type.data;
+
+const reserve = 1024;
+
+const split = (data: Data) => {
+  const parts: Record<string, Data[string]["rows"][number][]>[] = [];
+  let left = 0;
+
+  for (const [name, { rows }] of Object.entries(data)) {
+    for (const row of rows) {
+      const bytes = size(JSON.stringify(row)) + 1;
+
+      if (bytes > left) {
+        parts.push({});
+        left = maxBytes - reserve;
+      }
+
+      const part = parts.at(-1);
+
+      if (part === undefined || bytes > left || parts.length > maxParts) {
+        throw fault("Oversize snapshot");
+      }
+
+      (part[name] ??= []).push(row);
+      left -= bytes;
+    }
+  }
+
+  return parts.map((part) => {
+    const body = JSON.stringify(part);
+
+    return { body, digest: textDigest(body) };
+  });
+};
+
+const pack = (snapshot: typeof Snapshot.Type) => {
+  const body = JSON.stringify(snapshot);
+
+  if (size(body) <= maxBytes) {
+    return { body, parts: [] };
+  }
+
+  if (snapshot.binding !== "ISSUER" || snapshot.previous !== null) {
+    throw fault("Oversize snapshot");
+  }
+
+  const parts = split(snapshot.data);
+
+  return {
+    body: JSON.stringify({
+      ...snapshot,
+      data: Object.fromEntries(
+        Object.entries(snapshot.data).map(([name, table]) => [
+          name,
+          { ...table, rows: [] },
+        ])
+      ),
+      parts: parts.map(({ digest }) => digest),
+    }),
+    parts,
+  };
 };
 
 export const exportCell = (
@@ -57,7 +125,10 @@ export const exportCell = (
       .all()
       .map((row) => row.name);
 
-    if (JSON.stringify(actual) !== JSON.stringify(expected.toSorted())) {
+    if (
+      JSON.stringify(actual) !==
+      JSON.stringify([...expected, ...omitted[cell.binding]].toSorted())
+    ) {
       throw fault("Unexpected tables");
     }
 
@@ -98,18 +169,23 @@ export const exportCell = (
             .all()
             .map((row) => columns.map((column) => row[String(column)]));
 
-        return [
-          name,
-          {
-            columns,
-            removed: base === undefined ? [] : values("prior", "main"),
-            rows: values("main", "prior"),
-          },
-        ];
+        const removed = base === undefined ? [] : values("prior", "main");
+        const rows = values("main", "prior");
+        const did = columns.indexOf("did");
+
+        if (
+          cell.binding === "ISSUER" &&
+          did !== -1 &&
+          [...removed, ...rows].some((row) => !fauxDid(String(row[did])))
+        ) {
+          throw fault("Faux cells only");
+        }
+
+        return [name, { columns, removed, rows }];
       })
     );
 
-    const body = JSON.stringify(
+    const { body, parts } = pack(
       Schema.decodeUnknownSync(Snapshot)({
         binding: cell.binding,
         data,
@@ -119,10 +195,6 @@ export const exportCell = (
       })
     );
 
-    if (new TextEncoder().encode(body).length > maxBytes) {
-      throw fault("Oversize snapshot");
-    }
-
     return {
       body,
       head: {
@@ -131,6 +203,7 @@ export const exportCell = (
         name: cell.name,
         watermark,
       },
+      parts,
       same: Object.values(data).every(
         ({ removed, rows }) => removed.length === 0 && rows.length === 0
       ),

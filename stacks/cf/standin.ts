@@ -1,4 +1,4 @@
-import { tables } from "@rat-king/mailbox/replica";
+import { omitted, tables } from "@rat-king/mailbox/replica";
 
 export { beacon, contract } from "@rat-king/mailbox/replica";
 
@@ -27,7 +27,11 @@ if(path.basename(process.argv[1])==='rclone'){
  if(strange || state.fault==='decode' || (base && Number(previous.split(':')[1])+1!==n))process.exit(2);
  const db=new DatabaseSync(out);
  if(state.fault==='table')db.exec('CREATE TABLE unexpected(key TEXT PRIMARY KEY)');
- if(process.env.MAILBOX){
+ if(process.env.ISSUER){
+ for(const table of ${JSON.stringify([...tables.ISSUER, ...omitted.ISSUER])})db.exec('CREATE TABLE '+table+'(key TEXT PRIMARY KEY,value TEXT)');
+ for(let row=0;row<Number(process.env.ISSUER);row+=1)db.prepare('INSERT INTO names VALUES(?,?)').run(String(row),'x'.repeat(900_000));
+ db.close();
+ }else if(process.env.MAILBOX){
  for(const table of ${JSON.stringify(tables.MAILBOX)}){
  db.exec(table==='traffic'?'CREATE TABLE traffic(seq INTEGER PRIMARY KEY AUTOINCREMENT)':'CREATE TABLE '+table+'(key TEXT PRIMARY KEY,value TEXT)');}
  db.prepare("INSERT INTO metadata VALUES('recipient',?)").run(process.env.MAILBOX);db.close();

@@ -85,6 +85,6 @@ The figure covers everything in that window: idle schedule passes, the deliberat
 - The deployed Worker applies, fences, quarantines and answers inspections in the real account, and its schedule runs.
 - One synthetic cell travels from a filer create to the object's own storage, and the time that took. `lag_ms` runs from the filer event to the applied receipt. R2 rounds that time to a second, and clock error adds to it.
 
-It does not prove a cell written by a serving celld, a sustained tail, load, the five-second batch delay, the client switch or any real cell. The writer encodes LTX with celld's own library, without the daemon.
+It does not prove the issuer, its copy in parts or its repair, a cell written by a serving celld, a sustained tail, load, the five-second batch delay, the client switch or any real cell. The writer encodes LTX with celld's own library, without the daemon.
 
 End the leases and stop the writer. Keep the stack, its state, the synthetic cells and the scratch directory until cleanup is approved.

@@ -29,10 +29,6 @@ export const tables = {
     "name_parents",
     "retired",
     "roles",
-    "scan_reads",
-    "peer_lookup_windows",
-    "peer_lookup_receipts",
-    "peer_lookup_slots",
     "directory_cutover",
     "name_state",
     "pending_ops",
@@ -53,7 +49,20 @@ export const tables = {
   ],
 };
 
-export const contract = JSON.stringify({ rows: "rowid", tables });
+export const omitted = {
+  AGENT: [],
+  AUTH_TOKENS: [],
+  DESK: [],
+  ISSUER: [
+    "scan_reads",
+    "peer_lookup_windows",
+    "peer_lookup_receipts",
+    "peer_lookup_slots",
+  ],
+  MAILBOX: [],
+};
+
+export const contract = JSON.stringify({ omitted, rows: "rowid", tables });
 
 const Pass = Schema.Struct({
   failed: Schema.Int,
@@ -135,12 +144,27 @@ const Table = Schema.Struct({
   rows: Rows,
 });
 
+export const Part = Schema.fromJsonString(Schema.Record(Schema.String, Rows));
+
+export const maxParts = 4;
+
 export const Snapshot = Schema.Struct({
   ...Cell.fields,
   data: Schema.Record(Schema.String, Table),
+  parts: Schema.optionalKey(
+    Schema.Array(
+      Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/u))
+    ).check(Schema.isMinLength(1), Schema.isMaxLength(maxParts))
+  ),
   previous: Schema.NullOr(watermark),
   watermark,
-});
+}).check(
+  Schema.makeFilter(
+    ({ binding, parts, previous }) =>
+      parts === undefined || (binding === "ISSUER" && previous === null),
+    { expected: "parts only in a full copy of the issuer" }
+  )
+);
 
 export const cellKey = (cell: typeof Cell.Type) =>
   `${cell.binding}:${cell.name}`;
@@ -149,11 +173,17 @@ export const pendingKey = (
   cut: Pick<typeof Snapshot.Type, "name" | "binding" | "watermark" | "previous">
 ) => `pending/${cellKey(cut)}/${cut.watermark}/${cut.previous ?? "seed"}`;
 
+export const partKey = (
+  cut: Pick<typeof Snapshot.Type, "name" | "binding" | "watermark">,
+  digest: string
+) => `parts/${cellKey(cut)}/${cut.watermark}/${digest}`;
+
 export const coldFailure = "COLD_RESTORE_FAILED";
 
 export const maxBytes = 4_000_000;
 
+export const fauxDid = (did: string) =>
+  /^did:web:cfpreview-[a-z0-9-]+\.test\.invalid$/u.test(did);
+
 export const fauxCell = (cell: typeof Cell.Type) =>
-  cell.binding === "ISSUER"
-    ? cell.name === "issuer"
-    : /^did:web:cfpreview-[a-z0-9-]+\.test\.invalid$/u.test(cell.name);
+  cell.binding === "ISSUER" ? cell.name === "issuer" : fauxDid(cell.name);

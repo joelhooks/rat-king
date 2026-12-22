@@ -1,44 +1,19 @@
-import { DatabaseSync } from "node:sqlite";
-
 import {
   NodeCrypto,
   NodeHttpClient,
   NodeServices,
 } from "@effect/platform-node";
 import { expect, it } from "@effect/vitest";
-import { Clock, Deferred, Effect, FileSystem, Path, Schema } from "effect";
+import { Deferred, Effect, FileSystem, Path, Schedule, Schema } from "effect";
 
-import { pendingKey } from "../../apps/mailbox/src/replica.ts";
 import { DidDocument } from "../../packages/lexicon/src/defs.ts";
+import * as ListNames from "../../packages/lexicon/src/identity.listNames.ts";
+import { Transport } from "../../packages/lexicon/src/transport.ts";
+import { transportLayer } from "../../packages/mailbox-client/src/index.ts";
 import { mailboxPort } from "../../tools/cf-measure/driver.ts";
 import { document, makeIdentity } from "../../tools/cf-measure/identities.ts";
 import { serveLocal } from "../../tools/cf-measure/local.ts";
-import { exportCell } from "./export.ts";
-
-const recipient = (file: string, name: string) => {
-  const db = new DatabaseSync(file, { readOnly: true });
-
-  try {
-    return (
-      db.prepare("SELECT value FROM metadata WHERE key='recipient'").get()
-        ?.value === name
-    );
-  } finally {
-    db.close();
-  }
-};
-
-const snapshot = (file: string, copy: string) => {
-  const db = new DatabaseSync(file, { readOnly: true });
-
-  try {
-    db.prepare("VACUUM INTO ?").run(copy);
-
-    return copy;
-  } finally {
-    db.close();
-  }
-};
+import { localCut, post, repairs } from "./local-cell.ts";
 
 const mark = (n: number) => `0000000000000001:000000000000000${n}`;
 
@@ -46,7 +21,7 @@ const identity = (n: string) =>
   makeIdentity(`did:web:cfpreview-transfer-${n}.test.invalid`);
 
 it.live.prop(
-  "rehearsal reads a primary ciphertext, then refuses incremental replication until reseeded",
+  "rehearsal answers no name lookup from an unseeded issuer, reads a primary ciphertext, then refuses incremental replication until reseeded",
   { nonce: Schema.Int },
   ({ nonce }) =>
     Effect.gen(function* transfer() {
@@ -76,72 +51,78 @@ it.live.prop(
       );
 
       yield* origin.send(0, 1, payload);
-      const folder = path.join(storage, "Mailbox");
-      const files = yield* fs.readDirectory(folder);
-
-      const source = files.find(
-        (file) =>
-          file.endsWith(".sqlite") &&
-          recipient(path.join(folder, file), reader.did)
-      );
-
-      if (source === undefined) {
-        throw new Error("Missing primary mailbox");
-      }
-
-      const file = path.join(folder, source);
+      yield* origin
+        .read(0, Effect.void, (_, ack) => ack)
+        .pipe(Effect.forkScoped);
       const cell = { binding: "MAILBOX", name: reader.did } as const;
+
+      const lookup = (endpoint: string) =>
+        Transport.pipe(
+          Effect.flatMap((transport) =>
+            transport.request({
+              input: undefined,
+              method: "GET",
+              nsid: ListNames.Method.nsid,
+              params: {},
+            })
+          ),
+          Effect.provide(
+            transportLayer(endpoint, `${service.did}#mailbox`, reader)
+          )
+        );
 
       const sendCut = Effect.fn("Test.sendCut")(function* sendCut(
         endpoint: string,
         version: number,
         previous: string | null
       ) {
-        const watermark = mark(version);
-
-        const image = snapshot(
-          file,
-          path.join(yield* fs.makeTempDirectoryScoped(), "image.sqlite")
-        );
-
-        const { body, head } = exportCell(
+        const { body, objects } = yield* localCut(
+          storage,
           cell,
-          watermark,
-          image,
-          previous === null ? undefined : { file: image, watermark: previous }
+          mark(version),
+          previous
         );
 
         expect(body).not.toContain(payload);
-        const sampled = yield* Clock.currentTimeMillis;
 
-        const objects = {
-          [pendingKey({ ...cell, previous, watermark })]: JSON.stringify({
-            body,
-            digest: head.digest,
-            sampled,
-          }),
-        };
-
-        const result = yield* Effect.promise(
-          fetch.bind(globalThis, endpoint, {
-            body: JSON.stringify({
-              name: reader.did,
-              objects,
-              probe: "switch",
-            }),
-            method: "POST",
-          })
-        );
-
-        return result.status;
+        return yield* post(endpoint, reader.did, objects, "switch");
       });
 
       yield* Effect.scoped(
         Effect.gen(function* seed() {
           const endpoint = yield* serveLocal(inputs, docs, "replica", replica);
+
+          for (const seeded of [
+            { binding: "ISSUER", name: "issuer" },
+            { binding: "MAILBOX", name: sender.did },
+          ] as const) {
+            const { objects } = yield* localCut(storage, seeded, mark(2)).pipe(
+              Effect.retry({
+                schedule: Schedule.spaced("100 millis"),
+                times: 100,
+              })
+            );
+
+            expect(
+              yield* post(endpoint, reader.did, objects, seeded.name)
+            ).toBe(200);
+          }
+
           expect(yield* sendCut(endpoint, 2, null)).toBe(200);
         })
       );
+
+      const partial = path.join(yield* fs.makeTempDirectoryScoped(), "cells");
+      yield* fs.copy(replica, partial);
+      yield* fs.remove(path.join(partial, "Issuer"), { recursive: true });
+
+      const refused = yield* Effect.scoped(
+        serveLocal(inputs, docs, "rehearsal", partial).pipe(
+          Effect.flatMap(lookup)
+        )
+      );
+
+      expect(refused).toMatchObject({ status: 503 });
       yield* Effect.scoped(
         Effect.gen(function* opened() {
           const endpoint = yield* serveLocal(
@@ -158,6 +139,8 @@ it.live.prop(
             () => Effect.void
           );
 
+          expect(yield* lookup(endpoint)).toMatchObject({ status: 200 });
+
           const observed = yield* Deferred.make<string>();
           yield* port
             .read(1, Effect.void, (body, ack) =>
@@ -170,6 +153,19 @@ it.live.prop(
           expect(
             yield* Deferred.await(observed).pipe(Effect.timeout("10 seconds"))
           ).toBe(payload);
+
+          const { planned } = yield* repairs(replica).pipe(
+            Effect.filterOrFail(
+              ({ remaining }) => remaining === 0,
+              () => "Standing repair is unfinished"
+            ),
+            Effect.retry({
+              schedule: Schedule.spaced("100 millis"),
+              times: 100,
+            })
+          );
+
+          expect(planned).toBeGreaterThan(0);
         })
       );
       const resumed = yield* serveLocal(inputs, docs, "replica", replica);

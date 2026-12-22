@@ -5,10 +5,11 @@ import {
   NodeServices,
 } from "@effect/platform-node";
 import { refuse } from "@rat-king/alchemy-nest/plan-tools";
-import { Config, Effect, FileSystem, Schema } from "effect";
+import { Config, Effect, FileSystem, Schedule, Schema } from "effect";
 
 import { drive, mailboxPort } from "../../tools/cf-measure/driver.ts";
 import { serveLocal } from "../../tools/cf-measure/local.ts";
+import { localCut, post, repairs } from "./local-cell.ts";
 import { replicaInputs } from "./replica.ts";
 
 const Summary = Schema.Struct({
@@ -20,30 +21,37 @@ const Summary = Schema.Struct({
 
 const drill = Effect.gen(function* drill() {
   const { inputs, documents } = yield* replicaInputs;
-  const local = () => serveLocal(inputs, JSON.stringify(documents), "drill");
-  const primary = yield* local();
+  const docs = JSON.stringify(documents);
+  const fs = yield* FileSystem.FileSystem;
+  const source = yield* fs.makeTempDirectoryScoped();
+  const primary = yield* serveLocal(inputs, docs, "drill", source);
 
   const localReplica = Effect.gen(function* localReplica() {
-    const fs = yield* FileSystem.FileSystem;
     const storage = yield* fs.makeTempDirectoryScoped();
-    const docs = JSON.stringify(documents);
     yield* Effect.scoped(
-      Effect.gen(function* bootstrap() {
+      Effect.gen(function* seed() {
         const endpoint = yield* serveLocal(inputs, docs, "replica", storage);
 
-        for (const reader of inputs.readers) {
-          const result = yield* Effect.promise(
-            fetch.bind(globalThis, endpoint, {
-              body: JSON.stringify({
-                name: reader.did,
-                objects: {},
-                probe: "bootstrap",
-              }),
-              method: "POST",
-            })
+        for (const cell of [
+          { binding: "ISSUER", name: "issuer" } as const,
+          ...inputs.readers.map(
+            ({ did }) => ({ binding: "MAILBOX", name: did }) as const
+          ),
+        ]) {
+          const { objects } = yield* localCut(
+            source,
+            cell,
+            "0000000000000001:0000000000000002"
           );
 
-          if (!result.ok) {
+          const status = yield* post(
+            endpoint,
+            inputs.service.did,
+            objects,
+            cell.name
+          );
+
+          if (status !== 200) {
             return yield* refuse("Cold seed failed");
           }
         }
@@ -67,30 +75,31 @@ const drill = Effect.gen(function* drill() {
       })
     );
 
-    return yield* serveLocal(inputs, docs, "rehearsal", storage);
+    const endpoint = yield* serveLocal(inputs, docs, "rehearsal", storage);
+
+    return { endpoint, storage };
   });
 
-  const replica =
+  const live =
     process.argv[2] === "local"
-      ? yield* localReplica
+      ? undefined
       : yield* Config.String("REPLICA_ORIGIN");
 
   if (
-    process.argv[2] !== "local" &&
+    live !== undefined &&
     (process.argv[2] !== "live" ||
       (yield* Config.String("REPLICA_DRILL_APPROVED")) !== "true" ||
       !/^https:\/\/rat-king-mailbox-replica\.[a-z0-9-]+\.workers\.dev$/u.test(
-        replica
+        live
       ))
   ) {
     return yield* refuse("Unapproved rehearsal target");
   }
 
-  for (const [label, endpoint] of [
-    ["PRIMARY", primary],
-    ["REPLICA", replica],
-    ["RETURN", primary],
-  ] as const) {
+  const leg = Effect.fn("Rehearsal.leg")(function* leg(
+    label: string,
+    endpoint: string
+  ) {
     let verified = false;
 
     const port = yield* mailboxPort(
@@ -119,10 +128,29 @@ const drill = Effect.gen(function* drill() {
       return yield* refuse("Missing exact encrypted receipt");
     }
 
-    yield* Effect.log(`${label}_SEND_READ_ACK_PASS`);
+    return yield* Effect.log(`${label}_SEND_READ_ACK_PASS`);
+  });
+
+  yield* leg("PRIMARY", primary);
+
+  if (live === undefined) {
+    const { endpoint, storage } = yield* localReplica;
+    yield* leg("REPLICA", endpoint);
+
+    const { planned } = yield* repairs(storage).pipe(
+      Effect.filterOrFail(
+        ({ remaining }) => remaining === 0,
+        () => refuse("Standing repair is unfinished")
+      ),
+      Effect.retry({ schedule: Schedule.spaced("1 second"), times: 60 })
+    );
+
+    yield* Effect.log("STANDING_REPAIR_PASS", { planned });
+  } else {
+    yield* leg("REPLICA", live);
   }
 
-  return yield* Effect.void;
+  return yield* leg("RETURN", primary);
 });
 
 NodeRuntime.runMain(

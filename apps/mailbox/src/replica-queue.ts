@@ -5,6 +5,7 @@ import {
   cellKey,
   fauxCell,
   maxBytes,
+  partKey,
   passCuts,
   pendingKey,
   Snapshot,
@@ -53,6 +54,20 @@ const Envelope = Schema.fromJsonString(
   })
 );
 
+const sha256 = Effect.fn("Replica.sha256")(function* sha256(text: string) {
+  const hash = yield* Effect.promise(
+    crypto.subtle.digest.bind(
+      crypto.subtle,
+      "SHA-256",
+      new TextEncoder().encode(text)
+    )
+  );
+
+  return Array.from(new Uint8Array(hash), (byte) =>
+    byte.toString(16).padStart(2, "0")
+  ).join("");
+});
+
 export const readCut = Effect.fn("Replica.readCut")(function* readCut(
   bucket: ObjectReader,
   key: string
@@ -74,19 +89,12 @@ export const readCut = Effect.fn("Replica.readCut")(function* readCut(
     : yield* Schema.decodeEffect(Envelope)(text);
 
   const body = envelope?.body ?? text;
-  const bytes = new TextEncoder().encode(body);
 
-  if (bytes.length > maxBytes) {
+  if (new TextEncoder().encode(body).length > maxBytes) {
     throw new Error("Oversize cut");
   }
 
-  const hash = yield* Effect.promise(
-    crypto.subtle.digest.bind(crypto.subtle, "SHA-256", bytes)
-  );
-
-  const digest = Array.from(new Uint8Array(hash), (byte) =>
-    byte.toString(16).padStart(2, "0")
-  ).join("");
+  const digest = yield* sha256(body);
 
   const snapshot = yield* Schema.decodeEffect(Schema.fromJsonString(Snapshot))(
     body
@@ -104,6 +112,37 @@ export const readCut = Effect.fn("Replica.readCut")(function* readCut(
   }
 
   return { body, digest, sampled: envelope?.sampled, snapshot };
+});
+
+const readParts = Effect.fn("Replica.readParts")(function* readParts(
+  bucket: ObjectReader,
+  cut: typeof Snapshot.Type
+) {
+  const parts: string[] = [];
+
+  for (const digest of cut.parts ?? []) {
+    const item = yield* Effect.promise(
+      constant(bucket.get(partKey(cut, digest)))
+    );
+
+    if (item === null) {
+      continue;
+    }
+
+    if (item.size > maxBytes) {
+      throw new Error("Oversize cut");
+    }
+
+    const text = yield* Effect.promise(item.text.bind(item));
+
+    if ((yield* sha256(text)) !== digest) {
+      throw new Error("Corrupt part");
+    }
+
+    parts.push(text);
+  }
+
+  return parts;
 });
 
 const order = (items: readonly Item[]) => {
@@ -136,19 +175,7 @@ const confirm = Effect.fn("Replica.confirm")(function* confirm(
   bucket: Queue,
   cut: typeof Snapshot.Type
 ) {
-  const hash = yield* Effect.promise(
-    crypto.subtle.digest.bind(
-      crypto.subtle,
-      "SHA-256",
-      new TextEncoder().encode(cellKey(cut))
-    )
-  );
-
-  const id = Array.from(new Uint8Array(hash), (byte) =>
-    byte.toString(16).padStart(2, "0")
-  ).join("");
-
-  const key = `applied/${id}`;
+  const key = `applied/${yield* sha256(cellKey(cut))}`;
   const prior = yield* Effect.promise(constant(bucket.get(key)));
 
   if (prior !== null) {
@@ -183,6 +210,7 @@ const reasons = [
   "Wrong replica cell",
   "Wrong mailbox recipient",
   "Corrupt queue",
+  "Corrupt part",
   "Oversize cut",
 ];
 
@@ -199,7 +227,8 @@ export const drain = Effect.fn("Replica.drain")(function* drain(
   apply: (
     cut: typeof Snapshot.Type,
     body: string,
-    digest: string
+    digest: string,
+    parts: readonly string[]
   ) => Effect.Effect<boolean>
 ) {
   const items: Item[] = [];
@@ -262,18 +291,25 @@ export const drain = Effect.fn("Replica.drain")(function* drain(
         return yield* Effect.void;
       }
 
-      oldest = Math.min(oldest, cut.sampled ?? oldest);
+      const { body, digest, sampled, snapshot } = cut;
+      oldest = Math.min(oldest, sampled ?? oldest);
+      const parts = yield* readParts(bucket, snapshot);
       phase = "Restore failed";
 
-      if (yield* apply(cut.snapshot, cut.body, cut.digest)) {
+      if (yield* apply(snapshot, body, digest, parts)) {
         applied += 1;
       }
 
       phase = "Head update failed";
-      yield* confirm(bucket, cut.snapshot);
+      yield* confirm(bucket, snapshot);
       phase = "Delete failed";
+      yield* Effect.promise(constant(bucket.delete(key)));
 
-      return yield* Effect.promise(constant(bucket.delete(key)));
+      for (const part of snapshot.parts ?? []) {
+        yield* Effect.promise(constant(bucket.delete(partKey(snapshot, part))));
+      }
+
+      return yield* Effect.void;
     });
 
     return yield* process.pipe(

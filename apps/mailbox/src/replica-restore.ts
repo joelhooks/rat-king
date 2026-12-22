@@ -1,6 +1,6 @@
-import { Schema } from "effect";
+import { Option, Schema } from "effect";
 
-import { fauxCell, Snapshot, tables } from "./replica.ts";
+import { fauxCell, omitted, Part, Snapshot, tables } from "./replica.ts";
 import type { Cell } from "./replica.ts";
 
 const ensureMarker = (ctx: DurableObjectState) => {
@@ -47,11 +47,91 @@ const requiresSeed = (
   snapshot.previous !== null ||
   (current !== undefined && current.watermark >= snapshot.watermark);
 
+const quoted = (columns: readonly string[]) =>
+  columns.map((column) => `"${column.replaceAll('"', '""')}"`);
+
+const fill = (
+  sql: SqlStorage,
+  name: string,
+  columns: readonly string[],
+  rows: (typeof Snapshot.Type.data)[string]["rows"]
+) => {
+  const insert = `INSERT INTO ${name} (${quoted(columns).join(",")}) VALUES (${columns.map(() => "?").join(",")})`;
+
+  for (const row of rows) {
+    sql.exec(insert, ...row);
+  }
+};
+
+const change = (
+  sql: SqlStorage,
+  name: string,
+  snapshot: typeof Snapshot.Type
+) => {
+  const table = snapshot.data[name];
+
+  const columns = [
+    "rowid",
+    ...Array.from(
+      sql.exec<{ name: string }>(`PRAGMA table_info(${name})`),
+      (row) => row.name
+    ),
+  ];
+
+  if (
+    table === undefined ||
+    JSON.stringify(columns) !== JSON.stringify(table.columns)
+  ) {
+    throw new Error("Snapshot schema mismatch");
+  }
+
+  if (snapshot.previous === null) {
+    sql.exec(`DELETE FROM ${name}`);
+  } else {
+    const predicate = quoted(columns)
+      .map((column) => `${column} IS ?`)
+      .join(" AND ");
+
+    for (const row of table.removed) {
+      if (
+        sql.exec(`DELETE FROM ${name} WHERE ${predicate}`, ...row)
+          .rowsWritten !== 1
+      ) {
+        throw new Error("Divergent replica");
+      }
+    }
+  }
+
+  fill(sql, name, columns, table.rows);
+};
+
+const load = (
+  sql: SqlStorage,
+  { data }: typeof Snapshot.Type,
+  parts: readonly string[]
+) => {
+  for (const text of parts) {
+    const part = Schema.decodeOption(Part)(text);
+
+    if (
+      Option.isNone(part) ||
+      Object.keys(part.value).some((name) => data[name] === undefined)
+    ) {
+      throw new Error("Corrupt part");
+    }
+
+    for (const [name, rows] of Object.entries(part.value)) {
+      fill(sql, name, data[name]?.columns ?? [], rows);
+    }
+  }
+};
+
 export const restore = (
   ctx: DurableObjectState,
   binding: typeof Cell.Type.binding,
   body: string,
-  digest: string
+  digest: string,
+  parts: readonly string[] = []
 ) => {
   const snapshot = Schema.decodeSync(Schema.fromJsonString(Snapshot))(body);
   const names = tables[binding];
@@ -101,51 +181,21 @@ export const restore = (
       throw new Error("Missing replica predecessor");
     }
 
+    if (parts.length !== (snapshot.parts ?? []).length) {
+      throw new Error("Missing part");
+    }
+
     for (const name of names) {
-      const table = snapshot.data[name];
+      change(sql, name, snapshot);
+    }
 
-      const columns = [
-        "rowid",
-        ...Array.from(
-          sql.exec<{ name: string }>(`PRAGMA table_info(${name})`),
-          (row) => row.name
-        ),
-      ];
-
-      if (
-        table === undefined ||
-        JSON.stringify(columns) !== JSON.stringify(table.columns)
-      ) {
-        throw new Error("Snapshot schema mismatch");
-      }
-
-      const quoted = columns.map(
-        (column) => `"${column.replaceAll('"', '""')}"`
-      );
-
-      if (snapshot.previous === null) {
+    if (snapshot.previous === null) {
+      for (const name of omitted[binding]) {
         sql.exec(`DELETE FROM ${name}`);
-      } else {
-        const predicate = quoted
-          .map((column) => `${column} IS ?`)
-          .join(" AND ");
-
-        for (const row of table.removed) {
-          if (
-            sql.exec(`DELETE FROM ${name} WHERE ${predicate}`, ...row)
-              .rowsWritten !== 1
-          ) {
-            throw new Error("Divergent replica");
-          }
-        }
-      }
-
-      const insert = `INSERT INTO ${name} (${quoted.join(",")}) VALUES (${columns.map(() => "?").join(",")})`;
-
-      for (const row of table.rows) {
-        sql.exec(insert, ...row);
       }
     }
+
+    load(sql, snapshot, parts);
 
     if (
       binding === "MAILBOX" &&
