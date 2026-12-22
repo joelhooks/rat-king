@@ -497,15 +497,31 @@ it.effect.prop(
           config,
           "digest.fail",
           ["target"],
-          notice
+          notice,
+          false
         );
 
         const pruned = yield* prepareAlarmDeliveries(
           config,
           "digest.fail",
           ["target", "retired"],
-          notice
+          notice,
+          false
         );
+
+        const toRetired = (over: boolean) =>
+          prepareAlarmDeliveries(
+            config,
+            "digest.fail",
+            ["retired"],
+            notice,
+            over
+          );
+
+        expect(yield* toRetired(true)).toEqual([]);
+        expect(yield* toRetired(false).pipe(Effect.flip)).toMatchObject({
+          reason: "Alarm recipient could not be resolved",
+        });
 
         const wakeDelivery = yield* desk.prepare("target", wake);
 

@@ -45,6 +45,7 @@ import {
   quietMailNames,
   recentlyExisted,
   mailObservationExpired,
+  READER_EXISTENCE_MS,
   unseenButDrained,
 } from "./alarm-stranded.ts";
 import type { FleetError } from "./stage-config.ts";
@@ -75,6 +76,7 @@ export const AlarmJournal = Schema.Struct({
   alarms: Schema.Record(Schema.String, AlarmState),
   hosted: Schema.optionalKey(HostedCursor),
   instanceRecipients: Schema.optionalKey(Schema.Array(Schema.String)),
+  mailCleared: Schema.optionalKey(Schema.Record(Schema.String, Schema.Finite)),
   mailRecipients: Schema.optionalKey(
     Schema.Record(Schema.String, Schema.Array(Schema.String))
   ),
@@ -115,7 +117,8 @@ export interface AlarmPorts<R> {
   readonly prepare: (
     key: AlarmKeyValue,
     recipients: readonly string[],
-    text: string
+    text: string,
+    over: boolean
   ) => Effect.Effect<readonly (typeof Delivery.Type)[], FleetError, R>;
   readonly send: (
     delivery: typeof Delivery.Type
@@ -408,6 +411,29 @@ const retireStrandedMail = (
   };
 };
 
+const expireClearedMail = (
+  journal: AlarmJournalValue,
+  now: number
+): AlarmJournalValue => {
+  const mailCleared = Object.fromEntries(
+    [...journal.notices, ...journal.pending].flatMap(({ key }) =>
+      key.startsWith("mail.") && journal.alarms[key]?.value !== "firing"
+        ? [[key, journal.mailCleared?.[key] ?? now]]
+        : []
+    )
+  );
+
+  const fresh = ({ key }: { readonly key: AlarmKeyValue }) =>
+    now - (mailCleared[key] ?? now) < READER_EXISTENCE_MS;
+
+  return {
+    ...journal,
+    mailCleared,
+    notices: journal.notices.filter(fresh),
+    pending: journal.pending.filter(fresh),
+  };
+};
+
 const mailDispatchAllowed = (
   key: AlarmKeyValue,
   facts: typeof AlarmFacts.Type,
@@ -445,9 +471,18 @@ const settledDelivery = (
     : next;
 };
 
+const splitRecipients = (
+  { key, recipients }: typeof Notice.Type,
+  stuck: ReadonlySet<string>
+) => ({
+  held: recipients.filter((name) => stuck.has(`${key} ${name}`)),
+  ready: recipients.filter((name) => !stuck.has(`${key} ${name}`)),
+});
+
 const queuePrepared = (
   journal: AlarmJournalValue,
   notice: typeof Notice.Type,
+  held: readonly string[],
   prepared: readonly (typeof Delivery.Type)[],
   now: number
 ): AlarmJournalValue => {
@@ -455,7 +490,13 @@ const queuePrepared = (
 
   const next = {
     ...journal,
-    notices: journal.notices.filter((item) => item !== notice),
+    notices: journal.notices.flatMap((item) => {
+      if (item !== notice) {
+        return [item];
+      }
+
+      return held.length === 0 ? [] : [{ ...item, recipients: held }];
+    }),
     pending: [
       ...journal.pending,
       ...(history
@@ -475,6 +516,51 @@ const queuePrepared = (
       }
     : next;
 };
+
+const isOver = (
+  { alarms }: AlarmJournalValue,
+  { incident, key }: typeof Notice.Type
+) =>
+  key.startsWith("mail.") &&
+  (alarms[key]?.value !== "firing" || alarms[key].context.since !== incident);
+
+const prepareNotices = Effect.fn("Alarm.prepareNotices")(
+  function* prepareNotices<R>(
+    start: AlarmJournalValue,
+    ports: AlarmPorts<R>,
+    now: number,
+    allowed: (key: AlarmKeyValue) => boolean
+  ) {
+    let current = start;
+    const stuck = new Set<string>();
+
+    for (const notice of current.notices) {
+      const { held, ready } = splitRecipients(notice, stuck);
+
+      if ((held.length > 0 && ready.length === 0) || !allowed(notice.key)) {
+        continue;
+      }
+
+      const prepared = yield* ports
+        .prepare(notice.key, ready, notice.text, isOver(current, notice))
+        .pipe(Effect.option);
+
+      if (Option.isNone(prepared)) {
+        for (const recipient of ready) {
+          stuck.add(`${notice.key} ${recipient}`);
+        }
+
+        yield* ports.unavailable;
+        continue;
+      }
+
+      current = queuePrepared(current, notice, held, prepared.value, now);
+      yield* ports.save(current);
+    }
+
+    return current;
+  }
+);
 
 const sendPending = Effect.fn("Alarm.sendPending")(function* sendPending<R>(
   start: AlarmJournalValue,
@@ -516,7 +602,7 @@ const sendPending = Effect.fn("Alarm.sendPending")(function* sendPending<R>(
       rerouted.add(result.successor);
 
       const prepared = yield* ports
-        .prepare(delivery.key, [result.successor], delivery.text)
+        .prepare(delivery.key, [result.successor], delivery.text, false)
         .pipe(Effect.option);
 
       if (Option.isSome(prepared)) {
@@ -545,6 +631,37 @@ const mailRecoveryRecipients = (
   key.startsWith("mail.") && kind === "clear"
     ? (journal.mailRecipients?.[key] ?? [])
     : [];
+
+const supersedeMail = (
+  journal: AlarmJournalValue,
+  { key, kind, recipients }: typeof Notice.Type
+): AlarmJournalValue => {
+  if (
+    !key.startsWith("mail.") ||
+    kind !== "fire" ||
+    journal.alarms[key]?.value === "firing"
+  ) {
+    return journal;
+  }
+
+  return {
+    ...journal,
+    notices: journal.notices.flatMap((item) => {
+      if (item.key !== key) {
+        return [item];
+      }
+
+      const untold = item.recipients.filter(
+        (recipient) => !recipients.includes(recipient)
+      );
+
+      return untold.length === 0 ? [] : [{ ...item, recipients: untold }];
+    }),
+    pending: journal.pending.filter(
+      (item) => item.key !== key || !recipients.includes(item.recipient)
+    ),
+  };
+};
 
 const rememberMailRecipients = (
   journal: AlarmJournalValue,
@@ -726,7 +843,7 @@ export const alarmCycle = Effect.fn("Alarm.cycle")(function* alarmCycle<R>(
   ports: AlarmPorts<R>
 ) {
   const prior = resetHosted(
-    retireStrandedMail(retireAlarms(start), facts, now),
+    expireClearedMail(retireStrandedMail(retireAlarms(start), facts, now), now),
     settings.hostedTarget
   );
 
@@ -838,7 +955,7 @@ export const alarmCycle = Effect.fn("Alarm.cycle")(function* alarmCycle<R>(
     };
 
     current = countHostedNotice(current, key, next.notice);
-    current = rememberMailRecipients(current, notice);
+    current = rememberMailRecipients(supersedeMail(current, notice), notice);
 
     const notices = current.notices.filter(
       (item) =>
@@ -861,33 +978,10 @@ export const alarmCycle = Effect.fn("Alarm.cycle")(function* alarmCycle<R>(
 
   yield* ports.save(current);
 
-  const preparing = new Set<AlarmKeyValue>();
+  const allowed = (key: AlarmKeyValue) => mailDispatchAllowed(key, facts, now);
 
-  for (const notice of current.notices) {
-    if (
-      preparing.has(notice.key) ||
-      !mailDispatchAllowed(notice.key, facts, now)
-    ) {
-      continue;
-    }
-
-    const prepared = yield* ports
-      .prepare(notice.key, notice.recipients, notice.text)
-      .pipe(Effect.option);
-
-    if (Option.isNone(prepared)) {
-      preparing.add(notice.key);
-      yield* ports.unavailable;
-      continue;
-    }
-
-    current = queuePrepared(current, notice, prepared.value, now);
-    yield* ports.save(current);
-  }
-
-  current = yield* sendPending(current, ports, now, (key) =>
-    mailDispatchAllowed(key, facts, now)
-  );
+  current = yield* prepareNotices(current, ports, now, allowed);
+  current = yield* sendPending(current, ports, now, allowed);
 
   return current;
 });

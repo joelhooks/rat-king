@@ -144,7 +144,10 @@ const readingOf = (wait: typeof Wait.Type, now: number): AlarmReadingValue =>
 
 export type DeskWakeSighting = { readonly name: string } & (
   | { readonly health: MailboxHealthValue | null; readonly unavailable?: never }
-  | { readonly health: null; readonly unavailable: "directory" }
+  | {
+      readonly health: null;
+      readonly unavailable: "directory" | "lookup";
+    }
 );
 
 type DeskWakeAction =
@@ -348,10 +351,15 @@ interface Inspection {
   readonly waiting: Map<string, typeof Wait.Type>;
 }
 
-const unreadEvidence = (sighting: DeskWakeSighting | undefined) =>
-  sighting?.unavailable === "directory"
+const unreadEvidence = (sighting: DeskWakeSighting | undefined) => {
+  if (sighting?.unavailable === "lookup") {
+    return "Desk wake name lookup on the mailbox failed";
+  }
+
+  return sighting?.unavailable === "directory"
     ? "Desk wake name not in the alarm directory"
     : "Desk wake nameHealth read unavailable";
+};
 
 type Waking = {
   readonly configured: boolean;

@@ -56,6 +56,74 @@ const sightings = {
   ],
 } satisfies Record<string, readonly (typeof WakeSighting.Type)[] | null>;
 
+const wakeRun = Effect.fn("Test.wakeRun")(function* wakeRun(
+  seen: keyof typeof sightings
+) {
+  const envelope = yield* envelopeOf;
+  const outage = { on: false };
+  const sent: (typeof Delivery.Type)[] = [];
+  let journal = emptyJournal;
+
+  const ports: AlarmPorts<never> = {
+    deskWake: {
+      prepare: (recipient) => Effect.succeed({ envelope, recipient }),
+      send: () =>
+        Effect.fail(new FleetError({ reason: "Fixture send unavailable" })),
+    },
+    prepare: (alarm, recipients, text) =>
+      Effect.succeed(
+        recipients.map((recipient) => ({
+          envelope,
+          key: alarm,
+          recipient,
+          text,
+        }))
+      ),
+    save: () => Effect.void,
+    send: (delivery) =>
+      Effect.suspend(() => {
+        if (outage.on) {
+          return Effect.fail(new FleetError({ reason: "Fixture outage" }));
+        }
+
+        sent.push(delivery);
+
+        return Effect.void;
+      }),
+    unavailable: Effect.void,
+  };
+
+  return {
+    at: Effect.fn("Test.wakeAt")(function* at(
+      minutes: number,
+      waiting: boolean
+    ) {
+      yield* TestClock.setTime(START + minutes * MINUTE);
+      journal = yield* runAlarmCycle(
+        journal,
+        Effect.succeed({ ...healthy, wakes: sightings[seen] }),
+        () => Effect.succeed([{ health: healthOf(waiting), name: desk }]),
+        { ...settings, wakeOnMail: [{ name: desk }] },
+        ports
+      );
+    }),
+    outage,
+    queued: () => [...journal.notices, ...journal.pending],
+    recipients: (mark: string) =>
+      sent.flatMap(({ key: alarm, recipient, text = "" }) =>
+        alarm === key && text.startsWith(mark) ? [recipient] : []
+      ),
+    sent,
+  };
+});
+
+const quietly = Effect.provideService(Console.Console, {
+  ...console,
+  log: (line: string) => {
+    lines.push(line);
+  },
+});
+
 it.effect.prop(
   "failed desk wakes send their warning, and their all-clear once the mail is read, whatever the mailbox alarms know of the name",
   {
@@ -69,65 +137,63 @@ it.effect.prop(
   },
   ({ seen }) =>
     Effect.gen(function* wakeWarning() {
-      const envelope = yield* envelopeOf;
-      const sent: (typeof Delivery.Type)[] = [];
-
-      const ports: AlarmPorts<never> = {
-        deskWake: {
-          prepare: (recipient) => Effect.succeed({ envelope, recipient }),
-          send: () =>
-            Effect.fail(new FleetError({ reason: "Fixture send unavailable" })),
-        },
-        prepare: (alarm, recipients, text) =>
-          Effect.succeed(
-            recipients.map((recipient) => ({
-              envelope,
-              key: alarm,
-              recipient,
-              text,
-            }))
-          ),
-        save: () => Effect.void,
-        send: (delivery) =>
-          Effect.sync(() => {
-            sent.push(delivery);
-          }),
-        unavailable: Effect.die("fixture ports are available"),
-      };
-
-      const recipients = (mark: string) =>
-        sent.flatMap(({ key: alarm, recipient, text = "" }) =>
-          alarm === key && text.startsWith(mark) ? [recipient] : []
-        );
-
-      let journal = emptyJournal;
+      const { at, queued, recipients } = yield* wakeRun(seen);
 
       for (const minutes of [0, 15, 31, 32]) {
-        yield* TestClock.setTime(START + minutes * MINUTE);
-        journal = yield* runAlarmCycle(
-          journal,
-          Effect.succeed({ ...healthy, wakes: sightings[seen] }),
-          () =>
-            Effect.succeed([{ health: healthOf(minutes < 32), name: desk }]),
-          { ...settings, wakeOnMail: [{ name: desk }] },
-          ports
-        );
+        yield* at(minutes, minutes < 32);
 
         expect(recipients("✅")).toEqual(
-          minutes === 32 ? [...new Set(recipients("🚨"))] : []
+          minutes === 32 ? recipients("🚨") : []
         );
         expect(recipients("🚨").length > 0).toBe(minutes >= 31);
       }
 
       expect(recipients("🚨")).toContain(settings.musterDesk);
-      expect(journal.notices).toEqual([]);
-      expect(journal.pending).toEqual([]);
-    }).pipe(
-      Effect.provideService(Console.Console, {
-        ...console,
-        log: (line: string) => {
-          lines.push(line);
-        },
-      })
-    )
+      expect(queued()).toEqual([]);
+    }).pipe(quietly)
+);
+
+it.effect.prop(
+  "a wake all-clear stuck in an outage is dropped after a day or when wakes fail again, and is sent otherwise",
+  {
+    outcome: Schema.Literals(["back in a day", "back too late", "fails again"]),
+  },
+  ({ outcome }) =>
+    Effect.gen(function* stuckClear() {
+      const { at, outage, queued, recipients, sent } =
+        yield* wakeRun("not read");
+
+      for (const minutes of [0, 15, 31]) {
+        yield* at(minutes, true);
+      }
+
+      const warned = recipients("🚨");
+      sent.length = 0;
+      outage.on = true;
+
+      yield* at(32, false);
+      yield* at(33, false);
+      expect(queued()).toHaveLength(warned.length);
+
+      const again = outcome === "fails again";
+
+      for (const minutes of again ? [34, 50, 66] : []) {
+        yield* at(minutes, true);
+      }
+
+      outage.on = false;
+      yield* at(
+        { "back in a day": 1472, "back too late": 1473, "fails again": 67 }[
+          outcome
+        ],
+        again
+      );
+
+      expect(warned).toContain(settings.musterDesk);
+      expect(recipients("✅")).toEqual(
+        outcome === "back in a day" ? warned : []
+      );
+      expect(recipients("🚨")).toEqual(again ? warned : []);
+      expect(queued()).toEqual([]);
+    }).pipe(quietly)
 );

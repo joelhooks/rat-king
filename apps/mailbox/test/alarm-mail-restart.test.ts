@@ -110,7 +110,8 @@ it.effect.prop(
           config,
           "digest.fail",
           ["target"],
-          "Measurements unavailable: liveness"
+          "Measurements unavailable: liveness",
+          false
         ).pipe(withAlarmMailTransport);
 
         const [delivery] = pending;

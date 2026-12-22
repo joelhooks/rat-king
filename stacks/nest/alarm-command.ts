@@ -312,8 +312,8 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
                       now
                     ),
                 },
-          prepare: (key, to, text) =>
-            prepareAlarmDeliveries(config, key, to, text).pipe(
+          prepare: (key, to, text, over) =>
+            prepareAlarmDeliveries(config, key, to, text, over).pipe(
               Effect.timeout("8 seconds"),
               Effect.mapError(
                 () =>
