@@ -691,7 +691,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     const notice =
       heldCount === 0
         ? ""
-        : `Held mail: ${heldCount} unsigned or unknown-sender message(s) not included.\n`;
+        : `Held mail: ${heldCount} unsigned or unknown-sender message(s) not included — quoted mail follows.\n`;
 
     const sending =
       checks.pastStop === true
