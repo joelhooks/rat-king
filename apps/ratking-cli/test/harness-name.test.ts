@@ -31,7 +31,10 @@ import type { Mail } from "./fixture.ts";
 
 const Session = Schema.String.check(Schema.isPattern(/^[a-z0-9-]{1,36}$/u));
 
-const Project = Schema.String.check(Schema.isPattern(/^[a-z]{1,24}$/u));
+const Project = Schema.String.check(
+  Schema.isPattern(/^[a-z]{1,24}$/u),
+  Schema.makeFilter((project) => project !== "off")
+);
 
 const Kind = Schema.Literals(["claude", "codex", "opencode", "grok", "pi"]);
 
