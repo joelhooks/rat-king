@@ -522,7 +522,10 @@ it.effect.prop(
         yield* read(events.slice(0, -1), throughSeq).pipe(Effect.isFailure)
       ).toBe(true);
       expect(
-        yield* read(changed.events, throughSeq).pipe(Effect.isFailure)
+        yield* read(changed.events.slice(0, cut), cut).pipe(Effect.isFailure)
+      ).toBe(true);
+      expect(
+        yield* read(events.slice(0, cut - 1), cut - 1).pipe(Effect.isFailure)
       ).toBe(true);
       const starts: number[] = [];
 

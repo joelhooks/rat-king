@@ -41,7 +41,7 @@ import type { LoopKeys, LoopMailbox } from "./mailbox-loop.ts";
 import { ModelAccess, modelGatewayLayer } from "./model-access.ts";
 import { originFetch } from "./model-egress.ts";
 import { piDurableLayer } from "./pi-durable.ts";
-import { HarnessFailure } from "./port.ts";
+import { AgentHarness, HarnessFailure } from "./port.ts";
 import { durableSqlite } from "./sqlite.ts";
 
 export interface HostedBindings extends LimitBindings {
@@ -75,7 +75,8 @@ const Identities = Schema.Array(Identity);
 const guardedModelLayer = (
   env: HostedBindings,
   outbound: typeof fetch,
-  limits: HostedLimits
+  limits: HostedLimits,
+  incident: number
 ) =>
   Layer.effect(
     ModelAccess,
@@ -153,7 +154,9 @@ const guardedModelLayer = (
         });
       }
 
-      const fetch = originFetch(baseUrl, outbound, limits.charge);
+      const fetch = originFetch(baseUrl, outbound, limits.charge, () => {
+        limits.disconnected(incident);
+      });
 
       const models = createModels();
       models.setProvider(
@@ -180,6 +183,11 @@ export interface HostedAdapter<Env extends HostedBindings> {
     env: Env,
     name: string
   ) => Effect.Effect<string, HarnessFailure>;
+  readonly noticeSender: (
+    env: Env,
+    did: string,
+    signing: CryptoKey
+  ) => Pick<LoopMailbox, "send">;
   readonly mailbox: () => (
     env: Env,
     did: string,
@@ -219,7 +227,7 @@ export const makeHostedAgent = <Env extends HostedBindings>(
     private tail: Promise<void> = Promise.resolve();
     private wakes = 0;
 
-    private harness(limits: HostedLimits) {
+    private harness(limits: HostedLimits, incident: number) {
       this.ctx.storage.sql.exec(
         "CREATE TABLE IF NOT EXISTS agent_loop (request_id TEXT PRIMARY KEY, value TEXT NOT NULL)"
       );
@@ -256,7 +264,9 @@ export const makeHostedAgent = <Env extends HostedBindings>(
           );
         })
       ).pipe(
-        Layer.provide(guardedModelLayer(env, adapter.outbound, limits)),
+        Layer.provide(
+          guardedModelLayer(env, adapter.outbound, limits, incident)
+        ),
         Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown(env)))
       );
     }
@@ -318,6 +328,42 @@ export const makeHostedAgent = <Env extends HostedBindings>(
 
     private readonly journal = journalSqlite(this.database);
 
+    private readonly setup = Effect.gen({ self: this }, function* setup() {
+      const config = limitsFor(this.env);
+
+      if (
+        config === null ||
+        activationTime(this.env.AGENT_WAKE_SINCE) === null
+      ) {
+        return yield* new HarnessFailure({
+          operation: "configure",
+          reason:
+            "Missing or invalid hosted activation cutoff, request budget, desk or thread limits",
+        });
+      }
+
+      const keys = yield* this.keys;
+
+      const hosts = yield* Schema.decodeEffect(
+        Schema.fromJsonString(Schema.Array(Schema.String))
+      )(this.env.HOSTED_AGENTS);
+
+      const desk = yield* adapter.desk(this.env, config.desk);
+
+      if (hosts.includes(desk)) {
+        return yield* new HarnessFailure({
+          operation: "configure",
+          reason: "Notice desk cannot be hosted",
+        });
+      }
+
+      yield* keys.resolve(desk, `${desk}#encryption`, "keyAgreement");
+      yield* keys.resolve(keys.did, `${keys.did}#atproto`, "authentication");
+      yield* keys.resolve(keys.did, `${keys.did}#encryption`, "keyAgreement");
+
+      return { hosts, keys };
+    });
+
     private nextDrainAt() {
       const { sql } = this.ctx.storage;
 
@@ -367,6 +413,48 @@ export const makeHostedAgent = <Env extends HostedBindings>(
       );
     }
 
+    private async pause(
+      limits: HostedLimits,
+      incident: number,
+      generation: number
+    ) {
+      limits.pause(incident);
+      this.meta("last_drain", "paused");
+
+      if (limits.hasNotices()) {
+        await this.ctx.storage.setAlarm(
+          Effect.runSync(Clock.currentTimeMillis) + 3_600_000
+        );
+        await Effect.runPromise(
+          Effect.gen({ self: this }, function* notify() {
+            const keys = yield* this.keys;
+
+            const hosts = yield* Schema.decodeEffect(
+              Schema.fromJsonString(Schema.Array(Schema.String))
+            )(this.env.HOSTED_AGENTS);
+
+            yield* limits.flush(
+              keys,
+              this.journal,
+              adapter.noticeSender(this.env, keys.did, keys.signing),
+              (name) => adapter.desk(this.env, name),
+              hosts
+            );
+          }).pipe(
+            Effect.catchCause(() =>
+              Effect.logWarning(
+                "Paused agent notice unavailable; retrying in one hour"
+              )
+            )
+          )
+        );
+      }
+
+      if (generation === this.wakes && !limits.hasNotices()) {
+        await this.ctx.storage.deleteAlarm();
+      }
+    }
+
     private execute(
       limits: HostedLimits,
       wakeSince: number,
@@ -375,11 +463,7 @@ export const makeHostedAgent = <Env extends HostedBindings>(
     ) {
       return Effect.runPromise(
         Effect.gen({ self: this }, function* run() {
-          const keys = yield* this.keys;
-
-          const hosts = yield* Schema.decodeEffect(
-            Schema.fromJsonString(Schema.Array(Schema.String))
-          )(this.env.HOSTED_AGENTS);
+          const { keys, hosts } = yield* this.setup;
 
           const mailbox = yield* this.mailbox(this.env, keys.did, keys.signing);
 
@@ -394,9 +478,12 @@ export const makeHostedAgent = <Env extends HostedBindings>(
           const held = { more: true, retryAt: undefined };
 
           const result = yield* drainMailbox({ limits, wakeSince }).pipe(
+            Effect.tap(() =>
+              AgentHarness.use((harness) => harness.finishCompaction())
+            ),
             Effect.raceFirst(limits.exhausted.pipe(Effect.as(held))),
             Effect.provide([
-              this.harness(limits),
+              this.harness(limits, incident),
               Layer.succeed(AgentKeys, keys),
               Layer.succeed(AgentJournal, this.journal),
               Layer.succeed(AgentMailbox, mailbox),
@@ -451,9 +538,11 @@ export const makeHostedAgent = <Env extends HostedBindings>(
       const incident = Number(completed?.value ?? 0);
 
       if (failures >= pauseAfter) {
-        hostedLimits(this.ctx.storage.sql, config).pause(incident);
-        this.meta("last_drain", "paused");
-        await this.ctx.storage.deleteAlarm();
+        await this.pause(
+          hostedLimits(this.ctx.storage.sql, config),
+          incident,
+          generation
+        );
 
         return;
       }
@@ -510,8 +599,7 @@ export const makeHostedAgent = <Env extends HostedBindings>(
           limits.pause(incident);
 
           if (generation === this.wakes) {
-            this.meta("last_drain", "paused");
-            await this.ctx.storage.deleteAlarm();
+            await this.pause(limits, incident, generation);
 
             return;
           }
@@ -523,17 +611,8 @@ export const makeHostedAgent = <Env extends HostedBindings>(
       }
     }
 
-    wake(): Promise<void> {
-      if (
-        activationTime(this.env.AGENT_WAKE_SINCE) === null ||
-        limitsFor(this.env) === null
-      ) {
-        throw new HarnessFailure({
-          operation: "wake",
-          reason:
-            "Missing or invalid hosted activation cutoff, request budget, desk or thread limits",
-        });
-      }
+    async wake(): Promise<void> {
+      await Effect.runPromise(this.setup);
 
       this.wakes += 1;
       const due = this.nextDrainAt();
@@ -542,7 +621,7 @@ export const makeHostedAgent = <Env extends HostedBindings>(
         this.meta("failures", String(pauseAfter - 1));
       }
 
-      return this.ctx.storage.setAlarm(
+      await this.ctx.storage.setAlarm(
         Math.max(due, Effect.runSync(Clock.currentTimeMillis))
       );
     }

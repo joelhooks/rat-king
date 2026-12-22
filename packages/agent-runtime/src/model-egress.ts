@@ -11,12 +11,16 @@ export class EgressRefused extends Schema.TaggedError<EgressRefused>()(
 export const originFetch = (
   baseUrl: string,
   outbound: typeof fetch,
-  charge?: (signal: AbortSignal | undefined) => Promise<never> | undefined
+  charge?: (signal: AbortSignal | undefined) => Promise<never> | undefined,
+  disconnected?: () => void
 ): typeof fetch => {
   const { origin } = new URL(baseUrl);
 
-  return (input, init) =>
-    Effect.runPromise(
+  return (input, init) => {
+    const signal =
+      init?.signal ?? (input instanceof Request ? input.signal : undefined);
+
+    return Effect.runPromise(
       Effect.gen(function* guardedFetch() {
         const url = yield* Effect.try({
           catch: () =>
@@ -41,15 +45,25 @@ export const originFetch = (
           });
         }
 
+        const held = charge?.(signal);
+
         return yield* Effect.tryPromise({
           catch: () =>
             new EgressRefused({ reason: "Model gateway request failed" }),
-          try: () =>
-            charge?.(
-              init?.signal ??
-                (input instanceof Request ? input.signal : undefined)
-            ) ?? outbound(input, { ...init, redirect: "error" }),
-        });
-      })
+          try: () => held ?? outbound(input, { ...init, redirect: "error" }),
+        }).pipe(
+          Effect.catch((error) => {
+            if (!disconnected || held || signal?.aborted === true) {
+              return Effect.fail(error);
+            }
+
+            disconnected();
+
+            return Effect.never;
+          })
+        );
+      }),
+      signal ? { signal } : {}
     );
+  };
 };

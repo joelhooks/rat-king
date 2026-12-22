@@ -77,7 +77,20 @@ const terminal = (stored: JournalValue) =>
   Journal.guards.acked(stored) ||
   Journal.guards.failed(stored);
 
+const priority = (
+  unfinished: ReadonlySet<string>,
+  id: string,
+  row: JournalValue | undefined
+) => {
+  if (unfinished.has(id)) {
+    return 0;
+  }
+
+  return row && Journal.guards.submitted(row) ? 1 : 2;
+};
+
 export interface DrainLimits {
+  readonly drained: () => void;
   readonly answered: (requestId: string) => void;
   readonly available: () => boolean;
   readonly reserve: (
@@ -113,9 +126,12 @@ export const drainMailbox = Effect.fn("Agent.drainMailbox")(
       )
     );
 
+    const unfinished = new Set<string>();
     yield* harness.reconcile(
       Effect.fnUntraced(function* canAbandon(requestId, id) {
         if (active.has(requestId)) {
+          unfinished.add(requestId);
+
           return false;
         }
 
@@ -132,18 +148,37 @@ export const drainMailbox = Effect.fn("Agent.drainMailbox")(
     let processed = 0;
     let retryAt: number | undefined;
 
-    for (const { envelope, admittedAt } of pending) {
-      const message = yield* Schema.decodeUnknownEffect(Defs.MessageRef)({
-        messageId: envelope.aad.messageId,
-        senderDid: envelope.aad.senderDid,
-      });
+    const rows = yield* Effect.forEach(
+      Effect.fnUntraced(function* load({ envelope, admittedAt }: PendingMail) {
+        const message = yield* Schema.decodeUnknownEffect(Defs.MessageRef)({
+          messageId: envelope.aad.messageId,
+          senderDid: envelope.aad.senderDid,
+        });
 
-      const requestId = yield* Schema.decodeEffect(RequestId)(
-        `${message.senderDid}/${message.messageId}`
-      );
+        const requestId = yield* Schema.decodeEffect(RequestId)(
+          `${message.senderDid}/${message.messageId}`
+        );
 
-      const stored = yield* journal.read(requestId);
+        const stored = yield* journal.read(requestId);
 
+        return {
+          admittedAt,
+          envelope,
+          message,
+          priority: priority(unfinished, requestId, stored),
+          requestId,
+          stored,
+        };
+      })
+    )(pending);
+
+    for (const {
+      envelope,
+      admittedAt,
+      message,
+      requestId,
+      stored,
+    } of rows.toSorted((a, b) => a.priority - b.priority)) {
       if (stored && terminal(stored)) {
         continue;
       }
@@ -363,6 +398,8 @@ export const drainMailbox = Effect.fn("Agent.drainMailbox")(
         processed += 1;
       }
     }
+
+    policy.limits?.drained();
 
     return { more: false, retryAt };
   }

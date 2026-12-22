@@ -121,6 +121,7 @@ it.effect.prop(
                 }),
             }),
             Layer.succeed(AgentHarness, {
+              finishCompaction: () => Effect.void,
               reconcile: () => Effect.void,
               resume: () => Effect.void,
               submit: ({ content }) =>

@@ -1,8 +1,9 @@
+import { makeHostedAgent } from "@rat-king/agent-runtime/hosted";
 import type { HostedBindings } from "@rat-king/agent-runtime/hosted";
 import { Journal } from "@rat-king/agent-runtime/mailbox-loop";
 /* oxlint-disable typescript/promise-function-async -- Direct workerd RPC returns a Promise. */
 import * as Defs from "@rat-king/lexicon/defs";
-import { Clock, Effect, Schema } from "effect";
+import { Clock, DateTime, Effect, Schema } from "effect";
 import { flow } from "effect/Function";
 import { HttpClient } from "effect/http";
 
@@ -15,9 +16,13 @@ import {
   prepare,
 } from "../../../../packages/mailbox-client/src/prepare.ts";
 import { document } from "../../../../packages/mailbox-client/test/identity.ts";
-import { agentMailbox } from "../../src/agent-mailbox.ts";
+import {
+  agentMailbox,
+  noticeSender,
+  resolveAgentKey,
+  resolveNoticeDesk,
+} from "../../src/agent-mailbox.ts";
 import type { Bindings } from "../../src/bindings.ts";
-import { Agent as ProductionAgent } from "../../src/hosted-worker.ts";
 import { TestFailure } from "../celld.ts";
 import type { Mailbox } from "./hosted-activation-mailbox.ts";
 
@@ -29,6 +34,33 @@ const second = "did:web:two.example.invalid";
 
 export { Mailbox } from "./hosted-activation-mailbox.ts";
 
+let calls = 0;
+
+const ProductionAgent = makeHostedAgent<Bindings & HostedBindings>({
+  desk: resolveNoticeDesk,
+  mailbox: () => {
+    const cache = {};
+
+    return (env, did, signing) => agentMailbox(env, did, signing, cache);
+  },
+  noticeSender,
+  outbound: () => {
+    calls += 1;
+
+    if (calls <= 2) {
+      return Promise.reject(new TypeError("connection refused"));
+    }
+
+    return Promise.resolve(
+      Response.json(
+        { error: { message: "refused", type: "invalid_request_error" } },
+        { status: 400 }
+      )
+    );
+  },
+  resolve: resolveAgentKey,
+});
+
 export class Agent extends ProductionAgent {
   constructor(ctx: DurableObjectState, env: Bindings & HostedBindings) {
     const { AGENT_WAKE_SINCE: cutoff, ...rest } = env;
@@ -39,6 +71,14 @@ export class Agent extends ProductionAgent {
 
     if (ctx.id.name === "zero") {
       rest.AGENT_DAILY_REQUESTS = "0";
+    }
+
+    if (ctx.id.name === second) {
+      Object.assign(rest, {
+        AGENT_MODEL: "gateway",
+        MODEL_GATEWAY_BASE_URL: "https://gateway.example.invalid/v1",
+        MODEL_GATEWAY_CREDENTIAL: "fixture",
+      });
     }
 
     super(
@@ -67,6 +107,22 @@ export class Agent extends ProductionAgent {
     );
   }
 
+  crashAtPause() {
+    this.ctx.storage.sql.exec(
+      "UPDATE agent_loop_meta SET value='6' WHERE key='failures'"
+    );
+  }
+
+  exhaustOnSubmission() {
+    this.ctx.storage.sql.exec(
+      "CREATE TRIGGER drain_cap AFTER INSERT ON agent_threads WHEN (SELECT value FROM agent_loop_meta WHERE key='failures')='1' BEGIN INSERT OR REPLACE INTO agent_usage VALUES (CAST(unixepoch()/86400 AS INTEGER),10); END"
+    );
+  }
+  restoreCap() {
+    this.ctx.storage.sql.exec("DROP TRIGGER drain_cap");
+    this.ctx.storage.sql.exec("UPDATE agent_usage SET day=day-1");
+  }
+
   nextWindow() {
     this.ctx.storage.sql.exec("UPDATE agent_usage SET day=day-1");
     this.ctx.storage.sql.exec(
@@ -79,6 +135,7 @@ export class Agent extends ProductionAgent {
       Number([...this.ctx.storage.sql.exec(query)][0]?.value ?? 0);
 
     return {
+      calls,
       failures: read("SELECT value FROM agent_loop_meta WHERE key='failures'"),
       queued: read(
         "SELECT COUNT(*) AS value FROM agent_notices WHERE envelope IS NULL OR envelope<>''"
@@ -143,7 +200,8 @@ const provePause = Effect.fn("Test.provePause")(function* provePause(
 
     const due = yield* Effect.promise(() => agent.deadline());
     yield* assert(
-      due >= (yield* Clock.currentTimeMillis) + delay - 5000 &&
+      due <= (yield* Clock.currentTimeMillis) + delay + 5000 &&
+        due >= (yield* Clock.currentTimeMillis) + delay - 5000 &&
         (yield* Effect.promise(() => agent.counters())).failures === index + 1,
       "Failure pacing was not durable"
     );
@@ -181,6 +239,81 @@ const provePause = Effect.fn("Test.provePause")(function* provePause(
   );
 
   return yield* Effect.void;
+});
+
+const proveNoticeRecovery = Effect.fn("Test.noticeRecovery")(
+  function* noticeRecovery(env: Fixture, signing: CryptoKey) {
+    const agent = env.AGENT.getByName(first);
+    const desk = env.MAILBOX.getByName("did:web:desk.example.invalid");
+    yield* Effect.scoped(
+      Effect.gen(function* competingReader() {
+        yield* agentMailbox(env, first, signing);
+
+        for (let n = 0; n < 6; n += 1) {
+          yield* Effect.promise(() => agent.makeDue());
+          yield* Effect.promise(() => agent.tick());
+        }
+
+        const queued = yield* Effect.promise(() => agent.counters());
+        yield* assert(
+          queued.queued === 1 &&
+            queued.failures === 6 &&
+            Number(yield* Effect.promise(() => agent.due())) >=
+              (yield* Clock.currentTimeMillis) + 3_595_000,
+          "A competing lease silenced the paused agent"
+        );
+      })
+    );
+    yield* Effect.promise(() => agent.tick());
+    yield* assert(
+      (yield* Effect.promise(() => desk.countMail())) === 4 &&
+        (yield* Effect.promise(() => agent.due())) === null,
+      "No notice after competing lease released"
+    );
+    yield* Effect.promise(() => agent.wake());
+    yield* Effect.promise(() => agent.makeDue());
+    yield* Effect.promise(() => agent.tick());
+    yield* Effect.promise(() => agent.crashAtPause());
+    yield* Effect.promise(() => agent.tick());
+    yield* assert(
+      (yield* Effect.promise(() => desk.countMail())) === 5 &&
+        (yield* Effect.promise(() => agent.due())) === null,
+      "Interrupted sixth drain did not send a notice"
+    );
+  }
+);
+
+const proveGateway = Effect.fn("Test.gateway")(function* gateway(env: Fixture) {
+  const peer = env.AGENT.getByName(second);
+  yield* Effect.promise(() => peer.exhaustOnSubmission());
+  yield* Effect.promise(() => peer.makeDue());
+  yield* Effect.promise(() => peer.tick());
+  const denied = yield* Effect.promise(() => peer.counters());
+  yield* assert(
+    denied.calls === 0 && denied.sent === 1 && denied.failures === 0,
+    `Denied fetch escaped quota: ${JSON.stringify(denied)}`
+  );
+  yield* Effect.promise(() => peer.restoreCap());
+
+  for (let n = 1; n <= 3; n += 1) {
+    yield* Effect.promise(() => peer.makeDue());
+    yield* Effect.promise(() => peer.tick());
+    const status = yield* Effect.promise(() => peer.counters());
+    const evidence = yield* Effect.promise(() => peer.evidence());
+    yield* assert(
+      status.requests === 10 + n &&
+        status.calls === n &&
+        status.sent === 2 &&
+        status.failures === (n === 3 ? 0 : n) &&
+        evidence.submissions.length === 1 &&
+        evidence.journal.some(
+          ({ value }) =>
+            Schema.is(Schema.String)(value) &&
+            value.includes(n === 3 ? '"failed"' : '"submitted"')
+        ),
+      `Gateway outcome ${n}: ${JSON.stringify(status)} ${JSON.stringify(evidence.diagnostic)}`
+    );
+  }
 });
 
 export default {
@@ -223,6 +356,25 @@ export default {
       const signing = yield* importSigning(sender);
 
       if (env.PHASE === "seed") {
+        yield* Effect.tryPromise(() => agent.wake()).pipe(Effect.flip);
+
+        const expiresAt = DateTime.formatIso(
+          DateTime.makeUnsafe((yield* Clock.currentTimeMillis) + 60_000)
+        );
+
+        yield* Effect.promise(() =>
+          desk.acquireLease(
+            JSON.stringify({
+              did: "did:web:desk.example.invalid",
+              expiresAt,
+              harness: {
+                $type: "sh.mschf.ratking.runtime.lease#other",
+                kind: "fixture",
+                sessionId: "desk",
+              },
+            })
+          )
+        );
         yield* Effect.scoped(
           Effect.gen(function* sendBatch() {
             const client = yield* agentMailbox(env, second, signing);
@@ -277,7 +429,8 @@ export default {
           `Unexpected notice or request counts: ${JSON.stringify(counters)}`
         );
         yield* assert(
-          deadline >= start + 60_000 &&
+          deadline >= (Math.floor(start / 86_400_000) + 1) * 86_400_000 &&
+            deadline >= start + 60_000 &&
             (yield* Effect.promise(() => agent.due())) === deadline,
           "No delayed continuation"
         );
@@ -405,6 +558,36 @@ export default {
         })
       );
       yield* provePause(env, done.submissions.length);
+      yield* proveNoticeRecovery(env, yield* importSigning(recipient));
+
+      const outgoing = yield* prepare({
+        endpoint: "https://mail.example.invalid",
+        own: yield* ownIdentity(recipient),
+        peers: [yield* document(sender)],
+        serviceDid: env.SERVICE_DID,
+      }).pipe(
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.make(() => Effect.die("No outbound HTTP"))
+        )
+      );
+
+      const question = yield* outgoing.seal(second, "stub gateway", {
+        encrypt: true,
+      });
+
+      yield* Effect.scoped(
+        Effect.gen(function* ask() {
+          const client = yield* agentMailbox(
+            env,
+            first,
+            yield* importSigning(recipient)
+          );
+
+          yield* client.send(question);
+        })
+      );
+      yield* proveGateway(env);
 
       return yield* Effect.void;
     }),

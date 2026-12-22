@@ -147,6 +147,38 @@ export const piDurableLayer = (
       }
 
       return AgentHarness.of({
+        finishCompaction: Effect.fn("AgentHarness.finishCompaction")(
+          function* finishCompaction() {
+            const pending = yield* operation("inspect-compaction", () =>
+              harness.inspect(BACKGROUND_CONTEXT)
+            );
+
+            if (
+              pending.scheduling !== "running" ||
+              pending.submissions.some((item) => item.type === "input")
+            ) {
+              return yield* Effect.void;
+            }
+
+            const running = pending.tasks.filter(
+              ({ record }) =>
+                record.kind === CompactionTask.definition.name &&
+                record.background &&
+                record.conversationId === root.id &&
+                record.owner === undefined
+            );
+
+            const waits = running.map(({ record }) =>
+              operation("finish-compaction", () =>
+                harness.waitForTask(record.id, BACKGROUND_CONTEXT)
+              )
+            );
+
+            yield* Effect.all(waits).pipe(Effect.timeoutOption("10 seconds"));
+
+            return yield* Effect.void;
+          }
+        ),
         reconcile: Effect.fn("AgentHarness.reconcile")(
           function* reconcile(canAbandon) {
             const pending = yield* operation("inspect-recovery", () =>

@@ -45,7 +45,7 @@ const dayMs = 86_400_000;
 
 const clock = () => Effect.runSync(Clock.currentTimeMillis);
 
-const Kind = Schema.Literals(["quota", "thread", "paused"]);
+const Kind = Schema.Literals(["quota", "thread", "paused", "gateway"]);
 
 const Notice = Schema.Struct({
   envelope: Schema.NullOr(Schema.String),
@@ -56,6 +56,8 @@ const Notice = Schema.Struct({
 const Wire = Schema.fromJsonString(Defs.EncryptedEnvelope);
 
 const reasons = {
+  gateway:
+    "The model gateway is unreachable. Mail is held for retry. After six failures the agent pauses; send a new message after recovery to resume.",
   paused:
     "Six drains failed. Mail is held. The next wake resumes processing; send a new message to wake this agent.",
   quota:
@@ -94,6 +96,11 @@ export const hostedLimits = (
     "CREATE TABLE IF NOT EXISTS agent_notices (id TEXT PRIMARY KEY, kind TEXT NOT NULL, envelope TEXT)"
   );
 
+  sql.exec(
+    "CREATE TABLE IF NOT EXISTS agent_episodes (id INTEGER PRIMARY KEY AUTOINCREMENT,root TEXT UNIQUE NOT NULL,clean INTEGER NOT NULL)"
+  );
+  const heldRoots = new Set<string>();
+
   const queue = (id: string, kind: typeof Kind.Type) => {
     sql.exec(
       "INSERT OR IGNORE INTO agent_notices(id,kind) VALUES (?,?)",
@@ -113,7 +120,7 @@ export const hostedLimits = (
     return Number(row?.requests ?? 0) < config.requestCap;
   };
 
-  const exhausted = Deferred.makeUnsafe<boolean>();
+  const exhausted = Deferred.makeUnsafe<boolean, HarnessFailure>();
 
   const charge = (
     signal: AbortSignal | undefined
@@ -183,9 +190,20 @@ export const hostedLimits = (
 
     if (Number(window?.total) >= config.answers) {
       const until = Number(window?.oldest) + config.windowMs;
-      queue(`thread:${root}:${until}`, "thread");
+      heldRoots.add(root);
+
+      const [episode] = sql.exec(
+        "INSERT INTO agent_episodes(root,clean) VALUES (?,0) ON CONFLICT(root) DO UPDATE SET clean=0 RETURNING id",
+        root
+      );
+
+      queue(`hold:${Number(episode?.id)}`, "thread");
 
       return until;
+    }
+
+    if (Number(window?.total) === 0) {
+      sql.exec("DELETE FROM agent_episodes WHERE root=? AND clean=1", root);
     }
 
     sql.exec(
@@ -203,7 +221,7 @@ export const hostedLimits = (
     function* flush(
       keys: LoopKeys,
       journal: LoopJournal,
-      mailbox: LoopMailbox,
+      mailbox: Pick<LoopMailbox, "send">,
       resolve: (name: string) => Effect.Effect<string, HarnessFailure>,
       hosts: readonly string[]
     ) {
@@ -226,42 +244,41 @@ export const hostedLimits = (
 
         const recipientKeyId = `${recipientDid}#encryption`;
 
-        const envelope =
+        const stored =
           row.envelope === null
-            ? yield* seal({
-                payload: yield* Schema.decodeUnknownEffect(
-                  Schema.toType(Defs.SigningPayload)
-                )({
-                  aad: {
-                    messageId: yield* journal.replyId(),
-                    recipientDid,
-                    recipientKeyId,
-                    senderDid: keys.did,
-                  },
-                  autoReply: true,
-                  body: new TextEncoder().encode(reasons[row.kind]),
-                  suite,
-                  version: 1,
-                }),
-                recipientKey: yield* keys.resolve(
-                  recipientDid,
-                  recipientKeyId,
-                  "keyAgreement"
-                ),
-                recipientKeyId,
-                signingKey: keys.signing,
-                signingKeyId: `${keys.did}#atproto`,
-              })
+            ? undefined
             : yield* Schema.decodeEffect(Wire)(row.envelope);
 
-        if (envelope.aad.recipientDid !== recipientDid) {
-          return yield* new HarnessFailure({
-            operation: "notice",
-            reason: "Notice destination changed; reconcile pending delivery",
-          });
-        }
+        const reseal = stored?.aad.recipientDid !== recipientDid;
 
-        if (row.envelope === null) {
+        const envelope = reseal
+          ? yield* seal({
+              payload: yield* Schema.decodeUnknownEffect(
+                Schema.toType(Defs.SigningPayload)
+              )({
+                aad: {
+                  messageId: yield* journal.replyId(),
+                  recipientDid,
+                  recipientKeyId,
+                  senderDid: keys.did,
+                },
+                autoReply: true,
+                body: new TextEncoder().encode(reasons[row.kind]),
+                suite,
+                version: 1,
+              }),
+              recipientKey: yield* keys.resolve(
+                recipientDid,
+                recipientKeyId,
+                "keyAgreement"
+              ),
+              recipientKeyId,
+              signingKey: keys.signing,
+              signingKeyId: `${keys.did}#atproto`,
+            })
+          : stored;
+
+        if (reseal) {
           const encoded = yield* Schema.encodeEffect(Wire)(envelope);
           sql.exec(
             "UPDATE agent_notices SET envelope=? WHERE id=?",
@@ -291,8 +308,41 @@ export const hostedLimits = (
     },
     available,
     charge,
+    disconnected: (incident: number) => {
+      queue(`pause:${incident}`, "gateway");
+      Deferred.doneUnsafe(
+        exhausted,
+        Effect.fail(
+          new HarnessFailure({
+            operation: "gateway",
+            reason: "Model gateway connection failed; submission held",
+          })
+        )
+      );
+    },
+    drained: () => {
+      const open = [
+        ...sql.exec("SELECT root FROM agent_episodes WHERE clean=0"),
+      ];
+
+      for (const row of open) {
+        const root = Schema.decodeUnknownSync(Schema.String)(row.root);
+
+        if (!heldRoots.has(root)) {
+          sql.exec("UPDATE agent_episodes SET clean=1 WHERE root=?", root);
+        }
+      }
+
+      heldRoots.clear();
+    },
     exhausted: Deferred.await(exhausted),
     flush,
+    hasNotices: () =>
+      [
+        ...sql.exec(
+          "SELECT id FROM agent_notices WHERE envelope IS NULL OR envelope <> '' LIMIT 1"
+        ),
+      ].length > 0,
     nextDay: () => (day() + 1) * dayMs,
     pause: (incident: number) => {
       queue(`pause:${incident}`, "paused");

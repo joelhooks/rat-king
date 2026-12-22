@@ -4,6 +4,7 @@ import type { HostedBindings } from "@rat-king/agent-runtime/hosted";
 
 import {
   agentMailbox,
+  noticeSender,
   resolveAgentKey,
   resolveNoticeDesk,
 } from "./agent-mailbox.ts";
@@ -16,6 +17,7 @@ export const Agent = makeHostedAgent<Bindings & HostedBindings>({
 
     return (env, did, signing) => agentMailbox(env, did, signing, cache);
   },
+  noticeSender,
   outbound: globalThis.fetch.bind(globalThis),
   resolve: resolveAgentKey,
 });

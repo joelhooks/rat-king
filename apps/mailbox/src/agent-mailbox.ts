@@ -48,7 +48,7 @@ const rpc = <A>(operation: string, run: () => Promise<A>) =>
     try: run,
   });
 
-export const resolveNoticeDesk = Effect.fn("AgentMailbox.noticeDesk")(
+const resolveDeskName = Effect.fn("AgentMailbox.noticeDesk")(
   function* resolveNoticeDesk(env: Bindings, name: string) {
     const validated = yield* Schema.decodeEffect(AgentName)(name);
     const { ISSUER: issuers, ISSUER_DID_TEMPLATE: template } = env;
@@ -86,6 +86,29 @@ export const resolveNoticeDesk = Effect.fn("AgentMailbox.noticeDesk")(
   )
 );
 
+export const resolveNoticeDesk = Effect.fn("AgentMailbox.liveDesk")(
+  function* liveDesk(env: Bindings, name: string) {
+    const did = yield* resolveDeskName(env, name);
+
+    const status = yield* rpc("notice.standing", () =>
+      env.MAILBOX.getByName(did).standing()
+    );
+
+    if (
+      !status.exists ||
+      status.retirement !== undefined ||
+      status.leaseExpiresAt <= (yield* Clock.currentTimeMillis)
+    ) {
+      return yield* new HarnessFailure({
+        operation: "notice.standing",
+        reason: "Notice desk is not live",
+      });
+    }
+
+    return did;
+  }
+);
+
 interface LocalListParams {
   afterSeq: number;
   recipientDid: string;
@@ -94,6 +117,99 @@ interface LocalListParams {
 
 const expiresAt = (now: number) =>
   DateTime.formatIso(DateTime.makeUnsafe(now + 60_000));
+
+const localClient = (env: Bindings, did: string, signing: CryptoKey) =>
+  Effect.fn("AgentMailbox.xrpc")(
+    function* xrpc(
+      nsid: string,
+      input?: typeof Send.Input.Encoded | typeof Ack.Input.Encoded,
+      params?: LocalListParams
+    ) {
+      const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+
+      const token = yield* serviceToken(
+        {
+          aud: `${env.SERVICE_DID}#mailbox`,
+          exp: now + 60,
+          iat: now,
+          iss: did,
+          jti: base64url(crypto.getRandomValues(new Uint8Array(16))),
+          lxm: nsid,
+        },
+        signing
+      );
+
+      const url = new URL(`https://mailbox.example.invalid/xrpc/${nsid}`);
+
+      for (const [key, value] of Object.entries(params ?? {})) {
+        url.searchParams.set(key, String(value));
+      }
+
+      const init: RequestInit = {
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        method: input === undefined ? "GET" : "POST",
+      };
+
+      if (input !== undefined) {
+        init.body = JSON.stringify(input);
+      }
+
+      const response = yield* fetchRequest(new Request(url, init), env);
+
+      if (!response.ok) {
+        return yield* new HarnessFailure({
+          operation: `${nsid}:${response.status}`,
+          reason: `Local XRPC refused: ${response.status}`,
+        });
+      }
+
+      return yield* rpc(nsid, async () => {
+        const data: unknown = await response.json();
+
+        return data;
+      });
+    },
+    Effect.mapError((error) =>
+      Schema.is(HarnessFailure)(error)
+        ? error
+        : new HarnessFailure({
+            operation: "xrpc",
+            reason: "Authenticated local XRPC failed",
+          })
+    )
+  );
+
+export const noticeSender = (
+  env: Bindings,
+  did: string,
+  signing: CryptoKey
+): Pick<LoopMailbox, "send"> => ({
+  send: Effect.fn("AgentMailbox.notice")(
+    function* send(envelope) {
+      const body = yield* Schema.encodeEffect(Send.Input)(
+        Send.Input.make({ envelope })
+      );
+
+      const output = yield* localClient(
+        env,
+        did,
+        signing
+      )(Send.Method.nsid, body);
+
+      yield* Schema.decodeUnknownEffect(Send.Output)(output);
+    },
+    Effect.mapError(
+      () =>
+        new HarnessFailure({
+          operation: "notice",
+          reason: "Notice admission unavailable",
+        })
+    )
+  ),
+});
 
 export const agentMailbox = (
   env: Bindings,
@@ -161,68 +277,7 @@ export const agentMailbox = (
       )
     );
 
-    const xrpc = Effect.fn("AgentMailbox.xrpc")(
-      function* xrpc(
-        nsid: string,
-        input?: typeof Send.Input.Encoded | typeof Ack.Input.Encoded,
-        params?: LocalListParams
-      ) {
-        const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
-
-        const token = yield* serviceToken(
-          {
-            aud: `${env.SERVICE_DID}#mailbox`,
-            exp: now + 60,
-            iat: now,
-            iss: did,
-            jti: base64url(crypto.getRandomValues(new Uint8Array(16))),
-            lxm: nsid,
-          },
-          signing
-        );
-
-        const url = new URL(`https://mailbox.example.invalid/xrpc/${nsid}`);
-
-        for (const [key, value] of Object.entries(params ?? {})) {
-          url.searchParams.set(key, String(value));
-        }
-
-        const init: RequestInit = {
-          headers: {
-            authorization: `Bearer ${token}`,
-            "content-type": "application/json",
-          },
-          method: input === undefined ? "GET" : "POST",
-        };
-
-        if (input !== undefined) {
-          init.body = JSON.stringify(input);
-        }
-
-        const response = yield* fetchRequest(new Request(url, init), env);
-
-        if (!response.ok) {
-          return yield* new HarnessFailure({
-            operation: `${nsid}:${response.status}`,
-            reason: `Local XRPC refused: ${response.status}`,
-          });
-        }
-
-        return yield* rpc(nsid, async () => {
-          const data: unknown = await response.json();
-
-          return data;
-        });
-      },
-      Effect.mapError((error) =>
-        Schema.is(HarnessFailure)(error)
-          ? error
-          : new HarnessFailure({
-              operation: "xrpc",
-              reason: "Authenticated local XRPC failed",
-            })
-      )
-    );
+    const xrpc = localClient(env, did, signing);
 
     return AgentMailbox.of({
       ack: Effect.fn("AgentMailbox.ack")(

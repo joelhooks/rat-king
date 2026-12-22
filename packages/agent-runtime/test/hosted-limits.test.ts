@@ -25,6 +25,7 @@ it.prop(
   ([requestCap]) => {
     const desk = { AGENT_NOTICE_DESK: "fixture/desk" };
     expect(limitsFor(desk)).toBeNull();
+    expect(limitsFor({ AGENT_DAILY_REQUESTS: String(requestCap) })).toBeNull();
     const configured = { ...desk, AGENT_DAILY_REQUESTS: String(requestCap) };
     expect(limitsFor(configured)).toMatchObject({
       answers: 3,
@@ -84,6 +85,12 @@ it.effect.prop(
         });
       }
 
+      now += 25;
+
+      for (let i = 0; i < answers; i += 1) {
+        restart().answered(`${recipientDid}/3m7x2ka4xv22${"abcdefgh"[i]}`);
+      }
+
       const held = () => restart().reserve("next", "reply", parent);
       expect(held()).toBe(now + windowMs);
       expect(restart().reserve("new root", "new answer")).toBeUndefined();
@@ -136,6 +143,50 @@ it.live(
     })
 );
 
+it.effect.prop(
+  "a thread only re-arms after a clean drain and a quiet window",
+  [budget],
+  ([windows]) =>
+    Effect.gen(function* episode() {
+      const db = yield* sqliteFixture;
+      let now = 1000;
+
+      const restart = () =>
+        hostedLimits(
+          { exec: (q, ...v) => db.prepare(q).all(...v) },
+          { answers: 1, desk: "desk", requestCap: 500, windowMs: 1000 },
+          () => now
+        );
+
+      const parent = yield* Schema.decodeUnknownEffect(Defs.MessageRef)({
+        messageId: "3m7x2ka4xv22a",
+        senderDid,
+      });
+
+      const count = () =>
+        db.prepare("SELECT id FROM agent_notices").all().length;
+
+      for (let i = 0; i < windows; i += 1) {
+        const meter = restart();
+        expect(
+          meter.reserve(`request-${i}`, `reply-${i}`, parent)
+        ).toBeUndefined();
+        expect(meter.reserve("held", "answer", parent)).toBe(now + 1000);
+        meter.drained();
+        now += 1000;
+        expect(count()).toBe(1);
+      }
+
+      const clear = restart();
+      expect(clear.reserve("held", "answer", parent)).toBeUndefined();
+      clear.drained();
+      now += 1000;
+      restart().reserve("fresh", "later", parent);
+      expect(restart().reserve("next", "hold", parent)).toBe(now + 1000);
+      expect(count()).toBe(2);
+    }).pipe(Effect.scoped)
+);
+
 const unavailable = () => Effect.die("not used by notices");
 
 it.effect(
@@ -153,9 +204,11 @@ it.effect(
       const keys = yield* testKeys();
       const sent: Defs.EncryptedEnvelopeValue[] = [];
 
-      const flush = () => {
+      let id = 0;
+
+      const flush = (desk = recipientDid, incident = 1, hosted = false) => {
         const meter = restart();
-        meter.pause(1);
+        meter.pause(incident);
 
         return meter.flush(
           {
@@ -166,18 +219,18 @@ it.effect(
           },
           {
             read: unavailable,
-            replyId: () => Effect.succeed("3m7x2ka4xv22a"),
+            replyId: () => {
+              id += 1;
+
+              return Effect.succeed(`3m7x2ka4xv22${"abcdefgh"[id]}`);
+            },
             write: unavailable,
           },
           {
-            ack: unavailable,
-            fail: unavailable,
-            inject: unavailable,
-            pending: unavailable,
             send: (envelope) => {
               sent.push(envelope);
 
-              return sent.length === 1
+              return sent.length === 1 || sent.length === 3
                 ? Effect.fail(
                     new HarnessFailure({
                       operation: "send",
@@ -187,11 +240,13 @@ it.effect(
                 : Effect.void;
             },
           },
-          () => Effect.succeed(recipientDid),
-          [senderDid]
+          () => Effect.succeed(desk),
+          hosted ? [senderDid, desk] : [senderDid]
         );
       };
 
+      yield* flush(recipientDid, 1, true);
+      expect(sent).toHaveLength(0);
       yield* flush();
       yield* flush();
       yield* flush();
@@ -212,5 +267,15 @@ it.effect(
           "next wake resumes"
         );
       }
+
+      yield* flush(recipientDid, 2);
+      const replacement = "did:web:replacement.example.invalid";
+      yield* flush(replacement, 3);
+      expect(sent.slice(3).map((row) => row.aad.recipientDid)).toEqual([
+        replacement,
+        replacement,
+      ]);
+      expect(sent[2]?.aad.messageId).not.toEqual(sent[3]?.aad.messageId);
+      expect(restart().hasNotices()).toBe(false);
     })
 );
