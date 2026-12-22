@@ -481,17 +481,25 @@ describe("collectRelay through a fake command", () => {
   );
 
   it.effect.prop(
-    "a relay that fails every run goes critical in three cycles even when every sample lands mid-run, unless its runs outlast the looks",
+    "three cycles that each start mid-run read the relay as it finished, even when looks in between fail or the finish is later than the cycle's clock, unless the run or the failed looks last past the limit",
     {
-      length: Schema.Int.check(
-        Schema.isBetween({ maximum: 20_000, minimum: 1 })
+      blind: Schema.Int.check(
+        Schema.isBetween({ maximum: 12_000, minimum: 0 })
       ),
-      unreadable: Schema.Boolean,
+      early: Schema.Boolean,
+      length: Schema.Int.check(
+        Schema.isBetween({ maximum: 12_000, minimum: 1 })
+      ),
+      succeeds: Schema.Boolean,
     },
-    ({ length, unreadable }) =>
+    ({ blind, early, length, succeeds }) =>
       Effect.gen(function* lockedPhase() {
+        const settled = Math.max(blind, length);
+        const last = start + 2 * minute;
+
         let fact: RelayFactValue = "never";
         let history: RelayHistoryValue | undefined;
+        let now = start;
 
         for (let cycle = 0; cycle < 3; cycle += 1) {
           const began = start + cycle * minute;
@@ -500,30 +508,29 @@ describe("collectRelay through a fake command", () => {
 
           const pending = yield* collectRelayWith(() =>
             Effect.gen(function* showUnit() {
-              const now = yield* Clock.currentTimeMillis;
+              const elapsed = (yield* Clock.currentTimeMillis) - began;
 
-              if (now - began >= length) {
-                return unreadable
-                  ? { code: 1, stdout: "" }
-                  : {
-                      code: 0,
-                      stdout: show({
-                        ActiveState: "failed",
-                        InactiveEnterTimestamp: `@${began / 1000}`,
-                        InvocationID: invocation(cycle),
-                        LoadState: "loaded",
-                        Result: "exit-code",
-                      }),
-                    };
+              if (elapsed > 0 && elapsed < blind) {
+                return { code: 1, stdout: "" };
               }
 
               return {
                 code: 0,
-                stdout: show({
-                  ActiveState: "activating",
-                  InactiveExitTimestamp: `@${began / 1000}`,
-                  LoadState: "loaded",
-                }),
+                stdout: show(
+                  elapsed < length
+                    ? {
+                        ActiveState: "activating",
+                        InactiveExitTimestamp: `@${began / 1000}`,
+                        LoadState: "loaded",
+                      }
+                    : {
+                        ActiveState: succeeds ? "inactive" : "failed",
+                        InactiveEnterTimestamp: `@${Math.floor((began + length) / 1000)}`,
+                        InvocationID: invocation(cycle),
+                        LoadState: "loaded",
+                        Result: succeeds ? "success" : "exit-code",
+                      }
+                ),
               };
             })
           )(settings).pipe(Effect.forkChild);
@@ -535,16 +542,20 @@ describe("collectRelay through a fake command", () => {
           expect(pending.pollUnsafe()).toBeDefined();
 
           fact = yield* Fiber.join(pending);
-          history = trackRelay(history, fact, began);
+          now = early ? began : yield* Clock.currentTimeMillis;
+          history = trackRelay(history, fact, now);
         }
 
-        const last = start + 2 * minute;
-
-        if (unreadable || length > 10_000) {
+        if (settled > 10_000) {
           expect(fact).toEqual({ startedAt: last });
-        } else if (length <= 8000) {
-          expect(severityOf(relayReading(fact, history, last))).toBe(
-            "critical"
+          expect(history?.passes).toEqual([]);
+        } else if (settled <= 8000) {
+          expect(fact).toMatchObject({
+            at: Math.floor((last + length) / 1000) * 1000,
+          });
+          expect(history?.passes).toHaveLength(3);
+          expect(severityOf(relayReading(fact, history, now))).toBe(
+            succeeds ? "ok" : "critical"
           );
         }
       })

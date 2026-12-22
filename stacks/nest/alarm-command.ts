@@ -31,6 +31,7 @@ import {
   alarmCycleReporter,
   alarmCycleStatus,
   alarmDeliveryRetry,
+  recordDirectoryFault,
   recordWorkFailure,
   runAlarmPass,
   runAlarmWork,
@@ -208,19 +209,6 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
         );
 
       const cycle = Effect.gen(function* cycle() {
-        track("directory-check");
-
-        yield* notification(
-          "notifications.prepare",
-          checkAlarmDirectory(settings.notify.directory)
-        ).pipe(
-          Effect.catch(() =>
-            Console.error(
-              "Alarm directory missing, empty or unreadable; no notice can be sent"
-            )
-          )
-        );
-
         track("journal-read");
 
         const prior = yield* alarmStep(
@@ -413,6 +401,19 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
           `${recordWorkFailure(status, error)}; input values withheld`
         )
       );
+      track("directory-check");
+
+      yield* checkAlarmDirectory(settings.notify.directory).pipe(
+        Effect.timeout("5 seconds"),
+        Effect.catch(() => {
+          recordDirectoryFault(status);
+
+          return Console.error(
+            "Alarm directory missing, empty or unreadable; no notice can be sent"
+          );
+        })
+      );
+
       track("heartbeat-write");
 
       heartbeat = nextAlarmHeartbeat(

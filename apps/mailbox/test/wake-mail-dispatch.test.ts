@@ -110,14 +110,17 @@ const wakeRun = Effect.fn("Test.wakeRun")(function* wakeRun(
   return {
     at: Effect.fn("Test.wakeAt")(function* at(
       minutes: number,
-      waiting: boolean,
+      waiting: boolean | null,
       wakeOnMail: AlarmSettingsValue["wakeOnMail"] = [{ name: desk }]
     ) {
       yield* TestClock.setTime(START + minutes * MINUTE);
       journal = yield* runAlarmCycle(
         journal,
         Effect.succeed({ ...healthy, wakes: sightings[seen] }),
-        () => Effect.succeed([{ health: healthOf(waiting), name: desk }]),
+        () =>
+          Effect.succeed([
+            { health: waiting === null ? null : healthOf(waiting), name: desk },
+          ]),
         wakeOnMail.length === 0 ? settings : { ...settings, wakeOnMail },
         ports
       );
@@ -217,13 +220,14 @@ it.effect.prop(
 );
 
 it.effect.prop(
-  "a desk taken out of the wake list gets its open warning cleared once, even if the wake state was lost, unless it is still registered",
+  "a desk taken out of the wake list gets its open warning cleared once, even if its health was unreadable or the wake state was lost, unless it is still registered",
   {
     others: Schema.Boolean,
+    readable: Schema.Boolean,
     state: Schema.Literals(["kept", "lost", "registered"]),
     warned: Schema.Boolean,
   },
-  ({ others, state, warned }) =>
+  ({ others, readable, state, warned }) =>
     Effect.gen(function* leftList() {
       const { at, edit, queued, recipients } = yield* wakeRun("not read");
 
@@ -232,6 +236,9 @@ it.effect.prop(
       }
 
       const told = recipients("🚨");
+
+      yield* at(warned ? 31.5 : 15.5, readable ? true : null);
+      expect(recipients("✅")).toEqual([]);
 
       edit(({ wakeOnMail = emptyDeskWake, ...rest }) => {
         if (state === "lost") {
@@ -279,9 +286,8 @@ it.prop(
       settings.musterDesk,
       "named-owner",
     ]);
-    expect(warned(`mail.stranded/${name}`, both)).toEqual([
-      settings.broadcast,
-      settings.musterDesk,
-    ]);
+    expect(
+      warned(`mail.stranded/${name}`, { ...both, "mail.stranded": "narrow" })
+    ).toEqual([settings.broadcast, settings.musterDesk]);
   }
 );

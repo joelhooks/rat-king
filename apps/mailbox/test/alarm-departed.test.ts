@@ -142,13 +142,14 @@ it.effect.prop(
 );
 
 it.effect.prop(
-  "the running worker reports a damaged directory with nothing queued, and recovers once it is repaired",
+  "a damaged directory shows as an outage every cycle, never stops the worker or its alarms, and once repaired it clears and any queued notice is prepared",
   {
     base: StageConfig,
     damage: Schema.Literals(["missing", "empty", "cut short"]),
+    firing: Schema.Boolean,
     ship: ShipSettings,
   },
-  ({ base, damage, ship }) =>
+  ({ base, damage, firing, ship }) =>
     Effect.gen(function* quietDamage() {
       const fs = yield* FileSystem.FileSystem;
 
@@ -177,15 +178,18 @@ it.effect.prop(
             damage === "empty" ? "{}" : good.slice(0, 200)
           );
 
-      yield* alarmWorker(
+      const worker = yield* alarmWorker(
         config,
         Effect.fail(new FleetError({ reason: "Health unavailable" })),
-        Effect.succeed(null)
+        Effect.succeed(null),
+        undefined,
+        Effect.succeed(firing ? 500 : 200)
       ).pipe(Effect.provide(systemd), Effect.forkScoped);
 
       const seen = new Map<number, typeof AlarmHeartbeat.Type>();
+      const measured: unknown[] = [];
 
-      for (let second = 0; second < 200 && seen.size < 2; second += 1) {
+      for (let second = 0; second < 600 && seen.size < 7; second += 1) {
         yield* TestClock.adjust(1000);
         yield* filesIdle;
 
@@ -194,25 +198,42 @@ it.effect.prop(
         if (heartbeat !== null && !seen.has(heartbeat.at)) {
           seen.set(heartbeat.at, heartbeat);
 
-          if (seen.size === 1) {
-            expect(yield* readAlarmJournal(state)).toMatchObject({
-              notices: [],
-              pending: [],
-            });
+          const journal = yield* readAlarmJournal(state);
+
+          const repaired = seen.size === 7;
+
+          expect(journal.notices.map(({ key }) => key)).toEqual(
+            firing && seen.size > 1 && !repaired ? ["celld.down"] : []
+          );
+          expect(
+            journal.pending.map(({ key, recipient }) => [key, recipient])
+          ).toEqual(firing && repaired ? [["celld.down", "desk-0"]] : []);
+          measured.push(journal.sources.healthUnavailableCount);
+
+          if (seen.size === 6) {
             yield* fs.writeFileString(directory, good);
           }
         }
       }
 
-      expect([...seen.values()]).toMatchObject([
-        {
-          consecutiveFailures: 1,
-          outcome: "Alarm step notifications.prepare failed (FleetError)",
-        },
-        { consecutiveFailures: 0 },
-      ]);
+      const [first] = seen.values();
+
+      expect(worker.pollUnsafe()).toBeUndefined();
+      expect(measured).toEqual([1, 2, 3, 4, 5, 6, 7]);
+      expect([...seen.values()].slice(0, 6)).toEqual(
+        [...seen.keys()].slice(0, 6).map((at) => ({
+          at,
+          consecutiveFailures: 0,
+          degradedSince: first?.at,
+          outcome: "Alarm notifications unavailable",
+        }))
+      );
+      expect([...seen.values()][6]).toMatchObject({
+        consecutiveFailures: 0,
+        outcome: firing ? "Alarm notifications unavailable" : "ok",
+      });
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  { arbitrary: { runs: 6 }, timeout: 120_000 }
+  { arbitrary: { runs: 8 }, timeout: 180_000 }
 );
 
 it.effect.prop(

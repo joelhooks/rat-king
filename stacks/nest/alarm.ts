@@ -185,7 +185,7 @@ export const alarmRecipients = (
       (candidate) =>
         key === candidate ||
         key.startsWith(`${candidate}.`) ||
-        key.split("/")[0] === candidate
+        (candidate === "mail.wake" && key.startsWith("mail.wake/"))
     )
     .toSorted((a, b) => b.length - a.length);
 

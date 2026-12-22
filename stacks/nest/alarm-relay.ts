@@ -169,10 +169,11 @@ export const collectRelayWith =
     const settle = (running: RelayFactValue) =>
       Effect.sleep(RELAY_LOOK_AGAIN_MS).pipe(
         Effect.andThen(look),
-        Effect.repeat({ while: isRunning }),
+        Effect.repeat({
+          while: (fact) => isRunning(fact) || fact === "unreadable",
+        }),
         Effect.timeout(RELAY_LOOK_LIMIT_MS),
-        Effect.orElseSucceed(() => running),
-        Effect.map((fact) => (fact === "unreadable" ? running : fact))
+        Effect.orElseSucceed(() => running)
       );
 
     return look.pipe(
