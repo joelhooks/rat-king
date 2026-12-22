@@ -4,6 +4,10 @@ import { Effect, FileSystem, Schema } from "effect";
 import { Digest } from "effect/crypto";
 import { expect } from "vitest";
 
+import {
+  document,
+  identity,
+} from "../../../../packages/mailbox-client/test/identity.ts";
 import { healthScript } from "../../../../stacks/nest/health-script.ts";
 import { ShipSettings } from "../../../../stacks/nest/ship-config.ts";
 import { StageConfig } from "../../../../stacks/nest/stage-config.ts";
@@ -216,18 +220,21 @@ it.effect.prop(
 
       expect(result.code, result.stdout + result.stderr).toBe(0);
 
-      const strict = yield* fixtureChild(
-        [
-          "--import",
-          preload,
-          "stacks/nest/cli.ts",
-          "alarm-check",
-          "--require-hosted",
-          "fixture-agent",
-        ],
-        home,
-        { FIXTURE_CAPTURE: capture, RAT_KING_STAGE_CONFIG: stage }
-      );
+      const name = "fixture-agent";
+
+      const args = [
+        "--import",
+        preload,
+        "stacks/nest/cli.ts",
+        "alarm-check",
+        "--require-hosted",
+        name,
+      ];
+
+      const strict = yield* fixtureChild(args, home, {
+        FIXTURE_CAPTURE: capture,
+        RAT_KING_STAGE_CONFIG: stage,
+      });
 
       expect(strict.code).not.toBe(0);
       expect(strict.stderr + strict.stdout).toContain(
@@ -235,6 +242,70 @@ it.effect.prop(
       );
       expect(strict.stderr + strict.stdout).toContain(
         "rerun alarm-check --require-hosted fixture-agent"
+      );
+
+      const agent = yield* identity("did:web:agent.example.invalid");
+      const reader = yield* identity("did:web:reader.example.invalid");
+      const slot = "fixture-reader";
+      const endpoint = "https://mailbox.example.invalid";
+      const statusUrl = `${endpoint}/xrpc/sh.mschf.ratking.agent.status?did=${encodeURIComponent(agent.did)}`;
+
+      yield* fs.writeFileString(`${home}/${slot}`, JSON.stringify(reader), {
+        mode: 0o600,
+      });
+      yield* fs.writeFileString(
+        config.alarm.notify.directory,
+        JSON.stringify({
+          [name]: { did: agent.did, document: yield* document(agent) },
+        })
+      );
+      yield* fs.writeFileString(
+        stage,
+        yield* Schema.encodeEffect(Schema.fromJsonString(StageConfig))({
+          ...config,
+          alarm: {
+            ...config.alarm,
+            hostedReaderSecret: slot,
+            hostedTarget: { name, owner: "fixture-owner" },
+          },
+          runtime: {
+            ...config.runtime,
+            RAT_KING_AGENT_SECRET_TEMPLATE: "fixture_{agent}",
+            RAT_KING_AGENT_STATUS_READER_DID: reader.did,
+            RAT_KING_ENDPOINT: endpoint,
+            RAT_KING_MODEL_GATEWAY_SECRET_NAME: "fixture-model",
+            RAT_KING_OBSERVER_DIDS: [],
+            RAT_KING_OPERATOR_DIDS: [],
+            RAT_KING_OPERATOR_IDENTITY: "fixture-identity",
+            RAT_KING_REMOTE_AGENT: name,
+            RAT_KING_REMOTE_DID: agent.did,
+            RAT_KING_SECRET_SOURCE: "systemd",
+            RAT_KING_SERVICE_DID: "did:web:service.example.invalid",
+          },
+          ship: {
+            ...config.ship,
+            notify: { ...ship.notify, secret: "fixture-identity" },
+          },
+        })
+      );
+      yield* fs.writeFileString(
+        preload,
+        `
+globalThis.fetch = (url) => Promise.resolve(String(url) === ${JSON.stringify(statusUrl)}
+  ? Response.json({drainInProgress:false,unsettled:{ageMs:null,episodes:0,kind:null,lastFiredAt:null,overdue:false,thresholdMs:900000}})
+  : new Response(null));
+`
+      );
+
+      const enabled = yield* fixtureChild(args, home, {
+        CREDENTIALS_DIRECTORY: home,
+        FIXTURE_CAPTURE: capture,
+        RAT_KING_STAGE_CONFIG: stage,
+      });
+
+      expect(enabled.code, enabled.stdout + enabled.stderr).toBe(0);
+      expect(enabled.stdout).toContain(
+        `"hosted.unsettled/${name}":{"status":"ok"}`
       );
 
       const lines = (yield* fs.readFileString(capture)).trim().split("\n");

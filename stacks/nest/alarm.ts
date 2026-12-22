@@ -25,6 +25,7 @@ import {
   HostedCursor,
   countHostedNotice,
   hostedKey,
+  hostedNoticeLog,
   deferHostedClear,
   isHostedKey,
   resetHosted,
@@ -885,12 +886,20 @@ export const runAlarmCycle = Effect.fn("Alarm.runCycle")(
       { concurrency: "unbounded" }
     );
 
-    return yield* alarmCycle(
+    const current = yield* alarmCycle(
       journal,
       observations,
       yield* Clock.currentTimeMillis,
       settings,
       ports
     );
+
+    const counts = hostedNoticeLog(prior, current);
+
+    if (counts !== null) {
+      yield* Console.log(JSON.stringify(counts));
+    }
+
+    return current;
   }
 );
