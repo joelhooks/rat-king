@@ -70,7 +70,7 @@ const upsertMail = `INSERT INTO t3_mail (name, mail_id, seq, seen_at, sender, ro
   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   ON CONFLICT(name, mail_id) DO UPDATE SET verdict = excluded.verdict, reason = excluded.reason,
   digest_due_at = COALESCE(t3_mail.digest_due_at, excluded.digest_due_at)
-  WHERE t3_mail.run_id IS NULL AND (t3_mail.verdict IS NOT excluded.verdict
+  WHERE t3_mail.accepted_at IS NULL AND (t3_mail.verdict IS NOT excluded.verdict
     OR t3_mail.reason IS NOT excluded.reason
     OR (t3_mail.digest_due_at IS NULL AND excluded.digest_due_at IS NOT NULL))`;
 
@@ -292,7 +292,7 @@ export const journal = (db: DatabaseSync) => {
         transaction(() => {
           prepare(
             `UPDATE t3_mail SET run_id = ?, message_id = ?, accepted_at = ?
-            WHERE name = ? AND run_id IS NULL AND mail_id IN (SELECT value FROM json_each(
+            WHERE name = ? AND accepted_at IS NULL AND mail_id IN (SELECT value FROM json_each(
               (SELECT ids FROM deliveries WHERE name = ? AND settle = ? AND receipt IS NULL)))`
           ).run(
             receipt.runId,

@@ -295,7 +295,11 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
         return;
       }
 
-      if (latest !== null && latest !== attempt.settle) {
+      if (
+        latest !== null &&
+        latest !== attempt.settle &&
+        !attempt.settle.startsWith("next:")
+      ) {
         const key = `advanced:${attempt.settle}`;
 
         if (!(yield* receipts.notice(name, key))) {
@@ -398,15 +402,22 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
   const selectBatch = (
     plan: ReturnType<typeof wakePlan<HeldMail>>,
-    quiet: boolean
+    quiet: boolean,
+    urgentOnly: boolean
   ) => {
     const batch: HeldMail[] = [];
 
     let bytes = 0;
 
-    const eligible = quiet
-      ? [...plan.urgent, ...plan.wake, ...plan.ride]
-      : [...plan.urgent, ...plan.ride];
+    const eligible = [...plan.urgent];
+
+    if (!urgentOnly) {
+      if (quiet) {
+        eligible.push(...plan.wake);
+      }
+
+      eligible.push(...plan.ride);
+    }
 
     for (const entry of eligible) {
       const size = Buffer.byteLength(quoteMail(entry.mail));
@@ -440,6 +451,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
         prioritySender(mail.received, urgentSenders)
       ),
       seat: name,
+      urgent: priority,
     });
 
     if (checks === null || !drained || inboxVersion !== version) {
@@ -447,8 +459,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     }
 
     const quiet = checks.checkedAt - checks.quietSince >= quietMs;
-
-    const batch = selectBatch(plan, quiet);
+    const batch = selectBatch(plan, quiet, "delegated" in checks);
 
     if (batch.length === 0) {
       return;
@@ -620,6 +631,10 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
   const overdueCause = Effect.fn("T3Relay.overdueCause")(function* overdueCause(
     now: number
   ) {
+    if (lastHold?.startsWith("waiting on ") === true) {
+      return lastHold;
+    }
+
     const started = yield* adapter.runningSince(thread);
 
     if (started === null || started > now) {

@@ -18,10 +18,27 @@ export class RelayFault extends Schema.TaggedError<RelayFault>()("RelayFault", {
 export const local = <A>(reason: string, tryRead: () => A) =>
   Effect.try({ catch: () => new RelayFault({ reason }), try: tryRead });
 
+const Approval = Schema.Literals([
+  "command",
+  "file-read",
+  "file-change",
+  "mcp-elicitation",
+  "permission",
+]);
+
 const ThreadView = Schema.Struct({
   activeRunId: Schema.NullOr(Schema.String),
   archived: Schema.Boolean,
   latestRunId: Schema.NullOr(Schema.String),
+  pendingBackgroundTasks: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        awaited: Schema.optionalKey(Schema.Boolean),
+        kind: Schema.String,
+      })
+    )
+  ),
+  pendingQuestionRequestIds: Schema.optionalKey(Schema.Array(Schema.String)),
   pendingRequestCount: Schema.Int,
   status: Schema.String,
   threadId: Schema.String,
@@ -89,6 +106,7 @@ const idle = new Set([
 interface Gate {
   readonly seat: string;
   readonly prioritySender: boolean;
+  readonly urgent?: boolean;
   readonly hold: (reason: string) => Effect.Effect<void>;
 }
 
@@ -104,7 +122,7 @@ const refusal = (
 
   if (thread.activeRunId !== null || !idle.has(thread.status)) {
     return thread.status === "waiting"
-      ? "thread waiting"
+      ? "unknown wait"
       : "thread active or not settled";
   }
 
@@ -152,6 +170,30 @@ export const wakeCheck = ({
       }
     : undefined;
 };
+
+const requestCause = (file: string, threadId: string) =>
+  local("Could not read T3 request kind", () => {
+    const db = new DatabaseSync(file, { readOnly: true });
+
+    try {
+      const requests = db
+        .prepare(
+          "SELECT kind FROM orchestration_v2_projection_runtime_requests WHERE thread_id = ? AND status = 'pending'"
+        )
+        .all(threadId);
+
+      if (requests.some(({ kind }) => kind === "user_input")) {
+        return "waiting on a question";
+      }
+
+      return requests.length > 0 &&
+        requests.every(({ kind }) => Schema.is(Approval)(kind))
+        ? "waiting on approval"
+        : "unknown wait";
+    } finally {
+      db.close();
+    }
+  }).pipe(Effect.orElseSucceed(() => "unknown wait"));
 
 const serverNotRunning = (sent: CommandResult, base: string) => {
   const missing = `No running T3 Code server uses ${base}. Start T3 Code, then retry.`;
@@ -268,16 +310,37 @@ export const t3 = (binary: string, base: string) => {
       !idle.has(current.status) ||
       current.activeRunId !== null);
 
+  const onlyDelegatedTasks = (
+    current: Snapshot,
+    thread: typeof ThreadView.Type
+  ) =>
+    current?.fallbackReason === "background work may hold completion" &&
+    current.status === "completed" &&
+    current.completed_at !== null &&
+    thread.status === "waiting" &&
+    thread.activeRunId === null &&
+    thread.pendingRequestCount === 0 &&
+    (thread.pendingQuestionRequestIds?.length ?? 0) === 0 &&
+    thread.pendingBackgroundTasks !== undefined &&
+    thread.pendingBackgroundTasks.some((task) => task.kind === "subagent") &&
+    thread.pendingBackgroundTasks.every(
+      ({ kind, awaited }) =>
+        kind === "subagent" ||
+        ((kind === "command" || kind === "monitor") && awaited !== true)
+    );
+
+  const fallbackReason = (row: Snapshot) =>
+    row?.unknownRunStatus === 1
+      ? "projection contains an unknown run status"
+      : (row?.fallbackReason ?? "projection row or fields unavailable");
+
   const fallback = Effect.fn("T3Relay.fallback")(function* fallback(
     threadId: string,
     quietMs: number,
     row: Snapshot,
     gate?: Gate
   ) {
-    const reason =
-      row?.unknownRunStatus === 1
-        ? "projection contains an unknown run status"
-        : (row?.fallbackReason ?? "projection row or fields unavailable");
+    const reason = fallbackReason(row);
 
     yield* Effect.logWarning(
       `T3 wake check falling back to thread show: ${reason} (${gate?.seat ?? threadId})`
@@ -303,18 +366,29 @@ export const t3 = (binary: string, base: string) => {
       return null;
     }
 
+    const delegated = onlyDelegatedTasks(current, thread);
+
     const proof = wakeCheck({
       now: yield* Clock.currentTimeMillis,
       projection: latest,
       quietMs,
-      thread,
+      thread:
+        delegated && gate?.urgent === true
+          ? { ...thread, status: "completed" }
+          : thread,
     });
 
-    if (proof === undefined && gate !== undefined) {
-      yield* gate.hold(refusal(thread));
+    if (proof === undefined) {
+      if (gate !== undefined) {
+        yield* gate.hold(
+          delegated ? "waiting on delegated tasks" : refusal(thread)
+        );
+      }
+
+      return null;
     }
 
-    return proof ?? null;
+    return delegated ? { ...proof, delegated: true as const } : proof;
   });
 
   const check = Effect.fn("T3Relay.check")(function* check(
@@ -323,6 +397,12 @@ export const t3 = (binary: string, base: string) => {
     gate?: Gate
   ) {
     const row = yield* wakeProjection(threadId);
+
+    if (row !== null && row.pendingRequestCount > 0 && gate !== undefined) {
+      yield* gate.hold(yield* requestCause(file, threadId));
+
+      return null;
+    }
 
     if (
       row !== null &&
