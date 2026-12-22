@@ -199,6 +199,16 @@ const Age = Schema.Int.check(
   Schema.isBetween({ maximum: 3_600_000, minimum: 0 })
 );
 
+const unbrokenSince = (looks: readonly number[]) =>
+  looks[
+    Math.max(
+      0,
+      looks.findLastIndex(
+        (at, index) => index > 0 && at - (looks[index - 1] ?? at) > 600_000
+      )
+    )
+  ];
+
 describe("relay.front-desk reading", () => {
   it("is off and keeps no state when the relay is not configured", () => {
     const off = observeAlarms(emptySources, healthy, start);
@@ -277,6 +287,70 @@ describe("relay.front-desk reading", () => {
         severityOf(relayReading("unreadable", after, later + second))
       ).toBe("unknown");
     }
+  );
+
+  it.prop(
+    "goes critical when every readable look for over 10 minutes found it running; a finished run ends that, failed looks don't, and a gap of over 10 minutes between running looks starts it again",
+    [
+      Arbitrary.schema(
+        Schema.Array(
+          Schema.Struct({
+            kind: Schema.Literals([
+              "running",
+              "running",
+              "running",
+              "running",
+              "unreadable",
+              "finished",
+            ]),
+            wait: Schema.Union([
+              Schema.Int.check(
+                Schema.isBetween({ maximum: 240_000, minimum: 1000 })
+              ),
+              Schema.Int.check(
+                Schema.isBetween({ maximum: 900_000, minimum: 1000 })
+              ),
+            ]),
+          })
+        ).check(Schema.isMinLength(8), Schema.isMaxLength(24))
+      ),
+    ],
+    ([looks]) => {
+      let history: RelayHistoryValue | undefined;
+      let now = start;
+      let running: number[] = [];
+
+      for (const [index, { kind, wait }] of looks.entries()) {
+        now += wait;
+
+        const facts = {
+          finished: {
+            at: now,
+            invocation: invocation(index),
+            result: "success",
+          },
+          running: { startedAt: now },
+          unreadable: "unreadable",
+        } as const;
+
+        const fact = facts[kind];
+
+        if (kind === "finished") {
+          running = [];
+        } else if (kind === "running") {
+          running.push(now);
+        }
+
+        history = trackRelay(history, fact, now);
+
+        const first = unbrokenSince(running) ?? now;
+
+        expect(
+          severityOf(relayReading(fact, history, now)) === "critical"
+        ).toBe(kind === "running" && now - first > 600_000);
+      }
+    },
+    { arbitrary: { runs: 500, seed: 20_261_222 } }
   );
 
   it("is unknown when never seen, and warns when the unit is gone", () => {
@@ -647,9 +721,16 @@ it.effect(
 
       const directory = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
 
-      const history = trackRelay(failing(3), "unreadable", start + 3 * minute);
+      const history = trackRelay(
+        trackRelay(failing(3), { startedAt: start }, start + 2 * minute),
+        "unreadable",
+        start + 3 * minute
+      );
 
-      expect(history?.unreadableSince).toBe(start + 3 * minute);
+      expect(history).toMatchObject({
+        unfinished: { since: start + 2 * minute },
+        unreadableSince: start + 3 * minute,
+      });
 
       const sources =
         history === undefined
