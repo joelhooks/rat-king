@@ -11,17 +11,22 @@ const at = 1_800_000_000_000;
 
 const DAY = 24 * 60 * MINUTE;
 
+const RENOTIFY = 120 * MINUTE;
+
 const NAME = "reader-a";
 
 const KEYS = [`mail.stranded/${NAME}`, `mail.owner/${NAME}`] as const;
 
-type Read = "drained" | "failed" | "missed" | "waiting";
+type Read = "blind" | "drained" | "failed" | "missed" | "waiting";
 
 const sighting = (
   now: number,
-  read: Exclude<Read, "missed">
+  read: Exclude<Read, "missed">,
+  name = NAME
 ): typeof WakeSighting.Type => ({
-  alive: true,
+  ...(read === "blind"
+    ? undefined
+    : { alive: true, session: "session-invalid" }),
   configured: true,
   health:
     read === "failed"
@@ -46,26 +51,31 @@ const sighting = (
           quietUnacked: 0,
         },
   lastTurnAt: at - STRANDED_MAIL_MS - 1,
-  name: NAME,
+  name,
   owner: "reader-owner",
   retired: read === "failed" ? null : false,
-  session: "session-invalid",
   unackedMinutes: 15,
 });
 
-const tick = (now: number, read: Read) => ({
+const tick = (now: number, read: Read, others: readonly string[] = []) => ({
   at: now,
   facts: {
     ...healthy,
-    wakes: read === "missed" ? [] : [sighting(now, read)],
+    readers: { complete: read !== "blind", seen: [] },
+    wakes: [
+      ...(read === "missed" ? [] : [sighting(now, read)]),
+      ...others.map((name) => sighting(now, "waiting", name)),
+    ],
   },
 });
 
+const Unchecked = Schema.Literals(["blind", "failed", "missed"]);
+
 it.effect.prop(
-  "failed or missed reads neither clear, drop nor repeat a firing mail alarm; the next good read decides",
+  "reads that fail, miss a name or cannot see its reader neither clear, drop nor repeat a firing mail alarm; the next good read decides",
   {
     drained: Schema.Boolean,
-    reads: Schema.Array(Schema.Literals(["failed", "missed"])).check(
+    reads: Schema.Array(Unchecked).check(
       Schema.isMinLength(1),
       Schema.isMaxLength(20)
     ),
@@ -115,25 +125,93 @@ it.effect.prop(
 );
 
 it.effect.prop(
-  "a stranded warning nobody could check for a day expires without a notice",
-  { read: Schema.Literals(["failed", "missed"]) },
-  ({ read }) =>
+  "a mail alarm nobody could check for a day after its last warning expires without a notice, whatever another name's reads say",
+  {
+    other: Schema.Boolean,
+    read: Unchecked,
+    reminded: Schema.Int.check(Schema.isBetween({ maximum: 6, minimum: 0 })),
+  },
+  ({ other, read, reminded }) =>
     Effect.gen(function* expires() {
+      const { ports, sent } = recorder();
+      const others = other ? ["reader-b"] : [];
+      const last = at + reminded * RENOTIFY;
+
+      const firing = yield* runTicks(
+        emptyJournal,
+        [
+          ...Array.from({ length: reminded + 1 }, (_, index) =>
+            tick(at + index * RENOTIFY, "waiting")
+          ),
+          tick(last + DAY - 1, read, others),
+        ],
+        ports
+      );
+
+      for (const key of KEYS) {
+        expect(firing.alarms[key]?.value).toBe("firing");
+        expect(firing.alarms[key]?.context.lastSent).toBe(last);
+      }
+
+      const seen = yield* runTicks(
+        firing,
+        [tick(last + DAY, "waiting")],
+        ports
+      );
+
+      sent.length = 0;
+
+      const expired = yield* runTicks(
+        firing,
+        [tick(last + DAY, read, others)],
+        ports
+      );
+
+      for (const key of KEYS) {
+        expect(seen.alarms[key]?.context.since).toBe(at);
+        expect(expired.alarms[key]?.value ?? "ok").toBe("ok");
+        expect(sent.map((notice) => notice.key)).not.toContain(key);
+      }
+    })
+);
+
+it.effect.prop(
+  "a reader with no heartbeat retires its alarm at once when every host was read or heartbeats are off",
+  {
+    minutes: Schema.Int.check(Schema.isBetween({ maximum: 600, minimum: 1 })),
+    off: Schema.Boolean,
+  },
+  ({ minutes, off }) =>
+    Effect.gen(function* closed() {
       const { ports, sent } = recorder();
 
       const firing = yield* runTicks(
         emptyJournal,
-        [tick(at, "waiting"), tick(at + DAY - 1, read)],
+        [tick(at, "waiting")],
         ports
       );
 
-      expect(firing.alarms[KEYS[0]]?.value).toBe("firing");
-
-      const seen = yield* runTicks(firing, [tick(at + DAY, "waiting")], ports);
-      expect(seen.alarms[KEYS[0]]?.context.since).toBe(at);
       sent.length = 0;
-      const expired = yield* runTicks(firing, [tick(at + DAY, read)], ports);
-      expect(expired.alarms[KEYS[0]]).toBeUndefined();
+      const gone = tick(at + minutes * MINUTE, "blind");
+
+      const retired = yield* runTicks(
+        firing,
+        [
+          {
+            ...gone,
+            facts: {
+              ...gone.facts,
+              readers: off ? null : { complete: true, seen: [] },
+            },
+          },
+        ],
+        ports
+      );
+
+      for (const key of KEYS) {
+        expect(retired.alarms[key]?.value ?? "ok").toBe("ok");
+      }
+
       expect(sent).toEqual([]);
     })
 );

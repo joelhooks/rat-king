@@ -42,7 +42,7 @@ import type { AlarmFacts } from "./alarm-sources.ts";
 import {
   quietMailNames,
   recentlyExisted,
-  strandedObservationExpired,
+  mailObservationExpired,
 } from "./alarm-stranded.ts";
 import type { FleetError } from "./stage-config.ts";
 
@@ -366,20 +366,26 @@ const retireStrandedMail = (
   facts: typeof AlarmFacts.Type,
   now: number
 ): AlarmJournalValue => {
-  const quiet = quietMailNames(facts.wakes, now);
+  const quiet = quietMailNames(facts, now);
 
-  const discard = (key: string) =>
-    (key.startsWith("mail.owner/") &&
-      quiet.has(key.slice("mail.owner/".length))) ||
-    (key.startsWith("mail.stranded/") &&
-      (quiet.has(key.slice("mail.stranded/".length)) ||
-        journal.alarms[key]?.context.severity === "critical" ||
-        strandedObservationExpired(
-          key.slice("mail.stranded/".length),
-          journal.alarms[key],
-          facts,
-          now
-        )));
+  const discard = (key: string) => {
+    const prefix = ["mail.owner/", "mail.stranded/"].find((item) =>
+      key.startsWith(item)
+    );
+
+    if (prefix === undefined) {
+      return false;
+    }
+
+    const name = key.slice(prefix.length);
+    const state = journal.alarms[key];
+
+    return (
+      quiet.has(name) ||
+      mailObservationExpired(name, state, facts, now) ||
+      (prefix === "mail.stranded/" && state?.context.severity === "critical")
+    );
+  };
 
   return {
     ...journal,

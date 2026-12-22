@@ -171,7 +171,9 @@ it.effect.prop(
 
       expect(probes.code).toBe(0);
       expect(probes.stdout).toContain("Systemd credential slot is absent");
-      expect(probes.stdout).toContain('"digest":[]');
+      expect(probes.stdout).toContain(
+        '"digest":["mail check failed, so waiting mail may be missing here"]'
+      );
 
       const sealed = yield* fixtureChild(
         [
