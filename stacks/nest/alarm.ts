@@ -45,6 +45,7 @@ import {
   quietMailNames,
   recentlyExisted,
   mailObservationExpired,
+  READER_EXISTENCE_MS,
   unseenButDrained,
 } from "./alarm-stranded.ts";
 import type { FleetError } from "./stage-config.ts";
@@ -75,6 +76,7 @@ export const AlarmJournal = Schema.Struct({
   alarms: Schema.Record(Schema.String, AlarmState),
   hosted: Schema.optionalKey(HostedCursor),
   instanceRecipients: Schema.optionalKey(Schema.Array(Schema.String)),
+  mailCleared: Schema.optionalKey(Schema.Record(Schema.String, Schema.Finite)),
   mailRecipients: Schema.optionalKey(
     Schema.Record(Schema.String, Schema.Array(Schema.String))
   ),
@@ -408,6 +410,29 @@ const retireStrandedMail = (
   };
 };
 
+const expireClearedMail = (
+  journal: AlarmJournalValue,
+  now: number
+): AlarmJournalValue => {
+  const mailCleared = Object.fromEntries(
+    [...journal.notices, ...journal.pending].flatMap(({ key }) =>
+      key.startsWith("mail.") && journal.alarms[key]?.value !== "firing"
+        ? [[key, journal.mailCleared?.[key] ?? now]]
+        : []
+    )
+  );
+
+  const fresh = ({ key }: { readonly key: AlarmKeyValue }) =>
+    now - (mailCleared[key] ?? now) < READER_EXISTENCE_MS;
+
+  return {
+    ...journal,
+    mailCleared,
+    notices: journal.notices.filter(fresh),
+    pending: journal.pending.filter(fresh),
+  };
+};
+
 const mailDispatchAllowed = (
   key: AlarmKeyValue,
   facts: typeof AlarmFacts.Type,
@@ -545,6 +570,37 @@ const mailRecoveryRecipients = (
   key.startsWith("mail.") && kind === "clear"
     ? (journal.mailRecipients?.[key] ?? [])
     : [];
+
+const supersedeMail = (
+  journal: AlarmJournalValue,
+  { key, kind, recipients }: typeof Notice.Type
+): AlarmJournalValue => {
+  if (
+    !key.startsWith("mail.") ||
+    kind !== "fire" ||
+    journal.alarms[key]?.value === "firing"
+  ) {
+    return journal;
+  }
+
+  return {
+    ...journal,
+    notices: journal.notices.flatMap((item) => {
+      if (item.key !== key) {
+        return [item];
+      }
+
+      const untold = item.recipients.filter(
+        (recipient) => !recipients.includes(recipient)
+      );
+
+      return untold.length === 0 ? [] : [{ ...item, recipients: untold }];
+    }),
+    pending: journal.pending.filter(
+      (item) => item.key !== key || !recipients.includes(item.recipient)
+    ),
+  };
+};
 
 const rememberMailRecipients = (
   journal: AlarmJournalValue,
@@ -726,7 +782,7 @@ export const alarmCycle = Effect.fn("Alarm.cycle")(function* alarmCycle<R>(
   ports: AlarmPorts<R>
 ) {
   const prior = resetHosted(
-    retireStrandedMail(retireAlarms(start), facts, now),
+    expireClearedMail(retireStrandedMail(retireAlarms(start), facts, now), now),
     settings.hostedTarget
   );
 
@@ -838,7 +894,7 @@ export const alarmCycle = Effect.fn("Alarm.cycle")(function* alarmCycle<R>(
     };
 
     current = countHostedNotice(current, key, next.notice);
-    current = rememberMailRecipients(current, notice);
+    current = rememberMailRecipients(supersedeMail(current, notice), notice);
 
     const notices = current.notices.filter(
       (item) =>
