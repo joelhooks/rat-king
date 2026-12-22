@@ -281,6 +281,11 @@ export const applySleepDrops = (
   };
 };
 
+export const clearDesks = (state: State, names: readonly string[]): State =>
+  names.length === 0
+    ? state
+    : { ...state, clear: [...new Set([...(state.clear ?? []), ...names])] };
+
 export const wakeNames = (configured: Configured, state: State) => [
   ...new Set([
     ...configured.map(({ name }) => name),

@@ -19,6 +19,7 @@ import {
 import { hostedProbe } from "./alarm-hosted-collector.ts";
 import { readAlarmJournal, saveAlarmJournal } from "./alarm-journal.ts";
 import {
+  checkAlarmDirectory,
   deskWakeMail,
   prepareAlarmDeliveries,
   prepareMaintenanceNotice,
@@ -207,6 +208,19 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
         );
 
       const cycle = Effect.gen(function* cycle() {
+        track("directory-check");
+
+        yield* notification(
+          "notifications.prepare",
+          checkAlarmDirectory(settings.notify.directory)
+        ).pipe(
+          Effect.catch(() =>
+            Console.error(
+              "Alarm directory missing, empty or unreadable; no notice can be sent"
+            )
+          )
+        );
+
         track("journal-read");
 
         const prior = yield* alarmStep(

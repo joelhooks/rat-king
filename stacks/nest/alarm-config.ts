@@ -211,7 +211,7 @@ const AlarmCommon = Schema.Struct({
   }),
   owners: Schema.Record(Schema.NonEmptyString, AgentName).annotate({
     description:
-      "Alarm key or dotted prefix to owning desk, e.g. digest for digest.fail.",
+      "Alarm key or prefix to owning desk, e.g. digest for digest.fail or mail.wake for every mail.wake/<name>.",
   }),
   page: Schema.optionalKey(
     Schema.Struct({

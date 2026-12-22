@@ -1,6 +1,6 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { Arbitrary, Effect, Fiber, FileSystem, Schema } from "effect";
+import { Arbitrary, Clock, Effect, Fiber, FileSystem, Schema } from "effect";
 import { FetchHttpClient } from "effect/http";
 import { TestClock } from "effect/testing";
 import * as fc from "fast-check";
@@ -463,16 +463,90 @@ describe("collectRelay through a fake command", () => {
     "reads a running unit's start time from the properties it asks for",
     () =>
       Effect.gen(function* running() {
-        const fact = yield* collectRelayWith(
+        const pending = yield* collectRelayWith(
           systemctlShow(
             sloatCapture.replace(
               "ActiveState=inactive",
               "ActiveState=activating"
             )
           )
-        )(settings);
+        )(settings).pipe(Effect.forkChild);
 
-        expect(fact).toEqual({ startedAt: 1_797_212_100_000 });
+        yield* TestClock.adjust("10 seconds");
+
+        expect(yield* Fiber.join(pending)).toEqual({
+          startedAt: 1_797_212_100_000,
+        });
+      })
+  );
+
+  it.effect.prop(
+    "a relay that fails every run goes critical in three cycles even when every sample lands mid-run, unless its runs outlast the looks",
+    {
+      length: Schema.Int.check(
+        Schema.isBetween({ maximum: 20_000, minimum: 1 })
+      ),
+      unreadable: Schema.Boolean,
+    },
+    ({ length, unreadable }) =>
+      Effect.gen(function* lockedPhase() {
+        let fact: RelayFactValue = "never";
+        let history: RelayHistoryValue | undefined;
+
+        for (let cycle = 0; cycle < 3; cycle += 1) {
+          const began = start + cycle * minute;
+
+          yield* TestClock.setTime(began);
+
+          const pending = yield* collectRelayWith(() =>
+            Effect.gen(function* showUnit() {
+              const now = yield* Clock.currentTimeMillis;
+
+              if (now - began >= length) {
+                return unreadable
+                  ? { code: 1, stdout: "" }
+                  : {
+                      code: 0,
+                      stdout: show({
+                        ActiveState: "failed",
+                        InactiveEnterTimestamp: `@${began / 1000}`,
+                        InvocationID: invocation(cycle),
+                        LoadState: "loaded",
+                        Result: "exit-code",
+                      }),
+                    };
+              }
+
+              return {
+                code: 0,
+                stdout: show({
+                  ActiveState: "activating",
+                  InactiveExitTimestamp: `@${began / 1000}`,
+                  LoadState: "loaded",
+                }),
+              };
+            })
+          )(settings).pipe(Effect.forkChild);
+
+          for (let second = 0; second < 10; second += 1) {
+            yield* TestClock.adjust("1 second");
+          }
+
+          expect(pending.pollUnsafe()).toBeDefined();
+
+          fact = yield* Fiber.join(pending);
+          history = trackRelay(history, fact, began);
+        }
+
+        const last = start + 2 * minute;
+
+        if (unreadable || length > 10_000) {
+          expect(fact).toEqual({ startedAt: last });
+        } else if (length <= 8000) {
+          expect(severityOf(relayReading(fact, history, last))).toBe(
+            "critical"
+          );
+        }
       })
   );
 

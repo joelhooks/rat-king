@@ -99,6 +99,7 @@ type Tick = typeof TickSchema.Type;
 interface Model {
   attempts: number;
   elapsed: number;
+  open: boolean;
   sent: Set<number>;
   waitingSince: number | undefined;
 }
@@ -210,6 +211,16 @@ const step = Effect.fn("Test.deskWakeTick")(function* step(
     if (warned) {
       expect(real.journal.alarms[key]?.context.severity).toBe("warn");
     }
+
+    model.open = warned;
+  } else {
+    expect(real.journal.alarms[key]?.value).not.toBe("firing");
+
+    if (model.open) {
+      model.attempts = 0;
+      model.open = false;
+      model.waitingSince = undefined;
+    }
   }
 
   const encoded = yield* Schema.encodeEffect(JournalJson)(checkpoint);
@@ -241,7 +252,7 @@ const action = (tick: Tick): AsyncCommand<Model, Real> => ({
 });
 
 it.effect.prop(
-  "desk wake retries the same envelope after failure, survives journal reload and warns without paging",
+  "desk wake retries the same envelope after failure, survives journal reload, warns without paging, and clears and starts over when its desk leaves the list",
   {
     ticks: Arbitrary.schema(
       Schema.Array(TickSchema).check(Schema.isMaxLength(12))
@@ -264,6 +275,7 @@ it.effect.prop(
       const model = {
         attempts: 0,
         elapsed: 0,
+        open: false,
         sent: new Set<number>(),
         waitingSince: undefined,
       };
@@ -277,6 +289,8 @@ it.effect.prop(
         { ...first, outcome: "accepted" as const },
         { ...first, message: 3 as const },
         first,
+        { ...first, enabled: false },
+        { ...first, message: 3 as const },
         ...ticks,
       ].map(action);
 

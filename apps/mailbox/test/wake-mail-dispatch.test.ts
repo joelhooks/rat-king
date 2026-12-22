@@ -9,9 +9,23 @@ import {
   settings,
 } from "../../../packages/alchemy-nest/test/maintenance-fixtures.ts";
 import { EncryptedEnvelope } from "../../../packages/lexicon/src/defs.ts";
+import { AgentName } from "../../../packages/ratking-client/src/name.ts";
+import type {
+  AlarmKeyValue,
+  AlarmSettingsValue,
+} from "../../../stacks/nest/alarm-config.ts";
+import { emptyDeskWake } from "../../../stacks/nest/alarm-desk-wake.ts";
 import type { WakeSighting } from "../../../stacks/nest/alarm-wakes.ts";
-import { emptyJournal, runAlarmCycle } from "../../../stacks/nest/alarm.ts";
-import type { AlarmPorts, Delivery } from "../../../stacks/nest/alarm.ts";
+import {
+  alarmRecipients,
+  emptyJournal,
+  runAlarmCycle,
+} from "../../../stacks/nest/alarm.ts";
+import type {
+  AlarmJournalValue,
+  AlarmPorts,
+  Delivery,
+} from "../../../stacks/nest/alarm.ts";
 import { FleetError } from "../../../stacks/nest/stage-config.ts";
 
 const START = 1_800_000_000_000;
@@ -96,17 +110,21 @@ const wakeRun = Effect.fn("Test.wakeRun")(function* wakeRun(
   return {
     at: Effect.fn("Test.wakeAt")(function* at(
       minutes: number,
-      waiting: boolean
+      waiting: boolean,
+      wakeOnMail: AlarmSettingsValue["wakeOnMail"] = [{ name: desk }]
     ) {
       yield* TestClock.setTime(START + minutes * MINUTE);
       journal = yield* runAlarmCycle(
         journal,
         Effect.succeed({ ...healthy, wakes: sightings[seen] }),
         () => Effect.succeed([{ health: healthOf(waiting), name: desk }]),
-        { ...settings, wakeOnMail: [{ name: desk }] },
+        wakeOnMail.length === 0 ? settings : { ...settings, wakeOnMail },
         ports
       );
     }),
+    edit: (change: (current: AlarmJournalValue) => AlarmJournalValue) => {
+      journal = change(journal);
+    },
     outage,
     queued: () => [...journal.notices, ...journal.pending],
     recipients: (mark: string) =>
@@ -196,4 +214,74 @@ it.effect.prop(
       expect(recipients("🚨")).toEqual(again ? warned : []);
       expect(queued()).toEqual([]);
     }).pipe(quietly)
+);
+
+it.effect.prop(
+  "a desk taken out of the wake list gets its open warning cleared once, even if the wake state was lost, unless it is still registered",
+  {
+    others: Schema.Boolean,
+    state: Schema.Literals(["kept", "lost", "registered"]),
+    warned: Schema.Boolean,
+  },
+  ({ others, state, warned }) =>
+    Effect.gen(function* leftList() {
+      const { at, edit, queued, recipients } = yield* wakeRun("not read");
+
+      for (const minutes of warned ? [0, 15, 31] : [0, 15]) {
+        yield* at(minutes, true);
+      }
+
+      const told = recipients("🚨");
+
+      edit(({ wakeOnMail = emptyDeskWake, ...rest }) => {
+        if (state === "lost") {
+          return rest;
+        }
+
+        return {
+          ...rest,
+          wakeOnMail:
+            state === "registered"
+              ? {
+                  ...wakeOnMail,
+                  desks: { [desk]: { asleep: true, registered: START } },
+                }
+              : wakeOnMail,
+        };
+      });
+
+      for (const minutes of [32, 33, 34]) {
+        yield* at(minutes, true, others ? [{ name: "other-desk" }] : []);
+
+        expect(recipients("✅")).toEqual(state === "registered" ? [] : told);
+      }
+
+      expect(told.length > 0).toBe(warned);
+      expect(queued()).toEqual([]);
+    }).pipe(quietly)
+);
+
+const warned = (alarm: AlarmKeyValue, owners: Record<string, string>) =>
+  alarmRecipients({ ...settings, owners }, alarm, "warn");
+
+it.prop(
+  "one owner entry for mail.wake takes every desk's wake warning, a named entry beats it, and stranded mail is untouched",
+  { name: AgentName },
+  ({ name }) => {
+    const family = { "mail.wake": "wake-owner" };
+    const both = { ...family, [`mail.wake/${name}`]: "named-owner" };
+
+    expect(warned(`mail.wake/${name}`, family)).toEqual([
+      settings.musterDesk,
+      "wake-owner",
+    ]);
+    expect(warned(`mail.wake/${name}`, both)).toEqual([
+      settings.musterDesk,
+      "named-owner",
+    ]);
+    expect(warned(`mail.stranded/${name}`, both)).toEqual([
+      settings.broadcast,
+      settings.musterDesk,
+    ]);
+  }
 );

@@ -6,6 +6,7 @@ import { TestClock } from "effect/testing";
 import { expect, vi } from "vitest";
 
 import { alarmWorker } from "../../../stacks/nest/alarm-command.ts";
+import type { AlarmHeartbeat } from "../../../stacks/nest/alarm-heartbeat.ts";
 import { readAlarmHeartbeat } from "../../../stacks/nest/alarm-heartbeat.ts";
 import {
   readAlarmJournal,
@@ -48,6 +49,11 @@ const runWorker = Effect.fn("Test.runWorker")(function* runWorker(
     ["desk-0"]
   );
 
+  const watched = {
+    ...config,
+    alarm: { ...config.alarm, wakeOnMail: [{ name: "fixture" }] },
+  };
+
   const since = START - 1000;
 
   yield* saveAlarmJournal(state, {
@@ -72,7 +78,7 @@ const runWorker = Effect.fn("Test.runWorker")(function* runWorker(
   });
 
   const worker = yield* alarmWorker(
-    config,
+    open ? watched : config,
     Effect.fail(new FleetError({ reason: "Health unavailable" })),
     Effect.succeed(null)
   ).pipe(Effect.provide(systemd), Effect.forkScoped);
@@ -133,6 +139,80 @@ it.effect.prop(
       expect(current.notices).toHaveLength(1);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 2 }, timeout: 120_000 }
+);
+
+it.effect.prop(
+  "the running worker reports a damaged directory with nothing queued, and recovers once it is repaired",
+  {
+    base: StageConfig,
+    damage: Schema.Literals(["missing", "empty", "cut short"]),
+    ship: ShipSettings,
+  },
+  ({ base, damage, ship }) =>
+    Effect.gen(function* quietDamage() {
+      const fs = yield* FileSystem.FileSystem;
+
+      vi.stubEnv("RAT_KING_ALARM_WORKER", "locked");
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          vi.unstubAllEnvs();
+        })
+      );
+      yield* TestClock.setTime(START);
+
+      const { config, root, state, systemd } = yield* alarmStage(
+        base,
+        ship,
+        yield* mailbox,
+        ["desk-0"]
+      );
+
+      const directory = `${root}/directory.json`;
+      const good = yield* fs.readFileString(directory);
+
+      yield* damage === "missing"
+        ? fs.remove(directory)
+        : fs.writeFileString(
+            directory,
+            damage === "empty" ? "{}" : good.slice(0, 200)
+          );
+
+      yield* alarmWorker(
+        config,
+        Effect.fail(new FleetError({ reason: "Health unavailable" })),
+        Effect.succeed(null)
+      ).pipe(Effect.provide(systemd), Effect.forkScoped);
+
+      const seen = new Map<number, typeof AlarmHeartbeat.Type>();
+
+      for (let second = 0; second < 200 && seen.size < 2; second += 1) {
+        yield* TestClock.adjust(1000);
+        yield* filesIdle;
+
+        const heartbeat = yield* readAlarmHeartbeat(state);
+
+        if (heartbeat !== null && !seen.has(heartbeat.at)) {
+          seen.set(heartbeat.at, heartbeat);
+
+          if (seen.size === 1) {
+            expect(yield* readAlarmJournal(state)).toMatchObject({
+              notices: [],
+              pending: [],
+            });
+            yield* fs.writeFileString(directory, good);
+          }
+        }
+      }
+
+      expect([...seen.values()]).toMatchObject([
+        {
+          consecutiveFailures: 1,
+          outcome: "Alarm step notifications.prepare failed (FleetError)",
+        },
+        { consecutiveFailures: 0 },
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 6 }, timeout: 120_000 }
 );
 
 it.effect.prop(
