@@ -422,6 +422,7 @@ export class Issuer extends DurableObject<Bindings> {
 
   route(request: XrpcRequest, caller: string, configured?: string) {
     const { env } = this;
+    const documents = configuredDocuments(env);
 
     return Effect.runPromise(
       (isDirectoryMethod(request.nsid)
@@ -432,6 +433,7 @@ export class Issuer extends DurableObject<Bindings> {
           routeIssuer({
             bootstrap,
             caller,
+            documents,
             mailboxes: env.MAILBOX,
             policy: {
               config: issuerConfig(
@@ -439,7 +441,7 @@ export class Issuer extends DurableObject<Bindings> {
                 env.ISSUER_RESERVED
               ),
               operators: didAllowlist(env.OPERATOR_DIDS),
-              staticDids: new Set(configuredDocuments(env).map(({ id }) => id)),
+              staticDids: new Set(documents.map(({ id }) => id)),
             },
             request,
             store: this.store,

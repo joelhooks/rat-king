@@ -57,6 +57,7 @@
     "./edge.ticket": "./src/edge.ticket.ts",
     "./identity.deleteRole": "./src/identity.deleteRole.ts",
     "./identity.enrollHost": "./src/identity.enrollHost.ts",
+    "./identity.getStanding": "./src/identity.getStanding.ts",
     "./identity.listNames": "./src/identity.listNames.ts",
     "./identity.listRetired": "./src/identity.listRetired.ts",
     "./identity.listRoles": "./src/identity.listRoles.ts",

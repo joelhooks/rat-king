@@ -1,0 +1,38 @@
+{
+  "lexicon": 1,
+  "id": "sh.mschf.ratking.identity.getStanding",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "One DID's standing from the issuer projection. Any authenticated identity may ask. Opens no Mailbox. live: the last published lease has not expired. idle: it has expired or was released. retired: the Mailbox enforces a retirement. unknown: the issuer holds no usable observation, or the projected view is off. Carries no lease id, harness or message content. Needs a server that knows this method; older servers answer 404 InvalidRequest, which is a failure and not unknown.",
+      "parameters": {
+        "type": "params",
+        "required": ["did"],
+        "properties": {
+          "did": { "type": "string", "format": "did" }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": ["did", "status"],
+          "properties": {
+            "did": { "type": "string", "format": "did" },
+            "status": { "type": "string", "enum": ["live", "idle", "retired", "unknown"] },
+            "observedAt": {
+              "type": "string",
+              "format": "datetime",
+              "description": "When the Mailbox captured this standing. Absent for unknown."
+            }
+          }
+        }
+      },
+      "errors": [
+        { "name": "InvalidRequest" },
+        { "name": "AuthRequired" },
+        { "name": "MailboxUnavailable" }
+      ]
+    }
+  }
+}

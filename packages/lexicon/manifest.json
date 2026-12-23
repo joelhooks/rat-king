@@ -1,7 +1,7 @@
 {
   "effect": "4.1.4",
   "generatorVersion": "0.1.0",
-  "sourceDigest": "cb5c659b90e15042b22436d3d7ad59bc7cd4b4bb734fc14636f8b744875a007e",
+  "sourceDigest": "7ca9c47eb0e52d73583a94aa8c232e6e2463b5ce9fbc11bfcf27bf6ee991e939",
   "sources": [
     "lexicons/sh/mschf/agentgraph/checkin.json",
     "lexicons/sh/mschf/agentgraph/envReport.json",
@@ -42,6 +42,7 @@
     "lexicons/sh/mschf/ratking/device/register.json",
     "lexicons/sh/mschf/ratking/identity/deleteRole.json",
     "lexicons/sh/mschf/ratking/identity/enrollHost.json",
+    "lexicons/sh/mschf/ratking/identity/getStanding.json",
     "lexicons/sh/mschf/ratking/identity/listNames.json",
     "lexicons/sh/mschf/ratking/identity/listRetired.json",
     "lexicons/sh/mschf/ratking/identity/listRoles.json",

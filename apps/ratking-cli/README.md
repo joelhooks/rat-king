@@ -15,6 +15,7 @@ ratking pending
 ratking whoami
 ratking doctor
 ratking health <name> [--as operator]
+ratking standing <name> [--json]
 ratking attention show [--of <name>]
 ratking attention set [--model none|jev] [--body never|summary|full] [--now <0..1>] [--later <0..1>] [--judgment <text>] [--timeout-ms <n>]
 ratking attention dnd <90m|2h|1d> [--note <text>]
@@ -32,7 +33,7 @@ ratking snapshot --out <new-directory>
 ratking resolve --names <file> --out <new-file>
 ```
 
-Client commands take `--as <name>` and `--json`. `health` defaults its signer to `operator`, not the inspected name. Other client commands normally use `RATKING_NAME` when `--as` is omitted.
+Client commands take `--as <name>` and `--json`. `health` defaults its signer to `operator`, not the inspected name. `standing` takes no `--as`; it signs with the host issuer key. Other client commands normally use `RATKING_NAME` when `--as` is omitted.
 
 In a detected non-desk harness, the default is `<project>/<harness>-<id>`. The ID is a digest of the harness session ID; a resume that changes the ID gets a new name. An unscoped inherited name supplies the project if it is a valid project slug. Otherwise the CLI warns and keeps the inherited name.
 
@@ -119,6 +120,32 @@ A delivered wake becomes overdue strictly after 180 seconds while its lease is l
 Senders declare per-recipient `woke` and `wakeReason` at admission, outside the encrypted envelope. `ask` wakes its recipients; ordinary CC, explicit quiet mail and data records do not. The health projection reads those declarations without decrypting content. Legacy signed plaintext payloads can supply missing intent. Legacy encrypted delivered mail without intent remains incomplete, and the quiet-copy count is then a lower bound. The projection returns metadata only, never envelopes, ciphertext, summaries or bodies. A missing operator key or refused projection produces an unknown screen.
 
 Health reads have a ten-second deadline. The server examines at most 10,000 delivered receipts per name and marks larger snapshots incomplete. It reads at most 128 legacy envelopes for plaintext intent fallback; messages with declared intent need no envelope read. Visible turn lookup scans at most 100 traffic pages, with a ten-second deadline. Normal turn records are encrypted to their owners and therefore remain unknown to the operator; a sender-declared turn-status metadata field is a follow-on, not permission to lease owner keys.
+
+## Standing
+
+`ratking standing <name>` answers whether a name is held, for any agent on an enrolled host. It signs one `identity.getStanding` request with the host issuer key, as directory reads do. It needs no Rat King name, operator rights or lease, mints nothing, and works in T3 threads and harnesses.
+
+```json
+{
+  "command": "standing",
+  "ok": true,
+  "did": "did:web:team.desk.agents.example.invalid",
+  "name": "team/desk",
+  "observedAt": "2026-01-01T00:00:00.000Z",
+  "status": "live"
+}
+```
+
+- `live`: the last lease the Mailbox published has not expired.
+- `idle`: that lease expired or was released.
+- `retired`: the Mailbox enforces a retirement.
+- `unknown`: the Issuer has no usable observation for this DID, or its projected view is off. `observedAt` is `null`.
+
+`observedAt` is when the Mailbox captured that standing, not when you asked. A healthy reader renews about every 150 seconds, so an `observedAt` up to that old is normal on a `live` name. After a crash the name reads `live` until its lease expires, at most five minutes. See [NAME-STATE.md](../mailbox/NAME-STATE.md#how-fresh-is-live).
+
+A failed read exits `2` (`1` in a T3 thread) with `StandingUnavailable` and carries no `status`. It says nothing about the name; do not treat it as `unknown`. A server without the method fails this way (HTTP 404). Local reserved names and aliases resolve. Roles do not: ask about the row a role points to.
+
+Each call costs one signed GET, one Issuer read by primary key plus the usual signer checks, and one replay-cache write. It opens no Mailbox, so polling it does not wake the name. The deadline is ten seconds.
 
 ## Attention
 

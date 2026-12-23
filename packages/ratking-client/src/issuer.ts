@@ -56,6 +56,63 @@ const maxPages = 20;
 
 const fail = (reason: string) => () => new IssuerError({ reason });
 
+export const issuerCaller = (deps: {
+  readonly http: HttpClient.HttpClient;
+  readonly settings: Pick<typeof Settings.Service, "serviceDid">;
+  readonly store: Pick<typeof SecretStore.Service, "lease">;
+}) => {
+  const { http, settings, store } = deps;
+
+  return Effect.fn("Issuer.call")(function* call(
+    service: { readonly endpoint: string; readonly host: string },
+    request: XrpcRequest
+  ) {
+    const host = yield* Schema.decodeEffect(Schema.fromJsonString(Identity))(
+      Redacted.value(
+        yield* store
+          .lease(service.host)
+          .pipe(Effect.mapError(fail("Host identity is not leasable")))
+      )
+    ).pipe(Effect.mapError(fail("Host identity secret is malformed")));
+
+    const response = yield* Transport.use((transport) =>
+      transport.request(request)
+    ).pipe(
+      Effect.provide(
+        transportLayer(service.endpoint, `${settings.serviceDid}#mailbox`, host)
+      ),
+      Effect.provideService(HttpClient.HttpClient, http),
+      Effect.mapError(
+        () =>
+          new IssuerError({
+            reason: "Issuer service is unreachable",
+            unreachable: true,
+          })
+      )
+    );
+
+    if (response.status !== 200) {
+      const error = Schema.decodeUnknownOption(ErrorBody)(response.body);
+
+      return yield* new IssuerError({
+        reason: `Issuer refused ${request.nsid} (HTTP ${response.status}; ${Option.match(
+          error,
+          {
+            onNone: () => "invalid error body",
+            onSome: (body) =>
+              body.message === undefined || body.message === body.error
+                ? body.error
+                : `${body.error}: ${body.message}`,
+          }
+        )})`,
+        unreachable: response.status >= 500,
+      });
+    }
+
+    return response.body;
+  });
+};
+
 export const issuerLayer = Layer.effect(
   Issuer,
   Effect.gen(function* makeIssuer() {
@@ -113,58 +170,7 @@ export const issuerLayer = Layer.effect(
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner)
     );
 
-    const call = Effect.fn("Issuer.call")(function* call(
-      service: { readonly endpoint: string; readonly host: string },
-      request: XrpcRequest
-    ) {
-      const host = yield* Schema.decodeEffect(Schema.fromJsonString(Identity))(
-        Redacted.value(
-          yield* store
-            .lease(service.host)
-            .pipe(Effect.mapError(fail("Host identity is not leasable")))
-        )
-      ).pipe(Effect.mapError(fail("Host identity secret is malformed")));
-
-      const response = yield* Transport.use((transport) =>
-        transport.request(request)
-      ).pipe(
-        Effect.provide(
-          transportLayer(
-            service.endpoint,
-            `${settings.serviceDid}#mailbox`,
-            host
-          )
-        ),
-        Effect.provideService(HttpClient.HttpClient, http),
-        Effect.mapError(
-          () =>
-            new IssuerError({
-              reason: "Issuer service is unreachable",
-              unreachable: true,
-            })
-        )
-      );
-
-      if (response.status !== 200) {
-        const error = Schema.decodeUnknownOption(ErrorBody)(response.body);
-
-        return yield* new IssuerError({
-          reason: `Issuer refused ${request.nsid} (HTTP ${response.status}; ${Option.match(
-            error,
-            {
-              onNone: () => "invalid error body",
-              onSome: (body) =>
-                body.message === undefined || body.message === body.error
-                  ? body.error
-                  : `${body.error}: ${body.message}`,
-            }
-          )})`,
-          unreachable: response.status >= 500,
-        });
-      }
-
-      return response.body;
-    });
+    const call = issuerCaller({ http, settings, store });
 
     const viaService = Effect.fn("Issuer.service")(function* viaService(
       service: { readonly endpoint: string; readonly host: string },

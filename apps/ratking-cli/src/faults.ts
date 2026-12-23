@@ -18,6 +18,7 @@ import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
 import type { NotVerified } from "./not-verified.ts";
+import type { StandingUnavailable } from "./standing-unavailable.ts";
 
 export class Usage extends Schema.TaggedError<Usage>()("Usage", {
   accepted: Schema.String,
@@ -35,6 +36,7 @@ export type Fault =
   | NotVerified
   | QuietAsk
   | SelfRetireError
+  | StandingUnavailable
   | Usage;
 
 export interface Faulted {
@@ -305,6 +307,14 @@ const promptOf = (fault: Fault, ground: Ground): PromptInput =>
       why: failure.why,
     })),
     Match.tag("SelfRetireError", (failure) => selfRetireFault(failure, ground)),
+    Match.tag("StandingUnavailable", (failure) => ({
+      accepted:
+        "an answer from the issuer; this failure says nothing about the name and is not an unknown",
+      debug: "ratking standing --help",
+      fix: "rerun the same command once the reason above is fixed; it only reads, so a retry is safe",
+      tag: failure._tag,
+      why: failure.reason,
+    })),
     Match.tag("Usage", (failure) => ({
       accepted: failure.accepted,
       debug: "ratking --help",

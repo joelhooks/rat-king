@@ -11,6 +11,7 @@ import * as Defs from "@rat-king/lexicon/defs";
 import * as DeskInbox from "@rat-king/lexicon/desk.inbox";
 import * as DeskPending from "@rat-king/lexicon/desk.pending";
 import * as DeskReplyFor from "@rat-king/lexicon/desk.replyFor";
+import * as GetStanding from "@rat-king/lexicon/identity.getStanding";
 import * as ListNames from "@rat-king/lexicon/identity.listNames";
 import * as ListRetired from "@rat-king/lexicon/identity.listRetired";
 import * as ListRoles from "@rat-king/lexicon/identity.listRoles";
@@ -1512,11 +1513,17 @@ const methods = new Set<string>(
 const issuerQuery = (
   nsid: string,
   entries: readonly (readonly [string, string])[]
-) => {
+): Effect.Effect<XrpcRequest["params"], Schema.SchemaError> => {
   switch (nsid) {
     case ListNames.Method.nsid: {
       return ListNames.decodeParams(entries).pipe(
         Effect.flatMap(Schema.encodeEffect(ListNames.Params))
+      );
+    }
+
+    case GetStanding.Method.nsid: {
+      return GetStanding.decodeParams(entries).pipe(
+        Effect.flatMap(Schema.encodeEffect(GetStanding.Params))
       );
     }
 
@@ -1598,6 +1605,7 @@ const issuerRequest = Effect.fn("Issuer.request")(function* issuerRequest(
   let transport: XrpcRequest;
 
   if (
+    nsid === GetStanding.Method.nsid ||
     nsid === ListNames.Method.nsid ||
     nsid === ListRetired.Method.nsid ||
     nsid === ListRoles.Method.nsid ||
