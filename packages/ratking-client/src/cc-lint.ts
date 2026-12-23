@@ -124,7 +124,7 @@ const FYI =
   /^\s*(?:fyi|for your information|for awareness|heads[ -]up|no action (?:needed|required))\b[ .,;:—-]*/iu;
 
 const REQUEST =
-  /\?|(?:^|[.!;:\n])\s*(?:[-*]\s*)?(?:please|(?:can|could|would|will) you|ack|approve|check|confirm|deploy|investigate|review|reply|send|update|verify)\b/iu;
+  /\?|(?:^|[.!;:\n])[^\S\n]*(?:[-*][^\S\n]*)?(?:please|(?:can|could|would|will) you|ack|approve|check|confirm|deploy|investigate|review|reply|send|update|verify)\b/iu;
 
 const STATUS_LEAD =
   /^(?:update:\s*|(?:deploy|update|check)\s+(?:finished|passed|failed|completed)\b(?=\s*(?:[.!;:\n]|$)))/iu;
@@ -148,6 +148,24 @@ export const fyiHint = (input: {
     !texts.some(asksForAction) &&
     forms(input.to).every((form) => Option.isNone(firstMatch(texts, form)))
     ? "This reads like an FYI. Next time use cc for context or quiet for a direct message that should not start a turn."
+    : undefined;
+};
+
+const NO_ACTION =
+  /\bno (?:action|answer|reply|response) (?:is )?(?:needed|required|expected)\b/iu;
+
+export const quietHint = (input: {
+  readonly body: string;
+  readonly summary?: string | undefined;
+  readonly to: string;
+}) => {
+  const texts = [input.summary ?? "", input.body].map((text) =>
+    text.replaceAll(/https?:\/\/\S+/gu, "")
+  );
+
+  return !texts.some((text) => NO_ACTION.test(text)) &&
+    texts.some((text) => asksForAction(text.replace(STATUS_LEAD, "")))
+    ? `You sent this quiet, so it does not wake ${input.to}, but it reads like it asks for something. If ${input.to} must act, follow up without quiet.`
     : undefined;
 };
 

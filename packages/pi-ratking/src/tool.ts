@@ -1050,7 +1050,13 @@ export const runAction = Effect.fn("RatKing.runAction")(function* runAction(
         );
 
         return ok(
-          withPresence(receiptText("Reply delivered to", delivered), delivered),
+          [
+            withPresence(
+              receiptText("Reply delivered to", delivered),
+              delivered
+            ),
+            ...(delivered.hint === undefined ? [] : [delivered.hint]),
+          ].join("\n"),
           {
             id: delivered.id,
             recipients: recipientsOf(delivered),

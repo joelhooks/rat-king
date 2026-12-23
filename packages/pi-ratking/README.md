@@ -31,6 +31,12 @@ Set `alarmCrashDid` in the receiving Pi's `pi.json` to trust a dedicated alarm's
 
 Automatic owner turn records default off: set `"turnRecords": true` in `pi.json` or override with `RATKING_TURN_RECORDS=1|0`; operator crash records require `alarm.turnRecords: true` (default off). Upgrade receiving owners first, then enable writers; silent turn/friction receipt is unconditional and agent-initiated friction is not gated. Turn records go to `RATKING_TURN_OWNER` when set, else `MUSTER_OWNER_NAME`; the same name receives operator crash records, so a proof can point them at an observer without rerouting Muster's owner mail. Open async asks do not block turns; confirm dialogs and explicit `ask` with `wait: true` do.
 
+A turn that ends in an error, or at the output limit, is reported as `blocked` with the cause, so it wakes its owner. The reason always starts with `error: ` or `length: `; Muster reads those two prefixes, so don't change them. The cause is one line of at most 280 bytes, and it is withheld if it looks like it holds a credential.
+
+Pi's own retries, and an overflow it compacts and retries, belong to the same turn: the record goes out once, when Pi settles. Mail queued behind a failure is not a retry. The failure is reported first and the mail counts as a new turn. When an answer hits the output limit and Pi goes straight on to queued mail, that report goes out when the whole run ends.
+
+A turn a person stopped is still `done` with `aborted`. If the stop interrupts a retry, that record waits two seconds: a Pi that quits in that time reports the failure instead. A Pi killed outright reports nothing itself.
+
 ## Attention
 
 The reader fetches its own private preferences and public status at startup. Private `putPreferences` and `putStatus` receipts refresh that snapshot. `attentionLevers` defaults to false; `RATKING_ATTENTION=1|0` overrides the host setting. With the flag off, delivery stays unchanged. Deploy the widened mailbox first, restart readers with the flag off, then enable levers separately.
@@ -228,6 +234,8 @@ Pi keeps the first tool registered under a name and silently drops later ones. W
 `send`, `ask` and `reply` accept `cc: ["name", ...]`. The reader resolves all recipients before sending, canonicalizes names, deduplicates names and DIDs, and removes itself from cc. Each recipient gets its own signed envelope containing the identical payload: `to` names the primary recipient, `cc` lists the additional recipients, and `thread` is the first envelope's id for a new conversation. Envelope ids differ; the shared thread root does not. No server, lexicon or signature format changes are involved. Old message decoders drop the new payload fields.
 
 `to` is for whoever must act and wakes them; `cc` is for whoever should know and gets a quiet copy that does not wake (an ask's copies still wake). The receipt lists each recipient's wake level, and each inbound header names its reason: `woken: to|ask|reply`, `quiet: cc`, `held: cc digest` or `held: digest`.
+
+Only the sender's own `quiet: true` makes a message quiet. A reply never takes it from the message it answers, so a plain reply to a quiet note wakes. When a quiet `send` or `reply` reads like it asks for something, the receipt says so, because its reader won't wake to do it.
 
 A `send`, `ask` or `reply` whose message or summary addresses a cc'd name (`@name` or `@row`, or a line starting `ask for`, `question for` or `asked of you:` with that name) is refused before sealing as `AskAimedAtCc`, with the corrected call; pass `ccOnPurpose: true` when the quiet copy is meant. `ratking/send` events skip this check.
 

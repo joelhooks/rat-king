@@ -11,6 +11,8 @@ import type { InboundRecord } from "../../ratking-client/src/payload.ts";
 import { recordRuleVerdict } from "../../ratking-client/src/record-visibility.ts";
 import { Dispositions, verdictToHold } from "./pending.ts";
 import type { Hold, PendingMail } from "./pending.ts";
+import { turnFailed } from "./turn-outcome.ts";
+import { oneLine } from "./ui/text.ts";
 
 export const TURN_SHOWN_ENTRY = "ratking.turn.shown";
 
@@ -34,8 +36,13 @@ export const shownTurnKeys = (
       : []
   );
 
-export const turnKey = (turn: Pick<TurnValue, "state" | "turnId">): string =>
-  JSON.stringify([turn.turnId, turn.state]);
+export const turnKey = (
+  turn: Pick<TurnValue, "reason" | "state" | "stopReason" | "turnId">
+): string =>
+  JSON.stringify([
+    turn.turnId,
+    turn.state === "blocked" && turnFailed(turn) ? "failed" : turn.state,
+  ]);
 
 const projectOf = (name: string | undefined): string | undefined =>
   name?.match(/^(?<project>[^/]+)\/[^/]+$/u)?.groups?.project;
@@ -82,7 +89,7 @@ const mailOf = (
   coalesce: boolean
 ): PendingMail => ({
   coalesce,
-  content: `turn · ${turn.agent} · ${turn.state} · ${turn.stopReason ?? turn.reason ?? ""}`,
+  content: `turn · ${turn.agent} · ${turn.state} · ${oneLine(turn.stopReason ?? turn.reason ?? "")}`,
   details: {
     body: JSON.stringify(inbound.record),
     cc: false,
@@ -114,7 +121,11 @@ export const turnInbox = (
       started.add(turn.session);
     }
 
-    return turn.state === "done" && (reported || !(waiting || first));
+    return (
+      turn.state === "done" &&
+      !turnFailed(turn) &&
+      (reported || !(waiting || first))
+    );
   };
 
   return {

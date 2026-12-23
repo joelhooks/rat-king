@@ -67,7 +67,9 @@ export const receiverFixture = Effect.fn("Test.receiverFixture")(
       readonly threadRouting?: readonly ThreadRoutingValue[];
       readonly relays?: readonly RelaySettingValue[];
     },
-    rejected = ""
+    rejected = "",
+    respond: (finalId: string) => Effect.Effect<void, never, RatKing> = () =>
+      Effect.void
   ) {
     const scope = yield* Effect.scope;
     const fs = yield* FileSystem.FileSystem;
@@ -297,6 +299,7 @@ export const receiverFixture = Effect.fn("Test.receiverFixture")(
           })
       );
       yield* Deferred.await(completed).pipe(Effect.timeout("5 seconds"));
+      yield* respond(finalId ?? "");
     }).pipe(
       Effect.provide(
         harness(state, http, [], settings).pipe(

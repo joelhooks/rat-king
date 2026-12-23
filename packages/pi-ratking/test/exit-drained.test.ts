@@ -113,12 +113,15 @@ const desk = Effect.fn("Test.drainDesk")(function* launch(
     setIdle: (value: boolean) => {
       idle = value;
 
-      const handler = value ? pi.onAgentSettled : pi.onBeforeAgentStart;
-      handler.mock.lastCall?.[0]();
+      if (value) {
+        void pi.onAgentSettled.mock.lastCall?.[0](false);
+      } else {
+        pi.onBeforeAgentStart.mock.lastCall?.[0]();
+      }
     },
     setQueued: (value: boolean) => {
       queued = value;
-      pi.onAgentSettled.mock.lastCall?.[0]();
+      void pi.onAgentSettled.mock.lastCall?.[0](false);
     },
     shown: (id: string) => {
       pi.onMessageShown.mock.lastCall?.[0](id);

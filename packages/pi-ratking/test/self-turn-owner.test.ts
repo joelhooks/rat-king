@@ -96,7 +96,9 @@ it.effect.prop(
 
       yield* reporter.idle().pipe(Effect.provide(layer));
       yield* reporter.working().pipe(Effect.provide(layer));
-      yield* reporter.done("stop").pipe(Effect.provide(layer));
+      yield* reporter
+        .done({ state: "done", stopReason: "stop" })
+        .pipe(Effect.provide(layer));
       expect(sent).toEqual([]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );

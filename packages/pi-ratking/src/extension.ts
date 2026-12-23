@@ -3,6 +3,7 @@ import type {
   EventBus,
   ExtensionAPI,
   ExtensionFactory,
+  SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as PassIngest from "@rat-king/lexicon/desk.ingest";
@@ -155,12 +156,7 @@ import {
   WAKE_MESSAGE,
   WAKE_REASON,
 } from "./pending.ts";
-import type {
-  DigestVariant,
-  FlushDelivery,
-  HistoryEntry,
-  PendingMail,
-} from "./pending.ts";
+import type { DigestVariant, FlushDelivery, PendingMail } from "./pending.ts";
 import { loadPiSettings, settingsLayer } from "./pi-settings.ts";
 import {
   againOutcome,
@@ -197,8 +193,10 @@ import {
 } from "./tool.ts";
 import type { ProgressReport, ToolText } from "./tool.ts";
 import type { Labels } from "./tui.ts";
-import { stopReason, turnReporter } from "./turn-record.ts";
+import { turnEndings } from "./turn-outcome.ts";
+import { turnReporter } from "./turn-record.ts";
 import type { TurnReporter } from "./turn-record.ts";
+import { recovering } from "./turn-recovery.ts";
 import {
   flushWake,
   receiveWake,
@@ -760,7 +758,10 @@ export interface PiHost {
   readonly noteSettledRecord?: (id: string, type: string) => void;
   readonly onBeforeAgentStart?: (handler: () => void) => void;
   readonly onAgentStart?: (handler: () => Promise<void>) => void;
-  readonly onAgentSettled?: (handler: () => void) => void;
+  readonly recovering?: () => boolean;
+  readonly onAgentSettled?: (
+    handler: (aborted: boolean) => Promise<void>
+  ) => void;
   readonly onAgentEnd?: (
     handler: (messages: readonly unknown[]) => Promise<void>
   ) => void;
@@ -794,7 +795,7 @@ interface MailDispatch {
   readonly send: PiHost["sendMessage"];
 }
 
-const noEntries = (): readonly HistoryEntry[] => [];
+const noEntries = (): readonly SessionEntry[] => [];
 
 export const piHost = (pi: ExtensionAPI): PiHost => {
   let history = noEntries;
@@ -811,7 +812,9 @@ export const piHost = (pi: ExtensionAPI): PiHost => {
       });
     },
     onAgentSettled: (handler) => {
-      pi.on("agent_settled", handler);
+      pi.on("agent_settled", async (event) => {
+        await handler(event.aborted);
+      });
     },
     onAgentStart: (handler) => {
       pi.on("agent_start", handler);
@@ -927,6 +930,7 @@ export const piHost = (pi: ExtensionAPI): PiHost => {
         handler();
       });
     },
+    recovering: () => recovering(history()),
     registerCommand: (name, command) => {
       pi.registerCommand(name, {
         description: command.description,
@@ -1627,7 +1631,8 @@ export const ratkingExtension = (options: ExtensionOptions) =>
       resetDrain();
       sweep();
       busy = true;
-      await reportTurn((reporter) => reporter.working());
+      const recovery = turns?.holding() === true && pi.recovering?.() === true;
+      await reportTurn((reporter) => reporter.working(recovery));
     });
 
     pi.onAgentEnd?.(async (messages) => {
@@ -1636,10 +1641,22 @@ export const ratkingExtension = (options: ExtensionOptions) =>
       sweep();
       busy = false;
       wakes.flushNext();
-      await reportTurn((reporter) => reporter.done(stopReason(messages)));
+      const endings = turnEndings(messages);
+      await reportTurn((reporter) => reporter.ended(endings));
+
+      if (pi.onAgentSettled === undefined) {
+        await reportTurn((reporter) => reporter.settled(false));
+      }
     });
 
-    pi.onAgentSettled?.(() => drain?.check());
+    pi.onAgentSettled?.(async (aborted) => {
+      drain?.check();
+      await reportTurn((reporter) => reporter.settled(aborted));
+
+      if (turns?.holding() === true) {
+        void reportTurn((reporter) => reporter.release());
+      }
+    });
 
     pi.onBeforeAgentStart?.(() => {
       resetDrain();
@@ -3138,6 +3155,10 @@ export const ratkingExtension = (options: ExtensionOptions) =>
 
     pi.onSessionStart(restartReader);
     pi.onSessionEnd(async () => {
+      if (turns?.holding() === true) {
+        await reportTurn((reporter) => reporter.quit());
+      }
+
       currentStart = undefined;
 
       await (drainRelease ?? stop());
