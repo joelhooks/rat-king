@@ -8,7 +8,8 @@ import { localExec } from "../src/local-exec.ts";
 import { storageMaintenanceScript } from "../src/storage-maintenance-script.ts";
 
 const fixture = String.raw`
-import contextlib, io, json, sys, urllib.error, urllib.request
+import contextlib, io, json, os, sys, urllib.error, urllib.request
+os.environ['HOME'] = '/nonexistent'
 legacy, named, free = sys.argv[1], sys.argv[2], int(sys.argv[3])
 fields = ['freeVolumeSlots', 'maxVolumeSlots', 'defaultCollectionWritableVolumes', 'alarm', 'observedAt']
 current = {}
