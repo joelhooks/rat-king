@@ -70,7 +70,7 @@ The exported pure `renderMaintenanceScript(host, instanceProps)` returns `{ path
 
 Opt-in purge drains paginated bucket objects before DeleteBucket. Alchemy dependencies then stop the store and remove its dedicated data directory. The node stops before its work directory is purged. The proof stack opts in; normal resource declarations do not. Never run destroy without separate authorization.
 
-The live provider layer installs `UnitStartup` checks in both SystemdUnit and Celld.Node create/update reconciliation. Only missing allowed sockets may wait for up to ten seconds; any extra port, wrong process or wrong bind stops both units immediately and fails the reconcile. Store startup requires its exact eight ports; node startup requires the final ten. No diagnose runs before that gate. Probe diagnostics retain at most 16 KiB of stderr, redact generated credentials and host facts, and drain the stream.
+The live provider layer installs `UnitStartup` checks in both SystemdUnit and Celld.Node create/update reconciliation. Only missing allowed sockets may wait for up to ten seconds; any extra port, wrong process or wrong bind stops both units immediately and fails the reconcile. Store startup requires its exact eight ports; node startup requires the final ten. No diagnose runs before that gate. A check that fails before celld starts stops the units only if that attempt had already changed something and celld is down; otherwise it logs `STARTUP_FAILED_UNITS_LEFT_ALONE`, leaves them as they were and still fails the reconcile. Probe diagnostics retain at most 16 KiB of stderr, redact generated credentials and host facts, and drain the stream.
 
 ## Deployment
 
