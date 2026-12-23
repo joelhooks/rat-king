@@ -10,7 +10,7 @@ export type InputValue = typeof Input.Type;
 export declare const Output: Runtime.LexObject<Schema.Struct<{
     readonly did: Schema.brand<Schema.String, "Lexicon:did">;
     readonly observedAt: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:datetime">>;
-    readonly status: Schema.compose<Schema.Literals<readonly ["live", "idle", "retired", "unknown"]>, Schema.String>;
+    readonly status: Schema.compose<Schema.Literals<readonly ["live", "idle", "retired", "unknown", "notFound"]>, Schema.String>;
 }>>;
 export type OutputValue = typeof Output.Type;
 export declare const ParamsFromQuery: Schema.compose<Runtime.LexObject<Schema.Struct<{
@@ -45,7 +45,7 @@ export declare const Method: {
     readonly output: Runtime.LexObject<Schema.Struct<{
         readonly did: Schema.brand<Schema.String, "Lexicon:did">;
         readonly observedAt: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:datetime">>;
-        readonly status: Schema.compose<Schema.Literals<readonly ["live", "idle", "retired", "unknown"]>, Schema.String>;
+        readonly status: Schema.compose<Schema.Literals<readonly ["live", "idle", "retired", "unknown", "notFound"]>, Schema.String>;
     }>>;
     readonly outputEncoding: "application/json";
     readonly params: Runtime.LexObject<Schema.Struct<{

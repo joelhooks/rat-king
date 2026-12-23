@@ -26,16 +26,18 @@ export const Output = Runtime.lexObject(
     observedAt: Schema.optionalKey(
       Runtime.lexString({
         description:
-          "When the Mailbox captured this standing. Absent for unknown.",
+          "When the Mailbox captured this standing. Absent for unknown and notFound.",
         format: "datetime",
         type: "string",
       }).pipe(Schema.brand("Lexicon:datetime"))
     ),
     status: Runtime.lexString({
-      enum: ["live", "idle", "retired", "unknown"],
+      enum: ["live", "idle", "retired", "unknown", "notFound"],
       type: "string",
     }).pipe(
-      Schema.decodeTo(Schema.Literals(["live", "idle", "retired", "unknown"]))
+      Schema.decodeTo(
+        Schema.Literals(["live", "idle", "retired", "unknown", "notFound"])
+      )
     ),
   })
 );

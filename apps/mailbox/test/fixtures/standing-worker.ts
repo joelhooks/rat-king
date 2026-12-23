@@ -1,3 +1,4 @@
+/* oxlint-disable typescript/promise-function-async -- The fake issuer rejects at the same RPC boundary the real one answers. */
 import * as GetStanding from "@rat-king/lexicon/identity.getStanding";
 import * as ListNames from "@rat-king/lexicon/identity.listNames";
 import * as Lease from "@rat-king/lexicon/runtime.lease";
@@ -11,10 +12,20 @@ import {
   importSigning,
 } from "../../../../packages/mailbox-client/src/identity.ts";
 import type { Bindings } from "../../src/bindings.ts";
-import worker from "../../src/worker.ts";
+import worker, { Issuer as LiveIssuer } from "../../src/worker.ts";
 import { TestFailure } from "../celld.ts";
 
-export { AuthTokens, Issuer, Mailbox } from "../../src/worker.ts";
+export { AuthTokens, Mailbox } from "../../src/worker.ts";
+
+let dropping = false;
+
+export class Issuer extends LiveIssuer {
+  override observeStanding(json: string) {
+    return dropping
+      ? Promise.reject(new TestFailure({ message: "standing push dropped" }))
+      : super.observeStanding(json);
+  }
+}
 
 const requireEqual = (actual: Schema.Json, expected: Schema.Json) =>
   Equal.equals(actual, expected)
@@ -25,9 +36,10 @@ const requireEqual = (actual: Schema.Json, expected: Schema.Json) =>
         })
       );
 
-const inOneMinute = Clock.currentTimeMillis.pipe(
-  Effect.map((now) => DateTime.formatIso(DateTime.makeUnsafe(now + 60_000)))
-);
+const expiryIn = (ms: number) =>
+  Clock.currentTimeMillis.pipe(
+    Effect.map((now) => DateTime.formatIso(DateTime.makeUnsafe(now + ms)))
+  );
 
 export default {
   test: flow(
@@ -96,7 +108,7 @@ export default {
         status: string,
         after: string
       ) {
-        for (let attempt = 0; attempt < 100; attempt += 1) {
+        for (let attempt = 0; attempt < 300; attempt += 1) {
           const answer = yield* standing;
 
           if (
@@ -125,7 +137,7 @@ export default {
           cell.acquireLease(
             JSON.stringify({
               did,
-              expiresAt: yield* inOneMinute,
+              expiresAt: yield* expiryIn(60_000),
               harness: {
                 $type: "sh.mschf.ratking.runtime.lease#pi",
                 sessionId: "fixture",
@@ -149,20 +161,49 @@ export default {
 
       yield* requireEqual(yield* listed, [["team/desk", did, "live"]]);
 
-      yield* Effect.sleep("5 millis");
-      yield* Effect.promise(
-        constant(
-          cell.renewLease(
-            JSON.stringify({ ...fence, expiresAt: yield* inOneMinute })
-          )
-        )
-      );
+      const renew = Effect.fn("Fixture.renew")(function* renew(ms: number) {
+        const expiresAt = yield* expiryIn(ms);
 
+        yield* Effect.sleep("5 millis");
+        yield* Effect.promise(
+          constant(cell.renewLease(JSON.stringify({ ...fence, expiresAt })))
+        );
+
+        return Date.parse(expiresAt);
+      });
+
+      const heldBack = Effect.fn("Fixture.heldBack")(function* heldBack(
+        status: string,
+        observedAt: string
+      ) {
+        const answer = yield* standing;
+
+        yield* requireEqual(
+          [answer.status, answer.observedAt ?? null],
+          [status, observedAt]
+        );
+      });
+
+      yield* renew(60_000);
       const renewed = yield* settles("live", acquired);
 
-      yield* Effect.sleep("5 millis");
+      dropping = true;
+      yield* renew(60_000);
+      yield* Effect.sleep("1500 millis");
+      yield* heldBack("live", renewed);
+      dropping = false;
+      const caughtUp = yield* settles("live", renewed);
+
+      const expiresAt = yield* renew(2000);
+      const short = yield* settles("live", caughtUp);
+
+      dropping = true;
       yield* Effect.promise(constant(cell.releaseLease(JSON.stringify(fence))));
-      yield* settles("idle", renewed);
+      yield* heldBack("live", short);
+      yield* Effect.sleep(expiresAt - (yield* Clock.currentTimeMillis));
+      yield* heldBack("idle", short);
+      dropping = false;
+      yield* settles("idle", short);
       yield* requireEqual(yield* listed, [["team/desk", did, "idle"]]);
     }, Effect.scoped),
     Effect.runPromise

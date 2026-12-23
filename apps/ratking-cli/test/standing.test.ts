@@ -2,8 +2,19 @@ import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import * as GetStanding from "@rat-king/lexicon/identity.getStanding";
 import { Settings } from "@rat-king/ratking-client/config";
-import { Console, Effect, FileSystem, Layer, Option, Schema } from "effect";
+import { SecretStore } from "@rat-king/ratking-client/secrets";
+import {
+  Console,
+  Deferred,
+  Effect,
+  Fiber,
+  FileSystem,
+  Layer,
+  Option,
+  Schema,
+} from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
+import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
 import { identity } from "../../../packages/mailbox-client/test/identity.ts";
@@ -16,6 +27,8 @@ const HOST = "invented-host-identity";
 
 const RESERVED = "did:web:desk.example.invalid";
 
+const CONFIGURED = "did:web:known.agents.example.invalid";
+
 const Claims = Schema.fromJsonString(Schema.Struct({ iss: Schema.String }));
 
 const issuerOf = (token: string) =>
@@ -23,16 +36,36 @@ const issuerOf = (token: string) =>
     Buffer.from(token.split(".")[1] ?? "", "base64url").toString()
   ).pipe(Effect.map(({ iss }) => iss));
 
+interface Answer {
+  readonly body: Schema.Json;
+  readonly status: number;
+}
+
 const run = Effect.fn("StandingCliTest.run")(function* run(
   name: string,
-  answer: (did: string) => {
-    readonly body: Schema.Json;
-    readonly status: number;
-  }
+  answer: (did: string) => Effect.Effect<Answer>,
+  options: {
+    readonly keys?: typeof SecretStore.Service;
+    readonly serviceIssuer?: boolean;
+  } = {}
 ) {
   const fs = yield* FileSystem.FileSystem;
+  const state = yield* fs.makeTempDirectoryScoped();
+  const documents = `${state}/documents.json`;
   const host = yield* identity("did:web:host.example.invalid");
   const calls: { readonly signer: string; readonly url: URL }[] = [];
+
+  yield* fs.writeFileString(
+    documents,
+    JSON.stringify([
+      {
+        authentication: [],
+        id: CONFIGURED,
+        keyAgreement: [],
+        verificationMethod: [],
+      },
+    ])
+  );
 
   const http = HttpClient.make((request) =>
     Effect.gen(function* respond() {
@@ -43,7 +76,7 @@ const run = Effect.fn("StandingCliTest.run")(function* run(
         url,
       });
 
-      const { body, status } = answer(url.searchParams.get("did") ?? "");
+      const { body, status } = yield* answer(url.searchParams.get("did") ?? "");
 
       return HttpClientResponse.fromWeb(
         request,
@@ -52,19 +85,26 @@ const run = Effect.fn("StandingCliTest.run")(function* run(
     }).pipe(Effect.orDie)
   );
 
-  const base = harness(yield* fs.makeTempDirectoryScoped(), http, [], {
+  const overrides = {
+    documents: [documents],
     reserved: { desk: { aliases: ["front-desk"], did: RESERVED } },
     secrets: new Map([[HOST, JSON.stringify(host)]]),
-  });
+  };
+
+  if (options.keys !== undefined) {
+    Object.assign(overrides, { secretStore: options.keys });
+  }
+
+  const base = harness(state, http, [], overrides);
+
+  const issuer =
+    options.serviceIssuer === false
+      ? Option.none()
+      : Option.some({ endpoint: ENDPOINT, host: HOST });
 
   const settings = Layer.effect(
     Settings,
-    Settings.use((current) =>
-      Effect.succeed({
-        ...current,
-        issuer: Option.some({ endpoint: ENDPOINT, host: HOST }),
-      })
-    )
+    Settings.use((current) => Effect.succeed({ ...current, issuer }))
   ).pipe(Layer.provide(base));
 
   const out = captured();
@@ -89,29 +129,33 @@ const run = Effect.fn("StandingCliTest.run")(function* run(
   };
 });
 
-it.effect.prop(
-  "standing --json prints name, did, status and observedAt from one host-signed getStanding request, and needs no Rat King name of its own",
-  {
-    name: Schema.Literals(["tester", "desk", "front-desk"]),
-    observedAt: Schema.NullOr(Schema.Literal("2026-12-23T17:00:00.000Z")),
-    status: Schema.Literals(["live", "idle", "retired", "unknown"]),
-  },
-  ({ name, observedAt, status }) =>
-    Effect.gen(function* answers() {
-      const did = name === "tester" ? TESTER : RESERVED;
+const names = {
+  desk: { did: RESERVED, name: "desk", resolved: "reserved" },
+  "front-desk": { did: RESERVED, name: "desk", resolved: "reserved" },
+  known: { did: CONFIGURED, name: "known", resolved: "configured" },
+  tester: { did: TESTER, name: "tester", resolved: "template" },
+} as const;
 
-      const { calls, code, printed, signer } = yield* run(name, (asked) => ({
-        body:
-          observedAt === null
-            ? { did: asked, status }
-            : { did: asked, observedAt, status },
-        status: 200,
-      }));
+it.effect.prop(
+  "standing --json prints the name, the DID it asked about, how it resolved it, status and observedAt from one host-signed getStanding request, and needs no Rat King name of its own",
+  {
+    asked: Schema.Literals(["tester", "desk", "front-desk", "known"]),
+    observedAt: Schema.NullOr(Schema.Literal("2026-12-23T17:00:00.000Z")),
+    status: Schema.Literals(["live", "idle", "retired", "unknown", "notFound"]),
+  },
+  ({ asked, observedAt, status }) =>
+    Effect.gen(function* answers() {
+      const { calls, code, printed, signer } = yield* run(asked, (did) =>
+        Effect.succeed({
+          body:
+            observedAt === null ? { did, status } : { did, observedAt, status },
+          status: 200,
+        })
+      );
 
       expect(printed).toEqual({
+        ...names[asked],
         command: "standing",
-        did,
-        name: name === "tester" ? "tester" : "desk",
         observedAt,
         ok: true,
         status,
@@ -123,39 +167,89 @@ it.effect.prop(
           call.url.pathname,
           call.url.searchParams.get("did"),
         ])
-      ).toEqual([[signer, `/xrpc/${GetStanding.Method.nsid}`, did]]);
+      ).toEqual([
+        [signer, `/xrpc/${GetStanding.Method.nsid}`, names[asked].did],
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 24 } }
+);
+
+const expectUnavailable = (result: {
+  readonly code: number | string;
+  readonly printed: Schema.Json;
+}) => {
+  expect(result.printed).toMatchObject({
+    command: "standing",
+    error: { tag: "StandingUnavailable" },
+    ok: false,
+  });
+  expect(result.printed).not.toHaveProperty("status");
+  expect(result.code).toBe(2);
+};
+
+const refusals = {
+  down: { body: { error: "MailboxUnavailable" }, status: 503 },
+  malformed: { body: { did: TESTER, status: "awake" }, status: 200 },
+  "older-server": { body: { error: "InvalidRequest" }, status: 404 },
+  "wrong-did": { body: { did: RESERVED, status: "live" }, status: 200 },
+} as const;
+
+it.effect.prop(
+  "an answer the issuer did not give, an invalid name and a host without a service issuer are failures with a non-zero exit, never an unknown",
+  {
+    fault: Schema.Literals([
+      "older-server",
+      "down",
+      "malformed",
+      "wrong-did",
+      "invalid-name",
+      "no-service-issuer",
+    ]),
+  },
+  ({ fault }) =>
+    Effect.gen(function* refuses() {
+      const local = fault === "invalid-name" || fault === "no-service-issuer";
+
+      const result = yield* run(
+        fault === "invalid-name" ? "Not A Name" : "tester",
+        () => Effect.succeed(refusals[local ? "down" : fault]),
+        { serviceIssuer: fault !== "no-service-issuer" }
+      );
+
+      expectUnavailable(result);
+      expect(result.calls).toHaveLength(local ? 0 : 1);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 24 } }
 );
 
 it.effect.prop(
-  "an answer the issuer did not give is a failure with a non-zero exit, never an unknown",
-  {
-    answer: Schema.Literals(["older-server", "down", "malformed", "wrong-did"]),
-  },
-  ({ answer }) =>
-    Effect.gen(function* refuses() {
-      const { code, printed } = yield* run(
-        "tester",
-        () =>
-          ({
-            down: { body: { error: "MailboxUnavailable" }, status: 503 },
-            malformed: { body: { did: TESTER, status: "awake" }, status: 200 },
-            "older-server": { body: { error: "InvalidRequest" }, status: 404 },
-            "wrong-did": {
-              body: { did: RESERVED, status: "live" },
-              status: 200,
-            },
-          })[answer]
+  "a silent issuer or key store fails standing at ten seconds, not before",
+  { silent: Schema.Literals(["issuer", "keys"]) },
+  ({ silent }) =>
+    Effect.gen(function* deadline() {
+      const reached = yield* Deferred.make<string>();
+
+      const hang = Deferred.succeed(reached, silent).pipe(
+        Effect.andThen(Effect.never)
       );
 
-      expect(printed).toMatchObject({
-        command: "standing",
-        error: { tag: "StandingUnavailable" },
-        ok: false,
+      const keys = SecretStore.of({
+        add: () => hang,
+        exists: () => hang,
+        lease: () => hang,
       });
-      expect(printed).not.toHaveProperty("status");
-      expect(code).toBe(2);
+
+      const fiber = yield* run(
+        "tester",
+        () => hang,
+        silent === "keys" ? { keys } : {}
+      ).pipe(Effect.forkScoped);
+
+      yield* Deferred.await(reached);
+      yield* TestClock.adjust("9999 millis");
+      expect(fiber.pollUnsafe()).toBeUndefined();
+      yield* TestClock.adjust("1 millis");
+      expectUnavailable(yield* Fiber.join(fiber));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  { arbitrary: { runs: 12 } }
+  { arbitrary: { runs: 8 } }
 );

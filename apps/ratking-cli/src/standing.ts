@@ -18,6 +18,7 @@ export const standingCommand = Command.make(
           document: standing,
           lines: [
             `🐀 standing ${standing.name} · ${standing.status} · ${standing.observedAt === null ? "not observed" : `observed ${standing.observedAt}`}`,
+            `${standing.did} (${standing.resolved})`,
           ],
         })),
         Effect.mapError(({ reason }) => new StandingUnavailable({ reason }))
@@ -25,6 +26,6 @@ export const standingCommand = Command.make(
     )
 ).pipe(
   Command.withDescription(
-    "Read whether a name is live, idle, retired or unknown. Signs with this host's issuer key: needs no name, no operator rights and no lease, and opens no Mailbox. A failure exits non-zero and is not an unknown."
+    "Read whether a name is live, idle, retired, unknown or notFound. Signs with this host's issuer key: needs no name, no operator rights and no lease, and opens no Mailbox. A failure exits non-zero and is not an unknown."
   )
 );

@@ -5,7 +5,15 @@ import * as Acquire from "@rat-king/lexicon/runtime.acquireLease";
 import type * as RuntimeLease from "@rat-king/lexicon/runtime.lease";
 import * as Release from "@rat-king/lexicon/runtime.releaseLease";
 import * as Renew from "@rat-king/lexicon/runtime.renewLease";
-import { Clock, Effect, Layer, Option, Schema } from "effect";
+import {
+  Clock,
+  Effect,
+  Layer,
+  Logger,
+  Option,
+  References,
+  Schema,
+} from "effect";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
@@ -34,8 +42,8 @@ const template = "did:web:{agent}.pi.example.invalid";
 
 const did = "did:web:team.desk.pi.example.invalid";
 
-const publicDocument = (id: string): PublicDocument => ({
-  authentication: [],
+const publicDocument = (id: string, key = "cached"): PublicDocument => ({
+  authentication: [`${id}#${key}`],
   id,
   keyAgreement: [],
   verificationMethod: [],
@@ -44,8 +52,10 @@ const publicDocument = (id: string): PublicDocument => ({
 const directory = (
   store: Layer.Layer<IssuerStore>,
   documents: readonly PublicDocument[] = []
-) =>
-  Effect.fn("StandingTest.query")(function* query(
+) => {
+  const omissions = new Map<string, number>();
+
+  return Effect.fn("StandingTest.query")(function* query(
     nsid: string,
     params: Record<string, string | number | boolean>
   ) {
@@ -57,6 +67,7 @@ const directory = (
           throw new Error("a directory read opened a Mailbox");
         },
       },
+      omissions,
       policy: {
         config: Option.some({ didTemplate: template, reserved: [] }),
         operators: [],
@@ -71,34 +82,46 @@ const directory = (
 
     return result.body;
   });
+};
 
 const Step = Schema.Union([
-  Schema.Struct({ kind: Schema.Literals(["hold", "release", "retire"]) }),
+  Schema.Struct({
+    kind: Schema.Literals(["hold", "release", "retire"]),
+    push: Schema.Literals(["lands", "fails"]),
+  }),
+  Schema.Struct({ kind: Schema.Literal("retry") }),
   Schema.Struct({
     kind: Schema.Literal("wait"),
     ms: Schema.Literals([1, LEASE_MS / 2, LEASE_MS - 1, LEASE_MS]),
   }),
 ]);
 
+interface Standing {
+  readonly at: number;
+  readonly expiresAt: number;
+  readonly retired: boolean;
+}
+
 interface Model {
   expiresAt: number;
   lease?: RuntimeLease.MainValue;
   now: number;
-  observedAt?: number;
+  published?: Standing;
   retired: boolean;
+  unpublished?: Standing;
   version: number;
 }
 
-const modelStatus = (model: Model) => {
-  if (model.observedAt === undefined) {
-    return "unknown";
+const modelStatus = ({ now, published }: Model) => {
+  if (published === undefined) {
+    return "notFound";
   }
 
-  if (model.retired) {
+  if (published.retired) {
     return "retired";
   }
 
-  return model.expiresAt > model.now ? "live" : "idle";
+  return published.expiresAt > now ? "live" : "idle";
 };
 
 const fixture = Effect.gen(function* makeFixture() {
@@ -195,8 +218,27 @@ const retire = Effect.fn("StandingTest.retire")(function* retire(
   model.retired = true;
 });
 
+const deliver = Effect.fn("StandingTest.deliver")(function* deliver(
+  model: Model,
+  real: Real
+) {
+  const push = pendingNameState(real.cell);
+  expect(push === undefined).toBe(model.unpublished === undefined);
+
+  if (push !== undefined && model.unpublished !== undefined) {
+    expect(push.version).toBe(model.version);
+    ackNameState(
+      real.cell,
+      yield* real.issuer.transaction((tx) => tx.observe(push))
+    );
+    model.published = model.unpublished;
+    delete model.unpublished;
+  }
+});
+
 const change = Effect.fn("StandingTest.change")(function* change(
   kind: "hold" | "release" | "retire",
+  push: "lands" | "fails",
   model: Model,
   real: Real
 ) {
@@ -209,21 +251,19 @@ const change = Effect.fn("StandingTest.change")(function* change(
   }[kind];
 
   model.version += 1;
-  model.observedAt = now;
+  model.unpublished = {
+    at: now,
+    expiresAt: model.expiresAt,
+    retired: model.retired,
+  };
 
-  const push = pendingNameState(real.cell);
-  expect(push?.version).toBe(model.version);
-
-  if (push !== undefined) {
-    ackNameState(
-      real.cell,
-      yield* real.issuer.transaction((tx) => tx.observe(push))
-    );
+  if (push === "lands") {
+    yield* deliver(model, real);
   }
 });
 
 it.effect.prop(
-  "getStanding follows the lease: unknown before the first, live through every renewal, idle from the expiry instant or the release, retired once enforced",
+  "getStanding follows the last push that landed: notFound before the first, live until that push's expiry even while renewals or a release fail to push, idle from the expiry instant, retired once enforced",
   { steps: Schema.Array(Step).check(Schema.isMaxLength(24)) },
   ({ steps }) =>
     Effect.gen(function* follow() {
@@ -238,12 +278,17 @@ it.effect.prop(
         )(yield* real.query(GetStanding.Method.nsid, { did }));
 
         const status = modelStatus(model);
+        const { published } = model;
 
         expect(answer).toEqual(
-          model.observedAt === undefined
+          published === undefined
             ? { did, status }
-            : { did, observedAt: isoTime(model.observedAt), status }
+            : { did, observedAt: isoTime(published.at), status }
         );
+
+        if (status === "live" && published !== undefined) {
+          expect(model.now - published.at).toBeLessThan(LEASE_MS);
+        }
       });
 
       const empty = (): Model => ({
@@ -264,8 +309,10 @@ it.effect.prop(
               if (step.kind === "wait") {
                 yield* TestClock.adjust(step.ms);
                 model.now += step.ms;
+              } else if (step.kind === "retry") {
+                yield* deliver(model, real);
               } else {
-                yield* change(step.kind, model, real);
+                yield* change(step.kind, step.push, model, real);
               }
 
               yield* verify(model);
@@ -282,6 +329,8 @@ const Row = Schema.Struct({
     "issued-held",
     "held-cached",
     "held-configured",
+    "held-rotated",
+    "issued-rotated",
     "held-undocumented",
     "held-conflict",
     "held-badly-named",
@@ -291,6 +340,12 @@ const Row = Schema.Struct({
 });
 
 type RowValue = typeof Row.Type;
+
+const configured: ReadonlySet<string> = new Set([
+  "held-configured",
+  "held-rotated",
+  "issued-rotated",
+]);
 
 const unlisted: ReadonlySet<string> = new Set([
   "held-undocumented",
@@ -309,7 +364,7 @@ const didOf = (origin: RowValue["origin"], name: string) => {
 const placed = ({ origin, status }: RowValue, index: number) => {
   const slug = `${index % 2 === 0 ? "alpha" : "beta"}/row-${String(index).padStart(3, "0")}`;
   const name = origin === "held-badly-named" ? `${slug}/deeper` : slug;
-  const issued = origin === "issued" || origin === "issued-held";
+  const issued = origin.startsWith("issued");
 
   return {
     did: didOf(origin, name),
@@ -321,14 +376,45 @@ const placed = ({ origin, status }: RowValue, index: number) => {
   };
 };
 
+const capture = () => {
+  const omitted: unknown[] = [];
+
+  const layer = Logger.layer([
+    Logger.make(({ fiber }) => {
+      omitted.push(fiber.getRef(References.CurrentLogAnnotations).did);
+    }),
+  ]);
+
+  return { layer, omitted };
+};
+
+const shown = (filter: string, status: string) => {
+  if (filter === "all") {
+    return true;
+  }
+
+  return filter === ""
+    ? status !== "retired"
+    : filter.split(",").includes(status);
+};
+
 it.effect.prop(
-  "projected listNames pages issued and held names together in order with their standing; a snapshot read lists only issued names",
+  "projected listNames pages issued and held names in order, filters both by real standing, hides retired by default, prefers the configured document, and logs each held name it cannot list once; a snapshot read lists only issued names",
   {
+    filter: Schema.Literals([
+      "",
+      "all",
+      "live",
+      "idle",
+      "retired",
+      "unknown",
+      "live,idle",
+    ]),
     limit: Schema.Int.check(Schema.isBetween({ maximum: 9, minimum: 1 })),
     match: Schema.Literals(["", "ALPHA/", "row-00"]),
     rows: Schema.Array(Row).check(Schema.isMaxLength(40)),
   },
-  ({ limit, match, rows }) =>
+  ({ filter, limit, match, rows }) =>
     Effect.gen(function* listing() {
       yield* TestClock.setTime(START);
       const { sql } = yield* testStoreFor("did:web:issuer.example.invalid");
@@ -381,16 +467,24 @@ it.effect.prop(
       const query = directory(
         store,
         names
-          .filter(({ origin }) => origin === "held-configured")
-          .map((row) => publicDocument(row.did))
+          .filter(({ origin }) => configured.has(origin))
+          .map((row) => publicDocument(row.did, "configured"))
       );
+
+      const log = capture();
 
       for (const snapshot of [false, true]) {
         const seen: (readonly [string, string, string])[] = [];
         let cursor: string | undefined;
 
         do {
-          const params = { all: true, limit, snapshot };
+          const params = { limit, snapshot };
+
+          if (filter === "all") {
+            Object.assign(params, { all: true });
+          } else if (filter !== "") {
+            Object.assign(params, { status: filter });
+          }
 
           if (match !== "") {
             Object.assign(params, { match });
@@ -403,14 +497,19 @@ it.effect.prop(
           const page = yield* query(ListNames.Method.nsid, params).pipe(
             Effect.flatMap(
               Schema.decodeEffect(Schema.fromJsonString(ListNames.Output))
-            )
+            ),
+            Effect.provide(log.layer)
           );
 
           expect(page.names.length).toBeLessThanOrEqual(limit);
           seen.push(
             ...page.names.map(
               (entry) =>
-                [entry.name, entry.document.id, entry.status ?? ""] as const
+                [
+                  entry.name,
+                  entry.document.authentication[0] ?? "",
+                  entry.status ?? "",
+                ] as const
             )
           );
           ({ cursor } = page);
@@ -422,11 +521,86 @@ it.effect.prop(
               (row) =>
                 !unlisted.has(row.origin) &&
                 (!snapshot || row.issued) &&
+                shown(filter, row.status) &&
                 row.name.includes(match.toLowerCase())
             )
             .toSorted((left, right) => (left.name < right.name ? -1 : 1))
-            .map((row) => [row.name, row.did, row.status])
+            .map((row) => [
+              row.name,
+              `${row.did}#${!snapshot && configured.has(row.origin) ? "configured" : "cached"}`,
+              row.status,
+            ])
         );
       }
+
+      expect(log.omitted).toEqual(
+        names
+          .filter(
+            (row) =>
+              ["held-undocumented", "held-badly-named"].includes(row.origin) &&
+              row.status !== "retired" &&
+              row.name.includes(match.toLowerCase())
+          )
+          .toSorted((left, right) => (left.name < right.name ? -1 : 1))
+          .map((row) => row.did)
+      );
+    }).pipe(Effect.scoped)
+);
+
+it.effect.prop(
+  "getStanding answers notFound only for a DID the issuer has no trace of; every other DID without a usable observation is unknown",
+  {
+    source: Schema.Literals([
+      "none",
+      "registered",
+      "configured",
+      "cached",
+      "conflict",
+      "retired-index",
+    ]),
+  },
+  ({ source }) =>
+    Effect.gen(function* traces() {
+      const { sql } = yield* testStoreFor("did:web:issuer.example.invalid");
+      const store = issuerStore(sql);
+      const document = publicDocument(did);
+
+      const state = {
+        did,
+        leaseExpiresAt: 2,
+        leaseGeneration: 1,
+        observedAt: 1,
+        retirement: null,
+        version: 1,
+      };
+
+      yield* IssuerStore.use((db) =>
+        db.transaction((tx) => {
+          if (source === "registered") {
+            tx.bind(
+              "team/desk",
+              { did, fingerprint: "team/desk", host: "host" },
+              document
+            );
+          } else if (source === "cached") {
+            tx.cacheAuthDocument(document);
+          } else if (source === "conflict") {
+            tx.observe(state);
+            tx.observe({ ...state, leaseExpiresAt: 3 });
+          } else if (source === "retired-index") {
+            tx.retire({ by: did, did, name: "team/desk", retiredAt: 1 });
+          }
+        })
+      ).pipe(Effect.provide(store));
+
+      const body = yield* directory(
+        store,
+        source === "configured" ? [document] : []
+      )(GetStanding.Method.nsid, { did });
+
+      expect(JSON.parse(body)).toEqual({
+        did,
+        status: source === "none" ? "notFound" : "unknown",
+      });
     }).pipe(Effect.scoped)
 );

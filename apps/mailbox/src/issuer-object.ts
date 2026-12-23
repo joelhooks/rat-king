@@ -43,6 +43,7 @@ export { issuerInstance } from "./issuer-policy.ts";
 export class Issuer extends DurableObject<Bindings> {
   private readonly store;
   private bootstrapFreshUntil = 0;
+  private readonly omissions = new Map<string, number>();
   private readonly lookupScope: AsyncLocalStorage<LookupDispatchObservation>;
 
   constructor(ctx: DurableObjectState, env: Bindings) {
@@ -435,6 +436,7 @@ export class Issuer extends DurableObject<Bindings> {
             caller,
             documents,
             mailboxes: env.MAILBOX,
+            omissions: this.omissions,
             policy: {
               config: issuerConfig(
                 env.ISSUER_DID_TEMPLATE,

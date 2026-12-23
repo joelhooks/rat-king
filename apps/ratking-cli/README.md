@@ -132,18 +132,28 @@ Health reads have a ten-second deadline. The server examines at most 10,000 deli
   "did": "did:web:team.desk.agents.example.invalid",
   "name": "team/desk",
   "observedAt": "2026-01-01T00:00:00.000Z",
+  "resolved": "template",
   "status": "live"
 }
 ```
 
-- `live`: the last lease the Mailbox published has not expired.
-- `idle`: that lease expired or was released.
-- `retired`: the Mailbox enforces a retirement.
-- `unknown`: the Issuer has no usable observation for this DID, or its projected view is off. `observedAt` is `null`.
+`did` is the DID it asked about. `resolved` says where that DID came from: `reserved` (this host's `reserved` map), `configured` (built from the template, and listed in one of this host's `documents` files) or `template` (built from the template only).
+
+| `status` | Meaning | What an alarm should do |
+| --- | --- | --- |
+| `live` | The last lease the Mailbox published has not expired. | Nothing. |
+| `idle` | That lease expired or was released. | Treat it as no reader. |
+| `retired` | The Mailbox enforces a retirement. | Point the alarm at the successor. |
+| `unknown` | The DID has an identity, but the Issuer holds no usable standing for it. | It is not evidence of a reader, or of a stopped one. See below. |
+| `notFound` | The Issuer has no trace of the DID: not registered, not configured, never held, no cached document, no recorded retirement. | Fix the alarm. The name is misspelled, or this host lacks its `reserved` entry. |
+
+`observedAt` is `null` for `unknown` and `notFound`.
+
+`unknown` has four causes: no reader has held the name since the projection shipped and it was never seeded, two pushes conflicted at the same revision, the projected view is off, or the name is retired only in the legacy index. A running reader publishes at least every 150 seconds, so `unknown` on a desk for more than five minutes means the Issuer is not hearing from a reader; alarm on that. Send-only names never hold a lease, so they stay `unknown`.
 
 `observedAt` is when the Mailbox captured that standing, not when you asked. A healthy reader renews about every 150 seconds, so an `observedAt` up to that old is normal on a `live` name. After a crash the name reads `live` until its lease expires, at most five minutes. See [NAME-STATE.md](../mailbox/NAME-STATE.md#how-fresh-is-live).
 
-A failed read exits `2` (`1` in a T3 thread) with `StandingUnavailable` and carries no `status`. It says nothing about the name; do not treat it as `unknown`. A server without the method fails this way (HTTP 404). Local reserved names and aliases resolve. Roles do not: ask about the row a role points to.
+Every status above exits `0`, so read `status`, not only the exit code. A failed read exits `2` (`1` in a T3 thread) with `StandingUnavailable` and carries no `status`. It says nothing about the name; do not treat it as `unknown`. An invalid name, a host without a service issuer, a host that is not enrolled and a server without the method (HTTP 404) all fail this way. Local reserved names and aliases resolve. Roles do not: ask about the row a role points to.
 
 Each call costs one signed GET, one Issuer read by primary key plus the usual signer checks, and one replay-cache write. It opens no Mailbox, so polling it does not wake the name. The deadline is ten seconds.
 

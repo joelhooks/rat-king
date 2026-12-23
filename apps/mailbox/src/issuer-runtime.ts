@@ -86,6 +86,7 @@ export const routeIssuer = (input: {
   readonly store: Layer.Layer<IssuerStore>;
   readonly policy: IssuerPolicy;
   readonly documents?: readonly PublicDocument[];
+  readonly omissions?: Map<string, number>;
   readonly views?: ProjectionViews;
   readonly bootstrap?: boolean;
 }) => {
@@ -96,6 +97,7 @@ export const routeIssuer = (input: {
     store,
     policy,
     documents = [],
+    omissions = new Map<string, number>(),
     views = projectionViews(),
     bootstrap = false,
   } = input;
@@ -105,16 +107,17 @@ export const routeIssuer = (input: {
     request.nsid === ListRetired.Method.nsid ||
     request.nsid === GetStanding.Method.nsid
   ) {
-    const held = policy.config.pipe(
-      Option.map(({ didTemplate }) => ({
-        didTemplate,
-        documents: new Map(documents.map((entry) => [entry.id, entry])),
-      })),
-      Option.getOrUndefined
-    );
+    const sources = {
+      documents: new Map(documents.map((entry) => [entry.id, entry])),
+      omissions,
+    };
+
+    if (Option.isSome(policy.config)) {
+      Object.assign(sources, { didTemplate: policy.config.value.didTemplate });
+    }
 
     return enumerationRequest(request).pipe(
-      Effect.provide(enumeration(views, held).pipe(Layer.provide(store)))
+      Effect.provide(enumeration(views, sources).pipe(Layer.provide(store)))
     );
   }
 

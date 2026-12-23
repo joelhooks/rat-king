@@ -1,5 +1,5 @@
 import { NodeServices } from "@effect/platform-node";
-import { Effect, FileSystem } from "effect";
+import { Effect, FileSystem, Schema, Stream } from "effect";
 import { constant } from "effect/Function";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { build } from "esbuild";
@@ -21,6 +21,8 @@ const configOf = (bindings: Readonly<Record<string, string>>) => {
 const config :Workerd.Config = (services = [
   (name = "mailbox", worker = .worker),
   (name = "storage", disk = (path = ".", writable = true)),
+], sockets = [
+  (name = "http", address = "127.0.0.1:0", http = (), service = "mailbox"),
 ]);
 
 const worker :Workerd.Worker = (
@@ -41,34 +43,43 @@ ${texts.join("\n")}
 );`;
 };
 
+const prepare = Effect.fn("Test.prepareWorkerd")(function* prepare(
+  entry: string,
+  bindings: Readonly<Record<string, string>>
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const root = yield* fs.makeTempDirectoryScoped();
+
+  yield* Effect.promise(
+    constant(
+      build({
+        bundle: true,
+        conditions: ["workerd", "worker", "browser"],
+        define: {
+          __BUNDLE_COMMIT__: '"fixture"',
+          __BUNDLE_VERSION__: '"fixture"',
+        },
+        entryPoints: [`apps/mailbox/${entry}`],
+        external: ["cloudflare:workers", "node:*"],
+        format: "esm",
+        outfile: `${root}/worker.mjs`,
+        platform: "browser",
+      })
+    )
+  );
+
+  yield* fs.writeFileString(`${root}/config.capnp`, configOf(bindings));
+
+  return root;
+});
+
 export const runWorkerd = Effect.fn("Test.runWorkerd")(
   function* runWorkerd(
     fixture: string,
     bindings: Readonly<Record<string, string>> = {}
   ) {
-    const fs = yield* FileSystem.FileSystem;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-    const root = yield* fs.makeTempDirectoryScoped();
-
-    yield* Effect.promise(
-      constant(
-        build({
-          bundle: true,
-          conditions: ["workerd", "worker", "browser"],
-          define: {
-            __BUNDLE_COMMIT__: '"fixture"',
-            __BUNDLE_VERSION__: '"fixture"',
-          },
-          entryPoints: [`apps/mailbox/test/fixtures/${fixture}`],
-          external: ["cloudflare:workers", "node:*"],
-          format: "esm",
-          outfile: `${root}/worker.mjs`,
-          platform: "browser",
-        })
-      )
-    );
-
-    yield* fs.writeFileString(`${root}/config.capnp`, configOf(bindings));
+    const root = yield* prepare(`test/fixtures/${fixture}`, bindings);
 
     return Number(
       yield* spawner.exitCode(
@@ -82,4 +93,33 @@ export const runWorkerd = Effect.fn("Test.runWorkerd")(
   },
   Effect.scoped,
   Effect.provide(NodeServices.layer)
+);
+
+const Listening = Schema.fromJsonString(
+  Schema.Struct({ event: Schema.Literal("listen"), port: Schema.Int })
+);
+
+export const serveMailbox = Effect.fn("Test.serveMailbox")(
+  function* serveMailbox(bindings: Readonly<Record<string, string>>) {
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const root = yield* prepare("src/worker.ts", bindings);
+
+    const server = yield* spawner.spawn(
+      ChildProcess.make(
+        "workerd",
+        ["serve", "--control-fd=1", "config.capnp"],
+        { cwd: root, stderr: "inherit", stdin: "ignore" }
+      )
+    );
+
+    const { port } = yield* server.stdout.pipe(
+      Stream.decodeText,
+      Stream.splitLines,
+      Stream.runHead,
+      Effect.flatMap(Effect.fromOption),
+      Effect.flatMap(Schema.decodeEffect(Listening))
+    );
+
+    return `http://127.0.0.1:${port}`;
+  }
 );

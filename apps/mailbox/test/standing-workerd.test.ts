@@ -9,7 +9,7 @@ import {
 import { runWorkerd } from "./workerd.ts";
 
 it.effect(
-  "workerd shows a configured desk that was never issued as live after its first lease and after a renewal, to a caller with no operator rights",
+  "workerd shows a never-issued desk live through a dropped renewal push that the alarm retries, and idle by expiry when the release push is dropped, to a caller with no operator rights",
   () =>
     Effect.gen(function* exerciseWorker() {
       const desk = yield* identity(

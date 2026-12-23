@@ -50,7 +50,10 @@ export interface IssuedName {
   readonly parent?: typeof Parent.Type;
 }
 
-export interface HeldName extends Omit<IssuedName, "document" | "parent"> {
+export interface HeldName extends Omit<
+  IssuedName,
+  "document" | "parent" | "retired"
+> {
   readonly document?: PublicDocument;
   readonly held: true;
 }
@@ -131,6 +134,7 @@ export interface IssuerTransaction {
     didTemplate: string,
     match?: string
   ) => readonly HeldName[];
+  readonly identified: (did: string) => boolean;
   readonly parentName: (did: string) => string | undefined;
   readonly retire: (retired: RetiredName) => void;
   readonly unretire: (name: string, retiredAt?: number) => void;
@@ -512,7 +516,6 @@ export const issuerStore = (sql: Sql) => {
           const entry = {
             ...decoded,
             held: true as const,
-            retired: false,
             roleTarget: roleTarget === 1,
           };
 
@@ -528,6 +531,17 @@ export const issuerStore = (sql: Sql) => {
         }
       );
     },
+    identified: (did) =>
+      [
+        ...sql.exec(
+          `SELECT 1 FROM names WHERE did=? UNION ALL SELECT 1 FROM name_state WHERE did=?
+          UNION ALL SELECT 1 FROM issuer_documents WHERE did=? UNION ALL SELECT 1 FROM retired WHERE did=? LIMIT 1`,
+          did,
+          did,
+          did,
+          did
+        ),
+      ].length > 0,
     issuedDid: (did) =>
       [...sql.exec("SELECT 1 FROM names WHERE did=?", did)].length > 0,
     names: (after, limit, filter = "active", match = "") =>

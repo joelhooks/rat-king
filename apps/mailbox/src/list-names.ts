@@ -47,9 +47,10 @@ export const isDirectoryMethod = (nsid: string) =>
   nsid === ListRetired.Method.nsid ||
   nsid === GetStanding.Method.nsid;
 
-export interface HeldDirectory {
-  readonly didTemplate: string;
+export interface DirectorySources {
+  readonly didTemplate?: string;
   readonly documents: ReadonlyMap<string, PublicDocument>;
+  readonly omissions: Map<string, number>;
 }
 
 const isName = Schema.is(AgentName);
@@ -59,20 +60,35 @@ const byName = Order.mapInput(
   (row: IssuedName | HeldName) => row.name
 );
 
-const listable = (
-  row: IssuedName | HeldName,
-  held: HeldDirectory | undefined
-): IssuedName | undefined => {
-  if (!("held" in row)) {
-    return row;
+const OMISSION_LOG_MS = 3_600_000;
+
+const omission = (row: HeldName, document: PublicDocument | undefined) => {
+  if (!isName(row.name)) {
+    return "invalid name";
   }
 
-  const document = row.document ?? held?.documents.get(row.did);
-
-  return document === undefined || !isName(row.name)
-    ? undefined
-    : { ...row, document };
+  return document === undefined ? "no public document" : undefined;
 };
+
+const reportOmission = Effect.fn("Issuer.reportOmission")(
+  function* reportOmission(
+    omissions: Map<string, number>,
+    did: string,
+    reason: string,
+    now: number
+  ) {
+    const last = omissions.get(did);
+
+    if (last !== undefined && now - last < OMISSION_LOG_MS) {
+      return;
+    }
+
+    omissions.set(did, now);
+    yield* Effect.logWarning("Directory omits a held name").pipe(
+      Effect.annotateLogs({ did, omitted: omissions.size, reason })
+    );
+  }
+);
 
 export const retiredOutput = (retired: RetiredName) => {
   const row = {
@@ -98,8 +114,8 @@ export const retiredOutput = (retired: RetiredName) => {
 };
 
 const encodeListEntry = (
-  row: IssuedName,
-  status: ReturnType<typeof observedStatus>,
+  row: Omit<IssuedName, "retired">,
+  status: Status,
   projected: boolean
 ) => {
   const entry = { did: row.did, document: row.document, name: row.name };
@@ -124,7 +140,7 @@ const encodeListEntry = (
 };
 
 const rowStatus = (
-  row: Pick<IssuedName, "observation" | "retired">,
+  row: Pick<IssuedName, "observation"> & { readonly retired?: boolean },
   projected: boolean,
   now: number
 ) => {
@@ -132,26 +148,55 @@ const rowStatus = (
     return observedStatus(row.observation, now);
   }
 
-  return row.retired ? "retired" : "unknown";
+  return row.retired === true ? "retired" : "unknown";
 };
+
+type Status = ReturnType<typeof observedStatus>;
+
+const listedDocument = Effect.fn("Issuer.listedDocument")(
+  function* listedDocument(
+    row: IssuedName | HeldName,
+    status: Status,
+    now: number,
+    sources?: DirectorySources
+  ) {
+    const document = sources?.documents.get(row.did) ?? row.document;
+    const omitted = "held" in row ? omission(row, document) : undefined;
+
+    if (omitted === undefined) {
+      return document ?? null;
+    }
+
+    if (sources !== undefined && status !== "retired") {
+      yield* reportOmission(sources.omissions, row.did, omitted, now);
+    }
+
+    return null;
+  }
+);
+
+const wanted = (params: ListNames.ParamsValue, status: Status) =>
+  params.all === true ||
+  (params.status?.split(",").includes(status) ?? status !== "retired");
 
 const enumeratePage = Effect.fn("Issuer.enumeratePage")(function* enumeratePage(
   params: ListNames.ParamsValue,
   projected: boolean,
-  held?: HeldDirectory
+  sources?: DirectorySources
 ) {
   const store = yield* IssuerStore;
   const now = yield* Clock.currentTimeMillis;
   const limit = params.limit ?? ListNames.Method.defaults.limit;
-  const statuses = params.status?.split(",");
   const found: ReturnType<typeof encodeListEntry>[] = [];
   let cursor = params.cursor ?? "";
 
+  const template = sources?.didTemplate;
+
   const outside =
-    held === undefined
+    template === undefined
       ? []
       : yield* store.transaction((tx) =>
-          tx.heldNames(cursor, 201, held.didTemplate, params.match)
+          tx.heldNames(cursor, 201, template, params.match)
         );
 
   let scanned = 0;
@@ -174,19 +219,14 @@ const enumeratePage = Effect.fn("Issuer.enumeratePage")(function* enumeratePage(
     more = candidates.length > size;
 
     for (const candidate of batch) {
-      const row = listable(candidate, held);
+      const status = rowStatus(candidate, projected, now);
 
-      if (row === undefined) {
-        continue;
-      }
+      const document = yield* listedDocument(candidate, status, now, sources);
 
-      const status = rowStatus(row, projected, now);
-
-      if (
-        params.all === true ||
-        (statuses?.includes(status) ?? status !== "retired")
-      ) {
-        found.push(encodeListEntry(row, status, projected));
+      if (document !== null && wanted(params, status)) {
+        found.push(
+          encodeListEntry({ ...candidate, document }, status, projected)
+        );
       }
     }
 
@@ -224,7 +264,7 @@ export class IssuerEnumeration extends Context.Service<
 
 export const enumeration = (
   views: ProjectionViews,
-  held?: HeldDirectory
+  sources?: DirectorySources
 ): Layer.Layer<IssuerEnumeration, never, IssuerStore> =>
   Layer.effect(
     IssuerEnumeration,
@@ -237,15 +277,22 @@ export const enumeration = (
         }) {
           const now = yield* Clock.currentTimeMillis;
 
-          const { observation, retired } = yield* store.transaction((tx) => ({
-            observation: views.names ? tx.observation(did) : undefined,
-            retired: tx.retiredDid(did) !== undefined,
-          }));
+          const { identified, observation, retired } = yield* store.transaction(
+            (tx) => ({
+              identified:
+                sources?.documents.has(did) === true || tx.identified(did),
+              observation: views.names ? tx.observation(did) : undefined,
+              retired: tx.retiredDid(did) !== undefined,
+            })
+          );
 
           const row =
             observation === undefined ? { retired } : { observation, retired };
 
-          const standing = { did, status: rowStatus(row, views.names, now) };
+          const standing = {
+            did,
+            status: identified ? rowStatus(row, views.names, now) : "notFound",
+          };
 
           if (observation !== undefined) {
             Object.assign(standing, {
@@ -264,7 +311,7 @@ export const enumeration = (
           const page = yield* enumeratePage(
             params,
             projected,
-            projected && params.snapshot !== true ? held : undefined
+            projected && params.snapshot !== true ? sources : undefined
           ).pipe(Effect.provideService(IssuerStore, store));
 
           return yield* Schema.decodeUnknownEffect(ListNames.Output)(page).pipe(

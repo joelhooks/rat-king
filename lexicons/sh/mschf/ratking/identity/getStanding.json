@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "query",
-      "description": "One DID's standing from the issuer projection. Any authenticated identity may ask. Opens no Mailbox. live: the last published lease has not expired. idle: it has expired or was released. retired: the Mailbox enforces a retirement. unknown: the issuer holds no usable observation, or the projected view is off. Carries no lease id, harness or message content. Needs a server that knows this method; older servers answer 404 InvalidRequest, which is a failure and not unknown.",
+      "description": "One DID's standing from the issuer projection. Any authenticated identity may ask. Opens no Mailbox. live: the last published lease has not expired. idle: it has expired or was released. retired: the Mailbox enforces a retirement. unknown: the DID has an identity but the issuer holds no usable observation of its Mailbox, or the projected view is off. notFound: the issuer has no trace of the DID: not registered, not configured, never held, no cached document and no recorded retirement. Carries no lease id, harness or message content. Needs a server that knows this method; older servers answer 404 InvalidRequest, which is a failure and not unknown.",
       "parameters": {
         "type": "params",
         "required": ["did"],
@@ -19,11 +19,11 @@
           "required": ["did", "status"],
           "properties": {
             "did": { "type": "string", "format": "did" },
-            "status": { "type": "string", "enum": ["live", "idle", "retired", "unknown"] },
+            "status": { "type": "string", "enum": ["live", "idle", "retired", "unknown", "notFound"] },
             "observedAt": {
               "type": "string",
               "format": "datetime",
-              "description": "When the Mailbox captured this standing. Absent for unknown."
+              "description": "When the Mailbox captured this standing. Absent for unknown and notFound."
             }
           }
         }

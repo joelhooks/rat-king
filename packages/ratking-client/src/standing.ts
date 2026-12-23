@@ -6,16 +6,35 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import { ServiceIssuer, Settings } from "./config.ts";
+import { configuredDocuments } from "./directory.ts";
 import { issuerCaller, IssuerError } from "./issuer.ts";
-import { AgentName, canonicalName, didFor } from "./name.ts";
+import { AgentName, canonicalName, didFor, isReserved } from "./name.ts";
 import { SecretStore } from "./secrets.ts";
 
 export interface NameStanding {
   readonly did: string;
   readonly name: string;
   readonly observedAt: string | null;
+  readonly resolved: "reserved" | "configured" | "template";
   readonly status: GetStanding.OutputValue["status"];
 }
+
+const resolution = Effect.fn("RatKing.standingResolution")(function* resolution(
+  name: string,
+  did: string
+) {
+  const settings = yield* Settings;
+
+  if (isReserved(settings.reserved, name)) {
+    return "reserved" as const;
+  }
+
+  const documents = yield* configuredDocuments(settings.documents);
+
+  return documents.some(({ id }) => id === did)
+    ? ("configured" as const)
+    : ("template" as const);
+});
 
 const refuse = (reason: string) => new IssuerError({ reason });
 
@@ -64,6 +83,7 @@ export const nameStanding = Effect.fn("RatKing.nameStanding")(
       did,
       name,
       observedAt: answer.observedAt ?? null,
+      resolved: yield* resolution(name, did),
       status: answer.status,
     } satisfies NameStanding;
   },

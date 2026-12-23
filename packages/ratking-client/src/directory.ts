@@ -164,6 +164,23 @@ const readWithCache = Effect.fn("Directory.readEntries")(
 
 export const readDirectoryEntries = (file: string) => readWithCache(file);
 
+export const configuredDocuments = Effect.fn("Directory.configuredDocuments")(
+  function* configuredDocuments(files: readonly string[]) {
+    const fs = yield* FileSystem.FileSystem;
+
+    const groups = yield* Effect.all(
+      files.map((file) =>
+        fs.readFileString(file).pipe(
+          Effect.flatMap(Schema.decodeEffect(Schema.fromJsonString(Documents))),
+          Effect.orElseSucceed((): readonly PeerDocument[] => [])
+        )
+      )
+    );
+
+    return groups.flat();
+  }
+);
+
 export const directoryLayer = Layer.effect(
   Directory,
   Effect.gen(function* makeDirectory() {
@@ -236,14 +253,9 @@ export const directoryLayer = Layer.effect(
       Effect.orElseSucceed(() => emptyEntries)
     );
 
-    const configured = Effect.all(
-      settings.documents.map((file) =>
-        fs.readFileString(file).pipe(
-          Effect.flatMap(Schema.decodeEffect(Schema.fromJsonString(Documents))),
-          Effect.orElseSucceed((): readonly PeerDocument[] => [])
-        )
-      )
-    ).pipe(Effect.map((groups) => groups.flat()));
+    const configured = configuredDocuments(settings.documents).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs)
+    );
 
     const reservedDid = (name: string) =>
       Option.fromNullishOr(settings.reserved[name]?.did);
