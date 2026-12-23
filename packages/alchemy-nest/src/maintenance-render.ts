@@ -39,6 +39,7 @@ FILER = target(args.filer)
 if args.root != "/topics/.system/log":
     parser.error("maintenance root must be the metadata log root")
 ROOT = args.root
+STORE_UNIT = args.instance + "-seaweedfs.service"
 sys.argv = [sys.argv[0], args.action]
 `;
 

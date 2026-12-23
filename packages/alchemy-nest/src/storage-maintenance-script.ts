@@ -1,7 +1,9 @@
 export const maintenancePrelude = String.raw`import datetime
 import json
 import re
+import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -12,6 +14,9 @@ export const maintenanceImplementation = String.raw`DAYS = 2
 SLOT_FLOOR = 64
 SLOT_CRITICAL = 16
 WRITABLE_MINIMUM = 4
+FRESH_START_SECONDS = 60
+READY_WAIT_SECONDS = 30
+READY_POLL_SECONDS = 1
 
 def slot_floor(maximum):
     return min(SLOT_FLOOR, max(2, maximum // 8))
@@ -19,6 +24,12 @@ def slot_floor(maximum):
 def slot_critical(maximum):
     return min(SLOT_CRITICAL, max(1, maximum // 32))
 GROW_COUNT = 8
+
+class StoreNotReady(RuntimeError):
+    pass
+
+class StoreStarting(Exception):
+    pass
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -37,6 +48,48 @@ def request(url, method='GET'):
             raise RuntimeError('storage request failed: ' + str(result['error']))
         return result
 
+def reach(call, url):
+    try:
+        return call(url)
+    except urllib.error.URLError as error:
+        if isinstance(error.reason, ConnectionRefusedError):
+            raise StoreNotReady(str(error)) from error
+        raise
+
+def store_start():
+    try:
+        shown = subprocess.run(
+            ['/usr/bin/systemctl', '--user', 'show', '--property=ActiveState,ExecMainStartTimestampMonotonic,NRestarts', '--', STORE_UNIT],
+            capture_output=True, check=True, text=True, timeout=10).stdout
+        fields = dict(line.split('=', 1) for line in shown.splitlines() if '=' in line)
+        started, restarts = int(fields['ExecMainStartTimestampMonotonic']), int(fields['NRestarts'])
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError):
+        return None
+    age = time.monotonic() - started / 1000000
+    if fields.get('ActiveState') != 'active' or started <= 0 or age < 0:
+        return None
+    return age, restarts
+
+def when_ready(work, call=request):
+    deadline = None
+    while True:
+        try:
+            if deadline is not None:
+                diagnostic(call)
+                time.sleep(READY_POLL_SECONDS)
+            return work()
+        except StoreNotReady:
+            start = store_start() if deadline is None or time.monotonic() >= deadline else None
+            if deadline is None:
+                if start is None or start[0] >= FRESH_START_SECONDS:
+                    raise
+                deadline = time.monotonic() + READY_WAIT_SECONDS
+            elif time.monotonic() >= deadline:
+                if start is None or start[1] > 0:
+                    raise
+                raise StoreStarting(f'store just started ({start[0]:.0f}s ago) and is not ready after waiting {READY_WAIT_SECONDS}s; will try at the next tick')
+            time.sleep(READY_POLL_SECONDS)
+
 def retention(call=request, now=None):
     today = (now or datetime.datetime.now(datetime.timezone.utc)).date()
     cutoff = today - datetime.timedelta(days=DAYS)
@@ -46,7 +99,8 @@ def retention(call=request, now=None):
     for _ in range(100):
         query = urllib.parse.urlencode({'limit': 1000, 'lastFileName': cursor})
         try:
-            page = call(FILER + ROOT + '/?' + query)
+            url = FILER + ROOT + '/?' + query
+            page = call(url) if cursor else reach(call, url)
         except urllib.error.HTTPError as error:
             if error.code == 404 and not cursor:
                 return 0
@@ -113,8 +167,10 @@ def default_volume_count(call):
     return len(volumes)
 
 def diagnostic(call=request):
-    topo = call(MASTER + '/dir/status')['Topology']
+    topo = reach(call, MASTER + '/dir/status')['Topology']
     free, maximum = topo['Free'], topo['Max']
+    if type(free) is int and type(maximum) is int and free == 0 and maximum == 0:
+        raise StoreNotReady('invalid storage slot counters')
     if type(free) is not int or type(maximum) is not int or maximum <= 0 or free < 0 or free > maximum:
         raise RuntimeError('invalid storage slot counters')
     layouts = topo['Layouts']
@@ -139,7 +195,7 @@ def diagnostic(call=request):
             'observedAt': datetime.datetime.now(datetime.timezone.utc).isoformat()}
 
 def grow(call=request):
-    before = diagnostic(call)
+    before = when_ready(lambda: diagnostic(call), call)
     floor = slot_floor(before['maxVolumeSlots'])
     if before['freeVolumeSlots'] <= floor or before['defaultCollectionWritableVolumes'] >= WRITABLE_MINIMUM:
         return {'grew': 0, 'before': before, 'after': before}
@@ -165,8 +221,8 @@ def main():
             warn_slot_floor(free, maximum, floor, '; skipping growth')
         return 0
     if sys.argv[1] == 'retain':
-        print(json.dumps({'deletedLogDays': retention(), 'retentionDays': DAYS}), flush=True)
-    signal = diagnostic()
+        print(json.dumps({'deletedLogDays': when_ready(retention), 'retentionDays': DAYS}), flush=True)
+    signal = when_ready(diagnostic) if sys.argv[1] == 'retain' else diagnostic()
     print(json.dumps(signal), flush=True)
     free, maximum = signal['freeVolumeSlots'], signal['maxVolumeSlots']
     floor = slot_floor(maximum)
@@ -182,12 +238,15 @@ def main():
 if __name__ == '__main__':
     try:
         sys.exit(main())
+    except StoreStarting as notice:
+        print(str(notice), file=sys.stderr, flush=True)
+        sys.exit(0)
     except Exception as error:
         print(json.dumps({'alarm': True, 'diagnosticUnavailable': True, 'error': str(error)}), flush=True)
         sys.exit(1)
 `;
 
 export const legacyMaintenanceScript = (master: number, filer: number) =>
-  `${maintenancePrelude}ROOT = '/topics/.system/log'\nMASTER = 'http://127.0.0.1:${master}'\nFILER = 'http://127.0.0.1:${filer}'\n${maintenanceImplementation}`;
+  `${maintenancePrelude}ROOT = '/topics/.system/log'\nMASTER = 'http://127.0.0.1:${master}'\nFILER = 'http://127.0.0.1:${filer}'\nSTORE_UNIT = 'rat-king-seaweedfs.service'\n${maintenanceImplementation}`;
 
 export const storageMaintenanceScript = legacyMaintenanceScript(19_333, 18_888);
