@@ -3,6 +3,7 @@ import { Duration, Effect, Fiber, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
+import { renderUnits } from "../src/instance-units.ts";
 import { nodeUnit } from "../src/service-units.ts";
 import {
   STORAGE_READY_BOUND,
@@ -102,5 +103,53 @@ it.effect.prop(
           .flatMap((section) => section.lines)
           .filter(([name]) => name === "ExecStartPre")
       ).toEqual([["ExecStartPre", expect.stringContaining("before-node")]]);
+    })
+);
+
+it.effect.prop(
+  "the storage wait alone adds one ignorable step to celld, leaves every other unit alone, and gives way to a full restart gate",
+  [Schema.Struct({ gated: Schema.Boolean, named: Schema.Boolean })],
+  ([{ gated, named }]) =>
+    Effect.sync(() => {
+      const host = {
+        dataRoot: "/srv/example/mailbox",
+        home: "/home/example",
+        ssh: "example",
+        tailnetIPv4: "203.0.113.10",
+      };
+
+      const props = named
+        ? { dataRoot: "/srv/example/one", instance: "one", portBase: 31_440 }
+        : {};
+
+      const render = (storageWait: boolean) =>
+        renderUnits(host, props, {
+          celld: { restartGate: gated, storageWait },
+          seaweed: { restartGate: gated },
+        });
+
+      const instance = named ? "one" : "rat-king";
+      const waiting = render(true);
+
+      const added = render(false).flatMap(({ path, text }, index) => {
+        const before = text.split("\n");
+        const after = waiting[index]?.text.split("\n") ?? [];
+        const extra = after.filter((line) => !before.includes(line));
+
+        expect(after.filter((line) => !extra.includes(line))).toEqual(before);
+
+        return extra.map((line) => [path.split("/").at(-1), line]);
+      });
+
+      expect(added).toEqual(
+        gated
+          ? []
+          : [
+              [
+                `${instance}-celld.service`,
+                `ExecStartPre=-/usr/local/bin/node "/home/example/.local/share/${instance}/bin/restart-gate.mjs" 127.0.0.1 before-node${named ? ' "one" 31440 "/srv/example/one"' : ""}`,
+              ],
+            ]
+      );
     })
 );

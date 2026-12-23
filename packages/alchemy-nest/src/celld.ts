@@ -23,6 +23,7 @@ export interface CelldProps extends InstanceProps, ServiceLimits {
   readonly host: HostNode;
   readonly prepared?: readonly Output.Output<string>[];
   readonly purgeOnDelete?: boolean;
+  readonly storageWaitBundle?: string | undefined;
   readonly tuning?: Readonly<Record<string, string>>;
   readonly workerIPv4?: string;
 }
@@ -82,12 +83,22 @@ export const Node = (id: string, props: CelldProps) =>
       path: Output.interpolate`${bucket.bin}/celld`,
     });
 
+    const storageWait =
+      props.storageWaitBundle === undefined || bucket.restartGate !== undefined
+        ? undefined
+        : yield* RemoteFile("storage-wait", {
+            content: props.storageWaitBundle,
+            mode: 0o600,
+            path: Output.interpolate`${bucket.bin}/restart-gate.mjs`,
+          });
+
     const declaration = instanceNodeUnit(host, layout, {
       cpuQuota: props.cpuQuota,
       memoryHigh: props.memoryHigh,
       memoryMax: props.memoryMax,
       oomPolicy: props.oomPolicy,
       restartGate: bucket.restartGate !== undefined,
+      storageWait: storageWait !== undefined,
       workerIPv4,
     });
 
@@ -115,7 +126,9 @@ export const Node = (id: string, props: CelldProps) =>
         data.path,
         environment.path,
         bucket.resource.name,
-        bucket.restartGate?.sha256 ?? bucket.resource.name,
+        bucket.restartGate?.sha256 ??
+          storageWait?.sha256 ??
+          bucket.resource.name,
         bucket.storageMaintenance.sha256,
         ...(props.prepared ?? []),
       ],

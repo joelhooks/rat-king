@@ -36,6 +36,10 @@ export const cellsStack = Effect.fn("Cells.stack")(function* cellsStack(input: {
     )
   );
 
+  const storageWaitBundle = yield* operatorBundle(
+    yield* path.fromFileUrl(new URL("../nest/restart-gate.ts", import.meta.url))
+  );
+
   const slice = yield* ObjectStore.Slice({
     cpuQuota: "350%",
     home: host.home,
@@ -59,6 +63,7 @@ export const cellsStack = Effect.fn("Cells.stack")(function* cellsStack(input: {
     host,
     memoryMax: "3G",
     purgeOnDelete: false,
+    storageWaitBundle,
     tuning: { CELLD_LTX_LOCAL_L0_KEEP: "32" },
     workerIPv4: "127.0.0.1",
   });
