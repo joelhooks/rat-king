@@ -4,5 +4,5 @@
     "allowImportingTsExtensions": true,
     "noEmit": true
   },
-  "include": ["src/**/*.ts", "bin/**/*.ts", "test/**/*.ts"]
+  "include": ["alchemy.run.ts", "src/**/*.ts", "bin/**/*.ts", "test/**/*.ts"]
 }
