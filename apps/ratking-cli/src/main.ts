@@ -26,6 +26,7 @@ import { roleCommand } from "./roles.ts";
 import { seedNameStateCommand } from "./seed-name-state.ts";
 import { sentCommand } from "./sent-command.ts";
 import { snapshotCommand } from "./snapshot-command.ts";
+import { standingCommand } from "./standing.ts";
 import {
   operatorInThread,
   operatorRefusal,
@@ -47,6 +48,7 @@ export const command = Command.make("ratking").pipe(
     whoamiCommand,
     doctorCommand,
     healthCommand,
+    standingCommand,
     attentionCommand,
     filterCommand,
     ...operatorCommands,

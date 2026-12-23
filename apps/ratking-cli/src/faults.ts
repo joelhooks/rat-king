@@ -13,6 +13,7 @@ import type {
 } from "@rat-king/ratking-client/ratking";
 import type { SelfRetireError } from "@rat-king/ratking-client/retirement";
 import { secretRefusalFields } from "@rat-king/ratking-client/secret-guard";
+import type { StandingUnavailable } from "@rat-king/ratking-client/standing";
 import * as Match from "effect/Match";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
@@ -35,6 +36,7 @@ export type Fault =
   | NotVerified
   | QuietAsk
   | SelfRetireError
+  | StandingUnavailable
   | Usage;
 
 export interface Faulted {
@@ -305,6 +307,16 @@ const promptOf = (fault: Fault, ground: Ground): PromptInput =>
       why: failure.why,
     })),
     Match.tag("SelfRetireError", (failure) => selfRetireFault(failure, ground)),
+    Match.tag("StandingUnavailable", (failure) => ({
+      accepted:
+        "an answer from the issuer; this failure says nothing about the name and is not an unknown",
+      debug: "ratking standing --help",
+      fix: failure.permanent
+        ? "fix the reason above first; a retry alone gets the same answer"
+        : "rerun the same command later; it only reads, so a retry is safe",
+      tag: failure._tag,
+      why: failure.reason,
+    })),
     Match.tag("Usage", (failure) => ({
       accepted: failure.accepted,
       debug: "ratking --help",
@@ -344,6 +356,7 @@ export const faulted = (fault: Fault, ground: Ground): Faulted => {
 
   const code = Match.value(fault).pipe(
     Match.tag("LeaseHeld", () => 4),
+    Match.tag("StandingUnavailable", ({ permanent }) => (permanent ? 3 : 2)),
     Match.tag("SelfRetireError", (failure) =>
       Match.value(failure.code).pipe(
         Match.when("LeaseLive", () => 4),

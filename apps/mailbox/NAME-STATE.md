@@ -2,6 +2,23 @@
 
 Mailbox cells still own leases and enforced retirements. The Issuer owns only the enumerable copy. `observedAt` records when the source captured standing, not a promise that a reader can acquire a lease. A missing or conflicting projection row is `unknown`. `recordRetired` still writes only the legacy index; it does not assert cell retirement and is not a source for the projection. The Issuer drops an index entry when it accepts unretired standing for that DID captured at or after the entry's `retiredAt`, so a holder who takes the lease again leaves no stale entry.
 
+## Which names a projected directory read lists
+
+`listNames` lists the names the Issuer registered. With the `names` view on, it also lists held names: DIDs that match `ISSUER_DID_TEMPLATE`, have a `name_state` row and were never registered, such as configured desks and reserved names. The Issuer refuses to register those, so a registered-only listing leaves them out even while their readers renew. Status filters and the default hiding of retired names use the held name's standing row. When a DID has a document in both `DID_DOCUMENTS` and the Issuer's own tables, the listing serves the configured one, as signer and peer lookups do, so a rotated key takes effect with the deploy. A held name needs a valid agent name, a readable standing row and a readable public document from either source. A name in `ISSUER_RESERVED` also needs its DID in `DID_DOCUMENTS`: that list holds names without DIDs, so a configured document is the server's only proof that the DID is the reserved one. A held name that fails any of these is left out on its own, the rest of the page is served, and the Issuer logs `Directory omits a held name` with the DID, the reason and `omitted`, the number of DIDs left out since it started. Each DID is logged at most once an hour, and only when a listing passes over it. Retired ones are not logged. A DID outside the template stays out, because the server cannot derive its name; `getStanding` still answers for it by DID. `snapshot=true` reads list only registered names, so inventory tools are unchanged.
+
+`identity.getStanding` reads one DID's row. Any authenticated caller may use it. It follows the `names` view: degraded mode answers `retired` from the legacy index, otherwise `unknown`. A DID with no registration, configured document, standing row, cached document or retirement is `notFound` in every mode.
+
+## How fresh is live
+
+Every committed lease change (acquire, renew, release) and every retirement bumps the Mailbox revision and pushes it to the Issuer after commit. The outbox holds one row per Mailbox, so pushes that pile up coalesce into the newest. A failed push retries from the Mailbox alarm. The Issuer compares the stored expiry to its clock when it answers.
+
+- Publish rate: the client renews at half the remaining lease, about every 150 seconds. A held name costs about 0.4 pushes a minute, and 200 held names about 1.3 a second. Client cadence sets that rate; the server does not cap it.
+- `live` can outlast a crashed reader by the rest of its lease. The server caps a lease at 300 seconds, so that is at most five minutes. The Mailbox itself treats the name as held for the same time.
+- After a clean release, `live` lasts until the push lands. If pushes keep failing, it ends at the old expiry, again within five minutes.
+- A renewing reader reads `idle` only if its pushes fail past the last published expiry, about 150 seconds after the first missed push.
+
+Names that hold leases need no backfill: their row exists or arrives with the next renewal. `unknown` on a registered name means it has not been held since the projection shipped and was not in the seed, or it has a same-revision conflict. The seed procedure below covers the first case.
+
 ## Before enabling a view: cover its enumeration signers
 
 Use a verified offline Mailbox export and the Issuer auth snapshot or configured public documents. For each DID that signs `listNames`, `listRetired`, or snapshot, compare the cold Mailbox `didDocument` to the Issuer's binding/auth document and the Worker’s configured public DID documents. A signer found only in Mailbox needs its public document supplied before enabling its view. The first view switch also moves the other directory endpoints to Issuer-only auth, so qualify signers for any of those endpoints that callers still use before flipping the first switch. Match DIDs to names using the offline Issuer bindings or the configured DID template. The affected names depend on instance data; the repo and synthetic export do not identify them. No live directory scan or Mailbox lookup is needed.

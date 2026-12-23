@@ -4,6 +4,7 @@ import * as DocumentBackfills from "@rat-king/lexicon/admin.listDocumentBackfill
 import * as Defs from "@rat-king/lexicon/defs";
 import * as DeleteRole from "@rat-king/lexicon/identity.deleteRole";
 import * as Enroll from "@rat-king/lexicon/identity.enrollHost";
+import * as GetStanding from "@rat-king/lexicon/identity.getStanding";
 import * as ListNames from "@rat-king/lexicon/identity.listNames";
 import * as ListRetired from "@rat-king/lexicon/identity.listRetired";
 import * as ListRoles from "@rat-king/lexicon/identity.listRoles";
@@ -53,6 +54,7 @@ import type { RetirementValue } from "./store.ts";
 export const issuerMethods = [
   Register.Method,
   Enroll.Method,
+  GetStanding.Method,
   ListNames.Method,
   Retire.Method,
   RecordRetired.Method,

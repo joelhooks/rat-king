@@ -1,6 +1,6 @@
 import { Parent } from "@rat-king/lexicon/identity.listNames";
 import type { XrpcFailure } from "@rat-king/lexicon/xrpc-failure";
-import { Context, Layer, Schema } from "effect";
+import { Context, Layer, Option, Schema } from "effect";
 import type { Effect } from "effect";
 
 import { Document } from "./auth.ts";
@@ -14,6 +14,7 @@ import {
   decodeProjection,
   finishTicket,
   observeName,
+  projectionOption,
   projectionTables,
   seededProjection,
   stateColumns,
@@ -48,6 +49,15 @@ export interface IssuedName {
   readonly observation?: NameStateValue;
   readonly roleTarget: boolean;
   readonly parent?: typeof Parent.Type;
+}
+
+export interface HeldName extends Omit<
+  IssuedName,
+  "document" | "parent" | "retired"
+> {
+  readonly document?: PublicDocument;
+  readonly held: true;
+  readonly malformed?: "document" | "standing";
 }
 
 export interface RetiredName extends RetirementValue {
@@ -120,6 +130,13 @@ export interface IssuerTransaction {
     filter?: "active" | "retired" | "all",
     match?: string
   ) => readonly IssuedName[];
+  readonly heldNames: (
+    after: string,
+    limit: number,
+    didTemplate: string,
+    match?: string
+  ) => readonly HeldName[];
+  readonly identified: (did: string) => boolean;
   readonly parentName: (did: string) => string | undefined;
   readonly retire: (retired: RetiredName) => void;
   readonly unretire: (name: string, retiredAt?: number) => void;
@@ -178,6 +195,53 @@ const NameRow = Schema.Struct({
   retired: Schema.Number,
   roleTarget: Schema.Number,
 });
+
+const HeldRow = Schema.Struct({
+  did: Schema.String,
+  document: Schema.Unknown,
+  name: Schema.String,
+  roleTarget: Schema.Number,
+});
+
+const heldDocument = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Document)
+);
+
+const heldName = (
+  { document, roleTarget, ...decoded }: typeof HeldRow.Type,
+  standing: ReturnType<typeof projectionOption>
+): HeldName => {
+  const entry = {
+    ...decoded,
+    held: true as const,
+    roleTarget: roleTarget === 1,
+  };
+
+  if (Option.isNone(standing)) {
+    return { ...entry, malformed: "standing" };
+  }
+
+  const observation = seededProjection(standing.value);
+
+  if (observation !== undefined) {
+    Object.assign(entry, { observation });
+  }
+
+  if (document === null) {
+    return entry;
+  }
+
+  return Option.match(heldDocument(document), {
+    onNone: (): HeldName => ({ ...entry, malformed: "document" }),
+    onSome: (value): HeldName => ({ ...entry, document: value }),
+  });
+};
+
+const matches = (column: string) =>
+  `(? = '' OR CASE WHEN substr(?, -1) = '/' THEN substr(lower(${column}), 1, length(?)) = lower(?) ELSE instr(lower(${column}), lower(?)) > 0 END)`;
+
+const observationJson =
+  "CASE WHEN seeded=1 THEN json_object('did',name_state.did,'version',version,'leaseExpiresAt',lease_expires_at,'leaseGeneration',lease_generation,'observedAt',observed_at,'retirement',json(retirement_json)) END AS observation";
 
 const ParentRow = Schema.Struct({ parent: Schema.fromJsonString(Parent) });
 
@@ -453,12 +517,57 @@ export const issuerStore = (sql: Sql) => {
     enrolled: (host) =>
       [...sql.exec("SELECT did FROM hosts WHERE did=?", host)].length > 0,
     finishTicket: (ticket) => finishTicket(sql, ticket),
+    heldNames: (after, limit, didTemplate, match = "") => {
+      const [prefix = "", suffix = ""] = didTemplate.split("{agent}");
+      const affix = prefix.length + suffix.length;
+
+      return Array.from(
+        sql.exec(
+          `SELECT held.name,held.did,document,EXISTS(SELECT 1 FROM roles WHERE roles.target=held.name) AS roleTarget,${stateColumns}
+          FROM (SELECT did,replace(substr(did,?,length(did)-?),'.','/') AS name FROM name_state
+            WHERE length(did)>? AND substr(did,1,?)=? AND substr(did,length(did)-?+1)=?) AS held
+          JOIN name_state ON name_state.did=held.did LEFT JOIN issuer_documents ON issuer_documents.did=held.did
+          WHERE held.name > ? AND NOT EXISTS(SELECT 1 FROM names WHERE names.did=held.did OR names.name=held.name)
+          AND ${matches("held.name")} ORDER BY held.name ASC LIMIT ?`,
+          prefix.length + 1,
+          affix,
+          affix,
+          prefix.length,
+          prefix,
+          suffix.length,
+          suffix,
+          after,
+          match,
+          match,
+          match,
+          match,
+          match,
+          limit
+        ),
+        (row) =>
+          heldName(
+            Schema.decodeUnknownSync(HeldRow)(row),
+            projectionOption(row)
+          )
+      );
+    },
+    identified: (did) =>
+      [
+        ...sql.exec(
+          `SELECT 1 FROM names WHERE did=? UNION ALL SELECT 1 FROM name_state WHERE did=?
+          UNION ALL SELECT 1 FROM issuer_documents WHERE did=? UNION ALL SELECT 1 FROM retired WHERE did=? LIMIT 1`,
+          did,
+          did,
+          did,
+          did
+        ),
+      ].length > 0,
     issuedDid: (did) =>
       [...sql.exec("SELECT 1 FROM names WHERE did=?", did)].length > 0,
     names: (after, limit, filter = "active", match = "") =>
       Array.from(
         sql.exec(
-          "SELECT names.name,names.did,document,parent,EXISTS(SELECT 1 FROM retired WHERE retired.name=names.name) AS retired,EXISTS(SELECT 1 FROM roles WHERE roles.target=names.name) AS roleTarget,CASE WHEN seeded=1 THEN json_object('did',names.did,'version',version,'leaseExpiresAt',lease_expires_at,'leaseGeneration',lease_generation,'observedAt',observed_at,'retirement',json(retirement_json)) END AS observation FROM names LEFT JOIN name_parents ON names.name=name_parents.name LEFT JOIN name_state ON names.did=name_state.did WHERE names.name > ? AND (? = 'all' OR (? = 'retired') = EXISTS(SELECT 1 FROM retired WHERE retired.name=names.name)) AND (? = '' OR CASE WHEN substr(?, -1) = '/' THEN substr(lower(names.name), 1, length(?)) = lower(?) ELSE instr(lower(names.name), lower(?)) > 0 END) ORDER BY names.name ASC LIMIT ?",
+          `SELECT names.name,names.did,document,parent,EXISTS(SELECT 1 FROM retired WHERE retired.name=names.name) AS retired,EXISTS(SELECT 1 FROM roles WHERE roles.target=names.name) AS roleTarget,${observationJson} FROM names LEFT JOIN name_parents ON names.name=name_parents.name LEFT JOIN name_state ON names.did=name_state.did WHERE names.name > ? AND (? = 'all' OR (? = 'retired') = EXISTS(SELECT 1 FROM retired WHERE retired.name=names.name)) AND ${matches("names.name")} ORDER BY names.name ASC LIMIT ?`,
           after,
           filter,
           filter,

@@ -1,11 +1,13 @@
 /* oxlint-disable typescript/promise-function-async -- Effect adapters require lazy Promise thunks. */
+import * as GetStanding from "@rat-king/lexicon/identity.getStanding";
 import * as ListNames from "@rat-king/lexicon/identity.listNames";
 import * as ListRetired from "@rat-king/lexicon/identity.listRetired";
 import type { Request as XrpcRequest } from "@rat-king/lexicon/transport";
-import { Effect, Layer, Schema } from "effect";
+import { Effect, Layer, Option, Schema } from "effect";
 
 import { Caller } from "./caller.ts";
 import { failure } from "./failure.ts";
+import { NAMES_RECEIVERS_TREAT_AS_OPERATOR } from "./issuer-policy.ts";
 import type { PublicDocument } from "./issuer-policy.ts";
 import type { IssuerStore } from "./issuer-store.ts";
 import {
@@ -60,6 +62,15 @@ const enumerationRequest = Effect.fn("Issuer.enumerationRequest")(
       );
     }
 
+    if (request.nsid === GetStanding.Method.nsid) {
+      return yield* respond(
+        GetStanding.Output,
+        Schema.decodeUnknownEffect(GetStanding.Params)(
+          request.params ?? {}
+        ).pipe(Effect.flatMap(handlers.getStanding))
+      );
+    }
+
     return yield* respond(
       ListRetired.Output,
       Schema.decodeUnknownEffect(ListRetired.Params)(request.params ?? {}).pipe(
@@ -75,6 +86,8 @@ export const routeIssuer = (input: {
   readonly mailboxes: IssuerMailboxes;
   readonly store: Layer.Layer<IssuerStore>;
   readonly policy: IssuerPolicy;
+  readonly documents?: readonly PublicDocument[];
+  readonly omissions?: Map<string, number>;
   readonly views?: ProjectionViews;
   readonly bootstrap?: boolean;
 }) => {
@@ -84,16 +97,35 @@ export const routeIssuer = (input: {
     mailboxes,
     store,
     policy,
+    documents = [],
+    omissions = new Map<string, number>(),
     views = projectionViews(),
     bootstrap = false,
   } = input;
 
   if (
     (!bootstrap && request.nsid === ListNames.Method.nsid) ||
-    request.nsid === ListRetired.Method.nsid
+    request.nsid === ListRetired.Method.nsid ||
+    request.nsid === GetStanding.Method.nsid
   ) {
+    const sources = {
+      documents: new Map(documents.map((entry) => [entry.id, entry])),
+      omissions,
+      reserved: new Set([
+        ...NAMES_RECEIVERS_TREAT_AS_OPERATOR,
+        ...policy.config.pipe(
+          Option.map(({ reserved }) => reserved),
+          Option.getOrElse((): readonly string[] => [])
+        ),
+      ]),
+    };
+
+    if (Option.isSome(policy.config)) {
+      Object.assign(sources, { didTemplate: policy.config.value.didTemplate });
+    }
+
     return enumerationRequest(request).pipe(
-      Effect.provide(enumeration(views).pipe(Layer.provide(store)))
+      Effect.provide(enumeration(views, sources).pipe(Layer.provide(store)))
     );
   }
 

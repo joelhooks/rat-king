@@ -58,6 +58,8 @@ export const directoryBootstrap = (sql: Sql, mode: DirectoryMode) => {
 
 export const decodeProjection = Schema.decodeUnknownSync(StateRow);
 
+export const projectionOption = Schema.decodeUnknownOption(StateRow);
+
 export const seededProjection = ({ seeded, ...state }: typeof StateRow.Type) =>
   seeded === 1 ? state : undefined;
 

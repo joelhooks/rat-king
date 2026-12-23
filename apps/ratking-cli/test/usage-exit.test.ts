@@ -26,6 +26,7 @@ const clientCommands = [
   ["whoami", false],
   ["doctor", false],
   ["health", true],
+  ["standing", true],
   ["attention", true],
   ["attention show", false],
   ["attention set", false],

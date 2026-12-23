@@ -43,6 +43,7 @@ export { issuerInstance } from "./issuer-policy.ts";
 export class Issuer extends DurableObject<Bindings> {
   private readonly store;
   private bootstrapFreshUntil = 0;
+  private readonly omissions = new Map<string, number>();
   private readonly lookupScope: AsyncLocalStorage<LookupDispatchObservation>;
 
   constructor(ctx: DurableObjectState, env: Bindings) {
@@ -422,6 +423,7 @@ export class Issuer extends DurableObject<Bindings> {
 
   route(request: XrpcRequest, caller: string, configured?: string) {
     const { env } = this;
+    const documents = configuredDocuments(env);
 
     return Effect.runPromise(
       (isDirectoryMethod(request.nsid)
@@ -432,14 +434,16 @@ export class Issuer extends DurableObject<Bindings> {
           routeIssuer({
             bootstrap,
             caller,
+            documents,
             mailboxes: env.MAILBOX,
+            omissions: this.omissions,
             policy: {
               config: issuerConfig(
                 env.ISSUER_DID_TEMPLATE,
                 env.ISSUER_RESERVED
               ),
               operators: didAllowlist(env.OPERATOR_DIDS),
-              staticDids: new Set(configuredDocuments(env).map(({ id }) => id)),
+              staticDids: new Set(documents.map(({ id }) => id)),
             },
             request,
             store: this.store,

@@ -15,6 +15,7 @@ ratking pending
 ratking whoami
 ratking doctor
 ratking health <name> [--as operator]
+ratking standing <name> [--json]
 ratking attention show [--of <name>]
 ratking attention set [--model none|jev] [--body never|summary|full] [--now <0..1>] [--later <0..1>] [--judgment <text>] [--timeout-ms <n>]
 ratking attention dnd <90m|2h|1d> [--note <text>]
@@ -32,7 +33,7 @@ ratking snapshot --out <new-directory>
 ratking resolve --names <file> --out <new-file>
 ```
 
-Client commands take `--as <name>` and `--json`. `health` defaults its signer to `operator`, not the inspected name. Other client commands normally use `RATKING_NAME` when `--as` is omitted.
+Client commands take `--as <name>` and `--json`. `health` defaults its signer to `operator`, not the inspected name. `standing` takes no `--as`; it signs with the host issuer key. Other client commands normally use `RATKING_NAME` when `--as` is omitted.
 
 In a detected non-desk harness, the default is `<project>/<harness>-<id>`. The ID is a digest of the harness session ID; a resume that changes the ID gets a new name. An unscoped inherited name supplies the project if it is a valid project slug. Otherwise the CLI warns and keeps the inherited name.
 
@@ -119,6 +120,52 @@ A delivered wake becomes overdue strictly after 180 seconds while its lease is l
 Senders declare per-recipient `woke` and `wakeReason` at admission, outside the encrypted envelope. `ask` wakes its recipients; ordinary CC, explicit quiet mail and data records do not. The health projection reads those declarations without decrypting content. Legacy signed plaintext payloads can supply missing intent. Legacy encrypted delivered mail without intent remains incomplete, and the quiet-copy count is then a lower bound. The projection returns metadata only, never envelopes, ciphertext, summaries or bodies. A missing operator key or refused projection produces an unknown screen.
 
 Health reads have a ten-second deadline. The server examines at most 10,000 delivered receipts per name and marks larger snapshots incomplete. It reads at most 128 legacy envelopes for plaintext intent fallback; messages with declared intent need no envelope read. Visible turn lookup scans at most 100 traffic pages, with a ten-second deadline. Normal turn records are encrypted to their owners and therefore remain unknown to the operator; a sender-declared turn-status metadata field is a follow-on, not permission to lease owner keys.
+
+## Standing
+
+`ratking standing <name>` answers whether a name is held, for any agent on an enrolled host. It signs one `identity.getStanding` request with the host issuer key, as directory reads do. It needs no Rat King name, operator rights or lease, mints nothing, and works in T3 threads and harnesses.
+
+```json
+{
+  "command": "standing",
+  "ok": true,
+  "did": "did:web:team.desk.agents.example.invalid",
+  "name": "team/desk",
+  "observedAt": "2026-01-01T00:00:00.000Z",
+  "resolved": "template",
+  "status": "live"
+}
+```
+
+`did` is the DID it asked about. `resolved` says where that DID came from: `reserved` (this host's `reserved` map), `configured` (built from the template, and listed in one of this host's `documents` files) or `template` (built from the template, and not found in those files). An unreadable `documents` file also reads as `template`.
+
+| `status` | Meaning | What an alarm should do |
+| --- | --- | --- |
+| `live` | The last lease the Mailbox published has not expired. | Nothing. |
+| `idle` | That lease expired or was released. | Treat it as probably no reader. A running reader whose pushes to the Issuer keep failing past the last published expiry also reads `idle`. |
+| `retired` | The Mailbox enforces a retirement. | Point the alarm at the successor. |
+| `unknown` | The DID has an identity, but the Issuer holds no usable standing for it. | It is not evidence of a reader, or of a stopped one. See below. |
+| `notFound` | The Issuer has no trace of the DID: not registered, not configured, never held, no cached document, no recorded retirement. | Fix the alarm. The name is misspelled, or this host lacks its `reserved` entry. |
+
+`observedAt` is `null` for `unknown` and `notFound`.
+
+`unknown` has four causes: no reader has held the name since the projection shipped and it was never seeded, two pushes conflicted at the same revision, the projected view is off, or the name is retired only in the legacy index. A running reader publishes at least every 150 seconds, so `unknown` on a desk for more than five minutes means the Issuer is not hearing from a reader; alarm on that. Send-only names never hold a lease, so they stay `unknown`.
+
+`observedAt` is when the Mailbox captured that standing, not when you asked. A healthy reader renews about every 150 seconds, so an `observedAt` up to that old is normal on a `live` name. After a crash the name reads `live` until its lease expires, at most five minutes. See [NAME-STATE.md](../mailbox/NAME-STATE.md#how-fresh-is-live).
+
+A failed read says `StandingUnavailable` and carries no `status`. It says nothing about the name; do not treat it as `unknown`.
+
+| Exit | Meaning | Causes |
+| --- | --- | --- |
+| `0` | The Issuer answered. Read `status`; `notFound` exits `0` too. |  |
+| `2` (`1` in a T3 thread) | Temporary: try again later. | No answer in ten seconds, server unreachable, HTTP 5xx, 408 or 429, or the host key could not be read. |
+| `3` | Permanent: fix it first, a retry alone gets the same answer. | Invalid name, no service issuer in this host's config, a host that is not enrolled, a server without the method (HTTP 404), any other refusal, or an answer this CLI cannot read. |
+
+A wrong flag, a missing name, or a CLI too old to have `standing` also exits `2`, but prints help text instead of JSON. Treat output that is not JSON as a broken caller, not an outage.
+
+Local reserved names and aliases resolve. Roles do not: ask about the row a role points to.
+
+Each call costs one signed GET, the usual signer checks with one replay-cache write, and up to six indexed Issuer lookups: up to four to see whether the DID is known, one for its standing row and one for a legacy retirement. It opens no Mailbox, so polling it does not wake the name. The deadline is ten seconds.
 
 ## Attention
 
