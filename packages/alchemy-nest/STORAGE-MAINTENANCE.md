@@ -41,12 +41,25 @@ The default (unnamed) collection holds the filer metadata log, which fills 64 MB
 
 - It reads the `diagnose` signal. If `defaultCollectionWritableVolumes < 4` and free slots exceed the floor, it POSTs `MASTER/vol/grow?count=N&replication=000` (no collection, so the default). `N` is at most 8 and leaves the floor intact. It prints one receipt, `{"grew": N, "before": {...}, "after": {...}}`.
 - At or below the floor (`min(64, max(2, maxVolumeSlots // 8))`), it skips growth, prints the `{"grew": 0, ...}` receipt, and warns with the free slots, maximum, floor and shortfall. It exits 0.
-- A response other than exactly `{"count": N}` with N >= 1, a request error, a redirect or a malformed signal exits 1. `diagnose` and `retain` never POST.
+- A response other than exactly `{"count": N}` with N >= 1, a request error, a redirect or a malformed signal exits 1, except during a fresh store start (below). `diagnose` and `retain` never POST.
+
+## Fresh store start
+
+Both timers are `Persistent=true`, so a missed tick runs within seconds of a restart, before the store can answer. On a restart with existing data, the pinned master holds a leader election (10 to 20 seconds) and the volume server registers on its next heartbeat (up to 5 more). Until then `/dir/status` reports `Free: 0, Max: 0` and the filer refuses connections. Local restarts of the pinned binary took 12 to 22 seconds to register.
+
+`grow` and `retain` treat that as "not ready yet" only when both hold:
+
+- **The signal is what a starting store gives:** exactly `Free: 0, Max: 0`, or a refused connection on the master status or the first log listing. Any other malformed counters fail at once, at any age.
+- **The store unit started less than 60 seconds ago.** The proof is systemd's `ExecMainStartTimestampMonotonic` for an active `<instance>-seaweedfs.service`. If that cannot be read, the run fails at once.
+
+The run then polls every second for up to 30 seconds. Once the store answers, it reads the counters again after one more second, because a volume server that is still registering can show too few volumes. If the store is still not ready, the run prints `store just started (Ns ago) and is not ready after waiting 30s; will try at the next tick` to stderr and exits 0, with nothing grown. `retain` may already have deleted old log days if the filer answered before the counters did.
+
+If systemd had to restart the store itself (`NRestarts` above 0), a store that is still not ready exits 1, so a crash loop cannot pass as a fresh start. `diagnose` never waits and still exits 1 during a fresh start: celld's stop hook and the hawk use it.
 
 Ship safety: the script is a `RemoteFile` whose digest feeds only the retention and grow units' `restartOn`. Celld lists it in `prepared`, which orders creation but is stripped before diffing and never restarts it. Celld's `restartOn` is its environment and binary digests; the seaweed unit's is its identity and binary digests. The celld and seaweed unit bytes are unchanged (`render-units.test.ts`), so shipping adds the grow service and timer and rewrites the script file only. Existing oneshot retention is already `started: false`.
 
 ## Qualification and rollback
 
-The property test runs the real Python functions against fake HTTP responses. It covers generated retention ages, pagination, path confinement, boundary-day preservation, malformed-listing refusal, read-only diagnostics, the alarm edges (free 15, 16, 64, 65), the grow edges (writable 3 and 4, free 64 and 65), grow errors and non-`count` responses, and that `diagnose` never POSTs. It also validates the unit declarations and celld's exit diagnostic hook.
+The property test runs the real Python functions against fake HTTP responses. It covers generated retention ages, pagination, path confinement, boundary-day preservation, malformed-listing refusal, read-only diagnostics, the alarm edges (free 15, 16, 64, 65), the grow edges (writable 3 and 4, free 64 and 65), grow errors and non-`count` responses, and that `diagnose` never POSTs. `storage-fresh-start.test.ts` runs the default and named scripts on a fake clock with fake systemd answers. It covers a fresh start that becomes ready, one that never does, a crash-restarted store, missing counters long after start, unprovable start times and other malformed counters. It also validates the unit declarations and celld's exit diagnostic hook.
 
 No live rehearsal is authorized. Untested here: live filer deletion and vacuum reclamation, timer execution, systemd stop-hook journaling and hawk consumption. The desk should inspect timer/journal state, run `diagnose`, verify the exact listener gate remains 10, and observe log retention plus capacity recovery after its authorized deploy. Rollback restores the previous declarations and removes the added timer/service/script through Alchemy. Deleted historical log segments cannot be restored by code rollback; mailbox objects are outside the deletion scope.
