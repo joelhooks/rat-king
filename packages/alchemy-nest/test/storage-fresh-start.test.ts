@@ -1,6 +1,8 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { Arbitrary, Effect, Schema } from "effect";
+import { Arbitrary, Effect, FileSystem, Schema } from "effect";
+import { asyncModelRun } from "fast-check";
+import type { AsyncCommand } from "fast-check";
 import { expect } from "vitest";
 
 import { renderMaintenanceScript } from "../src/index.ts";
@@ -8,21 +10,23 @@ import { instanceLayout } from "../src/instance.ts";
 import { localExec } from "../src/local-exec.ts";
 
 const fixture = String.raw`
-import contextlib, io, json, subprocess, sys, time, urllib.error, urllib.request
+import contextlib, io, json, os, subprocess, sys, time, urllib.error, urllib.request
 script, case = sys.argv[1], json.loads(sys.argv[2])
-boot = 0.0 if case['evidence'] == 'unset' else 5000.0
+os.environ['HOME'] = case['home']
+boot = 0.0 if case['evidence'] == 'unset' else case['boot']
 clock = {'now': boot + case['tickAge'], 'slept': 0.0}
 requests, mutations, asked = [], [], []
 def sleep(seconds):
     clock['now'] += seconds
     clock['slept'] += seconds
+    if clock['slept'] > case['killedAfter']: raise SystemExit(-15)
 time.sleep = sleep
 time.monotonic = lambda: clock['now']
 def systemctl(argv, **kwargs):
     asked.append(argv)
     if case['evidence'] == 'broken': raise subprocess.CalledProcessError(1, argv)
-    state = 'inactive' if case['evidence'] == 'inactive' else 'active'
-    started = 0 if case['evidence'] == 'unset' else int(boot * 1000000)
+    state = case['evidence'] if case['evidence'] in ('inactive', 'activating') else 'active'
+    started = {'unset': 0, 'future': int((clock['now'] + 1) * 1000000)}.get(case['evidence'], int(boot * 1000000))
     text = f"ActiveState={state}\nExecMainStartTimestampMonotonic={started}\nNRestarts={case['restarts']}\n"
     return subprocess.CompletedProcess(argv, 0, text, '')
 subprocess.run = systemctl
@@ -41,9 +45,9 @@ class Store:
         requests.append(url)
         if method != 'GET': mutations.append([method, age])
         if '/topics/.system/log/' in url:
-            if age < case['filerAge']: raise urllib.error.URLError(ConnectionRefusedError(111, 'Connection refused'))
+            if age < case['filerAge'] or case['laterPage'] and 'lastFileName=2020' in url: raise urllib.error.URLError(ConnectionRefusedError(111, 'Connection refused'))
             if method == 'DELETE': return Reply({})
-            return Reply({'Path': '/topics/.system/log', 'Entries': [{'FullPath': '/topics/.system/log/2020-01-01', 'Mode': 1 << 31}], 'ShouldDisplayLoadMore': False})
+            return Reply({'Path': '/topics/.system/log', 'Entries': [{'FullPath': '/topics/.system/log/2020-01-01', 'Mode': 1 << 31}], 'ShouldDisplayLoadMore': case['laterPage'], 'LastFileName': '2020-01-01'})
         if age < case['masterAge']: raise urllib.error.URLError(ConnectionRefusedError(111, 'Connection refused'))
         if '/vol/grow?' in url:
             count = int(url.split('count=')[1].split('&')[0])
@@ -96,9 +100,13 @@ const unregistered = { Free: 0, Max: 0 };
 
 const run = (input: {
   readonly action: string;
+  readonly boot?: number;
   readonly early?: unknown;
   readonly evidence?: string;
   readonly filerAge?: number;
+  readonly home?: string;
+  readonly killedAfter?: number;
+  readonly laterPage?: boolean;
   readonly masterAge?: number;
   readonly named: boolean;
   readonly readyAge: number;
@@ -107,6 +115,8 @@ const run = (input: {
 }) =>
   Effect.gen(function* maintenance() {
     const shell = yield* localExec;
+    const fs = yield* FileSystem.FileSystem;
+    const home = input.home ?? (yield* fs.makeTempDirectoryScoped());
     const layout = instanceLayout(host, input.named ? mischief : {});
 
     const script = input.named
@@ -119,9 +129,12 @@ const run = (input: {
       fixture,
       script.text,
       JSON.stringify({
+        boot: 5000,
         early: unregistered,
         evidence: "ok",
         filerAge: 0,
+        killedAfter: 9999,
+        laterPage: false,
         masterAge: 0,
         restarts: 0,
         ...input,
@@ -137,6 +150,7 @@ const run = (input: {
               "/topics/.system/log",
             ]
           : [],
+        home,
       }),
     ]);
 
@@ -151,7 +165,7 @@ const run = (input: {
     }
 
     return outcome;
-  });
+  }).pipe(Effect.scoped);
 
 const between = (minimum: number, maximum: number) =>
   Arbitrary.schema(Schema.Int.check(Schema.isBetween({ maximum, minimum })));
@@ -249,24 +263,29 @@ it.effect.prop(
   "missing counters fail at once when the store started long ago or its start time cannot be proven",
   {
     action,
-    evidence: Arbitrary.schema(
-      Schema.Literals(["ok", "broken", "inactive", "unset"])
-    ),
+    fresh: between(0, 59),
     named,
+    old: between(61, 100_000),
     refused: Arbitrary.schema(Schema.Boolean),
-    tickAge: between(0, 100_000),
   },
-  ({ refused, tickAge, ...input }) =>
+  ({ fresh, old, refused, ...input }) =>
     Effect.gen(function* longRunning() {
-      const ages = input.evidence === "ok" ? [60, tickAge + 60] : [tickAge];
-
-      for (const age of ages) {
+      for (const { evidence, tickAge } of [
+        { evidence: "ok", tickAge: 60 },
+        { evidence: "ok", tickAge: old },
+        { evidence: "broken", tickAge: fresh },
+        { evidence: "inactive", tickAge: fresh },
+        { evidence: "activating", tickAge: fresh },
+        { evidence: "future", tickAge: fresh },
+        { evidence: "unset", tickAge: fresh },
+      ]) {
         const outcome = yield* run({
           ...input,
+          evidence,
           filerAge: refused ? 999_999 : 0,
           masterAge: refused ? 999_999 : 0,
           readyAge: 999_999,
-          tickAge: age,
+          tickAge,
         });
 
         expectAlarm(
@@ -276,7 +295,7 @@ it.effect.prop(
         expect(outcome.slept).toBe(0);
       }
     }).pipe(Effect.provide(NodeServices.layer)),
-  { arbitrary: { runs: 24 } }
+  { arbitrary: { runs: 6 } }
 );
 
 it.effect.prop(
@@ -314,4 +333,177 @@ it.effect.prop(
       }
     }).pipe(Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 4 } }
+);
+
+it.effect.prop(
+  "retain fails when the master is ready but the filer still refuses after the wait, while grow carries on",
+  { named, tickAge: between(0, 59) },
+  (input) =>
+    Effect.gen(function* filerOnly() {
+      const never = { ...input, filerAge: 9999, readyAge: 0 };
+      const retained = yield* run({ ...never, action: "retain" });
+
+      expectAlarm(retained, "refused");
+      expect(retained.mutations).toEqual([]);
+      expect(retained.slept).toBeGreaterThanOrEqual(30);
+      expect(retained.slept).toBeLessThanOrEqual(32);
+
+      const grown = yield* run({ ...never, action: "grow" });
+
+      expect(grown.code).toBe(0);
+      expect(grown.slept).toBe(0);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 6 } }
+);
+
+it.effect.prop(
+  "a later log page that refuses the connection fails at once on a fresh store and deletes nothing",
+  { named, tickAge: between(0, 59) },
+  (input) =>
+    Effect.gen(function* laterPage() {
+      const outcome = yield* run({
+        ...input,
+        action: "retain",
+        laterPage: true,
+        readyAge: 0,
+      });
+
+      expectAlarm(outcome, "refused");
+      expect(outcome.mutations).toEqual([]);
+      expect(outcome.slept).toBe(0);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 6 } }
+);
+
+it.effect.prop(
+  "a record that cannot be written fails at once, and a damaged one counts as an earlier unready start",
+  {
+    action,
+    damaged: Arbitrary.schema(Schema.Literals(["", "{", "{}", "7"])),
+    named,
+  },
+  ({ damaged, ...input }) =>
+    Effect.gen(function* badRecord() {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const layout = instanceLayout(host, input.named ? mischief : {});
+      const state = `${home}/.local/state/storage-maintenance`;
+      const never = { ...input, home, readyAge: 9999, tickAge: 2 };
+
+      yield* fs.writeFileString(`${home}/.local`, "");
+
+      const unwritable = yield* run(never);
+
+      expectAlarm(unwritable, ".local");
+      expect(unwritable.slept).toBe(0);
+
+      yield* fs.remove(`${home}/.local`);
+      yield* fs.makeDirectory(state, { recursive: true });
+      yield* fs.writeFileString(
+        `${state}/${layout.storeUnit}.${input.action}.json`,
+        damaged
+      );
+
+      expectAlarm(yield* run(never), "last 2 starts");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 8 } }
+);
+
+const Tick = Schema.Struct({
+  action: Schema.Literals(["grow", "retain"]),
+  fate: Schema.Literals(["never", "never", "killed", "late", "ready"]),
+  restarted: Schema.Boolean,
+});
+
+interface Model {
+  boot: number;
+  readonly unready: { grow: number[]; retain: number[] };
+}
+
+interface Real {
+  readonly home: string;
+  readonly named: boolean;
+}
+
+const tickCommand = (tick: typeof Tick.Type): AsyncCommand<Model, Real> => ({
+  check: () => true,
+  run: Effect.fn("Test.storageRestarts.tick")(
+    function* runTick(model: Model, real: Real) {
+      model.boot += tick.restarted ? 100 : 0;
+
+      const outcome = yield* run({
+        ...real,
+        action: tick.action,
+        boot: model.boot,
+        filerAge: { killed: 9999, late: 12, never: 9999, ready: 0 }[tick.fate],
+        killedAfter: tick.fate === "killed" ? 5 : 9999,
+        readyAge: { killed: 9999, late: 12, never: 9999, ready: 0 }[tick.fate],
+        tickAge: 2,
+      });
+
+      if (tick.fate === "ready") {
+        model.unready[tick.action] = [];
+        expect(outcome.code).toBe(0);
+        expect(outcome.slept).toBe(0);
+
+        return;
+      }
+
+      const starts = [
+        ...model.unready[tick.action].filter((start) => start !== model.boot),
+        model.boot,
+      ];
+
+      model.unready[tick.action] = starts;
+
+      if (starts.length >= 3) {
+        expectAlarm(outcome, "last 3 starts");
+        expect(outcome.slept).toBe(0);
+      } else if (tick.fate === "killed") {
+        expect(outcome.code).toBe(-15);
+      } else if (tick.fate === "late") {
+        model.unready[tick.action] = [];
+        expect(outcome.code).toBe(0);
+        expect(outcome.slept).toBeGreaterThan(0);
+      } else if (starts.length === 2) {
+        expectAlarm(outcome, "last 2 starts");
+        expect(outcome.slept).toBeGreaterThanOrEqual(30);
+      } else {
+        expect(outcome.code).toBe(0);
+        expect(outcome.err).toContain("will try at the next tick");
+      }
+    },
+    Effect.provide(NodeServices.layer),
+    // oxlint-disable-next-line effect-tests/no-manual-effect-runtime-in-tests, typescript/promise-function-async -- fast-check owns the async command boundary.
+    (effect) => Effect.runPromise(effect)
+  ),
+  toString: () =>
+    `Tick(${tick.action}, ${tick.fate}, restarted=${tick.restarted})`,
+});
+
+it.effect.prop(
+  "clean restarts that never get ready alarm from the second start on, separately for each job, until a tick meets a ready store",
+  {
+    named,
+    ticks: Arbitrary.schema(
+      Schema.Array(Tick).check(Schema.isMinLength(4), Schema.isMaxLength(12))
+    ),
+  },
+  ({ named: isNamed, ticks }) =>
+    Effect.gen(function* restartLoop() {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+
+      yield* Effect.promise(
+        asyncModelRun.bind(
+          undefined,
+          () => ({
+            model: { boot: 5000, unready: { grow: [], retain: [] } },
+            real: { home, named: isNamed },
+          }),
+          ticks.map(tickCommand)
+        )
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 12 } }
 );

@@ -8,7 +8,8 @@ import { localExec } from "../src/local-exec.ts";
 import { storageMaintenanceScript } from "../src/storage-maintenance-script.ts";
 
 const fixture = String.raw`
-import contextlib, io, json, sys, urllib.error, urllib.parse, urllib.request
+import contextlib, io, json, os, sys, urllib.error, urllib.parse, urllib.request
+os.environ['HOME'] = '/nonexistent'
 scenario = sys.argv[1]
 script = sys.argv[2]
 free = int(sys.argv[3])
