@@ -6,7 +6,7 @@ import {
   Reasons,
   Verdicts,
 } from "@rat-king/ratking-client/attend";
-import { fyiHint } from "@rat-king/ratking-client/cc-lint";
+import { fyiHint, quietHint } from "@rat-king/ratking-client/cc-lint";
 import {
   recipientLevels,
   recipientLines,
@@ -164,6 +164,32 @@ it.prop(
   ([summary, request]) => {
     const body = request ? "Please verify the receipt." : "No action needed.";
     expect(fyiHint({ body, summary, to: "peer" }) !== undefined).toBe(!request);
+  }
+);
+
+const hint = (summary: string, body: string) =>
+  quietHint({ body, summary, to: "peer" });
+
+it.prop(
+  "A quiet message that asks for something warns its sender; a status, a link or a stated no-action note does not",
+  [
+    Schema.Literals([
+      "Can you check the show?",
+      "Not carded yet. Check the show, then resend.",
+      "Please vet the show.",
+    ]),
+    Schema.Literals([
+      "Update: the report landed.",
+      "Deploy finished",
+      "Report: https://example.invalid/report?page=1",
+      "FYI: check passed",
+    ]),
+  ],
+  ([request, status]) => {
+    expect(hint(status, request)).toContain("peer");
+    expect(hint(request, status)).toContain("peer");
+    expect(hint(status, status)).toBeUndefined();
+    expect(hint(request, "No reply needed.")).toBeUndefined();
   }
 );
 

@@ -231,6 +231,8 @@ Pi keeps the first tool registered under a name and silently drops later ones. W
 
 `to` is for whoever must act and wakes them; `cc` is for whoever should know and gets a quiet copy that does not wake (an ask's copies still wake). The receipt lists each recipient's wake level, and each inbound header names its reason: `woken: to|ask|reply`, `quiet: cc`, `held: cc digest` or `held: digest`.
 
+Only the sender's own `quiet: true` makes a message quiet. A reply never takes it from the message it answers, so a plain reply to a quiet note wakes. When a quiet `send` or `reply` reads like it asks for something, the receipt says so, because its reader won't wake to do it.
+
 A `send`, `ask` or `reply` whose message or summary addresses a cc'd name (`@name` or `@row`, or a line starting `ask for`, `question for` or `asked of you:` with that name) is refused before sealing as `AskAimedAtCc`, with the corrected call; pass `ccOnPurpose: true` when the quiet copy is meant. `ratking/send` events skip this check.
 
 A `send`, `ask`, `reply` or `record` carrying a credential in its message, summary, attachments or record is refused before sealing as `SecretInMessage`, encrypted or not. The refusal names the field and kind, never the value, and points to a secret reference (its secret-store name, `sc fetch`). `allowSecret: true` with `encrypt: true` is the deliberate sealed hand-off; it is logged without the value. See the client's secret guard.

@@ -151,6 +151,24 @@ export const fyiHint = (input: {
     : undefined;
 };
 
+const NO_ACTION =
+  /\bno (?:action|answer|reply|response) (?:is )?(?:needed|required|expected)\b/iu;
+
+export const quietHint = (input: {
+  readonly body: string;
+  readonly summary?: string | undefined;
+  readonly to: string;
+}) => {
+  const texts = [input.summary ?? "", input.body].map((text) =>
+    text.replaceAll(/https?:\/\/\S+/gu, "")
+  );
+
+  return !texts.some((text) => NO_ACTION.test(text)) &&
+    texts.some((text) => asksForAction(text.replace(STATUS_LEAD, "")))
+    ? `You sent this quiet, so it does not wake ${input.to}, but it reads like it asks for something. If ${input.to} must act, follow up without quiet.`
+    : undefined;
+};
+
 const ccWhy = (addressed: AskAimedAtCcValue) =>
   `you sent to ${addressed.to} with ${addressed.name} in cc, and the text addresses ${addressed.name} (${addressed.snippet}), so ${addressed.name} would get a quiet copy and not wake.`;
 

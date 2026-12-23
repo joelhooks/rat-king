@@ -67,7 +67,13 @@ import type {
   AttentionChange,
   AttentionValue,
 } from "./attention.ts";
-import { AskAimedAtCc, ccLint, ccRefusal, fyiHint } from "./cc-lint.ts";
+import {
+  AskAimedAtCc,
+  ccLint,
+  ccRefusal,
+  fyiHint,
+  quietHint,
+} from "./cc-lint.ts";
 import { CommandIssuer, ServiceIssuer, Settings } from "./config.ts";
 import type { ThreadRoutingValue } from "./config.ts";
 import { injects, recipientLevels } from "./delivery.ts";
@@ -669,6 +675,18 @@ interface Sent extends RecipientWarnings {
   readonly replyTo: string | null;
   readonly summary: string | null;
 }
+
+const quietHintFor = (sent: Sent, quiet: boolean | undefined, ask = false) =>
+  quiet === true && !ask && sent.kind !== "data"
+    ? quietHint({
+        body: sent.body,
+        summary: sent.summary ?? undefined,
+        to: sent.to,
+      })
+    : undefined;
+
+const withHint = (delivered: Delivered, hint: string | undefined): Delivered =>
+  hint === undefined ? delivered : { ...delivered, hint };
 
 const observed = (name: string, hook: Effect.Effect<void> | undefined) =>
   hook === undefined
@@ -6368,7 +6386,10 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         );
       }
 
-      return delivered;
+      return withHint(
+        delivered,
+        quietHintFor(sent, options?.quiet, record.value.ask)
+      );
     }, foreground),
     retire: Effect.fn("RatKing.retire")(function* retire(successor) {
       const own = yield* awaitSelf;
@@ -6478,9 +6499,9 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
               summary: sent.summary ?? undefined,
               to: sent.to,
             })
-          : undefined;
+          : quietHintFor(sent, options?.quiet);
 
-      return hint === undefined ? delivered : { ...delivered, hint };
+      return withHint(delivered, hint);
     }, foreground),
     status: Effect.gen(function* status() {
       const current = yield* Ref.get(established);
