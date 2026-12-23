@@ -35,6 +35,8 @@ const RETRYABLE = "overloaded_error: try again";
 
 type Outcome = Pick<AssistantMessage, "errorMessage" | "stopReason">;
 
+const Mode = Schema.Literals(["steer", "followUp"]);
+
 const Final = Schema.Literals(["stop", "blocked", "length", "exhausted"]);
 
 const outcomes: Record<typeof Final.Type, Outcome> = {
@@ -78,7 +80,10 @@ const answer = (outcome: Outcome) => {
   return stream;
 };
 
-const startWorker = (baseDelayMs: number) =>
+const startWorker = (
+  baseDelayMs: number,
+  overflow: "off" | "compacts" | "cancels" = "off"
+) =>
   Effect.gen(function* worker() {
     const fs = yield* FileSystem.FileSystem;
     const cwd = yield* fs.makeTempDirectoryScoped();
@@ -141,14 +146,33 @@ const startWorker = (baseDelayMs: number) =>
     });
 
     const settingsManager = SettingsManager.inMemory({
-      compaction: { enabled: false },
+      compaction: {
+        enabled: overflow !== "off",
+        keepRecentTokens: 1,
+        reserveTokens: 0,
+      },
       retry: { baseDelayMs, enabled: true, maxRetries: MAX_RETRIES },
     });
 
     const loader = new DefaultResourceLoader({
       agentDir: cwd,
       cwd,
-      extensionFactories: [asPiExtension(extension)],
+      extensionFactories: [
+        asPiExtension(extension),
+        (pi) => {
+          pi.on("session_before_compact", ({ preparation }) =>
+            overflow === "compacts"
+              ? {
+                  compaction: {
+                    firstKeptEntryId: preparation.firstKeptEntryId,
+                    summary: "earlier work",
+                    tokensBefore: preparation.tokensBefore,
+                  },
+                }
+              : { cancel: true }
+          );
+        },
+      ],
       noContextFiles: true,
       noPromptTemplates: true,
       noSkills: true,
@@ -200,8 +224,16 @@ const startWorker = (baseDelayMs: number) =>
     delete session.agent.getApiKey;
     delete session.agent.prepareRequest;
 
+    const queueMail = (deliverAs: typeof Mode.Type) => {
+      void session.sendCustomMessage(
+        { content: "fyi", customType: "mail", details: {}, display: true },
+        { deliverAs, triggerTurn: true }
+      );
+    };
+
     return {
       prompt: Effect.promise(session.prompt.bind(session, "work", {})),
+      queueMail,
       quit,
       records,
       session,
@@ -286,45 +318,142 @@ it.live.prop(
   { arbitrary: { runs: 12 }, timeout: 60_000 }
 );
 
+it.live(
+  "during retry backoff, a person's stop stays quiet, and a quit reports the failure once in Pi 1.3's order and in 1.9's",
+  () =>
+    Effect.forEach(
+      ["stop", "quit", "abort then quit"] as const,
+      (ending) =>
+        Effect.gen(function* interruptedBackoff() {
+          const worker = yield* startWorker(60_000);
+
+          worker.session.agent.streamFunction = () =>
+            answer(outcomes.exhausted);
+
+          const run = yield* worker.prompt.pipe(Effect.forkScoped);
+          yield* Effect.sync(() => worker.session.isRetrying).pipe(
+            Effect.repeat({
+              schedule: Schedule.spaced("5 millis"),
+              until: (retrying) => retrying,
+            })
+          );
+          expect(states(worker.records)).toEqual(["idle:0", "working:1"]);
+
+          if (ending === "quit") {
+            yield* worker.quit;
+          }
+
+          yield* Effect.promise(worker.session.abort.bind(worker.session));
+          yield* Fiber.join(run);
+
+          if (ending === "abort then quit") {
+            yield* worker.quit;
+          }
+
+          yield* Effect.sync(() => worker.records.length).pipe(
+            Effect.repeat({
+              schedule: Schedule.spaced("20 millis"),
+              until: (sent) => sent === 3,
+            })
+          );
+
+          expect(states(worker.records)).toEqual([
+            "idle:0",
+            "working:1",
+            ending === "stop" ? "done:1" : "blocked:1",
+          ]);
+          expect(deskWakes(worker.records)).toEqual(
+            ending === "stop"
+              ? []
+              : [`turn · fleet/worker · blocked · error: ${RETRYABLE}`]
+          );
+        }).pipe(Effect.scoped),
+      { concurrency: "unbounded", discard: true }
+    ).pipe(Effect.provide(NodeServices.layer), Effect.timeout("20 seconds")),
+  30_000
+);
+
 it.live.prop(
-  "during retry backoff, a person's stop stays quiet and a quit reports the failure once",
-  [Schema.Literals(["stop", "quit"])],
-  ([ending]) =>
-    Effect.gen(function* interruptedBackoff() {
-      const worker = yield* startWorker(60_000);
+  "mail queued behind a failure starts a new turn after the failure is reported, and mail that joins a retry does not",
+  [Schema.Literals([0, 1, 2]), Schema.Literals([0, 1, 2]), Final, Mode],
+  ([retries, mailed, final, mode]) =>
+    Effect.gen(function* queuedMail() {
+      const worker = yield* startWorker(1);
+      const failures = final === "exhausted" ? MAX_RETRIES : retries;
+      const mailedAt = Math.min(mailed, failures);
+      let attempts = 0;
 
-      worker.session.agent.streamFunction = () => answer(outcomes.exhausted);
+      worker.session.agent.streamFunction = () => {
+        const attempt = attempts;
+        attempts += 1;
 
-      const run = yield* worker.prompt.pipe(Effect.forkScoped);
-      yield* Effect.sync(() => worker.session.isRetrying).pipe(
-        Effect.repeat({
-          schedule: Schedule.spaced("5 millis"),
-          until: (retrying) => retrying,
-        })
-      );
-      expect(states(worker.records)).toEqual(["idle:0", "working:1"]);
+        if (attempt === mailedAt) {
+          worker.queueMail(mode);
+        }
 
-      if (ending === "quit") {
-        yield* worker.quit;
-      }
+        if (attempt < failures) {
+          return answer(outcomes.exhausted);
+        }
 
-      yield* Effect.promise(worker.session.abort.bind(worker.session));
-      yield* Fiber.join(run);
+        return answer(attempt === failures ? outcomes[final] : outcomes.stop);
+      };
 
+      yield* worker.prompt;
+
+      const waiting = mailedAt === failures || mode === "followUp";
+      const failed = final !== "stop";
+
+      expect(attempts).toBe(failures + (waiting ? 2 : 1));
       expect(states(worker.records)).toEqual([
         "idle:0",
         "working:1",
-        ending === "stop" ? "done:1" : "blocked:1",
+        failed ? "blocked:1" : "done:1",
+        ...(failed && waiting ? ["working:2", "done:2"] : []),
       ]);
-      expect(deskWakes(worker.records)).toEqual(
-        ending === "stop"
-          ? []
-          : [`turn · fleet/worker · blocked · error: ${RETRYABLE}`]
+      expect(deskWakes(worker.records)).toHaveLength(failed ? 1 : 0);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(NodeServices.layer),
+      Effect.timeout("8 seconds")
+    ),
+  { arbitrary: { runs: 24 }, timeout: 90_000 }
+);
+
+it.live.prop(
+  "an overflow that Pi compacts and retries stays one turn, and one it cannot compact is reported before the mail behind it",
+  [Schema.Literals(["compacts", "cancels"]), Mode],
+  ([overflow, mode]) =>
+    Effect.gen(function* overflowRecovery() {
+      const worker = yield* startWorker(1, overflow);
+      let attempts = 0;
+
+      worker.session.agent.streamFunction = () => {
+        attempts += 1;
+
+        if (attempts !== 2) {
+          return answer(outcomes.stop);
+        }
+
+        worker.queueMail(mode);
+
+        return answer({
+          errorMessage: "prompt is too long: 200001 tokens > 200000 maximum",
+          stopReason: "error",
+        });
+      };
+
+      yield* worker.prompt;
+      yield* worker.prompt;
+
+      expect(states(worker.records).slice(3)).toEqual(
+        overflow === "compacts"
+          ? ["working:2", "done:2"]
+          : ["working:2", "blocked:2", "working:3", "done:3"]
       );
     }).pipe(
       Effect.scoped,
       Effect.provide(NodeServices.layer),
       Effect.timeout("8 seconds")
     ),
-  { arbitrary: { runs: 4 }, timeout: 40_000 }
+  { arbitrary: { runs: 24 }, timeout: 60_000 }
 );

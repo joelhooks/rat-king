@@ -5,9 +5,16 @@ import { Settings } from "@rat-king/ratking-client/config";
 import type { SessionFacts } from "@rat-king/ratking-client/identity";
 import { LexiconRecord } from "@rat-king/ratking-client/payload";
 import { RatKing } from "@rat-king/ratking-client/ratking";
-import { Clock, DateTime, Effect, Option, Schema } from "effect";
+import { Clock, DateTime, Duration, Effect, Option, Schema } from "effect";
 
-import type { TurnOutcome } from "./turn-outcome.ts";
+import type { TurnEndings, TurnOutcome } from "./turn-outcome.ts";
+
+interface Held {
+  readonly outcome: TurnOutcome;
+  readonly stopped: boolean;
+}
+
+export const STOP_GRACE = Duration.seconds(2);
 
 export const turnReporter = (
   facts: SessionFacts,
@@ -19,7 +26,8 @@ export const turnReporter = (
   let announced = false;
   let open = false;
   let last: TurnOutcome = { state: "done", stopReason: "stop" };
-  let held: TurnOutcome | undefined;
+  let held: Held | undefined;
+  let missed: { readonly n: number; readonly outcome: TurnOutcome } | undefined;
 
   const emit = Effect.fn("RatKing.emitTurn")(
     function* emit(
@@ -82,28 +90,52 @@ export const turnReporter = (
       open = false;
       last = outcome;
 
+      if (!announced && outcome.state === "blocked") {
+        missed = { n, outcome };
+      }
+
       return emit(outcome.state, n, outcome);
     });
+
+  const begin = Effect.suspend(() => {
+    n += 1;
+    open = true;
+    remember?.(n);
+
+    return emit("working", n);
+  });
+
+  const flush = (turn: Held) =>
+    done(
+      turn.stopped ? { state: "done", stopReason: "aborted" } : turn.outcome
+    );
 
   return {
     approval: () =>
       emit("blocked", n, { reason: "Pi is waiting for approval" }),
     done,
-    ended: (outcome: TurnOutcome) =>
-      Effect.suspend(() => {
-        if (outcome.state === "done") {
-          return done(outcome);
+    ended: ({ earlier, last: outcome }: TurnEndings) =>
+      Effect.gen(function* ended() {
+        for (const failure of earlier) {
+          yield* done(failure);
+          yield* begin;
         }
 
-        held = outcome;
-
-        return Effect.void;
+        if (outcome.state === "done") {
+          yield* done(outcome);
+        } else {
+          held = { outcome, stopped: false };
+        }
       }),
     holding: () => held !== undefined,
     idle: () =>
       Effect.gen(function* idle() {
         if (!announced) {
           announced = true;
+
+          if (missed !== undefined && missed.n !== n) {
+            yield* emit(missed.outcome.state, missed.n, missed.outcome);
+          }
 
           if (open) {
             yield* emit("working", n);
@@ -114,29 +146,52 @@ export const turnReporter = (
           }
         }
       }),
-    settled: (aborted: boolean) =>
+    quit: () =>
       Effect.suspend(() =>
-        held === undefined
-          ? Effect.void
-          : done(aborted ? { state: "done", stopReason: "aborted" } : held)
+        held === undefined ? Effect.void : done(held.outcome)
       ),
+    release: () =>
+      Effect.suspend(() => {
+        const stopped = held;
+
+        return Effect.suspend(() =>
+          stopped !== undefined && held === stopped
+            ? flush(stopped)
+            : Effect.void
+        ).pipe(Effect.delay(STOP_GRACE));
+      }),
+    settled: (aborted: boolean) =>
+      Effect.suspend(() => {
+        if (held === undefined) {
+          return Effect.void;
+        }
+
+        if (aborted) {
+          held = { ...held, stopped: true };
+
+          return Effect.void;
+        }
+
+        return flush(held);
+      }),
     waitForReply: <A, E, R>(reply: Effect.Effect<A, E, R>) =>
       emit("blocked", n, { reason: "Pi is waiting for an ask reply" }).pipe(
         Effect.andThen(reply),
         Effect.ensuring(emit("working", n))
       ),
-    working: () =>
+    working: (recovery = false) =>
       Effect.gen(function* working() {
         if (held !== undefined) {
-          held = undefined;
+          if (recovery && !held.stopped) {
+            held = undefined;
 
-          return;
+            return;
+          }
+
+          yield* flush(held);
         }
 
-        n += 1;
-        open = true;
-        remember?.(n);
-        yield* emit("working", n);
+        yield* begin;
       }),
   };
 };

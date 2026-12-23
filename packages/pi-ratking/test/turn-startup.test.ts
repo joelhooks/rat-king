@@ -6,37 +6,54 @@ import { Effect, FileSystem, Layer, Option, Schema } from "effect";
 import { HttpClient } from "effect/http";
 import { expect } from "vitest";
 
+import type { TurnOutcome } from "../src/turn-outcome.ts";
 import { turnReporter } from "../src/turn-record.ts";
 import { harness } from "./harness.ts";
 
-type Step = "done" | "live" | "working";
+const FIRST = 3;
 
-interface Startup {
-  readonly name: string;
-  readonly steps: readonly Step[];
-  readonly expected: readonly string[];
-}
+const Run = Schema.Struct({
+  cut: Schema.Boolean,
+  failed: Schema.Boolean,
+  next: Schema.Literals(["settled", "stopped", "recovered", "queued"]),
+});
 
-const startups: readonly Startup[] = [
-  {
-    expected: ["idle:3", "working:4", "done:4"],
-    name: "live before the first turn announces idle",
-    steps: ["live", "working", "done"],
-  },
-  {
-    expected: ["working:4", "done:4"],
-    name: "a turn started before live is announced as working",
-    steps: ["working", "live", "done"],
-  },
-  {
-    expected: ["done:4"],
-    name: "a turn finished before live is announced as done when live",
-    steps: ["working", "done", "live"],
-  },
-];
+const History = Schema.Array(Run).check(Schema.isMaxLength(5));
 
-const replay = (startup: Startup) =>
-  Effect.gen(function* replayStartup() {
+const failure: TurnOutcome = { reason: "error: refused", state: "blocked" };
+
+const stop: TurnOutcome = { state: "done", stopReason: "stop" };
+
+const expectedRecords = (history: typeof History.Type) => {
+  const records = [`idle:${FIRST}`];
+  let n = FIRST;
+  let recovery = false;
+
+  for (const [index, { cut, failed, next }] of history.entries()) {
+    if (!recovery) {
+      n += 1;
+      records.push(`working:${n}`);
+    }
+
+    if (cut) {
+      records.push(`blocked:${n}`, `working:${n + 1}`);
+      n += 1;
+    }
+
+    const final = index === history.length - 1;
+    recovery = failed && next === "recovered" && !final;
+
+    if (!recovery) {
+      const heard = failed && (next !== "stopped" || final);
+      records.push(`${heard ? "blocked" : "done"}:${n}`);
+    }
+  }
+
+  return records;
+};
+
+const replay = (history: typeof History.Type, liveAt: number) =>
+  Effect.gen(function* replayHistory() {
     const fs = yield* FileSystem.FileSystem;
     const state = yield* fs.makeTempDirectoryScoped();
     const sent: string[] = [];
@@ -89,26 +106,68 @@ const replay = (startup: Startup) =>
       3
     );
 
-    for (const step of startup.steps) {
-      if (step === "live") {
+    const counts: number[] = [];
+
+    const steps = [
+      ...history.flatMap(({ cut, failed, next }, index) => {
+        const before = history[index - 1];
+
+        return [
+          turns.working(before?.failed === true && before.next === "recovered"),
+          turns.ended({
+            earlier: cut ? [failure] : [],
+            last: failed ? failure : stop,
+          }),
+          next === "settled" || next === "stopped"
+            ? turns.settled(next === "stopped")
+            : Effect.void,
+        ];
+      }),
+      turns.quit(),
+    ];
+
+    for (const [index, step] of steps.entries()) {
+      if (index === liveAt) {
         ready = true;
         yield* turns.idle().pipe(Effect.provide(layer));
-      } else if (step === "working") {
-        yield* turns.working().pipe(Effect.provide(layer));
-      } else {
-        yield* turns
-          .done({ state: "done", stopReason: "stop" })
-          .pipe(Effect.provide(layer));
       }
+
+      counts.push(sent.length);
+      yield* step.pipe(Effect.provide(layer));
     }
 
-    return sent;
+    return { counts, sent };
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
 
-for (const startup of startups) {
-  it.effect(startup.name, () =>
-    Effect.gen(function* startupProof() {
-      expect(yield* replay(startup)).toStrictEqual(startup.expected);
-    })
-  );
-}
+it.effect.prop(
+  "each failure Pi did not recover from and no person stopped is reported once, even when a new turn follows at once",
+  [History],
+  ([history]) =>
+    Effect.gen(function* everyFailure() {
+      const { sent } = yield* replay(history, 0);
+
+      expect(sent).toEqual(expectedRecords(history));
+    }),
+  { arbitrary: { runs: 60 }, timeout: 30_000 }
+);
+
+it.effect.prop(
+  "a reader that goes live late announces the current turn, and never drops the latest failure it missed",
+  [History, Schema.Int.check(Schema.isBetween({ maximum: 15, minimum: 0 }))],
+  ([history, at]) =>
+    Effect.gen(function* lateReader() {
+      const liveAt = at % (history.length * 3 + 1);
+      const early = yield* replay(history, 0);
+      const late = yield* replay(history, liveAt);
+      const seen = early.sent.slice(0, early.counts[liveAt]);
+
+      expect(late.sent).toEqual([
+        ...(seen.at(-1)?.startsWith("blocked") === true
+          ? []
+          : seen.filter((record) => record.startsWith("blocked")).slice(-1)),
+        ...seen.slice(-1),
+        ...early.sent.slice(seen.length),
+      ]);
+    }),
+  { arbitrary: { runs: 60 }, timeout: 30_000 }
+);

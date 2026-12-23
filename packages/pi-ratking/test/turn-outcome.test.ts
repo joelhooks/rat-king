@@ -8,7 +8,7 @@ import { findSecret } from "@rat-king/ratking-client/secret-guard";
 import { Option, Schema } from "effect";
 import { expect } from "vitest";
 
-import { turnFailed, turnOutcome } from "../src/turn-outcome.ts";
+import { turnEndings, turnFailed, turnOutcome } from "../src/turn-outcome.ts";
 
 const Failure = Schema.Literals(["error", "length"]);
 
@@ -73,6 +73,57 @@ it.prop(
     expect(
       failed(stopReason, `${"x ".repeat(padding)}${credential} refused`)
     ).toBe(`${stopReason}: ${FAILURE_WITHHELD}`);
+  }
+);
+
+it.prop(
+  "a credential split by terminal codes or invisible characters is withheld too",
+  [
+    Failure,
+    Schema.Literals(["\u001B[31m", "\u0000", "\u200B", "\u202E"]),
+    Schema.Int.check(Schema.isBetween({ maximum: 38, minimum: 1 })),
+  ],
+  ([stopReason, hidden, at]) => {
+    const split = `${credential.slice(0, at)}${hidden}${credential.slice(at)}`;
+
+    expect(failed(stopReason, `refused ${split}`)).toBe(
+      `${stopReason}: ${FAILURE_WITHHELD}`
+    );
+  }
+);
+
+it.prop(
+  "Muster's contract: a failure's reason starts with exactly `error: ` or `length: `, and only that marks a blocked turn as failed",
+  [Failure, ErrorMessage, Schema.String],
+  ([stopReason, text, other]) => {
+    const prefix = { error: "error: ", length: "length: " }[stopReason];
+
+    expect(failed(stopReason, text).slice(0, prefix.length)).toBe(prefix);
+    expect(turnFailed({ reason: `${prefix}${other}`, state: "blocked" })).toBe(
+      true
+    );
+    expect(turnFailed({ reason: `Pi ${other}`, state: "blocked" })).toBe(false);
+    expect(turnFailed({ reason: `${stopReason}:x`, state: "blocked" })).toBe(
+      false
+    );
+  }
+);
+
+it.prop(
+  "a cut-off answer counts as its own failed ending only when queued input follows it",
+  [Schema.Array(Schema.Literals(["user", "custom", "toolResult"]))],
+  ([between]) => {
+    const { earlier, last } = turnEndings([
+      { role: "user" },
+      { role: "assistant", stopReason: "length" },
+      ...between.map((role) => ({ role })),
+      { role: "assistant", stopReason: "stop" },
+    ]);
+
+    expect(earlier).toHaveLength(
+      between.length > 0 && !between.includes("toolResult") ? 1 : 0
+    );
+    expect(last.state).toBe("done");
   }
 );
 

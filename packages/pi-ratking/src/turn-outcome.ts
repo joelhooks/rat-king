@@ -4,6 +4,11 @@ import { Schema } from "effect";
 
 import { oneLine } from "./ui/text.ts";
 
+export interface TurnEndings {
+  readonly earlier: readonly TurnOutcome[];
+  readonly last: TurnOutcome;
+}
+
 export type TurnOutcome =
   | { readonly reason: string; readonly state: "blocked" }
   | { readonly state: "done"; readonly stopReason: "stop" | "aborted" };
@@ -38,7 +43,10 @@ export const turnOutcome = (messages: readonly unknown[]): TurnOutcome => {
     return {
       reason: failureDetail({
         label,
-        line: oneLine(raw) || FALLBACK[label],
+        line:
+          oneLine(raw)
+            .replaceAll(/\p{Cf}/gu, "")
+            .trim() || FALLBACK[label],
         raw,
       }),
       state: "blocked",
@@ -48,6 +56,36 @@ export const turnOutcome = (messages: readonly unknown[]): TurnOutcome => {
   return {
     state: "done",
     stopReason: last?.stopReason === "aborted" ? "aborted" : "stop",
+  };
+};
+
+const Role = Schema.Struct({ role: Schema.String });
+
+const queuedNext = (roles: readonly (string | undefined)[], index: number) => {
+  const rest = roles.slice(index + 1);
+  const next = rest.indexOf("assistant");
+  const between = next === -1 ? [] : rest.slice(0, next);
+
+  return (
+    !between.includes("toolResult") &&
+    (between.includes("user") || between.includes("custom"))
+  );
+};
+
+export const turnEndings = (messages: readonly unknown[]): TurnEndings => {
+  const roles = messages.map((message) =>
+    Schema.is(Role)(message) ? message.role : undefined
+  );
+
+  return {
+    earlier: messages.flatMap((message, index) => {
+      const outcome = turnOutcome([message]);
+
+      return outcome.state === "blocked" && queuedNext(roles, index)
+        ? [outcome]
+        : [];
+    }),
+    last: turnOutcome(messages),
   };
 };
 

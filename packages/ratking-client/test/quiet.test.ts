@@ -193,6 +193,19 @@ it.prop(
   }
 );
 
+it.prop(
+  "the quiet warning reads 200,000 blank characters without stalling the sender",
+  [Schema.Literals(["\n", " ", "\r\n", ".", "- ", "\n- "])],
+  ([filler]) => {
+    const started = performance.now();
+    const blank = filler.repeat(200_000 / filler.length);
+
+    expect(hint("Status", blank)).toBeUndefined();
+    expect(hint("Status", `${blank}\nplease check`)).toContain("peer");
+    expect(performance.now() - started).toBeLessThan(2000);
+  }
+);
+
 const OldPayload = Schema.Struct({
   body: Schema.String,
   cc: Schema.optionalKey(Schema.Array(AgentName)),

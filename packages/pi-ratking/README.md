@@ -31,7 +31,11 @@ Set `alarmCrashDid` in the receiving Pi's `pi.json` to trust a dedicated alarm's
 
 Automatic owner turn records default off: set `"turnRecords": true` in `pi.json` or override with `RATKING_TURN_RECORDS=1|0`; operator crash records require `alarm.turnRecords: true` (default off). Upgrade receiving owners first, then enable writers; silent turn/friction receipt is unconditional and agent-initiated friction is not gated. Turn records go to `RATKING_TURN_OWNER` when set, else `MUSTER_OWNER_NAME`; the same name receives operator crash records, so a proof can point them at an observer without rerouting Muster's owner mail. Open async asks do not block turns; confirm dialogs and explicit `ask` with `wait: true` do.
 
-A turn that ends in an error, or at the output limit, is reported as `blocked` with the cause (`error: Request blocked.`), so it always wakes its owner. Pi's own retries belong to the same turn: the record goes out once, when Pi settles. The cause is one line of at most 280 bytes, and it is withheld if it looks like it holds a credential. A turn a person stopped is still `done` with `aborted`.
+A turn that ends in an error, or at the output limit, is reported as `blocked` with the cause, so it wakes its owner. The reason always starts with `error: ` or `length: `; Muster reads those two prefixes, so don't change them. The cause is one line of at most 280 bytes, and it is withheld if it looks like it holds a credential.
+
+Pi's own retries, and an overflow it compacts and retries, belong to the same turn: the record goes out once, when Pi settles. Mail queued behind a failure is not a retry. The failure is reported first and the mail counts as a new turn. When an answer hits the output limit and Pi goes straight on to queued mail, that report goes out when the whole run ends.
+
+A turn a person stopped is still `done` with `aborted`. If the stop interrupts a retry, that record waits two seconds: a Pi that quits in that time reports the failure instead. A Pi killed outright reports nothing itself.
 
 ## Attention
 

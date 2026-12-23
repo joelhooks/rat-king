@@ -17,9 +17,12 @@ const Step = Schema.Literals([
 
 const History = Schema.Array(Step);
 
-const outcome = (step: Exclude<typeof Step.Type, "mailed" | "asked">) => {
+const outcome = (
+  step: Exclude<typeof Step.Type, "mailed" | "asked">,
+  reason: string
+) => {
   if (step === "failed") {
-    return { reason: "error: Request blocked.", state: "blocked" };
+    return { reason, state: "blocked" };
   }
 
   return step === "approval"
@@ -27,7 +30,11 @@ const outcome = (step: Exclude<typeof Step.Type, "mailed" | "asked">) => {
     : { state: "done", stopReason: step };
 };
 
-const drive = (history: typeof History.Type, sameTurn = false) => {
+const drive = (
+  history: typeof History.Type,
+  sameTurn = false,
+  reason = "error: Request blocked."
+) => {
   const taken: { readonly content: string; readonly id: string }[] = [];
   const consumed: string[] = [];
 
@@ -62,7 +69,7 @@ const drive = (history: typeof History.Type, sameTurn = false) => {
             session: "session",
             turnId: `session:${sameTurn ? 1 : n}`,
             version: "0.1",
-            ...outcome(step),
+            ...outcome(step, reason),
           },
           replyTo: Option.none(),
           verified: true,
@@ -85,6 +92,16 @@ it.prop(
       content: `turn · fleet/worker · ${step === "failed" ? "blocked · error: Request blocked." : `done · ${step}`}`,
       id: `t${history.length + 2}`,
     });
+  }
+);
+
+it.prop(
+  "a reason another worker sent is shown as one clean line",
+  [Schema.Literals(["\n", "\u001B[31m", "\u0007", "\r\n"])],
+  ([dirt]) => {
+    const { taken } = drive(["failed"], false, `error: a${dirt}b`);
+
+    expect(taken[0]?.content).toMatch(/ · error: a ?b$/u);
   }
 );
 

@@ -114,3 +114,51 @@ it.live.prop(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 8 }, timeout: 30_000 }
 );
+
+it.live.prop(
+  "a new quiet request warns its sender, and a quiet answer to an ask never does",
+  [Schema.Literals(["send", "reply"]), Schema.Literals(["message", "ask"])],
+  ([action, kind]) =>
+    Effect.gen(function* quietWarning() {
+      const receipts: string[] = [];
+
+      const original: PayloadValue = {
+        body: "Which show?",
+        from: "sender",
+        kind,
+        to: "tester",
+      };
+
+      yield* receiverFixture(
+        [
+          {
+            body: yield* Schema.encodeEffect(PayloadJson)(original),
+            encrypted: false,
+            from: "sender",
+          },
+        ],
+        {},
+        "",
+        (replyTo) =>
+          runAction("ratking", 600, {
+            action,
+            message: "Please check the show.",
+            quiet: true,
+            ...(action === "send" ? { to: "alpha" } : { replyTo }),
+          }).pipe(
+            Effect.tap(({ text }) =>
+              Effect.sync(() => {
+                receipts.push(text);
+              })
+            ),
+            Effect.orDie
+          )
+      );
+
+      expect(receipts).toHaveLength(1);
+      expect(receipts[0]?.includes("follow up without quiet")).toBe(
+        action === "send" || kind === "message"
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 24 }, timeout: 30_000 }
+);

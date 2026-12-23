@@ -124,7 +124,7 @@ const FYI =
   /^\s*(?:fyi|for your information|for awareness|heads[ -]up|no action (?:needed|required))\b[ .,;:—-]*/iu;
 
 const REQUEST =
-  /\?|(?:^|[.!;:\n])\s*(?:[-*]\s*)?(?:please|(?:can|could|would|will) you|ack|approve|check|confirm|deploy|investigate|review|reply|send|update|verify)\b/iu;
+  /\?|(?:^|[.!;:\n])[^\S\n]*(?:[-*][^\S\n]*)?(?:please|(?:can|could|would|will) you|ack|approve|check|confirm|deploy|investigate|review|reply|send|update|verify)\b/iu;
 
 const STATUS_LEAD =
   /^(?:update:\s*|(?:deploy|update|check)\s+(?:finished|passed|failed|completed)\b(?=\s*(?:[.!;:\n]|$)))/iu;
