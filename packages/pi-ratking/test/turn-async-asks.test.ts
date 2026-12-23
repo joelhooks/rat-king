@@ -17,7 +17,7 @@ import { turnReporter } from "../src/turn-record.ts";
 const Case = Schema.Struct({
   count: Schema.Int.check(Schema.isBetween({ maximum: 3, minimum: 1 })),
   fail: Schema.Boolean,
-  reason: Schema.Literals(["stop", "aborted", "error", "length"]),
+  reason: Schema.Literals(["stop", "aborted"]),
 });
 
 interface AskRequest {
@@ -155,7 +155,7 @@ it.effect.prop(
             }
 
             expect(records.map((record) => record.state)).toEqual(expected);
-            yield* reporter.done(sample.reason);
+            yield* reporter.done({ state: "done", stopReason: sample.reason });
 
             if (enabled) {
               expected.push("done");

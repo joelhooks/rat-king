@@ -197,7 +197,8 @@ import {
 } from "./tool.ts";
 import type { ProgressReport, ToolText } from "./tool.ts";
 import type { Labels } from "./tui.ts";
-import { stopReason, turnReporter } from "./turn-record.ts";
+import { turnOutcome } from "./turn-outcome.ts";
+import { turnReporter } from "./turn-record.ts";
 import type { TurnReporter } from "./turn-record.ts";
 import {
   flushWake,
@@ -760,7 +761,9 @@ export interface PiHost {
   readonly noteSettledRecord?: (id: string, type: string) => void;
   readonly onBeforeAgentStart?: (handler: () => void) => void;
   readonly onAgentStart?: (handler: () => Promise<void>) => void;
-  readonly onAgentSettled?: (handler: () => void) => void;
+  readonly onAgentSettled?: (
+    handler: (aborted: boolean) => Promise<void>
+  ) => void;
   readonly onAgentEnd?: (
     handler: (messages: readonly unknown[]) => Promise<void>
   ) => void;
@@ -811,7 +814,9 @@ export const piHost = (pi: ExtensionAPI): PiHost => {
       });
     },
     onAgentSettled: (handler) => {
-      pi.on("agent_settled", handler);
+      pi.on("agent_settled", async (event) => {
+        await handler(event.aborted);
+      });
     },
     onAgentStart: (handler) => {
       pi.on("agent_start", handler);
@@ -1636,10 +1641,18 @@ export const ratkingExtension = (options: ExtensionOptions) =>
       sweep();
       busy = false;
       wakes.flushNext();
-      await reportTurn((reporter) => reporter.done(stopReason(messages)));
+      const outcome = turnOutcome(messages);
+      await reportTurn((reporter) =>
+        pi.onAgentSettled === undefined
+          ? reporter.done(outcome)
+          : reporter.ended(outcome)
+      );
     });
 
-    pi.onAgentSettled?.(() => drain?.check());
+    pi.onAgentSettled?.(async (aborted) => {
+      drain?.check();
+      await reportTurn((reporter) => reporter.settled(aborted));
+    });
 
     pi.onBeforeAgentStart?.(() => {
       resetDrain();
@@ -3138,6 +3151,10 @@ export const ratkingExtension = (options: ExtensionOptions) =>
 
     pi.onSessionStart(restartReader);
     pi.onSessionEnd(async () => {
+      if (turns?.holding() === true) {
+        await reportTurn((reporter) => reporter.settled(false));
+      }
+
       currentStart = undefined;
 
       await (drainRelease ?? stop());

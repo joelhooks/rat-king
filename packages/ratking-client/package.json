@@ -6,6 +6,7 @@
   "exports": {
     ".": "./src/public.ts",
     "./config": "./src/config.ts",
+    "./failure-detail": "./src/failure-detail.ts",
     "./name": "./src/name.ts",
     "./operations": "./src/operations.ts",
     "./outbox": "./src/outbox.ts",

@@ -31,6 +31,8 @@ Set `alarmCrashDid` in the receiving Pi's `pi.json` to trust a dedicated alarm's
 
 Automatic owner turn records default off: set `"turnRecords": true` in `pi.json` or override with `RATKING_TURN_RECORDS=1|0`; operator crash records require `alarm.turnRecords: true` (default off). Upgrade receiving owners first, then enable writers; silent turn/friction receipt is unconditional and agent-initiated friction is not gated. Turn records go to `RATKING_TURN_OWNER` when set, else `MUSTER_OWNER_NAME`; the same name receives operator crash records, so a proof can point them at an observer without rerouting Muster's owner mail. Open async asks do not block turns; confirm dialogs and explicit `ask` with `wait: true` do.
 
+A turn that ends in an error, or at the output limit, is reported as `blocked` with the cause (`error: Request blocked.`), so it always wakes its owner. Pi's own retries belong to the same turn: the record goes out once, when Pi settles. The cause is one line of at most 280 bytes, and it is withheld if it looks like it holds a credential. A turn a person stopped is still `done` with `aborted`.
+
 ## Attention
 
 The reader fetches its own private preferences and public status at startup. Private `putPreferences` and `putStatus` receipts refresh that snapshot. `attentionLevers` defaults to false; `RATKING_ATTENTION=1|0` overrides the host setting. With the flag off, delivery stays unchanged. Deploy the widened mailbox first, restart readers with the flag off, then enable levers separately.

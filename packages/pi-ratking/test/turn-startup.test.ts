@@ -96,7 +96,9 @@ const replay = (startup: Startup) =>
       } else if (step === "working") {
         yield* turns.working().pipe(Effect.provide(layer));
       } else {
-        yield* turns.done("stop").pipe(Effect.provide(layer));
+        yield* turns
+          .done({ state: "done", stopReason: "stop" })
+          .pipe(Effect.provide(layer));
       }
     }
 

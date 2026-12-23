@@ -7,26 +7,7 @@ import { LexiconRecord } from "@rat-king/ratking-client/payload";
 import { RatKing } from "@rat-king/ratking-client/ratking";
 import { Clock, DateTime, Effect, Option, Schema } from "effect";
 
-export type StopReason = "stop" | "aborted" | "error" | "length";
-
-export const stopReason = (messages: readonly unknown[]): StopReason => {
-  const Assistant = Schema.Struct({
-    role: Schema.Literal("assistant"),
-    stopReason: Schema.Literals([
-      "stop",
-      "aborted",
-      "error",
-      "length",
-      "toolUse",
-    ]),
-  });
-
-  const last = messages.findLast(Schema.is(Assistant));
-
-  return last === undefined || last.stopReason === "toolUse"
-    ? "stop"
-    : last.stopReason;
-};
+import type { TurnOutcome } from "./turn-outcome.ts";
 
 export const turnReporter = (
   facts: SessionFacts,
@@ -37,13 +18,14 @@ export const turnReporter = (
   let lastAt = -1;
   let announced = false;
   let open = false;
-  let lastStop: StopReason = "stop";
+  let last: TurnOutcome = { state: "done", stopReason: "stop" };
+  let held: TurnOutcome | undefined;
 
   const emit = Effect.fn("RatKing.emitTurn")(
     function* emit(
       state: TurnValue["state"],
       turnNumber: number,
-      detail?: { readonly reason?: string; readonly stopReason?: StopReason }
+      detail?: Pick<TurnValue, "reason" | "stopReason">
     ) {
       const settings = yield* Settings;
 
@@ -94,16 +76,30 @@ export const turnReporter = (
       )
   );
 
+  const done = (outcome: TurnOutcome) =>
+    Effect.suspend(() => {
+      held = undefined;
+      open = false;
+      last = outcome;
+
+      return emit(outcome.state, n, outcome);
+    });
+
   return {
     approval: () =>
       emit("blocked", n, { reason: "Pi is waiting for approval" }),
-    done: (reason: StopReason) =>
+    done,
+    ended: (outcome: TurnOutcome) =>
       Effect.suspend(() => {
-        open = false;
-        lastStop = reason;
+        if (outcome.state === "done") {
+          return done(outcome);
+        }
 
-        return emit("done", n, { stopReason: reason });
+        held = outcome;
+
+        return Effect.void;
       }),
+    holding: () => held !== undefined,
     idle: () =>
       Effect.gen(function* idle() {
         if (!announced) {
@@ -112,12 +108,18 @@ export const turnReporter = (
           if (open) {
             yield* emit("working", n);
           } else if (n > initial) {
-            yield* emit("done", n, { stopReason: lastStop });
+            yield* emit(last.state, n, last);
           } else {
             yield* emit("idle", n);
           }
         }
       }),
+    settled: (aborted: boolean) =>
+      Effect.suspend(() =>
+        held === undefined
+          ? Effect.void
+          : done(aborted ? { state: "done", stopReason: "aborted" } : held)
+      ),
     waitForReply: <A, E, R>(reply: Effect.Effect<A, E, R>) =>
       emit("blocked", n, { reason: "Pi is waiting for an ask reply" }).pipe(
         Effect.andThen(reply),
@@ -125,6 +127,12 @@ export const turnReporter = (
       ),
     working: () =>
       Effect.gen(function* working() {
+        if (held !== undefined) {
+          held = undefined;
+
+          return;
+        }
+
         n += 1;
         open = true;
         remember?.(n);

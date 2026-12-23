@@ -68,6 +68,10 @@ it.effect.prop(
 
       const records: Submission[] = [];
       const emitting = sample.owned && sample.turnRecords === true;
+
+      const failed = sample.reason === "error" || sample.reason === "length";
+
+      const ended = failed ? "blocked" : "done";
       const remembered: number[] = [];
       const received: unknown[] = [];
       let deliver = ignoreDelivery;
@@ -262,7 +266,9 @@ it.effect.prop(
             await real[event]();
 
             if (emitting) {
-              model.states.push(event === "approval" ? "blocked" : event);
+              model.states.push(
+                { approval: "blocked", done: ended, working: "working" }[event]
+              );
             }
 
             expect(real.records.map(({ record }) => record.state)).toEqual(
@@ -300,7 +306,7 @@ it.effect.prop(
         ...Array.from({ length: 3 }, () => [
           "working",
           "blocked",
-          "done",
+          ended,
         ]).flat(),
       ]);
 
@@ -309,9 +315,12 @@ it.effect.prop(
           ({ record }) => record.turnId === `session:${sample.initial + n}`
         );
 
-        expect(
-          pair.find(({ record }) => record.state === "done")?.record.stopReason
-        ).toBe(sample.reason);
+        const last = pair.at(-1)?.record;
+
+        expect(last?.state).toBe(ended);
+        expect(last?.stopReason ?? last?.reason?.split(": ")[0]).toBe(
+          sample.reason
+        );
         expect(pair[0]?.record.state).toBe("working");
       }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
