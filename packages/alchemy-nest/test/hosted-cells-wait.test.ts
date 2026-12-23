@@ -1,0 +1,101 @@
+import * as Test from "@alchemy.run/test/Vitest";
+import { NodePath } from "@effect/platform-node";
+import * as Output from "alchemy/Output";
+import { Effect, Layer } from "effect";
+import { expect } from "vitest";
+
+import { cellsStack, cellsStage } from "../../../stacks/cells/stack.ts";
+import { fleetCelldBinary } from "../../../stacks/nest/celld-build.ts";
+import { operatorBundle } from "../src/operator-build.ts";
+import { SecretSource } from "../src/secret-source.ts";
+import { checkedStack } from "./checked-stack.ts";
+import { Rendered, renderProviders } from "./instance-render.ts";
+
+const host = {
+  dataRoot: "/srv/example/desks",
+  home: "/home/example",
+  ssh: "example",
+  tailnetIPv4: "203.0.113.10",
+};
+
+const input = {
+  backupRoot: "/mnt/example/ml/example-cells",
+  commit: "a".repeat(40),
+  credentials: { accessKey: "example-access", secretKey: "example-secret" },
+  host,
+  version: "example",
+};
+
+const { test } = Test.make({
+  providers: Layer.merge(
+    renderProviders,
+    SecretSource.fromRecord({
+      "example-access": "invented-access",
+      "example-secret": "invented-secret",
+    })
+  ),
+  stage: cellsStage,
+});
+
+test.provider(
+  "dedicated cells give only celld a start step, and it runs the default instance's gate program from the file the stack writes first",
+  (scratch) =>
+    Effect.gen(function* wiring() {
+      const plan = yield* checkedStack(scratch).plan(cellsStack(input));
+
+      const node = plan.resources["celld/node"];
+
+      const upstream: unknown =
+        node?.action === "create"
+          ? Output.resolveUpstream(node.props)
+          : undefined;
+
+      expect(upstream).toHaveProperty(["celld/storage-wait"]);
+
+      yield* checkedStack(scratch).deploy(cellsStack(input));
+
+      const { files } = yield* Rendered;
+
+      const steps = [...files].flatMap(([path, text]) =>
+        path.endsWith(".service")
+          ? [...text.matchAll(/^ExecStart(?:Pre|Post)=(?<command>.+)$/gmu)].map(
+              ({ groups }) => ({ command: groups?.command ?? "", path })
+            )
+          : []
+      );
+
+      expect(steps).toHaveLength(1);
+      expect(steps[0]?.path).toMatch(/\/rat-king-celld\.service$/u);
+
+      const program = /"(?<path>[^"]+)" 127\.0\.0\.1 before-node$/u.exec(
+        steps[0]?.command ?? ""
+      )?.groups?.path;
+
+      expect(files.get(program ?? "")).toBe(
+        yield* operatorBundle(
+          new URL("../../../stacks/nest/restart-gate.ts", import.meta.url)
+            .pathname
+        )
+      );
+    }).pipe(Effect.provide(NodePath.layer))
+);
+
+test.provider(
+  "dedicated cells install the celld build they are given, and the shared fleet build otherwise",
+  (scratch) =>
+    Effect.gen(function* build() {
+      const shared = fleetCelldBinary(host.home);
+      const held = { ...shared, sha256: "b".repeat(64) };
+      const installed = `${host.home}/.local/share/rat-king/bin/celld`;
+
+      for (const [given, expected] of [
+        [{ ...input, celldBinary: held }, held.sha256],
+        [input, shared.sha256],
+      ] as const) {
+        yield* checkedStack(scratch).deploy(cellsStack(given));
+        expect((yield* Rendered).files.get(installed)).toBe(
+          `pinned binary ${expected}`
+        );
+      }
+    }).pipe(Effect.provide(NodePath.layer))
+);

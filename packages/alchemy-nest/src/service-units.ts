@@ -19,6 +19,11 @@ const description = (layout?: InstanceLayout) =>
     ? "Rat King"
     : `${layout.instance.charAt(0).toUpperCase()}${layout.instance.slice(1)}`;
 
+const gateArguments = (layout: InstanceLayout | undefined) =>
+  layout === undefined || layout.instance === "rat-king"
+    ? ""
+    : ` ${quote(layout.instance)} ${layout.portBase} ${quote(layout.dataRoot)}`;
+
 const limitLines = (
   input: ServiceLimits,
   memoryMax: string,
@@ -149,7 +154,7 @@ export const storeUnit = (
           : [
               [
                 "ExecStartPost",
-                `/usr/local/bin/node ${quote(input.restartGate.path)} ${quote(input.restartGate.address)} store${input.layout !== undefined && input.layout.instance !== "rat-king" ? ` ${quote(input.layout.instance)} ${input.layout.portBase} ${quote(input.layout.dataRoot)}` : ""}`,
+                `/usr/local/bin/node ${quote(input.restartGate.path)} ${quote(input.restartGate.address)} store${gateArguments(input.layout)}`,
               ] satisfies readonly [string, string],
             ]),
         ["WorkingDirectory", input.data.replaceAll("%", "%%")],
@@ -178,6 +183,7 @@ export const nodeUnit = (
     readonly data: string;
     readonly environment: string;
     readonly storageDiagnostic?: string;
+    readonly storageWait?: { readonly path: string } | undefined;
     readonly restartGate?:
       | { readonly path: string; readonly address: string }
       | undefined;
@@ -209,11 +215,19 @@ export const nodeUnit = (
           : [
               [
                 "ExecStartPre",
-                `/usr/local/bin/node ${quote(input.restartGate.path)} ${quote(input.restartGate.address)} before-node${input.layout !== undefined && input.layout.instance !== "rat-king" ? ` ${quote(input.layout.instance)} ${input.layout.portBase} ${quote(input.layout.dataRoot)}` : ""}`,
+                `/usr/local/bin/node ${quote(input.restartGate.path)} ${quote(input.restartGate.address)} before-node${gateArguments(input.layout)}`,
               ] satisfies readonly [string, string],
               [
                 "ExecStartPost",
-                `${listenerGateEscapesPrivateCgroupView(input.host)}/usr/local/bin/node ${quote(input.restartGate.path)} ${quote(input.restartGate.address)} node${input.layout !== undefined && input.layout.instance !== "rat-king" ? ` ${quote(input.layout.instance)} ${input.layout.portBase} ${quote(input.layout.dataRoot)}` : ""}`,
+                `${listenerGateEscapesPrivateCgroupView(input.host)}/usr/local/bin/node ${quote(input.restartGate.path)} ${quote(input.restartGate.address)} node${gateArguments(input.layout)}`,
+              ] satisfies readonly [string, string],
+            ]),
+        ...(input.storageWait === undefined || input.restartGate !== undefined
+          ? []
+          : [
+              [
+                "ExecStartPre",
+                `-/usr/bin/timeout -k 5 150 /usr/local/bin/node ${quote(input.storageWait.path)} ${storeListener.address} before-node${gateArguments(input.layout)}`,
               ] satisfies readonly [string, string],
             ]),
         ...(input.storageDiagnostic === undefined

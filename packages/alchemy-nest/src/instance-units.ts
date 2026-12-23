@@ -15,6 +15,7 @@ import { renderUnit, unitPath } from "./systemd.ts";
 
 export interface NodeUnitLimits extends ServiceLimits {
   readonly restartGate?: boolean | undefined;
+  readonly storageWait?: boolean | undefined;
   readonly workerIPv4?: string | undefined;
 }
 
@@ -56,6 +57,10 @@ export const instanceNodeUnit = (
         : undefined,
     restartOn: [],
     storageDiagnostic: `${layout.bin}/storage-maintenance.py`,
+    storageWait:
+      limits.storageWait === true
+        ? { path: `${layout.bin}/storage-wait.mjs` }
+        : undefined,
     workerIPv4: address,
   });
 };
