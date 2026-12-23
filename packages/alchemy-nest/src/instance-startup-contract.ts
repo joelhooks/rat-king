@@ -16,6 +16,7 @@ import {
   warnForeign,
 } from "./listeners.ts";
 import { s3Script } from "./s3-script.ts";
+import { stopAfterChange, trackChanges } from "./startup-failure.ts";
 import { UnitStartup } from "./unit-startup.ts";
 
 export { assessListeners } from "./listeners.ts";
@@ -299,20 +300,28 @@ export const startupLayer = (
             return Effect.void;
           }
 
-          return Effect.gen(function* seed() {
-            yield* restoreData ?? Effect.void;
+          const attempt = trackChanges(shell);
 
-            const environment = yield* probeEnvironment(shell, home, layout);
+          return Effect.gen(function* seed() {
+            if (restoreData !== undefined) {
+              yield* attempt.mark.pipe(Effect.andThen(restoreData));
+            }
+
+            const environment = yield* probeEnvironment(
+              attempt.shell,
+              home,
+              layout
+            );
 
             yield* importRestoredObjects(
-              shell,
+              attempt.shell,
               home,
               restoreArchive,
               environment.redactions,
               layout
             );
 
-            const result = yield* shell.exec(
+            const result = yield* attempt.shell.exec(
               [
                 "python3",
                 "-c",
@@ -345,7 +354,7 @@ export const startupLayer = (
             );
 
             if (pointer.status === 404) {
-              yield* bootstrapProbe(shell, {
+              yield* bootstrapProbe(attempt.shell, {
                 home,
                 layout,
                 runnerMode,
@@ -366,12 +375,11 @@ export const startupLayer = (
             return yield* Effect.void;
           }).pipe(
             Effect.onError(() =>
-              stopBoth(shell, layout).pipe(
-                Effect.matchEffect({
-                  onFailure: (error) =>
-                    Effect.logError("STARTUP_CLEANUP_FAILED", error),
-                  onSuccess: () => Effect.void,
-                })
+              stopAfterChange(
+                shell,
+                layout?.nodeUnit ?? "rat-king-celld.service",
+                attempt.changed,
+                stopBoth(shell, layout)
               )
             )
           );
