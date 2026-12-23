@@ -152,7 +152,8 @@ it.effect.prop(
     }).pipe(Effect.provide(NodeServices.layer))
 );
 
-const growFixture = String.raw`import contextlib, io, json, sys
+const growFixture = String.raw`import contextlib, io, json, os, sys
+os.environ['HOME'] = '/nonexistent'
 namespace = {'__name__': 'fixture'}
 exec(sys.argv[1], namespace)
 case = json.loads(sys.argv[2])

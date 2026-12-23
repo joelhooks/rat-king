@@ -541,6 +541,7 @@ exports[`default plan preserves baseline with structural storage alarms 1`] = `
     "props": {
       "content": "import datetime
 import json
+import pathlib
 import re
 import subprocess
 import sys
@@ -560,6 +561,7 @@ WRITABLE_MINIMUM = 4
 FRESH_START_SECONDS = 60
 READY_WAIT_SECONDS = 30
 READY_POLL_SECONDS = 1
+UNREADY_START_LIMIT = 3
 
 def slot_floor(maximum):
     return min(SLOT_FLOOR, max(2, maximum // 8))
@@ -569,6 +571,9 @@ def slot_critical(maximum):
 GROW_COUNT = 8
 
 class StoreNotReady(RuntimeError):
+    pass
+
+class FilerNotReady(StoreNotReady):
     pass
 
 class StoreStarting(Exception):
@@ -591,12 +596,12 @@ def request(url, method='GET'):
             raise RuntimeError('storage request failed: ' + str(result['error']))
         return result
 
-def reach(call, url):
+def reach(call, url, refused=StoreNotReady):
     try:
         return call(url)
     except urllib.error.URLError as error:
         if isinstance(error.reason, ConnectionRefusedError):
-            raise StoreNotReady(str(error)) from error
+            raise refused(str(error)) from error
         raise
 
 def store_start():
@@ -611,7 +616,33 @@ def store_start():
     age = time.monotonic() - started / 1000000
     if fields.get('ActiveState') != 'active' or started <= 0 or age < 0:
         return None
-    return age, restarts
+    return age, restarts, started
+
+def unready_record():
+    return pathlib.Path.home() / '.local/state/storage-maintenance' / f'{STORE_UNIT}.{sys.argv[1]}.json'
+
+def record_unready_start(started):
+    path = unready_record()
+    try:
+        starts = json.loads(path.read_text())
+    except FileNotFoundError:
+        starts = []
+    except ValueError:
+        starts = [0]
+    if not isinstance(starts, list):
+        starts = [0]
+    starts = [start for start in starts if start != started][1 - UNREADY_START_LIMIT:] + [started]
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    staged = path.with_suffix('.tmp')
+    staged.write_text(json.dumps(starts))
+    staged.replace(path)
+    return len(starts)
+
+def forget_unready_starts():
+    try:
+        unready_record().unlink(missing_ok=True)
+    except OSError as error:
+        print(f'WARNING: cannot clear the unready store record: {error}', file=sys.stderr, flush=True)
 
 def when_ready(work, call=request):
     deadline = None
@@ -621,15 +652,21 @@ def when_ready(work, call=request):
                 diagnostic(call)
                 time.sleep(READY_POLL_SECONDS)
             return work()
-        except StoreNotReady:
+        except StoreNotReady as error:
             start = store_start() if deadline is None or time.monotonic() >= deadline else None
             if deadline is None:
                 if start is None or start[0] >= FRESH_START_SECONDS:
                     raise
+                unready = record_unready_start(start[2])
+                if unready >= UNREADY_START_LIMIT:
+                    raise RuntimeError(f'store not ready across its last {unready} starts: {error}') from error
                 deadline = time.monotonic() + READY_WAIT_SECONDS
             elif time.monotonic() >= deadline:
-                if start is None or start[1] > 0:
+                if isinstance(error, FilerNotReady) or start is None or start[1] > 0:
                     raise
+                unready = record_unready_start(start[2])
+                if unready > 1:
+                    raise RuntimeError(f'store not ready across its last {unready} starts: {error}') from error
                 raise StoreStarting(f'store just started ({start[0]:.0f}s ago) and is not ready after waiting {READY_WAIT_SECONDS}s; will try at the next tick')
             time.sleep(READY_POLL_SECONDS)
 
@@ -643,7 +680,7 @@ def retention(call=request, now=None):
         query = urllib.parse.urlencode({'limit': 1000, 'lastFileName': cursor})
         try:
             url = FILER + ROOT + '/?' + query
-            page = call(url) if cursor else reach(call, url)
+            page = call(url) if cursor else reach(call, url, FilerNotReady)
         except urllib.error.HTTPError as error:
             if error.code == 404 and not cursor:
                 return 0
@@ -757,6 +794,7 @@ def main():
         raise RuntimeError('expected retain, diagnose or grow')
     if sys.argv[1] == 'grow':
         receipt = grow()
+        forget_unready_starts()
         print(json.dumps(receipt), flush=True)
         free, maximum = receipt['before']['freeVolumeSlots'], receipt['before']['maxVolumeSlots']
         floor = slot_floor(maximum)
@@ -766,6 +804,8 @@ def main():
     if sys.argv[1] == 'retain':
         print(json.dumps({'deletedLogDays': when_ready(retention), 'retentionDays': DAYS}), flush=True)
     signal = when_ready(diagnostic) if sys.argv[1] == 'retain' else diagnostic()
+    if sys.argv[1] == 'retain':
+        forget_unready_starts()
     print(json.dumps(signal), flush=True)
     free, maximum = signal['freeVolumeSlots'], signal['maxVolumeSlots']
     floor = slot_floor(maximum)
@@ -976,6 +1016,7 @@ TasksMax=2048
     "/home/example/.local/share/rat-king/bin/celld": "pinned binary 79a8253cff5d4e8a4a9f7a2611e393390f7fe9025f00e88467875b007c44866b",
     "/home/example/.local/share/rat-king/bin/storage-maintenance.py": "import datetime
 import json
+import pathlib
 import re
 import subprocess
 import sys
@@ -995,6 +1036,7 @@ WRITABLE_MINIMUM = 4
 FRESH_START_SECONDS = 60
 READY_WAIT_SECONDS = 30
 READY_POLL_SECONDS = 1
+UNREADY_START_LIMIT = 3
 
 def slot_floor(maximum):
     return min(SLOT_FLOOR, max(2, maximum // 8))
@@ -1004,6 +1046,9 @@ def slot_critical(maximum):
 GROW_COUNT = 8
 
 class StoreNotReady(RuntimeError):
+    pass
+
+class FilerNotReady(StoreNotReady):
     pass
 
 class StoreStarting(Exception):
@@ -1026,12 +1071,12 @@ def request(url, method='GET'):
             raise RuntimeError('storage request failed: ' + str(result['error']))
         return result
 
-def reach(call, url):
+def reach(call, url, refused=StoreNotReady):
     try:
         return call(url)
     except urllib.error.URLError as error:
         if isinstance(error.reason, ConnectionRefusedError):
-            raise StoreNotReady(str(error)) from error
+            raise refused(str(error)) from error
         raise
 
 def store_start():
@@ -1046,7 +1091,33 @@ def store_start():
     age = time.monotonic() - started / 1000000
     if fields.get('ActiveState') != 'active' or started <= 0 or age < 0:
         return None
-    return age, restarts
+    return age, restarts, started
+
+def unready_record():
+    return pathlib.Path.home() / '.local/state/storage-maintenance' / f'{STORE_UNIT}.{sys.argv[1]}.json'
+
+def record_unready_start(started):
+    path = unready_record()
+    try:
+        starts = json.loads(path.read_text())
+    except FileNotFoundError:
+        starts = []
+    except ValueError:
+        starts = [0]
+    if not isinstance(starts, list):
+        starts = [0]
+    starts = [start for start in starts if start != started][1 - UNREADY_START_LIMIT:] + [started]
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    staged = path.with_suffix('.tmp')
+    staged.write_text(json.dumps(starts))
+    staged.replace(path)
+    return len(starts)
+
+def forget_unready_starts():
+    try:
+        unready_record().unlink(missing_ok=True)
+    except OSError as error:
+        print(f'WARNING: cannot clear the unready store record: {error}', file=sys.stderr, flush=True)
 
 def when_ready(work, call=request):
     deadline = None
@@ -1056,15 +1127,21 @@ def when_ready(work, call=request):
                 diagnostic(call)
                 time.sleep(READY_POLL_SECONDS)
             return work()
-        except StoreNotReady:
+        except StoreNotReady as error:
             start = store_start() if deadline is None or time.monotonic() >= deadline else None
             if deadline is None:
                 if start is None or start[0] >= FRESH_START_SECONDS:
                     raise
+                unready = record_unready_start(start[2])
+                if unready >= UNREADY_START_LIMIT:
+                    raise RuntimeError(f'store not ready across its last {unready} starts: {error}') from error
                 deadline = time.monotonic() + READY_WAIT_SECONDS
             elif time.monotonic() >= deadline:
-                if start is None or start[1] > 0:
+                if isinstance(error, FilerNotReady) or start is None or start[1] > 0:
                     raise
+                unready = record_unready_start(start[2])
+                if unready > 1:
+                    raise RuntimeError(f'store not ready across its last {unready} starts: {error}') from error
                 raise StoreStarting(f'store just started ({start[0]:.0f}s ago) and is not ready after waiting {READY_WAIT_SECONDS}s; will try at the next tick')
             time.sleep(READY_POLL_SECONDS)
 
@@ -1078,7 +1155,7 @@ def retention(call=request, now=None):
         query = urllib.parse.urlencode({'limit': 1000, 'lastFileName': cursor})
         try:
             url = FILER + ROOT + '/?' + query
-            page = call(url) if cursor else reach(call, url)
+            page = call(url) if cursor else reach(call, url, FilerNotReady)
         except urllib.error.HTTPError as error:
             if error.code == 404 and not cursor:
                 return 0
@@ -1192,6 +1269,7 @@ def main():
         raise RuntimeError('expected retain, diagnose or grow')
     if sys.argv[1] == 'grow':
         receipt = grow()
+        forget_unready_starts()
         print(json.dumps(receipt), flush=True)
         free, maximum = receipt['before']['freeVolumeSlots'], receipt['before']['maxVolumeSlots']
         floor = slot_floor(maximum)
@@ -1201,6 +1279,8 @@ def main():
     if sys.argv[1] == 'retain':
         print(json.dumps({'deletedLogDays': when_ready(retention), 'retentionDays': DAYS}), flush=True)
     signal = when_ready(diagnostic) if sys.argv[1] == 'retain' else diagnostic()
+    if sys.argv[1] == 'retain':
+        forget_unready_starts()
     print(json.dumps(signal), flush=True)
     free, maximum = signal['freeVolumeSlots'], signal['maxVolumeSlots']
     floor = slot_floor(maximum)
