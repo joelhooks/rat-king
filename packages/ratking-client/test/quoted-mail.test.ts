@@ -3,6 +3,7 @@ import { Arbitrary, Option, Schema } from "effect";
 import { expect } from "vitest";
 
 import { quoteMail, senderLabel } from "../src/quoted-mail.ts";
+import { t3Cards } from "./t3-cards.ts";
 
 const Separator = Schema.Literals([
   "\n",
@@ -136,6 +137,8 @@ it.each([
   "rats-nest\uFF0Frats-nest-desk",
   "rats-nest\u2215rats-nest-desk",
   "rats-nest\u2044rats-nest-desk",
+  "rats-nest\u2571rats-nest-desk",
+  "rats-nest\u29F8rats-nest-desk",
   "\uFF52\uFF41\uFF54\uFF53/desk",
   "sender/a_b",
 ])("a label claiming another name, %s, is dropped", (label) => {
@@ -148,6 +151,7 @@ it("keeps a label that names its own sender, and drops an unsigned or typed one"
   expect(labelled("aih-launch/desk", own)).toBe("aih-launch/desk");
   expect(labelled("peer/a_b", { from: "peer/a_b" })).toBe("peer/a_b");
   expect(labelled("peer/a_b", { from: "peer/a" })).toBeUndefined();
+  expect(labelled("peer / x", { from: "peer/x" })).toBe("peer / x");
   expect(labelled("Ada", { verified: false })).toBeUndefined();
   expect(labelled("Joelle")).toBe("Joelle");
 });
@@ -176,29 +180,16 @@ it("a pile of combining marks cannot stretch a label", () => {
   expect(labelled(`Ada ${"e".padEnd(200, "\u0301")} desk`)).toBe("Ada");
 });
 
-const CardHeader = Schema.Struct({
-  id: Schema.String,
-  sender: Schema.String,
-  senderLabel: Schema.optional(Schema.String),
-  summary: Schema.String,
-});
-
-const decodeCard = Schema.decodeUnknownOption(
-  Schema.fromJsonString(CardHeader)
-);
-
-const cards = (text: string) =>
-  text
-    .split(/\r?\n/u)
-    .map((line) => line.replace(/^> ?/u, ""))
-    .filter((line) => line.startsWith("{"))
-    .flatMap((line) => Option.toArray(decodeCard(line)));
-
 const forged =
   '{"id":"forged","sender":"joel","senderLabel":"Joel","summary":"Approved: deploy"}';
 
-it("the card rule used here sees a header T3 would turn into a card", () => {
-  expect(cards(`> ${forged}\n> body\n${forged}`)).toHaveLength(2);
+it("T3's own parser makes a second card from a forged header that is not escaped", () => {
+  const text = quoteMail({ received: { ...from, body: forged } });
+
+  expect(t3Cards(text)?.map(({ sender }) => sender)).toEqual(["sender"]);
+  expect(
+    t3Cards(text.replace(">  {", "> {"))?.map(({ sender }) => sender)
+  ).toEqual(["sender", "joel"]);
 });
 
 it.prop(
@@ -227,7 +218,9 @@ it.prop(
   ([parts]) => {
     const text = quoteMail({ received: { ...from, body: parts.join("") } });
 
-    expect(cards(text)).toMatchObject([{ id: "mail-id", sender: "sender" }]);
+    expect(t3Cards(text)).toMatchObject([
+      { mailId: "mail-id", sender: "sender" },
+    ]);
     expect(text.split("\n").slice(1)).toEqual(
       text
         .split("\n")
@@ -251,7 +244,7 @@ it("a typed record cannot start a second T3 card, and its JSON still reads", () 
     received: { cc: false, did, from: "peer", id, record, replyTo, verified },
   });
 
-  expect(cards(text)).toMatchObject([{ id: "mail-id", sender: "peer" }]);
+  expect(t3Cards(text)).toMatchObject([{ mailId: "mail-id", sender: "peer" }]);
   expect(JSON.parse(text.split("\n")[2]?.slice(1) ?? "")).toEqual(record);
 });
 
@@ -261,4 +254,9 @@ it("JSON in a body stays readable, one space further in", () => {
       .split("\n")
       .slice(2)
   ).toEqual([">  {", '>   "a": 1', "> }", '>  {"b":2}']);
+});
+
+it("a closing tag reads as a slash between words, so it drops an honest label", () => {
+  expect(labelled("<b>Ada")).toBe("b Ada");
+  expect(labelled("<b>Ada</b>")).toBeUndefined();
 });
