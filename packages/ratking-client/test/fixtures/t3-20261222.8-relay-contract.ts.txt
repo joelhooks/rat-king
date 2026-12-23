@@ -1,0 +1,17 @@
+export const RelayMail = Schema.Struct({
+  threadId: ThreadId,
+  runId: Schema.optional(RunId),
+  messageId: Schema.optional(MessageId),
+  mailId: NonBlankString,
+  sender: NonBlankString,
+  senderLabel: Schema.optional(Schema.String),
+  role: Schema.optional(Schema.Literals(["to", "copy"])),
+  quiet: Schema.optional(Schema.Boolean),
+  verdict: Schema.Literals(["Now", "Next", "Later", "Never"]),
+  reason: Schema.optional(Schema.String),
+  digestDueAt: Schema.optional(Schema.String),
+  summary: Schema.optional(Schema.String),
+  replyScope: Schema.optional(Schema.String),
+  askState: Schema.optional(Schema.Literals(["open", "expired", "answered"])),
+  acceptedAt: Schema.optional(Schema.String),
+});

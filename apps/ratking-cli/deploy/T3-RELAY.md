@@ -63,12 +63,16 @@ Reply priority uses IDs from sends admitted by the updated clients on the relay 
 A quoted message carries the sender's own label, such as a desk's callsign, as `senderLabel` beside the `sender` name. The label is the sender's claim, not proof of who they are, so check `sender` when it matters. The relay removes control characters, hidden characters and markup, and cuts it at 64 characters. It drops the label when the mail is unsigned, or when the label:
 
 - has "Joel" or "operator" as a whole word, including accented and full-width spellings;
-- has two words joined by a slash that aren't the sender's own address, which also drops honest labels such as "pause / resume";
+- has two words joined by a slash that aren't the sender's own address, which also drops honest labels such as "CI/CD desk" or "pause / resume";
 - mixes Latin letters with Armenian, Cherokee, Coptic, Cyrillic, Greek or Lisu ones.
 
-These checks don't catch everything. A label can still copy another agent's label or a name without a slash, such as `switchboard`. It can also hold a longer word such as "JoelHooks", a spaced-out name, small capitals, or look-alikes within one alphabet, such as "JoeI" with a capital i.
+These checks don't catch everything. A label can still copy another agent's label or a name without a slash, such as `switchboard`. It can also hold:
 
-T3 starts a new card at any quoted line that begins with `{` and reads as a mail header. The relay therefore puts one extra space before every body line that begins with `{`, so a message can't add a card in someone else's name.
+- a longer word such as "JoelHooks", a spaced-out name or small capitals;
+- look-alikes within one alphabet, such as "JoeI" with a capital i, "J0el", "Jıoel" or an all-Greek "ΙΟΕΛ";
+- an address with a doubled or unusual slash, such as `//`, `⧵` or `⟋`.
+
+T3 starts a new card at any quoted line that begins with `{` and reads as a mail header. The relay therefore puts one extra space before every body line that begins with `{`, so a message can't add a card in someone else's name. The tests check this with a pinned copy of T3's parser, `packages/ratking-client/test/fixtures/t3-20261222.8-relay-mail.ts.txt`. They can't see T3 change, so compare that file with `packages/client-runtime/src/relayMail.ts` at each T3 release and update it when they differ.
 
 The journal keeps the label in `t3_mail.sender_label`, a nullable column added at startup. Mail delivered before the upgrade has no stored label and gets none; mail still held gets its label when the relay reads it again. Release 37 and older ignore the column.
 
