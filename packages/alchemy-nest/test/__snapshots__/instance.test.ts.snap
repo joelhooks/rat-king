@@ -541,6 +541,7 @@ exports[`default plan preserves baseline with structural storage alarms 1`] = `
     "props": {
       "content": "import datetime
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -634,7 +635,10 @@ def record_unready_start(started):
     starts = [start for start in starts if start != started][1 - UNREADY_START_LIMIT:] + [started]
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     staged = path.with_suffix('.tmp')
-    staged.write_text(json.dumps(starts))
+    with staged.open('w') as file:
+        file.write(json.dumps(starts))
+        file.flush()
+        os.fsync(file.fileno())
     staged.replace(path)
     return len(starts)
 
@@ -1016,6 +1020,7 @@ TasksMax=2048
     "/home/example/.local/share/rat-king/bin/celld": "pinned binary 79a8253cff5d4e8a4a9f7a2611e393390f7fe9025f00e88467875b007c44866b",
     "/home/example/.local/share/rat-king/bin/storage-maintenance.py": "import datetime
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -1109,7 +1114,10 @@ def record_unready_start(started):
     starts = [start for start in starts if start != started][1 - UNREADY_START_LIMIT:] + [started]
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     staged = path.with_suffix('.tmp')
-    staged.write_text(json.dumps(starts))
+    with staged.open('w') as file:
+        file.write(json.dumps(starts))
+        file.flush()
+        os.fsync(file.fileno())
     staged.replace(path)
     return len(starts)
 

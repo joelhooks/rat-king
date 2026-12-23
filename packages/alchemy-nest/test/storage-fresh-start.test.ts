@@ -16,10 +16,15 @@ os.environ['HOME'] = case['home']
 boot = 0.0 if case['evidence'] == 'unset' else case['boot']
 clock = {'now': boot + case['tickAge'], 'slept': 0.0}
 requests, mutations, asked = [], [], []
+def fsync(descriptor):
+    if case['crashOnSync']: raise SystemExit(-9)
+os.fsync = fsync
 def sleep(seconds):
+    global boot
     clock['now'] += seconds
     clock['slept'] += seconds
     if clock['slept'] > case['killedAfter']: raise SystemExit(-15)
+    if clock['slept'] == case['restartedAfter']: boot = clock['now']
 time.sleep = sleep
 time.monotonic = lambda: clock['now']
 def systemctl(argv, **kwargs):
@@ -101,6 +106,7 @@ const unregistered = { Free: 0, Max: 0 };
 const run = (input: {
   readonly action: string;
   readonly boot?: number;
+  readonly crashOnSync?: boolean;
   readonly early?: unknown;
   readonly evidence?: string;
   readonly filerAge?: number;
@@ -110,6 +116,7 @@ const run = (input: {
   readonly masterAge?: number;
   readonly named: boolean;
   readonly readyAge: number;
+  readonly restartedAfter?: number;
   readonly restarts?: number;
   readonly tickAge: number;
 }) =>
@@ -130,12 +137,14 @@ const run = (input: {
       script.text,
       JSON.stringify({
         boot: 5000,
+        crashOnSync: false,
         early: unregistered,
         evidence: "ok",
         filerAge: 0,
         killedAfter: 9999,
         laterPage: false,
         masterAge: 0,
+        restartedAfter: -1,
         restarts: 0,
         ...input,
         arguments: input.named
@@ -407,6 +416,70 @@ it.effect.prop(
       expectAlarm(yield* run(never), "last 2 starts");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 8 } }
+);
+
+it.effect.prop(
+  "a crash while the record is written keeps the earlier record, and its folder is private",
+  { action, named },
+  (input) =>
+    Effect.gen(function* interruptedRecord() {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const layout = instanceLayout(host, input.named ? mischief : {});
+      const state = `${home}/.local/state/storage-maintenance`;
+      const record = `${state}/${layout.storeUnit}.${input.action}.json`;
+      const never = { ...input, home, readyAge: 9999, tickAge: 2 };
+
+      expect((yield* run(never)).code).toBe(0);
+
+      const earlier = yield* fs.readFileString(record);
+      const folder = yield* fs.stat(state);
+
+      expect(earlier).toBe("[5000000000]");
+      expect(folder.mode % 0o1000).toBe(0o700);
+
+      const crashed = yield* run({ ...never, boot: 5100, crashOnSync: true });
+
+      expect(crashed.code).toBe(-9);
+      expect(yield* fs.readFileString(record)).toBe(earlier);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 4 } }
+);
+
+it.effect.prop(
+  "a record that cannot be deleted only warns, and the job still does its work",
+  { action, named },
+  (input) =>
+    Effect.gen(function* stuckRecord() {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const layout = instanceLayout(host, input.named ? mischief : {});
+
+      yield* fs.makeDirectory(
+        `${home}/.local/state/storage-maintenance/${layout.storeUnit}.${input.action}.json`,
+        { recursive: true }
+      );
+
+      const outcome = yield* run({ ...input, home, readyAge: 0, tickAge: 90 });
+
+      expect(outcome.code).toBe(0);
+      expect(outcome.err).toContain("cannot clear the unready store record");
+      expect(outcome.mutations).toHaveLength(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 4 } }
+);
+
+it.effect.prop(
+  "a store restarted during the wait counts as a second unready start",
+  { action, named, restartedAfter: between(1, 28) },
+  (input) =>
+    Effect.gen(function* restartedMidWait() {
+      const outcome = yield* run({ ...input, readyAge: 9999, tickAge: 2 });
+
+      expectAlarm(outcome, "last 2 starts");
+      expect(outcome.slept).toBeGreaterThanOrEqual(30);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 6 } }
 );
 
 const Tick = Schema.Struct({
