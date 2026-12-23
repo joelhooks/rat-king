@@ -135,7 +135,7 @@ it.live(
       }, Effect.scoped);
 
       const refused = yield* ask("team/desk");
-      expect(refused.code).toBe(2);
+      expect(refused.code).toBe(3);
       expect(refused.printed).toMatchObject({
         error: { tag: "StandingUnavailable" },
         ok: false,

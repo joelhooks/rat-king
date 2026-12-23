@@ -7,7 +7,7 @@ import * as Schema from "effect/Schema";
 
 import { ServiceIssuer, Settings } from "./config.ts";
 import { configuredDocuments } from "./directory.ts";
-import { issuerCaller, IssuerError } from "./issuer.ts";
+import { issuerCaller } from "./issuer.ts";
 import { AgentName, canonicalName, didFor, isReserved } from "./name.ts";
 import { SecretStore } from "./secrets.ts";
 
@@ -36,7 +36,13 @@ const resolution = Effect.fn("RatKing.standingResolution")(function* resolution(
     : ("template" as const);
 });
 
-const refuse = (reason: string) => new IssuerError({ reason });
+export class StandingUnavailable extends Schema.TaggedError<StandingUnavailable>()(
+  "StandingUnavailable",
+  { permanent: Schema.Boolean, reason: Schema.String }
+) {}
+
+const refuse = (reason: string) =>
+  new StandingUnavailable({ permanent: true, reason });
 
 export const nameStanding = Effect.fn("RatKing.nameStanding")(
   function* nameStanding(requested: string) {
@@ -67,7 +73,15 @@ export const nameStanding = Effect.fn("RatKing.nameStanding")(
       method: "GET",
       nsid: GetStanding.Method.nsid,
       params: { did },
-    });
+    }).pipe(
+      Effect.mapError(
+        ({ reason, retryable, unreachable }) =>
+          new StandingUnavailable({
+            permanent: retryable !== true && unreachable !== true,
+            reason,
+          })
+      )
+    );
 
     const answer = yield* Schema.decodeUnknownEffect(GetStanding.Output)(
       body
@@ -90,6 +104,11 @@ export const nameStanding = Effect.fn("RatKing.nameStanding")(
   Deadline.timeoutOrElse({
     duration: "10 seconds",
     orElse: () =>
-      Effect.fail(refuse("The issuer did not answer within 10 seconds")),
+      Effect.fail(
+        new StandingUnavailable({
+          permanent: false,
+          reason: "The issuer did not answer within 10 seconds",
+        })
+      ),
   })
 );

@@ -51,6 +51,7 @@ export interface DirectorySources {
   readonly didTemplate?: string;
   readonly documents: ReadonlyMap<string, PublicDocument>;
   readonly omissions: Map<string, number>;
+  readonly reserved: ReadonlySet<string>;
 }
 
 const isName = Schema.is(AgentName);
@@ -62,12 +63,29 @@ const byName = Order.mapInput(
 
 const OMISSION_LOG_MS = 3_600_000;
 
-const omission = (row: HeldName, document: PublicDocument | undefined) => {
+const omission = (
+  row: HeldName,
+  document: PublicDocument | undefined,
+  sources: DirectorySources | undefined
+) => {
   if (!isName(row.name)) {
     return "invalid name";
   }
 
-  return document === undefined ? "no public document" : undefined;
+  if (row.malformed === "standing") {
+    return "malformed standing row";
+  }
+
+  if (document === undefined) {
+    return row.malformed === "document"
+      ? "malformed public document"
+      : "no public document";
+  }
+
+  return sources?.reserved.has(row.name) === true &&
+    !sources.documents.has(row.did)
+    ? "reserved name with an unconfigured DID"
+    : undefined;
 };
 
 const reportOmission = Effect.fn("Issuer.reportOmission")(
@@ -161,7 +179,9 @@ const listedDocument = Effect.fn("Issuer.listedDocument")(
     sources?: DirectorySources
   ) {
     const document = sources?.documents.get(row.did) ?? row.document;
-    const omitted = "held" in row ? omission(row, document) : undefined;
+
+    const omitted =
+      "held" in row ? omission(row, document, sources) : undefined;
 
     if (omitted === undefined) {
       return document ?? null;

@@ -4,7 +4,6 @@ import { Argument, Command } from "effect/cli";
 
 import type { Report } from "./output.ts";
 import { commonFlags, conclude } from "./session.ts";
-import { StandingUnavailable } from "./standing-unavailable.ts";
 
 export const standingCommand = Command.make(
   "standing",
@@ -20,8 +19,7 @@ export const standingCommand = Command.make(
             `🐀 standing ${standing.name} · ${standing.status} · ${standing.observedAt === null ? "not observed" : `observed ${standing.observedAt}`}`,
             `${standing.did} (${standing.resolved})`,
           ],
-        })),
-        Effect.mapError(({ reason }) => new StandingUnavailable({ reason }))
+        }))
       )
     )
 ).pipe(

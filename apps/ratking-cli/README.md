@@ -137,12 +137,12 @@ Health reads have a ten-second deadline. The server examines at most 10,000 deli
 }
 ```
 
-`did` is the DID it asked about. `resolved` says where that DID came from: `reserved` (this host's `reserved` map), `configured` (built from the template, and listed in one of this host's `documents` files) or `template` (built from the template only).
+`did` is the DID it asked about. `resolved` says where that DID came from: `reserved` (this host's `reserved` map), `configured` (built from the template, and listed in one of this host's `documents` files) or `template` (built from the template, and not found in those files). An unreadable `documents` file also reads as `template`.
 
 | `status` | Meaning | What an alarm should do |
 | --- | --- | --- |
 | `live` | The last lease the Mailbox published has not expired. | Nothing. |
-| `idle` | That lease expired or was released. | Treat it as no reader. |
+| `idle` | That lease expired or was released. | Treat it as probably no reader. A running reader whose pushes to the Issuer keep failing past the last published expiry also reads `idle`. |
 | `retired` | The Mailbox enforces a retirement. | Point the alarm at the successor. |
 | `unknown` | The DID has an identity, but the Issuer holds no usable standing for it. | It is not evidence of a reader, or of a stopped one. See below. |
 | `notFound` | The Issuer has no trace of the DID: not registered, not configured, never held, no cached document, no recorded retirement. | Fix the alarm. The name is misspelled, or this host lacks its `reserved` entry. |
@@ -153,9 +153,19 @@ Health reads have a ten-second deadline. The server examines at most 10,000 deli
 
 `observedAt` is when the Mailbox captured that standing, not when you asked. A healthy reader renews about every 150 seconds, so an `observedAt` up to that old is normal on a `live` name. After a crash the name reads `live` until its lease expires, at most five minutes. See [NAME-STATE.md](../mailbox/NAME-STATE.md#how-fresh-is-live).
 
-Every status above exits `0`, so read `status`, not only the exit code. A failed read exits `2` (`1` in a T3 thread) with `StandingUnavailable` and carries no `status`. It says nothing about the name; do not treat it as `unknown`. An invalid name, a host without a service issuer, a host that is not enrolled and a server without the method (HTTP 404) all fail this way. Local reserved names and aliases resolve. Roles do not: ask about the row a role points to.
+A failed read says `StandingUnavailable` and carries no `status`. It says nothing about the name; do not treat it as `unknown`.
 
-Each call costs one signed GET, one Issuer read by primary key plus the usual signer checks, and one replay-cache write. It opens no Mailbox, so polling it does not wake the name. The deadline is ten seconds.
+| Exit | Meaning | Causes |
+| --- | --- | --- |
+| `0` | The Issuer answered. Read `status`; `notFound` exits `0` too. |  |
+| `2` (`1` in a T3 thread) | Temporary: try again later. | No answer in ten seconds, server unreachable, HTTP 5xx, 408 or 429, or the host key could not be read. |
+| `3` | Permanent: fix it first, a retry alone gets the same answer. | Invalid name, no service issuer in this host's config, a host that is not enrolled, a server without the method (HTTP 404), any other refusal, or an answer this CLI cannot read. |
+
+A wrong flag, a missing name, or a CLI too old to have `standing` also exits `2`, but prints help text instead of JSON. Treat output that is not JSON as a broken caller, not an outage.
+
+Local reserved names and aliases resolve. Roles do not: ask about the row a role points to.
+
+Each call costs one signed GET, the usual signer checks with one replay-cache write, and up to six indexed Issuer lookups: up to four to see whether the DID is known, one for its standing row and one for a legacy retirement. It opens no Mailbox, so polling it does not wake the name. The deadline is ten seconds.
 
 ## Attention
 

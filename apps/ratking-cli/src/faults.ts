@@ -13,12 +13,12 @@ import type {
 } from "@rat-king/ratking-client/ratking";
 import type { SelfRetireError } from "@rat-king/ratking-client/retirement";
 import { secretRefusalFields } from "@rat-king/ratking-client/secret-guard";
+import type { StandingUnavailable } from "@rat-king/ratking-client/standing";
 import * as Match from "effect/Match";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
 import type { NotVerified } from "./not-verified.ts";
-import type { StandingUnavailable } from "./standing-unavailable.ts";
 
 export class Usage extends Schema.TaggedError<Usage>()("Usage", {
   accepted: Schema.String,
@@ -311,7 +311,9 @@ const promptOf = (fault: Fault, ground: Ground): PromptInput =>
       accepted:
         "an answer from the issuer; this failure says nothing about the name and is not an unknown",
       debug: "ratking standing --help",
-      fix: "rerun the same command once the reason above is fixed; it only reads, so a retry is safe",
+      fix: failure.permanent
+        ? "fix the reason above first; a retry alone gets the same answer"
+        : "rerun the same command later; it only reads, so a retry is safe",
       tag: failure._tag,
       why: failure.reason,
     })),
@@ -354,6 +356,7 @@ export const faulted = (fault: Fault, ground: Ground): Faulted => {
 
   const code = Match.value(fault).pipe(
     Match.tag("LeaseHeld", () => 4),
+    Match.tag("StandingUnavailable", ({ permanent }) => (permanent ? 3 : 2)),
     Match.tag("SelfRetireError", (failure) =>
       Match.value(failure.code).pipe(
         Match.when("LeaseLive", () => 4),

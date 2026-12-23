@@ -29,7 +29,11 @@ import { SecretStore } from "./secrets.ts";
 
 export class IssuerError extends Schema.TaggedError<IssuerError>()(
   "IssuerError",
-  { reason: Schema.String, unreachable: Schema.optionalKey(Schema.Boolean) }
+  {
+    reason: Schema.String,
+    retryable: Schema.optionalKey(Schema.Boolean),
+    unreachable: Schema.optionalKey(Schema.Boolean),
+  }
 ) {}
 
 export class Issuer extends Context.Service<
@@ -69,9 +73,15 @@ export const issuerCaller = (deps: {
   ) {
     const host = yield* Schema.decodeEffect(Schema.fromJsonString(Identity))(
       Redacted.value(
-        yield* store
-          .lease(service.host)
-          .pipe(Effect.mapError(fail("Host identity is not leasable")))
+        yield* store.lease(service.host).pipe(
+          Effect.mapError(
+            () =>
+              new IssuerError({
+                reason: "Host identity is not leasable",
+                retryable: true,
+              })
+          )
+        )
       )
     ).pipe(Effect.mapError(fail("Host identity secret is malformed")));
 
@@ -105,6 +115,7 @@ export const issuerCaller = (deps: {
                 : `${body.error}: ${body.message}`,
           }
         )})`,
+        retryable: response.status === 408 || response.status === 429,
         unreachable: response.status >= 500,
       });
     }

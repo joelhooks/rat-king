@@ -174,82 +174,100 @@ it.effect.prop(
   { arbitrary: { runs: 24 } }
 );
 
-const expectUnavailable = (result: {
-  readonly code: number | string;
-  readonly printed: Schema.Json;
-}) => {
+const expectUnavailable = (
+  result: {
+    readonly code: number | string;
+    readonly printed: Schema.Json;
+  },
+  code: number
+) => {
   expect(result.printed).toMatchObject({
     command: "standing",
     error: { tag: "StandingUnavailable" },
     ok: false,
   });
   expect(result.printed).not.toHaveProperty("status");
-  expect(result.code).toBe(2);
+  expect(result.code).toBe(code);
 };
 
-const refusals = {
+const answers = {
+  busy: { body: { error: "RateLimited" }, status: 429 },
   down: { body: { error: "MailboxUnavailable" }, status: 503 },
   malformed: { body: { did: TESTER, status: "awake" }, status: 200 },
   "older-server": { body: { error: "InvalidRequest" }, status: 404 },
+  unenrolled: { body: { error: "NotRegistered" }, status: 401 },
   "wrong-did": { body: { did: RESERVED, status: "live" }, status: 200 },
 } as const;
 
-it.effect.prop(
-  "an answer the issuer did not give, an invalid name and a host without a service issuer are failures with a non-zero exit, never an unknown",
-  {
-    fault: Schema.Literals([
-      "older-server",
-      "down",
-      "malformed",
-      "wrong-did",
-      "invalid-name",
-      "no-service-issuer",
-    ]),
-  },
-  ({ fault }) =>
-    Effect.gen(function* refuses() {
-      const local = fault === "invalid-name" || fault === "no-service-issuer";
+interface Fault {
+  readonly answer?: keyof typeof answers;
+  readonly code: number;
+  readonly name?: string;
+  readonly serviceIssuer?: boolean;
+}
 
-      const result = yield* run(
-        fault === "invalid-name" ? "Not A Name" : "tester",
-        () => Effect.succeed(refusals[local ? "down" : fault]),
-        { serviceIssuer: fault !== "no-service-issuer" }
-      );
+const faults: readonly Fault[] = [
+  { answer: "busy", code: 2 },
+  { answer: "down", code: 2 },
+  { answer: "malformed", code: 3 },
+  { answer: "older-server", code: 3 },
+  { answer: "unenrolled", code: 3 },
+  { answer: "wrong-did", code: 3 },
+  { code: 3, name: "Not A Name" },
+  { code: 3, serviceIssuer: false },
+];
 
-      expectUnavailable(result);
-      expect(result.calls).toHaveLength(local ? 0 : 1);
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  { arbitrary: { runs: 24 } }
+it.effect(
+  "every refusal is a failure without a status, never an unknown: exit 3 when a retry alone cannot help, exit 2 when it can",
+  () =>
+    Effect.forEach(
+      faults,
+      (fault) =>
+        Effect.gen(function* refuses() {
+          const result = yield* run(
+            fault.name ?? "tester",
+            () => Effect.succeed(answers[fault.answer ?? "down"]),
+            { serviceIssuer: fault.serviceIssuer ?? true }
+          );
+
+          expectUnavailable(result, fault.code);
+          expect(result.calls).toHaveLength(fault.answer === undefined ? 0 : 1);
+        }).pipe(Effect.scoped),
+      { discard: true }
+    ).pipe(Effect.provide(NodeServices.layer))
 );
 
-it.effect.prop(
+it.effect(
   "a silent issuer or key store fails standing at ten seconds, not before",
-  { silent: Schema.Literals(["issuer", "keys"]) },
-  ({ silent }) =>
-    Effect.gen(function* deadline() {
-      const reached = yield* Deferred.make<string>();
+  () =>
+    Effect.forEach(
+      ["issuer", "keys"],
+      (silent) =>
+        Effect.gen(function* deadline() {
+          const reached = yield* Deferred.make<string>();
 
-      const hang = Deferred.succeed(reached, silent).pipe(
-        Effect.andThen(Effect.never)
-      );
+          const hang = Deferred.succeed(reached, silent).pipe(
+            Effect.andThen(Effect.never)
+          );
 
-      const keys = SecretStore.of({
-        add: () => hang,
-        exists: () => hang,
-        lease: () => hang,
-      });
+          const keys = SecretStore.of({
+            add: () => hang,
+            exists: () => hang,
+            lease: () => hang,
+          });
 
-      const fiber = yield* run(
-        "tester",
-        () => hang,
-        silent === "keys" ? { keys } : {}
-      ).pipe(Effect.forkScoped);
+          const fiber = yield* run(
+            "tester",
+            () => hang,
+            silent === "keys" ? { keys } : {}
+          ).pipe(Effect.forkScoped);
 
-      yield* Deferred.await(reached);
-      yield* TestClock.adjust("9999 millis");
-      expect(fiber.pollUnsafe()).toBeUndefined();
-      yield* TestClock.adjust("1 millis");
-      expectUnavailable(yield* Fiber.join(fiber));
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  { arbitrary: { runs: 8 } }
+          yield* Deferred.await(reached);
+          yield* TestClock.adjust("9999 millis");
+          expect(fiber.pollUnsafe()).toBeUndefined();
+          yield* TestClock.adjust("1 millis");
+          expectUnavailable(yield* Fiber.join(fiber), 2);
+        }).pipe(Effect.scoped),
+      { discard: true }
+    ).pipe(Effect.provide(NodeServices.layer))
 );

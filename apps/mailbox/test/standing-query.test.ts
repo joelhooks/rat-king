@@ -51,8 +51,18 @@ const publicDocument = (id: string, key = "cached"): PublicDocument => ({
 
 const directory = (
   store: Layer.Layer<IssuerStore>,
-  documents: readonly PublicDocument[] = []
+  options: {
+    readonly documents?: readonly PublicDocument[];
+    readonly reserved?: readonly string[];
+    readonly views?: string;
+  } = {}
 ) => {
+  const {
+    documents = [],
+    reserved = [],
+    views = "names,retired,snapshot",
+  } = options;
+
   const omissions = new Map<string, number>();
 
   return Effect.fn("StandingTest.query")(function* query(
@@ -69,13 +79,13 @@ const directory = (
       },
       omissions,
       policy: {
-        config: Option.some({ didTemplate: template, reserved: [] }),
+        config: Option.some({ didTemplate: template, reserved }),
         operators: [],
         staticDids: new Set(documents.map(({ id }) => id)),
       },
       request: { input: undefined, method: "GET", nsid, params },
       store,
-      views: projectionViews("names,retired,snapshot"),
+      views: projectionViews(views),
     });
 
     expect(result.status).toBe(200);
@@ -335,6 +345,10 @@ const Row = Schema.Struct({
     "held-conflict",
     "held-badly-named",
     "held-off-template",
+    "held-malformed-document",
+    "held-malformed-standing",
+    "held-reserved",
+    "held-reserved-configured",
   ]),
   status: Schema.Literals(["live", "idle", "retired"]),
 });
@@ -345,11 +359,19 @@ const configured: ReadonlySet<string> = new Set([
   "held-configured",
   "held-rotated",
   "issued-rotated",
+  "held-reserved-configured",
+]);
+
+const reasons: ReadonlyMap<string, string> = new Map([
+  ["held-undocumented", "no public document"],
+  ["held-badly-named", "invalid name"],
+  ["held-malformed-document", "malformed public document"],
+  ["held-malformed-standing", "malformed standing row"],
+  ["held-reserved", "reserved name with an unconfigured DID"],
 ]);
 
 const unlisted: ReadonlySet<string> = new Set([
-  "held-undocumented",
-  "held-badly-named",
+  ...reasons.keys(),
   "held-off-template",
 ]);
 
@@ -381,7 +403,11 @@ const capture = () => {
 
   const layer = Logger.layer([
     Logger.make(({ fiber }) => {
-      omitted.push(fiber.getRef(References.CurrentLogAnnotations).did);
+      const { did: omittedDid, reason } = fiber.getRef(
+        References.CurrentLogAnnotations
+      );
+
+      omitted.push([omittedDid, reason]);
     }),
   ]);
 
@@ -399,7 +425,7 @@ const shown = (filter: string, status: string) => {
 };
 
 it.effect.prop(
-  "projected listNames pages issued and held names in order, filters both by real standing, hides retired by default, prefers the configured document, and logs each held name it cannot list once; a snapshot read lists only issued names",
+  "projected listNames pages issued and held names in order, filters both by real standing, hides retired by default, prefers the configured document, and leaves out and logs once each held name it cannot list, whatever else is on the page; a snapshot read lists only issued names",
   {
     filter: Schema.Literals([
       "",
@@ -459,17 +485,29 @@ it.effect.prop(
 
             if (row.origin === "held-conflict") {
               tx.observe({ ...state, leaseExpiresAt: 1 });
+            } else if (row.origin === "held-malformed-document") {
+              sql.exec(
+                "UPDATE issuer_documents SET document='{' WHERE did=?",
+                row.did
+              );
+            } else if (row.origin === "held-malformed-standing") {
+              sql.exec(
+                "UPDATE name_state SET retirement_json='[]' WHERE did=?",
+                row.did
+              );
             }
           }
         })
       ).pipe(Effect.provide(store));
 
-      const query = directory(
-        store,
-        names
+      const query = directory(store, {
+        documents: names
           .filter(({ origin }) => configured.has(origin))
-          .map((row) => publicDocument(row.did, "configured"))
-      );
+          .map((row) => publicDocument(row.did, "configured")),
+        reserved: names
+          .filter(({ origin }) => origin.startsWith("held-reserved"))
+          .map(({ name }) => name),
+      });
 
       const log = capture();
 
@@ -537,29 +575,32 @@ it.effect.prop(
         names
           .filter(
             (row) =>
-              ["held-undocumented", "held-badly-named"].includes(row.origin) &&
-              row.status !== "retired" &&
+              reasons.has(row.origin) &&
+              (row.status !== "retired" ||
+                row.origin === "held-malformed-standing") &&
               row.name.includes(match.toLowerCase())
           )
           .toSorted((left, right) => (left.name < right.name ? -1 : 1))
-          .map((row) => row.did)
+          .map((row) => [row.did, reasons.get(row.origin)])
       );
     }).pipe(Effect.scoped)
 );
 
 it.effect.prop(
-  "getStanding answers notFound only for a DID the issuer has no trace of; every other DID without a usable observation is unknown",
+  "getStanding answers notFound only for a DID the issuer has no trace of; with the names view on it reads the observation, with it off it reads only the legacy retirement index, and otherwise it is unknown",
   {
+    names: Schema.Boolean,
     source: Schema.Literals([
       "none",
       "registered",
       "configured",
       "cached",
       "conflict",
+      "held",
       "retired-index",
     ]),
   },
-  ({ source }) =>
+  ({ names, source }) =>
     Effect.gen(function* traces() {
       const { sql } = yield* testStoreFor("did:web:issuer.example.invalid");
       const store = issuerStore(sql);
@@ -584,6 +625,8 @@ it.effect.prop(
             );
           } else if (source === "cached") {
             tx.cacheAuthDocument(document);
+          } else if (source === "held") {
+            tx.observe(state);
           } else if (source === "conflict") {
             tx.observe(state);
             tx.observe({ ...state, leaseExpiresAt: 3 });
@@ -593,14 +636,19 @@ it.effect.prop(
         })
       ).pipe(Effect.provide(store));
 
-      const body = yield* directory(
-        store,
-        source === "configured" ? [document] : []
-      )(GetStanding.Method.nsid, { did });
+      const body = yield* directory(store, {
+        documents: source === "configured" ? [document] : [],
+        views: names ? "names" : "degraded",
+      })(GetStanding.Method.nsid, { did });
+
+      const known = names
+        ? { held: { observedAt: isoTime(1), status: "live" } }
+        : { "retired-index": { status: "retired" } };
 
       expect(JSON.parse(body)).toEqual({
         did,
         status: source === "none" ? "notFound" : "unknown",
+        ...Object.entries(known).find(([traced]) => traced === source)?.[1],
       });
     }).pipe(Effect.scoped)
 );

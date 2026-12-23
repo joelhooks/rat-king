@@ -1,6 +1,6 @@
 import { Parent } from "@rat-king/lexicon/identity.listNames";
 import type { XrpcFailure } from "@rat-king/lexicon/xrpc-failure";
-import { Context, Layer, Schema } from "effect";
+import { Context, Layer, Option, Schema } from "effect";
 import type { Effect } from "effect";
 
 import { Document } from "./auth.ts";
@@ -14,6 +14,7 @@ import {
   decodeProjection,
   finishTicket,
   observeName,
+  projectionOption,
   projectionTables,
   seededProjection,
   stateColumns,
@@ -56,6 +57,7 @@ export interface HeldName extends Omit<
 > {
   readonly document?: PublicDocument;
   readonly held: true;
+  readonly malformed?: "document" | "standing";
 }
 
 export interface RetiredName extends RetirementValue {
@@ -196,11 +198,44 @@ const NameRow = Schema.Struct({
 
 const HeldRow = Schema.Struct({
   did: Schema.String,
-  document: Schema.NullOr(Schema.fromJsonString(Document)),
+  document: Schema.Unknown,
   name: Schema.String,
-  observation: NameRow.fields.observation,
   roleTarget: Schema.Number,
 });
+
+const heldDocument = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Document)
+);
+
+const heldName = (
+  { document, roleTarget, ...decoded }: typeof HeldRow.Type,
+  standing: ReturnType<typeof projectionOption>
+): HeldName => {
+  const entry = {
+    ...decoded,
+    held: true as const,
+    roleTarget: roleTarget === 1,
+  };
+
+  if (Option.isNone(standing)) {
+    return { ...entry, malformed: "standing" };
+  }
+
+  const observation = seededProjection(standing.value);
+
+  if (observation !== undefined) {
+    Object.assign(entry, { observation });
+  }
+
+  if (document === null) {
+    return entry;
+  }
+
+  return Option.match(heldDocument(document), {
+    onNone: (): HeldName => ({ ...entry, malformed: "document" }),
+    onSome: (value): HeldName => ({ ...entry, document: value }),
+  });
+};
 
 const matches = (column: string) =>
   `(? = '' OR CASE WHEN substr(?, -1) = '/' THEN substr(lower(${column}), 1, length(?)) = lower(?) ELSE instr(lower(${column}), lower(?)) > 0 END)`;
@@ -488,7 +523,7 @@ export const issuerStore = (sql: Sql) => {
 
       return Array.from(
         sql.exec(
-          `SELECT held.name,held.did,document,EXISTS(SELECT 1 FROM roles WHERE roles.target=held.name) AS roleTarget,${observationJson}
+          `SELECT held.name,held.did,document,EXISTS(SELECT 1 FROM roles WHERE roles.target=held.name) AS roleTarget,${stateColumns}
           FROM (SELECT did,replace(substr(did,?,length(did)-?),'.','/') AS name FROM name_state
             WHERE length(did)>? AND substr(did,1,?)=? AND substr(did,length(did)-?+1)=?) AS held
           JOIN name_state ON name_state.did=held.did LEFT JOIN issuer_documents ON issuer_documents.did=held.did
@@ -509,26 +544,11 @@ export const issuerStore = (sql: Sql) => {
           match,
           limit
         ),
-        (row) => {
-          const { document, observation, roleTarget, ...decoded } =
-            Schema.decodeUnknownSync(HeldRow)(row);
-
-          const entry = {
-            ...decoded,
-            held: true as const,
-            roleTarget: roleTarget === 1,
-          };
-
-          if (document !== null) {
-            Object.assign(entry, { document });
-          }
-
-          if (observation !== null) {
-            Object.assign(entry, { observation });
-          }
-
-          return entry;
-        }
+        (row) =>
+          heldName(
+            Schema.decodeUnknownSync(HeldRow)(row),
+            projectionOption(row)
+          )
       );
     },
     identified: (did) =>

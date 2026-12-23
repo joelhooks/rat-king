@@ -7,6 +7,7 @@ import { Effect, Layer, Option, Schema } from "effect";
 
 import { Caller } from "./caller.ts";
 import { failure } from "./failure.ts";
+import { NAMES_RECEIVERS_TREAT_AS_OPERATOR } from "./issuer-policy.ts";
 import type { PublicDocument } from "./issuer-policy.ts";
 import type { IssuerStore } from "./issuer-store.ts";
 import {
@@ -110,6 +111,13 @@ export const routeIssuer = (input: {
     const sources = {
       documents: new Map(documents.map((entry) => [entry.id, entry])),
       omissions,
+      reserved: new Set([
+        ...NAMES_RECEIVERS_TREAT_AS_OPERATOR,
+        ...policy.config.pipe(
+          Option.map(({ reserved }) => reserved),
+          Option.getOrElse((): readonly string[] => [])
+        ),
+      ]),
     };
 
     if (Option.isSome(policy.config)) {
