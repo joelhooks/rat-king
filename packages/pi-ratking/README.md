@@ -37,6 +37,8 @@ Pi's own retries, and an overflow it compacts and retries, belong to the same tu
 
 A turn a person stopped is still `done` with `aborted`. If the stop interrupts a retry, that record waits two seconds: a Pi that quits in that time reports the failure instead. A Pi killed outright reports nothing itself.
 
+Esc while Pi waits to retry cancels only the retry, not the run, so the failure stands. With no mail queued it is reported as `blocked` and wakes the owner. With mail queued, Pi carries on into that mail and the session looks the same as a real retry, so the failure is not reported: the owner hears only how that run ends.
+
 ## Attention
 
 The reader fetches its own private preferences and public status at startup. Private `putPreferences` and `putStatus` receipts refresh that snapshot. `attentionLevers` defaults to false; `RATKING_ATTENTION=1|0` overrides the host setting. With the flag off, delivery stays unchanged. Deploy the widened mailbox first, restart readers with the flag off, then enable levers separately.

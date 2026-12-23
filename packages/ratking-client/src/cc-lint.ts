@@ -54,7 +54,7 @@ const escaped = (text: string) =>
 
 const END = String.raw`(?![\w/-])`;
 
-const ASK_LINE = String.raw`^[\s>*_-]*(?:asked of you:|ask for|question for)\s*:?\s*@?`;
+const ASK_LINE = String.raw`^(?:[^\S\n\r\u2028\u2029]|[>*_-])*(?:asked of you:|ask for|question for)\s*(?::\s*)?@?`;
 
 const patterns = (form: string) => [
   new RegExp(String.raw`(?<![\w/@-])@${escaped(form)}${END}`, "iu"),

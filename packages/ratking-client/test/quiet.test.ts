@@ -6,7 +6,11 @@ import {
   Reasons,
   Verdicts,
 } from "@rat-king/ratking-client/attend";
-import { fyiHint, quietHint } from "@rat-king/ratking-client/cc-lint";
+import {
+  ccAddressed,
+  fyiHint,
+  quietHint,
+} from "@rat-king/ratking-client/cc-lint";
 import {
   recipientLevels,
   recipientLines,
@@ -204,6 +208,34 @@ it.prop(
     expect(hint("Status", `${blank}\nplease check`)).toContain("peer");
     expect(performance.now() - started).toBeLessThan(2000);
   }
+);
+
+const addressed = (body: string) =>
+  Option.map(
+    ccAddressed({ cc: ["peer"], texts: [body], to: "owner" }),
+    ({ snippet }) => snippet
+  );
+
+it.prop(
+  "the cc check and the FYI hint read 200,000 blank characters without stalling the sender, and still see the ask after them",
+  [
+    Schema.Literals(["\n", " ", "\r\n", "\r", "\u2028", "> ", "\n- "]),
+    Schema.Literals(["", "ask for", "ask for:"]),
+  ],
+  ([filler, lead]) => {
+    const started = performance.now();
+    const blank = `${lead}${filler.repeat(200_000 / filler.length)}`;
+
+    expect(addressed(`${blank}.`)).toEqual(Option.none());
+    expect(fyiHint({ body: `FYI: done${blank}.`, to: "peer" })).toContain(
+      "FYI"
+    );
+    expect(addressed(`${blank}\n> ask for: @peer`)).toEqual(
+      Option.some("> ask for: @peer")
+    );
+    expect(performance.now() - started).toBeLessThan(2000);
+  },
+  { arbitrary: { runs: 40 }, timeout: 60_000 }
 );
 
 const OldPayload = Schema.Struct({
