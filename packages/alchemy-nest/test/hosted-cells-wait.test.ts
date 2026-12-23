@@ -6,6 +6,10 @@ import { expect } from "vitest";
 
 import { cellsStack, cellsStage } from "../../../stacks/cells/stack.ts";
 import { fleetCelldBinary } from "../../../stacks/nest/celld-build.ts";
+import { Celld } from "../src/celld.ts";
+import { instanceDeleteCustody } from "../src/delete-custody.ts";
+import { instanceLayout } from "../src/instance.ts";
+import { ObjectStore } from "../src/object-store.ts";
 import { operatorBundle } from "../src/operator-build.ts";
 import { SecretSource } from "../src/secret-source.ts";
 import { checkedStack } from "./checked-stack.ts";
@@ -51,6 +55,9 @@ test.provider(
           : undefined;
 
       expect(upstream).toHaveProperty(["celld/storage-wait"]);
+      expect(plan.resources["celld/storage-wait"]).toMatchObject({
+        props: { mode: 0o600 },
+      });
 
       yield* checkedStack(scratch).deploy(cellsStack(input));
 
@@ -97,5 +104,52 @@ test.provider(
           `pinned binary ${expected}`
         );
       }
+    }).pipe(Effect.provide(NodePath.layer))
+);
+
+test.provider(
+  "a named instance with the store wait may delete every file it writes",
+  (scratch) =>
+    Effect.gen(function* custody() {
+      const props = {
+        dataRoot: "/srv/example/one",
+        instance: "one",
+        portBase: 31_440,
+      };
+
+      yield* checkedStack(scratch).deploy(
+        Effect.gen(function* named() {
+          const slice = yield* ObjectStore.Slice({
+            home: host.home,
+            instance: props.instance,
+          });
+
+          const bucket = yield* ObjectStore.Bucket("store", {
+            ...props,
+            credentials: input.credentials,
+            host,
+            name: "one-cells",
+            restartGate: false,
+            slice: slice.sha256,
+          });
+
+          return yield* Celld.Node("celld", {
+            bucket,
+            host,
+            storageWaitBundle: "invented",
+          });
+        })
+      );
+
+      const written = [...(yield* Rendered).files.keys()].filter((path) =>
+        path.includes("/one")
+      );
+
+      expect(written).toContain(
+        `${host.home}/.local/share/one/bin/storage-wait.mjs`
+      );
+      expect(
+        instanceDeleteCustody(host.home, instanceLayout(host, props)).files
+      ).toEqual(expect.arrayContaining(written));
     }).pipe(Effect.provide(NodePath.layer))
 );
