@@ -1,9 +1,12 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import { Turn } from "@rat-king/lexicon/turns";
+import type { Settings } from "@rat-king/ratking-client/config";
 import { RatKing, ReaderState } from "@rat-king/ratking-client/ratking";
 import { Effect, FileSystem, Layer, Option, Schema } from "effect";
+import type { Scope } from "effect";
 import { HttpClient } from "effect/http";
+import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
 import type { TurnOutcome } from "../src/turn-outcome.ts";
@@ -16,9 +19,23 @@ const Run = Schema.Struct({
   cut: Schema.Boolean,
   failed: Schema.Boolean,
   next: Schema.Literals(["settled", "stopped", "recovered", "queued"]),
+  waits: Schema.Boolean,
 });
 
-const History = Schema.Array(Run).check(Schema.isMaxLength(5));
+const History = Schema.Array(Run).check(Schema.isMaxLength(4));
+
+const settledFailure: typeof Run.Type = {
+  cut: false,
+  failed: true,
+  next: "settled",
+  waits: false,
+};
+
+const stopThenSlowRetry: readonly (typeof Run.Type)[] = [
+  { ...settledFailure, next: "stopped" },
+  { ...settledFailure, next: "recovered", waits: true },
+  settledFailure,
+];
 
 const failure: TurnOutcome = { reason: "error: refused", state: "blocked" };
 
@@ -29,7 +46,7 @@ const expectedRecords = (history: typeof History.Type) => {
   let n = FIRST;
   let recovery = false;
 
-  for (const [index, { cut, failed, next }] of history.entries()) {
+  for (const [index, { cut, failed, next, waits }] of history.entries()) {
     if (!recovery) {
       n += 1;
       records.push(`working:${n}`);
@@ -44,7 +61,7 @@ const expectedRecords = (history: typeof History.Type) => {
     recovery = failed && next === "recovered" && !final;
 
     if (!recovery) {
-      const heard = failed && (next !== "stopped" || final);
+      const heard = failed && (next !== "stopped" || (final && !waits));
       records.push(`${heard ? "blocked" : "done"}:${n}`);
     }
   }
@@ -108,12 +125,19 @@ const replay = (history: typeof History.Type, liveAt: number) =>
 
     const counts: number[] = [];
 
-    const steps = [
-      ...history.flatMap(({ cut, failed, next }, index) => {
+    const steps: readonly Effect.Effect<
+      void,
+      never,
+      RatKing | Scope.Scope | Settings
+    >[] = [
+      ...history.flatMap(({ cut, failed, next, waits }, index) => {
         const before = history[index - 1];
 
         return [
-          turns.working(before?.failed === true && before.next === "recovered"),
+          turns.working(
+            before?.failed === true &&
+              (before.next === "recovered" || before.next === "stopped")
+          ),
           turns.ended({
             earlier: cut ? [failure] : [],
             last: failed ? failure : stop,
@@ -121,6 +145,16 @@ const replay = (history: typeof History.Type, liveAt: number) =>
           next === "settled" || next === "stopped"
             ? turns.settled(next === "stopped")
             : Effect.void,
+          next === "stopped"
+            ? turns
+                .release()
+                .pipe(
+                  Effect.provide(layer),
+                  Effect.forkScoped({ startImmediately: true }),
+                  Effect.asVoid
+                )
+            : Effect.void,
+          waits ? TestClock.adjust("3 seconds") : Effect.void,
         ];
       }),
       turns.quit(),
@@ -142,8 +176,9 @@ const replay = (history: typeof History.Type, liveAt: number) =>
 it.effect.prop(
   "each failure Pi did not recover from and no person stopped is reported once, even when a new turn follows at once",
   [History],
-  ([history]) =>
+  ([rest]) =>
     Effect.gen(function* everyFailure() {
+      const history = [...stopThenSlowRetry, ...rest];
       const { sent } = yield* replay(history, 0);
 
       expect(sent).toEqual(expectedRecords(history));
@@ -153,21 +188,24 @@ it.effect.prop(
 
 it.effect.prop(
   "a reader that goes live late announces the current turn, and never drops the latest failure it missed",
-  [History, Schema.Int.check(Schema.isBetween({ maximum: 15, minimum: 0 }))],
-  ([history, at]) =>
+  [History],
+  ([middle]) =>
     Effect.gen(function* lateReader() {
-      const liveAt = at % (history.length * 3 + 1);
+      const history = [settledFailure, ...middle, settledFailure];
       const early = yield* replay(history, 0);
-      const late = yield* replay(history, liveAt);
-      const seen = early.sent.slice(0, early.counts[liveAt]);
 
-      expect(late.sent).toEqual([
-        ...(seen.at(-1)?.startsWith("blocked") === true
-          ? []
-          : seen.filter((record) => record.startsWith("blocked")).slice(-1)),
-        ...seen.slice(-1),
-        ...early.sent.slice(seen.length),
-      ]);
+      for (const [liveAt, count] of early.counts.entries()) {
+        const late = yield* replay(history, liveAt);
+        const seen = early.sent.slice(0, count);
+
+        expect(late.sent).toEqual([
+          ...(seen.at(-1)?.startsWith("blocked") === true
+            ? []
+            : seen.filter((record) => record.startsWith("blocked")).slice(-1)),
+          ...seen.slice(-1),
+          ...early.sent.slice(seen.length),
+        ]);
+      }
     }),
-  { arbitrary: { runs: 60 }, timeout: 30_000 }
+  { arbitrary: { runs: 20 }, timeout: 30_000 }
 );
