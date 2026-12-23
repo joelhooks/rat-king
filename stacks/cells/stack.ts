@@ -22,6 +22,7 @@ export const cellsStack = Effect.fn("Cells.stack")(function* cellsStack(input: {
   readonly backupRoot: string;
   readonly commit: string;
   readonly version: string;
+  readonly celldBinary?: ReturnType<typeof fleetCelldBinary>;
   readonly sealedSidecar?: {
     readonly credentialId: string;
     readonly revision: string;
@@ -58,7 +59,7 @@ export const cellsStack = Effect.fn("Cells.stack")(function* cellsStack(input: {
   });
 
   const node = yield* Celld.Node("celld", {
-    binary: fleetCelldBinary(host.home),
+    binary: input.celldBinary ?? fleetCelldBinary(host.home),
     bucket,
     host,
     memoryMax: "3G",

@@ -35,9 +35,13 @@ export const instanceDeleteCustody = (home: string, layout: InstanceLayout) => {
   const files = [
     `${layout.dataRoot}/.mailbox-restore-objects.tar`,
     ...units.map((name) => `${home}/.config/systemd/user/${name}`),
-    ...["celld", "weed", "restart-gate.mjs", "storage-maintenance.py"].map(
-      (name) => `${layout.bin}/${name}`
-    ),
+    ...[
+      "celld",
+      "weed",
+      "restart-gate.mjs",
+      "storage-maintenance.py",
+      "storage-wait.mjs",
+    ].map((name) => `${layout.bin}/${name}`),
     ...["s3.json", "celld.env", "bindings.json"].map(
       (name) => `${layout.configuration}/${name}`
     ),

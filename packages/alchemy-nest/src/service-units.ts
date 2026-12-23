@@ -227,7 +227,7 @@ export const nodeUnit = (
           : [
               [
                 "ExecStartPre",
-                `-/usr/local/bin/node ${quote(input.storageWait.path)} ${storeListener.address} before-node${gateArguments(input.layout)}`,
+                `-/usr/bin/timeout -k 5 150 /usr/local/bin/node ${quote(input.storageWait.path)} ${storeListener.address} before-node${gateArguments(input.layout)}`,
               ] satisfies readonly [string, string],
             ]),
         ...(input.storageDiagnostic === undefined

@@ -147,7 +147,7 @@ it.effect.prop(
           : [
               [
                 `${instance}-celld.service`,
-                `ExecStartPre=-/usr/local/bin/node "/home/example/.local/share/${instance}/bin/restart-gate.mjs" 127.0.0.1 before-node${named ? ' "one" 31440 "/srv/example/one"' : ""}`,
+                `ExecStartPre=-/usr/bin/timeout -k 5 150 /usr/local/bin/node "/home/example/.local/share/${instance}/bin/storage-wait.mjs" 127.0.0.1 before-node${named ? ' "one" 31440 "/srv/example/one"' : ""}`,
               ],
             ]
       );

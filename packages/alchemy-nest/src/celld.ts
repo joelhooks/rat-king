@@ -89,7 +89,7 @@ export const Node = (id: string, props: CelldProps) =>
         : yield* RemoteFile("storage-wait", {
             content: props.storageWaitBundle,
             mode: 0o600,
-            path: Output.interpolate`${bucket.bin}/restart-gate.mjs`,
+            path: Output.interpolate`${bucket.bin}/storage-wait.mjs`,
           });
 
     const declaration = instanceNodeUnit(host, layout, {

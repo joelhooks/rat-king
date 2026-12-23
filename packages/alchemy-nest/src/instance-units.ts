@@ -59,7 +59,7 @@ export const instanceNodeUnit = (
     storageDiagnostic: `${layout.bin}/storage-maintenance.py`,
     storageWait:
       limits.storageWait === true
-        ? { path: `${layout.bin}/restart-gate.mjs` }
+        ? { path: `${layout.bin}/storage-wait.mjs` }
         : undefined,
     workerIPv4: address,
   });
