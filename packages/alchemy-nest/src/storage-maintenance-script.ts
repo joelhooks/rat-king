@@ -1,5 +1,6 @@
 export const maintenancePrelude = String.raw`import datetime
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -91,7 +92,10 @@ def record_unready_start(started):
     starts = [start for start in starts if start != started][1 - UNREADY_START_LIMIT:] + [started]
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     staged = path.with_suffix('.tmp')
-    staged.write_text(json.dumps(starts))
+    with staged.open('w') as file:
+        file.write(json.dumps(starts))
+        file.flush()
+        os.fsync(file.fileno())
     staged.replace(path)
     return len(starts)
 
