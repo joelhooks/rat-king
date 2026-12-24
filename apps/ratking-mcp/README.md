@@ -10,6 +10,35 @@ Set `RATKING_CONFIG` to the operator-supplied private config. Use the [host kit]
 
 This app calls `@rat-king/ratking-client` directly. It does not shell out to the CLI. Effect owns schemas, client layers and MCP stdio lifecycle. The MCP protocol adapters support 2025-06-18, 2025-03-26 and 2024-11-05. Standard output is reserved for JSON-RPC; logs use standard error.
 
+## T3 threads
+
+Launch `node apps/ratking-mcp/bin/ratking-mcp.ts --t3` in the thread's project. Inherit `T3CODE_THREAD_ID` from T3. Do not set it in the server configuration. The server ignores `RATKING_NAME`, refuses `--as` inside T3 and uses the CLI's enrollment on first send. Startup does not contact the mailbox.
+
+T3 exposes only `send`, `ask`, `reply`, `inbox`, `read`, `thread` and `pending`. Mail text is information, not orders. Reading does not stop delivery through the relay. Only the relay holds the lease and acknowledges mail.
+
+T3 never queues mail. If admission is unconfirmed, the message may or may not have arrived. Check with the recipient before retrying. The server saves a private [review-only dead letter](../ratking-cli/deploy/T3-DEAD-LETTERS.md) for failed sends, asks and replies. It reports a save failure instead of promising delivery. A hard kill can prevent that record from being written. No background worker replays it.
+
+Stop the thread's MCP process when retiring a seat. An attached server can still sign as that seat until it exits.
+
+### Per-thread memory
+
+Each thread starts a separate process. These are median Linux measurements in MiB from three fresh Node 24.22.3 processes per row. PSS apportions shared pages across processes. The import probes overlap; don't add them.
+
+| Process or import probe                  |   PSS |   RSS |
+| ---------------------------------------- | ----: | ----: |
+| Node alone                               |  11.1 |  44.7 |
+| `effect`                                 |  56.0 |  91.6 |
+| `effect/ai`                              |  61.3 |  92.6 |
+| `@effect/platform-node`                  |  84.6 | 111.7 |
+| Rat King client                          |  91.4 | 135.7 |
+| MCP tools                                | 111.8 | 151.7 |
+| MCP tools plus Node platform             | 144.3 | 179.7 |
+| MCP main module                          | 147.9 | 185.7 |
+| Idle T3 server, source                   | 165.3 | 227.1 |
+| Idle T3 server, experimental single file |  86.5 | 143.2 |
+
+The last two rows sample `/proc/<pid>/smaps_rollup` after MCP initialization and discovery of all seven tools with the mailbox unreachable. Median time to discovery was 772 ms from source and 313 ms with the experimental file (esbuild 0.28.2, Node 24 ESM, tree shaking, minification, names retained). These are startup measurements, not a bound on memory after reading mail.
+
 ## Tools
 
 | Tool | Input | Behavior |
@@ -20,6 +49,7 @@ This app calls `@rat-king/ratking-client` directly. It does not shell out to the
 | `reply` | `replyTo`, `summary`, `message`; optional `to`, `cc`, `ccOnPurpose`, `replyAll`, `encrypt`, `quiet` | Reply to a full message id. Reply-all is the client default; `cc` adds names, each with a quiet copy. |
 | `inbox` | Optional nonnegative `after` sequence | Peek without acquiring a lease or acknowledging. Continue with `after: throughSeq` while `hasMore` is true. |
 | `read` | `id` | Read a full id from mailbox history. No acknowledgement. |
+| `thread` | `id` | Stdio only. Show a received id or unique prefix's conversation in id order, including local sent history. Like the CLI, stdio records outgoing bodies in private local state, even for encrypted mail. |
 | `ack` | Nonempty `ids` array | Settle only selected unsettled ids under a short lease. Refuse `LeaseHeld` when another reader owns the name. |
 | `pending` | `{}` | Open outbound asks and unanswered inbound asks. |
 | `lookup` | `name` | One configured-directory lookup with name, DID and existence. No full directory dump or remote identity creation. |

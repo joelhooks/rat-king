@@ -17,6 +17,7 @@ import {
   Schema,
 } from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
+import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
 import { harness } from "../../../packages/pi-ratking/test/harness.ts";
@@ -24,7 +25,7 @@ import { cliLogger, runRatking } from "../src/main.ts";
 import { Wiring } from "../src/session.ts";
 import { captured, fakeMailbox, people, seeded } from "./fixture.ts";
 
-it.live.prop(
+it.effect.prop(
   "a CLI-only send repairs accepted receipts without replaying or expiring unrelated parked mail",
   [Schema.Boolean],
   ([expired]) =>
@@ -107,6 +108,10 @@ it.live.prop(
       expect(yield* readReceipts(state, { from: "tester" })).toContainEqual(
         expect.objectContaining({ id, senderSession: "original" })
       );
+      yield* TestClock.adjust(Outbox.IN_FLIGHT_MS + 1);
+      yield* Outbox.repairReceipts(paths, { alive: () => true, pid: 1 });
+
+      expect(yield* fs.readDirectory(paths.queue)).toHaveLength(1);
       expect(yield* Outbox.count(paths)).toBe(1);
       expect(yield* fs.exists(paths.failed)).toBe(false);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),

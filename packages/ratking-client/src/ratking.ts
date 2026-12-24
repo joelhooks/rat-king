@@ -103,6 +103,7 @@ import {
   successionRetryDelay,
   UNIDENTIFIED,
 } from "./lease-recovery.ts";
+import { withLock } from "./lock.ts";
 import {
   AgentName,
   addressedElsewhere,
@@ -399,6 +400,7 @@ export interface FilterArrival {
 }
 
 export interface PeekOptions {
+  readonly refreshAsks?: boolean;
   readonly afterSeq?: number;
   readonly all?: boolean;
 }
@@ -1943,7 +1945,25 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
             yield* route.record(direct);
           } else {
             const journal = yield* Deferred.await(asks);
-            const original = yield* journal.match(inbound);
+
+            const original = yield* journal.match(inbound).pipe(
+              Effect.catchTag("NotDelivered", () =>
+                Effect.gen(function* cachedAsk() {
+                  yield* Effect.logWarning(
+                    "Rat King could not reconcile the ask journal; showing mail using cached asks."
+                  );
+                  const pending = yield* journal.pending;
+
+                  return Option.fromNullishOr(
+                    pending.find(
+                      (ask) =>
+                        ask.did === inbound.did &&
+                        Option.contains(inbound.replyTo, ask.id)
+                    )
+                  );
+                })
+              )
+            );
 
             if (Option.isSome(original)) {
               Object.assign(inbound, {
@@ -2743,7 +2763,12 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       );
 
       return yield* Effect.gen(function* flushPending() {
-        if ((yield* outboxCount(own.name)) === 0) {
+        const work = yield* Outbox.hasWork(outboxOf(own.name)).pipe(
+          withFiles,
+          Effect.orElseSucceed(() => true)
+        );
+
+        if (!work) {
           stalls = 0;
 
           return;
@@ -4457,6 +4482,17 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     );
 
     const ports: AskPorts<NotDelivered> = {
+      exclusive: (transaction) =>
+        withLock(
+          path.join(settings.state, "locks"),
+          `asks-${provisionLabel(own.name)}`,
+          transaction
+        ).pipe(
+          withFiles,
+          Effect.catchTag("LockBusy", (busy) =>
+            Effect.fail(refused("NotAttempted")(`Ask journal: ${busy.reason}`))
+          )
+        ),
       load: fs.exists(file).pipe(
         Effect.flatMap((exists) =>
           exists
@@ -4488,8 +4524,20 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     return restoreStep(
       facts,
       "asks.open",
-      openAsks(ports),
-      openAsks({ ...ports, load: Effect.succeed([]) })
+      ports.load.pipe(Effect.map(Option.some)),
+      Effect.succeed(Option.none<readonly PendingAskValue[]>())
+    ).pipe(
+      Effect.flatMap(
+        Option.match({
+          onNone: () =>
+            openAsks({
+              load: Effect.succeed([]),
+              now: ports.now,
+              save: ports.save,
+            }),
+          onSome: (snapshot) => openAsks(ports, snapshot),
+        })
+      )
     );
   };
 
@@ -5266,6 +5314,10 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
   const peek = Effect.fn("RatKing.peek")(function* peek(options?: PeekOptions) {
     const own = yield* awaitSelf;
     const afterSeq = yield* afterSeqOf(own, options);
+
+    if (options?.refreshAsks === true) {
+      yield* (yield* Deferred.await(asks)).reload;
+    }
 
     return yield* withClient(
       own,

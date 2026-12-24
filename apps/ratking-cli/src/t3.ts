@@ -2,11 +2,10 @@ import { Settings } from "@rat-king/ratking-client/config";
 import { canonicalName } from "@rat-king/ratking-client/name";
 import { Inbox, NotDelivered } from "@rat-king/ratking-client/ratking";
 import {
-  deriveRecord,
-  enrolAndMint,
   isThreadName,
   standingOf,
 } from "@rat-king/ratking-client/t3-enrollment";
+import { t3Thread, threadIdentity } from "@rat-king/ratking-client/t3-signer";
 import { Config, Console, Context, Effect, Option, Predicate } from "effect";
 
 import { Usage } from "./faults.ts";
@@ -17,11 +16,7 @@ export const Cwd = Context.Reference<string>("ratking-cli/Cwd", {
   defaultValue: () => process.cwd(),
 });
 
-export const t3Thread = Config.option(Config.String("T3CODE_THREAD_ID")).pipe(
-  Effect.map(Option.map((thread) => thread.trim())),
-  Effect.map(Option.filter((thread) => thread !== "")),
-  Effect.orElseSucceed(() => Option.none<string>())
-);
+export { t3Thread } from "@rat-king/ratking-client/t3-signer";
 
 const ratkingName = Config.option(Config.String("RATKING_NAME")).pipe(
   Effect.map(Option.map((name) => name.trim())),
@@ -42,11 +37,11 @@ const guardedName = Effect.fn("RatkingCli.guardedName")(function* guardedName(
   const settings = yield* Settings;
   const cwd = yield* Cwd;
 
-  const derived = yield* deriveRecord(thread, cwd).pipe(
+  const derived = yield* threadIdentity(thread, cwd).pipe(
     Effect.mapError((error) => unnamed(error.reason))
   );
 
-  const own = derived.record.name;
+  const own = derived.name;
 
   const different = (name: string) =>
     canonicalName(settings.reserved, name) !== own;
@@ -65,7 +60,7 @@ const guardedName = Effect.fn("RatkingCli.guardedName")(function* guardedName(
     );
   }
 
-  return own;
+  return derived;
 });
 
 export const threadSigner = Effect.fn("RatkingCli.threadSigner")(
@@ -74,20 +69,13 @@ export const threadSigner = Effect.fn("RatkingCli.threadSigner")(
     as: Option.Option<string>,
     sends: boolean
   ) {
-    const own = yield* guardedName(thread, as);
+    const identity = yield* guardedName(thread, as);
 
-    if (!sends) {
-      return own;
-    }
-
-    const minted = yield* enrolAndMint(thread, yield* Cwd).pipe(
-      Effect.mapError(
-        (error) =>
-          new NotDelivered({ code: "NoIdentity", reason: error.reason })
-      )
-    );
-
-    return minted.record.name;
+    return sends
+      ? yield* identity.mint.pipe(
+          Effect.mapError((error) => unnamed(error.reason))
+        )
+      : identity.name;
   }
 );
 
@@ -110,7 +98,7 @@ export const threadGuard = (
         onNone: () => Effect.succeed(name),
         onSome: (thread) =>
           Effect.gen(function* guardRetire() {
-            const own = yield* guardedName(thread, Option.some(name));
+            const { name: own } = yield* guardedName(thread, Option.some(name));
 
             if (Option.isNone(successor)) {
               return own;

@@ -49,6 +49,7 @@ const compact = (entries: readonly PendingAskValue[]) => {
 };
 
 export interface AskPorts<E> {
+  readonly exclusive?: <A>(action: Effect.Effect<A, E>) => Effect.Effect<A, E>;
   readonly load: Effect.Effect<readonly PendingAskValue[], E>;
   readonly now: Effect.Effect<number>;
   readonly save: (asks: readonly PendingAskValue[]) => Effect.Effect<void, E>;
@@ -65,15 +66,41 @@ export interface AsksApi<E> {
   readonly record: (ask: PendingAskValue) => Effect.Effect<void, E>;
 }
 
-export const openAsks = <E>(ports: AskPorts<E>) =>
+export const openAsks = <E>(
+  ports: AskPorts<E>,
+  snapshot?: readonly PendingAskValue[]
+) =>
   Effect.gen(function* openAskJournal() {
     const lock = yield* Semaphore.make(1);
-    const loaded = yield* ports.load;
+
+    const exclusive =
+      ports.exclusive ?? (<A>(action: Effect.Effect<A, E>) => action);
+
+    const loaded = snapshot ?? (yield* ports.load);
     let entries = compact(loaded);
 
     if (entries.length !== loaded.length) {
-      yield* ports.save(entries);
+      yield* exclusive(
+        Effect.gen(function* prune() {
+          if (ports.exclusive !== undefined) {
+            entries = compact(yield* ports.load);
+          }
+
+          yield* ports.save(entries);
+        })
+      );
     }
+
+    const reload = Effect.gen(function* reloadAsks() {
+      entries = compact(yield* ports.load);
+    });
+
+    const mutate = <A>(action: Effect.Effect<A, E>) =>
+      lock.withPermits(1)(
+        ports.exclusive === undefined
+          ? action
+          : exclusive(Effect.andThen(reload, action))
+      );
 
     const record = (ask: PendingAskValue) => {
       const next = compact([
@@ -106,7 +133,7 @@ export const openAsks = <E>(ports: AskPorts<E>) =>
 
     return {
       ack: (id) =>
-        lock.withPermits(1)(
+        mutate(
           Effect.gen(function* acknowledgeAsk() {
             const ask = entries.find(
               (entry) => entry.id === id && entry.state !== "closed"
@@ -118,29 +145,42 @@ export const openAsks = <E>(ports: AskPorts<E>) =>
           })
         ),
       match: (inbound) =>
-        lock.withPermits(1)(
-          Effect.gen(function* receiveReply() {
-            const ask = inbound.replyTo.pipe(
-              Option.flatMap((id) =>
-                Option.fromNullishOr(
-                  entries.find(
-                    (entry) =>
-                      entry.id === id &&
-                      entry.did === inbound.did &&
-                      entry.state !== "closed"
-                  )
-                )
-              )
+        Effect.gen(function* receiveReply() {
+          if (Option.isNone(inbound.replyTo)) {
+            return Option.none<PendingAskValue>();
+          }
+
+          const id = inbound.replyTo.value;
+
+          const find = (asks: readonly PendingAskValue[]) =>
+            asks.find(
+              (entry) =>
+                entry.id === id &&
+                entry.did === inbound.did &&
+                entry.state !== "closed"
             );
 
-            if (Option.isSome(ask)) {
-              yield* advance(ask.value, "reply");
-            }
+          if (
+            find(entries) === undefined &&
+            (ports.exclusive === undefined ||
+              find(yield* ports.load) === undefined)
+          ) {
+            return Option.none<PendingAskValue>();
+          }
 
-            return ask;
-          })
-        ),
-      nudges: lock.withPermits(1)(
+          return yield* mutate(
+            Effect.gen(function* answer() {
+              const ask = find(entries);
+
+              if (ask !== undefined) {
+                yield* advance(ask, "reply");
+              }
+
+              return Option.fromNullishOr(ask);
+            })
+          );
+        }),
+      nudges: mutate(
         Effect.gen(function* overdueAsks() {
           const now = yield* ports.now;
 
@@ -161,12 +201,8 @@ export const openAsks = <E>(ports: AskPorts<E>) =>
       pending: Effect.sync(() =>
         entries.filter((entry) => entry.state !== "closed")
       ),
-      record: (ask) => lock.withPermits(1)(Effect.suspend(() => record(ask))),
-      reload: lock.withPermits(1)(
-        Effect.gen(function* reloadAsks() {
-          entries = compact(yield* ports.load);
-        })
-      ),
+      record: (ask) => mutate(Effect.suspend(() => record(ask))),
+      reload: lock.withPermits(1)(reload),
     } satisfies AsksApi<E>;
   });
 

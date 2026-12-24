@@ -1,6 +1,6 @@
 /* oxlint-disable typescript/promise-function-async, effect-tests/no-manual-effect-runtime-in-tests -- asyncModelRun bridges commands through the owning test context. */
 import { it } from "@effect/vitest";
-import { Arbitrary, Effect, Option, Result, Schema } from "effect";
+import { Arbitrary, Effect, Option, Result, Schema, Semaphore } from "effect";
 import * as fc from "fast-check";
 import type { AsyncCommand } from "fast-check";
 import { expect } from "vitest";
@@ -276,7 +276,10 @@ it.effect(
                 Effect.gen(function* concurrentBatch() {
                   let durable: readonly PendingAskValue[] = [];
 
-                  const open = openAsks({
+                  const mutex = yield* Semaphore.make(1);
+
+                  const open = openAsks<never>({
+                    exclusive: mutex.withPermits(1),
                     load: Effect.sync(() => durable),
                     now: Effect.succeed(0),
                     save: (entries) =>
@@ -290,6 +293,7 @@ it.effect(
                   });
 
                   const journal = yield* open;
+                  const other = yield* open;
 
                   const asks = ids.map((id): PendingAskValue => ({
                     did: "did:web:peer.invalid",
@@ -300,10 +304,16 @@ it.effect(
                     to: "peer",
                   }));
 
-                  yield* Effect.forEach(asks, (ask) => journal.record(ask), {
-                    concurrency: "unbounded",
-                  });
+                  yield* Effect.forEach(
+                    asks,
+                    (ask, index) =>
+                      (index % 2 === 0 ? journal : other).record(ask),
+                    {
+                      concurrency: "unbounded",
+                    }
+                  );
                   const reopened = yield* open;
+                  yield* journal.reload;
                   expect(ordered(yield* journal.pending)).toEqual(
                     ordered(asks)
                   );

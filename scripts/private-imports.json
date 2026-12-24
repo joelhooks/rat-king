@@ -118,10 +118,6 @@
     "../../mailbox/cli/secrets.ts",
     "../../mailbox/src/name-state-seed.ts"
   ],
-  "apps/ratking-cli/src/sent.ts": [
-    "@rat-king/ratking-client/lock",
-    "@rat-king/ratking-client/log"
-  ],
   "apps/ratking-cli/src/session.ts": [
     "@rat-king/ratking-client/directory",
     "@rat-king/ratking-client/identity",
@@ -134,9 +130,6 @@
     "@rat-king/ratking-client/attend",
     "@rat-king/ratking-client/delivery",
     "@rat-king/ratking-client/record-visibility"
-  ],
-  "apps/ratking-cli/src/t3-dead-letter.ts": [
-    "@rat-king/ratking-client/secret-guard"
   ],
   "apps/ratking-cli/src/t3-probe.ts": [
     "@rat-king/ratking-client/t3-enrollment",

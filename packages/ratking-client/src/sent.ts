@@ -1,7 +1,3 @@
-import { Settings } from "@rat-king/ratking-client/config";
-import { withLock } from "@rat-king/ratking-client/lock";
-import { appendLog, LOG_ARCHIVES } from "@rat-king/ratking-client/log";
-import { provisionLabel } from "@rat-king/ratking-client/name";
 import * as Effect from "effect/Effect";
 import { forEach } from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -9,6 +5,11 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
+
+import { Settings } from "./config.ts";
+import { withLock } from "./lock.ts";
+import { appendLog, LOG_ARCHIVES } from "./log.ts";
+import { provisionLabel } from "./name.ts";
 
 export const SentRecord = Schema.Struct({
   body: Schema.String,

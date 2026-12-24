@@ -205,6 +205,23 @@ it.live.prop(
             summary: "answered",
           })
         ).toHaveProperty("delivered");
+        const conversation = yield* mcp.call("thread", { id });
+
+        const view = yield* Schema.decodeUnknownEffect(
+          Schema.Struct({
+            messages: Schema.Array(Schema.Json),
+            thread: Schema.String,
+          })
+        )(conversation);
+
+        expect(view.thread).toBe("thread-1");
+        expect(view.messages).toHaveLength(2);
+        expect(view.messages).toContainEqual(
+          expect.objectContaining({ body, id })
+        );
+        expect(view.messages).toContainEqual(
+          expect.objectContaining({ body, direction: "sent", replyTo: id })
+        );
         expect(fake.sends).toHaveLength(3);
         expect(
           fake.sends.every(
