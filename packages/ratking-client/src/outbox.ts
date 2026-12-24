@@ -576,13 +576,10 @@ export const delivery = Effect.fn("Outbox.delivery")(function* delivery(
   return { id, state: "unknown" } satisfies typeof Delivery.Type;
 });
 
-export const count = Effect.fn("Outbox.count")(function* count(
-  paths: OutboxPaths
-) {
-  return (yield* entries(paths.queue)).filter(
-    (name) => visible(name) || claimOf(name) !== undefined
-  ).length;
-});
+const workFile = (name: string) => visible(name) || claimOf(name) !== undefined;
+
+export const hasWork = (paths: OutboxPaths) =>
+  entries(paths.queue).pipe(Effect.map((files) => files.some(workFile)));
 
 export const backlog = Effect.fn("Outbox.backlog")(function* backlog(
   paths: OutboxPaths
@@ -645,15 +642,10 @@ export interface OutboxSummary {
   readonly receiptRepairs: number;
 }
 
-export const summarize = Effect.fn("Outbox.summarize")(function* summarize(
+const queueContents = Effect.fn("Outbox.queueContents")(function* queueContents(
   paths: OutboxPaths
 ) {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-
-  const files = (yield* entries(paths.queue)).filter(
-    (name) => visible(name) || claimOf(name) !== undefined
-  );
+  const files = (yield* entries(paths.queue)).filter(workFile);
 
   const all = yield* readAll(paths.queue, files, 8);
 
@@ -661,6 +653,19 @@ export const summarize = Effect.fn("Outbox.summarize")(function* summarize(
     ({ entry }) =>
       Result.isFailure(entry) || entry.success.pendingReceipt === undefined
   );
+
+  return { queued, receiptRepairs: all.length - queued.length };
+});
+
+export const count = (paths: OutboxPaths) =>
+  queueContents(paths).pipe(Effect.map(({ queued }) => queued.length));
+
+export const summarize = Effect.fn("Outbox.summarize")(function* summarize(
+  paths: OutboxPaths
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const { queued, receiptRepairs } = yield* queueContents(paths);
 
   const failedNames = yield* names(paths.failed);
   const lastName = failedNames.at(-1);
@@ -682,7 +687,7 @@ export const summarize = Effect.fn("Outbox.summarize")(function* summarize(
     oldestAt:
       times.length === 0 ? Option.none() : Option.some(Math.min(...times)),
     queued: queued.length,
-    receiptRepairs: all.length - queued.length,
+    receiptRepairs,
   } satisfies OutboxSummary;
 });
 

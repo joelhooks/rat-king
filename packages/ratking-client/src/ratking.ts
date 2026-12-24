@@ -2743,7 +2743,12 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       );
 
       return yield* Effect.gen(function* flushPending() {
-        if ((yield* outboxCount(own.name)) === 0) {
+        const work = yield* Outbox.hasWork(outboxOf(own.name)).pipe(
+          withFiles,
+          Effect.orElseSucceed(() => true)
+        );
+
+        if (!work) {
           stalls = 0;
 
           return;

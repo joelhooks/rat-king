@@ -7,6 +7,7 @@ import {
   Clock,
   DateTime,
   Effect,
+  Exit,
   FileSystem,
   Metric,
   Option,
@@ -647,6 +648,66 @@ const firstReceipt = (paths: Outbox.OutboxPaths, session: string) =>
   });
 
 it.effect.prop(
+  "interrupting receipt cleanup leaves accepted mail visible only as repair work until the claim expires, never as a new submission",
+  [
+    Schema.Int.check(
+      Schema.isBetween({ maximum: Outbox.IN_FLIGHT_MS, minimum: 0 })
+    ),
+  ],
+  ([delay]) =>
+    Effect.gen(function* interruptedRepair() {
+      const fs = yield* FileSystem.FileSystem;
+      const paths = yield* pathsIn;
+      const { id } = yield* parkedHead(paths, 1);
+      const file = yield* firstReceipt(paths, "original");
+
+      const interrupted = yield* Outbox.repairReceipts(paths, claimant).pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          remove: (target, options) =>
+            target.startsWith(`${file}.inflight.`)
+              ? Effect.interrupt
+              : fs.remove(target, options),
+        }),
+        Effect.exit
+      );
+
+      expect(Exit.hasInterrupts(interrupted)).toBe(true);
+
+      const receipts = readReceipts(paths.state, { from: "tester" });
+
+      expect(yield* receipts).toContainEqual(
+        expect.objectContaining({ id, senderSession: "original" })
+      );
+
+      const flush = Outbox.flush(paths, SENDER, claimant, () =>
+        Effect.die("accepted mail must not be submitted again")
+      );
+
+      yield* TestClock.adjust(delay);
+      yield* flush;
+
+      expect(yield* Outbox.hasWork(paths)).toBe(true);
+      expect(yield* Outbox.count(paths)).toBe(0);
+      expect(yield* Outbox.summarize(paths)).toMatchObject({
+        queued: 0,
+        receiptRepairs: 1,
+      });
+      expect(yield* Outbox.delivery(paths.state, "tester", id)).toMatchObject({
+        state: "delivered",
+      });
+
+      yield* TestClock.adjust(Outbox.IN_FLIGHT_MS - delay + 1);
+      yield* flush;
+      yield* flush;
+
+      expect(yield* fs.readDirectory(paths.queue)).toEqual([]);
+      expect(yield* receipts).toHaveLength(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 8 } }
+);
+
+it.effect.prop(
   "when both writes fail, a rename preserves acceptance past expiry; with no writable marker expiry cannot imply non-delivery",
   [Schema.Boolean, Schema.Boolean],
   ([renameFails, direct]) =>
@@ -690,7 +751,7 @@ it.effect.prop(
         );
       }
 
-      expect(yield* Outbox.count(paths)).toBe(1);
+      expect(yield* Outbox.hasWork(paths)).toBe(true);
       yield* TestClock.adjust("3 hours");
 
       const report = yield* Outbox.flush(paths, SENDER, claimant, () =>
