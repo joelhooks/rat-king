@@ -85,6 +85,7 @@ it.effect.prop(
               stdout: `BACKUP_SNAPSHOT_CAPTURED ${JSON.stringify({
                 celld: { bytes: Math.floor(bytes / 2) },
                 seaweedfs: { bytes: Math.ceil(bytes / 2) },
+                timing: { coldCopy: false, copiedBytes: bytes, loadNs: 1 },
               })}`,
             };
           }

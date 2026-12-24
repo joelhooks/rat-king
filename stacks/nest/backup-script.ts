@@ -90,7 +90,10 @@ def write_synced(path, value):
     with path.open('x') as stream:
         json.dump(value, stream, sort_keys=True)
         stream.flush()
+        started = time.monotonic_ns()
         os.fsync(stream.fileno())
+        if operation == 'snapshot':
+            timing['fsyncNs'] += time.monotonic_ns() - started
 def fail(reason):
     raise RuntimeError(reason)
 def idle_priority():
@@ -232,6 +235,8 @@ def copy_segment(src, dst, start, end):
             released = discard_cache(src, released, offset)
     discard_cache(src, released, offset)
     writer.flush()
+    if operation == 'snapshot':
+        timing['copiedBytes'] += offset - start
 def sparse_copy(src, dst):
     size = os.fstat(src.fileno()).st_size
     for start, end in data_segments(src.fileno(), size):
@@ -260,11 +265,15 @@ def append_tail(source, target, info, prior, key):
         return None
     if not regular(target) or target.stat().st_size < size or prefix_guard(source, size) != prior[5] or prefix_guard(target, size) != prior[5]:
         return None
+    started = time.monotonic_ns()
     with source.open('rb') as src, target.open('r+b') as dst:
         src.seek(size)
         dst.truncate(size)
         dst.seek(size)
         checksum = cache_copy(src, dst, durable=False)
+        timing['copiedBytes'] += info.st_size - size
+    timing['copyNs'] += time.monotonic_ns() - started
+    timing['tailFiles'] += 1
     with target.open('rb') as stream:
         stream.seek(size)
         if stream_digest(stream) != checksum or target.stat().st_size != info.st_size:
@@ -275,11 +284,21 @@ def append_tail(source, target, info, prior, key):
 def sync_file(source, target, info, prior, live, key, observed_at):
     if same_file(info, prior):
         return prior
-    tail = None if live or prior is None else append_tail(source, target, info, prior, key)
-    if tail is not None:
-        return file_record(info, tail, False, prior[5], observed_at)
+    if not live:
+        timing['changedFiles'] += 1
+        if prior is not None:
+            timing['updatedFiles'] += 1
+            started = time.monotonic_ns()
+            copied = timing['copyNs']
+            tail = append_tail(source, target, info, prior, key)
+            timing['tailCheckNs'] += time.monotonic_ns() - started - (timing['copyNs'] - copied)
+            if tail is not None:
+                return file_record(info, tail, False, prior[5], observed_at)
+        started = time.monotonic_ns()
     copy_file(source, target)
     if not live:
+        timing['copyNs'] += time.monotonic_ns() - started
+        timing['fallbackFiles'] += 1
         if target.stat().st_size != info.st_size:
             fail('Changed snapshot entry does not match source')
         return file_record(info, None, False, '', observed_at)
@@ -307,9 +326,14 @@ def remove_entry(path):
         path.unlink(missing_ok=True)
 def prior_children(known):
     children = {}
-    for key in known:
+    files = 0
+    for key, prior in known.items():
+        if prior is not None:
+            files += 1
         parent, _, name = key.rpartition('/')
         children.setdefault(parent, set()).add(name)
+    if operation == 'snapshot':
+        timing['priorFiles'] = files
     return children
 def prune_stale(source, target):
     for directory, names, entries in os.walk(target, topdown=False):
@@ -324,6 +348,8 @@ def prune_stale(source, target):
             kept = path.lstat().st_mode
             if wanted is not None and not path.is_symlink() and stat.S_ISDIR(wanted) == stat.S_ISDIR(kept):
                 continue
+            if operation == 'snapshot' and stat.S_ISREG(kept):
+                timing['removedFiles'] += 1
             if path.is_dir() and not path.is_symlink():
                 shutil.rmtree(path)
             else:
@@ -803,16 +829,32 @@ elif operation == 'snapshot':
     signal.alarm(SNAPSHOT_BUDGET)
     inactive(store_stopped=True)
     staging = staging_path()
+    timing = dict(copyNs=0, tailCheckNs=0, fsyncNs=0, copiedBytes=0,
+                  changedFiles=0, updatedFiles=0, removedFiles=0, fallbackFiles=0, tailFiles=0)
     entries = {}
+    started = time.monotonic_ns()
     known = load_precopy(staging)
+    loaded = time.monotonic_ns()
     children = prior_children(known)
+    indexed = time.monotonic_ns()
+    timing.update(loadNs=loaded-started, indexNs=indexed-loaded, coldCopy=not known)
     for name in SNAPSHOT_ROOTS:
+        started = time.monotonic_ns()
+        prior_io = timing['copyNs'] + timing['tailCheckNs']
         entries.update(sync_tree(data / name, staging / name, name, known, children=children))
+        timing[name + 'WalkCompareNs'] = time.monotonic_ns() - started - (timing['copyNs'] + timing['tailCheckNs'] - prior_io)
+    started = time.monotonic_ns()
     trees = entry_counts(entries)
+    timing['unchangedFiles'] = sum(tree['files'] for tree in trees.values()) - timing['changedFiles']
+    if known:
+        timing['removedFiles'] = timing['priorFiles'] - timing['updatedFiles'] - timing['unchangedFiles']
+    timing['countNs'] = time.monotonic_ns() - started
+    started = time.monotonic_ns()
     write_synced(staging / 'entries.json', entries)
     write_synced(staging / 'snapshot.json', trees)
     signal.alarm(0)
-    print('BACKUP_SNAPSHOT_CAPTURED ' + json.dumps(trees, sort_keys=True))
+    timing['inventoryNs'] = time.monotonic_ns() - started - timing['fsyncNs']
+    print('BACKUP_SNAPSHOT_CAPTURED ' + json.dumps({**trees, 'timing': timing}, sort_keys=True))
 elif operation == 'cgroup':
     report = {}
     try:

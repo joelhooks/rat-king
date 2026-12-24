@@ -71,7 +71,19 @@ with tempfile.TemporaryDirectory() as tmp:
         elif index % 3 == 1:
             (data/key).unlink()
     events.clear()
-    run('snapshot', str(staging))
+    report = run('snapshot', str(staging))
+    assert report.count('\n') == 0 and report.startswith('BACKUP_SNAPSHOT_CAPTURED '), report
+    capture = json.loads(report.split(' ', 1)[1])
+    measured = capture.pop('timing')
+    assert capture == json.loads((staging/'snapshot.json').read_text())
+    assert measured['changedFiles'] == measured['fallbackFiles'] == len(changed)
+    assert measured['unchangedFiles'] == 1 + len(payloads) // 3
+    assert measured['removedFiles'] == 1 + (len(payloads) + 1) // 3
+    assert measured['updatedFiles'] == len(changed) - 1
+    assert not measured['coldCopy']
+    for key in ['loadNs', 'indexNs', 'celldWalkCompareNs', 'seaweedfsWalkCompareNs', 'copyNs', 'tailCheckNs', 'countNs', 'inventoryNs', 'fsyncNs']:
+        assert measured[key] >= 0, measured
+    assert all(isinstance(value, (int, bool)) for value in measured.values())
     assert {key for event, key in events if event == 'copy'} == changed, events
     assert not any(event in {'digest', 'verify'} for event, key in events), events
     pending = json.loads((staging/'entries.json').read_text())
