@@ -16,4 +16,11 @@ export const checkedStack = (stack: ScratchStack) => ({
   destroy: () => stack.destroy().pipe(Effect.orDie),
   plan: <A, E, R>(program: Effect.Effect<A, E, R>) =>
     stack.plan(program).pipe(Effect.orDie),
+  refusal: <A, E, R>(program: Effect.Effect<A, E, R>) =>
+    stack.deploy(program).pipe(
+      Effect.matchCause({
+        onFailure: (cause) => JSON.stringify(cause),
+        onSuccess: () => "",
+      })
+    ),
 });

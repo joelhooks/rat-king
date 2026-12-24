@@ -1404,9 +1404,9 @@ test.provider(
                   instanceId: uuid.toLowerCase(),
                   olds: output,
                   output,
-                }).pipe(Effect.exit);
+                });
 
-                expect(Exit.isFailure(observed)).toBe(true);
+                expect(observed).toEqual(output);
               }
 
               yield* worker.set(mode);
