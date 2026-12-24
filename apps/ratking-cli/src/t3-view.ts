@@ -39,7 +39,7 @@ export const replyAll = (received: Received, own: string) =>
     ),
   ].filter((name): name is string => name !== undefined && name !== own);
 
-export const copied = (received: Received) =>
+const copied = (received: Received) =>
   received.cc === true || (!("record" in received) && received.copy === true);
 
 export const mailRow = (

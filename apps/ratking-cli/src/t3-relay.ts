@@ -68,7 +68,7 @@ import {
   probeSocket,
   probeUnavailable,
 } from "./t3-probe.ts";
-import { copied, mailRow, mailView } from "./t3-view.ts";
+import { mailRow, mailView } from "./t3-view.ts";
 import { needsPerson, RelayFault, stoppedInT3, t3 } from "./t3-wake.ts";
 import type { HoldBound } from "./t3-wake.ts";
 
@@ -118,6 +118,8 @@ const urgentPatience = 120_000;
 const commandPatience = 300_000;
 
 const urgentTurnsBeforeWarning = 20;
+
+const printedGap = 5 * 60_000;
 
 interface TextLimit {
   readonly most: number;
@@ -1081,6 +1083,8 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     return `the turn has been running ${elapsed(now - started)}; long watchers should be durable watches`;
   });
 
+  let printedAt = Number.NEGATIVE_INFINITY;
+
   const unreadSaved = Effect.fn("T3Relay.unreadSaved")(function* unreadSaved(
     patience: number,
     now: number
@@ -1093,18 +1097,35 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     const unknown: UnreadMail[] = [];
 
     for (const mail of saved) {
-      if (!(yield* receipts.notice(name, printed(mail.mailId)))) {
+      if (
+        mail.wokenAt !== null ||
+        !(yield* receipts.notice(name, printed(mail.mailId)))
+      ) {
         unknown.push(mail);
       }
     }
 
-    const since = Math.min(...unknown.map(({ seenAt }) => seenAt));
+    const unstarted = unknown.filter(({ wokenAt }) => wokenAt === null);
+
+    const nextRead = strandedEpisode.saved ? now : printedAt + printedGap;
 
     const shown =
-      !strandedEpisode.saved && unknown.some((mail) => now >= late(mail))
+      !strandedEpisode.saved &&
+      now >= nextRead &&
+      unstarted.some((mail) => now >= late(mail))
         ? yield* adapter
-            .printedBy(thread, since)
-            .pipe(Effect.orElseSucceed(() => new Set<string>()))
+            .printedBy(
+              thread,
+              Math.min(...unstarted.map(({ seenAt }) => seenAt))
+            )
+            .pipe(
+              Effect.orElseSucceed(() => new Set<string>()),
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  printedAt = now;
+                })
+              )
+            )
         : new Set<string>();
 
     const waiting: Waiting[] = [];
@@ -1116,7 +1137,8 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
         waiting.push({
           copied: mail.role === "copy",
           id: mail.mailId,
-          lateAt: late(mail),
+          lateAt:
+            mail.wokenAt === null ? Math.max(late(mail), nextRead) : late(mail),
           place: mail.wokenAt === null ? "saved" : "woken",
           seenAt: mail.seenAt,
           sender: mail.sender ?? "an unknown sender",
@@ -1281,7 +1303,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     const waiting = batch
       .filter(({ judged }) => Verdicts.$is("Now")(judged.verdict))
       .map(({ item, judged }): Waiting => ({
-        copied: copied(item.mail.received),
+        copied: judged.verdict.reason.facts.includes("cc"),
         id: item.mail.received.id,
         lateAt:
           judged.seenAt + (judged.urgent ? 0 : maxHoldMs) + strandedMargin,

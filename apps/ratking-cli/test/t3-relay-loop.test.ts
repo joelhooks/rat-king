@@ -88,6 +88,7 @@ const mail = (
     readonly quiet?: boolean;
     readonly bulk?: string;
     readonly label?: string;
+    readonly extra?: object;
   }
 ): Peeked => {
   const item: Peeked = {
@@ -120,6 +121,8 @@ const mail = (
   if (refs.quiet === true) {
     Object.assign(item.received, { quiet: true });
   }
+
+  Object.assign(item.received, refs.extra);
 
   if (trust === "invalid") {
     Object.assign(item, { invalidSignature: true });
@@ -184,6 +187,7 @@ const launchNever = () => Effect.never;
 interface State {
   ignoresSaved?: boolean;
   printed?: Set<string>;
+  noticesFail?: boolean;
   loseSave?: "after T3 stored it" | "before T3 stored it";
   saveBlocked?: boolean;
   save?: ReturnType<typeof t3>["save"];
@@ -242,6 +246,8 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
   };
 
   const cursors: number[] = [];
+
+  const reads: number[] = [];
 
   const thrown = new RelayFault({ reason: "fake T3 show failure" });
 
@@ -346,7 +352,14 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
               }
             : null;
         }),
-      printedBy: () => Effect.sync(() => state.printed ?? new Set<string>()),
+      printedBy: () =>
+        Clock.currentTimeMillis.pipe(
+          Effect.map((now) => {
+            reads.push(now);
+
+            return state.printed ?? new Set<string>();
+          })
+        ),
       projection: () =>
         Effect.sync(() => {
           const projected =
@@ -539,7 +552,7 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
           actual.quietly.push(summary);
         }
 
-        return true;
+        return state.noticesFail !== true;
       }),
     sentBySelf,
     thread,
@@ -551,6 +564,7 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
     cursors,
     drain: () => ready,
     loop,
+    reads,
     receipts,
     retry: () => retrying,
     sentAt,
@@ -2634,6 +2648,32 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
+const wakeRule = { id: "wake-peer", match: { from: "peer" }, route: "wake" };
+
+it.effect.each([
+  [
+    "a filter rule wakes for",
+    "peer",
+    { levers: { enabled: true, prefs: { rules: [wakeRule] } } },
+  ],
+  ["the operator sent", "operator", { levers: { enabled: true } }],
+  ["routing chose this thread for", "peer", { routedWake: true }],
+] as const)(
+  "a copied ask that %s goes after 5 minutes behind an awaited command, like direct mail",
+  ([, from, extra]) =>
+    Effect.gen(function* wokenCopy() {
+      const rig = yield* heldRig("an awaited command");
+      yield* TestClock.adjust("1 hour");
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* rig.add(1, from, "verified", { ask: true, cc: true, extra });
+      yield* TestClock.adjust("4 minutes");
+      expect(rig.actual.attempts).toBe(0);
+      yield* TestClock.adjust("75 seconds");
+      expect(rig.actual.attempts).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
 it.effect(
   "ordinary mail saved during a turn that then waits on a command starts one turn as soon as that one ends",
   () =>
@@ -3863,6 +3903,100 @@ it.effect(
           /saved mail stranded: 1 held, oldest 2 h; .*; none urgent$/u
         ),
       ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "mail a command printed during a long turn is still reported once a turn started for it leaves it unread",
+  () =>
+    Effect.gen(function* printedNotSeen() {
+      const rig = yield* busyRig();
+      rig.state.ignoresSaved = true;
+      rig.state.printed = new Set(["mail-1"]);
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1, "vip");
+      yield* TestClock.adjust("150 minutes");
+      expect(savedIds(rig)).toEqual([[1]]);
+      expect(rig.actual.notices).toEqual([]);
+      yield* rig.turnEnds;
+      yield* TestClock.adjust("40 minutes");
+      expect(rig.actual.attempts).toBe(1);
+      expect(rig.loud()).toEqual([
+        expect.stringMatching(
+          /saved mail stranded: 1 held, .*even after one was started for it/u
+        ),
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "mail a started turn left unread is reported even when the same look shows a command printed it and newer mail",
+  () =>
+    Effect.gen(function* printedBeside() {
+      const rig = yield* busyRig();
+      rig.state.ignoresSaved = true;
+      rig.state.noticesFail = true;
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1, "vip");
+      yield* TestClock.adjust("3 minutes");
+      yield* rig.turnEnds;
+      yield* TestClock.adjust("20 minutes");
+      expect(rig.actual.attempts).toBe(1);
+      rig.state.status = "running";
+      yield* rig.add(2, "vip");
+      yield* TestClock.adjust("3 minutes");
+      rig.state.printed = new Set(["mail-1", "mail-2"]);
+      yield* TestClock.adjust("130 minutes");
+      expect(savedIds(rig)).toEqual([[1], [2]]);
+      expect(rig.reads.length).toBeGreaterThan(0);
+      rig.actual.notices.length = 0;
+      rig.state.noticesFail = false;
+      yield* tick;
+      expect(rig.loud()).toEqual([
+        expect.stringMatching(
+          /saved mail stranded: 1 held, .*even after one was started for it/u
+        ),
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "what a long turn printed is read at most every 5 minutes, even while the notice can't be sent",
+  () =>
+    Effect.gen(function* boundedReads() {
+      const rig = yield* busyRig();
+      rig.state.noticesFail = true;
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1, "vip");
+      yield* rig.add(2);
+      yield* TestClock.adjust("5 hours");
+      expect(rig.reads.length).toBeGreaterThan(10);
+
+      for (const [index, at] of rig.reads.slice(1).entries()) {
+        expect(at - (rig.reads[index] ?? at)).toBeGreaterThanOrEqual(
+          5 * minute
+        );
+      }
+
+      expect(
+        rig.actual.notices.filter((notice) => notice.includes("saved mail"))
+          .length
+      ).toBe(rig.reads.length);
+      rig.actual.notices.length = 0;
+      rig.state.noticesFail = false;
+      yield* TestClock.adjust("6 minutes");
+      expect(rig.loud()).toEqual([
+        expect.stringContaining("saved mail stranded: 2 held"),
+      ]);
+      const reads = rig.reads.length;
+      yield* TestClock.adjust("1 hour");
+      expect(rig.reads).toHaveLength(reads);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
