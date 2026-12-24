@@ -44,6 +44,7 @@ import {
   configuration,
   discover,
   notifyDesk,
+  readerWarning,
   relaySeat,
 } from "../src/t3-relay.ts";
 import { RelayFault, t3 } from "../src/t3-wake.ts";
@@ -60,6 +61,39 @@ const record = Schema.decodeUnknownSync(Enrollment)({
 
 const thread = Schema.decodeUnknownSync(ThreadId)(
   "mcp:01234567-0123-0123-0123-0123456789ab"
+);
+
+it.effect.prop(
+  "relay and probe reader warnings include only the safe identity lease diagnostic, never arbitrary failure text",
+  [
+    Schema.Boolean,
+    Schema.Literals([
+      "timed out (no exit code)",
+      "denied (exit 1)",
+      "store not answering (exit 3)",
+    ]),
+  ],
+  ([probe, detail]) =>
+    Effect.gen(function* logIdentityFailure() {
+      const logs: string[] = [];
+      const reason = `Secret store refused the identity lease: ${detail}`;
+
+      const capture = Logger.layer([
+        Logger.make(({ message }) => logs.push(JSON.stringify(message))),
+      ]);
+
+      for (const text of [reason, `${reason} private-fixture`]) {
+        yield* readerWarning(
+          new NotDelivered({ code: "NoIdentity", reason: text }),
+          probe ? undefined : record.name
+        ).pipe(Effect.provide(capture));
+      }
+
+      expect(logs[0]).toContain(reason);
+      expect(logs[1]).toContain("will retry");
+      expect(logs[1]).not.toContain("private-fixture");
+    }),
+  { arbitrary: { runs: 6 } }
 );
 
 const date = "2026-01-01T00:00:00.000Z";

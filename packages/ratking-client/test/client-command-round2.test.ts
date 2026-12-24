@@ -8,6 +8,7 @@ import {
   Fiber,
   Layer,
   Option,
+  PlatformError,
   Redacted,
   Result,
   Schema,
@@ -228,8 +229,8 @@ it.effect.prop(
 );
 
 it.effect.prop(
-  "even a hanging lease command and both retries finish within 14 seconds without shortening the first nine-second socket wait",
-  [integer(0, 9000)],
+  "the first lease gets 12.5 seconds for the secrets CLI’s 12-second socket wait, and even three hangs finish within 16 seconds",
+  [integer(12_000, 12_499)],
   ([elapsed]) =>
     Effect.gen(function* boundedLease() {
       let calls = 0;
@@ -259,7 +260,7 @@ it.effect.prop(
 
       yield* TestClock.adjust(elapsed);
       expect(calls).toBe(1);
-      yield* TestClock.adjust(14_000 - elapsed);
+      yield* TestClock.adjust(16_000 - elapsed);
       expect(calls).toBe(3);
       expect(fiber.pollUnsafe()).toBeDefined();
       expect((yield* Fiber.join(fiber)).reason).toBe(
@@ -267,6 +268,82 @@ it.effect.prop(
       );
     }),
   { arbitrary: { runs: 4 } }
+);
+
+it.effect.prop(
+  "a failing lease cannot put whole or partial values from either stream into errors, even alongside misleading not-found text",
+  [id, integer(1, 125)],
+  ([n, code]) =>
+    Effect.gen(function* privateLeaseOutput() {
+      const value = `fixture-private-${n}-never-display`;
+
+      for (const text of [
+        value,
+        value.slice(0, 12),
+        JSON.stringify({
+          error: {
+            message: `failed to acquire lease: secret not found in ${value}`,
+          },
+          ok: false,
+        }),
+      ]) {
+        for (const stderr of [true, false]) {
+          const command = ChildProcessSpawner.make(() =>
+            Effect.succeed(
+              stderr ? handle([], code, text) : handle([out(text)], code)
+            )
+          );
+
+          const error = yield* SecretStore.use((store) =>
+            store.lease("fixture")
+          ).pipe(Effect.provide(storeUsing(command)), Effect.flip);
+
+          expect(error.reason).toBe(
+            `Secret store refused the identity lease: unknown (exit ${code})`
+          );
+          expect(JSON.stringify(error)).not.toContain("fixture-priv");
+        }
+      }
+    }),
+  { arbitrary: { runs: 3 } }
+);
+
+it.effect.prop(
+  "an identity command that cannot start is not retried",
+  [Schema.Literals(["NotFound", "PermissionDenied"])],
+  ([cause]) =>
+    Effect.gen(function* failedStart() {
+      let calls = 0;
+
+      const command = ChildProcessSpawner.make(() =>
+        Effect.suspend(() => {
+          calls += 1;
+
+          return Effect.fail(
+            PlatformError.systemError({
+              _tag: cause,
+              method: "spawn",
+              module: "ChildProcess",
+            })
+          );
+        })
+      );
+
+      const fiber = yield* SecretStore.use((store) =>
+        store.lease("fixture")
+      ).pipe(
+        Effect.provide(storeUsing(command)),
+        Effect.flip,
+        Effect.forkChild
+      );
+
+      yield* TestClock.adjust("1 second");
+      expect((yield* Fiber.join(fiber)).reason).toContain(
+        "command failed (no exit code)"
+      );
+      expect(calls).toBe(1);
+    }),
+  { arbitrary: { runs: 3 } }
 );
 
 const listing = (names: readonly string[]) =>

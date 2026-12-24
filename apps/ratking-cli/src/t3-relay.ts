@@ -4,6 +4,7 @@ import { AgentName } from "@rat-king/ratking-client/name";
 import { quoteMail } from "@rat-king/ratking-client/quoted-mail";
 import {
   Inbox,
+  NotDelivered,
   RatKing,
   T3_PROBE_MARKER,
 } from "@rat-king/ratking-client/ratking";
@@ -2111,6 +2112,28 @@ export const view = (thread: string) =>
     return yield* Console.log(JSON.stringify(rows));
   }).pipe(Effect.scoped);
 
+const leaseDiagnostic =
+  /^Secret store refused the identity lease: (?:timed out|store not answering|no such key|denied|unknown|command failed) \((?:exit -?\d{1,3}|no exit code)\)$/u;
+
+export const readerWarning = (
+  failure: { readonly _tag: string },
+  name?: string
+) => {
+  const detail =
+    Schema.is(NotDelivered)(failure) &&
+    failure.code === "NoIdentity" &&
+    leaseDiagnostic.test(failure.reason)
+      ? { reason: failure.reason }
+      : {};
+
+  return name === undefined
+    ? Effect.logWarning("T3 relay probe reader unavailable; will retry", detail)
+    : Effect.logWarning("T3 reader is unavailable; will retry", {
+        name,
+        ...detail,
+      });
+};
+
 export const relay = Effect.gen(function* relay() {
   const { adapter, base, state } = yield* settings;
 
@@ -2195,8 +2218,7 @@ export const relay = Effect.gen(function* relay() {
           })
         ),
         Effect.matchEffect({
-          onFailure: () =>
-            Effect.logWarning("T3 relay probe reader unavailable; will retry"),
+          onFailure: (failure) => readerWarning(failure),
           onSuccess: () => Effect.void,
         }),
         Effect.repeat(interval)
@@ -2260,10 +2282,7 @@ export const relay = Effect.gen(function* relay() {
     }).pipe(
       Effect.provide(clientLayer),
       Effect.matchEffect({
-        onFailure: () =>
-          Effect.logWarning("T3 reader is unavailable; will retry", {
-            name: seat.record.name,
-          }),
+        onFailure: (failure) => readerWarning(failure, seat.record.name),
         onSuccess: () => Effect.void,
       })
     );

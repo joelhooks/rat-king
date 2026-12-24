@@ -231,7 +231,7 @@ export const secretStoreLayer = Layer.effect(
             {
               captureStderrTail: true,
               forceKillAfterMs: 100,
-              timeoutMs: first ? 10_500 : 1500,
+              timeoutMs: first ? 12_500 : 1500,
             }
           ).pipe(
             Effect.provideService(
