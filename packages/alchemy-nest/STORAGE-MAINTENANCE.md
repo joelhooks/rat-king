@@ -68,7 +68,7 @@ Ship safety: the script is a `RemoteFile` whose digest feeds only the retention 
 
 ## Stored-file check
 
-A host crash can leave a file entry whose data never reached the disk. The entry still lists, but reading it returns a 500. `chunk-check.py` looks for those entries. Only the dedicated cells stack declares it; the mail store has no part of it, and its units and scripts are unchanged.
+A host crash can leave a file entry whose data never reached the disk, or reached it cut short. The entry still lists, but reading it returns a 500. `chunk-check.py` looks for those entries. Only the dedicated cells stack declares it; the mail store has no part of it, and its units and scripts are unchanged.
 
 `rat-king-chunk-check.timer` fires at 12:05 AM Pacific and hourly from 6:05 AM to 11:05 PM, so nothing runs between 1:00 and 5:45 AM. It does not catch up on missed ticks. Most ticks do nothing. A tick runs the check when:
 
@@ -76,13 +76,21 @@ A host crash can leave a file entry whose data never reached the disk. The entry
 - the last pass is a week old, or
 - there is no recorded pass, including after a failure. A failing check therefore runs every hour and keeps its unit failed until the data is back or the file is set aside.
 
-The check only sends GET and HEAD. It lists every file under `/buckets/<bucket>` and asks the volume server for each chunk. When a chunk is missing it reads the entry again, up to three looks one second apart, so a file deleted or rewritten during the check does not count. It exits 1 and names up to 50 files as `MISSING CHUNK in <path>` in the unit's journal. Any other error also exits 1, with `"checked": false`.
+The check only sends GET and HEAD. It lists every file under `/buckets/<bucket>`, asks the volume server for each chunk, and names up to 50 problems in the unit's journal:
+
+- `MISSING CHUNK in <path>`: the volume server has no such chunk (404).
+- `UNREADABLE CHUNK in <path>`: the chunk is there but doesn't read back (500 or above, or no answer in 30 seconds), such as one cut short by a crash.
+- `UNLISTED FOLDER <path>`: the folder exists, but the filer can't list it. The filer answers 404 for that as well as for a deleted folder, so the check reads the folder's own entry to tell them apart.
+
+Any of these exits 1. When a chunk is bad, the check reads the entry again, up to three looks one second apart, so a file deleted or rewritten during the check does not count. A refused connection, or a filer timeout, is retried once after two seconds. Any other error also exits 1, with `"checked": false`.
+
+SeaweedFS makes a volume read-only after three disk errors in a row, so the check never reads a volume again after its first error until the store restarts or a day has passed. SeaweedFS keeps that count in memory, so a store restart clears it. Until then every tick still fails and names the unreadable file from the saved record, and `NOT CHECKED` gives how many other chunks on that volume were skipped. This also holds for `--now`, and after the bad file has been set aside. The error is saved before the next read, and if the record can't be written the check fails without reading anything.
 
 Top-level folders named like `quarantine-20260102` or `<word>-quarantine-20260102` are skipped and counted as `quarantined`. Move a damaged file into one instead of deleting it.
 
 It proves that each chunk answers, not that its contents are right. For a file stored through a chunk manifest it checks the manifest but not the chunks listed inside, and warns. It is not paced for a large store.
 
-Run it by hand, whether or not it is due, with `/usr/bin/python3 ~/.local/share/rat-king/bin/chunk-check.py --now`. A pass is recorded in `~/.local/state/storage-maintenance/<store unit>.chunk-check.json`.
+Run it by hand, whether or not it is due, with `/usr/bin/python3 ~/.local/share/rat-king/bin/chunk-check.py --now`. Passes and volume errors are recorded in `~/.local/state/storage-maintenance/<store unit>.chunk-check.json`.
 
 ## Qualification and rollback
 
