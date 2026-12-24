@@ -5,7 +5,11 @@ import * as Stream from "effect/Stream";
 
 export class CommandFailed extends Schema.TaggedError<CommandFailed>()(
   "CommandFailed",
-  { command: Schema.String, reason: Schema.String }
+  {
+    command: Schema.String,
+    neverStarted: Schema.optionalKey(Schema.Boolean),
+    reason: Schema.String,
+  }
 ) {}
 
 export interface CommandResult {
@@ -31,12 +35,23 @@ export const runCommand = Effect.fn("RatKing.runCommand")(function* runCommand(
     new CommandFailed({ command, reason });
 
   return yield* Effect.gen(function* run() {
-    const handle = yield* spawner.spawn(
-      ChildProcess.make(command, args, {
-        stderr: options?.captureStderrTail === true ? "pipe" : "ignore",
-        stdin: input === undefined ? "ignore" : Stream.succeed(input),
-      })
-    );
+    const handle = yield* spawner
+      .spawn(
+        ChildProcess.make(command, args, {
+          stderr: options?.captureStderrTail === true ? "pipe" : "ignore",
+          stdin: input === undefined ? "ignore" : Stream.succeed(input),
+        })
+      )
+      .pipe(
+        Effect.mapError(
+          () =>
+            new CommandFailed({
+              command,
+              neverStarted: true,
+              reason: "Command could not start",
+            })
+        )
+      );
 
     const chunks: Uint8Array[] = [];
     let bytes = 0;

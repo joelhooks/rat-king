@@ -88,6 +88,7 @@ const mail = (
     readonly quiet?: boolean;
     readonly bulk?: string;
     readonly label?: string;
+    readonly extra?: object;
   }
 ): Peeked => {
   const item: Peeked = {
@@ -120,6 +121,8 @@ const mail = (
   if (refs.quiet === true) {
     Object.assign(item.received, { quiet: true });
   }
+
+  Object.assign(item.received, refs.extra);
 
   if (trust === "invalid") {
     Object.assign(item, { invalidSignature: true });
@@ -181,9 +184,15 @@ interface Model {
 
 const launchNever = () => Effect.never;
 
+type Hint = Parameters<Parameters<typeof relaySeat>[0]["hints"]["leave"]>[1];
+
 interface State {
+  hintFault?: boolean;
+  hintMinutes?: unknown;
+  hintMinutesForAll?: number;
   ignoresSaved?: boolean;
   printed?: Set<string>;
+  noticesFail?: boolean;
   loseSave?: "after T3 stored it" | "before T3 stored it";
   saveBlocked?: boolean;
   save?: ReturnType<typeof t3>["save"];
@@ -242,6 +251,28 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
   };
 
   const cursors: number[] = [];
+
+  const reads: number[] = [];
+
+  const hints = new Map<string, Hint>();
+
+  const shown = new Set<string>();
+
+  const takeHint = (printed: boolean) => {
+    for (const session of hints.keys()) {
+      hints.delete(session);
+
+      if (printed) {
+        shown.add(session);
+      }
+    }
+  };
+
+  const hintable = Effect.suspend(() =>
+    state.hintFault === true
+      ? Effect.fail(new RelayFault({ reason: "fake hint folder failure" }))
+      : Effect.void
+  );
 
   const thrown = new RelayFault({ reason: "fake T3 show failure" });
 
@@ -346,7 +377,16 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
               }
             : null;
         }),
-      printedBy: () => Effect.sync(() => state.printed ?? new Set<string>()),
+      hookSession: () =>
+        Effect.sync(() => (state.status === "running" ? "session-1" : null)),
+      printedBy: () =>
+        Clock.currentTimeMillis.pipe(
+          Effect.map((now) => {
+            reads.push(now);
+
+            return state.printed ?? new Set<string>();
+          })
+        ),
       projection: () =>
         Effect.sync(() => {
           const projected =
@@ -479,6 +519,25 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
     gone: Effect.sync(() => {
       state.gone = true;
     }),
+    hints: {
+      leave: (session, hint) =>
+        hintable.pipe(
+          Effect.andThen(Effect.sync(() => hints.set(session, hint)))
+        ),
+      remove: (session) =>
+        Effect.sync(() => {
+          hints.delete(session);
+          shown.delete(session);
+        }),
+      state: (session) =>
+        Effect.sync(() => {
+          if (hints.has(session)) {
+            return "waiting";
+          }
+
+          return shown.has(session) ? "shown" : "gone";
+        }),
+    },
     readConfig: Effect.sync(() => {
       const config: Effect.Success<
         Parameters<typeof relaySeat>[0]["readConfig"]
@@ -486,6 +545,10 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
 
       if (state.maxHoldMinutes !== undefined) {
         Object.assign(config, { maxHoldMinutes: state.maxHoldMinutes });
+      }
+
+      if (state.hintMinutesForAll !== undefined) {
+        Object.assign(config, { urgentHintMinutes: state.hintMinutesForAll });
       }
 
       if (state.quietMinutes !== undefined) {
@@ -511,6 +574,10 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
           urgentSenders: state.urgentSenders ?? [],
           wake: state.wake,
         };
+
+        if (state.hintMinutes !== undefined) {
+          Object.assign(policy, { urgentHintMinutes: state.hintMinutes });
+        }
 
         if (state.threadDesk !== undefined) {
           Object.assign(policy, { noticeDesk: state.threadDesk });
@@ -539,7 +606,7 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
           actual.quietly.push(summary);
         }
 
-        return true;
+        return state.noticesFail !== true;
       }),
     sentBySelf,
     thread,
@@ -550,11 +617,14 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
     add,
     cursors,
     drain: () => ready,
+    hints,
     loop,
+    reads,
     receipts,
     retry: () => retrying,
     sentAt,
     state,
+    takeHint,
   };
 });
 
@@ -878,6 +948,94 @@ it.effect(
         expect.stringContaining("ignores legacy senders"),
         expect.stringContaining("noticeDesk is missing"),
       ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([0, -1, 1.5, "30", null])(
+  "a thread's wakesPerHour of %j is ignored with one warning, and the rest of the config still loads",
+  (wakesPerHour) =>
+    Effect.gen(function* badCap() {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped();
+      const file = `${dir}/relay.json`;
+      const logs: string[] = [];
+
+      yield* fs.writeFileString(
+        file,
+        JSON.stringify({
+          noticeDesk: "example/fleet-desk",
+          threads: {
+            "01234567-0123-0123-0123-0123456789ab": {},
+            "example/t3-other": { wakesPerHour: 30 },
+            [record.name]: { block: ["other"], wakesPerHour },
+            "t3-other": {},
+          },
+        })
+      );
+
+      yield* Effect.gen(function* reload() {
+        const { read, warnStray } = yield* configuration;
+        const config = yield* read;
+        expect(config.threads?.[record.name]?.block).toEqual(["other"]);
+        yield* read;
+        yield* warnStray([record.name, "example/t3-other"]);
+        yield* warnStray([record.name, "example/t3-other"]);
+      }).pipe(
+        Effect.provide(
+          Layer.merge(
+            ConfigProvider.layer(
+              ConfigProvider.fromEnv({ env: { RATKING_T3_RELAY_CONFIG: file } })
+            ),
+            Logger.layer([
+              Logger.make(({ message }) => {
+                logs.push(JSON.stringify(message));
+              }),
+            ])
+          )
+        )
+      );
+
+      expect(logs).toEqual([
+        expect.stringContaining(record.name),
+        expect.stringContaining("01234567-0123-0123-0123-0123456789ab"),
+        expect.stringContaining('"t3-other"'),
+      ]);
+      expect(logs[0]).toContain("wakesPerHour");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect("a thread whose own cap is unusable gets the global cap", () =>
+  Effect.gen(function* globalCap() {
+    const { actual, add, loop, state } = yield* modelRig();
+    state.ready = true;
+    state.wake = "on";
+    state.threadCap = 0;
+    yield* Effect.forkScoped(loop);
+    yield* tick;
+    yield* add(1);
+    yield* tick;
+    expect(actual.acked).toEqual([1]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "urgent mail backs off while T3 refuses it, instead of trying on every pass",
+  () =>
+    Effect.gen(function* urgentBackoff() {
+      const { actual, add, loop, state } = yield* modelRig();
+      state.ready = true;
+      state.wake = "on";
+      state.urgentSenders = ["vip"];
+      state.status = "backoff";
+      yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* add(1, "vip");
+      yield* TestClock.adjust("10 minutes");
+      expect(actual.attempts).toBeGreaterThan(3);
+      expect(actual.attempts).toBeLessThan(8);
+      state.status = "idle";
+      yield* TestClock.adjust("15 minutes");
+      expect(actual.acked).toEqual([1]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
@@ -2546,6 +2704,32 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
+const wakeRule = { id: "wake-peer", match: { from: "peer" }, route: "wake" };
+
+it.effect.each([
+  [
+    "a filter rule wakes for",
+    "peer",
+    { levers: { enabled: true, prefs: { rules: [wakeRule] } } },
+  ],
+  ["the operator sent", "operator", { levers: { enabled: true } }],
+  ["routing chose this thread for", "peer", { routedWake: true }],
+] as const)(
+  "a copied ask that %s goes after 5 minutes behind an awaited command, like direct mail",
+  ([, from, extra]) =>
+    Effect.gen(function* wokenCopy() {
+      const rig = yield* heldRig("an awaited command");
+      yield* TestClock.adjust("1 hour");
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* rig.add(1, from, "verified", { ask: true, cc: true, extra });
+      yield* TestClock.adjust("4 minutes");
+      expect(rig.actual.attempts).toBe(0);
+      yield* TestClock.adjust("75 seconds");
+      expect(rig.actual.attempts).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
 it.effect(
   "ordinary mail saved during a turn that then waits on a command starts one turn as soon as that one ends",
   () =>
@@ -3099,7 +3283,9 @@ it.effect.each([
     if (mode !== "captured-swap" && mode !== "settings-prefix") {
       expect(unresolved).not.toBeNull();
       expect(actual.attempts).toBe(1);
-      expect(actual.notices.join("\n")).toContain("acceptance uncertain");
+      expect(actual.notices).toContain(
+        "T3 relay acceptance uncertain; wake held"
+      );
 
       return;
     }
@@ -3266,13 +3452,14 @@ it.effect.prop(
       }
 
       for (const [id, at] of arrivedAt.entries()) {
-        const sent = turns.find(({ ids }) => ids.includes(id))?.at;
+        const carrier = turns.find(({ ids }) => ids.includes(id));
+        const wait = (carrier?.at ?? Number.POSITIVE_INFINITY) - at;
+
+        const withNextUrgentTurn = carrier?.urgent === true && wait <= minute;
 
         if (isUrgent(id)) {
-          expect((sent ?? Number.POSITIVE_INFINITY) - at).toBeLessThanOrEqual(
-            minute + 15_000
-          );
-        } else if (sent === undefined || sent - at > 15_000) {
+          expect(wait).toBeLessThanOrEqual(minute + 15_000);
+        } else if (wait > 15_000 && !withNextUrgentTurn) {
           expect(
             ordinary.filter((turn) => turn.at > at - 60 * minute).length
           ).toBeGreaterThanOrEqual(cap);
@@ -3635,6 +3822,140 @@ it.effect.each(["ordinary", "urgent"])(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
+const remedies = {
+  "T3 is refusing sends": [
+    (state: State) => {
+      state.status = "backoff";
+    },
+    "T3 is down or refusing sends, so check that it is running; ",
+  ],
+  "its cap is used up": [
+    (state: State) => {
+      state.wakesPerHour = 3;
+    },
+    "hourly wake cap reached, so raise its wakesPerHour; ",
+  ],
+  "its wake is off": [
+    (state: State) => {
+      state.wake = "off";
+    },
+    "wake is off for it in the relay config, so turn it on there; ",
+  ],
+} as const;
+
+it.effect.each(
+  Object.entries(remedies).map(
+    ([name, [cause, advice]]) => [name, advice, cause] as const
+  )
+)(
+  "when %s, the stranded notice for mail the relay holds says %s",
+  ([, advice, cause]) =>
+    Effect.gen(function* heldRemedy() {
+      const rig = yield* busyRig();
+      rig.state.wakesPerHour = 40;
+      cause(rig.state);
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* spendWakes(rig, 3);
+      yield* rig.add(1);
+      yield* TestClock.adjust("46 minutes");
+      expect(rig.actual.acked).toEqual([]);
+      expect(
+        rig.loud().filter((notice) => notice.includes("mail stranded"))
+      ).toEqual([expect.stringContaining(`; ${advice}`)]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each(["its cap is used up", "its wake is off"] as const)(
+  "when %s, the notice says so even while a turn runs, because the turn's end won't free the mail",
+  (name) =>
+    Effect.gen(function* causeBehindTurn() {
+      const rig = yield* busyRig();
+      const [cause, advice] = remedies[name];
+      rig.joelSpeaks();
+      cause(rig.state);
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* spendWakes(rig, 3);
+      yield* rig.add(1);
+      yield* TestClock.adjust("46 minutes");
+      expect(
+        rig.loud().filter((notice) => notice.includes("mail stranded"))
+      ).toEqual([expect.stringContaining(`; ${advice}`)]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
+  ["thread stopped in T3", "which only a person can clear"],
+  [
+    "waiting on provider background work",
+    "so send it a message in T3 to start its turn",
+  ],
+] as const)(
+  "with a turn running and mail saved, '%s' is still the cause the notice names",
+  ([reason, advice]) =>
+    Effect.gen(function* holdBehindTurn() {
+      const rig = yield* busyRig();
+      rig.joelSpeaks();
+      rig.state.check = (_thread, _quietMs, gate) =>
+        (gate?.hold(reason) ?? Effect.void).pipe(Effect.as(null));
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* rig.add(1);
+      yield* TestClock.adjust("90 minutes");
+      expect(
+        rig.loud().filter((notice) => notice.includes("mail stranded"))
+      ).toEqual([expect.stringContaining(`; ${reason}, ${advice}`)]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "when the cap holds the turn for mail already saved in T3, a message there is offered too, because it brings that mail in",
+  () =>
+    Effect.gen(function* savedRemedy() {
+      const rig = yield* busyRig();
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1);
+      yield* TestClock.adjust("31 minutes");
+      expect(savedIds(rig)).toEqual([[1]]);
+      yield* rig.turnEnds;
+      yield* spendWakes(rig, 3);
+      yield* TestClock.adjust("20 minutes");
+      expect(rig.loud()).toEqual([
+        expect.stringContaining(
+          "; hourly wake cap reached, so raise its wakesPerHour or send it a message in T3; "
+        ),
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each(["idle", "running"])(
+  "after a send nobody can confirm, with the thread %s, the stranded notice points to manual recovery, not to what held the mail before",
+  (status) =>
+    Effect.gen(function* unconfirmed() {
+      const rig = yield* heldRig("an awaited command");
+      rig.state.send = () =>
+        Effect.fail(new RelayFault({ reason: "T3 acceptance is unknown" }));
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* rig.add(1, "peer", "verified", { replyTo: "our-ask" });
+      yield* TestClock.adjust("12 minutes");
+      expect(rig.actual.attempts).toBe(1);
+      rig.state.status = status;
+      yield* TestClock.adjust("20 minutes");
+      expect(rig.actual.attempts).toBe(1);
+      expect(
+        rig.actual.notices.filter((notice) => notice.includes("stranded"))
+      ).toEqual([
+        expect.stringContaining(
+          "; an earlier send has no confirmed result, so check whether T3 got it, then follow the relay doc's manual recovery; "
+        ),
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
 it.effect(
   "a stranded notice counts the urgent mail held for the thread, names who sent the oldest of it, and says how to free it",
   () =>
@@ -3685,6 +4006,531 @@ it.effect(
         ),
       ]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "mail a command printed during a long turn is still reported once a turn started for it leaves it unread",
+  () =>
+    Effect.gen(function* printedNotSeen() {
+      const rig = yield* busyRig();
+      rig.state.ignoresSaved = true;
+      rig.state.printed = new Set(["mail-1"]);
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1, "vip");
+      yield* TestClock.adjust("150 minutes");
+      expect(savedIds(rig)).toEqual([[1]]);
+      expect(rig.actual.notices).toEqual([]);
+      yield* rig.turnEnds;
+      yield* TestClock.adjust("40 minutes");
+      expect(rig.actual.attempts).toBe(1);
+      expect(rig.loud()).toEqual([
+        expect.stringMatching(
+          /saved mail stranded: 1 held, .*even after one was started for it/u
+        ),
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+const turnBlockers = {
+  "T3 is down": (state: State) => {
+    state.send = () => Effect.succeed("unavailable");
+  },
+  "its wake is off": (state: State) => {
+    state.wake = "off";
+  },
+  "the thread waits on a question": (state: State) => {
+    state.check = (_thread, _quietMs, gate) =>
+      (gate?.hold("a question is open in T3") ?? Effect.void).pipe(
+        Effect.as(null)
+      );
+  },
+};
+
+it.effect.each(Object.entries(turnBlockers))(
+  "mail a command printed is reported 15 minutes after its turn when %s, so no turn can start for it",
+  ([, block]) =>
+    Effect.gen(function* printedThenBlocked() {
+      const rig = yield* busyRig();
+
+      const saved = () =>
+        rig.loud().filter((notice) => notice.includes("saved mail stranded"));
+
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1, "vip");
+      yield* TestClock.adjust("3 minutes");
+      expect(savedIds(rig)).toEqual([[1]]);
+      rig.state.printed = new Set(["mail-1"]);
+      yield* TestClock.adjust("130 minutes");
+      expect(rig.reads.length).toBeGreaterThan(0);
+
+      block(rig.state);
+      yield* rig.turnEnds;
+      yield* TestClock.adjust("14 minutes");
+      expect(saved()).toEqual([]);
+      yield* TestClock.adjust("90 seconds");
+      expect(saved()).toEqual([expect.stringContaining("1 held")]);
+      yield* TestClock.adjust("3 hours");
+      expect(saved()).toHaveLength(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each(["a turn runs with wake off", "the quiet window is open"])(
+  "mail a command printed isn't stranded while %s, however long that lasts",
+  (when) =>
+    Effect.gen(function* stillTrusted() {
+      const rig = yield* busyRig();
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1);
+      yield* TestClock.adjust("31 minutes");
+      expect(savedIds(rig)).toEqual([[1]]);
+      rig.state.printed = new Set(["mail-1"]);
+      yield* TestClock.adjust("130 minutes");
+      expect(rig.reads.length).toBeGreaterThan(0);
+
+      if (when === "the quiet window is open") {
+        yield* rig.turnEnds;
+        yield* TestClock.adjust("10 minutes");
+        yield* rig.turnEnds;
+        yield* TestClock.adjust("14 minutes");
+      } else {
+        rig.state.wake = "off";
+        yield* TestClock.adjust("3 hours");
+      }
+
+      expect(rig.actual.attempts).toBe(0);
+      expect(rig.actual.notices).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "mail a started turn left unread is reported even when the same look shows a command printed it and newer mail",
+  () =>
+    Effect.gen(function* printedBeside() {
+      const rig = yield* busyRig();
+      rig.state.ignoresSaved = true;
+      rig.state.noticesFail = true;
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1, "vip");
+      yield* TestClock.adjust("3 minutes");
+      yield* rig.turnEnds;
+      yield* TestClock.adjust("20 minutes");
+      expect(rig.actual.attempts).toBe(1);
+      rig.state.status = "running";
+      yield* rig.add(2, "vip");
+      yield* TestClock.adjust("3 minutes");
+      rig.state.printed = new Set(["mail-1", "mail-2"]);
+      yield* TestClock.adjust("130 minutes");
+      expect(savedIds(rig)).toEqual([[1], [2]]);
+      expect(rig.reads.length).toBeGreaterThan(0);
+      rig.actual.notices.length = 0;
+      rig.state.noticesFail = false;
+      yield* tick;
+      expect(rig.loud()).toEqual([
+        expect.stringMatching(
+          /saved mail stranded: 1 held, .*even after one was started for it/u
+        ),
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "what a long turn printed is read at most every 5 minutes, even while the notice can't be sent",
+  () =>
+    Effect.gen(function* boundedReads() {
+      const rig = yield* busyRig();
+      rig.state.noticesFail = true;
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1, "vip");
+      yield* rig.add(2);
+      yield* TestClock.adjust("5 hours");
+      expect(rig.reads.length).toBeGreaterThan(10);
+
+      for (const [index, at] of rig.reads.slice(1).entries()) {
+        expect(at - (rig.reads[index] ?? at)).toBeGreaterThanOrEqual(
+          5 * minute
+        );
+      }
+
+      expect(
+        rig.actual.notices.filter((notice) => notice.includes("saved mail"))
+          .length
+      ).toBe(rig.reads.length);
+      rig.actual.notices.length = 0;
+      rig.state.noticesFail = false;
+      yield* TestClock.adjust("6 minutes");
+      expect(rig.loud()).toEqual([
+        expect.stringContaining("saved mail stranded: 2 held"),
+      ]);
+      const reads = rig.reads.length;
+      yield* TestClock.adjust("1 hour");
+      expect(rig.reads).toHaveLength(reads);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+const HintStep = Schema.Struct({
+  kind: Schema.Literals([
+    "urgent",
+    "urgent",
+    "ordinary",
+    "tool call",
+    "tool call that loses the hint",
+    "a command prints the mail",
+    "turn ends",
+    "Joel speaks",
+  ]),
+  minutes: Schema.Int.check(Schema.isBetween({ maximum: 8, minimum: 0 })),
+});
+
+it.effect.prop(
+  "a running turn is told once about each urgent message it hasn't had for 5 minutes, at most every 10 minutes, whatever its commands printed",
+  [
+    Arbitrary.schema(
+      Schema.Array(HintStep).check(
+        Schema.isMinLength(6),
+        Schema.isMaxLength(40)
+      )
+    ),
+  ],
+  ([steps]) =>
+    Effect.gen(function* hinted() {
+      const rig = yield* busyRig();
+      const arrived = new Map<number, number>();
+      const told = new Set<number>();
+      let toldAt = Number.NEGATIVE_INFINITY;
+      rig.state.hintMinutes = 5;
+      yield* Effect.forkScoped(rig.loop);
+      rig.joelSpeaks();
+      yield* tick;
+
+      const waitingFor = (age: number, now: number) =>
+        [...arrived].flatMap(([id, at]) =>
+          now - at >= age &&
+          !told.has(id) &&
+          !rig.actual.sent.flat().includes(id) &&
+          !rig.actual.saved.some(
+            ({ ids, readBy }) => readBy !== undefined && ids.includes(id)
+          )
+            ? [id]
+            : []
+        );
+
+      const toolCall = Effect.fn("Test.toolCall")(function* toolCall(
+        printed: boolean
+      ) {
+        const now = yield* Clock.currentTimeMillis;
+        const surely = waitingFor(5 * minute + 15_000, now);
+        const maybe = waitingFor(5 * minute, now);
+        const hint = rig.hints.get("session-1");
+
+        const news = (ids: readonly number[]) =>
+          rig.state.status === "running" && ids.length > 0;
+
+        if (hint === undefined) {
+          expect(news(surely) && now - toldAt >= 10 * minute + 30_000).toBe(
+            false
+          );
+
+          return;
+        }
+
+        expect(news(maybe)).toBe(true);
+        expect(now - toldAt).toBeGreaterThanOrEqual(10 * minute);
+        expect(hint.count).toBeGreaterThanOrEqual(surely.length);
+        expect(hint.count).toBeLessThanOrEqual(maybe.length);
+        expect(hint).toMatchObject({
+          afterSeq: Math.min(...maybe) - 1,
+          arrivedAt: arrived.get(Math.min(...maybe)),
+          sender: "vip",
+        });
+        rig.takeHint(printed);
+        toldAt = now;
+
+        for (const id of printed ? maybe.slice(0, hint.count) : []) {
+          told.add(id);
+        }
+      });
+
+      for (const [index, { kind, minutes }] of steps.entries()) {
+        const id = index + 1;
+
+        if (kind === "urgent") {
+          arrived.set(id, yield* Clock.currentTimeMillis);
+          yield* rig.add(id, "vip");
+        } else if (kind === "ordinary") {
+          yield* rig.add(id);
+        } else if (kind.startsWith("tool call")) {
+          yield* toolCall(kind === "tool call");
+        } else if (kind === "a command prints the mail") {
+          rig.state.printed = new Set(
+            Array.from({ length: id }, (_, mailId) => `mail-${mailId}`)
+          );
+        } else if (kind === "turn ends") {
+          yield* rig.turnEnds;
+        } else {
+          rig.joelSpeaks();
+        }
+
+        yield* TestClock.adjust(`${minutes} minutes`);
+        yield* tick;
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 100 } }
+);
+
+it.effect.each([
+  ["nothing about hints", {}, false],
+  ["a value for every thread", { hintMinutesForAll: 5 }, true],
+  ["a value for this thread", { hintMinutes: 5 }, true],
+  [
+    "an unusable value for this thread and one for every thread",
+    { hintMinutes: 0, hintMinutesForAll: 5 },
+    true,
+  ],
+  ["a longer wait", { hintMinutes: 30, hintMinutesForAll: 5 }, false],
+  ["wake off", { hintMinutesForAll: 5, wake: "off" as const }, false],
+] as const)(
+  "with %s in the config, a hint after 10 minutes: %j",
+  ([, config, expected]) =>
+    Effect.gen(function* hintConfig() {
+      const rig = yield* busyRig();
+      Object.assign(rig.state, config);
+      yield* Effect.forkScoped(rig.loop);
+      rig.joelSpeaks();
+      yield* tick;
+      yield* rig.add(1, "vip");
+      yield* TestClock.adjust("10 minutes");
+      expect(rig.hints.has("session-1")).toBe(expected);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "a hint counts mail the relay still holds beside older saved mail, and mail saved in the same pass once",
+  () =>
+    Effect.gen(function* heldBesideSaved() {
+      const rig = yield* busyRig();
+      rig.state.hintMinutes = 5;
+      yield* Effect.forkScoped(rig.loop);
+      rig.joelSpeaks();
+      yield* tick;
+      rig.state.saveBlocked = true;
+      yield* rig.add(1, "vip");
+      yield* TestClock.adjust("285 seconds");
+      expect(rig.hints.size).toBe(0);
+      rig.state.saveBlocked = false;
+      yield* tick;
+      expect(savedIds(rig)).toEqual([[1]]);
+      expect(rig.hints.get("session-1")).toMatchObject({
+        afterSeq: 0,
+        count: 1,
+      });
+      rig.state.saveBlocked = true;
+      yield* rig.add(2, "vip");
+      yield* TestClock.adjust("6 minutes");
+      expect(savedIds(rig)).toEqual([[1]]);
+      expect(rig.hints.get("session-1")).toMatchObject({
+        afterSeq: 0,
+        count: 2,
+      });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "a hint that is gone without being shown is left again after 10 minutes, and the count still includes its mail",
+  () =>
+    Effect.gen(function* lostHint() {
+      const rig = yield* busyRig();
+      rig.state.hintMinutes = 5;
+      yield* Effect.forkScoped(rig.loop);
+      rig.joelSpeaks();
+      yield* tick;
+      yield* rig.add(1, "vip");
+      yield* TestClock.adjust("6 minutes");
+      expect(rig.hints.size).toBe(1);
+      rig.takeHint(false);
+      yield* rig.add(2, "vip");
+      yield* TestClock.adjust("9 minutes");
+      expect(rig.hints.size).toBe(0);
+      yield* TestClock.adjust("90 seconds");
+      expect(rig.hints.get("session-1")).toMatchObject({
+        afterSeq: 0,
+        count: 2,
+      });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect("a second hint waits until 10 minutes after the first", () =>
+  Effect.gen(function* hintGap() {
+    const rig = yield* busyRig();
+    rig.state.hintMinutes = 5;
+    yield* Effect.forkScoped(rig.loop);
+    rig.joelSpeaks();
+    yield* tick;
+    yield* rig.add(1, "vip");
+    yield* TestClock.adjust("6 minutes");
+    expect(rig.hints.size).toBe(1);
+    rig.takeHint(true);
+    yield* rig.add(2, "vip");
+    yield* TestClock.adjust("9 minutes");
+    expect(rig.hints.size).toBe(0);
+    yield* TestClock.adjust("90 seconds");
+    expect(rig.hints.get("session-1")).toMatchObject({ afterSeq: 1, count: 1 });
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+const stopRelay = (reader: Fiber.Fiber<unknown, unknown>) =>
+  Effect.forkScoped(Fiber.interrupt(reader), { startImmediately: true });
+
+it.effect.each(["send", "save"] as const)(
+  "stopping the relay during a %s that has begun lets it finish and records it, so nothing is held or repeated",
+  (kind) =>
+    Effect.gen(function* stopMidway() {
+      const rig = yield* busyRig();
+
+      rig.state.send = () =>
+        Effect.gen(function* slowSend() {
+          yield* Effect.sleep("3 seconds");
+
+          return { delivery: "started", runId: "slow", threadId: thread };
+        });
+
+      rig.state.save = (_thread, _text, begin = Effect.succeed(true)) =>
+        Effect.gen(function* slowSave() {
+          if (!(yield* begin)) {
+            return "changed";
+          }
+
+          rig.actual.attempts += 1;
+          yield* Effect.sleep("3 seconds");
+
+          return { delivery: "stored", messageId: "slow", threadId: thread };
+        });
+
+      const reader = yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+
+      if (kind === "save") {
+        rig.joelSpeaks();
+      }
+
+      yield* rig.add(1, "vip");
+      yield* TestClock.adjust(kind === "save" ? "121 seconds" : "1 second");
+      expect(rig.actual.attempts).toBe(1);
+      expect(yield* rig.receipts.uncertain(record.name)).not.toBeNull();
+
+      const stopped = yield* stopRelay(reader);
+      yield* TestClock.adjust("3 seconds");
+      yield* Fiber.join(stopped);
+      expect(yield* rig.receipts.uncertain(record.name)).toBeNull();
+      expect(yield* rig.receipts.seen(record.name, "mail-1")).toBe("accepted");
+
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* rig.add(1, "vip");
+      yield* tick;
+      expect(rig.actual.attempts).toBe(1);
+      expect(rig.actual.notices).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "a send that hangs holds up a stop for 10 seconds at most, and the notice afterwards says the relay stopped during it",
+  () =>
+    Effect.gen(function* hungSend() {
+      const rig = yield* busyRig();
+      rig.state.send = () => Effect.never;
+      const reader = yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* rig.add(1, "vip");
+      yield* TestClock.adjust("1 second");
+
+      const stopped = yield* stopRelay(reader);
+      yield* TestClock.adjust("9 seconds");
+      expect(stopped.pollUnsafe()).toBeUndefined();
+      yield* TestClock.adjust("1 second");
+      yield* Fiber.join(stopped);
+
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* rig.add(1, "vip");
+      yield* TestClock.adjust("1 minute");
+      expect(rig.actual.attempts).toBe(1);
+      expect(rig.actual.notices).toEqual([
+        "T3 relay acceptance uncertain; wake held. The relay stopped or lost its mailbox lease during this send, so check whether T3 got it, then follow the relay doc's manual recovery",
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect("a save still being checked when the relay stops never begins", () =>
+  Effect.gen(function* stopBeforeBegin() {
+    const rig = yield* busyRig();
+    let began: boolean | undefined;
+
+    rig.state.save = (_thread, _text, begin = Effect.succeed(true)) =>
+      Effect.gen(function* slowChecks() {
+        yield* Effect.sleep("3 seconds");
+        began = yield* begin;
+
+        return "changed" as const;
+      });
+
+    const reader = yield* Effect.forkScoped(rig.loop);
+    yield* tick;
+    rig.joelSpeaks();
+    yield* rig.add(1, "vip");
+    yield* TestClock.adjust("121 seconds");
+
+    const stopped = yield* stopRelay(reader);
+    yield* TestClock.adjust("3 seconds");
+    yield* Fiber.join(stopped);
+    expect(began).toBe(false);
+    expect(yield* rig.receipts.uncertain(record.name)).toBeNull();
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect("mail a turn was already started for gets no hint", () =>
+  Effect.gen(function* alreadyStarted() {
+    const rig = yield* busyRig();
+    rig.state.hintMinutes = 5;
+    rig.state.ignoresSaved = true;
+    yield* Effect.forkScoped(rig.loop);
+    rig.joelSpeaks();
+    yield* tick;
+    yield* rig.add(1, "vip");
+    yield* TestClock.adjust("3 minutes");
+    yield* rig.turnEnds;
+    yield* TestClock.adjust("20 minutes");
+    expect(rig.actual.attempts).toBe(1);
+    rig.state.status = "running";
+    yield* TestClock.adjust("10 minutes");
+    expect(rig.hints.size).toBe(0);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect("a hint folder that fails doesn't stop mail or raise an alarm", () =>
+  Effect.gen(function* brokenHints() {
+    const rig = yield* busyRig();
+    rig.state.hintMinutes = 5;
+    rig.state.hintFault = true;
+    yield* Effect.forkScoped(rig.loop);
+    rig.joelSpeaks();
+    yield* tick;
+    yield* rig.add(1, "vip");
+    yield* TestClock.adjust("10 minutes");
+    yield* rig.add(2, "vip");
+    yield* TestClock.adjust("10 minutes");
+    expect(savedIds(rig)).toEqual([[1], [2]]);
+    expect(rig.actual.notices).toEqual([]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
 const printout = (
@@ -4593,6 +5439,11 @@ it.effect(
               ({ ready } = options);
             }).pipe(Effect.andThen(Effect.never)),
           gone: Effect.void,
+          hints: {
+            leave: () => Effect.void,
+            remove: () => Effect.void,
+            state: () => Effect.succeed("gone"),
+          },
           readConfig: Effect.succeed({ wakesPerHour: 12 }),
           receipts,
           record,

@@ -34,6 +34,7 @@ import {
   Config,
   Console,
   Effect,
+  Fiber,
   FiberMap,
   FileSystem,
   Option,
@@ -54,6 +55,8 @@ import {
   wakePlan,
 } from "./t3-attend.ts";
 import type { Judged } from "./t3-attend.ts";
+import { hintFolder, urgentHints } from "./t3-hint.ts";
+import type { HintFolder } from "./t3-hint.ts";
 import {
   isSavedSettle,
   openJournal,
@@ -68,7 +71,7 @@ import {
   probeSocket,
   probeUnavailable,
 } from "./t3-probe.ts";
-import { copied, mailRow, mailView } from "./t3-view.ts";
+import { mailRow, mailView } from "./t3-view.ts";
 import { needsPerson, RelayFault, stoppedInT3, t3 } from "./t3-wake.ts";
 import type { HoldBound } from "./t3-wake.ts";
 
@@ -78,10 +81,17 @@ const Policy = Schema.Struct({
   block: Schema.optionalKey(Schema.Array(AgentName)),
   noticeDesk: Schema.optionalKey(AgentName),
   senders: Schema.optionalKey(Schema.Unknown),
+  urgentHintMinutes: Schema.optionalKey(Schema.Unknown),
   urgentSenders: Schema.optionalKey(Schema.Array(AgentName)),
   wake: Schema.optionalKey(Schema.Literals(["on", "off"])),
-  wakesPerHour: Schema.optionalKey(PositiveInt),
+  wakesPerHour: Schema.optionalKey(Schema.Unknown),
 });
+
+const ThreadKeys = Schema.fromJsonString(
+  Schema.Struct({
+    threads: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
+  })
+);
 
 const RelayConfig = Schema.fromJsonString(
   Schema.Struct({
@@ -93,6 +103,7 @@ const RelayConfig = Schema.fromJsonString(
     quietMinutes: Schema.optionalKey(PositiveInt),
     threadAllowlist: Schema.optionalKey(Schema.Array(AgentName)),
     threads: Schema.optionalKey(Schema.Record(AgentName, Policy)),
+    urgentHintMinutes: Schema.optionalKey(PositiveInt),
     wakesPerHour: Schema.optionalKey(PositiveInt),
   })
 );
@@ -112,6 +123,10 @@ const urgentPatience = 120_000;
 const commandPatience = 300_000;
 
 const urgentTurnsBeforeWarning = 20;
+
+const printedGap = 5 * 60_000;
+
+const handOverLimit = "10 seconds";
 
 interface TextLimit {
   readonly most: number;
@@ -164,8 +179,28 @@ const wakeEnabled = (config: typeof RelayConfig.Type, name: string) =>
   config.threads?.[name]?.wake !== "off" &&
   inHostScope(name, config.threadAllowlist);
 
+const threadNumbers = ["urgentHintMinutes", "wakesPerHour"] as const;
+
+const numberFor = (
+  config: typeof RelayConfig.Type,
+  name: string,
+  key: (typeof threadNumbers)[number]
+) => {
+  const own = config.threads?.[name]?.[key];
+
+  return Schema.is(PositiveInt)(own) ? own : config[key];
+};
+
 const hourlyCap = (config: typeof RelayConfig.Type, name: string) =>
-  config.threads?.[name]?.wakesPerHour ?? config.wakesPerHour ?? 6;
+  numberFor(config, name, "wakesPerHour") ?? 6;
+
+const hintPatience = (config: typeof RelayConfig.Type, name: string) => {
+  const minutes = numberFor(config, name, "urgentHintMinutes");
+
+  return minutes === undefined || !wakeEnabled(config, name)
+    ? undefined
+    : minutes * 60_000;
+};
 
 const noticeDesks = (
   config: typeof RelayConfig.Type,
@@ -262,13 +297,35 @@ const urgency = (mail: readonly Waiting[]) => {
     : `${pressing.length} urgent, the oldest from ${oldest.sender}`;
 };
 
-const remedy = (hold: string) => {
+const unresolvedSend = "an earlier send is unresolved";
+
+const remedies = new Map([
+  ["backoff", "T3 is down or refusing sends, so check that it is running"],
+  ["cap", "hourly wake cap reached, so raise its wakesPerHour"],
+  [
+    "wake disabled by policy",
+    "wake is off for it in the relay config, so turn it on there",
+  ],
+  [
+    unresolvedSend,
+    "an earlier send has no confirmed result, so check whether T3 got it, then follow the relay doc's manual recovery",
+  ],
+]);
+
+const outlastsTurn = (hold: string) =>
+  needsPerson.has(hold) || remedies.has(hold) || hold.startsWith("waiting on ");
+
+const remedy = (hold: string, saved: boolean) => {
   if (needsPerson.has(hold)) {
     return `${hold}, which only a person can clear`;
   }
 
-  if (hold === "cap") {
-    return "hourly wake cap reached, so raise its wakesPerHour or send it a message in T3";
+  const known = remedies.get(hold);
+
+  if (known !== undefined) {
+    return hold === "cap" && saved
+      ? `${known} or send it a message in T3`
+      : known;
   }
 
   return hold.startsWith("waiting on ")
@@ -296,6 +353,7 @@ interface SeatOptions {
     ReturnType<typeof t3>,
     | "acceptedRun"
     | "check"
+    | "hookSession"
     | "printedBy"
     | "projection"
     | "readBy"
@@ -310,6 +368,7 @@ interface SeatOptions {
     options: Parameters<Inbox["Service"]["follow"]>[1]
   ) => Effect.Effect<void, RelayFault>;
   readonly gone: Effect.Effect<void, RelayFault>;
+  readonly hints: HintFolder;
   readonly readConfig: Effect.Effect<typeof RelayConfig.Type, RelayFault>;
   readonly receipts: ReturnType<typeof journal>;
   readonly record: EnrollmentValue;
@@ -351,6 +410,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
   adapter,
   follow,
   gone,
+  hints,
   readConfig,
   receipts,
   record,
@@ -359,6 +419,48 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
   thread,
 }: SeatOptions) {
   const { name } = record;
+
+  const begun = new Set<string>();
+
+  let stopping = false;
+
+  const handOver = <A, E, R>(delivery: Effect.Effect<A, E, R>) =>
+    Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* handOverMail() {
+        const fiber = yield* Effect.forkDetach(Effect.interruptible(delivery));
+
+        return yield* restore(Fiber.join(fiber)).pipe(
+          Effect.onInterrupt(() =>
+            Effect.gen(function* finishHandOver() {
+              stopping = true;
+              yield* Fiber.await(fiber).pipe(
+                Effect.timeoutOption(handOverLimit)
+              );
+              yield* Fiber.interrupt(fiber);
+            })
+          )
+        );
+      })
+    );
+
+  const begin = (...attempt: Parameters<typeof receipts.begin>) =>
+    Effect.suspend(() => {
+      if (stopping) {
+        return Effect.succeed(false);
+      }
+
+      begun.add(attempt[1].settledRun);
+
+      return receipts.begin(...attempt);
+    });
+
+  const hintUrgent = urgentHints({
+    adapter,
+    folder: hints,
+    name,
+    receipts,
+    thread,
+  });
 
   let alarmDesk = record.desk;
 
@@ -445,6 +547,8 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
         return;
       }
 
+      yield* hold(unresolvedSend);
+
       if (
         latest !== null &&
         latest !== attempt.settle &&
@@ -465,7 +569,9 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
       yield* alarm(
         `uncertain:${attempt.settle}`,
-        "T3 relay acceptance uncertain; wake held"
+        begun.has(attempt.settle)
+          ? "T3 relay acceptance uncertain; wake held"
+          : "T3 relay acceptance uncertain; wake held. The relay stopped or lost its mailbox lease during this send, so check whether T3 got it, then follow the relay doc's manual recovery"
       );
     });
 
@@ -693,7 +799,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       text,
       Effect.suspend(() =>
         drained && inboxVersion === version
-          ? receipts.begin(name, checks, ids, marker, {
+          ? begin(name, checks, ids, marker, {
               prioritySender: prioritySent,
               urgent: priority,
               urgentIds: urgentIn(batch, plan),
@@ -799,7 +905,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     if (
       !drained ||
       inboxVersion !== version ||
-      !(yield* receipts.begin(
+      !(yield* begin(
         name,
         { ...checks, quietMs: quiet ? quietMs : 0 },
         ids,
@@ -906,18 +1012,20 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       }
 
       if (checks !== null) {
-        yield* startBatch({
-          checks,
-          heldCount,
-          personSenders,
-          plan,
-          priority,
-          quietMs,
-          startsSaved,
-          version,
-        });
+        yield* handOver(
+          startBatch({
+            checks,
+            heldCount,
+            personSenders,
+            plan,
+            priority,
+            quietMs,
+            startsSaved,
+            version,
+          })
+        );
       } else if (canSave === true) {
-        yield* saveBatch(plan, prioritySent, version);
+        yield* handOver(saveBatch(plan, prioritySent, version));
       }
     }
   );
@@ -1035,7 +1143,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     now: number,
     describe: (reason: string) => string = (reason) => reason
   ) {
-    if (lastHold?.startsWith("waiting on ") === true) {
+    if (lastHold !== undefined && outlastsTurn(lastHold)) {
       return describe(lastHold);
     }
 
@@ -1048,11 +1156,30 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     return `the turn has been running ${elapsed(now - started)}; long watchers should be durable watches`;
   });
 
+  let printedAt = Number.NEGATIVE_INFINITY;
+
+  let turnSeenAt = Number.NEGATIVE_INFINITY;
+
+  const trustsPrinted = Effect.fn("T3Relay.trustsPrinted")(
+    function* trustsPrinted(now: number) {
+      if (
+        holdBound === "turn" ||
+        (yield* adapter.runningSince(thread)) !== null
+      ) {
+        turnSeenAt = now;
+      }
+
+      return now - turnSeenAt < strandedMargin;
+    }
+  );
+
   const unreadSaved = Effect.fn("T3Relay.unreadSaved")(function* unreadSaved(
     patience: number,
     now: number
   ) {
     const saved = yield* receipts.unread(name);
+
+    const trusted = saved.length > 0 && (yield* trustsPrinted(now));
 
     const late = ({ seenAt, wokenAt }: UnreadMail) =>
       wokenAt === null ? seenAt + patience : wokenAt + strandedMargin;
@@ -1060,18 +1187,36 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     const unknown: UnreadMail[] = [];
 
     for (const mail of saved) {
-      if (!(yield* receipts.notice(name, printed(mail.mailId)))) {
+      if (
+        mail.wokenAt !== null ||
+        !trusted ||
+        !(yield* receipts.notice(name, printed(mail.mailId)))
+      ) {
         unknown.push(mail);
       }
     }
 
-    const since = Math.min(...unknown.map(({ seenAt }) => seenAt));
+    const unstarted = unknown.filter(({ wokenAt }) => wokenAt === null);
+
+    const mayRead = trusted && !strandedEpisode.saved;
+
+    const nextRead = mayRead ? printedAt + printedGap : now;
 
     const shown =
-      !strandedEpisode.saved && unknown.some((mail) => now >= late(mail))
+      mayRead && now >= nextRead && unstarted.some((mail) => now >= late(mail))
         ? yield* adapter
-            .printedBy(thread, since)
-            .pipe(Effect.orElseSucceed(() => new Set<string>()))
+            .printedBy(
+              thread,
+              Math.min(...unstarted.map(({ seenAt }) => seenAt))
+            )
+            .pipe(
+              Effect.orElseSucceed(() => new Set<string>()),
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  printedAt = now;
+                })
+              )
+            )
         : new Set<string>();
 
     const waiting: Waiting[] = [];
@@ -1083,7 +1228,8 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
         waiting.push({
           copied: mail.role === "copy",
           id: mail.mailId,
-          lateAt: late(mail),
+          lateAt:
+            mail.wokenAt === null ? Math.max(late(mail), nextRead) : late(mail),
           place: mail.wokenAt === null ? "saved" : "woken",
           seenAt: mail.seenAt,
           sender: mail.sender ?? "an unknown sender",
@@ -1128,10 +1274,13 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
         oldest.place === "woken"
           ? Effect.succeed(
               remedy(
-                "no turn has read it in T3, even after one was started for it"
+                "no turn has read it in T3, even after one was started for it",
+                true
               )
             )
-          : overdueCause(now, remedy).pipe(
+          : overdueCause(now, (reason) =>
+              remedy(reason, oldest.place === "saved")
+            ).pipe(
               Effect.map((reason) =>
                 oldest.place === "saved"
                   ? `not delivered in T3, though the thread may have read it with ratking inbox; ${reason}`
@@ -1213,6 +1362,44 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     }
   );
 
+  const tellTurn = Effect.fn("T3Relay.tellTurn")(function* tellTurn(
+    batch: readonly {
+      readonly judged: Judged;
+      readonly mail: Peeked;
+    }[],
+    patience: number | undefined,
+    now: number
+  ) {
+    const urgentHeld = batch.flatMap(({ judged, mail }) =>
+      judged.urgent && held.has(mail.received.id)
+        ? [
+            {
+              id: mail.received.id,
+              seenAt: judged.seenAt,
+              sender: mail.received.from,
+              seq: mail.seq,
+            },
+          ]
+        : []
+    );
+
+    const urgentSaved = (yield* receipts.unread(name)).flatMap(
+      ({ mailId, seenAt, sender, seq, urgent: isUrgent, wokenAt }) =>
+        isUrgent === 1 && wokenAt === null && sender !== null && seq !== null
+          ? [{ id: mailId, seenAt, sender, seq }]
+          : []
+    );
+
+    yield* hintUrgent(
+      patience === undefined
+        ? []
+        : [...urgentHeld, ...urgentSaved].filter(
+            ({ seenAt }) => now - seenAt >= patience
+          ),
+      now
+    );
+  });
+
   const processHeld = Effect.fn("T3Relay.processHeld")(function* processHeld(
     config: typeof RelayConfig.Type,
     desks: ReturnType<typeof noticeDesks>
@@ -1245,7 +1432,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     const waiting = batch
       .filter(({ judged }) => Verdicts.$is("Now")(judged.verdict))
       .map(({ item, judged }): Waiting => ({
-        copied: copied(item.mail.received),
+        copied: judged.verdict.reason.facts.includes("cc"),
         id: item.mail.received.id,
         lateAt:
           judged.seenAt + (judged.urgent ? 0 : maxHoldMs) + strandedMargin,
@@ -1380,6 +1567,20 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
         now
       );
     }
+
+    yield* tellTurn(
+      batch.map(({ item, judged }) => ({ judged, mail: item.mail })),
+      hintPatience(config, name),
+      now
+    ).pipe(
+      Effect.tapError(({ reason }) =>
+        Effect.logWarning("T3 relay could not hint at urgent mail", {
+          name,
+          reason,
+        })
+      ),
+      Effect.ignore
+    );
 
     return yield* Effect.fromResult(attempted);
   });
@@ -1552,21 +1753,17 @@ const settings = Effect.gen(function* settings() {
 const configFailure = () =>
   new RelayFault({ reason: "T3 relay configuration is unreadable or invalid" });
 
-const readConfiguration = Effect.fn("T3Relay.configuration")(
-  function* configuration() {
-    const fs = yield* FileSystem.FileSystem;
+const configText = Effect.gen(function* configText() {
+  const fs = yield* FileSystem.FileSystem;
 
-    const configFile = yield* Config.NonEmptyString(
-      "RATKING_T3_RELAY_CONFIG"
-    ).pipe(Effect.mapError(configFailure));
+  return yield* fs.readFileString(
+    yield* Config.NonEmptyString("RATKING_T3_RELAY_CONFIG")
+  );
+}).pipe(Effect.mapError(configFailure));
 
-    return yield* fs
-      .readFileString(configFile)
-      .pipe(
-        Effect.flatMap(Schema.decodeEffect(RelayConfig)),
-        Effect.mapError(configFailure)
-      );
-  }
+const readConfiguration = configText.pipe(
+  Effect.flatMap(Schema.decodeEffect(RelayConfig)),
+  Effect.mapError(configFailure)
 );
 
 export const configuration = Effect.gen(function* configuration() {
@@ -1576,7 +1773,40 @@ export const configuration = Effect.gen(function* configuration() {
 
   let warnedDesk = false;
 
-  const read = readConfiguration().pipe(
+  const warned = new Set<string>();
+
+  const warnThread = (message: string, thread: string) =>
+    Effect.suspend(() => {
+      const key = `${message}:${thread}`;
+
+      if (warned.has(key)) {
+        return Effect.void;
+      }
+
+      warned.add(key);
+
+      return Effect.logWarning(message, { thread });
+    });
+
+  const warnStray = (known: readonly string[]) =>
+    configText.pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.flatMap(Schema.decodeEffect(ThreadKeys)),
+      Effect.mapError(configFailure),
+      Effect.flatMap(({ threads = {} }) =>
+        Effect.forEach(
+          Object.keys(threads).filter((thread) => !known.includes(thread)),
+          (thread) =>
+            warnThread(
+              "T3 relay config has settings for a thread it doesn't serve; use the full name, such as example/t3-aaaaaaaa",
+              thread
+            ),
+          { discard: true }
+        )
+      )
+    );
+
+  const read = readConfiguration.pipe(
     Effect.provideService(FileSystem.FileSystem, fs),
     Effect.tap((config) =>
       Effect.gen(function* warnConfig() {
@@ -1600,11 +1830,25 @@ export const configuration = Effect.gen(function* configuration() {
             "T3 relay noticeDesk is missing; seats without an enrollment desk cannot route alarms"
           );
         }
+
+        for (const [thread, policy] of Object.entries(config.threads ?? {})) {
+          for (const key of threadNumbers) {
+            if (
+              policy[key] !== undefined &&
+              !Schema.is(PositiveInt)(policy[key])
+            ) {
+              yield* warnThread(
+                `T3 relay ignores a thread's ${key} that isn't a whole number above zero; the global value applies`,
+                thread
+              );
+            }
+          }
+        }
       })
     )
   );
 
-  return { read };
+  return { read, warnStray };
 });
 
 export const dryRun = Effect.gen(function* dryRun() {
@@ -1764,11 +2008,18 @@ export const view = (thread: string) =>
 export const relay = Effect.gen(function* relay() {
   const { adapter, base, state } = yield* settings;
 
-  const { read: readConfig } = yield* configuration;
+  const { read: readConfig, warnStray } = yield* configuration;
 
   const receipts = yield* openJournal(state);
 
   yield* receipts.init;
+
+  const hints = yield* hintFolder(state);
+
+  yield* hints.reset.pipe(
+    Effect.tapError(({ reason }) => Effect.logWarning(reason)),
+    Effect.ignore
+  );
 
   const fibers = yield* FiberMap.make<string>();
 
@@ -1891,6 +2142,7 @@ export const relay = Effect.gen(function* relay() {
             () => new RelayFault({ reason: "Could not mark T3 thread gone" })
           )
         ),
+        hints,
         readConfig,
         receipts,
         sendNotice: notifyDesk(seat.record, ratking),
@@ -1914,6 +2166,8 @@ export const relay = Effect.gen(function* relay() {
     const seats = yield* eligibleSeats;
 
     const config = yield* readConfig;
+
+    yield* warnStray(seats.map(({ record }) => record.name));
 
     if (boot === undefined) {
       const { probeSeat, probeSocket: socket } = config;

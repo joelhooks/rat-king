@@ -178,6 +178,7 @@ const rig = Effect.fn("Test.attendRig")(function* makeRig(
               : null
           )
         ),
+      hookSession: () => Effect.succeed(null),
       printedBy: () => Effect.succeed(new Set<string>()),
       projection: () =>
         Effect.succeed({
@@ -222,6 +223,11 @@ const rig = Effect.fn("Test.attendRig")(function* makeRig(
         ({ ready } = options);
       }).pipe(Effect.andThen(Effect.never)),
     gone: Effect.void,
+    hints: {
+      leave: () => Effect.void,
+      remove: () => Effect.void,
+      state: () => Effect.succeed("gone"),
+    },
     readConfig: Effect.sync(() => ({
       personSenders: ["phone"],
       quietMinutes: state.quietMinutes,

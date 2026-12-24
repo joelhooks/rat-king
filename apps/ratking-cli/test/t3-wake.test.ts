@@ -326,6 +326,82 @@ it.effect.each([true, false])(
 );
 
 it.effect.each([
+  ["never starts", undefined, "unavailable"],
+  ["is killed partway", "#!/bin/sh\nkill -9 $$\n", "unknown"],
+] as const)(
+  "a send whose T3 command %s is only called unsent when nothing ran",
+  ([, script, outcome]) =>
+    Effect.gen(function* notStarted() {
+      const fs = yield* FileSystem.FileSystem;
+      const { base } = yield* fixture("completed", 0);
+      const binary = `${base}/t3`;
+
+      if (script !== undefined) {
+        yield* fs.writeFileString(binary, script, { mode: 0o700 });
+      }
+
+      const proof = {
+        activeRunId: null,
+        checkedAt: 0,
+        pendingRequestCount: 0,
+        projectionSchema: 120,
+        quietMs: 0,
+        quietSince: 0,
+        settledRun: "run-1",
+        status: "completed",
+      };
+
+      expect(
+        yield* t3(binary, base)
+          .send("thread-1", "quoted mail", proof)
+          .pipe(Effect.orElseSucceed(() => "unknown"))
+      ).toBe(outcome);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
+  ["claudeAgent", "running", "native-new"],
+  ["codex", "running", "native-new"],
+  ["antigravity", "running", null],
+  ["claudeAgent", "completed", null],
+  ["claudeAgent", "running", null, "../native"],
+] as const)(
+  "the hook session of a %s turn that is %s is %s, even after the thread changed agents",
+  ([driver, status, session, nativeId = "native-new"]) =>
+    Effect.gen(function* hookSession() {
+      const { base, file } = yield* fixture(status, 0);
+
+      const db = new DatabaseSync(file);
+
+      try {
+        db.exec(`ALTER TABLE orchestration_v2_projection_provider_threads ADD COLUMN provider_thread_id TEXT;
+          ALTER TABLE orchestration_v2_projection_provider_threads ADD COLUMN driver TEXT;
+          UPDATE orchestration_v2_projection_runs SET payload_json = '{"providerThreadId":"new"}'`);
+
+        const add = db.prepare(
+          "INSERT INTO orchestration_v2_projection_provider_threads (thread_id, payload_json, provider_thread_id, driver) VALUES ('thread-1', ?, ?, ?)"
+        );
+
+        add.run(
+          JSON.stringify({ nativeThreadRef: { nativeId } }),
+          "new",
+          driver
+        );
+        add.run(
+          JSON.stringify({ nativeThreadRef: { nativeId: "native-old" } }),
+          "old",
+          "codex"
+        );
+        expect(yield* t3("fake-t3", base).hookSession("thread-1")).toBe(
+          session
+        );
+      } finally {
+        db.close();
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
   "running",
   "waiting",
   "pending",

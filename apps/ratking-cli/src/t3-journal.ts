@@ -30,6 +30,7 @@ const Unread = Schema.Struct({
   role: Schema.NullOr(Schema.Literals(["to", "copy"])),
   seenAt: Schema.Int,
   sender: Schema.NullOr(Schema.String),
+  seq: Schema.NullOr(Schema.Int),
   settle: Schema.String,
   urgent: Flag,
   wokenAt: Schema.NullOr(Schema.Int),
@@ -538,7 +539,7 @@ export const journal = (db: DatabaseSync) => {
             `SELECT saved.settle, saved.messageId, saved.prioritySender,
               CASE WHEN saved.urgentIds IS NULL THEN saved.urgent
                 ELSE t3_mail.mail_id IN (SELECT value FROM json_each(saved.urgentIds)) END AS urgent,
-              t3_mail.mail_id AS mailId, t3_mail.role AS role, t3_mail.seen_at AS seenAt, t3_mail.sender AS sender,
+              t3_mail.mail_id AS mailId, t3_mail.role AS role, t3_mail.seen_at AS seenAt, t3_mail.sender AS sender, t3_mail.seq AS seq,
               (SELECT MAX(turn.attempted) FROM deliveries turn
                 WHERE turn.name = saved.name AND turn.receipt IS NOT NULL AND turn.attempted >= saved.attempted
                 AND json_extract(turn.checks, '$.startsSaved') IS 1
