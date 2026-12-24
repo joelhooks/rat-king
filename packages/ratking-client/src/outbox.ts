@@ -741,6 +741,35 @@ export const repairReceipts = Effect.fn("Outbox.repairReceipts")(
   }
 );
 
+const leaseMismatch = (outcome: SendOutcome): boolean =>
+  SendOutcomes.$is("Rejected")(outcome) &&
+  outcome.error.error === "LeaseMismatch";
+
+const stallReason = Effect.fn("Outbox.stallReason")(function* stallReason(
+  current: string,
+  entry: OutboxEntryValue,
+  outcome: SendOutcome
+) {
+  if (SendOutcomes.$is("Uncertain")(outcome)) {
+    return outcome.error.reason;
+  }
+
+  const reason =
+    "LeaseMismatch: the sender's reader lease did not match during replay";
+
+  if (entry.reason !== reason) {
+    yield* park(current, entry, reason).pipe(
+      Effect.catch(() =>
+        Effect.logWarning(
+          "Rat King could not save the outbox lease mismatch reason"
+        )
+      )
+    );
+  }
+
+  return reason;
+});
+
 export const flush = Effect.fn("Outbox.flush")(function* flush(
   paths: OutboxPaths,
   senderDid: string,
@@ -878,9 +907,14 @@ export const flush = Effect.fn("Outbox.flush")(function* flush(
       }
 
       delivered.push(entry);
-    } else if (SendOutcomes.$is("Uncertain")(outcome)) {
-      yield* fs.rename(taken.value, file).pipe(Effect.ignore);
-      stalled = Option.some(outcome.error.reason);
+    } else if (
+      SendOutcomes.$is("Uncertain")(outcome) ||
+      leaseMismatch(outcome)
+    ) {
+      const reason = yield* stallReason(taken.value, entry, outcome);
+
+      yield* release(taken.value, file);
+      stalled = Option.some(reason);
       remaining += 1;
     } else {
       yield* persistFailure(

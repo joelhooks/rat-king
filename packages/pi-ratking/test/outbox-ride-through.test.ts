@@ -15,6 +15,7 @@ import {
   OutboxTiming,
   QUEUE_TRIES,
   RatKing,
+  ReaderState,
 } from "@rat-king/ratking-client/ratking";
 import type { OutboxTimingValue } from "@rat-king/ratking-client/ratking";
 import {
@@ -27,6 +28,7 @@ import {
   Effect,
   Exit,
   FileSystem,
+  Layer,
   Metric,
   Option,
   PlatformError,
@@ -42,6 +44,7 @@ import { expect } from "vitest";
 import { document, identity } from "../../mailbox-client/test/identity.ts";
 import { secretOf } from "../../ratking-client/test/secret-inputs.ts";
 import { runAction } from "../src/tool.ts";
+import { fakeMailbox, quietSocket } from "./fake-mailbox.ts";
 import { harness } from "./harness.ts";
 
 type WireMode = "up" | "down" | "lose" | "stall" | "refuse";
@@ -409,6 +412,104 @@ it.live.prop(
       }).pipe(withPeer, Effect.provide(harness(state, http)));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 25 }, timeout: 120_000 }
+);
+
+it.live.prop(
+  "parked mail survives a stale held fence or an acquiring reader without borrowing a lease",
+  [Schema.Boolean],
+  ([encrypt]) =>
+    Effect.forEach([false, true], (held) =>
+      Effect.gen(function* replayLease() {
+        const fs = yield* FileSystem.FileSystem;
+        const state = yield* fs.makeTempDirectoryScoped();
+        const mailbox = fakeMailbox("accept");
+        const fences: (string | undefined)[] = [];
+        let mode: "down" | "mismatch" | "up" = "down";
+
+        const http = HttpClient.make((request) =>
+          Effect.gen(function* respond() {
+            if (!held && request.url.endsWith(".acquireLease")) {
+              return yield* Effect.never;
+            }
+
+            if (request.url.endsWith(".mailbox.send")) {
+              if (mode === "down") {
+                return yield* Effect.fail(dropped(request));
+              }
+
+              if (
+                mode === "mismatch" &&
+                Predicate.isTagged(request.body, "Uint8Array")
+              ) {
+                const input = yield* Schema.decodeUnknownEffect(
+                  Schema.fromJsonString(
+                    Schema.Struct({
+                      leaseId: Schema.optionalKey(Schema.String),
+                    })
+                  )
+                )(new TextDecoder().decode(request.body.body)).pipe(
+                  Effect.orDie
+                );
+
+                fences.push(input.leaseId);
+
+                return HttpClientResponse.fromWeb(
+                  request,
+                  Response.json(
+                    { error: "LeaseMismatch", message: "stale" },
+                    { status: 409 }
+                  )
+                );
+              }
+            }
+
+            return yield* mailbox.http.execute(request);
+          })
+        );
+
+        yield* Effect.gen(function* reconnect() {
+          const client = yield* RatKing;
+          yield* client.run(facts({ reads: true }), () => Effect.void);
+
+          if (held) {
+            yield* client.status.pipe(
+              Effect.repeat({
+                schedule: Schedule.spaced("10 millis"),
+                until: ({ reader }) => ReaderState.$is("Live")(reader),
+              }),
+              Effect.timeout("5 seconds")
+            );
+          }
+
+          const sent = yield* sendId("queued during a drop", { encrypt });
+          expect(sent.queued).toBe(true);
+          mode = "mismatch";
+          const start = mailbox.calls.length;
+          const stalled = yield* client.flush;
+          expect(fences).toEqual([held ? "3mxcx45mn7sex" : undefined]);
+          expect(
+            mailbox.calls
+              .slice(start)
+              .some((call) => call.endsWith(".resolveLease"))
+          ).toBe(false);
+          expect(stalled.failed).toEqual([]);
+          expect(stalled.remaining).toBe(1);
+          mode = "up";
+          expect(
+            (yield* client.flush).delivered.map((entry) => entry.messageId)
+          ).toEqual([sent.id]);
+          yield* client.flush;
+          expect(mailbox.requests.map((entry) => entry.aad.messageId)).toEqual([
+            sent.id,
+          ]);
+        }).pipe(
+          withPeer,
+          Effect.provideService(OutboxTiming, QUIET_TICKS),
+          Effect.provide(Layer.provideMerge(harness(state, http), quietSocket))
+        );
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+    ),
+  { arbitrary: { runs: 3 }, timeout: 60_000 }
 );
 
 it.live.prop(
