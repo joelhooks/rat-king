@@ -1,10 +1,9 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import { Settings } from "@rat-king/ratking-client/config";
+import { sentBy, SENT_RESULT_LIMIT } from "@rat-king/ratking-client/sent";
 import { Effect, FileSystem, Layer, Option, Path, Schema } from "effect";
 import { expect } from "vitest";
-
-import { sentBy, SENT_RESULT_LIMIT } from "../src/sent.ts";
 
 it.effect.prop(
   "sent results cap history across retained archives",

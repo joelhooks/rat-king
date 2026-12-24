@@ -6,6 +6,7 @@ import {
 } from "@rat-king/ratking-client/ratking";
 import type { Peeked } from "@rat-king/ratking-client/ratking";
 import type { ReceivedMail } from "@rat-king/ratking-client/received-mail";
+import { sentBy } from "@rat-king/ratking-client/sent";
 import { Console, Effect, Option, Result, Schema } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
 
@@ -14,7 +15,6 @@ import { exportCommand } from "./envelope.ts";
 import { withField } from "./output.ts";
 import type { Report } from "./output.ts";
 import { inboxLine, oneLine, readLines, short } from "./render.ts";
-import { sentBy } from "./sent.ts";
 import { commonFlags, named, peeking, toggle } from "./session.ts";
 
 const HISTORY_PAGE_CAP = 32;

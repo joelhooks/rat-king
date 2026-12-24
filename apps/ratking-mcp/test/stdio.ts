@@ -9,9 +9,9 @@ import {
   Stdio,
   Stream,
 } from "effect";
-import { McpProtocol, McpServer } from "effect/ai";
 
-import { registration } from "../src/main.ts";
+import { mailProtocol, registration } from "../src/main.ts";
+import type { ThreadSession } from "../src/tools.ts";
 
 const Response = Schema.Struct({
   error: Schema.optionalKey(Schema.Json),
@@ -21,7 +21,9 @@ const Response = Schema.Struct({
   result: Schema.optionalKey(Schema.Json),
 });
 
-export const stdio = Effect.fn("Test.stdio")(function* stdio(name: string) {
+export const stdio = Effect.fn("Test.stdio")(function* stdio(
+  name: string | ThreadSession
+) {
   const input = yield* Queue.unbounded<Uint8Array>();
   const output = yield* Queue.unbounded<string | Uint8Array>();
   const responses = yield* Queue.unbounded<typeof Response.Type>();
@@ -50,13 +52,7 @@ export const stdio = Effect.fn("Test.stdio")(function* stdio(name: string) {
   yield* Effect.gen(function* serve() {
     yield* Layer.build(
       registration(name).pipe(
-        Layer.provide(
-          McpServer.layerStdio({
-            name: "test-ratking",
-            protocols: [McpProtocol.v2025_06_18],
-            version: "0.1.0",
-          }).pipe(Layer.provide(io))
-        )
+        Layer.provide(mailProtocol.pipe(Layer.provide(io)))
       )
     );
     yield* Deferred.succeed(ready, true);
@@ -81,11 +77,12 @@ export const stdio = Effect.fn("Test.stdio")(function* stdio(name: string) {
     return yield* Queue.take(responses);
   });
 
-  yield* request("initialize", {
+  const initialized = yield* request("initialize", {
     capabilities: {},
     clientInfo: { name: "test-client", version: "1" },
     protocolVersion: "2025-06-18",
   });
+
   yield* Queue.offer(
     input,
     new TextEncoder().encode(
@@ -109,6 +106,7 @@ export const stdio = Effect.fn("Test.stdio")(function* stdio(name: string) {
 
       return result.structuredContent;
     }),
+    initialized,
     request,
   };
 });

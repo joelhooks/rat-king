@@ -23,7 +23,9 @@ import {
   RatKing,
   recipientWarningLines,
 } from "@rat-king/ratking-client/ratking";
+import { recordSent } from "@rat-king/ratking-client/sent";
 import { withSummaryLead } from "@rat-king/ratking-client/summary";
+import { deadLetter } from "@rat-king/ratking-client/t3-dead-letter";
 import {
   Clock,
   Effect,
@@ -48,9 +50,7 @@ import {
   sentLine,
   short,
 } from "./render.ts";
-import { recordSent } from "./sent.ts";
 import { commonFlags, groundOf, peeking, sending, toggle } from "./session.ts";
-import { deadLetter } from "./t3-dead-letter.ts";
 import { t3Thread } from "./t3.ts";
 
 const replyMailboxLine = (name: string, as: Option.Option<string>) =>

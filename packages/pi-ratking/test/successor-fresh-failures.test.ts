@@ -82,7 +82,7 @@ for (const step of [
                   name.endsWith("/threads/tester.json")) ||
                 (step === "asks.reload" &&
                   name.endsWith("/asks/tester.json") &&
-                  askReads === 2);
+                  askReads > 1);
 
               return active && refused
                 ? unavailable.readFileString(name)

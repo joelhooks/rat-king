@@ -4,7 +4,7 @@ A parsed `ratking send` in a T3 thread that fails before it can report a receipt
 
 The desk can watch for new `*.json` files in each T3 host account. Watch filenames and status only; treat bodies and recipient lists as private. There is no replay command or background sender for these files. A failed CLI command is not proof that nothing arrived: transport retries use the same message ID, and an accepted send may have lost its receipt. Reconcile with the mailbox or recipient before authorizing a fresh send. Never bulk replay the directory.
 
-T3 CLI syntax errors and preflight errors that cannot produce a complete message are reported directly; they do not create dead letters. This path is for `send`, not `ask` or `reply`.
+T3 CLI syntax errors and preflight errors that cannot produce a complete message are reported directly; they do not create dead letters. The CLI writes these files for `send` only. The T3 MCP server also writes them for failed `ask` and `reply` calls and for dispatches interrupted during graceful shutdown. A hard kill can prevent the write.
 
 ## Thread identities
 

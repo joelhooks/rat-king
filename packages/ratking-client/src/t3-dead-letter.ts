@@ -1,4 +1,3 @@
-import { findSecret } from "@rat-king/ratking-client/secret-guard";
 import {
   Config,
   DateTime,
@@ -6,12 +5,16 @@ import {
   FileSystem,
   Option,
   Path,
-  Predicate,
   Schema,
 } from "effect";
 import { SecureRandom } from "effect/crypto";
 
-import type { Fault } from "./faults.ts";
+import { findSecret } from "./secret-guard.ts";
+
+interface Fault {
+  readonly _tag: string;
+  readonly code?: string;
+}
 
 class UnsafeDeadLetterDirectory extends Schema.TaggedError<UnsafeDeadLetterDirectory>()(
   "UnsafeDeadLetterDirectory",
@@ -22,8 +25,9 @@ export interface FailedSend {
   readonly body: string;
   readonly cc: readonly string[];
   readonly ccOnPurpose: boolean;
-  readonly encrypt: boolean;
-  readonly kind: "message" | "record";
+  readonly encrypt: boolean | undefined;
+  readonly kind: "message" | "record" | "ask" | "reply";
+  readonly replyTo?: string;
   readonly quiet: boolean;
   readonly secretOverride: boolean;
   readonly summary: string | undefined;
@@ -33,7 +37,7 @@ export interface FailedSend {
 
 const save = Effect.fn("RatkingCli.t3DeadLetter")(function* save(
   send: FailedSend,
-  fault: Fault
+  fault: Fault | "Interrupted"
 ) {
   const fs = yield* FileSystem.FileSystem;
 
@@ -64,16 +68,20 @@ const save = Effect.fn("RatkingCli.t3DeadLetter")(function* save(
     Option.isSome(
       findSecret({
         body: send.body,
-        summary: [send.summary, send.to, ...send.cc, send.thread].join(" "),
+        summary: [
+          send.summary,
+          send.to,
+          ...send.cc,
+          send.thread,
+          send.replyTo,
+        ].join(" "),
       })
     );
 
   const saved = JSON.stringify({
     disposition: "review-only",
     failedAt: DateTime.formatIso(yield* DateTime.now),
-    failure: Predicate.isTagged(fault, "NotDelivered")
-      ? fault.code
-      : fault._tag,
+    failure: fault === "Interrupted" ? fault : (fault.code ?? fault._tag),
     id,
     ...(redact ? { redacted: true } : { send }),
   });
@@ -87,7 +95,7 @@ const save = Effect.fn("RatkingCli.t3DeadLetter")(function* save(
   return { file, redact };
 });
 
-export const deadLetter = (send: FailedSend, fault: Fault) =>
+export const deadLetter = (send: FailedSend, fault: Fault | "Interrupted") =>
   save(send, fault).pipe(
     Effect.match({
       onFailure: () =>

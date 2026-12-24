@@ -57,7 +57,7 @@ const facts = {
 };
 
 it.live.prop(
-  "fake mailbox: async receipt precedes reply, restart lists it, overdue nudge is quiet once and ack closes the late reply",
+  "restart lists an async ask, nudges once and shows the late reply even with a damaged or newer journal",
   [Schema.String, Schema.Boolean, Schema.Boolean],
   ([summary, blocking, modern]) =>
     Effect.forEach(
@@ -296,6 +296,7 @@ it.live.prop(
             const directory = yield* Directory;
             receiverDocument = (yield* directory.resolve("tester")).document;
           }).pipe(Effect.scoped, Effect.provide(layer));
+          const nudged = yield* Deferred.make<boolean>();
           let nudgeCount = 0;
           let waiting = false;
           let ack: Effect.Effect<void> = Effect.void;
@@ -310,6 +311,7 @@ it.live.prop(
                 if (inbound.noReply === true) {
                   nudgeCount += 1;
                   expect(deliveryMode(inbound)).toBe("nextTurn");
+                  yield* Deferred.succeed(nudged, true);
 
                   return;
                 }
@@ -409,9 +411,30 @@ it.live.prop(
               }
             });
 
+            yield* Deferred.await(nudged).pipe(Effect.timeout("5 seconds"));
+            const file = `${state}/asks/tester.json`;
+            const saved = yield* fs.readFileString(file);
+
+            if (outcome === "acked") {
+              yield* fs.writeFileString(file, "[");
+            } else if (outcome === "expired") {
+              const newer = saved.replace(
+                '"state":"nudged"',
+                '"state":"handled"'
+              );
+
+              expect(newer).toContain('"state":"handled"');
+              yield* fs.writeFileString(file, newer);
+            }
+
             yield* answer;
 
             yield* Deferred.await(output).pipe(Effect.timeout("5 seconds"));
+
+            if (outcome !== "delegated") {
+              yield* fs.writeFileString(file, saved);
+            }
+
             expect(acks).toBe(0);
             expect(yield* king.pending).toHaveLength(1);
             yield* ack;

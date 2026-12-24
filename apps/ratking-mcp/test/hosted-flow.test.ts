@@ -191,7 +191,7 @@ it.live.prop(
 );
 
 it.live(
-  "the hosted server lists exactly the stdio server's tools, schemas and annotations",
+  "hosted matches fixed stdio except for the local conversation log",
   () =>
     Effect.gen(function* parity() {
       const server = yield* hosted([]);
@@ -234,7 +234,12 @@ it.live(
         overStdio.result
       );
 
-      expect(overHttp.tools).toEqual(listed.tools);
+      expect(overHttp.tools).toEqual(
+        listed.tools.filter(
+          (tool) =>
+            !Schema.is(Schema.Struct({ name: Schema.Literal("thread") }))(tool)
+        )
+      );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { timeout: 120_000 }
 );
