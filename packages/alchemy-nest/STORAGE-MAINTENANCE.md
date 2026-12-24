@@ -98,10 +98,10 @@ Until then every tick, and `--now`, still fails and names the file from the save
 **Before you move a named file, request its chunk by hand** and look at the answer:
 
 ```sh
-curl -s -o /dev/null -w '%{http_code} %{size_download}\n' 'http://127.0.0.1:<volume port>/<chunk id>'
+curl -s --max-time 60 -o /dev/null -w '%{http_code} %{size_download}\n' 'http://127.0.0.1:<volume port>/<chunk id>'
 ```
 
-Leave the file alone if you get 200 and the size the filer lists. A 404, a 500 or a broken-off reply means the data is bad.
+Leave the file alone if you get 200 and that chunk's own `size`, from `http://127.0.0.1:<filer port><path>?metadata=true`. Don't compare it with the file size the check prints: a large file has several chunks. A 404, a 500 or a broken-off reply means the data is bad. No answer within 60 seconds says nothing about the file, so find out why the store has stalled first.
 
 To check a volume again at once, such as after setting a file aside, delete the record below and run the check with `--now`. That needs no store restart, but each deletion costs one more read of any volume that is still bad. Only the first bad file on a volume is named each time, so several take several rounds.
 
