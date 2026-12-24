@@ -266,17 +266,12 @@ const receiptOf = (messageId: string, { fallback }: Route) =>
 
 const answeredAfterReplayCheck = "Retired";
 
-const answersReusedToken = "AuthRequired";
+const answeredBeforeMailbox = "NotRegistered";
 
 const provesNeverAccepted = (outcome: SendOutcome, firstAttempt: boolean) =>
-  SendOutcomes.$match(outcome, {
-    Accepted: () => false,
-    NotAttempted: () => firstAttempt,
-    Rejected: ({ error }) =>
-      error.error === answeredAfterReplayCheck ||
-      (firstAttempt && error.error !== answersReusedToken),
-    Uncertain: () => false,
-  });
+  SendOutcomes.$is("Rejected")(outcome) &&
+  (outcome.error.error === answeredAfterReplayCheck ||
+    (firstAttempt && outcome.error.error === answeredBeforeMailbox));
 
 interface Notice {
   readonly hash: string;
@@ -285,10 +280,15 @@ interface Notice {
 
 const splitSurrogate = /[\uD800-\uDBFF]$/u;
 
-const withNote = (body: string, note: string) =>
-  body.length + note.length <= BODY_MAX
-    ? `${body}${note}`
-    : `${body.slice(0, BODY_MAX - note.length).replace(splitSurrogate, "")}${note}`;
+const withNote = (body: string, note: string) => {
+  if (body.length + note.length <= BODY_MAX) {
+    return `${body}${note}`;
+  }
+
+  const end = `\n[trimmed]${note}`;
+
+  return `${body.slice(0, BODY_MAX - end.length).replace(splitSurrogate, "")}${end}`;
+};
 
 const sealDelivery = Effect.fn("Nest.sealFrontDeskDelivery")(
   function* sealDelivery(

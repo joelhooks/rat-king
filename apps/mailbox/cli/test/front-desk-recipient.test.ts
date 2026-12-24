@@ -55,12 +55,25 @@ const signer = "fixture-signer";
 
 const didOf = (name: string) => `did:web:${name}.example.invalid`;
 
+const deskDids = {
+  "aih-support-sweep/desk": "did:web:aih-support-sweep.desk.example.invalid",
+  "egghead/egghead-desk": "did:web:egghead.egghead-desk.example.invalid",
+} as const;
+
+const DeskName = Schema.Literals([
+  "aih-support-sweep/desk",
+  "egghead/egghead-desk",
+]);
+
+type DeskNameValue = typeof DeskName.Type;
+
 const Answer = Schema.Literals([
   "ok",
   "lost",
   "reused-token",
   "down",
   "denied",
+  "unlisted-error",
   "retired",
 ]);
 
@@ -93,14 +106,15 @@ const hidden = new Set<DirectoryStateValue>(["unknown", "unreachable"]);
 const refusalOf = (error: XrpcFailure) => refusal(error.error, error.status);
 
 const makeFixture = Effect.fn("Test.frontDeskFixture")(function* fixture(
-  endpoint: string
+  endpoint: string,
+  deskName: DeskNameValue = "aih-support-sweep/desk"
 ) {
   const fs = yield* FileSystem.FileSystem;
   const dir = yield* fs.makeTempDirectoryScoped();
 
   const sender = yield* identity(didOf("relay"));
   const home = yield* identity(didOf("home"));
-  const desk = yield* identity(didOf("desk"));
+  const desk = yield* identity(deskDids[deskName]);
   const copy = yield* identity(didOf("copy"));
   const keyless = yield* identity(didOf("keyless"));
 
@@ -120,18 +134,15 @@ const makeFixture = Effect.fn("Test.frontDeskFixture")(function* fixture(
       documents: [`${dir}/peers.json`],
       endpoint,
       reserved: Object.fromEntries(
-        ["copy", "desk", "home", "keyless"].map((name) => [
-          name,
-          { did: didOf(name) },
-        ])
+        ["copy", "home", "keyless"].map((name) => [name, { did: didOf(name) }])
       ),
       serviceDid: didOf("service"),
       state: dir,
     })
   );
 
-  const mailbox = Effect.fn("Test.mailbox")(function* mailbox(name: string) {
-    const { layer } = yield* testStoreFor(didOf(name));
+  const mailbox = Effect.fn("Test.mailbox")(function* mailbox(did: string) {
+    const { layer } = yield* testStoreFor(did);
 
     const handlers = mailboxHandlers({
       operators: [],
@@ -151,9 +162,9 @@ const makeFixture = Effect.fn("Test.frontDeskFixture")(function* fixture(
   });
 
   const mailboxes = {
-    copy: yield* mailbox("copy"),
-    desk: yield* mailbox("desk"),
-    home: yield* mailbox("home"),
+    copy: yield* mailbox(copy.did),
+    desk: yield* mailbox(desk.did),
+    home: yield* mailbox(home.did),
   };
 
   const answers: Answers = {
@@ -165,22 +176,21 @@ const makeFixture = Effect.fn("Test.frontDeskFixture")(function* fixture(
 
   const posts: string[] = [];
 
-  const listDesk = (state: DirectoryStateValue) => {
-    answers.directory = state;
+  const deskDocument = yield* document(desk);
 
-    const listed = peers.flatMap((peer) => {
-      if (peer.id !== desk.did) {
-        return [peer];
-      }
+  const lookupDesk = () => {
+    if (hidden.has(answers.directory)) {
+      return answers.directory === "unreachable"
+        ? refusal("MailboxUnavailable", 503)
+        : refusal("NotRegistered", 404);
+    }
 
-      if (hidden.has(state)) {
-        return [];
-      }
-
-      return [state === "keyless" ? { ...peer, keyAgreement: [] } : peer];
+    return Response.json({
+      document:
+        answers.directory === "keyless"
+          ? { ...deskDocument, keyAgreement: [] }
+          : deskDocument,
     });
-
-    return fs.writeFileString(`${dir}/peers.json`, JSON.stringify(listed));
   };
 
   const lookupReached = yield* Deferred.make<boolean>();
@@ -192,8 +202,12 @@ const makeFixture = Effect.fn("Test.frontDeskFixture")(function* fixture(
       );
     }
 
+    if (new URL(url).searchParams.get("did") === desk.did) {
+      return Effect.sync(lookupDesk);
+    }
+
     return Effect.succeed(
-      url.includes("flaky") || answers.directory === "unreachable"
+      url.includes("flaky")
         ? refusal("MailboxUnavailable", 503)
         : refusal("NotRegistered", 404)
     );
@@ -202,7 +216,7 @@ const makeFixture = Effect.fn("Test.frontDeskFixture")(function* fixture(
   const client = HttpClient.make((request) =>
     Effect.gen(function* respond() {
       if (!request.url.includes(Send.Method.path)) {
-        return reply(request, yield* lookup(decodeURIComponent(request.url)));
+        return reply(request, yield* lookup(request.url));
       }
 
       if (!Predicate.isTagged(request.body, "Uint8Array")) {
@@ -214,7 +228,8 @@ const makeFixture = Effect.fn("Test.frontDeskFixture")(function* fixture(
       )(new TextDecoder().decode(request.body.body)).pipe(Effect.orDie);
 
       const name = (["copy", "desk", "home"] as const).find(
-        (known) => didOf(known) === input.envelope.aad.recipientDid
+        (known) =>
+          ({ copy, desk, home })[known].did === input.envelope.aad.recipientDid
       );
 
       if (name === undefined) {
@@ -231,6 +246,10 @@ const makeFixture = Effect.fn("Test.frontDeskFixture")(function* fixture(
 
       if (answer === "denied") {
         return reply(request, refusal("NotRegistered", 404));
+      }
+
+      if (answer === "unlisted-error") {
+        return reply(request, refusal("Forbidden", 403));
       }
 
       if (answer === "retired") {
@@ -289,7 +308,7 @@ const makeFixture = Effect.fn("Test.frontDeskFixture")(function* fixture(
             CREDENTIALS_DIRECTORY: dir,
             RATKING_CONFIG: `${dir}/pi.json`,
             RAT_KING_FRONT_DESK_ALLOW:
-              "desk, home,keyless,stranger,flaky,stalled,copy,relay",
+              "aih-support-sweep/desk, egghead/egghead-desk,home,keyless,stranger,flaky,stalled,copy,relay",
             RAT_KING_FRONT_DESK_CC: "copy",
             RAT_KING_FRONT_DESK_SIGNER: signer,
             RAT_KING_FRONT_DESK_TO: "home",
@@ -316,6 +335,8 @@ const makeFixture = Effect.fn("Test.frontDeskFixture")(function* fixture(
       ? { line: lines.join("\n"), reason: undefined, stderr }
       : { line: undefined, reason: result.failure.reason, stderr };
   });
+
+  const forgetDesk = fs.remove(`${dir}/directory.json`, { force: true });
 
   const read = Effect.fn("Test.readMail")(function* read(
     name: "copy" | "desk" | "home",
@@ -363,10 +384,22 @@ const makeFixture = Effect.fn("Test.frontDeskFixture")(function* fixture(
     };
   });
 
-  return { answers, dir, listDesk, lookupReached, mail, posts, send };
+  return {
+    answers,
+    client,
+    deskName,
+    dir,
+    forgetDesk,
+    lookupReached,
+    mail,
+    posts,
+    send,
+  };
 });
 
-const fixture = makeFixture("https://mailbox.example.invalid");
+const service = "https://mailbox.example.invalid";
+
+const fixture = makeFixture(service);
 
 type Fixture = Effect.Success<typeof fixture>;
 
@@ -379,36 +412,27 @@ const receipt = Schema.fromJsonString(
 );
 
 const Pass = Schema.Struct({
-  copy: Schema.Literals(["ok", "lost", "reused-token", "down", "denied"]),
+  copy: Answer,
   desk: Answer,
   directory: DirectoryState,
-  home: Schema.Literals([
-    "ok",
-    "lost",
-    "reused-token",
-    "down",
-    "denied",
-    "unresolved",
-  ]),
+  home: Schema.Literals([...Answer.literals, "unresolved"]),
   listed: Schema.Boolean,
 });
 
 type PassValue = typeof Pass.Type;
 
+type Place = "copy" | "desk" | "home";
+
 interface Model {
   at: "new" | "desk" | "falling-back" | "home" | "accepted" | "done";
-  copyHas: boolean;
-  deskHas: boolean;
-  deskRetired: boolean;
   fallback: string | undefined;
-  homeHas: boolean;
+  has: Set<Place>;
   posts: string[];
   receipt: string | undefined;
+  retired: Set<Place>;
 }
 
 const admits = new Set<AnswerValue>(["ok", "lost", "reused-token"]);
-
-const silent = new Set<AnswerValue>(["lost", "reused-token"]);
 
 const directoryFallbacks = {
   keyless: frontDeskFallbacks.noEncryptionKey,
@@ -417,57 +441,44 @@ const directoryFallbacks = {
   unreachable: frontDeskFallbacks.lookup,
 } as const;
 
+const confirms = (model: Model, place: Place, answer: AnswerValue) => {
+  model.posts.push(place);
+
+  if (answer === "retired") {
+    model.retired.add(place);
+  }
+
+  if (admits.has(answer) && !model.retired.has(place)) {
+    model.has.add(place);
+  }
+
+  return (answer === "ok" || answer === "retired") && model.has.has(place);
+};
+
 const deskPass = (model: Model, answer: AnswerValue) => {
   const first = model.at === "new";
-  model.at = "desk";
-  model.posts.push("desk");
+  const confirmed = confirms(model, "desk", answer);
 
-  if (answer === "denied" && first) {
+  const refused =
+    (answer === "denied" && first) ||
+    ((answer === "ok" || answer === "retired") && !confirmed);
+
+  if (refused) {
     model.at = "falling-back";
     model.fallback = frontDeskFallbacks.refused;
-  }
-
-  if (answer === "down" || answer === "denied") {
-    return;
-  }
-
-  model.deskRetired ||= answer === "retired";
-
-  if (!model.deskRetired) {
-    model.deskHas = true;
-  }
-
-  if (silent.has(answer)) {
-    return;
-  }
-
-  if (model.deskHas) {
-    model.at = "accepted";
   } else {
-    model.at = "falling-back";
-    model.fallback = frontDeskFallbacks.refused;
+    model.at = confirmed ? "accepted" : "desk";
   }
 };
 
 const homePass = (model: Model, answer: PassValue["home"]) => {
-  if (answer === "unresolved") {
-    return;
-  }
-
-  model.at = "home";
-  model.posts.push("home");
-  model.homeHas ||= admits.has(answer);
-
-  if (answer === "ok") {
-    model.at = "accepted";
+  if (answer !== "unresolved") {
+    model.at = confirms(model, "home", answer) ? "accepted" : "home";
   }
 };
 
-const copyPass = (model: Model, answer: PassValue["copy"]) => {
-  model.posts.push("copy");
-  model.copyHas ||= admits.has(answer);
-
-  if (answer === "ok") {
+const copyPass = (model: Model, answer: AnswerValue) => {
+  if (confirms(model, "copy", answer)) {
     model.at = "done";
   }
 };
@@ -508,7 +519,8 @@ const noted = (fallback: string | undefined) =>
 
 const step = (model: Model, real: Fixture, pass: PassValue) =>
   Effect.gen(function* checkPass() {
-    yield* real.listDesk(pass.directory);
+    yield* real.forgetDesk;
+    real.answers.directory = pass.directory;
     real.answers.copy = pass.copy;
     real.answers.desk = pass.desk;
     real.answers.home = pass.home === "unresolved" ? "ok" : pass.home;
@@ -524,7 +536,7 @@ const step = (model: Model, real: Fixture, pass: PassValue) =>
     }
 
     const { line, reason, stderr } = yield* real.send(
-      { to: "desk" },
+      { to: real.deskName },
       Object.fromEntries(overrides)
     );
 
@@ -544,17 +556,23 @@ const step = (model: Model, real: Fixture, pass: PassValue) =>
     const { copies, desk, home } = yield* real.mail;
 
     expect({ copies, desk: desk.length, home: home.length }).toEqual({
-      copies: model.copyHas ? 1 : 0,
-      desk: model.deskHas ? 1 : 0,
-      home: model.homeHas ? 1 : 0,
+      copies: model.has.has("copy") ? 1 : 0,
+      desk: model.has.has("desk") ? 1 : 0,
+      home: model.has.has("home") ? 1 : 0,
     });
-    expect(model.deskHas && model.homeHas).toBe(false);
+    expect(model.has.has("desk") && model.has.has("home")).toBe(false);
 
-    for (const { body, cc } of [...desk, ...home]) {
-      expect({ body, cc }).toEqual({
-        body: noted(model.fallback),
-        cc: ["copy"],
-      });
+    for (const [name, letters] of [
+      [real.deskName, desk],
+      ["home", home],
+    ] as const) {
+      for (const { body, cc, to } of letters) {
+        expect({ body, cc, to }).toEqual({
+          body: noted(model.fallback),
+          cc: ["copy"],
+          to: name,
+        });
+      }
     }
 
     if (line !== undefined) {
@@ -587,19 +605,17 @@ const passCommand = (
   };
 };
 
-const checkPasses = (passes: readonly PassValue[]) =>
+const checkPasses = (deskName: DeskNameValue, passes: readonly PassValue[]) =>
   Effect.gen(function* runPasses() {
-    const real = yield* fixture;
+    const real = yield* makeFixture(service, deskName);
 
     const model: Model = {
       at: "new",
-      copyHas: false,
-      deskHas: false,
-      deskRetired: false,
       fallback: undefined,
-      homeHas: false,
+      has: new Set(),
       posts: [],
       receipt: undefined,
+      retired: new Set(),
     };
 
     const commands = passes.map((pass) => passCommand(pass, model, real));
@@ -627,8 +643,13 @@ const usual: PassValue = {
 const directoryStates = ["unknown", "keyless", "unreachable"] as const;
 
 const scripts: readonly (readonly Partial<PassValue>[])[] = [
+  [{}],
   [{ desk: "denied" }],
   [{ desk: "retired" }],
+  [{ desk: "unlisted-error" }, { desk: "unlisted-error" }, {}],
+  [{ copy: "retired" }, {}, {}],
+  [{ copy: "lost" }, { copy: "retired" }],
+  [{ desk: "denied", home: "retired" }, {}],
   [{ desk: "lost" }, { desk: "denied" }, { desk: "retired" }],
   [{ desk: "reused-token" }, { desk: "retired" }],
   [{ desk: "down" }, { desk: "denied" }, { desk: "retired" }],
@@ -645,8 +666,13 @@ it.live(
   "a refused or retired recipient falls back once, and a resumed send needs no directory",
   () =>
     Effect.all(
-      scripts.map((passes) =>
-        checkPasses(passes.map((pass) => ({ ...usual, ...pass })))
+      DeskName.literals.flatMap((deskName) =>
+        scripts.map((passes) =>
+          checkPasses(
+            deskName,
+            passes.map((pass) => ({ ...usual, ...pass }))
+          )
+        )
       )
     ),
   { timeout: 30_000 }
@@ -654,8 +680,11 @@ it.live(
 
 it.effect.prop(
   "one alert reaches one recipient and one copy once, with one request per send, whatever each pass answers",
-  [Arbitrary.schema(Schema.Array(Pass).check(Schema.isMaxLength(6)))],
-  ([passes]) => checkPasses(passes),
+  [
+    Arbitrary.schema(DeskName),
+    Arbitrary.schema(Schema.Array(Pass).check(Schema.isMaxLength(6))),
+  ],
+  ([deskName, passes]) => checkPasses(deskName, passes),
   { arbitrary: { runs: 100 }, timeout: 60_000 }
 );
 
@@ -668,8 +697,20 @@ const recipients: readonly {
   { recipient: {} },
   { fallback: frontDeskFallbacks.notAllowed, recipient: { to: "unlisted" } },
   { fallback: frontDeskFallbacks.notAllowed, recipient: { to: "" } },
-  { fallback: frontDeskFallbacks.notAllowed, recipient: { to: ["desk"] } },
+  {
+    fallback: frontDeskFallbacks.notAllowed,
+    recipient: { to: ["aih-support-sweep/desk"] },
+  },
   { fallback: frontDeskFallbacks.notAllowed, recipient: { to: null } },
+  {
+    fallback: frontDeskFallbacks.notAllowed,
+    recipient: { to: "egghead.egghead-desk" },
+  },
+  {
+    fallback: frontDeskFallbacks.notAllowed,
+    overrides: { RAT_KING_FRONT_DESK_ALLOW: "egghead/egghead-desk" },
+    recipient: { to: "aih-support-sweep/desk" },
+  },
   {
     fallback: frontDeskFallbacks.notAllowed,
     overrides: { RAT_KING_FRONT_DESK_ALLOW: "Not A Name" },
@@ -739,7 +780,7 @@ it.effect("a slow copy lookup is named as the copy and changes no route", () =>
     const { lookupReached, posts, send } = yield* fixture;
 
     const child = yield* send(
-      { to: "desk" },
+      { to: "aih-support-sweep/desk" },
       { RAT_KING_FRONT_DESK_CC: "stalled" }
     ).pipe(Effect.forkScoped);
 
@@ -750,7 +791,7 @@ it.effect("a slow copy lookup is named as the copy and changes no route", () =>
       "Front desk delivery not confirmed: copy lookup failed (Uncertain)",
     ]);
 
-    yield* send({ to: "desk" });
+    yield* send({ to: "aih-support-sweep/desk" });
     expect(posts).toEqual(["desk", "copy"]);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
@@ -775,7 +816,10 @@ it.live(
           const { line } = yield* send({ body, to: "unlisted" });
           const { copies, home } = yield* mail;
           const delivered = home[0]?.body ?? "";
-          const [text = "", note] = delivered.split("\n\nFallback: ");
+
+          const [text = "", note] = delivered.split(
+            /(?:\n\[trimmed\])?\n\nFallback: /u
+          );
 
           expect(line).toBeDefined();
           expect(copies).toBe(1);
@@ -785,6 +829,9 @@ it.live(
           expect(delivered.length).toBeLessThanOrEqual(BODY_MAX);
           expect(delivered).not.toMatch(/\p{Surrogate}/u);
           expect(body.startsWith(text)).toBe(true);
+          expect(delivered.includes("\n[trimmed]\n\nFallback: ")).toBe(
+            text !== body
+          );
           expect(text.length).toBeGreaterThan(
             Math.min(body.length, BODY_MAX - 100) - 1
           );
@@ -802,7 +849,10 @@ it.live(
       const fs = yield* FileSystem.FileSystem;
 
       answers.desk = "denied";
-      yield* send({ to: "desk" }, { RAT_KING_FRONT_DESK_TO: "flaky" });
+      yield* send(
+        { to: "aih-support-sweep/desk" },
+        { RAT_KING_FRONT_DESK_TO: "flaky" }
+      );
       expect(posts).toEqual(["desk"]);
       expect(yield* frontDeskJournalHealth(dir)).toMatchObject({
         keyLossReview: false,
@@ -815,12 +865,40 @@ it.live(
       );
 
       yield* fs.remove(`${dir}/front-desk-send/.journal-key`);
-      expect((yield* send({ to: "desk" })).reason).toBe(frontDeskReviewReason);
+      expect((yield* send({ to: "aih-support-sweep/desk" })).reason).toBe(
+        frontDeskReviewReason
+      );
       expect(posts).toEqual(["desk"]);
       expect(yield* frontDeskJournalHealth(dir)).toMatchObject({
         keyLossReview: true,
         rows: 1,
         status: "warn",
+      });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.live(
+  "a send this command refuses to post is held, because an earlier post may have arrived",
+  () =>
+    Effect.gen(function* check() {
+      const { answers, dir, mail, posts, send } = yield* fixture;
+      const fs = yield* FileSystem.FileSystem;
+
+      answers.desk = "lost";
+      yield* send({ to: "aih-support-sweep/desk" });
+
+      const other = yield* identity(didOf("other"));
+      yield* fs.writeFileString(`${dir}/${signer}`, JSON.stringify(other));
+
+      expect((yield* send({ to: "aih-support-sweep/desk" })).stderr).toEqual([
+        "Front desk delivery not confirmed: send outcome uncertain (NotAttempted)",
+      ]);
+      expect(posts).toEqual(["desk"]);
+
+      const { desk, home } = yield* mail;
+      expect({ desk: desk.length, home: home.length }).toEqual({
+        desk: 1,
+        home: 0,
       });
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
@@ -873,18 +951,37 @@ it.live(
   "the shipped HTTP client puts each send on the wire once, even when the socket is cut after the request",
   () =>
     Effect.gen(function* check() {
-      const transport = yield* HttpClient.HttpClient;
+      const wire = yield* HttpClient.HttpClient;
+
+      const sendsOnWire = (mailbox: HttpClient.HttpClient) =>
+        HttpClient.make((request) =>
+          (request.url.includes(Send.Method.path) ? wire : mailbox).execute(
+            request
+          )
+        );
 
       const cut = yield* wireServer(cutOff);
       const held = yield* makeFixture(cut.endpoint);
-      yield* held.send({ to: "desk" }, {}, transport);
+      yield* held.send(
+        { to: "aih-support-sweep/desk" },
+        {},
+        sendsOnWire(held.client)
+      );
       expect(cut.paths).toEqual([Send.Method.path]);
-      yield* held.send({ to: "desk" }, {}, transport);
+      yield* held.send(
+        { to: "aih-support-sweep/desk" },
+        {},
+        sendsOnWire(held.client)
+      );
       expect(cut.paths).toHaveLength(2);
 
       const refusing = yield* wireServer(404);
       const refused = yield* makeFixture(refusing.endpoint);
-      yield* refused.send({ to: "desk" }, {}, transport);
+      yield* refused.send(
+        { to: "aih-support-sweep/desk" },
+        {},
+        sendsOnWire(refused.client)
+      );
       expect(refusing.paths).toEqual([Send.Method.path, Send.Method.path]);
     }).pipe(
       Effect.scoped,
