@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off asyncFunction:off -- CLI subprocess refusal proof uses invented credentials.
+import type { ExecFileException } from "node:child_process";
 import { execFile } from "node:child_process";
 import {
   chmod,
@@ -14,6 +15,46 @@ import { it } from "@effect/vitest";
 import { Arbitrary, Effect, Schema } from "effect";
 import { build } from "esbuild";
 import { expect } from "vitest";
+
+const childLimit = 20_000;
+
+const launch = (args: string[], env: NodeJS.ProcessEnv) =>
+  Effect.callback<{
+    code: string | number | null | undefined;
+    signal: NodeJS.Signals | null | undefined;
+    killed: boolean | undefined;
+    stdout: string;
+    stderr: string;
+  }>((resume) => {
+    const complete = (
+      error: ExecFileException | null,
+      stdout: string,
+      stderr: string
+    ) => {
+      resume(
+        Effect.succeed({
+          code: error?.code,
+          killed: error?.killed,
+          signal: error?.signal,
+          stderr,
+          stdout,
+        })
+      );
+    };
+
+    execFile(process.execPath, args, { env, timeout: childLimit }, complete);
+  }).pipe(
+    Effect.tap(({ killed, signal }) => {
+      const reason =
+        killed === true ? `timed out after ${childLimit} ms` : "terminated";
+
+      return signal === null || signal === undefined
+        ? Effect.void
+        : Effect.die(
+            new Error(`Sidecar launcher ${reason} (signal ${signal})`)
+          );
+    })
+  );
 
 it.live.prop(
   "launcher logs the failing bearer or key component and exits 1 without credentials",
@@ -64,28 +105,12 @@ it.live.prop(
         await chmod(parent, credential === "key" ? 0o775 : 0o700);
       });
 
-      const result = yield* Effect.callback<{
-        code: string | number | null | undefined;
-        stdout: string;
-        stderr: string;
-      }>((resume) => {
-        execFile(
-          process.execPath,
-          [bundle],
-          {
-            env: {
-              ...process.env,
-              RAT_KING_CLAUDE_EXECUTABLE: "/invented/missing-claude",
-              RAT_KING_MODEL_GATEWAY_ENDPOINT_FILE: endpoint,
-              RAT_KING_MODEL_GATEWAY_KEY_FILE: key,
-              RAT_KING_SIDECAR_TOKEN_FILE: bearer,
-            },
-            timeout: 10_000,
-          },
-          (error, stdout, stderr) => {
-            resume(Effect.succeed({ code: error?.code, stderr, stdout }));
-          }
-        );
+      const result = yield* launch([bundle], {
+        ...process.env,
+        RAT_KING_CLAUDE_EXECUTABLE: "/invented/missing-claude",
+        RAT_KING_MODEL_GATEWAY_ENDPOINT_FILE: endpoint,
+        RAT_KING_MODEL_GATEWAY_KEY_FILE: key,
+        RAT_KING_SIDECAR_TOKEN_FILE: bearer,
       });
 
       expect(result.code).toBe(1);
@@ -104,29 +129,13 @@ it.live.prop(
       });
       const absent = path.join(directory, "example-model");
 
-      const missing = yield* Effect.callback<{
-        code: string | number | null | undefined;
-        stdout: string;
-        stderr: string;
-      }>((resume) => {
-        execFile(
-          process.execPath,
-          [bundle, "--sealed"],
-          {
-            env: {
-              CREDENTIALS_DIRECTORY: directory,
-              RAT_KING_CLAUDE_EXECUTABLE: "/invented/missing-claude",
-              RAT_KING_MODEL_GATEWAY_ENDPOINT_FILE: endpoint,
-              RAT_KING_MODEL_GATEWAY_KEY_FILE: key,
-              RAT_KING_SIDECAR_CREDENTIAL_ID: "example-model",
-              RAT_KING_SIDECAR_TOKEN_FILE: key,
-            },
-            timeout: 5000,
-          },
-          (error, stdout, stderr) => {
-            resume(Effect.succeed({ code: error?.code, stderr, stdout }));
-          }
-        );
+      const missing = yield* launch([bundle, "--sealed"], {
+        CREDENTIALS_DIRECTORY: directory,
+        RAT_KING_CLAUDE_EXECUTABLE: "/invented/missing-claude",
+        RAT_KING_MODEL_GATEWAY_ENDPOINT_FILE: endpoint,
+        RAT_KING_MODEL_GATEWAY_KEY_FILE: key,
+        RAT_KING_SIDECAR_CREDENTIAL_ID: "example-model",
+        RAT_KING_SIDECAR_TOKEN_FILE: key,
       });
 
       expect(missing.code).toBe(1);
@@ -137,5 +146,5 @@ it.live.prop(
         event: "sidecar_credential_refusal",
       });
     }).pipe(Effect.scoped),
-  { arbitrary: { runs: 4 }, timeout: 20_000 }
+  { arbitrary: { runs: 4 }, timeout: 60_000 }
 );

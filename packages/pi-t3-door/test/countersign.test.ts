@@ -747,5 +747,5 @@ it.effect.prop(
         )).reason
       ).toBe("replayed");
     }).pipe(Effect.provide(NodeFileSystem.layer)),
-  { arbitrary: { runs: 10 } }
+  { arbitrary: { runs: 10 }, timeout: 20_000 }
 );

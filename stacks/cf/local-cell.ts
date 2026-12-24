@@ -16,7 +16,7 @@ const folders = {
 };
 
 export const using = <A>(file: string, read: (db: DatabaseSync) => A) => {
-  const db = new DatabaseSync(file, { readOnly: true });
+  const db = new DatabaseSync(file, { readOnly: true, timeout: 5000 });
 
   try {
     return read(db);
