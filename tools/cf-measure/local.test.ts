@@ -15,6 +15,7 @@ import {
   Schedule,
   Schema,
 } from "effect";
+import { HttpClient } from "effect/http";
 
 import {
   layer,
@@ -23,9 +24,69 @@ import {
   RatKingMailbox,
 } from "../../packages/mailbox-client/src/index.ts";
 import { drive, mailboxPort } from "./driver.ts";
-import { generate, readInputs } from "./identities.ts";
-import { serveLocal } from "./local.ts";
+import { freshInputs, generate, readInputs } from "./identities.ts";
+import { serveLocal, supervise } from "./local.ts";
 import type { Event } from "./model.ts";
+
+it.live.prop(
+  "a local worker still answers after logging a megabyte beyond its listen event",
+  {
+    lines: Schema.Int.check(Schema.isBetween({ maximum: 1100, minimum: 1024 })),
+  },
+  ({ lines }) =>
+    Effect.gen(function* chattyWorker() {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped();
+      const inputs = yield* freshInputs(2);
+
+      yield* fs.writeFileString(
+        path.join(root, "config.capnp"),
+        `using Workerd = import "/workerd/workerd.capnp";
+const config :Workerd.Config = (
+  services = [(name = "main", worker = (
+    compatibilityDate = "2025-01-01",
+    modules = [(name = "worker.mjs", esModule = embed "worker.mjs")]
+  ))],
+  sockets = [(name = "http", address = "127.0.0.1:0", http = (), service = "main")]
+);`
+      );
+      yield* fs.writeFileString(
+        path.join(root, "worker.mjs"),
+        `
+let count = 0;
+export default {
+  fetch(request) {
+    if (request.method === "POST") {
+      const line = "x".repeat(1024);
+      for (; count < ${lines}; count++) console.log(line);
+    }
+    return new Response(String(count));
+  }
+};`
+      );
+
+      const origin = yield* supervise(root, inputs);
+
+      const http = yield* HttpClient.HttpClient;
+
+      for (const request of [http.post(origin), http.get(origin)]) {
+        const body = yield* request.pipe(
+          Effect.flatMap((response) => response.text),
+          Effect.timeout("5 seconds")
+        );
+
+        expect(body).toBe(String(lines));
+      }
+    }).pipe(
+      Effect.provide([
+        NodeCrypto.layer,
+        NodeHttpClient.layerUndici,
+        NodeServices.layer,
+      ])
+    ),
+  { arbitrary: { runs: 2 }, timeout: 20_000 }
+);
 
 const textBindingLimit = 5100;
 

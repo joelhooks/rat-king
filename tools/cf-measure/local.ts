@@ -1,8 +1,6 @@
 import { createRequire } from "node:module";
-import { createServer } from "node:net";
 
-import { Duration, Effect, FileSystem, Path, Schedule, Schema } from "effect";
-import { HttpClient } from "effect/http";
+import { Effect, FileSystem, Option, Path, Schema, Stream } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { hostedBindings, hostedVars } from "../../apps/mailbox/src/bindings.ts";
@@ -19,7 +17,6 @@ const quote = (value: string) => JSON.stringify(value);
 
 export const workerdConfig = (input: {
   readonly configuration: typeof GeneratedConfiguration.Type;
-  readonly port: number;
   readonly compatibilityDate: string;
   readonly storage: string;
 }) => {
@@ -53,7 +50,7 @@ const config :Workerd.Config = (
     (name = "main", worker = .worker),
     (name = "storage", disk = (path = ${quote(input.storage)}, writable = true)),
   ],
-  sockets = [(name = "http", address = "127.0.0.1:${input.port}", http = (), service = "main")],
+  sockets = [(name = "http", address = "127.0.0.1:0", http = (), service = "main")],
 );
 
 const worker :Workerd.Worker = (
@@ -66,39 +63,25 @@ const worker :Workerd.Worker = (
 `;
 };
 
-const Address = Schema.Struct({ port: Schema.Number });
+const Listening = Schema.fromJsonString(
+  Schema.Struct({
+    event: Schema.Literal("listen"),
+    port: Schema.Int.check(Schema.isBetween({ maximum: 65_535, minimum: 1 })),
+  })
+);
 
-const freePort = Effect.callback<number, MeasureError>((resume) => {
-  const server = createServer();
-
-  server.once("error", () => {
-    resume(Effect.fail(new MeasureError({ reason: "No free local port" })));
-  });
-  server.listen(0, "127.0.0.1", () => {
-    const address = server.address();
-
-    server.close(() => {
-      resume(
-        Schema.is(Address)(address)
-          ? Effect.succeed(address.port)
-          : Effect.fail(new MeasureError({ reason: "No free local port" }))
-      );
-    });
-  });
-});
-
-const supervise = Effect.fn("Measure.supervise")(function* supervise(
+export const supervise = Effect.fn("Measure.supervise")(function* supervise(
   directory: string,
-  port: number,
   inputs: typeof Inputs.Type
 ) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
-  yield* spawner.spawn(
+  const server = yield* spawner.spawn(
     ChildProcess.make(
       workerd.default,
-      ["serve", "--experimental", "config.capnp"],
+      ["serve", "--experimental", "--control-fd=3", "config.capnp"],
       {
+        additionalFds: { fd3: { type: "output" } },
         cwd: directory,
         env: { AGENT_IDENTITIES_CREDENTIAL: JSON.stringify([inputs.hosted]) },
         stderr: "ignore",
@@ -108,17 +91,35 @@ const supervise = Effect.fn("Measure.supervise")(function* supervise(
     )
   );
 
-  const http = yield* HttpClient.HttpClient;
+  const { port } = yield* Effect.gen(function* listen() {
+    const event = yield* server
+      .getOutputFd(3)
+      .pipe(Stream.decodeText, Stream.splitLines, Stream.runHead);
 
-  yield* http.get(`http://127.0.0.1:${port}/`).pipe(
-    Effect.mapError(
-      () => new MeasureError({ reason: "Local workerd never started" })
-    ),
-    Effect.retry({
-      schedule: Schedule.spaced(Duration.millis(100)),
-      times: 100,
-    })
+    if (Option.isNone(event)) {
+      const code = yield* server.exitCode;
+
+      return yield* new MeasureError({
+        reason: `Local workerd exited with code ${code} before listening`,
+      });
+    }
+
+    return yield* Schema.decodeEffect(Listening)(event.value);
+  }).pipe(
+    Effect.timeoutOrElse({
+      duration: "30 seconds",
+      orElse: () =>
+        Effect.fail(
+          new MeasureError({
+            reason:
+              "Local workerd did not report a listening port within 30 seconds",
+          })
+        ),
+    }),
+    Effect.tapErrorTag("MeasureError", (error) => Effect.logError(error.reason))
   );
+
+  return `http://127.0.0.1:${port}`;
 });
 
 export const prepareLocal = Effect.fn("Measure.prepareLocal")(
@@ -179,7 +180,6 @@ export const prepareLocal = Effect.fn("Measure.prepareLocal")(
     ) {
       const fs = yield* FileSystem.FileSystem;
       const directory = yield* fs.makeTempDirectoryScoped();
-      const port = yield* freePort;
       const storage = sharedStorage ?? path.join(directory, "storage");
 
       yield* fs.makeDirectory(storage, { recursive: true });
@@ -192,13 +192,11 @@ export const prepareLocal = Effect.fn("Measure.prepareLocal")(
         workerdConfig({
           compatibilityDate: workerd.compatibilityDate,
           configuration,
-          port,
           storage,
         })
       );
-      yield* supervise(directory, port, inputs);
 
-      return `http://127.0.0.1:${port}`;
+      return yield* supervise(directory, inputs);
     });
   }
 );
