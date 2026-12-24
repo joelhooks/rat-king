@@ -8,9 +8,10 @@ import { Arbitrary, Clock, Effect, Option, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
-import { listedSender } from "../src/t3-attend.ts";
+import { judge, listedSender } from "../src/t3-attend.ts";
 import { journal } from "../src/t3-journal.ts";
 import { relaySeat } from "../src/t3-relay.ts";
+import { mailRow } from "../src/t3-view.ts";
 import { RelayFault } from "../src/t3-wake.ts";
 
 const record = Schema.decodeUnknownSync(Enrollment)({
@@ -290,32 +291,51 @@ it.effect.prop(
     Arbitrary.schema(
       Schema.Int.check(Schema.isBetween({ maximum: 96, minimum: 1 }))
     ),
-    Arbitrary.schema(Schema.Literals(["cc", "quiet", "data", "digest"])),
   ],
-  ([quietMinutes, hours, form]) =>
+  ([quietMinutes, hours]) =>
     Effect.gen(function* passiveForever() {
-      const { add, state } = yield* rig(quietMinutes);
+      const forms: readonly SpecValue[] = [
+        { ...ordinary, role: "cc" },
+        { ...ordinary, quiet: true },
+        { ...ordinary, kind: "data" },
+        { ...ordinary, digest: true, role: "cc" },
+      ];
 
-      yield* add(
-        1,
-        {
-          ...ordinary,
-          digest: form === "digest",
-          kind: form === "data" ? "data" : "message",
-          quiet: form === "quiet",
-          role: form === "cc" || form === "digest" ? "cc" : "to",
-        },
-        1
-      );
-      yield* TestClock.adjust(hours * 3_600_000);
-      expect(state.sent).toEqual([]);
-      expect(state.acked).toEqual([]);
+      for (const age of [0, hours, 96]) {
+        const ageMs = age * 3_600_000;
 
-      yield* add(2, ordinary);
-      yield* tick;
-      expect(state.sent).toEqual([[2, 1]]);
-      expect(state.acked).toEqual([2, 1]);
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+        yield* TestClock.adjust(ageMs);
+
+        for (const form of forms) {
+          yield* Effect.gen(function* replayAgedMail() {
+            const { add, addPeeked, receipts, state } =
+              yield* rig(quietMinutes);
+
+            const seenAt = (yield* Clock.currentTimeMillis) - ageMs;
+            const passive = mail(1, form, 1);
+            const { received, seq } = passive;
+
+            const row = mailRow(
+              received,
+              seq,
+              judge(received, seenAt),
+              record.name
+            );
+
+            yield* receipts.observe(record.name, row, seenAt);
+            yield* addPeeked(passive);
+            yield* TestClock.adjust("1 minute");
+            expect(state.sent).toEqual([]);
+            expect(state.acked).toEqual([]);
+
+            yield* add(2, ordinary);
+            yield* tick;
+            expect(state.sent).toEqual([[2, 1]]);
+            expect(state.acked).toEqual([2, 1]);
+          }).pipe(Effect.scoped);
+        }
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 20 } }
 );
 
