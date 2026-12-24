@@ -34,18 +34,9 @@ export const failureNotice = (
   reason: string,
   now: number
 ) => {
-  const read = [
-    "doctor",
-    "inbox",
-    "read",
-    "thread",
-    "list",
-    "health",
-    "status",
-    "pending",
-  ].includes(command);
+  const sendsMail = ["send", "ask", "reply"].includes(command);
 
-  return backupNotice(read ? "Read" : tag, reason, now);
+  return backupNotice(sendsMail ? tag : "Read", reason, now);
 };
 
 export const queuedLines = (verb: string, queued: Queued, now = 0) => [
