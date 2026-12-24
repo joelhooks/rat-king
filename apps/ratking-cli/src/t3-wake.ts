@@ -954,7 +954,20 @@ export const t3 = (binary: string, base: string) => {
       ],
       new TextEncoder().encode(text),
       { captureStderrTail: true }
+    ).pipe(
+      Effect.catchIf(
+        ({ neverStarted }) => neverStarted === true,
+        () => Effect.succeed(null)
+      )
     );
+
+    if (sent === null) {
+      yield* Effect.logWarning(
+        "The T3 command could not start, so nothing was sent; holding mail for retry"
+      );
+
+      return "unavailable" as const;
+    }
 
     if (serverNotRunning(sent, base)) {
       if (!outage) {

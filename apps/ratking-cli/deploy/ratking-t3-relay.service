@@ -11,6 +11,7 @@ StateDirectoryMode=0700
 UMask=0077
 NoNewPrivileges=yes
 SuccessExitStatus=130
+KillMode=mixed
 Restart=on-failure
 RestartSec=15s
 

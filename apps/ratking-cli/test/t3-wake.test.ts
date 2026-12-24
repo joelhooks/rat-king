@@ -326,6 +326,40 @@ it.effect.each([true, false])(
 );
 
 it.effect.each([
+  ["never starts", undefined, "unavailable"],
+  ["is killed partway", "#!/bin/sh\nkill -9 $$\n", "unknown"],
+] as const)(
+  "a send whose T3 command %s is only called unsent when nothing ran",
+  ([, script, outcome]) =>
+    Effect.gen(function* notStarted() {
+      const fs = yield* FileSystem.FileSystem;
+      const { base } = yield* fixture("completed", 0);
+      const binary = `${base}/t3`;
+
+      if (script !== undefined) {
+        yield* fs.writeFileString(binary, script, { mode: 0o700 });
+      }
+
+      const proof = {
+        activeRunId: null,
+        checkedAt: 0,
+        pendingRequestCount: 0,
+        projectionSchema: 120,
+        quietMs: 0,
+        quietSince: 0,
+        settledRun: "run-1",
+        status: "completed",
+      };
+
+      expect(
+        yield* t3(binary, base)
+          .send("thread-1", "quoted mail", proof)
+          .pipe(Effect.orElseSucceed(() => "unknown"))
+      ).toBe(outcome);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
   ["claudeAgent", "running", "native-new"],
   ["codex", "running", "native-new"],
   ["antigravity", "running", null],

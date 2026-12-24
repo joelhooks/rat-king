@@ -34,6 +34,7 @@ import {
   Config,
   Console,
   Effect,
+  Fiber,
   FiberMap,
   FileSystem,
   Option,
@@ -124,6 +125,8 @@ const commandPatience = 300_000;
 const urgentTurnsBeforeWarning = 20;
 
 const printedGap = 5 * 60_000;
+
+const handOverLimit = "10 seconds";
 
 interface TextLimit {
   readonly most: number;
@@ -417,6 +420,40 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 }: SeatOptions) {
   const { name } = record;
 
+  const begun = new Set<string>();
+
+  let stopping = false;
+
+  const handOver = <A, E, R>(delivery: Effect.Effect<A, E, R>) =>
+    Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* handOverMail() {
+        const fiber = yield* Effect.forkDetach(Effect.interruptible(delivery));
+
+        return yield* restore(Fiber.join(fiber)).pipe(
+          Effect.onInterrupt(() =>
+            Effect.gen(function* finishHandOver() {
+              stopping = true;
+              yield* Fiber.await(fiber).pipe(
+                Effect.timeoutOption(handOverLimit)
+              );
+              yield* Fiber.interrupt(fiber);
+            })
+          )
+        );
+      })
+    );
+
+  const begin = (...attempt: Parameters<typeof receipts.begin>) =>
+    Effect.suspend(() => {
+      if (stopping) {
+        return Effect.succeed(false);
+      }
+
+      begun.add(attempt[1].settledRun);
+
+      return receipts.begin(...attempt);
+    });
+
   const hintUrgent = urgentHints({
     adapter,
     folder: hints,
@@ -532,7 +569,9 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
       yield* alarm(
         `uncertain:${attempt.settle}`,
-        "T3 relay acceptance uncertain; wake held"
+        begun.has(attempt.settle)
+          ? "T3 relay acceptance uncertain; wake held"
+          : "T3 relay acceptance uncertain; wake held. The relay stopped or lost its mailbox lease during this send, so check whether T3 got it, then follow the relay doc's manual recovery"
       );
     });
 
@@ -760,7 +799,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       text,
       Effect.suspend(() =>
         drained && inboxVersion === version
-          ? receipts.begin(name, checks, ids, marker, {
+          ? begin(name, checks, ids, marker, {
               prioritySender: prioritySent,
               urgent: priority,
               urgentIds: urgentIn(batch, plan),
@@ -866,7 +905,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     if (
       !drained ||
       inboxVersion !== version ||
-      !(yield* receipts.begin(
+      !(yield* begin(
         name,
         { ...checks, quietMs: quiet ? quietMs : 0 },
         ids,
@@ -973,18 +1012,20 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       }
 
       if (checks !== null) {
-        yield* startBatch({
-          checks,
-          heldCount,
-          personSenders,
-          plan,
-          priority,
-          quietMs,
-          startsSaved,
-          version,
-        });
+        yield* handOver(
+          startBatch({
+            checks,
+            heldCount,
+            personSenders,
+            plan,
+            priority,
+            quietMs,
+            startsSaved,
+            version,
+          })
+        );
       } else if (canSave === true) {
-        yield* saveBatch(plan, prioritySent, version);
+        yield* handOver(saveBatch(plan, prioritySent, version));
       }
     }
   );

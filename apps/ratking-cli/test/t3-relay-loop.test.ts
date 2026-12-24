@@ -3283,7 +3283,9 @@ it.effect.each([
     if (mode !== "captured-swap" && mode !== "settings-prefix") {
       expect(unresolved).not.toBeNull();
       expect(actual.attempts).toBe(1);
-      expect(actual.notices.join("\n")).toContain("acceptance uncertain");
+      expect(actual.notices).toContain(
+        "T3 relay acceptance uncertain; wake held"
+      );
 
       return;
     }
@@ -4382,6 +4384,116 @@ it.effect("a second hint waits until 10 minutes after the first", () =>
     expect(rig.hints.size).toBe(0);
     yield* TestClock.adjust("90 seconds");
     expect(rig.hints.get("session-1")).toMatchObject({ afterSeq: 1, count: 1 });
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+const stopRelay = (reader: Fiber.Fiber<unknown, unknown>) =>
+  Effect.forkScoped(Fiber.interrupt(reader), { startImmediately: true });
+
+it.effect.each(["send", "save"] as const)(
+  "stopping the relay during a %s that has begun lets it finish and records it, so nothing is held or repeated",
+  (kind) =>
+    Effect.gen(function* stopMidway() {
+      const rig = yield* busyRig();
+
+      rig.state.send = () =>
+        Effect.gen(function* slowSend() {
+          yield* Effect.sleep("3 seconds");
+
+          return { delivery: "started", runId: "slow", threadId: thread };
+        });
+
+      rig.state.save = (_thread, _text, begin = Effect.succeed(true)) =>
+        Effect.gen(function* slowSave() {
+          if (!(yield* begin)) {
+            return "changed";
+          }
+
+          rig.actual.attempts += 1;
+          yield* Effect.sleep("3 seconds");
+
+          return { delivery: "stored", messageId: "slow", threadId: thread };
+        });
+
+      const reader = yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+
+      if (kind === "save") {
+        rig.joelSpeaks();
+      }
+
+      yield* rig.add(1, "vip");
+      yield* TestClock.adjust(kind === "save" ? "121 seconds" : "1 second");
+      expect(rig.actual.attempts).toBe(1);
+      expect(yield* rig.receipts.uncertain(record.name)).not.toBeNull();
+
+      const stopped = yield* stopRelay(reader);
+      yield* TestClock.adjust("3 seconds");
+      yield* Fiber.join(stopped);
+      expect(yield* rig.receipts.uncertain(record.name)).toBeNull();
+      expect(yield* rig.receipts.seen(record.name, "mail-1")).toBe("accepted");
+
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* rig.add(1, "vip");
+      yield* tick;
+      expect(rig.actual.attempts).toBe(1);
+      expect(rig.actual.notices).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "a send that hangs holds up a stop for 10 seconds at most, and the notice afterwards says the relay stopped during it",
+  () =>
+    Effect.gen(function* hungSend() {
+      const rig = yield* busyRig();
+      rig.state.send = () => Effect.never;
+      const reader = yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* rig.add(1, "vip");
+      yield* TestClock.adjust("1 second");
+
+      const stopped = yield* stopRelay(reader);
+      yield* TestClock.adjust("9 seconds");
+      expect(stopped.pollUnsafe()).toBeUndefined();
+      yield* TestClock.adjust("1 second");
+      yield* Fiber.join(stopped);
+
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* rig.add(1, "vip");
+      yield* TestClock.adjust("1 minute");
+      expect(rig.actual.attempts).toBe(1);
+      expect(rig.actual.notices).toEqual([
+        "T3 relay acceptance uncertain; wake held. The relay stopped or lost its mailbox lease during this send, so check whether T3 got it, then follow the relay doc's manual recovery",
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect("a save still being checked when the relay stops never begins", () =>
+  Effect.gen(function* stopBeforeBegin() {
+    const rig = yield* busyRig();
+    let began: boolean | undefined;
+
+    rig.state.save = (_thread, _text, begin = Effect.succeed(true)) =>
+      Effect.gen(function* slowChecks() {
+        yield* Effect.sleep("3 seconds");
+        began = yield* begin;
+
+        return "changed" as const;
+      });
+
+    const reader = yield* Effect.forkScoped(rig.loop);
+    yield* tick;
+    rig.joelSpeaks();
+    yield* rig.add(1, "vip");
+    yield* TestClock.adjust("121 seconds");
+
+    const stopped = yield* stopRelay(reader);
+    yield* TestClock.adjust("3 seconds");
+    yield* Fiber.join(stopped);
+    expect(began).toBe(false);
+    expect(yield* rig.receipts.uncertain(record.name)).toBeNull();
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
