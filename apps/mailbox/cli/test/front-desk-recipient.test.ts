@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off -- The test server must cut the socket after reading a request.
+import { createServer } from "node:http";
+
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import { open } from "@rat-king/envelope";
@@ -23,7 +26,7 @@ import {
   Stdio,
   Stream,
 } from "effect";
-import { HttpClient, HttpClientResponse } from "effect/http";
+import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 import type { HttpClientRequest } from "effect/http";
 import { TestClock } from "effect/testing";
 import * as fc from "fast-check";
@@ -34,7 +37,11 @@ import {
   identity,
 } from "../../../../packages/mailbox-client/test/identity.ts";
 import { frontDeskCommand } from "../../../../stacks/nest/front-desk-command.ts";
-import { frontDeskFallbacks } from "../../../../stacks/nest/front-desk-journal.ts";
+import {
+  frontDeskFallbacks,
+  frontDeskJournalHealth,
+  frontDeskReviewReason,
+} from "../../../../stacks/nest/front-desk-journal.ts";
 import { DidResolver, staticResolver } from "../../src/auth.ts";
 import { Caller } from "../../src/caller.ts";
 import { leaseLayer } from "../../src/lease.ts";
@@ -48,12 +55,30 @@ const signer = "fixture-signer";
 
 const didOf = (name: string) => `did:web:${name}.example.invalid`;
 
-const Answer = Schema.Literals(["ok", "lost", "down", "denied", "retired"]);
+const Answer = Schema.Literals([
+  "ok",
+  "lost",
+  "reused-token",
+  "down",
+  "denied",
+  "retired",
+]);
 
 type AnswerValue = typeof Answer.Type;
 
+const DirectoryState = Schema.Literals([
+  "listed",
+  "unknown",
+  "keyless",
+  "unreachable",
+]);
+
+type DirectoryStateValue = typeof DirectoryState.Type;
+
 interface Answers {
+  copy: AnswerValue;
   desk: AnswerValue;
+  directory: DirectoryStateValue;
   home: AnswerValue;
 }
 
@@ -63,9 +88,13 @@ const reply = (request: HttpClientRequest.HttpClientRequest, body: Response) =>
 const refusal = (error: string, status: number) =>
   Response.json({ error }, { status });
 
+const hidden = new Set<DirectoryStateValue>(["unknown", "unreachable"]);
+
 const refusalOf = (error: XrpcFailure) => refusal(error.error, error.status);
 
-const fixture = Effect.gen(function* fixture() {
+const makeFixture = Effect.fn("Test.frontDeskFixture")(function* fixture(
+  endpoint: string
+) {
   const fs = yield* FileSystem.FileSystem;
   const dir = yield* fs.makeTempDirectoryScoped();
 
@@ -89,7 +118,7 @@ const fixture = Effect.gen(function* fixture() {
     JSON.stringify({
       didTemplate: didOf("{agent}"),
       documents: [`${dir}/peers.json`],
-      endpoint: "https://mailbox.example.invalid",
+      endpoint,
       reserved: Object.fromEntries(
         ["copy", "desk", "home", "keyless"].map((name) => [
           name,
@@ -127,7 +156,32 @@ const fixture = Effect.gen(function* fixture() {
     home: yield* mailbox("home"),
   };
 
-  const answers: Answers = { desk: "ok", home: "ok" };
+  const answers: Answers = {
+    copy: "ok",
+    desk: "ok",
+    directory: "listed",
+    home: "ok",
+  };
+
+  const posts: string[] = [];
+
+  const listDesk = (state: DirectoryStateValue) => {
+    answers.directory = state;
+
+    const listed = peers.flatMap((peer) => {
+      if (peer.id !== desk.did) {
+        return [peer];
+      }
+
+      if (hidden.has(state)) {
+        return [];
+      }
+
+      return [state === "keyless" ? { ...peer, keyAgreement: [] } : peer];
+    });
+
+    return fs.writeFileString(`${dir}/peers.json`, JSON.stringify(listed));
+  };
 
   const lookupReached = yield* Deferred.make<boolean>();
 
@@ -139,7 +193,7 @@ const fixture = Effect.gen(function* fixture() {
     }
 
     return Effect.succeed(
-      url.includes("flaky")
+      url.includes("flaky") || answers.directory === "unreachable"
         ? refusal("MailboxUnavailable", 503)
         : refusal("NotRegistered", 404)
     );
@@ -168,14 +222,15 @@ const fixture = Effect.gen(function* fixture() {
       }
 
       const { handlers, store } = mailboxes[name];
-      const answer = name === "copy" ? "ok" : answers[name];
+      const answer = answers[name];
+      posts.push(name);
 
       if (answer === "down") {
         return reply(request, refusal("MailboxUnavailable", 503));
       }
 
       if (answer === "denied") {
-        return reply(request, refusal("AuthRequired", 401));
+        return reply(request, refusal("NotRegistered", 404));
       }
 
       if (answer === "retired") {
@@ -198,6 +253,10 @@ const fixture = Effect.gen(function* fixture() {
         Effect.orDie
       );
 
+      if (answer === "reused-token") {
+        return reply(request, refusal("AuthRequired", 401));
+      }
+
       return reply(
         request,
         answer === "lost" ? refusal("MailboxUnavailable", 503) : response
@@ -206,10 +265,12 @@ const fixture = Effect.gen(function* fixture() {
   );
 
   const send = Effect.fn("Test.frontDeskSend")(function* send(
-    recipient: { readonly to?: Schema.Json },
-    overrides: Readonly<Record<string, string>> = {}
+    notice: { readonly body?: string; readonly to?: Schema.Json },
+    overrides: Readonly<Record<string, string>> = {},
+    transport: HttpClient.HttpClient = client
   ) {
     const lines: string[] = [];
+    const stderr: string[] = [];
 
     const input = new TextEncoder().encode(
       JSON.stringify({
@@ -217,7 +278,7 @@ const fixture = Effect.gen(function* fixture() {
         id: "fixture",
         quiet: false,
         summary: "sample",
-        ...recipient,
+        ...notice,
       })
     );
 
@@ -238,10 +299,12 @@ const fixture = Effect.gen(function* fixture() {
         ),
         Stdio.layerTest({ stdin: Stream.succeed(input) }),
       ]),
-      Effect.provideService(HttpClient.HttpClient, client),
+      Effect.provideService(HttpClient.HttpClient, transport),
       Effect.provideService(Console.Console, {
         ...console,
-        error: () => {},
+        error: (line: string) => {
+          stderr.push(line);
+        },
         log: (line: string) => {
           lines.push(line);
         },
@@ -249,7 +312,9 @@ const fixture = Effect.gen(function* fixture() {
       Effect.result
     );
 
-    return Result.isSuccess(result) ? lines.join("\n") : undefined;
+    return Result.isSuccess(result)
+      ? { line: lines.join("\n"), reason: undefined, stderr }
+      : { line: undefined, reason: result.failure.reason, stderr };
   });
 
   const read = Effect.fn("Test.readMail")(function* read(
@@ -298,8 +363,10 @@ const fixture = Effect.gen(function* fixture() {
     };
   });
 
-  return { answers, lookupReached, mail, send };
+  return { answers, dir, listDesk, lookupReached, mail, posts, send };
 });
+
+const fixture = makeFixture("https://mailbox.example.invalid");
 
 type Fixture = Effect.Success<typeof fixture>;
 
@@ -312,25 +379,48 @@ const receipt = Schema.fromJsonString(
 );
 
 const Pass = Schema.Struct({
+  copy: Schema.Literals(["ok", "lost", "reused-token", "down", "denied"]),
   desk: Answer,
-  home: Schema.Literals(["ok", "lost", "down", "denied", "unresolved"]),
+  directory: DirectoryState,
+  home: Schema.Literals([
+    "ok",
+    "lost",
+    "reused-token",
+    "down",
+    "denied",
+    "unresolved",
+  ]),
   listed: Schema.Boolean,
 });
 
 type PassValue = typeof Pass.Type;
 
 interface Model {
-  at: "new" | "desk" | "falling-back" | "home" | "done";
+  at: "new" | "desk" | "falling-back" | "home" | "accepted" | "done";
+  copyHas: boolean;
   deskHas: boolean;
   deskRetired: boolean;
   fallback: string | undefined;
   homeHas: boolean;
+  posts: string[];
   receipt: string | undefined;
 }
+
+const admits = new Set<AnswerValue>(["ok", "lost", "reused-token"]);
+
+const silent = new Set<AnswerValue>(["lost", "reused-token"]);
+
+const directoryFallbacks = {
+  keyless: frontDeskFallbacks.noEncryptionKey,
+  listed: undefined,
+  unknown: frontDeskFallbacks.unknownRecipient,
+  unreachable: frontDeskFallbacks.lookup,
+} as const;
 
 const deskPass = (model: Model, answer: AnswerValue) => {
   const first = model.at === "new";
   model.at = "desk";
+  model.posts.push("desk");
 
   if (answer === "denied" && first) {
     model.at = "falling-back";
@@ -347,12 +437,12 @@ const deskPass = (model: Model, answer: AnswerValue) => {
     model.deskHas = true;
   }
 
-  if (answer === "lost") {
+  if (silent.has(answer)) {
     return;
   }
 
   if (model.deskHas) {
-    model.at = "done";
+    model.at = "accepted";
   } else {
     model.at = "falling-back";
     model.fallback = frontDeskFallbacks.refused;
@@ -365,7 +455,17 @@ const homePass = (model: Model, answer: PassValue["home"]) => {
   }
 
   model.at = "home";
-  model.homeHas ||= answer === "ok" || answer === "lost";
+  model.posts.push("home");
+  model.homeHas ||= admits.has(answer);
+
+  if (answer === "ok") {
+    model.at = "accepted";
+  }
+};
+
+const copyPass = (model: Model, answer: PassValue["copy"]) => {
+  model.posts.push("copy");
+  model.copyHas ||= admits.has(answer);
 
   if (answer === "ok") {
     model.at = "done";
@@ -377,21 +477,27 @@ const predict = (model: Model, pass: PassValue) => {
     return;
   }
 
-  if (model.at === "new" && !pass.listed) {
+  const unusable = pass.listed
+    ? directoryFallbacks[pass.directory]
+    : frontDeskFallbacks.notAllowed;
+
+  if (model.at === "new" && unusable !== undefined) {
     if (pass.home !== "unresolved") {
-      model.fallback = frontDeskFallbacks.notAllowed;
+      model.fallback = unusable;
       homePass(model, pass.home);
     }
-
-    return;
-  }
-
-  if (model.at === "new" || model.at === "desk") {
+  } else if (model.at === "home") {
+    homePass(model, pass.home === "unresolved" ? "ok" : pass.home);
+  } else if (model.at === "new" || model.at === "desk") {
     deskPass(model, pass.desk);
   }
 
-  if (model.at === "falling-back" || model.at === "home") {
+  if (model.at === "falling-back") {
     homePass(model, pass.home);
+  }
+
+  if (model.at === "accepted") {
+    copyPass(model, pass.copy);
   }
 };
 
@@ -402,6 +508,8 @@ const noted = (fallback: string | undefined) =>
 
 const step = (model: Model, real: Fixture, pass: PassValue) =>
   Effect.gen(function* checkPass() {
+    yield* real.listDesk(pass.directory);
+    real.answers.copy = pass.copy;
     real.answers.desk = pass.desk;
     real.answers.home = pass.home === "unresolved" ? "ok" : pass.home;
 
@@ -415,7 +523,7 @@ const step = (model: Model, real: Fixture, pass: PassValue) =>
       overrides.set("RAT_KING_FRONT_DESK_TO", "flaky");
     }
 
-    const line = yield* real.send(
+    const { line, reason, stderr } = yield* real.send(
       { to: "desk" },
       Object.fromEntries(overrides)
     );
@@ -423,11 +531,20 @@ const step = (model: Model, real: Fixture, pass: PassValue) =>
     predict(model, pass);
 
     expect(line !== undefined).toBe(model.at === "done");
+    expect(real.posts).toEqual(model.posts);
+
+    if (line === undefined) {
+      expect(reason).toBe("Front desk delivery not confirmed");
+      expect(stderr).toHaveLength(1);
+      expect(stderr[0]).toMatch(
+        /: (?:recipient lookup failed|send outcome uncertain) \([A-Za-z]+\)$/u
+      );
+    }
 
     const { copies, desk, home } = yield* real.mail;
 
     expect({ copies, desk: desk.length, home: home.length }).toEqual({
-      copies: model.at === "done" ? 1 : 0,
+      copies: model.copyHas ? 1 : 0,
       desk: model.deskHas ? 1 : 0,
       home: model.homeHas ? 1 : 0,
     });
@@ -476,10 +593,12 @@ const checkPasses = (passes: readonly PassValue[]) =>
 
     const model: Model = {
       at: "new",
+      copyHas: false,
       deskHas: false,
       deskRetired: false,
       fallback: undefined,
       homeHas: false,
+      posts: [],
       receipt: undefined,
     };
 
@@ -497,32 +616,47 @@ const checkPasses = (passes: readonly PassValue[]) =>
     });
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
 
-const scripts: readonly (readonly AnswerValue[])[] = [
-  ["denied"],
-  ["retired"],
-  ["lost", "denied", "retired"],
-  ["down", "denied", "retired"],
-  ["down", "ok"],
+const usual: PassValue = {
+  copy: "ok",
+  desk: "ok",
+  directory: "listed",
+  home: "ok",
+  listed: true,
+};
+
+const directoryStates = ["unknown", "keyless", "unreachable"] as const;
+
+const scripts: readonly (readonly Partial<PassValue>[])[] = [
+  [{ desk: "denied" }],
+  [{ desk: "retired" }],
+  [{ desk: "lost" }, { desk: "denied" }, { desk: "retired" }],
+  [{ desk: "reused-token" }, { desk: "retired" }],
+  [{ desk: "down" }, { desk: "denied" }, { desk: "retired" }],
+  [{ desk: "denied", home: "unresolved" }, { directory: "unknown" }],
+  ...directoryStates.flatMap((directory) => [
+    [{ directory }],
+    [{ desk: "lost" }, { directory }] as const,
+    [{ desk: "down" }, { desk: "down", directory }, { directory }] as const,
+    [{ copy: "down" }, { copy: "lost", directory }, { directory }] as const,
+  ]),
 ];
 
 it.live(
-  "a refused or retired recipient falls back once, and an uncertain send never does",
+  "a refused or retired recipient falls back once, and a resumed send needs no directory",
   () =>
     Effect.all(
-      scripts.map((desk) =>
-        checkPasses(
-          desk.map((answer) => ({ desk: answer, home: "ok", listed: true }))
-        )
+      scripts.map((passes) =>
+        checkPasses(passes.map((pass) => ({ ...usual, ...pass })))
       )
     ),
   { timeout: 30_000 }
 );
 
 it.effect.prop(
-  "one alert reaches one recipient once across refusals, lost replies, retirement and allowlist changes",
+  "one alert reaches one recipient and one copy once, with one request per send, whatever each pass answers",
   [Arbitrary.schema(Schema.Array(Pass).check(Schema.isMaxLength(6)))],
   ([passes]) => checkPasses(passes),
-  { arbitrary: { runs: 60 }, timeout: 60_000 }
+  { arbitrary: { runs: 100 }, timeout: 60_000 }
 );
 
 const recipients: readonly {
@@ -561,7 +695,7 @@ it.live(
       recipients.map(({ fallback, overrides, recipient }) =>
         Effect.gen(function* check() {
           const { mail, send } = yield* fixture;
-          const line = (yield* send(recipient, overrides)) ?? "undelivered";
+          const { line = "undelivered" } = yield* send(recipient, overrides);
           const { copies, desk, home } = yield* mail;
 
           expect({
@@ -591,11 +725,169 @@ it.effect(
       yield* Deferred.await(lookupReached);
       yield* TestClock.adjust("4 seconds");
 
-      const line = (yield* Fiber.join(child)) ?? "undelivered";
+      const { line = "undelivered" } = yield* Fiber.join(child);
 
       expect((yield* Schema.decodeEffect(receipt)(line)).fallback).toBe(
         frontDeskFallbacks.lookup
       );
       expect((yield* mail).home).toHaveLength(1);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect("a slow copy lookup is named as the copy and changes no route", () =>
+  Effect.gen(function* check() {
+    const { lookupReached, posts, send } = yield* fixture;
+
+    const child = yield* send(
+      { to: "desk" },
+      { RAT_KING_FRONT_DESK_CC: "stalled" }
+    ).pipe(Effect.forkScoped);
+
+    yield* Deferred.await(lookupReached);
+    yield* TestClock.adjust("10 seconds");
+
+    expect((yield* Fiber.join(child)).stderr).toEqual([
+      "Front desk delivery not confirmed: copy lookup failed (Uncertain)",
+    ]);
+
+    yield* send({ to: "desk" });
+    expect(posts).toEqual(["desk", "copy"]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+const BODY_MAX = 24_576;
+
+const fullBodies = [
+  "🐀".repeat(BODY_MAX / 2),
+  `x${"🐀".repeat(BODY_MAX / 2 - 1)}`,
+  '"'.repeat(BODY_MAX),
+  "\u0001".repeat(10_800),
+  "✓".repeat(21_700),
+];
+
+it.live(
+  "the largest accepted bodies still deliver with their fallback note inside the body limit",
+  () =>
+    Effect.all(
+      fullBodies.map((body) =>
+        Effect.gen(function* check() {
+          const { mail, send } = yield* fixture;
+          const { line } = yield* send({ body, to: "unlisted" });
+          const { copies, home } = yield* mail;
+          const delivered = home[0]?.body ?? "";
+          const [text = "", note] = delivered.split("\n\nFallback: ");
+
+          expect(line).toBeDefined();
+          expect(copies).toBe(1);
+          expect(note).toBe(
+            `sent to home. Reason: ${frontDeskFallbacks.notAllowed}.`
+          );
+          expect(delivered.length).toBeLessThanOrEqual(BODY_MAX);
+          expect(delivered).not.toMatch(/\p{Surrogate}/u);
+          expect(body.startsWith(text)).toBe(true);
+          expect(text.length).toBeGreaterThan(
+            Math.min(body.length, BODY_MAX - 100) - 1
+          );
+        }).pipe(Effect.scoped)
+      )
+    ).pipe(Effect.provide(NodeServices.layer)),
+  { timeout: 30_000 }
+);
+
+it.live(
+  "a refused step counts in health and is held for review when the journal key is lost",
+  () =>
+    Effect.gen(function* check() {
+      const { answers, dir, posts, send } = yield* fixture;
+      const fs = yield* FileSystem.FileSystem;
+
+      answers.desk = "denied";
+      yield* send({ to: "desk" }, { RAT_KING_FRONT_DESK_TO: "flaky" });
+      expect(posts).toEqual(["desk"]);
+      expect(yield* frontDeskJournalHealth(dir)).toMatchObject({
+        keyLossReview: false,
+        rows: 1,
+        status: "ok",
+      });
+
+      expect((yield* send({ body: "changed", to: "desk" })).reason).toBe(
+        frontDeskReviewReason
+      );
+
+      yield* fs.remove(`${dir}/front-desk-send/.journal-key`);
+      expect((yield* send({ to: "desk" })).reason).toBe(frontDeskReviewReason);
+      expect(posts).toEqual(["desk"]);
+      expect(yield* frontDeskJournalHealth(dir)).toMatchObject({
+        keyLossReview: true,
+        rows: 1,
+        status: "warn",
+      });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+const cutOff = "cut off";
+
+const wireServer = Effect.fn("Test.wireServer")(function* wireServer(
+  answer: typeof cutOff | number
+) {
+  const paths: string[] = [];
+
+  const server = yield* Effect.acquireRelease(
+    Effect.sync(() =>
+      createServer((request, response) => {
+        paths.push(request.url ?? "");
+        request.resume();
+        request.on("end", () => {
+          if (answer === cutOff) {
+            request.socket.destroy();
+          } else {
+            response.writeHead(answer, { "content-type": "application/json" });
+            response.end(JSON.stringify({ error: "NotRegistered" }));
+          }
+        });
+      })
+    ),
+    (listener) =>
+      Effect.sync(() => {
+        listener.closeAllConnections();
+        listener.close();
+      })
+  );
+
+  const bound = yield* Effect.callback<ReturnType<typeof server.address>>(
+    (resume) => {
+      server.listen(0, "127.0.0.1", () => {
+        resume(Effect.succeed(server.address()));
+      });
+    }
+  );
+
+  const address = yield* Schema.decodeUnknownEffect(
+    Schema.Struct({ port: Schema.Int })
+  )(bound);
+
+  return { endpoint: `http://127.0.0.1:${address.port}`, paths };
+});
+
+it.live(
+  "the shipped HTTP client puts each send on the wire once, even when the socket is cut after the request",
+  () =>
+    Effect.gen(function* check() {
+      const transport = yield* HttpClient.HttpClient;
+
+      const cut = yield* wireServer(cutOff);
+      const held = yield* makeFixture(cut.endpoint);
+      yield* held.send({ to: "desk" }, {}, transport);
+      expect(cut.paths).toEqual([Send.Method.path]);
+      yield* held.send({ to: "desk" }, {}, transport);
+      expect(cut.paths).toHaveLength(2);
+
+      const refusing = yield* wireServer(404);
+      const refused = yield* makeFixture(refusing.endpoint);
+      yield* refused.send({ to: "desk" }, {}, transport);
+      expect(refusing.paths).toEqual([Send.Method.path, Send.Method.path]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide([NodeServices.layer, FetchHttpClient.layer])
+    )
 );

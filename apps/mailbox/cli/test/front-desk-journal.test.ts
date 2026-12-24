@@ -6,6 +6,7 @@ import { expect } from "vitest";
 
 import { sealed } from "../../../../packages/envelope/test/helpers.ts";
 import {
+  frontDeskFallbacks,
   frontDeskJournalHealth,
   withFrontDeskJournal,
 } from "../../../../stacks/nest/front-desk-journal.ts";
@@ -56,6 +57,16 @@ it.effect(
         })
       ).pipe(Effect.provide(configured()));
 
+      yield* withFrontDeskJournal(directory, "refused", ({ sign, write }) =>
+        Effect.gen(function* refused() {
+          return yield* write({
+            fallback: frontDeskFallbacks.refused,
+            hash: yield* sign("refused"),
+            step: "primary-refused",
+          });
+        })
+      ).pipe(Effect.provide(configured()));
+
       const touch = (seconds?: string) =>
         withFrontDeskJournal(directory, "current", ({ read }) => read).pipe(
           Effect.provide(configured(seconds))
@@ -63,11 +74,11 @@ it.effect(
 
       yield* TestClock.setTime(60_000);
       yield* touch("60");
-      expect((yield* frontDeskJournalHealth(directory)).rows).toBe(3);
+      expect((yield* frontDeskJournalHealth(directory)).rows).toBe(4);
 
       yield* TestClock.setTime(60_001);
       yield* touch();
-      expect((yield* frontDeskJournalHealth(directory)).rows).toBe(3);
+      expect((yield* frontDeskJournalHealth(directory)).rows).toBe(4);
 
       const retained = yield* touch("60");
 
@@ -77,9 +88,16 @@ it.effect(
         ({ read }) => read
       ).pipe(Effect.provide(configured()));
 
+      const refused = yield* withFrontDeskJournal(
+        directory,
+        "refused",
+        ({ read }) => read
+      ).pipe(Effect.provide(configured()));
+
+      expect(refused?.step).toBe("primary-refused");
       expect(retained?.step).toBe("done");
       expect(pending?.step).toBe("prepared");
-      expect((yield* frontDeskJournalHealth(directory)).rows).toBe(2);
+      expect((yield* frontDeskJournalHealth(directory)).rows).toBe(3);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
