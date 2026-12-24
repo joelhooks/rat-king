@@ -466,6 +466,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
   });
 
   let lastHold: string | undefined;
+  let heldSince = 0;
   let holdBound: HoldBound | undefined;
   let looked = false;
 
@@ -475,6 +476,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
       if (reason !== lastHold) {
         lastHold = reason;
+        heldSince = yield* Clock.currentTimeMillis;
         yield* Effect.logInfo("T3 relay holding mail", { name, reason });
       }
     });
@@ -1154,7 +1156,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
   let turnSeenAt = Number.NEGATIVE_INFINITY;
 
   const trustsPrinted = Effect.fn("T3Relay.trustsPrinted")(
-    function* trustsPrinted(now: number) {
+    function* trustsPrinted(now: number, patience: number) {
       if (
         holdBound === "turn" ||
         (yield* adapter.runningSince(thread)) !== null
@@ -1162,7 +1164,12 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
         turnSeenAt = now;
       }
 
-      return now - turnSeenAt < strandedMargin;
+      const stuck =
+        lastHold !== undefined &&
+        needsPerson.has(lastHold) &&
+        now - heldSince >= patience;
+
+      return !stuck && now - turnSeenAt < strandedMargin;
     }
   );
 
@@ -1172,7 +1179,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
   ) {
     const saved = yield* receipts.unread(name);
 
-    const trusted = saved.length > 0 && (yield* trustsPrinted(now));
+    const trusted = saved.length > 0 && (yield* trustsPrinted(now, patience));
 
     const late = ({ seenAt, wokenAt }: UnreadMail) =>
       wokenAt === null ? seenAt + patience : wokenAt + strandedMargin;
