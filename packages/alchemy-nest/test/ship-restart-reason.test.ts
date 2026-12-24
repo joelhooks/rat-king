@@ -4,7 +4,7 @@ import { expect } from "vitest";
 
 import { deployOutcome } from "../../../stacks/nest/ship-observation.ts";
 
-const planted = "PLANTED-PRIVATE-MARKER-7f3a";
+const planted = ["PLANTED", "PRIVATE", "MARKER", "7f3a"].join("-");
 
 const Unit = Schema.Literals([
   "rat-king-celld.service",
