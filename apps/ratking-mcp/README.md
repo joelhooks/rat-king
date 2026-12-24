@@ -22,24 +22,36 @@ T3 never queues mail. If admission is unconfirmed, the message may or may not ha
 
 Stop the thread's MCP process when retiring a seat. An attached server can still sign as that seat until it exits.
 
+### Build the T3 launcher
+
+From the repository root after **every** client update, including updates without lockfile changes, run:
+
+```sh
+pnpm --filter @rat-king/ratking-mcp bundle || echo 'T3 bundle build failed; check the build log. Source startup is still available.' >&2
+```
+
+Use the frozen install and Node 24. The command uses the pinned esbuild to publish readable ESM at `apps/ratking-mcp/dist/t3.mjs` by rename. It records the checkout commit. Run this in a clean checkout, not on uncommitted edits. This is a local startup cache, not a standalone distribution. Keep the checkout, dependency licenses, Node runtime, issuer and configured secret store available.
+
+The launch command stays the same. Only `--t3` checks the cache against Git. A missing or stale build, unreadable Git revision or failed import prints one warning to stderr and starts from source. Running servers keep their loaded code when the file changes. For rollback, move the cache aside and restart the affected T3 server. Named stdio and hosted servers still use source.
+
 ### Per-thread memory
 
 Each thread starts a separate process. These are median Linux measurements in MiB from three fresh Node 24.22.3 processes per row. PSS apportions shared pages across processes. The import probes overlap; don't add them.
 
-| Process or import probe                  |   PSS |   RSS |
-| ---------------------------------------- | ----: | ----: |
-| Node alone                               |  11.1 |  44.7 |
-| `effect`                                 |  56.0 |  91.6 |
-| `effect/ai`                              |  61.3 |  92.6 |
-| `@effect/platform-node`                  |  84.6 | 111.7 |
-| Rat King client                          |  91.4 | 135.7 |
-| MCP tools                                | 111.8 | 151.7 |
-| MCP tools plus Node platform             | 144.3 | 179.7 |
-| MCP main module                          | 147.9 | 185.7 |
-| Idle T3 server, source                   | 165.3 | 227.1 |
-| Idle T3 server, experimental single file |  86.5 | 143.2 |
+| Process or import probe         |   PSS |   RSS |
+| ------------------------------- | ----: | ----: |
+| Node alone                      |  11.1 |  44.7 |
+| `effect`                        |  56.0 |  91.6 |
+| `effect/ai`                     |  61.3 |  92.6 |
+| `@effect/platform-node`         |  84.6 | 111.7 |
+| Rat King client                 |  91.4 | 135.7 |
+| MCP tools                       | 111.8 | 151.7 |
+| MCP tools plus Node platform    | 144.3 | 179.7 |
+| MCP main module                 | 147.9 | 185.7 |
+| Idle T3 server, source          | 171.0 | 225.7 |
+| Idle T3 server, readable bundle |  78.4 | 129.5 |
 
-The last two rows sample `/proc/<pid>/smaps_rollup` after MCP initialization and discovery of all seven tools with the mailbox unreachable. Median time to discovery was 772 ms from source and 313 ms with the experimental file (esbuild 0.28.2, Node 24 ESM, tree shaking, minification, names retained). These are startup measurements, not a bound on memory after reading mail.
+The last two rows sample `/proc/<pid>/smaps_rollup` after MCP initialization and discovery of all eight tools with the mailbox unreachable. Median time to discovery was 962 ms from source and 293 ms with the bundle (esbuild 0.28.2, Node 24 ESM, tree shaking, no minification). These are startup measurements, not a bound on memory after reading mail.
 
 ## Tools
 

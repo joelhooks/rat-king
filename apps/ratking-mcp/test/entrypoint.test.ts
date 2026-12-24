@@ -2,8 +2,9 @@
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 
+import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { Schema } from "effect";
+import { Effect, FileSystem, Schema } from "effect";
 import { expect } from "vitest";
 
 it.prop(
@@ -44,6 +45,63 @@ it.prop(
     }
   },
   { arbitrary: { runs: 1 }, timeout: 60_000 }
+);
+
+it.live.prop(
+  "only a matching T3 build starts; stale, missing and broken bundles fall back once without polluting stdout",
+  [Schema.Boolean],
+  ([reverse]) =>
+    Effect.gen(function* launch() {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped();
+      const bin = path.join(root, "bin");
+      const dist = path.join(root, "dist");
+      yield* fs.makeDirectory(bin);
+      yield* fs.makeDirectory(dist);
+      yield* fs.copyFile(
+        path.resolve("apps/ratking-mcp/bin/launch.mjs"),
+        path.join(bin, "launch.mjs")
+      );
+      yield* fs.writeFileString(
+        path.join(bin, "revision.mjs"),
+        'export const revision = () => "current";'
+      );
+      yield* fs.writeFileString(
+        path.join(bin, "serve.ts"),
+        'process.stdout.write("source");'
+      );
+      const cases = ["current", "old", "broken", "missing"];
+
+      for (const version of reverse ? cases.toReversed() : cases) {
+        const file = path.join(dist, "t3.mjs");
+
+        yield* version === "missing"
+          ? fs.remove(file, { force: true })
+          : fs.writeFileString(
+              file,
+              version === "broken"
+                ? 'const __ratkingSource = "current"; export {'
+                : `const __ratkingSource = "${version}"; process.stdout.write("bundle");`
+            );
+
+        const result = spawnSync(
+          process.execPath,
+          [path.join(bin, "launch.mjs"), "--t3"],
+          {
+            encoding: "utf-8",
+            env: { T3CODE_THREAD_ID: "sample" },
+            timeout: 5000,
+          }
+        );
+
+        expect(result.status).toBe(0);
+        expect(result.stdout).toBe(version === "current" ? "bundle" : "source");
+        expect(result.stderr.split("\n").filter(Boolean)).toHaveLength(
+          version === "current" ? 0 : 1
+        );
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 1 }, timeout: 30_000 }
 );
 
 const Refusal = Schema.Struct({

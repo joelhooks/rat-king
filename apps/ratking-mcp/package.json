@@ -9,6 +9,7 @@
   },
   "type": "module",
   "scripts": {
+    "bundle": "node deploy/bundle.mjs",
     "deploy:check": "deploy/check.sh"
   },
   "dependencies": {
@@ -25,6 +26,7 @@
   "devDependencies": {
     "@effect/vitest": "4.1.4",
     "@types/express": "5.0.6",
+    "esbuild": "0.28.2",
     "fast-check": "4.10.2",
     "vitest": "5.1.2"
   }
