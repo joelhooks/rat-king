@@ -43,7 +43,7 @@ import { expect } from "vitest";
 
 import { document, identity } from "../../mailbox-client/test/identity.ts";
 import { secretOf } from "../../ratking-client/test/secret-inputs.ts";
-import { runAction } from "../src/tool.ts";
+import { notDeliveredText, queuedResult, runAction } from "../src/tool.ts";
 import { fakeMailbox, quietSocket } from "./fake-mailbox.ts";
 import { harness } from "./harness.ts";
 
@@ -75,10 +75,13 @@ const SendInput = Schema.Struct({
 
 const RawInput = Schema.Struct({ envelope: Schema.Json });
 
-const dropped = (request: HttpClientRequest.HttpClientRequest) =>
+const dropped = (
+  request: HttpClientRequest.HttpClientRequest,
+  code = "ECONNREFUSED"
+) =>
   new HttpClientError.HttpClientError({
     reason: new HttpClientError.TransportError({
-      cause: "simulated outage",
+      cause: new TypeError("fetch failed", { cause: { code } }),
       request,
     }),
   });
@@ -159,7 +162,7 @@ const flakyMailbox = () => {
       }
 
       if (wire.mode === "lose") {
-        return yield* Effect.fail(dropped(request));
+        return yield* Effect.fail(dropped(request, "ECONNRESET"));
       }
 
       return HttpClientResponse.fromWeb(
@@ -235,6 +238,90 @@ const sendId = (body: string, options: { readonly encrypt?: boolean } = {}) =>
       Effect.succeed({ id: queued.id, queued: true })
     )
   );
+
+it.live.prop(
+  "a lost admission reply followed by refusals never invites a duplicate or persists backup advice in the next queued item",
+  [Schema.Boolean],
+  ([encrypt]) =>
+    Effect.gen(function* outage() {
+      const fs = yield* FileSystem.FileSystem;
+      const state = yield* fs.makeTempDirectoryScoped();
+      const { http, wire } = flakyMailbox();
+      const directory = `${state}/outbox/${provisionLabel(ME)}`;
+      const now = Date.UTC(2026, 11, 24, 10, 55);
+      const clock = yield* Clock.Clock;
+      const offset = now - (yield* Clock.currentTimeMillis);
+
+      const shifted = () => clock.currentTimeMillisUnsafe() + offset;
+
+      yield* Effect.gen(function* drive() {
+        const client = yield* RatKing;
+
+        yield* client.run(facts(), () => Effect.void);
+        wire.mode = "lose";
+        wire.onSend = Effect.sync(() => {
+          if (wire.sends > 1) {
+            wire.mode = "down";
+          }
+        });
+
+        const lost = yield* client
+          .send("peer", "first", { encrypt, queue: false })
+          .pipe(Effect.flip);
+
+        expect(wire.admitted).toHaveLength(1);
+        expect(wire.sends).toBeGreaterThan(1);
+        expect(lost).toMatchObject({ code: "Uncertain" });
+
+        if (Predicate.isTagged(lost, "NotDelivered")) {
+          const shown = notDeliveredText(lost, now);
+
+          expect(shown).toContain(
+            "It may have landed; check before resending."
+          );
+          expect(shown).not.toMatch(/try again|nothing reached/iu);
+        }
+
+        for (const body of ["next", "last"]) {
+          const parked = yield* client
+            .send("peer", body, { encrypt })
+            .pipe(Effect.flip);
+
+          expect(parked._tag).toBe("Queued");
+
+          if (Predicate.isTagged(parked, "Queued")) {
+            const shown = queuedResult(parked, now).text;
+
+            expect(shown).toContain("Do not resend.");
+            expect(shown).toContain("nightly backup");
+            expect(parked.reason).not.toMatch(/nightly backup|try again/iu);
+          }
+        }
+
+        expect(yield* parkedIds(state)).toHaveLength(2);
+
+        for (const file of yield* fs.readDirectory(directory)) {
+          expect(yield* fs.readFileString(`${directory}/${file}`)).not.toMatch(
+            /nightly backup|try again/iu
+          );
+        }
+      }).pipe(
+        withPeer,
+        Effect.provideService(OutboxTiming, QUIET_TICKS),
+        Effect.provide(harness(state, http)),
+        Effect.provideService(Clock.Clock, {
+          currentTimeMillis: Effect.sync(shifted),
+          currentTimeMillisUnsafe: shifted,
+          currentTimeNanos: Effect.sync(() => BigInt(shifted()) * 1_000_000n),
+          currentTimeNanosUnsafe: () => BigInt(shifted()) * 1_000_000n,
+          monotonicTimeNanos: clock.monotonicTimeNanos,
+          monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
+          sleep: (duration) => clock.sleep(duration),
+        })
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 2 }, timeout: 60_000 }
+);
 
 const Step = Schema.Literals(["up", "down", "lose", "send", "flush"]);
 

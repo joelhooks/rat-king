@@ -36,7 +36,7 @@ import { Ask, Whoami } from "@rat-king/ratking-client/operations";
 import { outboxStatusLine } from "@rat-king/ratking-client/outbox-view";
 import { LexiconRecord } from "@rat-king/ratking-client/payload";
 import { literalPrompt } from "@rat-king/ratking-client/prompt";
-import { queuedText } from "@rat-king/ratking-client/queued";
+import { backupNotice, queuedText } from "@rat-king/ratking-client/queued";
 import type { Queued } from "@rat-king/ratking-client/queued";
 import {
   RatKing,
@@ -412,31 +412,39 @@ export const receiptText = (lead: string, delivered: Delivered) =>
     "\n"
   );
 
-export const queuedResult = (queued: Queued): ToolText => ({
+export const queuedResult = (queued: Queued, now = 0): ToolText => ({
   details: { code: queued.code, id: queued.id, queued: true, to: queued.to },
   isError: false,
-  text: queuedText(queued),
+  text: [
+    queuedText(queued),
+    ...backupNotice(queued.code, queued.reason, now),
+  ].join("\n"),
 });
 
-const notDeliveredLine = (error: NotDelivered | QuietAsk) =>
+const notDeliveredLine = (error: NotDelivered | QuietAsk, now: number) =>
   Match.value(error.code).pipe(
     Match.whenOr("ReaderCannotRender", "AskAimedAtCc", () => error.reason),
     Match.when("Partial", () => `PARTIAL DELIVERY: ${error.reason}`),
-    Match.when(
-      "Uncertain",
-      () =>
-        `DELIVERY UNCONFIRMED: ${error.reason}. Check whether it landed before resending.`
-    ),
-    Match.orElse(
-      () =>
-        `NOT DELIVERED: ${error.code}. ${error.reason}. No fallback; nothing reached the recipient.`
+    Match.when("Uncertain", () => {
+      const [hint] = backupNotice(error.code, error.reason, now);
+
+      return `DELIVERY UNCONFIRMED: ${error.reason}.${hint === undefined ? " Check whether it landed before resending." : `\n${hint}`}`;
+    }),
+    Match.orElse(() =>
+      [
+        `NOT DELIVERED: ${error.code}. ${error.reason}. No fallback; nothing reached the recipient.`,
+        ...backupNotice(error.code, error.reason, now),
+      ].join("\n")
     )
   );
 
-export const notDeliveredText = (error: NotDelivered | QuietAsk | Queued) =>
+export const notDeliveredText = (
+  error: NotDelivered | QuietAsk | Queued,
+  now = 0
+) =>
   Match.value(error).pipe(
-    Match.tag("Queued", queuedText),
-    Match.orElse(notDeliveredLine)
+    Match.tag("Queued", (queued) => queuedResult(queued, now).text),
+    Match.orElse((failure) => notDeliveredLine(failure, now))
   );
 
 export const summarySubjectGuidance =
@@ -1288,8 +1296,10 @@ export const runAction = Effect.fn("RatKing.runAction")(function* runAction(
           loud(`${error.code}: ${error.reason}`, { code: error.code })
         ),
       NotDelivered: (error) =>
-        Effect.succeed(
-          loud(
+        Effect.gen(function* displayFailure() {
+          const now = yield* Clock.currentTimeMillis;
+
+          return loud(
             Match.value(error).pipe(
               Match.when({ secret: Match.defined }, ({ secret }) =>
                 secretRefusalPrompt({
@@ -1304,12 +1314,15 @@ export const runAction = Effect.fn("RatKing.runAction")(function* runAction(
                   call: (call) => toolCall(tool, call),
                 })
               ),
-              Match.orElse(notDeliveredText)
+              Match.orElse((failure) => notDeliveredText(failure, now))
             ),
             { code: error.code }
-          )
+          );
+        }),
+      Queued: (queued) =>
+        Clock.currentTimeMillis.pipe(
+          Effect.map((now) => queuedResult(queued, now))
         ),
-      Queued: (queued) => Effect.succeed(queuedResult(queued)),
       QuietAsk: (error) =>
         Effect.succeed(
           loud(

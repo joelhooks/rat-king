@@ -1,5 +1,5 @@
 import type { Inbound, InboundRecord } from "@rat-king/ratking-client/payload";
-import { QUEUED_LINE } from "@rat-king/ratking-client/queued";
+import { backupNotice, QUEUED_LINE } from "@rat-king/ratking-client/queued";
 import type { Queued } from "@rat-king/ratking-client/queued";
 import type { Delivered, LeaseHolder } from "@rat-king/ratking-client/ratking";
 import type { ReceivedMail } from "@rat-king/ratking-client/received-mail";
@@ -28,9 +28,30 @@ export const sentLine = (verb: string, delivered: Delivered) => {
   ].join(" · ");
 };
 
-export const queuedLines = (verb: string, queued: Queued) => [
+export const failureNotice = (
+  command: string,
+  tag: string,
+  reason: string,
+  now: number
+) => {
+  const read = [
+    "doctor",
+    "inbox",
+    "read",
+    "thread",
+    "list",
+    "health",
+    "status",
+    "pending",
+  ].includes(command);
+
+  return backupNotice(read ? "Read" : tag, reason, now);
+};
+
+export const queuedLines = (verb: string, queued: Queued, now = 0) => [
   `🐀 ${verb} ${queued.to} · ${short(queued.id)} · ${QUEUED_LINE}`,
   `Do not resend: it replays with the same id, so it lands once. ${queued.outbox} in the outbox; gives up at ${queued.deliverBy}. ratking pending shows it.`,
+  ...backupNotice(queued.code, queued.reason, now),
 ];
 
 export const isRecord = <Entry extends Inbound | InboundRecord>(

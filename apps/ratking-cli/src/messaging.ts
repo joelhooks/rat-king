@@ -113,17 +113,22 @@ const deliveredDocument = (delivered: Delivered) => {
 };
 
 const queuedReport = (verb: string) => (queued: Queued) =>
-  Effect.succeed({
-    document: {
-      queued: {
-        deliverBy: queued.deliverBy,
-        id: queued.id,
-        outbox: queued.outbox,
-        to: queued.to,
-      },
-    },
-    lines: queuedLines(verb, queued),
-  } satisfies Report);
+  Clock.currentTimeMillis.pipe(
+    Effect.map(
+      (now) =>
+        ({
+          document: {
+            queued: {
+              deliverBy: queued.deliverBy,
+              id: queued.id,
+              outbox: queued.outbox,
+              to: queued.to,
+            },
+          },
+          lines: queuedLines(verb, queued, now),
+        }) satisfies Report
+    )
+  );
 
 const deliveryNotes = (delivered: Delivered) => [
   ...recipientWarningLines(delivered),
