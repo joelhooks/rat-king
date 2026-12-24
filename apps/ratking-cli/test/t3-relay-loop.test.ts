@@ -881,6 +881,94 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
+it.effect.each([0, -1, 1.5, "30", null])(
+  "a thread's wakesPerHour of %j is ignored with one warning, and the rest of the config still loads",
+  (wakesPerHour) =>
+    Effect.gen(function* badCap() {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped();
+      const file = `${dir}/relay.json`;
+      const logs: string[] = [];
+
+      yield* fs.writeFileString(
+        file,
+        JSON.stringify({
+          noticeDesk: "example/fleet-desk",
+          threads: {
+            "01234567-0123-0123-0123-0123456789ab": {},
+            "example/t3-other": { wakesPerHour: 30 },
+            [record.name]: { block: ["other"], wakesPerHour },
+            "t3-other": {},
+          },
+        })
+      );
+
+      yield* Effect.gen(function* reload() {
+        const { read, warnStray } = yield* configuration;
+        const config = yield* read;
+        expect(config.threads?.[record.name]?.block).toEqual(["other"]);
+        yield* read;
+        yield* warnStray([record.name, "example/t3-other"]);
+        yield* warnStray([record.name, "example/t3-other"]);
+      }).pipe(
+        Effect.provide(
+          Layer.merge(
+            ConfigProvider.layer(
+              ConfigProvider.fromEnv({ env: { RATKING_T3_RELAY_CONFIG: file } })
+            ),
+            Logger.layer([
+              Logger.make(({ message }) => {
+                logs.push(JSON.stringify(message));
+              }),
+            ])
+          )
+        )
+      );
+
+      expect(logs).toEqual([
+        expect.stringContaining(record.name),
+        expect.stringContaining("01234567-0123-0123-0123-0123456789ab"),
+        expect.stringContaining('"t3-other"'),
+      ]);
+      expect(logs[0]).toContain("wakesPerHour");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect("a thread whose own cap is unusable gets the global cap", () =>
+  Effect.gen(function* globalCap() {
+    const { actual, add, loop, state } = yield* modelRig();
+    state.ready = true;
+    state.wake = "on";
+    state.threadCap = 0;
+    yield* Effect.forkScoped(loop);
+    yield* tick;
+    yield* add(1);
+    yield* tick;
+    expect(actual.acked).toEqual([1]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "urgent mail backs off while T3 refuses it, instead of trying on every pass",
+  () =>
+    Effect.gen(function* urgentBackoff() {
+      const { actual, add, loop, state } = yield* modelRig();
+      state.ready = true;
+      state.wake = "on";
+      state.urgentSenders = ["vip"];
+      state.status = "backoff";
+      yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* add(1, "vip");
+      yield* TestClock.adjust("10 minutes");
+      expect(actual.attempts).toBeGreaterThan(3);
+      expect(actual.attempts).toBeLessThan(8);
+      state.status = "idle";
+      yield* TestClock.adjust("15 minutes");
+      expect(actual.acked).toEqual([1]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
 it.effect.prop(
   "a missing projection only fails the pass; three consecutive terminal rows retire and notify",
   [
@@ -3632,6 +3720,97 @@ it.effect.each(["ordinary", "urgent"])(
       expect(rig.actual.attempts).toBe(1);
       expect(rig.actual.notices).toHaveLength(1);
       expect(rig.actual.routed[0]?.desk).toBe("example/fleet-desk");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+const remedies = {
+  "T3 is refusing sends": [
+    (state: State) => {
+      state.status = "backoff";
+    },
+    "T3 is down or refusing sends, so check that it is running; ",
+  ],
+  "its cap is used up": [
+    (state: State) => {
+      state.wakesPerHour = 3;
+    },
+    "hourly wake cap reached, so raise its wakesPerHour; ",
+  ],
+  "its wake is off": [
+    (state: State) => {
+      state.wake = "off";
+    },
+    "wake is off for it in the relay config, so turn it on there; ",
+  ],
+} as const;
+
+it.effect.each(
+  Object.entries(remedies).map(
+    ([name, [cause, advice]]) => [name, advice, cause] as const
+  )
+)(
+  "when %s, the stranded notice for mail the relay holds says %s",
+  ([, advice, cause]) =>
+    Effect.gen(function* heldRemedy() {
+      const rig = yield* busyRig();
+      rig.state.wakesPerHour = 40;
+      cause(rig.state);
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* spendWakes(rig, 3);
+      yield* rig.add(1);
+      yield* TestClock.adjust("46 minutes");
+      expect(rig.actual.acked).toEqual([]);
+      expect(
+        rig.loud().filter((notice) => notice.includes("mail stranded"))
+      ).toEqual([expect.stringContaining(`; ${advice}`)]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "when the cap holds the turn for mail already saved in T3, a message there is offered too, because it brings that mail in",
+  () =>
+    Effect.gen(function* savedRemedy() {
+      const rig = yield* busyRig();
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1);
+      yield* TestClock.adjust("31 minutes");
+      expect(savedIds(rig)).toEqual([[1]]);
+      yield* rig.turnEnds;
+      yield* spendWakes(rig, 3);
+      yield* TestClock.adjust("20 minutes");
+      expect(rig.loud()).toEqual([
+        expect.stringContaining(
+          "; hourly wake cap reached, so raise its wakesPerHour or send it a message in T3; "
+        ),
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each(["idle", "running"])(
+  "after a send nobody can confirm, with the thread %s, the stranded notice points to reconcile, not to what held the mail before",
+  (status) =>
+    Effect.gen(function* unconfirmed() {
+      const rig = yield* heldRig("an awaited command");
+      rig.state.send = () =>
+        Effect.fail(new RelayFault({ reason: "T3 acceptance is unknown" }));
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* rig.add(1, "peer", "verified", { replyTo: "our-ask" });
+      yield* TestClock.adjust("12 minutes");
+      expect(rig.actual.attempts).toBe(1);
+      rig.state.status = status;
+      yield* TestClock.adjust("20 minutes");
+      expect(rig.actual.attempts).toBe(1);
+      expect(
+        rig.actual.notices.filter((notice) => notice.includes("stranded"))
+      ).toEqual([
+        expect.stringContaining(
+          "; an earlier send has no confirmed result, so run the relay's reconcile for it; "
+        ),
+      ]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 

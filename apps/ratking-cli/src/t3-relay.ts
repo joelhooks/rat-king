@@ -80,8 +80,14 @@ const Policy = Schema.Struct({
   senders: Schema.optionalKey(Schema.Unknown),
   urgentSenders: Schema.optionalKey(Schema.Array(AgentName)),
   wake: Schema.optionalKey(Schema.Literals(["on", "off"])),
-  wakesPerHour: Schema.optionalKey(PositiveInt),
+  wakesPerHour: Schema.optionalKey(Schema.Unknown),
 });
+
+const ThreadKeys = Schema.fromJsonString(
+  Schema.Struct({
+    threads: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
+  })
+);
 
 const RelayConfig = Schema.fromJsonString(
   Schema.Struct({
@@ -164,8 +170,11 @@ const wakeEnabled = (config: typeof RelayConfig.Type, name: string) =>
   config.threads?.[name]?.wake !== "off" &&
   inHostScope(name, config.threadAllowlist);
 
-const hourlyCap = (config: typeof RelayConfig.Type, name: string) =>
-  config.threads?.[name]?.wakesPerHour ?? config.wakesPerHour ?? 6;
+const hourlyCap = (config: typeof RelayConfig.Type, name: string) => {
+  const own = config.threads?.[name]?.wakesPerHour;
+
+  return Schema.is(PositiveInt)(own) ? own : (config.wakesPerHour ?? 6);
+};
 
 const noticeDesks = (
   config: typeof RelayConfig.Type,
@@ -262,13 +271,32 @@ const urgency = (mail: readonly Waiting[]) => {
     : `${pressing.length} urgent, the oldest from ${oldest.sender}`;
 };
 
-const remedy = (hold: string) => {
+const unresolvedSend = "an earlier send is unresolved";
+
+const remedies = new Map([
+  ["backoff", "T3 is down or refusing sends, so check that it is running"],
+  ["cap", "hourly wake cap reached, so raise its wakesPerHour"],
+  [
+    "wake disabled by policy",
+    "wake is off for it in the relay config, so turn it on there",
+  ],
+  [
+    unresolvedSend,
+    "an earlier send has no confirmed result, so run the relay's reconcile for it",
+  ],
+]);
+
+const remedy = (hold: string, saved: boolean) => {
   if (needsPerson.has(hold)) {
     return `${hold}, which only a person can clear`;
   }
 
-  if (hold === "cap") {
-    return "hourly wake cap reached, so raise its wakesPerHour or send it a message in T3";
+  const known = remedies.get(hold);
+
+  if (known !== undefined) {
+    return hold === "cap" && saved
+      ? `${known} or send it a message in T3`
+      : known;
   }
 
   return hold.startsWith("waiting on ")
@@ -444,6 +472,8 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
         return;
       }
+
+      yield* hold(unresolvedSend);
 
       if (
         latest !== null &&
@@ -1035,7 +1065,10 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     now: number,
     describe: (reason: string) => string = (reason) => reason
   ) {
-    if (lastHold?.startsWith("waiting on ") === true) {
+    if (
+      lastHold !== undefined &&
+      (lastHold === unresolvedSend || lastHold.startsWith("waiting on "))
+    ) {
       return describe(lastHold);
     }
 
@@ -1128,10 +1161,13 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
         oldest.place === "woken"
           ? Effect.succeed(
               remedy(
-                "no turn has read it in T3, even after one was started for it"
+                "no turn has read it in T3, even after one was started for it",
+                true
               )
             )
-          : overdueCause(now, remedy).pipe(
+          : overdueCause(now, (reason) =>
+              remedy(reason, oldest.place === "saved")
+            ).pipe(
               Effect.map((reason) =>
                 oldest.place === "saved"
                   ? `not delivered in T3, though the thread may have read it with ratking inbox; ${reason}`
@@ -1552,21 +1588,17 @@ const settings = Effect.gen(function* settings() {
 const configFailure = () =>
   new RelayFault({ reason: "T3 relay configuration is unreadable or invalid" });
 
-const readConfiguration = Effect.fn("T3Relay.configuration")(
-  function* configuration() {
-    const fs = yield* FileSystem.FileSystem;
+const configText = Effect.gen(function* configText() {
+  const fs = yield* FileSystem.FileSystem;
 
-    const configFile = yield* Config.NonEmptyString(
-      "RATKING_T3_RELAY_CONFIG"
-    ).pipe(Effect.mapError(configFailure));
+  return yield* fs.readFileString(
+    yield* Config.NonEmptyString("RATKING_T3_RELAY_CONFIG")
+  );
+}).pipe(Effect.mapError(configFailure));
 
-    return yield* fs
-      .readFileString(configFile)
-      .pipe(
-        Effect.flatMap(Schema.decodeEffect(RelayConfig)),
-        Effect.mapError(configFailure)
-      );
-  }
+const readConfiguration = configText.pipe(
+  Effect.flatMap(Schema.decodeEffect(RelayConfig)),
+  Effect.mapError(configFailure)
 );
 
 export const configuration = Effect.gen(function* configuration() {
@@ -1576,7 +1608,40 @@ export const configuration = Effect.gen(function* configuration() {
 
   let warnedDesk = false;
 
-  const read = readConfiguration().pipe(
+  const warned = new Set<string>();
+
+  const warnThread = (message: string, thread: string) =>
+    Effect.suspend(() => {
+      const key = `${message}:${thread}`;
+
+      if (warned.has(key)) {
+        return Effect.void;
+      }
+
+      warned.add(key);
+
+      return Effect.logWarning(message, { thread });
+    });
+
+  const warnStray = (known: readonly string[]) =>
+    configText.pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.flatMap(Schema.decodeEffect(ThreadKeys)),
+      Effect.mapError(configFailure),
+      Effect.flatMap(({ threads = {} }) =>
+        Effect.forEach(
+          Object.keys(threads).filter((thread) => !known.includes(thread)),
+          (thread) =>
+            warnThread(
+              "T3 relay config has settings for a thread it doesn't serve; use the full name, such as example/t3-aaaaaaaa",
+              thread
+            ),
+          { discard: true }
+        )
+      )
+    );
+
+  const read = readConfiguration.pipe(
     Effect.provideService(FileSystem.FileSystem, fs),
     Effect.tap((config) =>
       Effect.gen(function* warnConfig() {
@@ -1600,11 +1665,23 @@ export const configuration = Effect.gen(function* configuration() {
             "T3 relay noticeDesk is missing; seats without an enrollment desk cannot route alarms"
           );
         }
+
+        for (const [thread, policy] of Object.entries(config.threads ?? {})) {
+          if (
+            policy.wakesPerHour !== undefined &&
+            !Schema.is(PositiveInt)(policy.wakesPerHour)
+          ) {
+            yield* warnThread(
+              "T3 relay ignores a thread's wakesPerHour that isn't a whole number above zero; the global cap applies",
+              thread
+            );
+          }
+        }
       })
     )
   );
 
-  return { read };
+  return { read, warnStray };
 });
 
 export const dryRun = Effect.gen(function* dryRun() {
@@ -1764,7 +1841,7 @@ export const view = (thread: string) =>
 export const relay = Effect.gen(function* relay() {
   const { adapter, base, state } = yield* settings;
 
-  const { read: readConfig } = yield* configuration;
+  const { read: readConfig, warnStray } = yield* configuration;
 
   const receipts = yield* openJournal(state);
 
@@ -1914,6 +1991,8 @@ export const relay = Effect.gen(function* relay() {
     const seats = yield* eligibleSeats;
 
     const config = yield* readConfig;
+
+    yield* warnStray(seats.map(({ record }) => record.name));
 
     if (boot === undefined) {
       const { probeSeat, probeSocket: socket } = config;
