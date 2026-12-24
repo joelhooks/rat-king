@@ -108,6 +108,8 @@ const longestTurn = 2 * 3_600_000;
 
 const urgentPatience = 120_000;
 
+const commandPatience = 300_000;
+
 interface TextLimit {
   readonly most: number;
   readonly size: (text: string) => number;
@@ -757,6 +759,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
   const deliverBatch = Effect.fn("T3Relay.deliverBatch")(
     function* deliverBatch({
       heldCount,
+      pastCommandPatience,
       pastMaxHold,
       pastUrgentPatience,
       personSenders,
@@ -769,6 +772,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       version,
     }: {
       readonly heldCount: number;
+      readonly pastCommandPatience: boolean;
       readonly pastMaxHold: boolean;
       readonly pastUrgentPatience: boolean;
       readonly personSenders: readonly string[];
@@ -793,6 +797,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
       const checks = yield* adapter.check(thread, quietWaived ? 0 : quietMs, {
         hold,
+        pastCommandPatience,
         pastMaxHold,
         pastUrgentPatience,
         person: plan.urgent.some(({ mail }) =>
@@ -1169,6 +1174,9 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
         yield* deliverBatch({
           heldCount,
+          pastCommandPatience: [...waiting, ...unwoken].some(
+            ({ seenAt }) => now - seenAt >= commandPatience
+          ),
           pastMaxHold,
           pastUrgentPatience,
           personSenders,

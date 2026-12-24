@@ -1654,8 +1654,10 @@ const Held = Schema.Literals([
   "an approval",
   "an awaited command",
   "an awaited command and provider task",
+  "an awaited command during a running turn",
   "an awaited command during an approval",
   "an awaited command on a stopped thread",
+  "an awaited command on an archived thread",
   "an awaited command over a held queue",
   "an awaited command that needs a person",
   "an awaited monitor",
@@ -1741,8 +1743,10 @@ const heldTasks = new Map<typeof Held.Type, typeof none>([
     "an awaited command and provider task",
     [...background["awaited command"], ...background["provider task"]],
   ],
+  ["an awaited command during a running turn", background["awaited command"]],
   ["an awaited command during an approval", background["awaited command"]],
   ["an awaited command on a stopped thread", background["awaited command"]],
+  ["an awaited command on an archived thread", background["awaited command"]],
   ["an awaited command over a held queue", background["awaited command"]],
   ["an awaited command that needs a person", background["awaited command"]],
   ["an awaited monitor", awaitedMonitor],
@@ -1813,7 +1817,13 @@ const heldFixture = (work: typeof Held.Type) =>
       ).run(thread);
     }
 
-    if (work === "a run in progress") {
+    if (work.endsWith("an archived thread")) {
+      db.prepare(
+        "UPDATE orchestration_v2_projection_threads SET archived_at = ?"
+      ).run(date);
+    }
+
+    if (work === "a run in progress" || work.endsWith("a running turn")) {
       db.exec(
         "UPDATE orchestration_v2_projection_runs SET status = 'running', completed_at = NULL"
       );
@@ -1902,7 +1912,9 @@ it.effect.each(Held.literals)(
       yield* tick;
       yield* add(1);
       yield* TestClock.adjust("29 minutes");
-      expect(actual.attempts).toBe(0);
+      expect(actual.attempts).toBe(
+        released.has(work) && work.includes("command") ? 1 : 0
+      );
       yield* TestClock.adjust("75 seconds");
       expect(actual.acked).toEqual(released.has(work) ? [1] : []);
       yield* TestClock.adjust("6 hours");
@@ -1974,6 +1986,28 @@ const heldRig = Effect.fn("Test.heldRig")(function* heldRig(
     ),
     sends,
   };
+});
+
+const spendHalfCap = Effect.fn("Test.spendHalfCap")(function* spendHalfCap({
+  add,
+  base,
+  latest,
+}: Pick<
+  Effect.Success<ReturnType<typeof heldRig>>,
+  "add" | "base" | "latest"
+>) {
+  for (const id of [1, 2]) {
+    yield* add(id, "vip");
+    yield* TestClock.adjust("2 minutes");
+
+    latest.run = `settled-${id}`;
+
+    inProjection(base, (db) => {
+      db.prepare("UPDATE orchestration_v2_projection_runs SET run_id = ?").run(
+        latest.run
+      );
+    });
+  }
 });
 
 const lateFaults = {
@@ -2064,9 +2098,6 @@ it.effect.each([
 );
 
 it.effect.each([
-  ["an ask reply", "an awaited monitor"],
-  ["an ask reply", "a pull request watch and an awaited monitor"],
-  ["an ask reply", "a monitor with a lookalike watch id"],
   ["an ask reply", "an awaited monitor on a stopped thread"],
   ["an ask reply", "an awaited monitor that needs a person"],
   ["an ask reply", "a pull request watch beside a task that needs a person"],
@@ -2078,18 +2109,20 @@ it.effect.each([
   ([oldest, work]) =>
     Effect.gen(function* oldestStarts() {
       const { actual, add, loop } = yield* heldRig(work);
-      const reply = { replyTo: "our-ask" };
-      const replyFirst = oldest === "an ask reply";
       yield* Effect.forkScoped(loop);
       yield* tick;
-      yield* add(1, "peer", "verified", replyFirst ? reply : {});
+      yield* add(
+        1,
+        "peer",
+        "verified",
+        oldest === "an ask reply" ? { replyTo: "our-ask" } : {}
+      );
       yield* TestClock.adjust("20 minutes");
-      yield* add(2, "peer", "verified", replyFirst ? {} : reply);
+      yield* add(2);
       yield* TestClock.adjust("9 minutes");
       expect(actual.attempts).toBe(0);
       yield* TestClock.adjust("2 minutes");
-      const batch = replyFirst ? [1, 2] : [2, 1];
-      expect(actual.acked).toEqual(released.has(work) ? batch : []);
+      expect(actual.acked).toEqual(released.has(work) ? [1, 2] : []);
       yield* TestClock.adjust("2 hours");
       expect(actual.attempts).toBe(released.has(work) ? 1 : 0);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
@@ -2122,6 +2155,11 @@ it.effect.each([
   ["a pull request watch and an awaited command", true],
   ["an awaited monitor and command", true],
   ["delegated tasks and an awaited command", true],
+  ["an awaited monitor", true],
+  ["an awaited monitor", false],
+  ["a monitor with a lookalike watch id", true],
+  ["a pull request watch and an awaited monitor", true],
+  ["delegated tasks and an awaited monitor", true],
 ] as const)(
   "an ask reply behind %s starts one turn two minutes after it arrived, with the held mail and no notice (T3 can save: %s)",
   ([work, saves]) =>
@@ -2221,6 +2259,215 @@ it.effect.each(["quiet", "cc"])(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
+const finishTurn = (
+  { base, latest }: { readonly base: string; readonly latest: { run: string } },
+  {
+    at,
+    from,
+    ordinal,
+  }: {
+    readonly at: number;
+    readonly from: "agent" | "user";
+    readonly ordinal: number;
+  }
+) => {
+  latest.run = `turn-${ordinal}`;
+  inProjection(base, (db) => {
+    db.prepare(
+      "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, 'completed', ?, '{}')"
+    ).run(
+      thread,
+      latest.run,
+      ordinal,
+      DateTime.formatIso(DateTime.makeUnsafe(at))
+    );
+    db.prepare(
+      "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, 'user', ?)"
+    ).run(
+      thread,
+      `prompt-${ordinal}`,
+      latest.run,
+      JSON.stringify({ createdBy: from, text: "prompt" })
+    );
+  });
+};
+
+const clock = (time: string) =>
+  TestClock.setTime(Date.parse(`2026-12-24T${time}.000Z`));
+
+it.effect(
+  "two direct messages sent to a thread that is waiting on a command each start a turn five minutes after they arrive, with nothing urgent to carry them",
+  () =>
+    Effect.gen(function* rulingRequests() {
+      const rig = yield* heldRig("an awaited command");
+      const { actual, add } = rig;
+      const start = Date.parse("2026-12-24T03:08:00.000Z");
+
+      rig.state.saves = true;
+      yield* TestClock.setTime(start);
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* add(1, "peer", "verified", { replyTo: "our-ask" });
+      yield* clock("03:10:45");
+      expect(actual.acked).toEqual([1]);
+      finishTurn(rig, {
+        at: Date.parse("2026-12-24T03:16:37.000Z"),
+        from: "agent",
+        ordinal: 2,
+      });
+      yield* clock("03:26:48");
+      yield* add(2, "sender", "verified", { cc: true });
+      yield* clock("03:26:59");
+      yield* add(3);
+      yield* clock("03:31:45");
+      expect(actual.attempts).toBe(1);
+      yield* clock("03:32:15");
+      expect(actual.acked).toEqual([1, 3, 2]);
+      expect(actual.attempts).toBe(2);
+      finishTurn(rig, {
+        at: Date.parse("2026-12-24T03:33:00.000Z"),
+        from: "agent",
+        ordinal: 3,
+      });
+      yield* clock("03:34:01");
+      yield* add(4);
+      yield* clock("03:38:45");
+      expect(actual.attempts).toBe(2);
+      yield* clock("03:39:20");
+      expect(actual.acked).toEqual([1, 3, 2, 4]);
+      expect(actual.saved).toEqual([]);
+      expect(actual.notices).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "messages that arrive together behind an awaited command go in one turn, five minutes after the first",
+  () =>
+    Effect.gen(function* together() {
+      const { actual, add, loop } = yield* heldRig("an awaited command");
+      yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* add(1);
+      yield* TestClock.adjust("4 minutes");
+      yield* add(2);
+      yield* TestClock.adjust("59 seconds");
+      expect(actual.attempts).toBe(0);
+      yield* TestClock.adjust("16 seconds");
+      expect(actual.acked).toEqual([1, 2]);
+      expect(actual.attempts).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
+  ["an agent", 5, [["agent", 0]]],
+  ["a person", 15, [["user", 0]]],
+  [
+    "a person, then an agent,",
+    15,
+    [
+      ["user", 0],
+      ["agent", 2],
+    ],
+  ],
+  [
+    "an agent, long after a person's turn ended,",
+    5,
+    [
+      ["user", -14],
+      ["agent", 0],
+    ],
+  ],
+] as const)(
+  "after %s last prompted a thread that waits on a command, ordinary mail goes %s minutes in",
+  ([, minutes, turns]) =>
+    Effect.gen(function* quietForPeople() {
+      const rig = yield* heldRig("an awaited command");
+      const { actual, add } = rig;
+      yield* TestClock.adjust("1 hour");
+      const now = yield* Clock.currentTimeMillis;
+
+      for (const [index, [from, ended]] of turns.entries()) {
+        finishTurn(rig, {
+          at: now + ended * 60_000,
+          from,
+          ordinal: index + 2,
+        });
+      }
+
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* add(1);
+      yield* TestClock.adjust(`${minutes * 60 - 45} seconds`);
+      expect(actual.attempts).toBe(0);
+      yield* TestClock.adjust("1 minute");
+      expect(actual.attempts).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "behind an awaited monitor the quiet window still applies when only agents used the thread, so the mail is saved instead",
+  () =>
+    Effect.gen(function* monitorKeepsQuiet() {
+      const rig = yield* heldRig("an awaited monitor");
+      const { actual, add } = rig;
+      rig.state.saves = true;
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* add(1);
+      finishTurn(rig, { at: 25 * 60_000, from: "agent", ordinal: 2 });
+      yield* TestClock.adjust("31 minutes");
+      expect(actual.attempts).toBe(0);
+      expect(actual.saved.map(({ ids }) => ids)).toEqual([[1]]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "if the relay can't tell whether a person used the thread, mail behind an awaited command waits out the quiet window",
+  () =>
+    Effect.gen(function* unreadablePrompts() {
+      const rig = yield* heldRig("an awaited command");
+      const { actual, add, base } = rig;
+
+      inProjection(base, (db) => {
+        db.exec(
+          "ALTER TABLE orchestration_v2_projection_messages RENAME COLUMN run_id TO hidden"
+        );
+      });
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* add(1);
+      yield* TestClock.adjust("13 minutes");
+      expect(actual.attempts).toBe(0);
+      yield* TestClock.adjust("1 minute");
+      expect(actual.attempts).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "ordinary mail behind an awaited command can use the whole hourly cap, and then waits like any other",
+  () =>
+    Effect.gen(function* underTheCap() {
+      const rig = yield* heldRig("an awaited command");
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* spendHalfCap(rig);
+      yield* rig.add(3);
+      yield* TestClock.adjust("315 seconds");
+      expect(rig.actual.acked).toEqual([1, 2, 3]);
+      rig.latest.run = "settled-3";
+      inProjection(rig.base, (db) => {
+        db.prepare(
+          "UPDATE orchestration_v2_projection_runs SET run_id = ?"
+        ).run(rig.latest.run);
+      });
+      yield* rig.add(4);
+      yield* TestClock.adjust("40 minutes");
+      expect(rig.actual.acked).toEqual([1, 2, 3]);
+      yield* TestClock.adjust("15 minutes");
+      expect(rig.actual.acked).toEqual([1, 2, 3, 4]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
 it.effect(
   "a reply refused for a stale T3 view is not blamed on the pull request watch",
   () =>
@@ -2283,45 +2530,20 @@ it.effect.each([
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
-const spendHalfCap = Effect.fn("Test.spendHalfCap")(function* spendHalfCap({
-  add,
-  base,
-  latest,
-}: Pick<
-  Effect.Success<ReturnType<typeof heldRig>>,
-  "add" | "base" | "latest"
->) {
-  for (const id of [1, 2]) {
-    yield* add(id, "vip");
-    yield* TestClock.adjust("2 minutes");
-
-    latest.run = `settled-${id}`;
-
-    inProjection(base, (db) => {
-      db.prepare("UPDATE orchestration_v2_projection_runs SET run_id = ?").run(
-        latest.run
-      );
-    });
-  }
-});
-
 it.effect.each([
-  ["an awaited monitor", "waits for"],
-  ["a pull request watch", "does not need"],
+  "an awaited monitor",
+  "an awaited command",
+  "a pull request watch",
 ] as const)(
-  "with half the hourly cap spent, an ask reply behind %s %s the half kept for senders who never wait",
-  ([work, needs]) =>
+  "with half the hourly cap spent, an ask reply behind %s still goes",
+  (work) =>
     Effect.gen(function* replyReserve() {
       const rig = yield* heldRig(work);
       yield* Effect.forkScoped(rig.loop);
       yield* tick;
       yield* spendHalfCap(rig);
       yield* rig.add(3, "peer", "verified", { replyTo: "our-ask" });
-      yield* TestClock.adjust("50 minutes");
-      expect(rig.actual.acked).toEqual(
-        needs === "waits for" ? [1, 2] : [1, 2, 3]
-      );
-      yield* TestClock.adjust("10 minutes");
+      yield* TestClock.adjust("135 seconds");
       expect(rig.actual.acked).toEqual([1, 2, 3]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
@@ -2332,12 +2554,6 @@ it.effect.each([
   ["a pull request watch", "waiting on a pull request watch", 32],
   ["three pull request watches", "waiting on 3 pull request watches", 32],
   ["a pull request watch and an awaited monitor", "waiting on a monitor", 32],
-  ["an awaited command", "waiting on an awaited command", 32],
-  [
-    "a pull request watch and an awaited command",
-    "waiting on an awaited command",
-    32,
-  ],
   [
     "an awaited monitor and provider task",
     "waiting on provider background work",

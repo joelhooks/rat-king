@@ -123,6 +123,7 @@ interface Gate {
   readonly urgent?: boolean;
   readonly pastMaxHold?: boolean;
   readonly pastUrgentPatience?: boolean;
+  readonly pastCommandPatience?: boolean;
   readonly hold: (reason: string, bound?: HoldBound) => Effect.Effect<void>;
 }
 
@@ -133,7 +134,7 @@ type BackgroundTask = NonNullable<
 interface BackgroundWait {
   readonly delegated?: boolean;
   readonly label: string;
-  readonly releases: "limit" | "never" | "patience" | "reply";
+  readonly releases: "command" | "never" | "patience" | "reply";
 }
 
 const pullRequestWatch = ({ kind, taskId }: BackgroundTask) =>
@@ -150,7 +151,7 @@ const awaitedWait = (
   awaited: readonly BackgroundTask[]
 ): BackgroundWait | undefined => {
   if (awaited.some(({ kind }) => kind === "command")) {
-    return { label: "waiting on an awaited command", releases: "patience" };
+    return { label: "waiting on an awaited command", releases: "command" };
   }
 
   const watches = awaited.filter(pullRequestWatch).length;
@@ -164,7 +165,7 @@ const awaitedWait = (
         monitors === 1
           ? "waiting on a monitor"
           : `waiting on ${monitors} monitors`,
-      releases: "limit",
+      releases: "patience",
     };
   }
 
@@ -210,7 +211,8 @@ const releasedBy = (wait: BackgroundWait | undefined, gate: Gate | undefined) =>
   wait.releases !== "never" &&
   (gate?.pastMaxHold === true ||
     (wait.releases === "reply" && gate?.urgent === true) ||
-    (wait.releases === "patience" && gate?.pastUrgentPatience === true));
+    (wait.releases !== "reply" && gate?.pastUrgentPatience === true) ||
+    (wait.releases === "command" && gate?.pastCommandPatience === true));
 
 export const stoppedInT3 = "thread stopped in T3";
 
@@ -438,6 +440,24 @@ export const t3 = (binary: string, base: string) => {
         db.close();
       }
     });
+
+  const personActiveSince = (thread: string, since: number) =>
+    local("Could not read who last used the T3 thread", () => {
+      const db = new DatabaseSync(file, { readOnly: true });
+
+      try {
+        return (
+          db
+            .prepare(`SELECT 1 FROM orchestration_v2_projection_runs r
+              JOIN orchestration_v2_projection_messages m ON m.run_id = r.run_id AND m.thread_id = r.thread_id
+              WHERE r.thread_id = ? AND (r.completed_at IS NULL OR unixepoch(r.completed_at, 'subsec') * 1000 > ?) AND m.role = 'user'
+                AND COALESCE(json_extract(m.payload_json, '$.createdBy'), 'user') = 'user' LIMIT 1`)
+            .get(thread, since) !== undefined
+        );
+      } finally {
+        db.close();
+      }
+    }).pipe(Effect.orElseSucceed(() => true));
 
   const acceptedRun = (thread: string, marker: string) =>
     local("Could not reconcile T3 delivery against projection", () => {
@@ -672,6 +692,21 @@ export const t3 = (binary: string, base: string) => {
     }
   );
 
+  const quietBehind = Effect.fn("T3Relay.quietBehind")(function* quietBehind(
+    wait: BackgroundWait | undefined,
+    released: boolean,
+    threadId: string,
+    quietMs: number
+  ) {
+    if (!released || wait?.releases !== "command") {
+      return quietMs;
+    }
+
+    const now = yield* Clock.currentTimeMillis;
+
+    return (yield* personActiveSince(threadId, now - quietMs)) ? quietMs : 0;
+  });
+
   const fallback = Effect.fn("T3Relay.fallback")(function* fallback(
     threadId: string,
     quietMs: number,
@@ -728,7 +763,7 @@ export const t3 = (binary: string, base: string) => {
     return yield* proveFallback({
       gate,
       projection: latest,
-      quietMs,
+      quietMs: yield* quietBehind(wait, released, threadId, quietMs),
       released,
       thread,
       wait,
