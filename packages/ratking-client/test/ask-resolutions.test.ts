@@ -70,7 +70,7 @@ it.live.prop(
 
       const first = replyAttempt(home, owner, parent);
       const second = replyAttempt(home, owner, parent);
-      yield* first.start();
+      yield* first.start(id, sender);
       const gate = yield* Deferred.make<boolean>();
 
       const late = yield* Deferred.await(gate).pipe(
@@ -84,7 +84,7 @@ it.live.prop(
         Effect.forkScoped
       );
 
-      yield* second.start().pipe(second.observe);
+      yield* second.start(id, sender).pipe(second.observe);
       yield* Deferred.succeed(gate, true);
       yield* Fiber.join(late);
       const rows = yield* (yield* resolutions(home, owner)).read;

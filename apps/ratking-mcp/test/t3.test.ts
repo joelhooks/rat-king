@@ -562,7 +562,7 @@ it.live.prop(
             messages,
             ...(end > 101 ? { nextBeforeSeq: end - 100 } : undefined),
             unreadable:
-              end === 23_001
+              end === 22_901
                 ? [
                     {
                       id: tid(now, 2),

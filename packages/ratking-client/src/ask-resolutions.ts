@@ -4,7 +4,6 @@ import { Clock, Effect, FileSystem, Path, Schema } from "effect";
 import { writePrivateJson } from "./directory.ts";
 import { withLock } from "./lock.ts";
 import { provisionLabel } from "./name.ts";
-import type { Received } from "./threads.ts";
 
 const Resolution = Schema.Struct({
   id: Schema.String,
@@ -77,12 +76,24 @@ export const resolutions = Effect.fn("LocalAsks.resolutions")(
   }
 );
 
-export const replyAttempt = (state: string, me: Owner, parent: Received) => {
-  let started = false;
+export const replyAttempt = (
+  state: string,
+  me: Owner,
+  parent: {
+    readonly ask: boolean;
+    readonly id: string;
+    readonly did?: string;
+    readonly requireDid?: string;
+    readonly namedDid?: string;
+  }
+) => {
+  let recipient: string | undefined;
 
-  const start = () =>
+  const start = (_id: string, did: string) =>
     Effect.sync(() => {
-      started = true;
+      if (parent.requireDid === undefined || parent.requireDid === did) {
+        recipient = did;
+      }
     });
 
   const observe = <A, E extends { readonly code: string }>(
@@ -92,12 +103,26 @@ export const replyAttempt = (state: string, me: Owner, parent: Received) => {
       return dispatch;
     }
 
-    const mark = (value: "answered" | "uncertain") =>
-      resolutions(state, me).pipe(
+    const mark = (value: "answered" | "uncertain") => {
+      if (recipient === undefined) {
+        return Effect.void;
+      }
+
+      const senders =
+        parent.did === undefined
+          ? [...new Set([recipient, parent.namedDid ?? recipient])]
+          : [parent.did];
+
+      return resolutions(state, me).pipe(
         Effect.flatMap((store) =>
-          store.write([
-            { id: parent.id, owner: me.did, sender: parent.did, state: value },
-          ])
+          store.write(
+            senders.map((sender) => ({
+              id: parent.id,
+              owner: me.did,
+              sender,
+              state: value,
+            }))
+          )
         ),
         Effect.tapError(() =>
           Effect.logWarning(
@@ -106,6 +131,7 @@ export const replyAttempt = (state: string, me: Owner, parent: Received) => {
         ),
         Effect.ignore
       );
+    };
 
     return dispatch.pipe(
       Effect.tap(() => mark("answered")),
@@ -114,12 +140,11 @@ export const replyAttempt = (state: string, me: Owner, parent: Received) => {
           return mark("answered");
         }
 
-        return started &&
-          (failure.code === "Uncertain" || failure.code === "Queued")
+        return failure.code === "Uncertain" || failure.code === "Queued"
           ? mark("uncertain")
           : Effect.void;
       }),
-      Effect.onInterrupt(() => (started ? mark("uncertain") : Effect.void))
+      Effect.onInterrupt(() => mark("uncertain"))
     );
   };
 

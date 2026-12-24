@@ -1,13 +1,93 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import { Directory } from "@rat-king/ratking-client/directory";
-import { RatKing } from "@rat-king/ratking-client/ratking";
+import { localPending } from "@rat-king/ratking-client/local-asks";
+import { Inbox, RatKing } from "@rat-king/ratking-client/ratking";
 import { Threads, threadsLayer } from "@rat-king/ratking-client/threads";
 import { Effect, FileSystem, Layer, Option, Schema } from "effect";
 import { expect } from "vitest";
 
 import { harness } from "../../../packages/pi-ratking/test/harness.ts";
-import { fakeMailbox, people, seeded } from "./fixture.ts";
+import { fakeMailbox, mail, people, seeded } from "./fixture.ts";
+
+it.live.prop(
+  "after restart only a role reply or explicit event reply delivered to the asker clears the ask",
+  [Schema.Boolean],
+  ([encrypt]) =>
+    Effect.gen(function* restart() {
+      const fs = yield* FileSystem.FileSystem;
+      const state = yield* fs.makeTempDirectoryScoped();
+      const who = yield* people;
+
+      const questions = yield* Effect.forEach([1, 2, 3, 4, 5], (seq) =>
+        mail(who, seq, "acked", { body: "question", cc: [], kind: "ask" })
+      );
+
+      const [
+        role = "",
+        event = "",
+        unrelated = "",
+        followup = "",
+        retired = "",
+      ] = questions.map((item) => item.event.envelope.aad.messageId);
+
+      const routes = new Map([
+        [
+          "on-call",
+          {
+            body: {
+              chain: ["on-call", "peer"],
+              did: who.peer.did,
+              name: "peer",
+            },
+            status: 200,
+          },
+        ],
+      ]);
+
+      const mailbox = fakeMailbox(questions, undefined, undefined, { routes });
+      yield* Effect.gen(function* answer() {
+        const directory = yield* Directory;
+        yield* directory.record("peer", who.peerDocument);
+        yield* directory.record("other", who.otherDocument);
+        const inbox = yield* Inbox;
+        const client = yield* RatKing;
+        const me = yield* inbox.attach("tester");
+        expect(
+          (yield* client.reply(role, "answer", { encrypt, to: "on-call" })).did
+        ).toBe(who.peer.did);
+        yield* client.send("peer", "answer", {
+          encrypt,
+          replyTo: { messageId: event, senderDid: who.peer.did },
+        });
+        yield* client.send("other", "side conversation", {
+          encrypt,
+          replyTo: { messageId: unrelated, senderDid: who.peer.did },
+        });
+        yield* client.send("peer", "which one?", {
+          encrypt,
+          kind: "ask",
+          replyTo: { messageId: followup, senderDid: who.peer.did },
+        });
+        routes.set("peer", {
+          body: { chain: ["peer", "other"], did: who.other.did, name: "other" },
+          status: 200,
+        });
+        expect(
+          (yield* client.reply(retired, "done", { encrypt, to: "peer" })).did
+        ).toBe(who.other.did);
+        const result = yield* localPending(me, inbox, client);
+        expect(result.pending.map((ask) => ask.id).toSorted()).toEqual(
+          [unrelated, followup].toSorted()
+        );
+      }).pipe(
+        Effect.provide(
+          harness(state, mailbox.http, [], { secrets: seeded(who) })
+        )
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 3 }, timeout: 30_000 }
+);
 
 it.live.prop(
   "a refused reply leaves the ask open; only a verified sender, role or successor can answer it",
@@ -116,7 +196,9 @@ it.live.prop(
         expect(yield* threads.pending).toEqual([]);
         forward("previous", "other", who.other.did);
         expect((yield* reply("other")).did).toBe(who.other.did);
-        expect(mailbox.sends.map((mail) => mail.aad.recipientDid)).toEqual([
+        expect(
+          mailbox.sends.map((envelope) => envelope.aad.recipientDid)
+        ).toEqual([
           ...Array.from({ length: 6 }, () => who.peer.did),
           who.other.did,
         ]);

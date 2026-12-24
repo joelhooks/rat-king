@@ -6491,7 +6491,15 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         thread: record.value.thread ?? originalId,
       };
 
-      const attempt = replyAttempt(settings.state, own, record.value);
+      const attempt = replyAttempt(
+        settings.state,
+        own,
+        Option.getOrElse(stored, () => ({
+          ask: true,
+          id,
+          namedDid: record.value.did,
+        }))
+      );
 
       const { delivered, sent } = yield* transmitQueued(
         target,
@@ -6624,12 +6632,25 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         return yield* quietAsk();
       }
 
-      const { delivered, sent } = yield* transmitQueued(
+      const attempt =
+        options?.replyTo === undefined || options.kind === "ask"
+          ? undefined
+          : replyAttempt(settings.state, yield* awaitSelf, {
+              ask: true,
+              id: options.replyTo.messageId,
+              requireDid: options.replyTo.senderDid,
+            });
+
+      const dispatch = transmitQueued(
         to,
         body,
         { queue: true, ...options },
-        () => Effect.void
+        attempt?.start ?? (() => Effect.void)
       );
+
+      const { delivered, sent } = yield* attempt === undefined
+        ? dispatch
+        : dispatch.pipe(attempt.observe, withFiles);
 
       yield* copyOut(delivered, sent);
       yield* closeLoops(sent);
