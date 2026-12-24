@@ -48,6 +48,10 @@ def body():
     finally:
         connection.close()
 
+def is_lease(lease):
+    return (isinstance(lease, dict) and isinstance(lease.get('node'), str)
+            and type(lease.get('expires_ms')) is int and lease['expires_ms'] >= 0)
+
 def sample_age():
     try:
         wire = json.loads(body())
@@ -60,6 +64,8 @@ def sample_age():
     started = sample.get('started_ms') if isinstance(sample, dict) else None
     if type(started) is not int:
         raise Unusable('has no sample in it')
+    if not isinstance(sample.get('leases'), list) or not all(is_lease(lease) for lease in sample['leases']):
+        raise Unusable('holds a server record that celld cannot read')
     age = time.time() - started / 1000
     if age < 0:
         raise Unusable('has a sample dated in the future')

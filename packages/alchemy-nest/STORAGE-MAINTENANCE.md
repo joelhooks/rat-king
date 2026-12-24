@@ -121,7 +121,7 @@ celld keeps one small file in the store, `fleet/capacity-v1.json`, and rewrites 
 
 - **A sample five minutes old or less** passes. While celld is refreshing the file, the sample it is replacing counts, as it does for celld.
 - **A sample over five minutes old** fails at once.
-- **Anything else** is noted, and fails if the next look is bad too: the file is missing, damaged, unreadable or has no sample in it, its sample is dated in the future, or the store doesn't send it within about ten seconds.
+- **Anything else** is noted, and fails if the next look is bad too: the file is missing, damaged or unreadable, has no sample in it, or holds a server record without the name and expiry celld requires, its sample is dated in the future, or the store doesn't send it within about ten seconds.
 
 Two bad looks count as in a row only when they are at most eight minutes apart. A bad look before the quiet hours therefore never counts as the first of the two after them. If the check was failing at 12:58 AM and the fault is still there, 6:03 AM clears the unit and 6:08 AM fails it again.
 
@@ -134,6 +134,12 @@ The journal names the fault and the sample's age, never what is in the file. Whe
 - **The store gave no answer, or too slowly:** find out why the store has stalled. The file may be fine.
 - **Damaged, or the store answered 500:** celld can't replace a file it can't read. Move it into a top-level `quarantine-<date>` folder in the bucket and celld writes a new one within seconds. Don't delete it.
 - **Not refreshed:** the file is readable, so look at celld's own log.
+
+It doesn't check the rest of a server record, such as the load figures inside it. celld refuses the whole file when those are malformed, and this check would still call it good. celld drops a server's record once it hasn't been rewritten for 90 seconds, so that lasts only while something keeps writing bad ones.
+
+**A frozen store won't raise this alarm, and can clear one that is already up.** celld keeps restarting while it waits for the store, so systemd never marks it failed and every look is skipped. A skipped look also clears a failed unit, so a cleared alarm isn't proof of a fix: look for a line with `"good": true` in the journal. Watch the store and celld from outside for a freeze.
+
+If you remove the check while it is failed, systemd keeps listing it. Clear that with `systemctl --user reset-failed <instance>-capacity-check.service`.
 
 It reads through the filer, so it doesn't see a fault in the S3 port alone unless the sample goes stale. It keeps its last look in `~/.local/state/storage-maintenance/<celld unit>.capacity-check.json`, and fails if it can't write that.
 

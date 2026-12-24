@@ -12,6 +12,7 @@ import {
 } from "../src/capacity-check.ts";
 import { instanceLayout } from "../src/instance.ts";
 import { localExec } from "../src/local-exec.ts";
+import { renderUnit } from "../src/systemd.ts";
 import type { UnitProps } from "../src/systemd.ts";
 
 const fixture = String.raw`
@@ -26,17 +27,35 @@ time.sleep = sleep
 time.monotonic = lambda: clock['mono']
 time.time = lambda: clock['wall']
 def systemctl(argv, **kwargs):
-    if case['systemctl'] != 0: raise subprocess.CalledProcessError(1, argv)
+    if case['systemctl'] != 0 or argv[:3] != ['/usr/bin/systemctl', '--user', 'show']: raise subprocess.CalledProcessError(1, argv)
     unit = case['units'][argv[-1]]
-    return subprocess.CompletedProcess(argv, 0, f"ActiveState={unit['state']}\nExecMainStartTimestampMonotonic={int((1000000.0 - unit['age']) * 1000000)}\n", '')
+    known = {'ActiveState': unit['state'], 'ExecMainStartTimestampMonotonic': int((1000000.0 - unit['age']) * 1000000)}
+    wanted = [name for word in argv if word.startswith('--property=') for name in word.split('=', 1)[1].split(',')]
+    return subprocess.CompletedProcess(argv, 0, ''.join(f'{name}={known[name]}\n' for name in wanted), '')
 subprocess.run = systemctl
 asked = []
-def sample(age): return {'started_ms': int((case['now'] - age) * 1000), 'leases': [{'node': 'private-name'}]}
+lease = {'node': 'private-name', 'expires_ms': 1}
+def sample(age, *others): return {'started_ms': int((case['now'] - age) * 1000), 'leases': [lease, *others]}
+def beside(other): return json.dumps({'ready': sample(case['age'], other)}).encode()
 def ready(age): return json.dumps({'ready': sample(age)}).encode()
 def refreshing(previous): return json.dumps({'refreshing': {'expires_ms': 1, **previous}}).encode()
 bodies = {
     'fresh': ready(case['age']),
     'refreshing': refreshing({'previous': sample(case['age'])}),
+    'late': ready(case['age'] - 8),
+    'newer-lease': beside({**lease, 'later': ['private-name'], 'load': {'later': None}}),
+    'partial': ready(1),
+    'lease-empty': beside({}),
+    'lease-text': beside('private-name'),
+    'lease-no-node': beside({'expires_ms': 1}),
+    'lease-odd-node': beside({**lease, 'node': 7}),
+    'lease-no-expiry': beside({'node': 'private-name'}),
+    'lease-text-expiry': beside({**lease, 'expires_ms': 'private-name'}),
+    'lease-true-expiry': beside({**lease, 'expires_ms': True}),
+    'lease-negative-expiry': beside({**lease, 'expires_ms': -1}),
+    'lease-refreshing': refreshing({'previous': sample(1, {})}),
+    'no-leases': json.dumps({'ready': {'started_ms': int(case['now'] * 1000)}}).encode(),
+    'odd-leases': json.dumps({'ready': {'started_ms': int(case['now'] * 1000), 'leases': {}}}).encode(),
     'stale': ready(300 + 1 + case['age']),
     'stale-refreshing': refreshing({'previous': sample(300 + 1 + case['age'])}),
     'cut': ready(1)[:-9],
@@ -46,7 +65,7 @@ bodies = {
     'list': b'[]',
     'no-previous': refreshing({}),
     'null-previous': refreshing({'previous': None}),
-    'future': ready(-60),
+    'future': ready(-3),
     'text-date': b'{"ready": {"started_ms": "private-name", "leases": []}}',
     'true-date': b'{"ready": {"started_ms": true, "leases": []}}',
     'two-kinds': json.dumps({'ready': sample(1), 'refreshing': {'expires_ms': 1, 'previous': sample(1)}}).encode(),
@@ -56,7 +75,7 @@ bodies = {
     'huge': ready(1) + b' ' * (5 * 1024 * 1024),
     'slow': ready(1) + b' ' * 100,
 }
-statuses = {'missing': 404, 'error': 500, 'moved': 302}
+statuses = {'partial': 206, 'missing': 404, 'error': 500, 'moved': 302}
 breaks = {'silent': TimeoutError('timed out'), 'refused': ConnectionRefusedError(111, 'refused'), 'gibberish': http.client.BadStatusLine('private-name')}
 class Reply:
     def __init__(self, kind):
@@ -72,13 +91,18 @@ class Reply:
 class Connection:
     def __init__(self, host, port, timeout):
         assert (host, port) == ('127.0.0.1', case['filerPort']) and timeout <= 10, (host, port, timeout)
+        self.timeout = timeout
     def request(self, method, path):
         self.kind = case['first'] if case['first'] and not asked else case['kind']
         asked.append(f'{method} {path}')
         if self.kind in breaks:
             sleep(10 if self.kind == 'silent' else 0)
             raise breaks[self.kind]
-    def getresponse(self): return Reply(self.kind)
+    def getresponse(self):
+        if self.kind == 'late':
+            sleep(min(8, self.timeout))
+            if self.timeout < 8: raise TimeoutError('timed out')
+        return Reply(self.kind)
     def close(self): pass
 http.client.HTTPConnection = Connection
 out, err = io.StringIO(), io.StringIO()
@@ -101,7 +125,7 @@ const Outcome = Schema.Struct({
   took: Schema.Finite,
 });
 
-const Good = Schema.Literals(["fresh", "refreshing"]);
+const Good = Schema.Literals(["fresh", "late", "newer-lease", "refreshing"]);
 
 const Stale = Schema.Literals(["stale", "stale-refreshing"]);
 
@@ -114,11 +138,23 @@ const Unusable = Schema.Literals([
   "gibberish",
   "huge",
   "junk",
+  "lease-empty",
+  "lease-negative-expiry",
+  "lease-no-expiry",
+  "lease-no-node",
+  "lease-odd-node",
+  "lease-refreshing",
+  "lease-text",
+  "lease-text-expiry",
+  "lease-true-expiry",
   "list",
   "missing",
   "moved",
+  "no-leases",
   "no-previous",
   "null-previous",
+  "odd-leases",
+  "partial",
   "refused",
   "reset",
   "silent",
@@ -145,6 +181,12 @@ const host = {
 
 const layout = instanceLayout(host, {});
 
+const named = instanceLayout(host, {
+  dataRoot: "/srv/example/named",
+  instance: "example",
+  portBase: 20_000,
+});
+
 const settled = { age: 90_000, state: "active" };
 
 const run = (input: {
@@ -152,6 +194,7 @@ const run = (input: {
   readonly first?: Content | "";
   readonly home: string;
   readonly kind: Content;
+  readonly layout?: typeof layout;
   readonly node?: { readonly age: number; readonly state: string };
   readonly now?: number;
   readonly store?: { readonly age: number; readonly state: string };
@@ -159,23 +202,24 @@ const run = (input: {
 }) =>
   Effect.gen(function* look() {
     const shell = yield* localExec;
+    const instance = input.layout ?? layout;
 
     const result = yield* shell.exec([
       "python3",
       "-c",
       fixture,
-      capacityCheckScript(layout, "hosted-cells"),
+      capacityCheckScript(instance, "hosted-cells"),
       JSON.stringify({
         age: input.age ?? 5,
-        filerPort: layout.ports.filer,
+        filerPort: instance.ports.filer,
         first: input.first ?? "",
         home: input.home,
         kind: input.kind,
         now: input.now ?? 1_800_000_000,
         systemctl: input.systemctl ?? 0,
         units: {
-          [layout.nodeUnit]: input.node ?? settled,
-          [layout.storeUnit]: input.store ?? settled,
+          [instance.nodeUnit]: input.node ?? settled,
+          [instance.storeUnit]: input.store ?? settled,
         },
       }),
     ]);
@@ -188,6 +232,9 @@ const run = (input: {
 
     expect(outcome.journal).not.toContain("private-name");
     expect(outcome.took).toBeLessThan(50);
+    expect(outcome.took).toBeGreaterThanOrEqual(
+      outcome.asked.length === 2 ? 2 : 0
+    );
     expect(new Set(outcome.asked).size).toBeLessThan(2);
     expect(outcome.asked.length).toBeLessThan(3);
 
@@ -411,8 +458,10 @@ it.effect(
       for (const kind of [...Good.literals, ...Stale.literals]) {
         for (const age of [0, 299]) {
           const home = yield* fs.makeTempDirectoryScoped();
-          const { code } = yield* run({ age, home, kind });
-          expect(code, `${kind} ${age}`).toBe(isGood(kind) ? 0 : 1);
+          const { code, record } = yield* run({ age, home, kind });
+          expect([code, record.good], `${kind} ${age}`).toEqual(
+            isGood(kind) ? [0, true] : [1, false]
+          );
         }
       }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
@@ -429,6 +478,54 @@ it.effect(
       const unknown = yield* run({ home, kind: "fresh", systemctl: 1 });
       expect(unknown.code).toBe(1);
       expect(unknown.record.looked).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "a stale look counts as the first of two, a unit that is not running is never settled, and each instance keeps its own count",
+  () =>
+    Effect.gen(function* counting() {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const now = 1_800_000_000;
+      const codes: number[] = [];
+
+      for (const [index, kind] of (["stale", "junk"] as const).entries()) {
+        codes.push((yield* run({ home, kind, now: now + index * 300 })).code);
+      }
+
+      const other = { home, kind: "junk" as const, layout: named };
+
+      for (const later of [400, 700]) {
+        codes.push((yield* run({ ...other, now: now + later })).code);
+      }
+
+      expect(codes).toEqual([1, 1, 0, 1]);
+
+      for (const down of ["node", "store"]) {
+        const { record } = yield* run({
+          home,
+          kind: "fresh",
+          [down]: { age: 90_000, state: "activating" },
+        });
+
+        expect(record.looked, down).toBe(false);
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "a look swaps its record in whole and never writes into the old one",
+  () =>
+    Effect.gen(function* swapped() {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      yield* run({ home, kind: "fresh" });
+      const first = yield* fs.readFileString(fileOf(home));
+      yield* fs.link(fileOf(home), `${home}/held`);
+      yield* run({ home, kind: "junk", now: 1_800_000_300 });
+      expect(yield* fs.readFileString(`${home}/held`)).toBe(first);
+      expect(yield* fs.readFileString(fileOf(home))).not.toBe(first);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
@@ -520,21 +617,40 @@ it("looks come every five minutes from 6:03 AM to 12:58 AM Pacific, none between
   );
 });
 
-it("a look only runs while celld and the store are both up, within its limits, is not marked failed when it is told to stop, and never catches up on a missed look", () => {
+it("the timer is switched on and the service is only ever started by it, and both say exactly what was reviewed: nothing here can start, stop or restart celld or the store", () => {
   const service = capacityCheckUnit(host.home, "/example.py", [], layout);
+  const timer = capacityCheckTimer(host.home, [], layout);
 
-  expect(service).toMatchObject({ enabled: false, started: false });
-  expect(lines(service, "Requisite").join(" ").split(" ").toSorted()).toEqual(
-    [layout.nodeUnit, layout.storeUnit].toSorted()
-  );
-  expect(lines(service, "After")).toEqual(lines(service, "Requisite"));
-  expect(lines(service, "Type")).toEqual(["oneshot"]);
-  expect(lines(service, "TimeoutStartSec")).toEqual(["1min"]);
-  expect(lines(service, "MemoryMax")).toEqual(["128M"]);
-  expect(lines(service, "CPUQuota")).toEqual(["10%"]);
-  expect(lines(service, "Restart")).toEqual(["no"]);
-  expect(lines(service, "SuccessExitStatus")).toEqual(["SIGTERM"]);
-  expect(
-    lines(capacityCheckTimer(host.home, [], layout), "Persistent")
-  ).toEqual(["false"]);
+  expect([service.enabled, service.started]).toEqual([false, false]);
+  expect([timer.enabled ?? true, timer.started ?? true]).toEqual([true, true]);
+  expect(renderUnit(service)).toBe(`[Unit]
+Description=Check that celld's capacity file is readable and fresh (paging and balancing, not mail)
+Requisite=rat-king-seaweedfs.service rat-king-celld.service
+After=rat-king-seaweedfs.service rat-king-celld.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 "/example.py"
+Slice=rat-king.slice
+MemoryMax=128M
+MemorySwapMax=0
+CPUQuota=10%
+TasksMax=32
+Nice=10
+UMask=0077
+TimeoutStartSec=1min
+Restart=no
+SuccessExitStatus=SIGTERM
+`);
+  expect(renderUnit(timer)).toBe(`[Unit]
+Description=Look at celld's capacity file every five minutes, outside the overnight restarts and backup
+
+[Timer]
+OnCalendar=*-*-* 00,06..23:03/5:00 America/Los_Angeles
+Persistent=false
+Unit=rat-king-capacity-check.service
+
+[Install]
+WantedBy=default.target
+`);
 });
