@@ -439,8 +439,18 @@ const beforeSendFailures = [
   {
     client: unexpected,
     env: {},
-    line: `${notConfirmed}: recipient lacks an encryption key`,
+    line: `${notConfirmed}: copy lacks an encryption key`,
     stripCopyKey: true,
+  },
+  {
+    client: lookupStatus(404),
+    env: { RAT_KING_FRONT_DESK_CC: "stranger" },
+    line: `${notConfirmed}: copy unknown (Refused)`,
+  },
+  {
+    client: lookupStatus(503),
+    env: { RAT_KING_FRONT_DESK_CC: "stranger" },
+    line: `${notConfirmed}: copy lookup failed (Uncertain)`,
   },
   {
     client: unexpected,

@@ -279,7 +279,11 @@ export const leaseScriptIdentity = Effect.fn("Nest.leaseScriptIdentity")(
 );
 
 export const prepareScript = Effect.fn("Nest.prepareScript")(
-  function* prepareScript(request: Pick<SendRequestValue, "as" | "to" | "cc">) {
+  function* prepareScript(
+    request: Pick<SendRequestValue, "as" | "to" | "cc"> & {
+      readonly lookupCutoff?: Duration.Input | undefined;
+    }
+  ) {
     const settings = yield* Settings;
     const directory = yield* Directory;
     const identity = yield* leaseScriptIdentity(request.as);
@@ -310,7 +314,11 @@ export const prepareScript = Effect.fn("Nest.prepareScript")(
           serviceDid: settings.serviceDid,
         });
 
-        const document = yield* client.refresh(did);
+        const refresh = client.refresh(did);
+
+        const document = yield* request.lookupCutoff === undefined
+          ? refresh
+          : refresh.pipe(Effect.timeout(request.lookupCutoff));
 
         yield* directory.record(name, document).pipe(Effect.ignore);
 

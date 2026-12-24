@@ -6,6 +6,7 @@ import { expect } from "vitest";
 
 import { sealed } from "../../../../packages/envelope/test/helpers.ts";
 import {
+  frontDeskFallbacks,
   frontDeskJournalHealth,
   withFrontDeskJournal,
 } from "../../../../stacks/nest/front-desk-journal.ts";
@@ -56,6 +57,16 @@ it.effect(
         })
       ).pipe(Effect.provide(configured()));
 
+      yield* withFrontDeskJournal(directory, "refused", ({ sign, write }) =>
+        Effect.gen(function* refused() {
+          return yield* write({
+            fallback: frontDeskFallbacks.refused,
+            hash: yield* sign("refused"),
+            step: "primary-refused",
+          });
+        })
+      ).pipe(Effect.provide(configured()));
+
       const touch = (seconds?: string) =>
         withFrontDeskJournal(directory, "current", ({ read }) => read).pipe(
           Effect.provide(configured(seconds))
@@ -63,11 +74,11 @@ it.effect(
 
       yield* TestClock.setTime(60_000);
       yield* touch("60");
-      expect((yield* frontDeskJournalHealth(directory)).rows).toBe(3);
+      expect((yield* frontDeskJournalHealth(directory)).rows).toBe(4);
 
       yield* TestClock.setTime(60_001);
       yield* touch();
-      expect((yield* frontDeskJournalHealth(directory)).rows).toBe(3);
+      expect((yield* frontDeskJournalHealth(directory)).rows).toBe(4);
 
       const retained = yield* touch("60");
 
@@ -77,9 +88,91 @@ it.effect(
         ({ read }) => read
       ).pipe(Effect.provide(configured()));
 
+      const refused = yield* withFrontDeskJournal(
+        directory,
+        "refused",
+        ({ read }) => read
+      ).pipe(Effect.provide(configured()));
+
+      expect(refused?.step).toBe("primary-refused");
       expect(retained?.step).toBe("done");
       expect(pending?.step).toBe("prepared");
-      expect((yield* frontDeskJournalHealth(directory)).rows).toBe(2);
+      expect((yield* frontDeskJournalHealth(directory)).rows).toBe(3);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "a row from a later release is counted, survives pruning of its neighbours, and cannot be read as new",
+  () =>
+    Effect.gen(function* verify() {
+      const fs = yield* FileSystem.FileSystem;
+      const directory = yield* fs.makeTempDirectoryScoped();
+      const { envelope } = yield* sealed();
+      const { messageId } = envelope.aad;
+
+      const complete = (id: string) =>
+        withFrontDeskJournal(directory, id, ({ sign, write }) =>
+          Effect.gen(function* done() {
+            const hash = yield* sign(id);
+
+            return yield* write({
+              completedAt: 0,
+              hash,
+              messageId,
+              step: "done",
+            });
+          })
+        ).pipe(Effect.provide(configured()));
+
+      yield* complete("old");
+
+      const rows = `${directory}/front-desk-send`;
+      const before = new Set(yield* fs.readDirectory(rows));
+
+      yield* complete("later");
+
+      const added = (yield* fs.readDirectory(rows)).filter(
+        (file) => file.endsWith(".json") && !before.has(file)
+      );
+
+      expect(added).toHaveLength(1);
+
+      const later = `${rows}/${added.join("")}`;
+
+      const row = yield* Schema.decodeEffect(
+        Schema.fromJsonString(Schema.Record(Schema.String, Schema.Json))
+      )(yield* fs.readFileString(later));
+
+      yield* fs.writeFileString(
+        later,
+        JSON.stringify({ ...row, addedByLaterRelease: true })
+      );
+
+      expect(yield* frontDeskJournalHealth(directory)).toMatchObject({
+        rows: 2,
+        status: "ok",
+      });
+
+      yield* TestClock.setTime(60_001);
+      yield* withFrontDeskJournal(
+        directory,
+        "current",
+        ({ read }) => read
+      ).pipe(Effect.provide(configured("60")));
+
+      const left = (yield* fs.readDirectory(rows)).filter((file) =>
+        file.endsWith(".json")
+      );
+
+      expect(left).toEqual(added);
+
+      const unread = yield* withFrontDeskJournal(
+        directory,
+        "later",
+        ({ read }) => read
+      ).pipe(Effect.provide(configured()), Effect.flip);
+
+      expect(unread._tag).toBe("SchemaError");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 

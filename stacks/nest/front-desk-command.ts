@@ -3,6 +3,7 @@ import {
   Config,
   Console,
   Data,
+  Duration,
   Effect,
   Logger,
   Schema,
@@ -11,8 +12,15 @@ import {
 } from "effect";
 
 import {
+  ownIdentity,
+  prepare,
   SendOutcomes,
   SUMMARY_MAX,
+} from "../../packages/mailbox-client/src/index.ts";
+import type {
+  MailboxClientError,
+  PeerDocument,
+  SendOutcome,
 } from "../../packages/mailbox-client/src/index.ts";
 import {
   loadSettings,
@@ -27,22 +35,33 @@ import {
   secretSource,
 } from "../../packages/ratking-client/src/systemd-credentials.ts";
 import {
+  frontDeskFallbacks,
   frontDeskJournalHealth,
   frontDeskRefused as refused,
   frontDeskReviewReason,
   withFrontDeskJournal,
 } from "./front-desk-journal.ts";
-import { prepareScript } from "./send.ts";
+import type {
+  FrontDeskFallback,
+  FrontDeskPending,
+} from "./front-desk-journal.ts";
+import { leaseScriptIdentity, prepareScript } from "./send.ts";
 import { FleetError } from "./stage-config.ts";
 
+const BODY_MAX = 24_576;
+
 const Payload = Schema.Struct({
-  body: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(24_576)),
+  body: Schema.String.check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(BODY_MAX)
+  ),
   id: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256)),
   quiet: Schema.Boolean,
   summary: Schema.String.check(
     Schema.isMinLength(1),
     Schema.isMaxLength(SUMMARY_MAX)
   ),
+  to: Schema.optionalKey(Schema.Json),
 });
 
 export const readFrontDeskInput = Effect.fn("Nest.frontDeskInput")(
@@ -79,6 +98,9 @@ export const readFrontDeskInput = Effect.fn("Nest.frontDeskInput")(
 
 export const frontDeskCauses = {
   config: "config var missing",
+  copyLookup: "copy lookup failed",
+  copyNoEncryptionKey: "copy lacks an encryption key",
+  copyUnknown: "copy unknown",
   lookup: "recipient lookup failed",
   noEncryptionKey: "recipient lacks an encryption key",
   noIdentity: "signer has no identity",
@@ -129,51 +151,162 @@ const beforeSend = <A, E extends { readonly _tag: string }, R>(
     )
   );
 
-const prepareDelivery = Effect.fn("Nest.prepareFrontDeskDelivery")(
-  function* prepareDelivery() {
-    const as = yield* Config.schema(
-      CredentialSlot,
-      "RAT_KING_FRONT_DESK_SIGNER"
-    );
+const signerSlot = Config.schema(CredentialSlot, "RAT_KING_FRONT_DESK_SIGNER");
 
-    const to = yield* Config.schema(AgentName, "RAT_KING_FRONT_DESK_TO");
-    const cc = yield* Config.schema(AgentName, "RAT_KING_FRONT_DESK_CC");
+const prepareTarget = Effect.fn("Nest.prepareFrontDeskTarget")(
+  function* prepareTarget(name: string, lookupCutoff?: Duration.Input) {
+    const { from, primary } = yield* prepareScript({
+      as: yield* signerSlot,
+      cc: [],
+      lookupCutoff,
+      to: name,
+    });
 
-    const prepared = yield* prepareScript({ as, cc: [cc], to });
-    const [, copy] = prepared.targets;
-
-    if (copy === undefined) {
-      return yield* refused();
-    }
-
-    if (
-      !prepared.targets.every(({ did, document }) =>
-        document.keyAgreement.includes(`${did}#encryption`)
-      )
-    ) {
+    if (!primary.document.keyAgreement.includes(`${primary.did}#encryption`)) {
       return yield* new BeforeSend({
         cause: frontDeskCauses.noEncryptionKey,
         inner: undefined,
       });
     }
 
-    return { ...prepared, copy };
+    return { ...primary, from };
   },
   beforeSend
 );
 
-type Delivery = Effect.Success<ReturnType<typeof prepareDelivery>>;
+type Target = Effect.Success<ReturnType<typeof prepareTarget>>;
+
+const copyCauses = new Map<string | undefined, string>([
+  [frontDeskCauses.lookup, frontDeskCauses.copyLookup],
+  [frontDeskCauses.noEncryptionKey, frontDeskCauses.copyNoEncryptionKey],
+  [frontDeskCauses.unknownRecipient, frontDeskCauses.copyUnknown],
+]);
+
+const prepareCopy = beforeSend(
+  Config.schema(AgentName, "RAT_KING_FRONT_DESK_CC")
+).pipe(
+  Effect.flatMap((name) => prepareTarget(name)),
+  Effect.mapError((failure) =>
+    failure instanceof BeforeSend
+      ? new BeforeSend({
+          cause: copyCauses.get(failure.cause) ?? failure.cause,
+          inner: failure.inner,
+        })
+      : failure
+  )
+);
+
+const signerClient = Effect.fn("Nest.frontDeskSignerClient")(
+  function* signerClient(peers: readonly PeerDocument[]) {
+    const settings = yield* Settings;
+    const identity = yield* leaseScriptIdentity(yield* signerSlot);
+
+    return yield* prepare({
+      endpoint: settings.endpoint,
+      own: yield* ownIdentity(identity),
+      peers,
+      serviceDid: settings.serviceDid,
+    });
+  },
+  beforeSend
+);
+
+type SignerClient = Effect.Success<ReturnType<typeof signerClient>>;
+
+interface Delivery {
+  readonly client: SignerClient;
+  readonly copy: Target;
+  readonly primary: Target;
+}
+
+type Route = Pick<FrontDeskPending, "fallback" | "to">;
+
+const isAgentName = Schema.is(AgentName);
+
+const requestedRoute = Effect.fn("Nest.frontDeskRoute")(
+  function* requestedRoute({
+    to,
+  }: typeof Payload.Type): Effect.fn.Return<Route> {
+    if (to === undefined) {
+      return {};
+    }
+
+    const allowed = yield* Config.String("RAT_KING_FRONT_DESK_ALLOW").pipe(
+      Effect.orElseSucceed(() => "")
+    );
+
+    const name = allowed
+      .split(",")
+      .map((entry) => entry.trim())
+      .find((entry) => entry === to);
+
+    return isAgentName(name)
+      ? { to: name }
+      : { fallback: frontDeskFallbacks.notAllowed };
+  }
+);
+
+const beforeSendFallbacks = new Map<string | undefined, FrontDeskFallback>([
+  [frontDeskCauses.lookup, frontDeskFallbacks.lookup],
+  [frontDeskCauses.noEncryptionKey, frontDeskFallbacks.noEncryptionKey],
+  [frontDeskCauses.unknownRecipient, frontDeskFallbacks.unknownRecipient],
+]);
+
+const routeOf = ({ fallback, to }: Route): Route => {
+  if (fallback !== undefined) {
+    return { fallback };
+  }
+
+  return to === undefined ? {} : { to };
+};
+
+const receiptOf = (messageId: string, { fallback }: Route) =>
+  fallback === undefined
+    ? { messageId, ok: true }
+    : { fallback, messageId, ok: true };
+
+const answeredAfterReplayCheck = "Retired";
+
+const recipientNotRegistered = (error: MailboxClientError) =>
+  error.status === 404 && error.error === "NotRegistered";
+
+const provesNeverAccepted = (outcome: SendOutcome, firstAttempt: boolean) =>
+  SendOutcomes.$is("Rejected")(outcome) &&
+  (outcome.error.error === answeredAfterReplayCheck ||
+    (firstAttempt && recipientNotRegistered(outcome.error)));
+
+interface Notice {
+  readonly hash: string;
+  readonly payload: typeof Payload.Type;
+}
+
+const splitSurrogate = /[\uD800-\uDBFF]$/u;
+
+const withNote = (body: string, note: string) => {
+  if (body.length + note.length <= BODY_MAX) {
+    return `${body}${note}`;
+  }
+
+  const end = `\n[trimmed]${note}`;
+
+  return `${body.slice(0, BODY_MAX - end.length).replace(splitSurrogate, "")}${end}`;
+};
 
 const sealDelivery = Effect.fn("Nest.sealFrontDeskDelivery")(
   function* sealDelivery(
-    { client, copy, from, primary }: Delivery,
-    payload: typeof Payload.Type,
-    hash: string
+    { client, copy, primary }: Delivery,
+    { hash, payload }: Notice,
+    route: Route
   ) {
+    const note =
+      route.fallback === undefined
+        ? ""
+        : `\n\nFallback: sent to ${primary.name}. Reason: ${route.fallback}.`;
+
     const body = yield* Schema.encodeEffect(PayloadJson)({
-      body: payload.body,
+      body: withNote(payload.body, note),
       cc: [copy.name],
-      from,
+      from: primary.from,
       kind: "message",
       summary: payload.summary,
       to: primary.name,
@@ -182,13 +315,96 @@ const sealDelivery = Effect.fn("Nest.sealFrontDeskDelivery")(
     const sealed = yield* client.seal(primary.did, body, { encrypt: true });
     const carbon = yield* client.sealCopy(sealed, copy.did);
 
-    return { copy: carbon, hash, primary: sealed, step: "prepared" as const };
+    return {
+      ...routeOf(route),
+      copy: carbon,
+      hash,
+      primary: sealed,
+      step: "prepared" as const,
+    };
+  }
+);
+
+interface Opened {
+  readonly client: SignerClient;
+  readonly row: FrontDeskPending;
+}
+
+const LOOKUP_CUTOFF = Duration.seconds(4);
+
+const requireSigner = Effect.fn("Nest.requireFrontDeskSigner")(
+  function* requireSigner(peer: string) {
+    const client = yield* signerClient([]);
+
+    const unregistered = yield* client.refresh(peer).pipe(
+      Effect.timeout(LOOKUP_CUTOFF),
+      Effect.as(false),
+      Effect.catch((error) =>
+        Effect.succeed("status" in error && error.status === 401)
+      )
+    );
+
+    if (unregistered) {
+      return yield* new BeforeSend({
+        cause: frontDeskCauses.noIdentity,
+        inner: "NotRegistered",
+      });
+    }
+
+    return yield* Effect.void;
+  }
+);
+
+const openDelivery = Effect.fn("Nest.openFrontDeskDelivery")(
+  function* openDelivery(notice: Notice, home: string, route: Route) {
+    const copy = yield* prepareCopy;
+
+    const open = Effect.fn("Nest.openFrontDeskRoute")(function* open(
+      primary: Target,
+      taken: Route
+    ) {
+      if (primary.did === copy.did) {
+        return yield* refused();
+      }
+
+      const client = yield* signerClient([primary.document, copy.document]);
+
+      const row = yield* sealDelivery({ client, copy, primary }, notice, taken);
+
+      return { client, row };
+    });
+
+    if (route.to === undefined || route.to === home) {
+      return yield* open(yield* prepareTarget(home), route);
+    }
+
+    return yield* prepareTarget(route.to, LOOKUP_CUTOFF).pipe(
+      Effect.flatMap((primary) => open(primary, route)),
+      Effect.catch((error) => {
+        const known =
+          error instanceof BeforeSend
+            ? beforeSendFallbacks.get(error.cause)
+            : undefined;
+
+        const checked =
+          known === frontDeskFallbacks.unknownRecipient
+            ? requireSigner(copy.did)
+            : Effect.void;
+
+        return checked.pipe(
+          Effect.andThen(prepareTarget(home)),
+          Effect.flatMap((primary) =>
+            open(primary, { fallback: known ?? frontDeskFallbacks.unusable })
+          )
+        );
+      })
+    );
   }
 );
 
 const requireReceipt = (
-  envelope: Parameters<Delivery["client"]["send"]>[0],
-  sent: Effect.Success<ReturnType<Delivery["client"]["send"]>>
+  envelope: FrontDeskPending["primary"],
+  sent: SendOutcome
 ) => {
   if (!SendOutcomes.$is("Accepted")(sent)) {
     return Console.error(
@@ -230,35 +446,52 @@ export const sendFrontDesk = Effect.fn("Nest.frontDeskSend")(
           }
 
           if (prior?.step === "done") {
-            return { messageId: prior.messageId, ok: true };
+            return receiptOf(prior.messageId, prior);
           }
 
-          const delivery = yield* prepareDelivery();
+          const home = yield* beforeSend(
+            Config.schema(AgentName, "RAT_KING_FRONT_DESK_TO")
+          );
 
-          const row = prior ?? (yield* sealDelivery(delivery, payload, hash));
+          const start = (route: Route) =>
+            openDelivery({ hash, payload }, home, route).pipe(
+              Effect.tap(({ row }) => write(row))
+            );
 
-          if (
-            row.primary.aad.recipientDid !== delivery.primary.did ||
-            row.copy.aad.recipientDid !== delivery.copy.did
-          ) {
-            return yield* refused();
-          }
-
-          if (prior === null) {
-            yield* write(row);
-          }
-
-          if (row.step === "prepared") {
-            const sent = yield* delivery.client.send(row.primary, {
+          const submit = ({ client, row }: Opened) =>
+            client.sendSealed(row.primary, undefined, {
               wakeReason: payload.quiet ? "quiet" : "to",
               woke: !payload.quiet,
             });
 
-            yield* requireReceipt(row.primary, sent);
-            yield* write({ ...row, step: "primary-accepted" });
+          const resumed = prior !== null && prior.step !== "primary-refused";
+
+          let opened: Opened = resumed
+            ? { client: yield* signerClient([]), row: prior }
+            : yield* start(prior ?? (yield* requestedRoute(payload)));
+
+          if (opened.row.step === "prepared") {
+            let sent = yield* submit(opened);
+            const { to } = opened.row;
+
+            if (
+              to !== undefined &&
+              to !== home &&
+              provesNeverAccepted(sent, !resumed)
+            ) {
+              const fallback = frontDeskFallbacks.refused;
+              yield* write({ fallback, hash, step: "primary-refused" });
+              opened = yield* start({ fallback });
+              sent = yield* submit(opened);
+            }
+
+            yield* requireReceipt(opened.row.primary, sent);
+            yield* write({ ...opened.row, step: "primary-accepted" });
           }
 
-          const copied = yield* delivery.client.send(row.copy, {
+          const { client, row } = opened;
+
+          const copied = yield* client.sendSealed(row.copy, undefined, {
             wakeReason: "cc",
             woke: false,
           });
@@ -267,13 +500,14 @@ export const sendFrontDesk = Effect.fn("Nest.frontDeskSend")(
 
           const { messageId } = row.primary.aad;
           yield* write({
+            ...routeOf(row),
             completedAt: yield* Clock.currentTimeMillis,
             hash,
             messageId,
             step: "done",
           });
 
-          return { messageId, ok: true };
+          return receiptOf(messageId, row);
         }).pipe(Effect.scoped)
     );
   }
