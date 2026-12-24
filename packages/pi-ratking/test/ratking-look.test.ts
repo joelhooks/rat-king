@@ -298,6 +298,22 @@ it.effect.prop(
     })
 );
 
+it.prop(
+  "Pi does not claim a lost admission reply means the message never arrived",
+  [Schema.Int],
+  ([id]) => {
+    const reason = `Reply lost for message ${id}`;
+
+    const text = notDeliveredText(
+      new NotDelivered({ code: "Uncertain", reason })
+    );
+
+    expect(text).toBe(
+      `DELIVERY UNCONFIRMED: ${reason}. Check whether it landed before resending.`
+    );
+  }
+);
+
 it.effect.prop(
   "delivery failures name Rat King without suggesting another transport",
   [Arbitrary.schema(Schema.Literals(["NotConfigured", "UnknownName"]))],
