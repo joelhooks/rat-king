@@ -326,6 +326,48 @@ it.effect.each([true, false])(
 );
 
 it.effect.each([
+  ["claudeAgent", "running", "native-new"],
+  ["codex", "running", "native-new"],
+  ["antigravity", "running", null],
+  ["claudeAgent", "completed", null],
+  ["claudeAgent", "running", null, "../native"],
+] as const)(
+  "the hook session of a %s turn that is %s is %s, even after the thread changed agents",
+  ([driver, status, session, nativeId = "native-new"]) =>
+    Effect.gen(function* hookSession() {
+      const { base, file } = yield* fixture(status, 0);
+
+      const db = new DatabaseSync(file);
+
+      try {
+        db.exec(`ALTER TABLE orchestration_v2_projection_provider_threads ADD COLUMN provider_thread_id TEXT;
+          ALTER TABLE orchestration_v2_projection_provider_threads ADD COLUMN driver TEXT;
+          UPDATE orchestration_v2_projection_runs SET payload_json = '{"providerThreadId":"new"}'`);
+
+        const add = db.prepare(
+          "INSERT INTO orchestration_v2_projection_provider_threads (thread_id, payload_json, provider_thread_id, driver) VALUES ('thread-1', ?, ?, ?)"
+        );
+
+        add.run(
+          JSON.stringify({ nativeThreadRef: { nativeId } }),
+          "new",
+          driver
+        );
+        add.run(
+          JSON.stringify({ nativeThreadRef: { nativeId: "native-old" } }),
+          "old",
+          "codex"
+        );
+        expect(yield* t3("fake-t3", base).hookSession("thread-1")).toBe(
+          session
+        );
+      } finally {
+        db.close();
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
   "running",
   "waiting",
   "pending",

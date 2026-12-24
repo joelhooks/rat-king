@@ -358,6 +358,8 @@ const sameThread = <A extends { readonly threadId: string }>(
         })
       );
 
+const HookSession = Schema.String.check(Schema.isPattern(/^[a-zA-Z0-9-]+$/u));
+
 const supportTtl = 600_000;
 
 const Printout = Schema.fromJsonString(
@@ -408,6 +410,27 @@ export const t3 = (binary: string, base: string) => {
         db.close();
       }
     }).pipe(Effect.orElseSucceed(() => null));
+
+  const hookSession = (thread: string) =>
+    local("Could not read which agent session runs the T3 turn", () => {
+      const db = new DatabaseSync(file, { readOnly: true });
+
+      try {
+        const row = db
+          .prepare(`SELECT json_extract(p.payload_json, '$.nativeThreadRef.nativeId') AS session
+            FROM orchestration_v2_projection_runs r
+            JOIN orchestration_v2_projection_provider_threads p
+              ON p.provider_thread_id = json_extract(r.payload_json, '$.providerThreadId')
+            WHERE r.thread_id = ? AND r.status = 'running' AND r.completed_at IS NULL
+              AND p.driver IN ('claudeAgent', 'codex')
+            ORDER BY r.ordinal DESC LIMIT 1`)
+          .get(thread);
+
+        return Schema.is(HookSession)(row?.session) ? row.session : null;
+      } finally {
+        db.close();
+      }
+    });
 
   const stoppedWithoutNewerRun = (thread: string) =>
     local("Could not read T3 stop requests", () => {
@@ -1039,6 +1062,7 @@ export const t3 = (binary: string, base: string) => {
   return {
     acceptedRun,
     check,
+    hookSession,
     printedBy,
     projection,
     readBy,
