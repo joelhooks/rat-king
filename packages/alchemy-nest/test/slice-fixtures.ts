@@ -13,7 +13,8 @@ export const makeSliceFixture = Effect.fn("Test.slice.fixture")(
       const db = new DatabaseSync(path);
 
       try {
-        db.exec(`CREATE TABLE runs(run_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL);
+        db.exec(`BEGIN;
+        CREATE TABLE runs(run_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL);
         CREATE TABLE chunks(chunk_id TEXT UNIQUE, run_id TEXT, chunk_idx INTEGER, role TEXT, text TEXT, started_at INTEGER, token_count INTEGER, UNIQUE(run_id, chunk_idx));
         INSERT INTO runs VALUES ('run-a','conversation-a'),('run-b','conversation-a'),('run-c','conversation-b'),('run-d','conversation-c');`);
         const insert = db.prepare("INSERT INTO chunks VALUES (?,?,?,?,?,?,?)");
@@ -54,6 +55,7 @@ export const makeSliceFixture = Effect.fn("Test.slice.fixture")(
           fixtureNow - 3000,
           15
         );
+        db.exec("COMMIT");
       } finally {
         db.close();
       }

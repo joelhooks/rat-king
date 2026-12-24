@@ -15,7 +15,7 @@ with tempfile.TemporaryDirectory() as tmp:
  for scope,did in zip(scopes,[*dids,'did:web:foreign.example.invalid']):
   p=root/'celld'/scope/'ltx/e1/db.sqlite';p.parent.mkdir(parents=True)
   with contextlib.closing(sqlite3.connect(p)) as db, db:
-   db.executescript('CREATE TABLE _cf_METADATA(actor_name TEXT); CREATE TABLE metadata(key TEXT,value TEXT); CREATE TABLE messages(tid TEXT,sender TEXT); CREATE TABLE events(seq INTEGER); CREATE TABLE lease(singleton INTEGER,value TEXT);')
+   db.executescript('BEGIN; CREATE TABLE _cf_METADATA(actor_name TEXT); CREATE TABLE metadata(key TEXT,value TEXT); CREATE TABLE messages(tid TEXT,sender TEXT); CREATE TABLE events(seq INTEGER); CREATE TABLE lease(singleton INTEGER,value TEXT);')
    db.execute('INSERT INTO _cf_METADATA VALUES (?)',(did,))
    db.execute('INSERT INTO metadata VALUES (?,?)',('recipient',did))
    db.execute('INSERT INTO messages VALUES (?,?)',('saved-newest','did:web:sender.example.invalid'))
@@ -38,6 +38,7 @@ with tempfile.TemporaryDirectory() as tmp:
    if fault=='cold-cache' and scope==scopes[0]:
     p=root/'celld'/scope/'ltx/e1/db.sqlite'
     with contextlib.closing(sqlite3.connect(p)) as db, db:
+     db.execute('BEGIN')
      db.execute('CREATE TABLE metadata(key TEXT,value TEXT)')
      db.execute('INSERT INTO metadata VALUES (?,?)',('recipient',dids[0]))
     expected[str(p)]=hashlib.sha256(p.read_bytes()).hexdigest()
@@ -81,6 +82,7 @@ with tempfile.TemporaryDirectory() as tmp:
   for i in range(built,count):
    p=root/'celld'/('Mailbox:'+str(i))/'ltx/e1/db.sqlite';p.parent.mkdir(parents=True)
    with contextlib.closing(sqlite3.connect(p)) as db, db:
+    db.execute('BEGIN')
     db.execute('CREATE TABLE _cf_METADATA(actor_name TEXT)')
     db.execute('INSERT INTO _cf_METADATA VALUES (?)',(dids[i] if i<2 else 'did:web:foreign.example.invalid',))
   built=count
