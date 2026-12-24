@@ -1,9 +1,11 @@
+import * as Clock from "effect/Clock";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Predicate from "effect/Predicate";
 
 import { faulted, promptText } from "./faults.ts";
 import type { Fault, Ground } from "./faults.ts";
+import { failureNotice } from "./render.ts";
 
 export interface Report {
   readonly document: object;
@@ -62,7 +64,14 @@ export const refuse = Effect.fn("RatkingCli.refuse")(function* refuse(
     );
   }
 
-  yield* Console.error(promptText(prompt));
+  const hint = failureNotice(
+    command,
+    prompt.tag,
+    prompt.why,
+    yield* Clock.currentTimeMillis
+  );
+
+  yield* Console.error([promptText(prompt), ...hint].join("\n"));
 
   yield* Effect.sync(() => {
     process.exitCode =

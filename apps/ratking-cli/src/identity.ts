@@ -12,7 +12,7 @@ import { Command } from "effect/cli";
 
 import { inheritedName } from "./harness.ts";
 import type { Report } from "./output.ts";
-import { holderLine } from "./render.ts";
+import { failureNotice, holderLine } from "./render.ts";
 import { conclude, commonFlags, resolveSigner } from "./session.ts";
 import { pendingLine, t3Thread } from "./t3.ts";
 
@@ -166,6 +166,10 @@ export const doctorCommand = Command.make("doctor", commonFlags, (args) =>
         ...(name === undefined ? [] : yield* nameChecks(name)),
       ];
 
+      const mailbox = checks.find(
+        (entry) => entry.check === "mailbox" && !entry.ok
+      );
+
       return {
         document: { checks, ok: checks.every((entry) => entry.ok) },
         lines: [
@@ -173,6 +177,12 @@ export const doctorCommand = Command.make("doctor", commonFlags, (args) =>
           ...checks.map(
             (entry) =>
               `${entry.ok ? "✓" : "✗"} ${entry.check} · ${entry.detail}`
+          ),
+          ...failureNotice(
+            "doctor",
+            "Uncertain",
+            mailbox?.detail ?? "",
+            yield* Clock.currentTimeMillis
           ),
         ],
       } satisfies Report;

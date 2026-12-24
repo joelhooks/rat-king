@@ -13,3 +13,46 @@ export class Queued extends Schema.TaggedError<Queued>()("Queued", {
 
 export const queuedText = (queued: Queued) =>
   `${QUEUED_LINE} (id ${queued.id} to ${queued.to}; ${queued.outbox} in the outbox, gives up at ${queued.deliverBy}). Do not resend.`;
+
+const connection = "Mailbox connection failed";
+
+const deadline = "Mailbox did not answer within the request deadline";
+
+const pause = "The nightly backup may have paused mail.";
+
+const pacific = new Intl.DateTimeFormat("en-US", {
+  hour: "numeric",
+  minute: "2-digit",
+  timeZone: "America/Los_Angeles",
+});
+
+export const backupNotice = (code: string, reason: string, now: number) => {
+  const elapsed = now % 86_400_000;
+  const end = 690 * 60_000;
+
+  if (elapsed < 630 * 60_000 || elapsed >= end) {
+    return [];
+  }
+
+  if (code === "Queued") {
+    return [pause];
+  }
+
+  if (!reason.includes(connection) && !reason.includes(deadline)) {
+    return [];
+  }
+
+  const cutoff = `${pacific.format(now - elapsed + end)} PT`;
+
+  if (code === "NotAttempted") {
+    return [`${pause} Nothing was sent; try again after ${cutoff}.`];
+  }
+
+  if (code === "Uncertain") {
+    return [`${pause} It may have landed; check before resending.`];
+  }
+
+  return code === "Read"
+    ? [`${pause} If it still fails after ${cutoff}, treat it as an outage.`]
+    : [];
+};
