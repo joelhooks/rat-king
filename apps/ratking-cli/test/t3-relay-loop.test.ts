@@ -204,6 +204,8 @@ interface State {
   maxHoldMinutes?: number;
   quietMinutes?: number;
   noPolicy?: boolean;
+  threadCap?: number;
+  wakesPerHour?: number;
 }
 
 const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
@@ -477,7 +479,7 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
     readConfig: Effect.sync(() => {
       const config: Effect.Success<
         Parameters<typeof relaySeat>[0]["readConfig"]
-      > = { wakesPerHour: 3 };
+      > = { wakesPerHour: state.wakesPerHour ?? 3 };
 
       if (state.maxHoldMinutes !== undefined) {
         Object.assign(config, { maxHoldMinutes: state.maxHoldMinutes });
@@ -509,6 +511,10 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
 
         if (state.threadDesk !== undefined) {
           Object.assign(policy, { noticeDesk: state.threadDesk });
+        }
+
+        if (state.threadCap !== undefined) {
+          Object.assign(policy, { wakesPerHour: state.threadCap });
         }
 
         Object.assign(config, { threads: { [record.name]: policy } });
@@ -550,6 +556,39 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
 });
 
 const tick = TestClock.adjust("15 seconds");
+
+const spendWakes = Effect.fn("Test.spendWakes")(function* spendWakes(
+  { receipts }: Pick<Effect.Success<ReturnType<typeof modelRig>>, "receipts">,
+  count: number
+) {
+  const now = yield* Clock.currentTimeMillis;
+
+  for (let spent = 0; spent < count; spent += 1) {
+    const settledRun = `spent-${now}-${spent}`;
+
+    yield* receipts.begin(
+      record.name,
+      {
+        activeRunId: null,
+        checkedAt: now,
+        pendingRequestCount: 0,
+        projectionSchema: 120,
+        quietMs: 0,
+        quietSince: 0,
+        settledRun,
+        status: "completed",
+      },
+      [],
+      ""
+    );
+    yield* receipts.finish(
+      record.name,
+      settledRun,
+      { delivery: "started", runId: settledRun, threadId: thread },
+      now
+    );
+  }
+});
 
 it.effect.prop(
   "after an empty drain three consecutive live batches each wake at arrival without reconnecting",
@@ -977,7 +1016,7 @@ it.effect(
 );
 
 it.effect.prop(
-  "posts only an ask reply or a listed person within one pass, with receipts and the shared cap",
+  "posts only an ask reply or a listed person within one pass, with receipts and none of the ordinary cap spent",
   [Arbitrary.schema(Schema.Literals(["parent", "root"]))],
   ([relation]) =>
     Effect.gen(function* urgent() {
@@ -1065,14 +1104,14 @@ it.effect.prop(
         yield* TestClock.adjust("60 seconds");
         expect(actual.sent).toEqual([[3, 1, 7, 8], [4], [5]]);
 
-        state.settle = "capped";
+        state.settle = "past-the-cap";
         yield* add(6, "phone");
-        yield* tick;
-        expect(actual.acked).toEqual([3, 1, 7, 8, 4, 5]);
-        expect(actual.attempts).toBe(3);
+        yield* TestClock.adjust("60 seconds");
+        expect(actual.acked).toEqual([3, 1, 7, 8, 4, 5, 6]);
+        expect(actual.attempts).toBe(4);
         expect(
           yield* receipts.state(record.name, yield* Clock.currentTimeMillis)
-        ).toMatchObject({ recent: 3, uncertain: false });
+        ).toMatchObject({ recent: 0, uncertain: false });
       }).pipe(Effect.provide(wiring));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 8 } }
@@ -1988,28 +2027,6 @@ const heldRig = Effect.fn("Test.heldRig")(function* heldRig(
   };
 });
 
-const spendHalfCap = Effect.fn("Test.spendHalfCap")(function* spendHalfCap({
-  add,
-  base,
-  latest,
-}: Pick<
-  Effect.Success<ReturnType<typeof heldRig>>,
-  "add" | "base" | "latest"
->) {
-  for (const id of [1, 2]) {
-    yield* add(id, "vip");
-    yield* TestClock.adjust("2 minutes");
-
-    latest.run = `settled-${id}`;
-
-    inProjection(base, (db) => {
-      db.prepare("UPDATE orchestration_v2_projection_runs SET run_id = ?").run(
-        latest.run
-      );
-    });
-  }
-});
-
 const lateFaults = {
   "a Stop": {
     clear: (db: DatabaseSync) => {
@@ -2450,10 +2467,10 @@ it.effect(
       const rig = yield* heldRig("an awaited command");
       yield* Effect.forkScoped(rig.loop);
       yield* tick;
-      yield* spendHalfCap(rig);
+      yield* spendWakes(rig, 2);
       yield* rig.add(3);
       yield* TestClock.adjust("315 seconds");
-      expect(rig.actual.acked).toEqual([1, 2, 3]);
+      expect(rig.actual.acked).toEqual([3]);
       rig.latest.run = "settled-3";
       inProjection(rig.base, (db) => {
         db.prepare(
@@ -2462,9 +2479,9 @@ it.effect(
       });
       yield* rig.add(4);
       yield* TestClock.adjust("40 minutes");
-      expect(rig.actual.acked).toEqual([1, 2, 3]);
+      expect(rig.actual.acked).toEqual([3]);
       yield* TestClock.adjust("15 minutes");
-      expect(rig.actual.acked).toEqual([1, 2, 3, 4]);
+      expect(rig.actual.acked).toEqual([3, 4]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
@@ -2531,20 +2548,23 @@ it.effect.each([
 );
 
 it.effect.each([
-  "an awaited monitor",
-  "an awaited command",
-  "a pull request watch",
+  ["a pull request watch", 0],
+  ["an awaited command", 2],
+  ["an awaited monitor", 2],
 ] as const)(
-  "with half the hourly cap spent, an ask reply behind %s still goes",
-  (work) =>
-    Effect.gen(function* replyReserve() {
+  "with the hourly cap full, an ask reply behind %s still goes %s minutes after it arrived, without a cap notice",
+  ([work, minutes]) =>
+    Effect.gen(function* replyPastCap() {
       const rig = yield* heldRig(work);
       yield* Effect.forkScoped(rig.loop);
       yield* tick;
-      yield* spendHalfCap(rig);
-      yield* rig.add(3, "peer", "verified", { replyTo: "our-ask" });
-      yield* TestClock.adjust("135 seconds");
-      expect(rig.actual.acked).toEqual([1, 2, 3]);
+      yield* spendWakes(rig, 3);
+      yield* rig.add(1, "peer", "verified", { replyTo: "our-ask" });
+      yield* TestClock.adjust(Math.max(0, minutes * 60_000 - 15_000));
+      expect(rig.actual.acked).toEqual(minutes === 0 ? [1] : []);
+      yield* TestClock.adjust("30 seconds");
+      expect(rig.actual.acked).toEqual([1]);
+      expect(rig.actual.notices).toEqual([]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
@@ -2566,7 +2586,7 @@ it.effect.each([
       const rig = yield* heldRig(work);
       const reader = yield* Effect.forkScoped(rig.loop);
       yield* tick;
-      yield* spendHalfCap(rig);
+      yield* spendWakes(rig, 2);
       yield* rig.add(3);
 
       yield* TestClock.adjust(`${minutes - 6} minutes`);
@@ -2677,10 +2697,11 @@ it.effect(
 );
 
 it.effect(
-  "maximum-hold turns leave half the hourly cap for priority mail, which then carries the held mail",
+  "maximum-hold turns stop at half the hourly cap, and the next priority turn carries the held mail",
   () =>
     Effect.gen(function* reserve() {
-      const { actual, add, loop, state } = yield* modelRig();
+      const rig = yield* modelRig();
+      const { actual, add, loop, state } = rig;
       state.ready = true;
       state.wake = "on";
       state.urgentSenders = ["vip"];
@@ -2688,18 +2709,13 @@ it.effect(
       state.quietSince = 0;
       yield* Effect.forkScoped(loop);
       yield* tick;
-      yield* add(1, "vip");
-      yield* TestClock.adjust("2 minutes");
-      state.settle = "second";
-      yield* add(2, "vip");
-      yield* TestClock.adjust("2 minutes");
-      state.settle = "third";
+      yield* spendWakes(rig, 2);
       yield* add(3);
       yield* TestClock.adjust("40 minutes");
-      expect(actual.sent).toEqual([[1], [2]]);
+      expect(actual.sent).toEqual([]);
       yield* add(4, "vip");
       yield* tick;
-      expect(actual.sent).toEqual([[1], [2], [4, 3]]);
+      expect(actual.sent).toEqual([[4, 3]]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
@@ -3019,6 +3035,152 @@ it.effect.prop(
 
 const minute = 60_000;
 
+const Arrivals = Schema.Array(
+  Schema.Struct({
+    gapSteps: Schema.Int.check(Schema.isBetween({ maximum: 20, minimum: 0 })),
+    urgent: Schema.Boolean,
+  })
+).check(Schema.isMinLength(8), Schema.isMaxLength(24));
+
+it.effect.prop(
+  "on an idle thread, urgent mail always goes within a minute of its turn coming up, while ordinary turns alone keep the hourly cap",
+  [
+    Arbitrary.schema(Arrivals),
+    Arbitrary.schema(
+      Schema.Int.check(Schema.isBetween({ maximum: 4, minimum: 1 }))
+    ),
+    Arbitrary.schema(Schema.Literals(["global", "thread"])),
+  ],
+  ([arrivals, cap, setting]) =>
+    Effect.gen(function* capSplit() {
+      const { actual, add, loop, sentAt, state } = yield* modelRig();
+
+      state.ready = true;
+      state.wake = "on";
+      state.quietSince = -86_400_000;
+      state.urgentSenders = ["vip"];
+      state.wakesPerHour = setting === "global" ? cap : 40;
+
+      if (setting === "thread") {
+        state.threadCap = cap;
+      }
+
+      yield* Effect.forkScoped(loop);
+      yield* tick;
+
+      const arrivedAt: number[] = [];
+      let step = 0;
+
+      const settleAndWait = (steps: number) =>
+        Effect.gen(function* wait() {
+          for (let left = steps; left > 0; left -= 1) {
+            step += 1;
+            state.settle = `step-${step}`;
+            yield* tick;
+          }
+        });
+
+      for (const [id, arrival] of arrivals.entries()) {
+        arrivedAt.push(yield* Clock.currentTimeMillis);
+        yield* add(id, arrival.urgent ? "vip" : "sender");
+        yield* settleAndWait(arrival.gapSteps + 1);
+      }
+
+      yield* settleAndWait(8);
+
+      const isUrgent = (id: number) => arrivals[id]?.urgent === true;
+
+      const turns = actual.sent.map((ids, index) => ({
+        at: sentAt[index] ?? 0,
+        ids,
+        urgent: ids.some(isUrgent),
+      }));
+
+      const ordinary = turns.filter((turn) => !turn.urgent);
+      const priority = turns.filter((turn) => turn.urgent);
+
+      for (const { at } of ordinary) {
+        expect(
+          ordinary.filter((turn) => turn.at <= at && turn.at > at - 60 * minute)
+            .length
+        ).toBeLessThanOrEqual(cap);
+      }
+
+      for (const [index, { at }] of priority.entries()) {
+        expect(
+          at - (priority[index - 1]?.at ?? -minute)
+        ).toBeGreaterThanOrEqual(minute);
+      }
+
+      for (const [id, at] of arrivedAt.entries()) {
+        const sent = turns.find(({ ids }) => ids.includes(id))?.at;
+
+        if (isUrgent(id)) {
+          expect((sent ?? Number.POSITIVE_INFINITY) - at).toBeLessThanOrEqual(
+            minute + 15_000
+          );
+        } else if (sent === undefined || sent - at > 15_000) {
+          expect(
+            ordinary.filter((turn) => turn.at > at - 60 * minute).length
+          ).toBeGreaterThanOrEqual(cap);
+        }
+      }
+
+      const capNotices = actual.notices.filter((notice) =>
+        notice.includes("wake cap")
+      );
+
+      const ordinaryWaited = arrivals.some((arrival, id) => {
+        const sent = turns.find(({ ids }) => ids.includes(id))?.at;
+
+        return (
+          !arrival.urgent && (sent === undefined || sent > (arrivedAt[id] ?? 0))
+        );
+      });
+
+      expect(capNotices.length > 0 && !ordinaryWaited).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 30 } }
+);
+
+it.effect(
+  "a full cap is reported only while it holds mail: not for urgent mail that goes, nor for mail already saved in T3",
+  () =>
+    Effect.gen(function* capNotice() {
+      const rig = yield* modelRig();
+      const { actual, add, loop, state } = rig;
+
+      const capNotices = () =>
+        actual.notices.filter((notice) => notice.includes("wake cap"));
+
+      state.ready = true;
+      state.saves = true;
+      state.wake = "on";
+      state.urgentSenders = ["vip"];
+      state.status = "running";
+      yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* add(1);
+      yield* TestClock.adjust("31 minutes");
+      expect(actual.saved.map(({ ids }) => ids)).toEqual([[1]]);
+      state.status = "idle";
+      yield* spendWakes(rig, 3);
+      yield* TestClock.adjust("2 minutes");
+      expect(actual.sent).toEqual([]);
+      expect(capNotices()).toEqual([]);
+      state.ignoresSaved = true;
+      yield* add(2, "vip");
+      yield* tick;
+      expect(actual.sent).toEqual([[2]]);
+      expect(capNotices()).toEqual([]);
+      state.settle = "after";
+      yield* add(3);
+      yield* tick;
+      expect(actual.sent).toEqual([[2]]);
+      expect(capNotices()).toHaveLength(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
 type LoopRig = Effect.Success<ReturnType<typeof modelRig>>;
 
 const busyRig = Effect.fn("Test.busyRig")(function* busyRig() {
@@ -3283,6 +3445,31 @@ it.effect.each(["ordinary", "urgent"])(
       expect(rig.actual.attempts).toBe(1);
       expect(rig.actual.notices).toHaveLength(1);
       expect(rig.actual.routed[0]?.desk).toBe("example/fleet-desk");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "a stranded notice counts the urgent mail held for the thread, names who sent the oldest of it, and says how to free it",
+  () =>
+    Effect.gen(function* actionable() {
+      const rig = yield* busyRig();
+      const reason = "waiting on provider background work";
+
+      rig.state.check = (_thread, _quietMs, gate) =>
+        (gate?.hold(reason) ?? Effect.void).pipe(Effect.as(null));
+      rig.state.urgentSenders = ["vip", "late-vip"];
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* rig.add(1);
+      yield* TestClock.adjust("1 minute");
+      yield* rig.add(2, "vip");
+      yield* TestClock.adjust("10 minutes");
+      yield* rig.add(3, "late-vip");
+      yield* TestClock.adjust("35 minutes");
+      expect(savedIds(rig)).toEqual([[2, 1], [3]]);
+      expect(rig.loud()).toEqual([
+        `T3 relay saved mail stranded: 3 held, oldest 45 min; no turn has read it in T3, ${reason}, so send it a message in T3 to start its turn; 2 urgent, the oldest from vip`,
+      ]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
@@ -4248,6 +4435,41 @@ const stoppedRig = Effect.fn("Test.stoppedRig")(function* stoppedRig() {
 
   return { ...rig, adapter, base, posts };
 });
+
+it.effect(
+  "a stranded notice for ordinary mail still says that urgent mail is waiting too",
+  () =>
+    Effect.gen(function* otherKindUrgent() {
+      const rig = yield* stoppedRig();
+      yield* rig.add(1);
+      yield* TestClock.adjust("40 minutes");
+      yield* rig.add(2, "vip");
+      yield* TestClock.adjust("6 minutes");
+      expect(rig.loud()).toEqual([
+        expect.stringMatching(
+          /ordinary mail stranded: 1 held.*; 1 urgent, the oldest from vip$/u
+        ),
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
+  ["sender", "none urgent"],
+  ["vip", "1 urgent, the oldest from vip"],
+] as const)(
+  "a stranded notice for mail from %s behind a Stop asks for a person and says %s",
+  ([sender, urgency]) =>
+    Effect.gen(function* personOnly() {
+      const rig = yield* stoppedRig();
+      yield* rig.add(1, sender);
+      yield* TestClock.adjust("46 minutes");
+      expect(rig.loud()).toEqual([
+        expect.stringContaining(
+          `thread stopped in T3, which only a person can clear; ${urgency}`
+        ),
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
 
 it.effect(
   "after a Stop, a listed person's mail goes through alone and everything else waits for the run it starts",

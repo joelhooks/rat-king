@@ -6,7 +6,15 @@ import { didFor, secretName } from "@rat-king/ratking-client/name";
 import { Inbox, NotDelivered } from "@rat-king/ratking-client/ratking";
 import type { T3ProbeReader } from "@rat-king/ratking-client/ratking";
 import { readProbeProjection } from "@rat-king/ratking-client/t3-projection";
-import { Clock, Deferred, Effect, FileSystem, Path, Schema } from "effect";
+import {
+  Clock,
+  Deferred,
+  Effect,
+  FileSystem,
+  Path,
+  Result,
+  Schema,
+} from "effect";
 import { expect } from "vitest";
 
 import { harness } from "../../../packages/pi-ratking/test/harness.ts";
@@ -160,6 +168,24 @@ const fixtureReader: T3ProbeReader = {
   }),
   specimen: Effect.succeed({ from: seat.name, verified: true }),
 };
+
+it.effect.each([
+  [{ wakesPerHour: 9 }, true],
+  [{ wakesPerHour: 3 }, false],
+  [{ threads: { [seat.name]: { wakesPerHour: 9 } }, wakesPerHour: 3 }, true],
+  [{ threads: { [seat.name]: { wakesPerHour: 3 } }, wakesPerHour: 9 }, false],
+] as const)(
+  "three recent wakes under %o admit the probe: %s",
+  ([config, admitted]) =>
+    Effect.gen(function* cappedProbe() {
+      const result = yield* probeAdmission(seat.name, Effect.succeed(config), {
+        state: () =>
+          Effect.succeed({ deadline: 0, recent: 3, uncertain: false }),
+      })({ from: "peer", verified: true }, 0).pipe(Effect.result);
+
+      expect(Result.isSuccess(result)).toBe(admitted);
+    })
+);
 
 it.effect.prop(
   "reports the first failed stage and skips later, unreachable work",
