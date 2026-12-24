@@ -422,6 +422,11 @@ const notDeliveredLine = (error: NotDelivered | QuietAsk) =>
   Match.value(error.code).pipe(
     Match.whenOr("ReaderCannotRender", "AskAimedAtCc", () => error.reason),
     Match.when("Partial", () => `PARTIAL DELIVERY: ${error.reason}`),
+    Match.when(
+      "Uncertain",
+      () =>
+        `DELIVERY UNCONFIRMED: ${error.reason}. Check whether it landed before resending.`
+    ),
     Match.orElse(
       () =>
         `NOT DELIVERED: ${error.code}. ${error.reason}. No fallback; nothing reached the recipient.`
