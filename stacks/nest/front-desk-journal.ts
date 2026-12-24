@@ -20,21 +20,50 @@ const Hex = Schema.String.check(
   Schema.isMaxLength(64)
 );
 
+export const frontDeskFallbacks = {
+  lookup: "recipient lookup failed",
+  noEncryptionKey: "recipient lacks an encryption key",
+  notAllowed: "recipient not on the allowlist",
+  notPassed: "no allowed recipient passed",
+  refused: "send refused",
+  unknownRecipient: "recipient unknown",
+  unusable: "recipient could not be prepared",
+} as const;
+
+const Fallback = Schema.Literals(Object.values(frontDeskFallbacks));
+
+export type FrontDeskFallback = typeof Fallback.Type;
+
+const route = {
+  fallback: Schema.optionalKey(Fallback),
+  to: Schema.optionalKey(Schema.String),
+};
+
 const Pending = Schema.Struct({
+  ...route,
   copy: Defs.EncryptedEnvelope,
   hash: Hex,
   primary: Defs.EncryptedEnvelope,
   step: Schema.Literals(["prepared", "primary-accepted"]),
 });
 
+export type FrontDeskPending = typeof Pending.Type;
+
+const Refused = Schema.Struct({
+  fallback: Fallback,
+  hash: Hex,
+  step: Schema.Literal("primary-refused"),
+});
+
 const Done = Schema.Struct({
+  ...route,
   completedAt: Schema.optionalKey(Schema.Int),
   hash: Hex,
   messageId: Defs.MessageRef.schema.fields.messageId,
   step: Schema.Literal("done"),
 });
 
-const Journal = Schema.fromJsonString(Schema.Union([Pending, Done]));
+const Journal = Schema.fromJsonString(Schema.Union([Pending, Refused, Done]));
 
 const maxBytes = 262_144;
 
