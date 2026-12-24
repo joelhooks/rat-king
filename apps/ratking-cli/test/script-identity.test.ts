@@ -151,7 +151,7 @@ it.effect.prop(
       const text = me.stderr.join("\n");
 
       expect(text).toContain(
-        "If it still fails after 3:30 AM PT, treat it as an outage."
+        "If it still fails after 4:30 AM PT, treat it as an outage."
       );
       expect(text).not.toContain("It may have landed");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),

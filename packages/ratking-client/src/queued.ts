@@ -28,7 +28,7 @@ const pacific = new Intl.DateTimeFormat("en-US", {
 
 export const backupNotice = (code: string, reason: string, now: number) => {
   const elapsed = now % 86_400_000;
-  const end = 690 * 60_000;
+  const end = 750 * 60_000;
 
   if (elapsed < 630 * 60_000 || elapsed >= end) {
     return [];
@@ -45,7 +45,9 @@ export const backupNotice = (code: string, reason: string, now: number) => {
   const cutoff = `${pacific.format(now - elapsed + end)} PT`;
 
   if (code === "NotAttempted") {
-    return [`${pause} Nothing was sent; try again after ${cutoff}.`];
+    return [
+      `${pause} Nothing was sent. The pause usually lasts under 5 minutes. Try again shortly.`,
+    ];
   }
 
   if (code === "Uncertain") {

@@ -13,11 +13,11 @@ it.prop(
   [Schema.Int.check(Schema.isBetween({ maximum: 28, minimum: 1 }))],
   ([day]) => {
     for (const [month, cutoff] of [
-      [0, "3:30 AM PT"],
-      [6, "4:30 AM PT"],
+      [0, "4:30 AM PT"],
+      [6, "5:30 AM PT"],
     ] as const) {
       const start = Date.UTC(2026, month, day, 10, 30);
-      const end = start + 3_600_000;
+      const end = Date.UTC(2026, month, day, 12, 30);
 
       for (const now of [start, end - 1]) {
         expect(
@@ -26,7 +26,7 @@ it.prop(
           `${pause} If it still fails after ${cutoff}, treat it as an outage.`,
         ]);
         expect(backupNotice("NotAttempted", failure, now)).toEqual([
-          `${pause} Nothing was sent; try again after ${cutoff}.`,
+          `${pause} Nothing was sent. The pause usually lasts under 5 minutes. Try again shortly.`,
         ]);
         expect(backupNotice("Uncertain", failure, now)).toEqual([
           `${pause} It may have landed; check before resending.`,
