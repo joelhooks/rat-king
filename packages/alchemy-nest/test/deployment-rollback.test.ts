@@ -79,7 +79,9 @@ const configuration = JSON.stringify({
 interface Node {
   pointer: Kind | undefined;
   publishes: number;
+  refusesPublish: boolean;
   serving: Kind | undefined;
+  stalled: boolean;
 }
 
 class Celld extends Context.Service<Celld, Node>()("Test/RollbackCelld") {}
@@ -120,12 +122,18 @@ const runtime = Layer.effectContext(
     const node: Node = {
       pointer: undefined,
       publishes: 0,
+      refusesPublish: false,
       serving: undefined,
+      stalled: false,
     };
 
     const exec: typeof fake.shell.exec = (argv) =>
       Effect.gen(function* command() {
         if (isWorkerInstall(argv)) {
+          if (node.refusesPublish) {
+            return { code: 1, stdout: "" };
+          }
+
           const directory = /deploy '(?<path>[^']+)'/u.exec(argv.join(" "))
             ?.groups?.path;
 
@@ -158,7 +166,7 @@ const runtime = Layer.effectContext(
       Context.add(
         HttpClient.HttpClient,
         HttpClient.make((request) =>
-          answer(node.serving, request).pipe(
+          answer(node.stalled ? "no answer" : node.serving, request).pipe(
             Effect.map((response) =>
               HttpClientResponse.fromWeb(request, response)
             )
@@ -245,7 +253,9 @@ const reset = Effect.fn("resetCelld")(function* resetCelld(
   const node = yield* Celld;
   node.pointer = undefined;
   node.publishes = 0;
+  node.refusesPublish = false;
   node.serving = undefined;
+  node.stalled = false;
 
   return node;
 });
@@ -310,7 +320,7 @@ test.provider(
 );
 
 test.provider(
-  "applying the same version again publishes it if its Worker has gone bad and leaves a healthy one alone, with or without its record",
+  "applying the same version again publishes it if its Worker has gone bad and leaves a healthy recorded one alone",
   (scratch) =>
     Effect.gen(function* sameVersion() {
       const state = yield* yield* State;
@@ -337,9 +347,46 @@ test.provider(
           expect(again, label).toBe("");
           expect(node.serving, label).toBe("good");
           expect(node.publishes - publishes, label).toBe(
-            gone === undefined ? 0 : 1
+            gone === undefined && recorded ? 0 : 1
           );
         }
+      }
+    })
+);
+
+test.provider(
+  "going back moves the pointer back even when no earlier deploy was recorded and the good Worker is still the one answering",
+  (scratch) =>
+    Effect.gen(function* unrecorded() {
+      const state = yield* yield* State;
+
+      for (const start of ["new instance", "lost record"] as const) {
+        const node = yield* reset(scratch);
+
+        if (start === "lost record") {
+          expect(yield* apply(scratch, "good", true), start).toBe("");
+          yield* state.deleteStack({
+            stack: scratch.name,
+            stage: scratch.stage,
+          });
+          node.refusesPublish = true;
+        }
+
+        node.stalled = true;
+        expect(yield* apply(scratch, "good", true), start).not.toBe("");
+        node.stalled = false;
+        node.refusesPublish = false;
+
+        expect(yield* apply(scratch, "never loads", true), start).toContain(
+          "timed out"
+        );
+        expect([node.serving, node.pointer], start).toEqual([
+          "good",
+          "never loads",
+        ]);
+
+        expect(yield* apply(scratch, "good", true), start).toBe("");
+        expect([node.serving, node.pointer], start).toEqual(["good", "good"]);
       }
     })
 );

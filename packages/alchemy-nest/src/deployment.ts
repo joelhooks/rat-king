@@ -508,20 +508,10 @@ export const DeploymentProvider = () =>
         }),
         reconcile: Effect.fn("Celld.Deployment.reconcile")(function* reconcile({
           news,
-          olds,
           output,
         }) {
           yield* validate(news);
           const directory = yield* shell.stat(news.directory);
-
-          if (
-            olds === undefined &&
-            output?.sha256 === fingerprint(news) &&
-            (yield* installed(news)) &&
-            (yield* serving(news))
-          ) {
-            return output;
-          }
 
           if (
             output === undefined &&
