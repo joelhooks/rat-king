@@ -2424,6 +2424,24 @@ it.effect.each([
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
+it.effect(
+  "a thread that once hit a usage limit still gets mail while it waits on a command",
+  () =>
+    Effect.gen(function* limitedLongAgo() {
+      const { actual, add, base, loop } = yield* heldRig("an awaited command");
+
+      inProjection(base, (db) => {
+        db.exec(`INSERT INTO orchestration_v2_projection_runs VALUES ('${thread}', 'limited', 0, 'failed', '1969-12-31T22:00:00.000Z', '{}');
+          INSERT INTO orchestration_v2_projection_turn_items VALUES ('${thread}', 'error', 'failed', '{"failure":{"class":"usage_limit"}}', 'limited');`);
+      });
+      yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* add(1);
+      yield* TestClock.adjust("315 seconds");
+      expect(actual.acked).toEqual([1]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
 const agentTurn = 9;
 
 const personActs = {
