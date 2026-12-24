@@ -83,6 +83,7 @@ const mail = (
     readonly replyTo?: string;
     readonly thread?: string;
     readonly probe?: boolean;
+    readonly ask?: boolean;
     readonly cc?: boolean;
     readonly quiet?: boolean;
     readonly bulk?: string;
@@ -101,7 +102,7 @@ const mail = (
       did: `did:example:${from}`,
       from,
       id: `mail-${id}`,
-      kind: "message",
+      kind: refs.ask === true ? "ask" : "message",
       label: Option.fromNullishOr(refs.label),
       replyTo: Option.fromNullishOr(refs.replyTo),
       summary: Option.none(),
@@ -182,6 +183,7 @@ const launchNever = () => Effect.never;
 
 interface State {
   ignoresSaved?: boolean;
+  printed?: Set<string>;
   loseSave?: "after T3 stored it" | "before T3 stored it";
   saveBlocked?: boolean;
   save?: ReturnType<typeof t3>["save"];
@@ -344,6 +346,7 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
               }
             : null;
         }),
+      printedBy: () => Effect.sync(() => state.printed ?? new Set<string>()),
       projection: () =>
         Effect.sync(() => {
           const projected =
@@ -1255,7 +1258,7 @@ const sendFixture = (seed: (db: DatabaseSync) => void = () => {}) =>
       db.exec(`
           CREATE TABLE orchestration_v2_projection_threads (thread_id, archived_at, deleted_at, created_at, updated_at, payload_json);
           CREATE TABLE orchestration_v2_projection_runs (thread_id, run_id, ordinal, status, completed_at, payload_json);
-          CREATE TABLE orchestration_v2_projection_runtime_requests (thread_id, status, kind);
+          CREATE TABLE orchestration_v2_projection_runtime_requests (thread_id, status, kind, resolved_at);
           CREATE TABLE orchestration_v2_projection_subagents (thread_id, run_id, status, completion_delivery_state, origin);
           CREATE TABLE orchestration_v2_projection_provider_threads (thread_id, payload_json);
           CREATE TABLE orchestration_v2_projection_turn_items (thread_id, type, status, payload_json, run_id);
@@ -1453,13 +1456,13 @@ it.effect.each([
           cause === "waiting on a question"
         ) {
           db.prepare(
-            "INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, 'pending', 'command')"
+            "INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, 'pending', 'command', NULL)"
           ).run(thread);
         }
 
         if (cause === "waiting on a question") {
           db.prepare(
-            "INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, 'pending', 'user_input')"
+            "INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, 'pending', 'user_input', NULL)"
           ).run(thread);
         }
       });
@@ -1852,7 +1855,7 @@ const heldFixture = (work: typeof Held.Type) =>
 
     if (work.endsWith("an approval")) {
       db.prepare(
-        "INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, 'pending', 'command')"
+        "INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, 'pending', 'command', NULL)"
       ).run(thread);
     }
 
@@ -2421,6 +2424,138 @@ it.effect.each([
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
+const agentTurn = 9;
+
+const personActs = {
+  "a person approving something": [
+    15,
+    (db: DatabaseSync, at: string) => {
+      db.prepare(
+        "INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, 'resolved', 'command', ?)"
+      ).run(thread, at);
+    },
+  ],
+  "a person steering into an agent's turn": [
+    15,
+    (db: DatabaseSync) => {
+      db.prepare(
+        "INSERT INTO orchestration_v2_projection_messages VALUES (?, 'steer', ?, 'user', ?)"
+      ).run(
+        thread,
+        `turn-${agentTurn}`,
+        JSON.stringify({ createdBy: "user", text: "also this" })
+      );
+    },
+  ],
+  "a person using another thread": [
+    5,
+    (db: DatabaseSync, at: string) => {
+      db.prepare(
+        "INSERT INTO orchestration_v2_projection_runs VALUES ('elsewhere', 'other-run', 1, 'completed', ?, '{}')"
+      ).run(at);
+      db.prepare(
+        "INSERT INTO orchestration_v2_projection_messages VALUES ('elsewhere', 'other', 'other-run', 'user', '{}')"
+      ).run();
+    },
+  ],
+  "a prompt that doesn't say who wrote it": [
+    15,
+    (db: DatabaseSync) => {
+      db.prepare(
+        "INSERT INTO orchestration_v2_projection_messages VALUES (?, 'unsigned', ?, 'user', '{}')"
+      ).run(thread, `turn-${agentTurn}`);
+    },
+  ],
+  "an approval T3 cancelled itself": [
+    5,
+    (db: DatabaseSync, at: string) => {
+      db.prepare(
+        "INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, 'cancelled', 'command', ?)"
+      ).run(thread, at);
+    },
+  ],
+  "an approval given long ago": [
+    5,
+    (db: DatabaseSync) => {
+      db.prepare(
+        "INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, 'resolved', 'command', '1970-01-01T00:46:00.000Z')"
+      ).run(thread);
+    },
+  ],
+} as const;
+
+it.effect.each(
+  Object.entries(personActs).map(
+    ([name, [minutes, act]]) => [name, minutes, act] as const
+  )
+)(
+  "after an agent's turn and %s, ordinary mail behind an awaited command goes %s minutes in",
+  ([, minutes, act]) =>
+    Effect.gen(function* personNearby() {
+      const rig = yield* heldRig("an awaited command");
+      yield* TestClock.adjust("1 hour");
+      const at = yield* Clock.currentTimeMillis;
+      finishTurn(rig, { at, from: "agent", ordinal: agentTurn });
+      inProjection(rig.base, (db) => {
+        act(db, DateTime.formatIso(DateTime.makeUnsafe(at)));
+      });
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* rig.add(1);
+      yield* TestClock.adjust(`${minutes * 60 - 45} seconds`);
+      expect(rig.actual.attempts).toBe(0);
+      yield* TestClock.adjust("1 minute");
+      expect(rig.actual.attempts).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "an ask to someone else, copied here behind an awaited command, never skips the quiet window, held or saved",
+  () =>
+    Effect.gen(function* copiedAsk() {
+      const rig = yield* heldRig("an awaited command");
+      const { actual, add } = rig;
+      rig.state.saves = true;
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* add(1, "peer", "verified", { ask: true, cc: true });
+      finishTurn(rig, { at: 25 * 60_000, from: "agent", ordinal: 2 });
+      yield* TestClock.adjust("39 minutes");
+      expect(actual.saved.map(({ ids }) => ids)).toEqual([[1]]);
+      expect(actual.attempts).toBe(0);
+      yield* TestClock.adjust("1 minute");
+      expect(actual.attempts).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "ordinary mail saved during a turn that then waits on a command starts one turn as soon as that one ends",
+  () =>
+    Effect.gen(function* savedOrdinary() {
+      const rig = yield* heldRig("an awaited command");
+      const { actual, add, base } = rig;
+      rig.state.saves = true;
+      inProjection(base, (db) => {
+        db.exec(
+          "UPDATE orchestration_v2_projection_runs SET status = 'running', completed_at = NULL"
+        );
+      });
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* add(1);
+      yield* TestClock.adjust("35 minutes");
+      expect(actual.saved.map(({ ids }) => ids)).toEqual([[1]]);
+      expect(actual.attempts).toBe(0);
+      inProjection(base, (db) => {
+        db.exec(
+          "UPDATE orchestration_v2_projection_runs SET status = 'completed', completed_at = '1970-01-01T00:35:00.000Z'"
+        );
+      });
+      yield* tick;
+      expect(actual.attempts).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
 it.effect(
   "behind an awaited monitor the quiet window still applies when only agents used the thread, so the mail is saved instead",
   () =>
@@ -2836,7 +2971,7 @@ it.effect.each(["question", "stored"])(
 
         try {
           db.prepare(
-            "INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, 'pending', 'user_input')"
+            "INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, 'pending', 'user_input', NULL)"
           ).run(thread);
         } finally {
           db.close();
@@ -3214,6 +3349,40 @@ const busyRig = Effect.fn("Test.busyRig")(function* busyRig() {
   return { ...rig, joelSpeaks, loud, turnEnds };
 });
 
+it.effect(
+  "a thread that gets more than 20 urgent turns in an hour warns its alarm desk quietly, at most once an hour, and holds nothing",
+  () =>
+    Effect.gen(function* runaway() {
+      const rig = yield* busyRig();
+      const warnedAt: number[] = [];
+      rig.state.urgentSenders = ["vip", "late-vip"];
+      yield* spendWakes(rig, 2);
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+
+      for (let turn = 1; turn <= 110; turn += 1) {
+        const before = rig.actual.notices.length;
+        rig.joelSpeaks();
+        yield* rig.turnEnds;
+        yield* rig.add(1000 + turn);
+        yield* rig.add(turn, turn % 3 === 0 ? "late-vip" : "vip");
+        yield* TestClock.adjust("75 seconds");
+
+        if (rig.actual.notices.length > before) {
+          warnedAt.push(turn);
+        }
+      }
+
+      expect(rig.actual.attempts).toBe(110);
+      expect(warnedAt).toEqual([21, 69]);
+      expect(rig.actual.notices[0]).toBe(
+        "T3 relay started 21 urgent turns in the last hour, mostly from vip (14) and late-vip (7); nothing is held back"
+      );
+      expect(rig.actual.quietly).toEqual(rig.actual.notices);
+      expect(rig.actual.routed[0]?.desk).toBe(record.desk);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
 const savedIds = ({ actual }: Pick<LoopRig, "actual">) =>
   actual.saved.map(({ ids }) => ids);
 
@@ -3468,8 +3637,96 @@ it.effect(
       yield* TestClock.adjust("35 minutes");
       expect(savedIds(rig)).toEqual([[2, 1], [3]]);
       expect(rig.loud()).toEqual([
-        `T3 relay saved mail stranded: 3 held, oldest 45 min; no turn has read it in T3, ${reason}, so send it a message in T3 to start its turn; 2 urgent, the oldest from vip`,
+        `T3 relay saved mail stranded: 3 held, oldest 45 min; not delivered in T3, though the thread may have read it with ratking inbox; ${reason}, so send it a message in T3 to start its turn; 2 urgent, the oldest from vip`,
       ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "saved mail the thread printed for itself during a long turn is never called stranded, and doesn't hide mail it didn't print",
+  () =>
+    Effect.gen(function* printedMidTurn() {
+      const rig = yield* busyRig();
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1, "vip");
+      yield* TestClock.adjust("35 minutes");
+      yield* rig.add(2);
+      yield* TestClock.adjust("35 minutes");
+      yield* rig.add(3);
+      rig.state.printed = new Set(["mail-1", "mail-2"]);
+      yield* TestClock.adjust("115 minutes");
+      expect(rig.actual.saved.flatMap(({ ids }) => ids)).toEqual([1, 2, 3]);
+      expect(rig.actual.notices).toEqual([]);
+      rig.state.printed = new Set();
+      yield* TestClock.adjust("10 minutes");
+      expect(rig.loud()).toEqual([
+        expect.stringMatching(
+          /saved mail stranded: 1 held, oldest 2 h; .*; none urgent$/u
+        ),
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+const printout = (
+  entry: { readonly body: string } | { readonly summary: string }
+) => JSON.stringify({ messages: [{ id: "mail-1", ...entry }], ok: true });
+
+const inboxRun = {
+  input: "ratking inbox --all --json",
+  output: printout({ body: "please rule" }),
+  startedAt: "1970-01-01T01:00:00.000Z",
+  status: "completed",
+  thread,
+};
+
+it.effect.each([
+  ["prints the whole message", {}, true],
+  [
+    "reads the one message",
+    {
+      input: "ratking read mail-1 --json",
+      output: JSON.stringify({
+        message: { body: "please rule", id: "mail-1" },
+      }),
+    },
+    true,
+  ],
+  [
+    "prints it after a warning",
+    { output: `one warning\n${inboxRun.output}\n` },
+    true,
+  ],
+  [
+    "prints only the summary",
+    { output: printout({ summary: "Your ruling?" }) },
+    false,
+  ],
+  ["mentions only the id", { output: "mail-1 please rule" }, false],
+  ["fails", { status: "failed" }, false],
+  ["is not ratking", { input: "cat old-inbox.json" }, false],
+  ["ran in another thread", { thread: "another-thread" }, false],
+  [
+    "ran before the mail arrived",
+    { startedAt: "1970-01-01T00:29:00.000Z" },
+    false,
+  ],
+] as const)(
+  "a command that %s counts as the thread printing its mail: %o, %s",
+  ([, change, counts]) =>
+    Effect.gen(function* printed() {
+      const run = { ...inboxRun, ...change };
+
+      const base = yield* sendFixture((db) => {
+        db.prepare(
+          "INSERT INTO orchestration_v2_projection_turn_items VALUES (?, 'command_execution', ?, ?, 'settled')"
+        ).run(run.thread, run.status, JSON.stringify(run));
+      });
+
+      const shown = yield* t3("fake-t3", base).printedBy(thread, 30 * 60_000);
+
+      expect([...shown]).toEqual(counts ? ["mail-1"] : []);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
@@ -3490,7 +3747,7 @@ it.effect(
       yield* TestClock.adjust("75 seconds");
       expect(rig.loud()).toEqual([
         expect.stringContaining(
-          "saved mail stranded: 2 held, oldest 2 h; no turn has read it in T3, the turn has been running"
+          "saved mail stranded: 2 held, oldest 2 h; not delivered in T3, though the thread may have read it with ratking inbox; the turn has been running"
         ),
       ]);
       yield* TestClock.adjust("10 hours");
@@ -3806,7 +4063,7 @@ it.effect.each([
   ],
   [
     "with a question open is refused",
-    `INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('${thread}', 'pending', 'user_input')`,
+    `INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('${thread}', 'pending', 'user_input', NULL)`,
     false,
   ],
   [

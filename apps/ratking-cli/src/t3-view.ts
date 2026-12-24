@@ -39,6 +39,9 @@ export const replyAll = (received: Received, own: string) =>
     ),
   ].filter((name): name is string => name !== undefined && name !== own);
 
+export const copied = (received: Received) =>
+  received.cc === true || (!("record" in received) && received.copy === true);
+
 export const mailRow = (
   received: Received,
   seq: number,
@@ -53,10 +56,7 @@ export const mailRow = (
     quiet: !record && received.quiet === true,
     reason: reasonText(verdict),
     replyAll: replyAll(received, own),
-    role:
-      received.cc === true || (!record && received.copy === true)
-        ? "copy"
-        : "to",
+    role: copied(received) ? "copy" : "to",
     sender: received.from,
     seq,
     summary: safeSummary(received),

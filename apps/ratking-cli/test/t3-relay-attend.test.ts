@@ -177,6 +177,7 @@ const rig = Effect.fn("Test.attendRig")(function* makeRig(
               : null
           )
         ),
+      printedBy: () => Effect.succeed(new Set<string>()),
       projection: () =>
         Effect.succeed({
           archived_at: null,
