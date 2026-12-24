@@ -122,6 +122,7 @@ interface Gate {
   readonly prioritySender: boolean;
   readonly urgent?: boolean;
   readonly pastMaxHold?: boolean;
+  readonly pastUrgentPatience?: boolean;
   readonly hold: (reason: string, bound?: HoldBound) => Effect.Effect<void>;
 }
 
@@ -132,7 +133,7 @@ type BackgroundTask = NonNullable<
 interface BackgroundWait {
   readonly delegated?: boolean;
   readonly label: string;
-  readonly releases: "limit" | "never" | "reply";
+  readonly releases: "limit" | "never" | "patience" | "reply";
 }
 
 const pullRequestWatch = ({ kind, taskId }: BackgroundTask) =>
@@ -149,7 +150,7 @@ const awaitedWait = (
   awaited: readonly BackgroundTask[]
 ): BackgroundWait | undefined => {
   if (awaited.some(({ kind }) => kind === "command")) {
-    return { label: "waiting on an awaited command", releases: "never" };
+    return { label: "waiting on an awaited command", releases: "patience" };
   }
 
   const watches = awaited.filter(pullRequestWatch).length;
@@ -208,7 +209,8 @@ const releasedBy = (wait: BackgroundWait | undefined, gate: Gate | undefined) =>
   wait !== undefined &&
   wait.releases !== "never" &&
   (gate?.pastMaxHold === true ||
-    (wait.releases === "reply" && gate?.urgent === true));
+    (wait.releases === "reply" && gate?.urgent === true) ||
+    (wait.releases === "patience" && gate?.pastUrgentPatience === true));
 
 export const stoppedInT3 = "thread stopped in T3";
 
