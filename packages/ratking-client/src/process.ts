@@ -26,6 +26,7 @@ export const runCommand = Effect.fn("RatKing.runCommand")(function* runCommand(
   options?: {
     readonly timeoutMs?: number;
     readonly captureStderrTail?: boolean;
+    readonly forceKillAfterMs?: number;
   }
 ) {
   const [command, ...args] = argv;
@@ -38,6 +39,7 @@ export const runCommand = Effect.fn("RatKing.runCommand")(function* runCommand(
     const handle = yield* spawner
       .spawn(
         ChildProcess.make(command, args, {
+          forceKillAfter: options?.forceKillAfterMs,
           stderr: options?.captureStderrTail === true ? "pipe" : "ignore",
           stdin: input === undefined ? "ignore" : Stream.succeed(input),
         })
