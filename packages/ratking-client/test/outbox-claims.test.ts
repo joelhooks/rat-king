@@ -256,7 +256,7 @@ it.effect.prop(
   ([attempts]) =>
     Effect.gen(function* leaseExpiry() {
       const paths = yield* pathsIn;
-      const [id] = yield* parked(paths, 1);
+      const ids = yield* parked(paths, 2);
 
       const flush = Outbox.flush(paths, SENDER, claimant, () =>
         refused("LeaseMismatch")
@@ -265,17 +265,52 @@ it.effect.prop(
       yield* TestClock.adjust("59 minutes");
 
       for (let n = 0; n < attempts; n += 1) {
-        expect((yield* flush).remaining).toBe(1);
+        expect((yield* flush).remaining).toBe(ids.length);
       }
 
       yield* TestClock.adjust("1 minute");
       const expired = yield* flush;
-      expect(expired.failed).toMatchObject([
-        { code: "Uncertain", messageId: id },
-      ]);
-      expect(expired.failed[0]?.reason).toMatch(/lease/iu);
+      expect(expired.failed).toMatchObject(
+        ids.map((messageId) => ({ code: "Uncertain", messageId }))
+      );
+
+      for (const failure of expired.failed) {
+        expect(failure.reason).toMatch(/lease/iu);
+      }
+
       expect((yield* flush).failed).toEqual([]);
-      expect((yield* Outbox.summarize(paths)).failed).toBe(1);
+      expect((yield* Outbox.summarize(paths)).failed).toBe(ids.length);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 6 } }
+);
+
+it.effect.prop(
+  "a later outage replaces a lease mismatch in the expiry notice",
+  [Schema.Int.check(Schema.isBetween({ maximum: 5, minimum: 1 }))],
+  ([attempts]) =>
+    Effect.gen(function* outageExpiry() {
+      const paths = yield* pathsIn;
+      yield* parked(paths, 1);
+      yield* Outbox.flush(paths, SENDER, claimant, () =>
+        refused("LeaseMismatch")
+      );
+
+      const outage = Outbox.flush(paths, SENDER, claimant, () =>
+        Effect.succeed(
+          SendOutcomes.Uncertain({
+            error: new MailboxClientError({ reason: "connect refused" }),
+          })
+        )
+      );
+
+      for (let n = 0; n < attempts; n += 1) {
+        yield* outage;
+      }
+
+      yield* TestClock.adjust("61 minutes");
+      const [failure] = (yield* outage).failed;
+      expect(failure?.reason).toContain("connect refused");
+      expect(failure?.reason).not.toMatch(/lease/iu);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 6 } }
 );

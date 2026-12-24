@@ -540,10 +540,23 @@ export const emptyReport: FlushReport = {
 
 const minutes = (ms: number) => Math.round(ms / 60_000);
 
+const leaseReason =
+  "LeaseMismatch: the sender's reader lease did not match during replay";
+
+const expiryStall = (
+  prior: Option.Option<string>,
+  entry: OutboxEntryValue,
+  senderDid: string
+) =>
+  entry.senderDid === senderDid && entry.reason === leaseReason
+    ? Option.orElseSome(prior, () => leaseReason)
+    : prior;
+
 const terminalOf = (
   entry: OutboxEntryValue,
   senderDid: string,
   now: number,
+  blockedBy: Option.Option<string>,
   record: (code: FailedEntryValue["code"], reason: string) => FailedEntryValue
 ) => {
   if (entry.senderDid !== senderDid) {
@@ -559,7 +572,7 @@ const terminalOf = (
     ? Option.some(
         record(
           "Uncertain",
-          `Admission not confirmed within ${minutes(entry.deliverBy - entry.queuedAt)} minutes in the outbox: ${entry.reason}`
+          `Admission not confirmed within ${minutes(entry.deliverBy - entry.queuedAt)} minutes in the outbox: ${Option.getOrElse(blockedBy, () => entry.reason)}`
         )
       )
     : Option.none<FailedEntryValue>();
@@ -750,19 +763,17 @@ const stallReason = Effect.fn("Outbox.stallReason")(function* stallReason(
   entry: OutboxEntryValue,
   outcome: SendOutcome
 ) {
-  if (SendOutcomes.$is("Uncertain")(outcome)) {
-    return outcome.error.reason;
-  }
+  const reason = SendOutcomes.$is("Uncertain")(outcome)
+    ? outcome.error.reason
+    : leaseReason;
 
-  const reason =
-    "LeaseMismatch: the sender's reader lease did not match during replay";
-
-  if (entry.reason !== reason) {
+  if (
+    entry.reason !== reason &&
+    (entry.reason === leaseReason || reason === leaseReason)
+  ) {
     yield* park(current, entry, reason).pipe(
       Effect.catch(() =>
-        Effect.logWarning(
-          "Rat King could not save the outbox lease mismatch reason"
-        )
+        Effect.logWarning("Rat King could not save the outbox stall reason")
       )
     );
   }
@@ -785,6 +796,7 @@ export const flush = Effect.fn("Outbox.flush")(function* flush(
   const failed: FailedEntryValue[] = [];
   let remaining = 0;
   let stalled = Option.none<string>();
+  let blockedBy = Option.none<string>();
 
   const persistFailure = <E, R>(
     base: string,
@@ -874,9 +886,10 @@ export const flush = Effect.fn("Outbox.flush")(function* flush(
       continue;
     }
 
-    const terminal = terminalOf(entry, senderDid, now, record);
+    const terminal = terminalOf(entry, senderDid, now, blockedBy, record);
 
     if (Option.isSome(terminal)) {
+      blockedBy = expiryStall(blockedBy, entry, senderDid);
       yield* persistFailure(
         file,
         taken.value,
@@ -887,6 +900,7 @@ export const flush = Effect.fn("Outbox.flush")(function* flush(
     }
 
     const outcome = yield* submit(entry);
+    blockedBy = Option.none();
 
     if (SendOutcomes.$is("Accepted")(outcome)) {
       const row = Ledger.admission(
@@ -915,6 +929,7 @@ export const flush = Effect.fn("Outbox.flush")(function* flush(
 
       yield* release(taken.value, file);
       stalled = Option.some(reason);
+      blockedBy = stalled;
       remaining += 1;
     } else {
       yield* persistFailure(
