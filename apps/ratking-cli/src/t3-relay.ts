@@ -66,7 +66,7 @@ import {
   openJournalReadOnly,
   savedSettle,
 } from "./t3-journal.ts";
-import type { journal, UnreadMail } from "./t3-journal.ts";
+import type { HourlyNotice, journal, UnreadMail } from "./t3-journal.ts";
 import {
   checkProbe,
   ProbeSeat,
@@ -429,13 +429,58 @@ const alarmOnce = (
     return true;
   });
 
+const rememberNotices = (journaled: SeatOptions["receipts"], name: string) => {
+  const unsaved = new Set<string>();
+
+  const saveNotices = Effect.gen(function* saveNotices() {
+    for (const key of unsaved) {
+      yield* journaled.noted(name, key);
+      unsaved.delete(key);
+    }
+  });
+
+  const receipts = {
+    ...journaled,
+    lastNotice: (seat: string, kind: HourlyNotice, now: number) =>
+      journaled.lastNotice(seat, kind, now).pipe(
+        Effect.map((saved) => {
+          let last = saved;
+
+          for (const key of unsaved) {
+            const at = key.startsWith(`${kind}:`)
+              ? Number(key.slice(kind.length + 1))
+              : now + 1;
+
+            if (at <= now && at > (last ?? Number.NEGATIVE_INFINITY)) {
+              last = at;
+            }
+          }
+
+          return last;
+        })
+      ),
+    noted: (_seat: string, ...keys: readonly string[]) =>
+      Effect.suspend(() => {
+        for (const key of keys) {
+          unsaved.add(key);
+        }
+
+        return Effect.ignore(saveNotices);
+      }),
+    notice: (seat: string, key: string) =>
+      unsaved.has(key) ? Effect.succeed(true) : journaled.notice(seat, key),
+  };
+
+  return { receipts, saveNotices };
+};
+
 export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
   adapter,
   follow,
   gone,
   hints,
   readConfig,
-  receipts,
+  receipts: journaled,
   record,
   sendNotice,
   sentBySelf,
@@ -443,6 +488,8 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
   thread,
 }: SeatOptions) {
   const { name } = record;
+
+  const { receipts, saveNotices } = rememberNotices(journaled, name);
 
   const begun = new Set<string>();
 
@@ -1402,15 +1449,12 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
         return;
       }
 
-      yield* receipts.noted(name, noticeAt("stranded-at", now));
-
-      if (hasUrgent) {
-        yield* receipts.noted(name, noticeAt("stranded-urgent-at", now));
-      }
-
-      for (const { id } of counted) {
-        yield* receipts.noted(name, stranded(id));
-      }
+      yield* receipts.noted(
+        name,
+        noticeAt("stranded-at", now),
+        ...(hasUrgent ? [noticeAt("stranded-urgent-at", now)] : []),
+        ...counted.map(({ id }) => stranded(id))
+      );
     }
   );
 
@@ -1467,9 +1511,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       );
 
       if (sent) {
-        for (const item of fresh) {
-          yield* receipts.noted(name, `overdue:${item.id}`);
-        }
+        yield* receipts.noted(name, ...fresh.map(({ id }) => `overdue:${id}`));
       }
     }
   );
@@ -1679,6 +1721,8 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       ),
       Effect.ignore
     );
+
+    yield* saveNotices;
 
     return yield* Effect.fromResult(attempted);
   });

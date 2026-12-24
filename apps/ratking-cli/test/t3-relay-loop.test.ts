@@ -4555,6 +4555,98 @@ it.effect(
 );
 
 it.effect(
+  "the two quiet notices ignore times saved 12 hours ahead, and still come at most once an hour",
+  () =>
+    Effect.gen(function* quietClockJump() {
+      const rig = yield* busyRig();
+      const ahead = (yield* Clock.currentTimeMillis) + 12 * 60 * minute;
+
+      for (const kind of ["overdue-at", "urgent-rate-at"]) {
+        yield* rig.receipts.noted(record.name, `${kind}:${ahead}`);
+      }
+
+      const quiet = (text: string) =>
+        rig.actual.quietly.filter((notice) => notice.includes(text));
+
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+
+      for (let turn = 1; turn <= 30; turn += 1) {
+        rig.joelSpeaks();
+        yield* rig.turnEnds;
+        yield* rig.add(turn, "vip");
+        yield* TestClock.adjust("75 seconds");
+      }
+
+      expect(quiet("urgent turns in the last hour")).toHaveLength(1);
+      rig.state.check = asks;
+      rig.state.saveBlocked = true;
+      yield* rig.add(31, "vip");
+      yield* TestClock.adjust("5 minutes");
+      yield* rig.add(32, "vip");
+      yield* TestClock.adjust("50 minutes");
+      expect(quiet("still held beyond deadline")).toHaveLength(1);
+      yield* TestClock.adjust("10 minutes");
+      expect(quiet("still held beyond deadline")).toHaveLength(2);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "while the journal can't save that a notice went out, each notice still goes once and within its limits, and a later restart doesn't repeat it",
+  () =>
+    Effect.gen(function* unsavedNotices() {
+      const rig = yield* busyRig();
+      const { noted } = rig.receipts;
+      rig.state.check = asks;
+      rig.state.saveBlocked = true;
+
+      const about = (text: string) =>
+        rig.actual.notices.filter((notice) => notice.includes(text));
+
+      const relay = yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* rig.add(1);
+      yield* rig.add(2, "vip");
+      Object.assign(rig.receipts, {
+        noted: () => Effect.fail(new RelayFault({ reason: "fake full disk" })),
+      });
+      yield* TestClock.adjust("16 minutes");
+      expect(about("stranded")).toEqual([
+        expect.stringContaining("T3 relay urgent mail stranded: 1 held"),
+      ]);
+      yield* TestClock.adjust("40 minutes");
+      expect(about("stranded")).toHaveLength(1);
+      yield* TestClock.adjust("3 hours");
+      expect(about("stranded").slice(1)).toEqual([
+        expect.stringContaining("T3 relay ordinary mail stranded: 1 held"),
+      ]);
+      expect(about("still held beyond deadline")).toHaveLength(2);
+      expect(about("failed consecutive passes").length).toBeLessThanOrEqual(4);
+      expect(about("failed consecutive passes").length).toBeGreaterThan(0);
+      const written: string[] = [];
+      Object.assign(rig.receipts, {
+        noted: (name: string, key: string) => {
+          written.push(key);
+
+          return noted(name, key);
+        },
+      });
+      yield* TestClock.adjust("5 minutes");
+      expect(written).toContain("stranded:mail-1");
+      expect(written).toEqual([...new Set(written)]);
+
+      const before = [...rig.actual.notices];
+      yield* Fiber.interrupt(relay);
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* rig.add(1);
+      yield* rig.add(2, "vip");
+      yield* TestClock.adjust("3 hours");
+      expect(rig.actual.notices).toEqual(before);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
   "an urgent notice between two looks for printed mail lists saved mail that was already late at the last look",
   () =>
     Effect.gen(function* betweenLooks() {
