@@ -89,30 +89,38 @@ test.provider(
 );
 
 test.provider(
-  "dedicated cells write the stored-file check their unit runs, for their own bucket, and a mail store gets no part of it",
+  "dedicated cells write the stored-file check and the capacity-file check their units run, for their own bucket, and a mail store gets no part of either",
   (scratch) =>
-    Effect.gen(function* chunkCheck() {
+    Effect.gen(function* storeChecks() {
       yield* checkedStack(scratch).deploy(cellsStack(input));
 
       const { files } = yield* Rendered;
       const units = `${host.home}/.config/systemd/user`;
-      const service = files.get(`${units}/rat-king-chunk-check.service`);
 
-      const script = /^ExecStart=\/usr\/bin\/python3 "(?<path>[^"]+)"$/mu.exec(
-        service ?? ""
-      )?.groups?.path;
+      for (const [check, target] of [
+        ["chunk-check", 'ROOT = "/buckets/hosted-cells"'],
+        [
+          "capacity-check",
+          'FILE = "/buckets/hosted-cells/fleet/capacity-v1.json"',
+        ],
+      ] as const) {
+        const service = files.get(`${units}/rat-king-${check}.service`);
 
-      expect(files.get(script ?? "")).toContain(
-        'ROOT = "/buckets/hosted-cells"'
-      );
-      expect(files.get(`${units}/rat-king-chunk-check.timer`)).toContain(
-        "Unit=rat-king-chunk-check.service"
-      );
-      expect(
-        renderUnits(host).filter(({ path, text }) =>
-          `${path}${text}`.includes("chunk-check")
-        )
-      ).toEqual([]);
+        const script =
+          /^ExecStart=\/usr\/bin\/python3 "(?<path>[^"]+)"$/mu.exec(
+            service ?? ""
+          )?.groups?.path;
+
+        expect(files.get(script ?? "")).toContain(target);
+        expect(files.get(`${units}/rat-king-${check}.timer`)).toContain(
+          `Unit=rat-king-${check}.service`
+        );
+        expect(
+          renderUnits(host).filter(({ path, text }) =>
+            `${path}${text}`.includes(check)
+          )
+        ).toEqual([]);
+      }
     }).pipe(Effect.provide(NodePath.layer))
 );
 

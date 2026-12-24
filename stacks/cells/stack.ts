@@ -1,4 +1,7 @@
 import {
+  capacityCheckScript,
+  capacityCheckTimer,
+  capacityCheckUnit,
   chunkCheckScript,
   chunkCheckTimer,
   chunkCheckUnit,
@@ -129,6 +132,30 @@ export const cellsStack = Effect.fn("Cells.stack")(function* cellsStack(input: {
     chunkCheckRun.sha256.pipe(
       Output.map((sha256) =>
         chunkCheckTimer(host.home, [sha256], bucket.layout)
+      )
+    )
+  );
+
+  const capacityCheck = yield* RemoteFile("capacity-check", {
+    content: capacityCheckScript(bucket.layout, "hosted-cells"),
+    mode: 0o600,
+    path: Output.interpolate`${bucket.bin}/capacity-check.py`,
+  });
+
+  const capacityCheckRun = yield* SystemdUnit(
+    "capacity-check-service",
+    Output.all(capacityCheck.path, capacityCheck.sha256, slice.sha256).pipe(
+      Output.map(([script, ...ready]) =>
+        capacityCheckUnit(host.home, script, ready, bucket.layout)
+      )
+    )
+  );
+
+  yield* SystemdUnit(
+    "capacity-check-timer",
+    capacityCheckRun.sha256.pipe(
+      Output.map((sha256) =>
+        capacityCheckTimer(host.home, [sha256], bucket.layout)
       )
     )
   );
