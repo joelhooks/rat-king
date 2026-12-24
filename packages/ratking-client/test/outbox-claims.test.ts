@@ -200,6 +200,107 @@ const full = Effect.fail(
 
 const claimant = { alive: () => true, pid: 1 };
 
+const refused = (error: string) =>
+  Effect.succeed(
+    SendOutcomes.Rejected({
+      error: new MailboxClientError({ error, reason: "refused", status: 409 }),
+    })
+  );
+
+it.effect.prop(
+  "a lease mismatch stalls the head and preserves every sealed message in order until admission",
+  [Schema.Int.check(Schema.isBetween({ maximum: 5, minimum: 2 }))],
+  ([count]) =>
+    Effect.gen(function* retryLease() {
+      const paths = yield* pathsIn;
+      const ids = yield* parked(paths, count);
+
+      const before = (yield* Outbox.list(paths)).map(
+        ({ entry }) => Result.getOrThrow(entry).envelope
+      );
+
+      const attempts: string[] = [];
+
+      const first = yield* Outbox.flush(paths, SENDER, claimant, (entry) => {
+        attempts.push(entry.messageId);
+
+        return refused("LeaseMismatch");
+      });
+
+      expect(first.failed).toEqual([]);
+      expect(first.remaining).toBe(count);
+      expect(Option.isSome(first.stalled)).toBe(true);
+      expect(attempts).toEqual([ids[0]]);
+
+      const delivered: string[] = [];
+
+      const retry = Outbox.flush(paths, SENDER, claimant, (entry) => {
+        delivered.push(entry.messageId);
+
+        return acceptedFor(entry, delivered.length);
+      });
+
+      expect((yield* retry).delivered.map((entry) => entry.envelope)).toEqual(
+        before
+      );
+      expect((yield* retry).remaining).toBe(0);
+      expect(delivered).toEqual(ids);
+      expect((yield* Outbox.summarize(paths)).failed).toBe(0);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 8 } }
+);
+
+it.effect.prop(
+  "a lease mismatch expires once at the original deadline and names the lease",
+  [Schema.Int.check(Schema.isBetween({ maximum: 5, minimum: 1 }))],
+  ([attempts]) =>
+    Effect.gen(function* leaseExpiry() {
+      const paths = yield* pathsIn;
+      const [id] = yield* parked(paths, 1);
+
+      const flush = Outbox.flush(paths, SENDER, claimant, () =>
+        refused("LeaseMismatch")
+      );
+
+      yield* TestClock.adjust("59 minutes");
+
+      for (let n = 0; n < attempts; n += 1) {
+        expect((yield* flush).remaining).toBe(1);
+      }
+
+      yield* TestClock.adjust("1 minute");
+      const expired = yield* flush;
+      expect(expired.failed).toMatchObject([
+        { code: "Uncertain", messageId: id },
+      ]);
+      expect(expired.failed[0]?.reason).toMatch(/lease/iu);
+      expect((yield* flush).failed).toEqual([]);
+      expect((yield* Outbox.summarize(paths)).failed).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 6 } }
+);
+
+it.effect.prop(
+  "other refusals fail immediately with a notice even on the same HTTP status",
+  [Schema.Literals(["Conflict", "InvalidSignature", "UnknownName", "Retired"])],
+  ([code]) =>
+    Effect.gen(function* permanentRefusal() {
+      const paths = yield* pathsIn;
+      const [id] = yield* parked(paths, 1);
+
+      const report = yield* Outbox.flush(paths, SENDER, claimant, () =>
+        refused(code)
+      );
+
+      expect(report.failed).toMatchObject([
+        { code: "Rejected", messageId: id },
+      ]);
+      expect(outboxNotices(report).join(" ")).toContain(code);
+      expect(yield* Outbox.count(paths)).toBe(0);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 8 } }
+);
+
 it.effect.prop(
   "a failed expiry, rejection or quarantine write keeps just that entry for retry and never starves the next send",
   [
