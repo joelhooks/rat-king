@@ -758,6 +758,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     function* deliverBatch({
       heldCount,
       pastMaxHold,
+      pastUrgentPatience,
       personSenders,
       plan,
       priority,
@@ -769,6 +770,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     }: {
       readonly heldCount: number;
       readonly pastMaxHold: boolean;
+      readonly pastUrgentPatience: boolean;
       readonly personSenders: readonly string[];
       readonly plan: ReturnType<typeof wakePlan<HeldMail>>;
       readonly priority: boolean;
@@ -792,6 +794,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       const checks = yield* adapter.check(thread, quietWaived ? 0 : quietMs, {
         hold,
         pastMaxHold,
+        pastUrgentPatience,
         person: plan.urgent.some(({ mail }) =>
           listedSender(mail.received, personSenders)
         ),
@@ -1154,9 +1157,20 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
             ({ seenAt }) => now - seenAt >= maxHoldMs
           );
 
+        const pastUrgentPatience =
+          waiting.some(
+            ({ seenAt, urgent: isUrgent }) =>
+              isUrgent && now - seenAt >= urgentPatience
+          ) ||
+          unwoken.some(
+            ({ seenAt, urgent: isUrgent }) =>
+              isUrgent === 1 && now - seenAt >= urgentPatience
+          );
+
         yield* deliverBatch({
           heldCount,
           pastMaxHold,
+          pastUrgentPatience,
           personSenders,
           plan,
           priority,

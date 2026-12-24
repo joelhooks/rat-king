@@ -84,6 +84,7 @@ const mail = (
     readonly thread?: string;
     readonly probe?: boolean;
     readonly cc?: boolean;
+    readonly quiet?: boolean;
     readonly bulk?: string;
     readonly label?: string;
   }
@@ -113,6 +114,10 @@ const mail = (
 
   if (refs.thread !== undefined) {
     Object.assign(item.received, { thread: refs.thread });
+  }
+
+  if (refs.quiet === true) {
+    Object.assign(item.received, { quiet: true });
   }
 
   if (trust === "invalid") {
@@ -1648,6 +1653,11 @@ const Held = Schema.Literals([
   "a stopped run with its queued run cancelled",
   "an approval",
   "an awaited command",
+  "an awaited command and provider task",
+  "an awaited command during an approval",
+  "an awaited command on a stopped thread",
+  "an awaited command over a held queue",
+  "an awaited command that needs a person",
   "an awaited monitor",
   "an awaited monitor and command",
   "an awaited monitor and provider task",
@@ -1664,14 +1674,18 @@ const Held = Schema.Literals([
 const released = new Set<typeof Held.Type>([
   "a monitor with a lookalike watch id",
   "a pull request watch",
+  "a pull request watch and an awaited command",
   "a pull request watch and an awaited monitor",
   "delegated tasks and a pull request watch",
   "three pull request watches",
   "a resumed thread after a Stop",
   "a retried run whose Stop T3 cancelled",
+  "an awaited command",
   "an awaited monitor",
+  "an awaited monitor and command",
   "another thread's Stop",
   "delegated tasks and a dev server",
+  "delegated tasks and an awaited command",
   "delegated tasks and an awaited monitor",
   "nothing but the quiet window",
 ]);
@@ -1681,6 +1695,7 @@ const stoppedWork = new Set<typeof Held.Type>([
   "a stopped run",
   "a stopped run with a queued run",
   "a stopped run with its queued run cancelled",
+  "an awaited command on a stopped thread",
   "an awaited monitor on a stopped thread",
   "a pull request watch on a stopped thread",
   "delegated tasks on a stopped thread",
@@ -1722,6 +1737,14 @@ const heldTasks = new Map<typeof Held.Type, typeof none>([
   ["a monitor with a lookalike watch id", [lookalikeWatch]],
   ["delegated tasks on a stopped thread", [{ kind: "subagent" }]],
   ["an awaited command", background["awaited command"]],
+  [
+    "an awaited command and provider task",
+    [...background["awaited command"], ...background["provider task"]],
+  ],
+  ["an awaited command during an approval", background["awaited command"]],
+  ["an awaited command on a stopped thread", background["awaited command"]],
+  ["an awaited command over a held queue", background["awaited command"]],
+  ["an awaited command that needs a person", background["awaited command"]],
   ["an awaited monitor", awaitedMonitor],
   [
     "an awaited monitor and command",
@@ -1823,6 +1846,12 @@ const heldFixture = (work: typeof Held.Type) =>
 
     if (work === "a stopped run with a queued run") {
       later.run(thread, "queued");
+    }
+
+    if (work.endsWith("over a held queue")) {
+      db.prepare(
+        `INSERT INTO orchestration_v2_projection_runs VALUES (?, 'held', 2, 'queued', NULL, '{"queueHeld":true}')`
+      ).run(thread);
     }
 
     if (work === "a stopped run with its queued run cancelled") {
@@ -1976,6 +2005,7 @@ it.effect.each([
   ["a Stop", "ordinary mail", "delegated tasks and a dev server"],
   ["a Stop", "ordinary mail", "an awaited monitor"],
   ["a Stop", "an ask reply", "an awaited monitor"],
+  ["a Stop", "an ask reply", "an awaited command"],
   ["a Stop", "an ask reply", "a pull request watch"],
   [
     "an unreadable Stop check",
@@ -2039,10 +2069,10 @@ it.effect.each([
   ["an ask reply", "a monitor with a lookalike watch id"],
   ["an ask reply", "an awaited monitor on a stopped thread"],
   ["an ask reply", "an awaited monitor that needs a person"],
-  ["an ask reply", "a pull request watch and an awaited command"],
   ["an ask reply", "a pull request watch beside a task that needs a person"],
   ["an ask reply", "a pull request watch on a stopped thread"],
   ["ordinary mail", "an awaited monitor"],
+  ["ordinary mail", "an awaited command over a held queue"],
 ] as const)(
   "%s past the maximum hold behind %s takes younger mail with it, or stays held where ordinary mail does",
   ([oldest, work]) =>
@@ -2083,6 +2113,111 @@ it.effect.each([
       yield* tick;
       expect(actual.acked).toEqual([2, 1]);
       expect(actual.notices).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
+  ["an awaited command", true],
+  ["an awaited command", false],
+  ["a pull request watch and an awaited command", true],
+  ["an awaited monitor and command", true],
+  ["delegated tasks and an awaited command", true],
+] as const)(
+  "an ask reply behind %s starts one turn two minutes after it arrived, with the held mail and no notice (T3 can save: %s)",
+  ([work, saves]) =>
+    Effect.gen(function* urgentPatience() {
+      const { actual, add, loop, state } = yield* heldRig(work);
+      state.saves = saves;
+      yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* add(1);
+      yield* add(2, "peer", "verified", { replyTo: "our-ask" });
+      yield* TestClock.adjust("119 seconds");
+      expect(actual.attempts).toBe(0);
+      yield* TestClock.adjust("16 seconds");
+      expect(actual.attempts).toBe(1);
+      expect(actual.acked).toEqual([2, 1]);
+      expect(actual.saved).toEqual([]);
+      yield* TestClock.adjust("20 minutes");
+      expect(actual.attempts).toBe(1);
+      expect(actual.notices).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "an ask reply saved during a turn that then waits on a command starts the next turn as soon as that one ends",
+  () =>
+    Effect.gen(function* savedThenWaiting() {
+      const { actual, add, base, loop, state } =
+        yield* heldRig("an awaited command");
+
+      state.saves = true;
+      inProjection(base, (db) => {
+        db.exec(
+          "UPDATE orchestration_v2_projection_runs SET status = 'running', completed_at = NULL"
+        );
+      });
+      yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* add(1, "peer", "verified", { replyTo: "our-ask" });
+      yield* TestClock.adjust("5 minutes");
+      expect(actual.saved.map(({ ids }) => ids)).toEqual([[1]]);
+      expect(actual.attempts).toBe(0);
+      inProjection(base, (db) => {
+        db.exec(
+          "UPDATE orchestration_v2_projection_runs SET status = 'completed', completed_at = '1970-01-01T00:05:00.000Z'"
+        );
+      });
+      yield* tick;
+      expect(actual.attempts).toBe(1);
+      expect(actual.notices).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
+  ["on a stopped thread", "thread stopped in T3"],
+  ["during an approval", "waiting on approval"],
+  ["over a held queue", "message queue held in T3"],
+  ["that needs a person", "waiting on a person"],
+  ["and provider task", "waiting on provider background work"],
+] as const)(
+  "an ask reply behind an awaited command %s stays held and is reported as %s",
+  ([suffix, reason]) =>
+    Effect.gen(function* stillHolds() {
+      const { actual, add, loop } = yield* heldRig(
+        `an awaited command ${suffix}`
+      );
+
+      yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* add(1);
+      yield* add(2, "peer", "verified", { replyTo: "our-ask" });
+      yield* TestClock.adjust("40 minutes");
+      expect(actual.attempts).toBe(0);
+      expect(actual.acked).toEqual([]);
+      expect(actual.notices.join("\n")).toContain(
+        `urgent mail stranded: 1 held, oldest 15 min; ${reason}`
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each(["quiet", "cc"])(
+  "%s mail, even answering this thread's own ask, never starts a turn behind an awaited command",
+  (form) =>
+    Effect.gen(function* passiveWaits() {
+      const { actual, add, loop } = yield* heldRig("an awaited command");
+      yield* Effect.forkScoped(loop);
+      yield* tick;
+      yield* add(1, "peer", "verified", {
+        cc: form === "cc",
+        quiet: form === "quiet",
+        replyTo: "our-ask",
+      });
+      yield* TestClock.adjust("40 minutes");
+      expect(actual.attempts).toBe(0);
+      yield* add(2, "peer", "verified", { replyTo: "our-ask" });
+      yield* TestClock.adjust("135 seconds");
+      expect(actual.acked).toEqual([2, 1]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
@@ -2197,11 +2332,11 @@ it.effect.each([
   ["a pull request watch", "waiting on a pull request watch", 32],
   ["three pull request watches", "waiting on 3 pull request watches", 32],
   ["a pull request watch and an awaited monitor", "waiting on a monitor", 32],
-  ["an awaited command", "waiting on an awaited command", 17],
+  ["an awaited command", "waiting on an awaited command", 32],
   [
     "a pull request watch and an awaited command",
     "waiting on an awaited command",
-    17,
+    32,
   ],
   [
     "an awaited monitor and provider task",
