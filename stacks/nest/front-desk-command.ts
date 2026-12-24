@@ -18,6 +18,7 @@ import {
   SUMMARY_MAX,
 } from "../../packages/mailbox-client/src/index.ts";
 import type {
+  MailboxClientError,
   PeerDocument,
   SendOutcome,
 } from "../../packages/mailbox-client/src/index.ts";
@@ -266,12 +267,13 @@ const receiptOf = (messageId: string, { fallback }: Route) =>
 
 const answeredAfterReplayCheck = "Retired";
 
-const answeredBeforeMailbox = "NotRegistered";
+const recipientNotRegistered = (error: MailboxClientError) =>
+  error.status === 404 && error.error === "NotRegistered";
 
 const provesNeverAccepted = (outcome: SendOutcome, firstAttempt: boolean) =>
   SendOutcomes.$is("Rejected")(outcome) &&
   (outcome.error.error === answeredAfterReplayCheck ||
-    (firstAttempt && outcome.error.error === answeredBeforeMailbox));
+    (firstAttempt && recipientNotRegistered(outcome.error)));
 
 interface Notice {
   readonly hash: string;
@@ -330,6 +332,29 @@ interface Opened {
 
 const LOOKUP_CUTOFF = Duration.seconds(4);
 
+const requireSigner = Effect.fn("Nest.requireFrontDeskSigner")(
+  function* requireSigner(peer: string) {
+    const client = yield* signerClient([]);
+
+    const unregistered = yield* client.refresh(peer).pipe(
+      Effect.timeout(LOOKUP_CUTOFF),
+      Effect.as(false),
+      Effect.catch((error) =>
+        Effect.succeed("status" in error && error.status === 401)
+      )
+    );
+
+    if (unregistered) {
+      return yield* new BeforeSend({
+        cause: frontDeskCauses.noIdentity,
+        inner: "NotRegistered",
+      });
+    }
+
+    return yield* Effect.void;
+  }
+);
+
 const openDelivery = Effect.fn("Nest.openFrontDeskDelivery")(
   function* openDelivery(notice: Notice, home: string, route: Route) {
     const copy = yield* prepareCopy;
@@ -361,7 +386,13 @@ const openDelivery = Effect.fn("Nest.openFrontDeskDelivery")(
             ? beforeSendFallbacks.get(error.cause)
             : undefined;
 
-        return prepareTarget(home).pipe(
+        const checked =
+          known === frontDeskFallbacks.unknownRecipient
+            ? requireSigner(copy.did)
+            : Effect.void;
+
+        return checked.pipe(
+          Effect.andThen(prepareTarget(home)),
           Effect.flatMap((primary) =>
             open(primary, { fallback: known ?? frontDeskFallbacks.unusable })
           )

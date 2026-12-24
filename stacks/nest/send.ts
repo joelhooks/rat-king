@@ -314,9 +314,11 @@ export const prepareScript = Effect.fn("Nest.prepareScript")(
           serviceDid: settings.serviceDid,
         });
 
-        const document = yield* client
-          .refresh(did)
-          .pipe(Effect.timeout(request.lookupCutoff ?? Duration.infinity));
+        const refresh = client.refresh(did);
+
+        const document = yield* request.lookupCutoff === undefined
+          ? refresh
+          : refresh.pipe(Effect.timeout(request.lookupCutoff));
 
         yield* directory.record(name, document).pipe(Effect.ignore);
 

@@ -74,6 +74,7 @@ const Answer = Schema.Literals([
   "down",
   "denied",
   "unlisted-error",
+  "signer-refused",
   "retired",
 ]);
 
@@ -84,6 +85,7 @@ const DirectoryState = Schema.Literals([
   "unknown",
   "keyless",
   "unreachable",
+  "signer-refused",
 ]);
 
 type DirectoryStateValue = typeof DirectoryState.Type;
@@ -202,7 +204,16 @@ const makeFixture = Effect.fn("Test.frontDeskFixture")(function* fixture(
       );
     }
 
-    if (new URL(url).searchParams.get("did") === desk.did) {
+    const did = new URL(url).searchParams.get("did");
+
+    if (
+      answers.directory === "signer-refused" &&
+      (did === desk.did || did === copy.did)
+    ) {
+      return Effect.succeed(refusal("NotRegistered", 401));
+    }
+
+    if (did === desk.did) {
       return Effect.sync(lookupDesk);
     }
 
@@ -250,6 +261,10 @@ const makeFixture = Effect.fn("Test.frontDeskFixture")(function* fixture(
 
       if (answer === "unlisted-error") {
         return reply(request, refusal("Forbidden", 403));
+      }
+
+      if (answer === "signer-refused") {
+        return reply(request, refusal("NotRegistered", 401));
       }
 
       if (answer === "retired") {
@@ -437,6 +452,7 @@ const admits = new Set<AnswerValue>(["ok", "lost", "reused-token"]);
 const directoryFallbacks = {
   keyless: frontDeskFallbacks.noEncryptionKey,
   listed: undefined,
+  "signer-refused": undefined,
   unknown: frontDeskFallbacks.unknownRecipient,
   unreachable: frontDeskFallbacks.lookup,
 } as const;
@@ -484,7 +500,9 @@ const copyPass = (model: Model, answer: AnswerValue) => {
 };
 
 const predict = (model: Model, pass: PassValue) => {
-  if (model.at === "done") {
+  const signerRefused = pass.listed && pass.directory === "signer-refused";
+
+  if (model.at === "done" || (model.at === "new" && signerRefused)) {
     return;
   }
 
@@ -549,7 +567,7 @@ const step = (model: Model, real: Fixture, pass: PassValue) =>
       expect(reason).toBe("Front desk delivery not confirmed");
       expect(stderr).toHaveLength(1);
       expect(stderr[0]).toMatch(
-        /: (?:recipient lookup failed|send outcome uncertain) \([A-Za-z]+\)$/u
+        /: (?:recipient lookup failed|send outcome uncertain|signer has no identity) \([A-Za-z]+\)$/u
       );
     }
 
@@ -647,6 +665,8 @@ const scripts: readonly (readonly Partial<PassValue>[])[] = [
   [{ desk: "denied" }],
   [{ desk: "retired" }],
   [{ desk: "unlisted-error" }, { desk: "unlisted-error" }, {}],
+  [{ desk: "signer-refused" }, { desk: "signer-refused" }, {}],
+  [{ directory: "signer-refused" }, { directory: "signer-refused" }, {}],
   [{ copy: "retired" }, {}, {}],
   [{ copy: "lost" }, { copy: "retired" }],
   [{ desk: "denied", home: "retired" }, {}],
@@ -899,6 +919,120 @@ it.live(
       expect({ desk: desk.length, home: home.length }).toEqual({
         desk: 1,
         home: 0,
+      });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+const pendingRows: readonly {
+  readonly desk: AnswerValue;
+  readonly fallback?: string;
+  readonly later: Readonly<Record<string, string>>;
+  readonly now: Readonly<Record<string, string>>;
+  readonly posts: readonly string[];
+}[] = [
+  {
+    desk: "down",
+    later: {
+      RAT_KING_FRONT_DESK_CC: "stranger",
+      RAT_KING_FRONT_DESK_TO: "stranger",
+    },
+    now: {},
+    posts: ["desk", "desk", "copy"],
+  },
+  {
+    desk: "denied",
+    fallback: frontDeskFallbacks.refused,
+    later: {},
+    now: { RAT_KING_FRONT_DESK_TO: "flaky" },
+    posts: ["desk", "home", "copy"],
+  },
+  {
+    desk: "ok",
+    later: {
+      RAT_KING_FRONT_DESK_CC: "stranger",
+      RAT_KING_FRONT_DESK_TO: "stranger",
+    },
+    now: {},
+    posts: ["desk", "copy"],
+  },
+];
+
+it.live(
+  "an allowlist or recipient change leaves a started alert with its stored recipients and off review",
+  () =>
+    Effect.all(
+      pendingRows.flatMap(({ desk, fallback, later, now, posts: expected }) =>
+        [{}, { to: "home" }, { to: "egghead/egghead-desk" }].map((edited) =>
+          Effect.gen(function* check() {
+            const { answers, mail, posts, send } = yield* fixture;
+
+            answers.desk = desk;
+            yield* send({ to: "aih-support-sweep/desk" }, now);
+            answers.desk = "ok";
+
+            const { line = "undelivered", reason } = yield* send(edited, {
+              RAT_KING_FRONT_DESK_ALLOW: "stranger",
+              ...later,
+            });
+
+            expect(reason).toBeUndefined();
+            expect((yield* Schema.decodeEffect(receipt)(line)).fallback).toBe(
+              fallback
+            );
+            expect(posts).toEqual(expected);
+
+            const { copies, desk: deskMail, home } = yield* mail;
+
+            expect(copies).toBe(1);
+            expect(
+              [...deskMail, ...home].map(({ cc, to }) => ({ cc, to }))
+            ).toEqual([
+              {
+                cc: ["copy"],
+                to: fallback === undefined ? "aih-support-sweep/desk" : "home",
+              },
+            ]);
+          }).pipe(Effect.scoped)
+        )
+      )
+    ).pipe(Effect.provide(NodeServices.layer)),
+  { timeout: 30_000 }
+);
+
+it.effect(
+  "running out of time after a refused send resumes as a fallback, never at the desk",
+  () =>
+    Effect.gen(function* check() {
+      const { answers, lookupReached, mail, posts, send } = yield* fixture;
+
+      answers.desk = "denied";
+
+      const child = yield* send(
+        { to: "aih-support-sweep/desk" },
+        { RAT_KING_FRONT_DESK_TO: "stalled" }
+      ).pipe(Effect.forkScoped);
+
+      yield* Deferred.await(lookupReached);
+      yield* TestClock.adjust("12 seconds");
+
+      expect((yield* Fiber.join(child)).line).toBeUndefined();
+      expect(posts).toEqual(["desk"]);
+
+      answers.desk = "ok";
+
+      const { line = "undelivered" } = yield* send({
+        to: "aih-support-sweep/desk",
+      });
+
+      expect((yield* Schema.decodeEffect(receipt)(line)).fallback).toBe(
+        frontDeskFallbacks.refused
+      );
+      expect(posts).toEqual(["desk", "home", "copy"]);
+
+      const { desk, home } = yield* mail;
+      expect({ desk: desk.length, home: home.length }).toEqual({
+        desk: 0,
+        home: 1,
       });
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
