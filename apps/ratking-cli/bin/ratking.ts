@@ -39,6 +39,10 @@ if (subcommand === undefined) {
   const { threadCommand } = await import("../src/inbox.ts");
 
   NodeRuntime.runMain(runSingleCommand(threadCommand, args));
+} else if (subcommand === "standing") {
+  const { standingCommand } = await import("../src/standing.ts");
+
+  NodeRuntime.runMain(runSingleCommand(standingCommand, args));
 } else if (subcommand === "whoami") {
   const { whoamiCommand } = await import("../src/identity.ts");
 

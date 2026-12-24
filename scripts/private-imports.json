@@ -65,9 +65,6 @@
     "@rat-king/ratking-client/secret-guard"
   ],
   "apps/ratking-cli/src/filter.ts": ["@rat-king/ratking-client/attention"],
-  "apps/ratking-cli/src/harness.ts": [
-    "../../../packages/pi-ratking/src/shell-identity.ts"
-  ],
   "apps/ratking-cli/src/health.ts": [
     "../../../packages/pi-ratking/src/ui/header.ts",
     "../../../packages/pi-ratking/src/ui/party.ts",

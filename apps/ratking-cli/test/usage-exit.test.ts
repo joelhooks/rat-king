@@ -241,11 +241,15 @@ it.effect(
 );
 
 const subprocess = Effect.fn("UsageTest.subprocess")(
-  function* subprocess(bin: string, args: readonly string[]) {
+  function* subprocess(
+    bin: string,
+    args: readonly string[],
+    nodeArgs: readonly string[] = []
+  ) {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
     const child = yield* spawner.spawn(
-      ChildProcess.make(process.execPath, [bin, ...args], {
+      ChildProcess.make(process.execPath, [...nodeArgs, bin, ...args], {
         cwd: new URL("../../../", import.meta.url).pathname,
         env: {
           HOME: "/nonexistent/ratking-usage-test",
@@ -274,6 +278,32 @@ const subprocess = Effect.fn("UsageTest.subprocess")(
   },
   Effect.scoped,
   Effect.provide(NodeServices.layer)
+);
+
+const withoutPi = `data:text/javascript,${encodeURIComponent(`
+  import { registerHooks } from "node:module";
+  registerHooks({ resolve(specifier, context, next) {
+    const result = next(specifier, context);
+    if (result.url.includes("/packages/pi-ratking/")) throw new Error(result.url);
+    return result;
+  }});
+`)}`;
+
+it.effect.prop(
+  "standing needs no Pi package on a slim CLI install",
+  [Schema.Boolean],
+  ([json]) =>
+    Effect.gen(function* slimStanding() {
+      const result = yield* subprocess(
+        "apps/ratking-cli/bin/ratking.ts",
+        ["standing", "sample", ...(json ? ["--json"] : [])],
+        ["--import", withoutPi]
+      );
+
+      expect(result.status, result.stderr).toBe(2);
+      expect(result.stderr + result.stdout).toContain("NotConfigured");
+    }),
+  { arbitrary: { runs: 3 }, timeout: 30_000 }
 );
 
 for (const { bin, root } of clients) {

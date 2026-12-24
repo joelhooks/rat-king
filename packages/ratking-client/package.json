@@ -13,6 +13,7 @@
     "./process-probe": "./src/process-probe.ts",
     "./ratking": "./src/ratking.ts",
     "./receipt-ledger": "./src/receipt-ledger.ts",
+    "./session-markers": "./src/session-markers.ts",
     "./standing": "./src/standing.ts",
     "./*": "./src/*.ts"
   },

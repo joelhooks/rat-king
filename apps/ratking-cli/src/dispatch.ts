@@ -22,6 +22,7 @@ export type FastSubcommand =
   | "read"
   | "reply"
   | "send"
+  | "standing"
   | "thread"
   | "whoami";
 
@@ -33,6 +34,7 @@ const isFastSubcommand = (value: string): value is FastSubcommand =>
   value === "inbox" ||
   value === "read" ||
   value === "thread" ||
+  value === "standing" ||
   value === "whoami" ||
   value === "doctor";
 
