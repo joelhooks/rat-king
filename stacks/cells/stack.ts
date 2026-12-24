@@ -1,3 +1,8 @@
+import {
+  chunkCheckScript,
+  chunkCheckTimer,
+  chunkCheckUnit,
+} from "@rat-king/alchemy-nest";
 import * as Output from "alchemy/Output";
 import { Effect, Path } from "effect";
 
@@ -103,6 +108,30 @@ export const cellsStack = Effect.fn("Cells.stack")(function* cellsStack(input: {
     }),
     restartOn: [service.sha256],
   });
+
+  const chunkCheck = yield* RemoteFile("chunk-check", {
+    content: chunkCheckScript(bucket.layout, "hosted-cells"),
+    mode: 0o600,
+    path: Output.interpolate`${bucket.bin}/chunk-check.py`,
+  });
+
+  const chunkCheckRun = yield* SystemdUnit(
+    "chunk-check-service",
+    Output.all(chunkCheck.path, chunkCheck.sha256, slice.sha256).pipe(
+      Output.map(([script, ...ready]) =>
+        chunkCheckUnit(host.home, script, ready, bucket.layout)
+      )
+    )
+  );
+
+  yield* SystemdUnit(
+    "chunk-check-timer",
+    chunkCheckRun.sha256.pipe(
+      Output.map((sha256) =>
+        chunkCheckTimer(host.home, [sha256], bucket.layout)
+      )
+    )
+  );
 
   if (input.sealedSidecar !== undefined) {
     yield* SystemdUnit("claude-sidecar", {

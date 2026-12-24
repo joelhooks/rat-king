@@ -8,6 +8,7 @@ import { cellsStack, cellsStage } from "../../../stacks/cells/stack.ts";
 import { fleetCelldBinary } from "../../../stacks/nest/celld-build.ts";
 import { Celld } from "../src/celld.ts";
 import { instanceDeleteCustody } from "../src/delete-custody.ts";
+import { renderUnits } from "../src/instance-units.ts";
 import { instanceLayout } from "../src/instance.ts";
 import { ObjectStore } from "../src/object-store.ts";
 import { operatorBundle } from "../src/operator-build.ts";
@@ -84,6 +85,34 @@ test.provider(
             .pathname
         )
       );
+    }).pipe(Effect.provide(NodePath.layer))
+);
+
+test.provider(
+  "dedicated cells write the stored-file check their unit runs, for their own bucket, and a mail store gets no part of it",
+  (scratch) =>
+    Effect.gen(function* chunkCheck() {
+      yield* checkedStack(scratch).deploy(cellsStack(input));
+
+      const { files } = yield* Rendered;
+      const units = `${host.home}/.config/systemd/user`;
+      const service = files.get(`${units}/rat-king-chunk-check.service`);
+
+      const script = /^ExecStart=\/usr\/bin\/python3 "(?<path>[^"]+)"$/mu.exec(
+        service ?? ""
+      )?.groups?.path;
+
+      expect(files.get(script ?? "")).toContain(
+        'ROOT = "/buckets/hosted-cells"'
+      );
+      expect(files.get(`${units}/rat-king-chunk-check.timer`)).toContain(
+        "Unit=rat-king-chunk-check.service"
+      );
+      expect(
+        renderUnits(host).filter(({ path, text }) =>
+          `${path}${text}`.includes("chunk-check")
+        )
+      ).toEqual([]);
     }).pipe(Effect.provide(NodePath.layer))
 );
 

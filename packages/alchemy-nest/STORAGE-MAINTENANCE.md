@@ -66,6 +66,53 @@ For the last rule, each wait records the store's start time in `~/.local/state/s
 
 Ship safety: the script is a `RemoteFile` whose digest feeds only the retention and grow units' `restartOn`. Celld lists it in `prepared`, which orders creation but is stripped before diffing and never restarts it. Celld's `restartOn` is its environment and binary digests; the seaweed unit's is its identity and binary digests. The celld and seaweed unit bytes are unchanged (`render-units.test.ts`), so shipping adds the grow service and timer and rewrites the script file only. Existing oneshot retention is already `started: false`.
 
+## Stored-file check
+
+A host crash can leave a file entry whose data never reached the disk, or reached it cut short. The entry still lists, but reading it returns a 500. `chunk-check.py` looks for those entries. Only the dedicated cells stack declares it; the mail store has no part of it, and its units and scripts are unchanged.
+
+`rat-king-chunk-check.timer` fires at 12:05 AM Pacific and hourly from 6:05 AM to 11:05 PM, so nothing runs between 1:00 and 5:45 AM. It does not catch up on missed ticks. Most ticks do nothing. A tick runs the check when:
+
+- the store has started since the last pass (it waits until the store has been up for five minutes), or
+- the last pass is a week old, or
+- there is no recorded pass, including after a failure. A failing check therefore runs every hour and keeps its unit failed until the data is back or the file is set aside.
+
+The check only sends GET and HEAD. It lists every file under `/buckets/<bucket>`, asks the volume server for each chunk, and names up to 50 problems in the unit's journal as it finds them:
+
+- `MISSING CHUNK in <path>`: the volume server has no such chunk (404).
+- `UNREADABLE CHUNK in <path>`: the chunk is there but doesn't read back, such as one cut short by a crash. The volume server answered 500 or above, or broke off its reply.
+- `NO ANSWER FOR CHUNK in <path>`: the volume server said nothing for 30 seconds. **This doesn't mean the file is damaged.** The store or its disk may only have stalled.
+- `UNLISTED FOLDER <path>`: the folder exists, but the filer can't list it. The filer answers 404 for that as well as for a deleted folder, so the check reads the folder's own entry to tell them apart.
+
+Any of these exits 1. When a chunk is bad, the check reads the entry again, up to three looks one second apart, so a file deleted or rewritten during the check does not count. A refused connection, or a filer timeout, is retried once after two seconds. Any other error also exits 1, with `"checked": false`.
+
+SeaweedFS answers a HEAD for an uncompressed chunk over 1 MiB without checking its data. For any chunk over 512 KiB, or with no size listed, the check sends GET, reads to the end and throws the data away.
+
+SeaweedFS makes a volume read-only after three disk errors in a row, so the check leaves a volume alone after one failed read:
+
+- After an unreadable chunk, for a day.
+- After no answer, for 50 minutes, so the next hourly tick asks again. If that gets no answer either, for a day.
+- In both cases, only until the store restarts. SeaweedFS keeps its error count in memory, so a restart clears that too.
+
+Until then every tick, and `--now`, still fails and names the file from the saved record. `NOT CHECKED` gives how many other chunks were skipped and when each volume will be read again. It keeps failing the check after the named file has been set aside, because the rest of that volume hasn't been read. The failure is saved before the next read, and if the record can't be written the check fails without reading anything.
+
+**Before you move a named file, request its chunk by hand** and look at the answer:
+
+```sh
+curl -s --max-time 60 -o /dev/null -w '%{http_code} %{size_download}\n' 'http://127.0.0.1:<volume port>/<chunk id>'
+```
+
+Leave the file alone if you get 200 and that chunk's own `size`, from `http://127.0.0.1:<filer port><path>?metadata=true`. Don't compare it with the file size the check prints: a large file has several chunks. A 404, a 500 or a broken-off reply means the data is bad. No answer within 60 seconds says nothing about the file, so find out why the store has stalled first.
+
+To check a volume again at once, such as after setting a file aside, delete the record below and run the check with `--now`. That needs no store restart, but each deletion costs one more read of any volume that is still bad. Only the first bad file on a volume is named each time, so several take several rounds.
+
+Top-level folders named like `quarantine-20260102` or `<word>-quarantine-20260102` are skipped and counted as `quarantined`. Move a damaged file into one instead of deleting it.
+
+It proves that each chunk answers, not that its contents are right. For a file stored through a chunk manifest it checks the manifest but not the chunks listed inside, and warns. It is not paced for a large store.
+
+A tick while the store is stopped is skipped and doesn't mark the unit as failed. If the store is stopped during a run, systemd stops the check too. That doesn't count as a failure or as a pass, so the next tick starts again. If the store crashes instead, the run fails.
+
+Run it by hand, whether or not it is due, with `/usr/bin/python3 ~/.local/share/rat-king/bin/chunk-check.py --now`. Passes and volume errors are recorded in `~/.local/state/storage-maintenance/<store unit>.chunk-check.json`.
+
 ## Qualification and rollback
 
 The property test runs the real Python functions against fake HTTP responses. It covers generated retention ages, pagination, path confinement, boundary-day preservation, malformed-listing refusal, read-only diagnostics, the alarm edges (free 15, 16, 64, 65), the grow edges (writable 3 and 4, free 64 and 65), grow errors and non-`count` responses, and that `diagnose` never POSTs. `storage-fresh-start.test.ts` runs the default and named scripts on a fake clock with fake systemd answers. It covers a fresh start that becomes ready, one that never does, a crash-restarted store, a filer that never answers, sequences of clean restarts, a store restarted during the wait, a crash while the record is written, a record that cannot be deleted, missing counters long after start, unprovable start times and other malformed counters. It also validates the unit declarations and celld's exit diagnostic hook.
