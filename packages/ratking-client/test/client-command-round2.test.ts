@@ -5,15 +5,18 @@ import { Identity } from "@rat-king/mailbox-client";
 import {
   ConfigProvider,
   Effect,
+  Fiber,
   Layer,
   Option,
   Redacted,
+  Result,
   Schema,
   Sink,
   Stream,
 } from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
 import { document, identity } from "../../mailbox-client/test/identity.ts";
@@ -30,7 +33,7 @@ import { id, integer } from "./client-rule-inputs.ts";
 
 const out = (text: string) => new TextEncoder().encode(text);
 
-const handle = (chunks: readonly Uint8Array[], code = 0) => {
+const handle = (chunks: readonly Uint8Array[], code = 0, stderr = "") => {
   const stdout = Stream.fromIterable(chunks);
 
   return ChildProcessSpawner.makeHandle({
@@ -41,7 +44,7 @@ const handle = (chunks: readonly Uint8Array[], code = 0) => {
     isRunning: Effect.succeed(false),
     kill: () => Effect.void,
     pid: ChildProcessSpawner.ProcessId(1),
-    stderr: Stream.empty,
+    stderr: Stream.succeed(out(stderr)),
     stdin: Sink.drain,
     stdout,
     unref: Effect.succeed(Effect.void),
@@ -129,14 +132,13 @@ const settings = Settings.of({
   state: "unused",
 });
 
-const storeWith = (text: string, code = 0) =>
+const storeUsing = (
+  command: typeof ChildProcessSpawner.ChildProcessSpawner.Service
+) =>
   secretStoreLayer.pipe(
     Layer.provide(Layer.succeed(Settings, settings)),
     Layer.provide(
-      Layer.succeed(
-        ChildProcessSpawner.ChildProcessSpawner,
-        spawner([out(text)], code)
-      )
+      Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, command)
     ),
     Layer.provide(
       ConfigProvider.layer(
@@ -144,6 +146,128 @@ const storeWith = (text: string, code = 0) =>
       )
     )
   );
+
+const storeWith = (text: string, code = 0) =>
+  storeUsing(spawner([out(text)], code));
+
+const leaseFailures = {
+  denied: "failed to acquire lease: RPC error -32000: permission denied",
+  "no such key":
+    'failed to acquire lease: RPC error -32000: secret "fixture": secret not found',
+  "store not answering": "Failed to connect to daemon",
+  "timed out":
+    "failed to acquire lease: daemon unresponsive (timeout after 9s)",
+  unknown: "unexpected private detail: timeout",
+};
+
+it.effect.prop(
+  "lease errors expose only exit and kind across both command versions; only transient failures get at most two retries",
+  [
+    Schema.Literals([
+      "denied",
+      "no such key",
+      "store not answering",
+      "timed out",
+      "unknown",
+    ]),
+    Schema.Boolean,
+    integer(1, 3),
+    integer(1, 125),
+  ],
+  ([kind, legacy, failures, code]) =>
+    Effect.gen(function* leaseFailuresAreSafe() {
+      const retry = kind === "timed out" || kind === "store not answering";
+
+      const failure = JSON.stringify({
+        error: { message: leaseFailures[kind] },
+        ok: false,
+        private: "never copy me",
+      });
+
+      let calls = 0;
+
+      const command = ChildProcessSpawner.make(() =>
+        Effect.sync(() => {
+          calls += 1;
+
+          if (calls > failures) {
+            return handle([out("fixture-value")]);
+          }
+
+          return legacy
+            ? handle([out(failure)], code)
+            : handle([out("not-a-value")], code, failure);
+        })
+      );
+
+      const fiber = yield* SecretStore.use((store) =>
+        store.lease("fixture")
+      ).pipe(
+        Effect.provide(storeUsing(command)),
+        Effect.result,
+        Effect.forkChild
+      );
+
+      yield* TestClock.adjust("4 seconds");
+
+      const result = yield* Fiber.join(fiber);
+
+      expect(calls).toBe(retry ? Math.min(failures + 1, 3) : 1);
+
+      if (retry && failures < 3) {
+        expect(Redacted.value(Result.getOrThrow(result))).toBe("fixture-value");
+      } else {
+        expect(result).toMatchObject({
+          failure: {
+            reason: `Secret store refused the identity lease: ${kind} (exit ${code})`,
+          },
+        });
+      }
+    }),
+  { arbitrary: { runs: 30 } }
+);
+
+it.effect.prop(
+  "even a hanging lease command and both retries finish within 14 seconds without shortening the first nine-second socket wait",
+  [integer(0, 9000)],
+  ([elapsed]) =>
+    Effect.gen(function* boundedLease() {
+      let calls = 0;
+
+      const hanging = ChildProcessSpawner.make((command) =>
+        Effect.sync(() => {
+          calls += 1;
+
+          if (!ChildProcess.isStandardCommand(command)) {
+            throw new Error("Expected a single command");
+          }
+
+          expect(command.options.forceKillAfter).toBeDefined();
+          expect(command.args.includes("--timeout")).toBe(calls > 1);
+
+          return { ...handle([]), exitCode: Effect.never };
+        })
+      );
+
+      const fiber = yield* SecretStore.use((store) =>
+        store.lease("fixture")
+      ).pipe(
+        Effect.provide(storeUsing(hanging)),
+        Effect.flip,
+        Effect.forkChild
+      );
+
+      yield* TestClock.adjust(elapsed);
+      expect(calls).toBe(1);
+      yield* TestClock.adjust(14_000 - elapsed);
+      expect(calls).toBe(3);
+      expect(fiber.pollUnsafe()).toBeDefined();
+      expect((yield* Fiber.join(fiber)).reason).toBe(
+        "Secret store refused the identity lease: timed out (no exit code)"
+      );
+    }),
+  { arbitrary: { runs: 4 } }
+);
 
 const listing = (names: readonly string[]) =>
   JSON.stringify({

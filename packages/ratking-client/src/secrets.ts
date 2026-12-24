@@ -2,8 +2,10 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import { ChildProcessSpawner } from "effect/process";
 import * as Redacted from "effect/Redacted";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 
 import { Settings } from "./config.ts";
@@ -97,6 +99,50 @@ const systemdStore = SecretStore.of({
   lease: systemdLease,
 });
 
+const decodeFailure = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      error: Schema.Struct({ message: Schema.String }),
+      ok: Schema.Literal(false),
+    })
+  )
+);
+
+const leaseFailure = (stderr: string, stdout: string) => {
+  const failure = Option.orElse(decodeFailure(stderr), () =>
+    decodeFailure(stdout)
+  );
+
+  if (Option.isNone(failure)) {
+    return "unknown";
+  }
+
+  const { message } = failure.value.error;
+
+  if (
+    /^failed to acquire lease: daemon unresponsive \(timeout after \d+s\)$/u.test(
+      message
+    )
+  ) {
+    return "timed out";
+  }
+
+  if (
+    message === "Failed to connect to daemon" ||
+    message === "failed to acquire lease: failed to read response: EOF"
+  ) {
+    return "store not answering";
+  }
+
+  if (message.endsWith(": secret not found")) {
+    return "no such key";
+  }
+
+  return /\b(?:denied|unauthorized|forbidden)\b/iu.test(message)
+    ? "denied"
+    : "unknown";
+};
+
 export const secretStoreLayer = Layer.effect(
   SecretStore,
   Effect.gen(function* makeSecretStore() {
@@ -163,15 +209,65 @@ export const secretStoreLayer = Layer.effect(
       }),
       firstExisting,
       lease: Effect.fn("SecretStore.lease")(function* lease(name) {
-        return Redacted.make(
-          yield* run("Secret store refused the identity lease", [
-            "lease",
-            name,
-            "--ttl",
-            "1m",
-            "--client-id",
-            "pi-ratking",
-          ])
+        let attempts = 0;
+
+        return yield* Effect.gen(function* acquireLease() {
+          const first = attempts === 0;
+          attempts += 1;
+
+          const result = yield* runCommand(
+            [
+              settings.secretsCommand,
+              "--no-update-check",
+              "lease",
+              name,
+              "--ttl",
+              "1m",
+              "--client-id",
+              "pi-ratking",
+              ...(first ? [] : ["--timeout", "1"]),
+            ],
+            undefined,
+            {
+              captureStderrTail: true,
+              forceKillAfterMs: 100,
+              timeoutMs: first ? 10_500 : 1500,
+            }
+          ).pipe(
+            Effect.provideService(
+              ChildProcessSpawner.ChildProcessSpawner,
+              spawner
+            ),
+            Effect.mapError((error) => ({
+              code: undefined,
+              kind:
+                error.reason === "Command timed out"
+                  ? "timed out"
+                  : "command failed",
+            }))
+          );
+
+          if (result.code === 0) {
+            return Redacted.make(result.stdout);
+          }
+
+          return yield* Effect.fail({
+            code: result.code,
+            kind: leaseFailure(result.stderrTail ?? "", result.stdout),
+          });
+        }).pipe(
+          Effect.retry({
+            schedule: Schedule.spaced("100 millis"),
+            times: 2,
+            while: ({ kind }) =>
+              kind === "timed out" || kind === "store not answering",
+          }),
+          Effect.mapError(
+            ({ code, kind }) =>
+              new SecretError({
+                reason: `Secret store refused the identity lease: ${kind} (${code === undefined ? "no exit code" : `exit ${code}`})`,
+              })
+          )
         );
       }),
     });
