@@ -20,15 +20,9 @@ const deadline = "Mailbox did not answer within the request deadline";
 
 const pause = "The nightly backup may have paused mail.";
 
-const pacific = new Intl.DateTimeFormat("en-US", {
-  hour: "numeric",
-  minute: "2-digit",
-  timeZone: "America/Los_Angeles",
-});
-
 export const backupNotice = (code: string, reason: string, now: number) => {
   const elapsed = now % 86_400_000;
-  const end = 690 * 60_000;
+  const end = 750 * 60_000;
 
   if (elapsed < 630 * 60_000 || elapsed >= end) {
     return [];
@@ -42,10 +36,10 @@ export const backupNotice = (code: string, reason: string, now: number) => {
     return [];
   }
 
-  const cutoff = `${pacific.format(now - elapsed + end)} PT`;
-
   if (code === "NotAttempted") {
-    return [`${pause} Nothing was sent; try again after ${cutoff}.`];
+    return [
+      `${pause} Nothing was sent. The pause usually lasts under 5 minutes. Try again shortly.`,
+    ];
   }
 
   if (code === "Uncertain") {
@@ -53,6 +47,8 @@ export const backupNotice = (code: string, reason: string, now: number) => {
   }
 
   return code === "Read"
-    ? [`${pause} If it still fails after ${cutoff}, treat it as an outage.`]
+    ? [
+        `${pause} The pause usually lasts under 5 minutes. If mail is still failing after 15 minutes, treat it as an outage.`,
+      ]
     : [];
 };

@@ -9,12 +9,14 @@ import {
   ConfigProvider,
   Console,
   Effect,
+  Fiber,
   FileSystem,
   Option,
   Result,
   Schema,
 } from "effect";
-import { HttpClient } from "effect/http";
+import { HttpClient, HttpClientError } from "effect/http";
+import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
 import { harness } from "../../../packages/pi-ratking/test/harness.ts";
@@ -25,6 +27,7 @@ import {
   ENDPOINT,
   fakeMailbox,
   people,
+  seeded,
   SERVICE,
   TESTER,
 } from "./fixture.ts";
@@ -49,6 +52,110 @@ const Doctor = Schema.fromJsonString(
       })
     ),
   })
+);
+
+it.effect.prop(
+  "during the backup window CLI send, doctor and whoami keep JSON clean and distinguish reads from uncertain sends",
+  [Label],
+  ([body]) =>
+    Effect.gen(function* backupWindow() {
+      yield* TestClock.setTime(Date.UTC(2026, 11, 24, 10, 55));
+
+      const fs = yield* FileSystem.FileSystem;
+      const who = yield* people;
+
+      const http = HttpClient.make((request) =>
+        Effect.fail(
+          new HttpClientError.HttpClientError({
+            reason: new HttpClientError.TransportError({
+              cause: new TypeError("fetch failed", {
+                cause: { code: "ECONNRESET" },
+              }),
+              request,
+            }),
+          })
+        )
+      );
+
+      const wiring = harness(yield* fs.makeTempDirectoryScoped(), http, [], {
+        reserved: { tester: { aliases: [], did: TESTER } },
+        secrets: seeded(who),
+      });
+
+      yield* Directory.use((directory) =>
+        directory.record("peer", who.peerDocument)
+      ).pipe(Effect.provide(wiring));
+
+      const run = (args: readonly string[]) => {
+        const out = captured();
+        const previous = process.exitCode;
+
+        return runRatking([...args, "--as", "tester"]).pipe(
+          Effect.provideService(Console.Console, out.console),
+          Effect.provideService(Wiring, wiring),
+          Effect.ensuring(
+            Effect.sync(() => {
+              process.exitCode = previous;
+            })
+          ),
+          Effect.as(out)
+        );
+      };
+
+      const send = yield* run([
+        "send",
+        "--to",
+        "peer",
+        "--body",
+        body,
+        "--json",
+      ]).pipe(Effect.forkChild);
+
+      yield* TestClock.adjust("30 seconds");
+
+      const sent = yield* Fiber.join(send);
+      const json = sent.stdout.join("\n");
+
+      expect(json).not.toContain("nightly backup");
+      expect(
+        yield* Schema.decodeEffect(
+          Schema.fromJsonString(
+            Schema.Struct({
+              error: Schema.Struct({ tag: Schema.String, why: Schema.String }),
+            })
+          )
+        )(json)
+      ).toMatchObject({
+        error: {
+          tag: "Uncertain",
+          why: "Admission not confirmed before the retry limit or caller deadline: Mailbox connection failed",
+        },
+      });
+      expect(sent.stderr.join("\n")).toContain(
+        "It may have landed; check before resending."
+      );
+
+      const doctor = yield* run(["doctor", "--json"]);
+      const result = doctor.stdout.join("\n");
+
+      expect(result).not.toContain("nightly backup");
+      expect(
+        (yield* Schema.decodeEffect(Doctor)(result)).checks
+      ).toContainEqual({
+        check: "mailbox",
+        detail: "Mailbox unreachable: Mailbox connection failed",
+        ok: false,
+      });
+
+      const me = yield* run(["whoami"]);
+      const text = me.stderr.join("\n");
+
+      expect(text).toContain(
+        "The nightly backup may have paused mail. The pause usually lasts under 5 minutes. If mail is still failing after 15 minutes, treat it as an outage."
+      );
+      expect(text).not.toContain("It may have landed");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 2 }, timeout: 30_000 }
 );
 
 for (const mode of ["script", "both"] as const) {
