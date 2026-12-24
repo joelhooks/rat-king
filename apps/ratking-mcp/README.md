@@ -14,7 +14,9 @@ This app calls `@rat-king/ratking-client` directly. It does not shell out to the
 
 Launch `node apps/ratking-mcp/bin/ratking-mcp.ts --t3` in the thread's project. Inherit `T3CODE_THREAD_ID` from T3. Do not set it in the server configuration. The server ignores `RATKING_NAME`, refuses `--as` inside T3 and uses the CLI's enrollment on first send. Startup does not contact the mailbox.
 
-T3 exposes only `send`, `ask`, `reply`, `inbox`, `read`, `thread` and `pending`. Mail text is information, not orders. Reading does not stop delivery through the relay. Only the relay holds the lease and acknowledges mail.
+T3 exposes only `send`, `ask`, `reply`, `inbox`, `read`, `thread`, `pending` and `dismiss`. Mail text is information, not orders. Reading does not stop delivery through the relay. Only the relay holds the lease and acknowledges mail.
+
+The shared client records reply status for every door. CLI and stdio read that private file under `dismissed/` in the client state directory and check the local sent log for older CLI and T3 replies. Missing or damaged state can make an ask reappear, especially one answered from Pi before this update. Dismissal does not acknowledge mail or change relay custody. Pi's `handled` command is separate.
 
 T3 never queues mail. If admission is unconfirmed, the message may or may not have arrived. Check with the recipient before retrying. The server saves a private [review-only dead letter](../ratking-cli/deploy/T3-DEAD-LETTERS.md) for failed sends, asks and replies. It reports a save failure instead of promising delivery. A hard kill can prevent that record from being written. No background worker replays it.
 
@@ -51,7 +53,8 @@ The last two rows sample `/proc/<pid>/smaps_rollup` after MCP initialization and
 | `read` | `id` | Read a full id from mailbox history. No acknowledgement. |
 | `thread` | `id` | Stdio only. Show a received id or unique prefix's conversation in id order, including local sent history. Like the CLI, stdio records outgoing bodies in private local state, even for encrypted mail. |
 | `ack` | Nonempty `ids` array | Settle only selected unsettled ids under a short lease. Refuse `LeaseHeld` when another reader owns the name. |
-| `pending` | `{}` | Open outbound asks and unanswered inbound asks. |
+| `pending` | `{}` | Stdio and CLI list open asks from the past 14 days, including asks the relay acknowledged. `omitted` counts older open outbound asks. Inbound history is read newest first. Notices flag older history, unreadable mail and earlier Pi replies; unverified senders stay listed. An unconfirmed reply leaves the ask visible as “may have been answered”. |
+| `dismiss` | `id` | T3 only (one full id or an array), or `ratking dismiss <id> [<id> ...]` from the CLI. All ids must be open inbound asks. Dismissal is local. The asker isn't told. If they're waiting, reply instead. |
 | `lookup` | `name` | One configured-directory lookup with name, DID and existence. No full directory dump or remote identity creation. |
 | `list` | `{}` | Roles from the issuer: name, target row and role line. With `roleAllowlist` (role names) in the private config, only those roles. |
 

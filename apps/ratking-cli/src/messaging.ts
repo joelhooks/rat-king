@@ -6,6 +6,11 @@ import {
 import { sendingOptions } from "@rat-king/ratking-client/compose";
 import { requireDeskEncryption } from "@rat-king/ratking-client/desk-encrypt";
 import { hostReaderRunning } from "@rat-king/ratking-client/host-reader";
+import {
+  dismissAsk,
+  dismissHelp,
+  localPending,
+} from "@rat-king/ratking-client/local-asks";
 import { Ask } from "@rat-king/ratking-client/operations";
 import {
   outboxStatusLine,
@@ -535,16 +540,47 @@ export const replyCommand = Command.make(
   )
 );
 
+export const dismissCommand = Command.make(
+  "dismiss",
+  {
+    ...commonFlags,
+    id: Argument.String("id").pipe(Argument.variadic({ min: 1 })),
+  },
+  (args) =>
+    peeking("dismiss", args, (me) =>
+      Effect.gen(function* dismiss() {
+        const document = yield* dismissAsk(
+          me,
+          yield* Inbox,
+          yield* RatKing,
+          args.id
+        );
+
+        return {
+          document,
+          lines: [
+            `Dismissed ${args.id.join(", ")} locally. The asker isn't told. If they're waiting, reply instead.`,
+          ],
+        };
+      })
+    )
+).pipe(Command.withDescription(dismissHelp));
+
 export const pendingCommand = Command.make("pending", commonFlags, (args) =>
-  peeking("pending", args, () =>
+  peeking("pending", args, (me) =>
     Effect.gen(function* pending() {
       const inbox = yield* Inbox;
       const ratking = yield* RatKing;
 
-      yield* inbox.peek();
+      const {
+        pending: asks,
+        omitted,
+        notices,
+        unreadable,
+      } = yield* localPending(me, inbox, ratking);
 
       const flushed = yield* ratking.flush.pipe(Effect.option);
-      const asks = yield* ratking.pending;
+
       const status = yield* ratking.status;
       const { outbox } = status;
       const now = yield* Clock.currentTimeMillis;
@@ -553,10 +589,13 @@ export const pendingCommand = Command.make("pending", commonFlags, (args) =>
         document: {
           asks: asks.map((ask) => ({
             id: ask.id,
+            notice: ask.notice ?? null,
             outbound: ask.outbound !== undefined,
             party: ask.outbound === undefined ? ask.from : ask.outbound.to,
             preview: ask.preview,
           })),
+          notices,
+          omitted,
           outbox: {
             failed: outbox?.failed ?? 0,
             oldestAt: Option.getOrNull(
@@ -566,6 +605,7 @@ export const pendingCommand = Command.make("pending", commonFlags, (args) =>
             receiptRepairs: outbox?.receiptRepairs ?? 0,
             unreadable: status.outboxUnreadable ?? null,
           },
+          unreadable,
         },
         lines: [
           ...Option.match(flushed, {
@@ -574,6 +614,7 @@ export const pendingCommand = Command.make("pending", commonFlags, (args) =>
           }),
           ...Option.toArray(outboxStatusLine(status, now)),
           ...pendingLines(asks),
+          ...notices,
         ],
       } satisfies Report;
     })

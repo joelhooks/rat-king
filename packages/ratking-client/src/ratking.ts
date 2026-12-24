@@ -57,6 +57,7 @@ import type { Scope } from "effect";
 import { HttpClient, HttpClientError } from "effect/http";
 
 import type { RetryEvent } from "../../mailbox-client/src/retry-metrics.ts";
+import { replyAttempt } from "./ask-resolutions.ts";
 import { AskJournal, askAge, openAsks } from "./asks.ts";
 import type { AskPorts, AsksApi, PendingAskValue } from "./asks.ts";
 import { forwardNames, senderName } from "./attend.ts";
@@ -433,6 +434,7 @@ export type ReadPageOptions = { readonly id: string } & (
   | { readonly scope: "unread" }
   | {
       readonly scope: "history";
+      readonly refreshAsks?: boolean;
       readonly beforeSeq?: number;
     }
 );
@@ -5235,6 +5237,10 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
   ) {
     const own = yield* awaitSelf;
 
+    if (options.scope === "history" && options.refreshAsks === true) {
+      yield* (yield* Deferred.await(asks)).reload;
+    }
+
     return yield* withClient(
       own,
       peersOf(yield* directory.documents),
@@ -6485,13 +6491,15 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         thread: record.value.thread ?? originalId,
       };
 
+      const attempt = replyAttempt(settings.state, own, record.value);
+
       const { delivered, sent } = yield* transmitQueued(
         target,
         body,
         replyOptions,
-        () => Effect.void,
+        attempt.start,
         options?.replyAll !== false
-      );
+      ).pipe(attempt.observe, withFiles);
 
       yield* copyOut(delivered, sent);
       yield* closeLoops(sent, id);

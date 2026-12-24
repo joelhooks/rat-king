@@ -15,6 +15,7 @@ import { doctorCommand, whoamiCommand } from "./identity.ts";
 import { inboxCommand, readCommand, threadCommand } from "./inbox.ts";
 import {
   askCommand,
+  dismissCommand,
   pendingCommand,
   replyCommand,
   sendCommand,
@@ -47,6 +48,7 @@ export const command = Command.make("ratking").pipe(
     readCommand,
     threadCommand,
     pendingCommand,
+    dismissCommand,
     whoamiCommand,
     doctorCommand,
     healthCommand,

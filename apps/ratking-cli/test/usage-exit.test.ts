@@ -24,6 +24,7 @@ const clientCommands = [
   ["read", true],
   ["thread", true],
   ["pending", false],
+  ["dismiss", true],
   ["whoami", false],
   ["doctor", false],
   ["health", true],

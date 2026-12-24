@@ -1,17 +1,22 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import { Directory } from "@rat-king/ratking-client/directory";
+import { dismissAsk, localPending } from "@rat-king/ratking-client/local-asks";
 import { secretName } from "@rat-king/ratking-client/name";
+import type { Peeked, ReadPageOptions } from "@rat-king/ratking-client/ratking";
 import { SecretKind } from "@rat-king/ratking-client/secret-guard";
+import { recordSent } from "@rat-king/ratking-client/sent";
 import { enrolThread } from "@rat-king/ratking-client/t3-enrollment";
 import {
   Arbitrary,
+  Clock,
   ConfigProvider,
   Console,
   Deferred,
   Effect,
   FileSystem,
   Layer,
+  Option,
   Schema,
 } from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
@@ -21,7 +26,12 @@ import {
   ownIdentity,
   PayloadJson,
   prepare,
+  tid,
 } from "../../../packages/mailbox-client/src/index.ts";
+import {
+  runAction,
+  ToolParams,
+} from "../../../packages/pi-ratking/src/tool.ts";
 import { harness } from "../../../packages/pi-ratking/test/harness.ts";
 import {
   Seed,
@@ -357,15 +367,22 @@ it.live.prop(
         yield* (yield* Directory).record("peer", who.peerDocument);
         const client = yield* stdio({ cwd, thread });
         const replyTo = incoming.event.envelope.aad.messageId;
+        const id = settled.event.envelope.aad.messageId;
+        expect(yield* client.call("pending")).toMatchObject({
+          omitted: 0,
+          pending: [{ id: replyTo }, { id }],
+        });
+        expect(
+          yield* client.call("dismiss", { id: id.slice(0, 8) })
+        ).toHaveProperty("failed");
+        expect(yield* client.call("dismiss", { id })).toEqual({
+          dismissed: id,
+        });
+        expect(yield* client.call("dismiss", { id })).toHaveProperty("failed");
         expect(yield* client.call("pending")).toMatchObject({
           pending: [{ id: replyTo }],
         });
-        yield* client.call("read", {
-          id: settled.event.envelope.aad.messageId,
-        });
-        expect(yield* client.call("pending")).toMatchObject({
-          pending: [{ id: replyTo }],
-        });
+        expect(fake.sends).toHaveLength(0);
 
         const folder = `${home}/.local/state/rats-nest/t3-dead-letters`;
 
@@ -454,7 +471,10 @@ it.live.prop(
           new Set(fake.sends.map((entry) => entry.aad.messageId)).size
         ).toBe(3);
         down = false;
-        yield* client.call("pending");
+        expect(yield* client.call("pending")).toHaveProperty(
+          "pending.0.notice",
+          "may have been answered"
+        );
         expect(
           yield* client.call("send", {
             message: "fresh",
@@ -472,6 +492,323 @@ it.live.prop(
       );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { ...runs, timeout: 120_000 }
+);
+
+it.live.prop(
+  "pending reads only the recent end of 23,000 messages and reports unverified senders, unreadable mail and older history",
+  [Schema.Int.check(Schema.isBetween({ maximum: 13, minimum: 1 }))],
+  ([days]) =>
+    Effect.gen(function* horizon() {
+      const { home } = yield* checkout;
+      const now = yield* Clock.currentTimeMillis;
+      const day = 86_400_000;
+
+      const incoming = (age: number, cc: boolean) => ({
+        encrypted: false,
+        received: {
+          body: "ask",
+          cc,
+          did: "did:web:peer.agents.example.invalid",
+          from: "peer",
+          id: tid(now - age * day, 0),
+          kind: "ask" as const,
+          label: Option.none<string>(),
+          replyTo: Option.none<string>(),
+          summary: Option.none<string>(),
+          to: "tester",
+          verified: true,
+        },
+        redelivered: false,
+        seq: age,
+        state: "acked",
+      });
+
+      const recent = incoming(days, false);
+
+      const pages: number[] = [];
+
+      const owner = { did: "did:web:tester.example.invalid", name: "tester" };
+
+      const inbox = {
+        readPage: (options: ReadPageOptions) => {
+          const end =
+            options.scope === "history" ? (options.beforeSeq ?? 23_001) : 0;
+
+          pages.push(end);
+
+          const messages: Peeked[] = Array.from({ length: 100 }, (_, index) => {
+            const seq = end - index - 1;
+
+            return { ...incoming(seq > 22_800 ? 0 : days + 14, true), seq };
+          });
+
+          if (end === 23_001) {
+            messages[1] = { ...incoming(days + 14, false), seq: 22_999 };
+            messages[2] = {
+              ...incoming(0, false),
+              invalidSignature: true,
+              seq: 22_998,
+            };
+          }
+
+          if (end === 22_901) {
+            messages[0] = {
+              ...recent,
+              received: { ...recent.received, verified: false },
+            };
+          }
+
+          return Effect.succeed({
+            messages,
+            ...(end > 101 ? { nextBeforeSeq: end - 100 } : undefined),
+            unreadable:
+              end === 23_001
+                ? [
+                    {
+                      id: tid(now, 2),
+                      reason: "invalid",
+                      senderDid: "unknown",
+                      seq: 23_000,
+                    },
+                  ]
+                : [],
+          });
+        },
+      };
+
+      const oldId = tid(now - 20 * day, 0);
+
+      const peer = {
+        did: recent.received.did,
+        id: oldId,
+        summary: "old",
+        to: "peer",
+      };
+
+      const client = {
+        pending: Effect.succeed([
+          {
+            answered: false,
+            ask: true,
+            did: peer.did,
+            from: "peer",
+            id: oldId,
+            outbound: {
+              ...peer,
+              sentAt: now - 20 * day,
+              state: "pending" as const,
+            },
+            preview: "old",
+          },
+        ]),
+      };
+
+      const wiring = harness(home, fakeMailbox([]).http);
+
+      yield* recordSent({
+        body: "prior reply",
+        from: owner.name,
+        id: tid(now, 8),
+        replyTo: recent.received.id,
+        seq: 1,
+        summary: "prior reply",
+        thread: recent.received.id,
+        to: "peer",
+      }).pipe(Effect.provide(wiring));
+
+      const result = yield* localPending(owner, inbox, client).pipe(
+        Effect.provide(wiring)
+      );
+
+      expect(pages).toEqual([23_001, 22_901, 22_801]);
+      expect(result).toMatchObject({
+        omitted: 1,
+        pending: [{ id: recent.received.id, notice: "sender not verified" }],
+        unreadable: 2,
+      });
+      expect(result.notices.join(" ")).toContain("Older inbound");
+      expect(
+        yield* dismissAsk(owner, inbox, client, [recent.received.id]).pipe(
+          Effect.provide(wiring)
+        )
+      ).toHaveProperty("dismissed", recent.received.id);
+      expect(
+        (yield* localPending(owner, inbox, client).pipe(Effect.provide(wiring)))
+          .pending
+      ).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  runs
+);
+
+it.live.prop(
+  "CLI and MCP agree on acknowledged asks, local dismissal, file recovery and confirmed replies across doors",
+  [hex],
+  ([tail]) =>
+    Effect.gen(function* sharedPending() {
+      const { cwd, home } = yield* checkout;
+      const fs = yield* FileSystem.FileSystem;
+      const thread = `a${tail}`;
+      const name = `sample/t3-${thread}`;
+
+      const who = yield* peopleFor(
+        `did:web:sample.t3-${thread}.agents.example.invalid`
+      );
+
+      const mails = yield* Effect.forEach([1, 2, 3], (seq) =>
+        mail(who, seq, "acked", {
+          body: `ask ${seq}`,
+          cc: [],
+          kind: seq === 3 ? "message" : "ask",
+          to: name,
+        })
+      );
+
+      const ids = mails.map((item) => item.event.envelope.aad.messageId);
+      const first = ids[0] ?? "";
+      const second = ids[1] ?? "";
+      const fake = fakeMailbox(mails);
+      const secrets = new Map([[secretName(name), JSON.stringify(who.tester)]]);
+
+      const wiring = () =>
+        harness(home, fake.http, [], { secrets }).pipe(
+          Layer.provideMerge(environment(home, thread))
+        );
+
+      const cli = Effect.fn("T3.cli")(function* cli(args: readonly string[]) {
+        const capture = captured();
+        yield* runRatking([...args, "--json"]).pipe(
+          Effect.provideService(Console.Console, capture.console),
+          Effect.provideService(Cwd, cwd),
+          Effect.provideService(Wiring, Layer.fresh(wiring()))
+        );
+
+        return yield* Schema.decodeEffect(Schema.fromJsonString(Schema.Json))(
+          capture.stdout.join("\n")
+        );
+      });
+
+      yield* Effect.gen(function* exercise() {
+        yield* enrolThread(thread, cwd);
+        yield* (yield* Directory).record("peer", who.peerDocument);
+        const client = yield* stdio({ cwd, thread });
+
+        const check = Effect.fn("T3.checkPending")(function* checkPending(
+          expected: readonly string[]
+        ) {
+          const rows = expected.map((id) => ({ id }));
+          expect(yield* client.call("pending")).toMatchObject({
+            omitted: 0,
+            pending: rows,
+          });
+          expect(yield* cli(["pending"])).toMatchObject({
+            asks: rows,
+            omitted: 0,
+          });
+        });
+
+        yield* recordSent({
+          body: "other conversation",
+          from: name,
+          id: tid(yield* Clock.currentTimeMillis, 9),
+          replyTo: first,
+          seq: 1,
+          summary: "other conversation",
+          thread: first,
+          to: "other",
+        });
+        yield* check([first, second]);
+        expect(
+          yield* client.call("dismiss", { id: ids[2] ?? "" })
+        ).toHaveProperty("failed");
+        expect(yield* cli(["dismiss", first])).toHaveProperty(
+          "dismissed",
+          first
+        );
+        yield* check([second]);
+        const file = `${home}/dismissed/sample.t3-${thread}.json`;
+        expect((yield* fs.stat(file)).mode % 0o1000).toBe(0o600);
+        const saved = yield* fs.readFileString(file);
+
+        for (const identity of [who.tester.did, who.peer.did]) {
+          yield* fs.writeFileString(
+            file,
+            saved.replace(identity, "did:web:unrelated.example.invalid")
+          );
+          yield* check([first, second]);
+        }
+
+        yield* fs.writeFileString(file, "[");
+        yield* check([first, second]);
+        expect(yield* client.call("dismiss", { id: second })).toHaveProperty(
+          "dismissed",
+          second
+        );
+        yield* check([first]);
+        yield* fs.remove(file);
+        yield* check([first, second]);
+        expect(
+          yield* client.call("dismiss", { id: [first, ids[2] ?? ""] })
+        ).toHaveProperty("failed");
+        yield* check([first, second]);
+        expect(yield* cli(["dismiss", first, second])).toHaveProperty(
+          "dismissed",
+          [first, second]
+        );
+        yield* check([]);
+        yield* fs.remove(file);
+        expect(
+          yield* client.call("dismiss", { id: [first, second] })
+        ).toHaveProperty("dismissed", [first, second]);
+        yield* check([]);
+        yield* fs.remove(file);
+        expect(
+          yield* client.call("reply", {
+            message: secretOf("github-token", 17),
+            replyTo: first,
+            summary: "blocked",
+          })
+        ).toHaveProperty("failed", "SecretInMessage");
+        expect(yield* cli(["pending"])).toMatchObject({
+          asks: [{ notice: null }, { notice: null }],
+        });
+        expect(fake.sends).toHaveLength(0);
+        expect(
+          yield* cli(["reply", first, "--body", "done", "--summary", "done"])
+        ).toHaveProperty("delivered");
+        yield* check([second]);
+        expect(
+          yield* client.call("reply", {
+            message: "ok",
+            replyTo: second,
+            summary: "ok",
+          })
+        ).toHaveProperty("delivered");
+        yield* check([]);
+        yield* fs.remove(file);
+        yield* check([]);
+        yield* fs.remove(`${home}/sent/sample.t3-${thread}.jsonl`);
+        yield* check([first, second]);
+
+        const params = yield* Schema.decodeUnknownEffect(ToolParams)({
+          action: "reply",
+          message: "from Pi",
+          replyTo: first,
+          summary: "answer",
+        });
+
+        expect(
+          yield* runAction("ratking", "10 minutes", params)
+        ).toHaveProperty("isError", false);
+        yield* check([second]);
+        expect(fake.sends).toHaveLength(3);
+        expect(
+          fake.calls.some((call) =>
+            /\.(?:acquireLease|ack|deliver)$/u.test(call.nsid)
+          )
+        ).toBe(false);
+      }).pipe(Effect.provide(wiring()));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  runs
 );
 
 it.live.prop(
@@ -540,8 +877,22 @@ it.live.prop(
       const { cwd, home } = yield* checkout;
       const fs = yield* FileSystem.FileSystem;
       const thread = `c${tail}`;
-      const who = yield* people;
-      const fake = fakeMailbox([]);
+      const name = `sample/t3-${thread}`;
+
+      const who = yield* peopleFor(
+        `did:web:sample.t3-${thread}.agents.example.invalid`
+      );
+
+      const incoming = yield* mail(who, 1, "acked", {
+        body: "question",
+        cc: [],
+        kind: "ask",
+        to: name,
+      });
+
+      const replyTo = incoming.event.envelope.aad.messageId;
+      const secrets = new Map([[secretName(name), JSON.stringify(who.tester)]]);
+      const fake = fakeMailbox([incoming]);
       const started = yield* Deferred.make<boolean>();
 
       const http = HttpClient.make((request) =>
@@ -550,21 +901,25 @@ it.live.prop(
           : fake.http.execute(request)
       );
 
+      const wiring = harness(home, http, [], { secrets }).pipe(
+        Layer.provideMerge(environment(home, thread))
+      );
+
       yield* Effect.gen(function* interrupt() {
+        yield* enrolThread(thread, cwd);
         yield* (yield* Directory).record("peer", who.peerDocument);
         const client = yield* stdio({ cwd, thread });
         yield* client
-          .call("send", { message: tail, summary: "stop", to: "peer" })
+          .call("reply", { message: tail, replyTo, summary: "stop" })
           .pipe(Effect.forkScoped);
         yield* Deferred.await(started);
-      }).pipe(
-        Effect.scoped,
-        Effect.provide(
-          harness(home, http).pipe(
-            Layer.provideMerge(environment(home, thread))
-          )
-        )
-      );
+      }).pipe(Effect.scoped, Effect.provide(wiring));
+      yield* Effect.gen(function* reopen() {
+        const client = yield* stdio({ cwd, thread });
+        expect(yield* client.call("pending")).toMatchObject({
+          pending: [{ id: replyTo, notice: "may have been answered" }],
+        });
+      }).pipe(Effect.provide(Layer.fresh(wiring)));
       const folder = `${home}/.local/state/rats-nest/t3-dead-letters`;
       const files = yield* fs.readDirectory(folder);
       expect(files).toHaveLength(1);
@@ -636,6 +991,7 @@ it.live.prop(
 
         expect(tools.map((tool) => tool.name).toSorted()).toEqual([
           "ask",
+          "dismiss",
           "inbox",
           "pending",
           "read",

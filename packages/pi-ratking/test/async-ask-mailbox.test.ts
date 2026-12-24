@@ -61,7 +61,7 @@ it.live.prop(
   [Schema.String, Schema.Boolean, Schema.Boolean],
   ([summary, blocking, modern]) =>
     Effect.forEach(
-      ["acked", "expired", "delegated"] as const,
+      ["acked", "expired", "delegated", "otherSender"] as const,
       (outcome) =>
         Effect.gen(function* mailboxProof() {
           const fs = yield* FileSystem.FileSystem;
@@ -296,6 +296,19 @@ it.live.prop(
             const directory = yield* Directory;
             receiverDocument = (yield* directory.resolve("tester")).document;
           }).pipe(Effect.scoped, Effect.provide(layer));
+          const file = `${state}/asks/tester.json`;
+
+          if (outcome === "otherSender") {
+            const saved = yield* fs.readFileString(file);
+            yield* fs.writeFileString(
+              file,
+              saved.replace(
+                `"did":"${peer.did}"`,
+                '"did":"did:web:unrelated.agents.example.invalid"'
+              )
+            );
+          }
+
           const nudged = yield* Deferred.make<boolean>();
           let nudgeCount = 0;
           let waiting = false;
@@ -312,6 +325,12 @@ it.live.prop(
                   nudgeCount += 1;
                   expect(deliveryMode(inbound)).toBe("nextTurn");
                   yield* Deferred.succeed(nudged, true);
+
+                  return;
+                }
+
+                if (outcome === "otherSender") {
+                  yield* Deferred.succeed(output, inbound);
 
                   return;
                 }
@@ -412,10 +431,9 @@ it.live.prop(
             });
 
             yield* Deferred.await(nudged).pipe(Effect.timeout("5 seconds"));
-            const file = `${state}/asks/tester.json`;
             const saved = yield* fs.readFileString(file);
 
-            if (outcome === "acked") {
+            if (outcome === "acked" || outcome === "otherSender") {
               yield* fs.writeFileString(file, "[");
             } else if (outcome === "expired") {
               const newer = saved.replace(
@@ -429,7 +447,15 @@ it.live.prop(
 
             yield* answer;
 
-            yield* Deferred.await(output).pipe(Effect.timeout("5 seconds"));
+            const displayed = yield* Deferred.await(output).pipe(
+              Effect.timeout("5 seconds")
+            );
+
+            if (outcome === "otherSender") {
+              expect(displayed.askSummary).toBeUndefined();
+
+              return;
+            }
 
             if (outcome !== "delegated") {
               yield* fs.writeFileString(file, saved);

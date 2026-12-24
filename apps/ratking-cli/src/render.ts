@@ -122,11 +122,13 @@ export const holderLine = (holder: Option.Option<LeaseHolder>) =>
         : `lease expired ${value.expiresAt}, last held by ${value.session}`,
   });
 
-export const pendingLines = (asks: readonly Received[]) =>
+export const pendingLines = (
+  asks: readonly (Received & { readonly notice?: string })[]
+) =>
   asks.length === 0
     ? ["🐀 pending · none"]
     : asks.map((ask) =>
         ask.outbound === undefined
-          ? `🐀 ask from ${ask.from} · ${short(ask.id)} · ${oneLine(ask.preview)}`
+          ? `🐀 ask from ${ask.from} · ${ask.id} · ${oneLine(ask.preview)}${ask.notice === undefined ? "" : ` · ${ask.notice}`}`
           : `🐀 asked ${ask.outbound.to} · ${short(ask.id)} · ${oneLine(ask.outbound.summary)}`
       );

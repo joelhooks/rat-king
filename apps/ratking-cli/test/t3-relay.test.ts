@@ -174,6 +174,7 @@ it("fences every registered operator command in T3", () => {
     "ask",
     "attention",
     "delivery",
+    "dismiss",
     "doctor",
     "envelope",
     "filter",

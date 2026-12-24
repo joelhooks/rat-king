@@ -4,6 +4,11 @@ import { sendingOptions } from "@rat-king/ratking-client/compose";
 import { Settings } from "@rat-king/ratking-client/config";
 import { Directory } from "@rat-king/ratking-client/directory";
 import {
+  dismissAsk,
+  dismissHelp,
+  localPending,
+} from "@rat-king/ratking-client/local-asks";
+import {
   Ask,
   messageFields,
   Whoami,
@@ -120,7 +125,7 @@ const base = Toolkit.make(
     .annotate(Tool.Readonly, true)
 );
 
-const tools = Toolkit.make(
+const stdioTools = Toolkit.make(
   ...Object.values(base.tools),
   Tool.make("thread", {
     description: `Show the conversation of a received message id or unique prefix, oldest first, including local sends. ${mailInstructions}`,
@@ -131,7 +136,19 @@ const tools = Toolkit.make(
     .annotate(Tool.Readonly, true)
 );
 
+const tools = Toolkit.make(
+  ...Object.values(stdioTools.tools),
+  Tool.make("dismiss", {
+    description: dismissHelp,
+    parameters: Schema.Struct({
+      id: Schema.Union([Text, Schema.NonEmptyArray(Text)]),
+    }),
+    success: Schema.Json,
+  }).annotate(Tool.Destructive, false)
+);
+
 const t3Tools = Toolkit.make(
+  tools.tools.dismiss,
   tools.tools.send,
   tools.tools.ask,
   tools.tools.reply,
@@ -413,60 +430,49 @@ const makeHandlers = Effect.fn("RatkingMcp.makeHandlers")(
         );
       });
 
-    const scan = (all: boolean) =>
-      Effect.gen(function* pages() {
-        const found: { afterSeq: number; messages: readonly Peeked[] }[] = [];
+    const pages = Effect.gen(function* pages() {
+      const found: { afterSeq: number; messages: readonly Peeked[] }[] = [];
 
-        let afterSeq = 0;
+      let afterSeq = 0;
 
-        while (true) {
-          const page = yield* inbox.peek({
-            afterSeq,
-            all,
-            refreshAsks: !all && afterSeq === 0,
-          });
+      while (true) {
+        const page = yield* inbox.peek({
+          afterSeq,
+          all: true,
+        });
 
-          found.push({ afterSeq, messages: page.messages });
+        found.push({ afterSeq, messages: page.messages });
 
-          if (page.hasMore !== true) {
-            return found;
-          }
-
-          if (page.throughSeq <= afterSeq) {
-            return yield* new NotDelivered({
-              code: "NotAttempted",
-              reason:
-                "Mailbox cursor did not advance. Retry inbox; no acknowledgement was attempted.",
-            });
-          }
-
-          afterSeq = page.throughSeq;
+        if (page.hasMore !== true) {
+          return found;
         }
-      });
 
-    const pages = scan(true);
+        if (page.throughSeq <= afterSeq) {
+          return yield* new NotDelivered({
+            code: "NotAttempted",
+            reason:
+              "Mailbox cursor did not advance. Retry inbox; no acknowledgement was attempted.",
+          });
+        }
+
+        afterSeq = page.throughSeq;
+      }
+    });
 
     const pendingAsks = Effect.gen(function* pendingAsks() {
-      const unsettled = Predicate.isString(session)
-        ? undefined
-        : new Set(
-            (yield* scan(false)).flatMap((page) =>
-              page.messages.map((item) => item.received.id)
-            )
-          );
+      if (!stdio) {
+        return {
+          pending: (yield* ratking.pending).map((item) => ({ ...item })),
+        };
+      }
 
-      const pending = yield* ratking.pending;
+      const { pending, ...counts } = yield* localPending(
+        yield* attached(false),
+        inbox,
+        ratking
+      );
 
-      return {
-        pending: pending
-          .filter(
-            (item) =>
-              unsettled === undefined ||
-              item.outbound !== undefined ||
-              unsettled.has(item.id)
-          )
-          .map((item) => ({ ...item })),
-      };
+      return { ...counts, pending: pending.map((item) => ({ ...item })) };
     });
 
     return tools.of({
@@ -545,6 +551,12 @@ const makeHandlers = Effect.fn("RatkingMcp.makeHandlers")(
 
             return { delivered: delivery(asking.delivered) };
           })
+        ),
+      dismiss: ({ id }) =>
+        named(
+          Effect.flatMap(attached(false), (me) =>
+            dismissAsk(me, inbox, ratking, Predicate.isString(id) ? [id] : id)
+          )
         ),
       inbox: ({ after }) =>
         citizen === undefined
@@ -724,7 +736,10 @@ export const registration = (name: string, citizen?: CitizenTools) =>
   );
 
 export const stdioRegistration = (session: string | ThreadSession) =>
-  (Predicate.isString(session)
-    ? McpServer.toolkit(tools)
-    : McpServer.toolkit(t3Tools)
-  ).pipe(Layer.provide(tools.toLayer(makeHandlers(session, true))));
+  Predicate.isString(session)
+    ? McpServer.toolkit(stdioTools).pipe(
+        Layer.provide(tools.toLayer(makeHandlers(session, true)))
+      )
+    : McpServer.toolkit(t3Tools).pipe(
+        Layer.provide(tools.toLayer(makeHandlers(session, true)))
+      );
