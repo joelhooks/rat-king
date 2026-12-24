@@ -100,6 +100,8 @@ const identity = Schema.Struct({
 
 const pointerPollAndBuildBudget = "75 seconds";
 
+const versionBudget = "15 seconds";
+
 const deployReceipt = Schema.fromJsonString(
   Schema.Struct({
     dry_run: Schema.Literal(false),
@@ -228,7 +230,7 @@ export const DeploymentProvider = () =>
       const shell = yield* HostShell;
       const http = yield* HttpClient.HttpClient;
 
-      const version = Effect.fn("Celld.Deployment.version")(function* version(
+      const askVersion = Effect.fn("Celld.Deployment.askVersion")(function* ask(
         props: DeploymentProps
       ) {
         const response = yield* http.get(
@@ -263,6 +265,27 @@ export const DeploymentProvider = () =>
         }
 
         return true;
+      });
+
+      const version = (props: DeploymentProps) =>
+        askVersion(props).pipe(
+          Effect.timeoutOrElse({
+            duration: versionBudget,
+            orElse: () =>
+              Effect.fail(
+                new DeploymentError({
+                  reason: `Worker did not answer its version request within ${versionBudget}`,
+                })
+              ),
+          })
+        );
+
+      const serving = Effect.fn("Celld.Deployment.serving")(function* serving(
+        props: DeploymentProps
+      ) {
+        const answer = yield* version(props).pipe(Effect.result);
+
+        return Result.isSuccess(answer) && answer.success;
       });
 
       const waitForAdoption = Effect.fn("Celld.Deployment.waitForAdoption")(
@@ -414,14 +437,7 @@ export const DeploymentProvider = () =>
             return { action: "update" };
           }
 
-          const observed = yield* version(news).pipe(Effect.result);
-
-          return {
-            action:
-              Result.isSuccess(observed) && observed.success
-                ? "noop"
-                : "update",
-          };
+          return { action: (yield* serving(news)) ? "noop" : "update" };
         }),
         list: () => Effect.succeed([]),
         read: Effect.fn("Celld.Deployment.read")(function* read({
@@ -455,7 +471,9 @@ export const DeploymentProvider = () =>
             return absent;
           }
 
-          if (!(yield* version(olds))) {
+          const answer = yield* version(olds).pipe(Effect.result);
+
+          if (Result.isSuccess(answer) && !answer.success) {
             return absent;
           }
 
@@ -490,15 +508,17 @@ export const DeploymentProvider = () =>
         }),
         reconcile: Effect.fn("Celld.Deployment.reconcile")(function* reconcile({
           news,
+          olds,
           output,
         }) {
           yield* validate(news);
           const directory = yield* shell.stat(news.directory);
 
           if (
+            olds === undefined &&
             output?.sha256 === fingerprint(news) &&
             (yield* installed(news)) &&
-            (yield* version(news))
+            (yield* serving(news))
           ) {
             return output;
           }
