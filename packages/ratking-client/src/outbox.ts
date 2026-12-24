@@ -471,7 +471,12 @@ const queuedDelivery = Effect.fn("Outbox.queuedDelivery")(
     let pending = false;
     let deliverBy: string | undefined;
 
-    for (const name of yield* matchingFiles(paths.queue, id)) {
+    const matches = yield* matchingFiles(paths.queue, id);
+
+    const files =
+      matches.length === 0 ? yield* matchingFiles(paths.queue, id) : matches;
+
+    for (const name of files) {
       const raw = yield* fs.readFileString(path.join(paths.queue, name));
       const entry = yield* decodeEntry(name, raw);
 

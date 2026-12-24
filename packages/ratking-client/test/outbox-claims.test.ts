@@ -209,7 +209,7 @@ const parkedHead = (paths: Outbox.OutboxPaths, count: number) =>
   });
 
 it.effect.prop(
-  "delivery follows a queue rename into a claim, acceptance or refusal without an unknown gap",
+  "delivery follows a queue rename missed during listing or reading into a claim, acceptance or refusal",
   [Schema.Int.check(Schema.isBetween({ maximum: 4, minimum: 1 }))],
   ([count]) =>
     Effect.gen(function* movingDelivery() {
@@ -238,10 +238,26 @@ it.effect.prop(
               ).pipe(Effect.asVoid, Effect.orDie);
 
         let moved = false;
+        let missed = false;
 
         const observed = yield* lookup.pipe(
           Effect.provideService(FileSystem.FileSystem, {
             ...fs,
+            readDirectory: (directory, options) => {
+              if (directory !== paths.queue || missed) {
+                return fs.readDirectory(directory, options);
+              }
+
+              missed = true;
+
+              return fs
+                .readDirectory(directory, options)
+                .pipe(
+                  Effect.map((files) =>
+                    files.filter((name) => !name.includes(id))
+                  )
+                );
+            },
             readFileString: (file, encoding) => {
               if (file !== queuedFile || moved) {
                 return fs.readFileString(file, encoding);
@@ -257,7 +273,7 @@ it.effect.prop(
           })
         );
 
-        expect(moved).toBe(true);
+        expect(missed).toBe(true);
         expect(observed).toEqual(
           {
             accept: { id, state: "delivered" },
