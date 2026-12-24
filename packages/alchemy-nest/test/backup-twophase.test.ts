@@ -104,7 +104,13 @@ with tempfile.TemporaryDirectory() as tmp:
             replacement = data/'seaweedfs/vol.new'
             replacement.write_bytes(bytes(range(255, -1, -1)) * 900)
             os.replace(replacement, volume)
-        run('snapshot', str(staging))
+        report = run('snapshot', str(staging))
+        measured = json.loads(report.split(' ', 1)[1])['timing']
+        assert measured['coldCopy'] == (phase == 'bad-manifest')
+        assert measured['tailFiles'] == int(phase in ['append', 'interior-corruption'])
+        if phase == 'append':
+            assert measured['copiedBytes'] >= len(b'appended' * 100)
+            assert measured['copiedBytes'] <= len(b'appended' * 100) + len(b'fresh')
         if phase == 'interior-corruption':
             try:
                 run('pack', str(staging))

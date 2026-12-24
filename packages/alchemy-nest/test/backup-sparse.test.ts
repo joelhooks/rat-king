@@ -44,7 +44,20 @@ with tempfile.TemporaryDirectory() as tmp:
     run('precopy', str(staging))
     for key, (before, after) in zip(keys, layouts):
         write_layout(data/key, after)
-    run('snapshot', str(staging))
+    reads = []
+    pread = os.pread
+    def measure(*args):
+        chunk = pread(*args)
+        reads.append(len(chunk))
+        return chunk
+    try:
+        os.pread = measure
+        report = run('snapshot', str(staging))
+    finally:
+        os.pread = pread
+    measured = json.loads(report.split(' ', 1)[1])['timing']
+    assert measured['copiedBytes'] == sum(reads)
+    assert measured['fallbackFiles'] == len(keys)
     entries = json.loads((staging/'entries.json').read_text())
     for key in keys:
         source, staged = data/key, staging/key
