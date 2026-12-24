@@ -8,9 +8,14 @@ import { localExec } from "../src/local-exec.ts";
 
 const fixture = String.raw`
 import base64, contextlib, io, json, os, pathlib, re, subprocess, sys, tempfile
-script, phase = sys.argv[1], sys.argv[2]
+script, phases = sys.argv[1], json.loads(sys.argv[2])
+compiled = compile(script, 'backup', 'exec')
+def check_descriptor(fd):
+    os.fstat(fd)
+os.fsync = check_descriptor
+os.syncfs = check_descriptor
 payloads = [base64.b64decode(value) for value in json.loads(sys.argv[3])]
-with tempfile.TemporaryDirectory() as tmp:
+def exercise(phase, tmp):
     root = pathlib.Path(tmp).resolve()
     data, backup = root/'data', root/'backup'
     data.mkdir(); backup.mkdir()
@@ -31,11 +36,14 @@ with tempfile.TemporaryDirectory() as tmp:
         other.write_bytes(bytes(range(256)) * 800)
         os.utime(other, ns=(10**18, 10**18))
     def command(argv, **kwargs):
+        if argv[0] == 'sync':
+            assert argv == ['sync', '-f', '--', str(staging)]
+            return subprocess.CompletedProcess(argv, 0)
         if argv[0] == 'findmnt':
             return subprocess.CompletedProcess(argv, 0, str(backup)+'\n', '')
         return subprocess.CompletedProcess(argv, 0, 'ActiveState=inactive\nResult=success\n', '')
     subprocess.run = command
-    def run(action, *args, source=script):
+    def run(action, *args, source=compiled):
         sys.argv = ['backup', action, str(data), str(backup), *args, *(['1490'] if action == 'precopy' else [])]
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -50,8 +58,7 @@ with tempfile.TemporaryDirectory() as tmp:
     if phase == 'cold':
         run('snapshot', str(staging))
         same(staging)
-        print('TWOPHASE_PASSED')
-        sys.exit(0)
+        return
     if phase == 'budget':
         shortened, replacements = re.subn(r'^SNAPSHOT_BUDGET = \d+$', 'SNAPSHOT_BUDGET = 1', script, flags=re.MULTILINE)
         assert replacements == 1
@@ -61,8 +68,7 @@ with tempfile.TemporaryDirectory() as tmp:
             raise AssertionError('Budget did not fire')
         except RuntimeError as error:
             assert str(error) == 'Snapshot copy exceeded its stop budget', str(error)
-        print('TWOPHASE_PASSED')
-        sys.exit(0)
+        return
     assert run('precopy', str(staging)) == 'BACKUP_PRECOPY_DONE'
     assert (staging/'precopy.json').is_file()
     kept = (staging/'seaweedfs/keep').stat().st_ino
@@ -124,8 +130,7 @@ with tempfile.TemporaryDirectory() as tmp:
         if phase == 'append':
             assert staged_volume.stat().st_ino == volume_inode
             run('pack', str(staging))
-        print('TWOPHASE_PASSED')
-        sys.exit(0)
+        return
     for index in range(len(payloads)):
         tree_name = ['celld', 'seaweedfs'][index % 2]
         path = data/tree_name/('d' + str(index % 3))/('f' + str(index))
@@ -146,7 +151,11 @@ with tempfile.TemporaryDirectory() as tmp:
     if phase == 'delta':
         assert (staging/'seaweedfs/keep').stat().st_ino == kept, 'Unchanged file was copied again'
     assert not [p for p in staging.rglob('*') if p.name.endswith('.rk-tmp')]
-    print('TWOPHASE_PASSED')
+
+for phase in phases:
+    with tempfile.TemporaryDirectory() as tmp:
+        exercise(phase, tmp)
+    print(phase, flush=True)
 `;
 
 const phases = [
@@ -176,21 +185,19 @@ it.effect.prop(
     Effect.gen(function* twoPhase() {
       const shell = yield* localExec;
 
-      for (const phase of phases) {
-        const result = yield* shell.exec([
-          "python3",
-          "-c",
-          fixture,
-          backupScript,
-          phase,
-          JSON.stringify(
-            payloads.map((payload) => Buffer.from(payload).toString("base64"))
-          ),
-        ]);
+      const result = yield* shell.exec([
+        "python3",
+        "-c",
+        fixture,
+        backupScript,
+        JSON.stringify(phases),
+        JSON.stringify(
+          payloads.map((payload) => Buffer.from(payload).toString("base64"))
+        ),
+      ]);
 
-        expect(result.stdout.trim(), phase).toBe("TWOPHASE_PASSED");
-        expect(result.code, phase).toBe(0);
-      }
+      expect(result.stdout.trim().split("\n")).toEqual(phases);
+      expect(result.code).toBe(0);
     }).pipe(Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 6 } }
 );
