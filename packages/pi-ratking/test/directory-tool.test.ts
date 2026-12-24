@@ -1,5 +1,6 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
+import * as ListNames from "@rat-king/lexicon/identity.listNames";
 import { Directory } from "@rat-king/ratking-client/directory";
 import { didFor } from "@rat-king/ratking-client/name";
 import { RatKing, ReaderState } from "@rat-king/ratking-client/ratking";
@@ -116,6 +117,84 @@ it.live.prop(
         expect(prefix.text).not.toContain("did:");
         expect(prefix.text).not.toContain("- reserved/desk");
 
+        for (const include of [false, true]) {
+          const name = "reserved/desk";
+
+          const row = {
+            did: peer.did,
+            document: wireDoc,
+            name,
+            status: "live",
+          };
+
+          const lookup = yield* runAction("ratking", 1000, {
+            action: "list",
+            match: name,
+          }).pipe(
+            Effect.provideService(
+              RatKing,
+              RatKing.of({
+                ...ratking,
+                directory: () =>
+                  Schema.decodeUnknownEffect(ListNames.Output)({
+                    names: include ? [row] : [],
+                  }).pipe(Effect.orDie),
+                list: Effect.die("matched names must not need a broad scan"),
+              })
+            )
+          );
+
+          expect(lookup.text.split(`- ${name}`)).toHaveLength(2);
+          expect(lookup.text).toContain(
+            `(alias team) · reserved · ${include ? "live" : "non-retired"}`
+          );
+          expect(lookup.text).not.toContain("did:");
+        }
+
+        for (const match of ["fresh/", `fresh/${typo}`]) {
+          const name = `fresh/${typo}`;
+
+          const search = yield* runAction("ratking", 1000, {
+            action: "list",
+            match,
+          }).pipe(
+            Effect.provideService(
+              RatKing,
+              RatKing.of({
+                ...ratking,
+                directory: (request) =>
+                  Effect.gen(function* searchPage() {
+                    expect(request.match).toBe(match);
+                    expect(request.all).toBe(true);
+
+                    const row = { did: peer.did, document: wireDoc, name };
+
+                    return yield* Schema.decodeUnknownEffect(ListNames.Output)(
+                      request.cursor === undefined
+                        ? {
+                            cursor: "next",
+                            names: [
+                              {
+                                ...row,
+                                name: `${name}-old`,
+                                status: "retired",
+                              },
+                            ],
+                          }
+                        : { names: [{ ...row, status: "live" }] }
+                    ).pipe(Effect.orDie);
+                  }),
+              })
+            )
+          );
+
+          expect(search.text).toContain(`- ${name} · live`);
+          expect(search.text).not.toContain(`${name}-old`);
+          expect(search.text).not.toContain("did:");
+          expect(search.text).toContain("Retired hidden");
+          expect(search.text).toContain("all: true");
+        }
+
         const cwd = yield* runAction("ratking", 1000, { action: "list-cwd" });
         expect(cwd.text).not.toContain("did:");
         expect(cwd.text).toContain("- project/desk");
@@ -136,7 +215,7 @@ it.live.prop(
       }).pipe(
         Effect.provide(
           harness(state, http, [], {
-            reserved: { "reserved/desk": { did: peer.did } },
+            reserved: { "reserved/desk": { aliases: ["team"], did: peer.did } },
           }).pipe(Layer.provideMerge(quietSocket))
         )
       );

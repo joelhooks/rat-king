@@ -22,6 +22,7 @@ import {
 } from "@rat-king/ratking-client/attention";
 import { ccRefusalPrompt } from "@rat-king/ratking-client/cc-lint";
 import { sendingOptions } from "@rat-king/ratking-client/compose";
+import { Settings } from "@rat-king/ratking-client/config";
 import type { NotConfigured } from "@rat-king/ratking-client/config";
 import { recipientLines } from "@rat-king/ratking-client/delivery";
 import type { RecipientLevelValue } from "@rat-king/ratking-client/delivery";
@@ -75,7 +76,11 @@ import {
 import type { Duration } from "effect";
 import type { PlatformError } from "effect/PlatformError";
 
-import { DirectoryStatus, directoryPage } from "./directory-page.ts";
+import {
+  DirectoryStatus,
+  directoryPage,
+  directorySearch,
+} from "./directory-page.ts";
 
 export const Action = Schema.Literals([
   "attention",
@@ -876,10 +881,19 @@ export const runAction = Effect.fn("RatKing.runAction")(function* runAction(
           );
         }
 
+        const { entries, notice } = yield* directorySearch(
+          ratking,
+          params.match,
+          Option.getOrElse(yield* Effect.serviceOption(Settings), () => ({
+            issuer: Option.none(),
+            reserved: {},
+          }))
+        );
+
+        const footer = `\n${notice}`;
+
         if (Option.isSome(roles)) {
           const listed = roles.value;
-
-          const entries = yield* ratking.list;
 
           if (Result.isSuccess(listed)) {
             const targets = new Set(
@@ -892,18 +906,16 @@ export const runAction = Effect.fn("RatKing.runAction")(function* runAction(
             }));
 
             return ok(
-              `${listView(marked, own, params).text}\n\n${rolesView(listed.success, own, params).text}\nRetired hidden; use status: retired or all: true.`
+              `${listView(marked, own, params).text}\n\n${rolesView(listed.success, own, params).text}${footer}`
             );
           }
 
           return ok(
-            `Roles unavailable (${listed.failure.reason}); showing the directory instead.\n${listView(entries, own, params).text}`
+            `Roles unavailable (${listed.failure.reason}); showing the directory instead.\n${listView(entries, own, params).text}${footer}`
           );
         }
 
-        const entries = yield* ratking.list;
-
-        return ok(listView(entries, own, params).text);
+        return ok(`${listView(entries, own, params).text}${footer}`);
       })
     ),
     Match.when("filter", () =>

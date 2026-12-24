@@ -7,6 +7,7 @@ import {
   Effect,
   Fiber,
   Layer,
+  Logger,
   Option,
   PlatformError,
   Redacted,
@@ -546,8 +547,20 @@ it.effect.prop(
         return Response.json({ cursor: `page-${n}-${seen.length}`, names: [] });
       });
 
-      yield* Issuer.use((issuer) => issuer.names).pipe(Effect.provide(layers));
+      const logs: string[] = [];
+
+      yield* Issuer.use((issuer) => issuer.names).pipe(
+        Effect.provide(
+          Layer.merge(
+            layers,
+            Logger.layer([
+              Logger.make(({ message }) => logs.push(String(message))),
+            ])
+          )
+        )
+      );
       expect(seen).toHaveLength(20);
+      expect(logs.join(" ")).toContain("Partial issuer directory; use match:");
     }),
   { arbitrary: { runs: 6 } }
 );

@@ -1,7 +1,10 @@
 import type * as ListNames from "@rat-king/lexicon/identity.listNames";
+import * as Deadline from "@rat-king/mailbox-client/deadline";
+import { ServiceIssuer } from "@rat-king/ratking-client/config";
+import type { SettingsValue } from "@rat-king/ratking-client/config";
 import { matchesName } from "@rat-king/ratking-client/directory-view";
 import type { RatKing } from "@rat-king/ratking-client/ratking";
-import { Effect, Schema } from "effect";
+import { Effect, Option, Result, Schema } from "effect";
 
 export const DirectoryStatus = Schema.Literals([
   "live",
@@ -75,6 +78,120 @@ const directoryRequest = (
 
   return request;
 };
+
+const retiredNotice = "Retired hidden; use status: retired or all: true.";
+
+export const directorySearch = Effect.fn("RatKing.directorySearch")(
+  function* directorySearch(
+    ratking: Pick<typeof RatKing.Service, "directory" | "list">,
+    match: string | undefined,
+    settings: Pick<SettingsValue, "reserved" | "issuer">
+  ) {
+    const service = Option.exists(settings.issuer, Schema.is(ServiceIssuer));
+    const plain = match === undefined || match === "";
+
+    if (plain && !service) {
+      return { entries: yield* ratking.list, notice: retiredNotice };
+    }
+
+    const entries = new Map<
+      string,
+      Effect.Success<typeof ratking.list>[number]
+    >();
+
+    for (const [name, entry] of Object.entries(settings.reserved)) {
+      if (plain || matchesName(name, match)) {
+        entries.set(name, {
+          aliases: entry.aliases ?? [],
+          did: entry.did,
+          name,
+          reserved: true,
+        });
+      }
+    }
+
+    const filters = plain ? { limit: 100 } : { limit: 100, match };
+    const visited = new Set<string>();
+    let cursor: string | undefined;
+
+    const visible = (entry: {
+      readonly name: string;
+      readonly status?: string | undefined;
+    }) =>
+      entry.status !== "retired" && (plain || matchesName(entry.name, match));
+
+    const scan = Effect.gen(function* scanMatches() {
+      for (let index = 0; index < 20; index += 1) {
+        const request = service
+          ? directoryRequest(filters, cursor, 0, ["live", "idle", "unknown"])
+          : directoryRequest({ ...filters, all: true }, cursor, 0, []);
+
+        const result = yield* ratking.directory(request).pipe(Effect.result);
+
+        if (Result.isFailure(result)) {
+          if (cursor === undefined) {
+            for (const entry of yield* ratking.list) {
+              if (visible(entry) && !entries.has(entry.name)) {
+                entries.set(entry.name, entry);
+              }
+            }
+          }
+
+          return false;
+        }
+
+        const page = result.success;
+
+        if (page.cursor !== undefined && visited.has(page.cursor)) {
+          return false;
+        }
+
+        for (const entry of page.names) {
+          if (!visible(entry)) {
+            continue;
+          }
+
+          const local = entries.get(entry.name);
+          entries.set(entry.name, {
+            ...entry,
+            aliases: local?.aliases ?? [],
+            did: local?.did ?? entry.did,
+            reserved: local?.reserved ?? false,
+          });
+        }
+
+        ({ cursor } = page);
+
+        if (cursor === undefined) {
+          return true;
+        }
+
+        visited.add(cursor);
+      }
+
+      return false;
+    });
+
+    const complete = yield* scan.pipe(Deadline.timeoutOption(20_000));
+    let notice = retiredNotice;
+
+    if (!Option.contains(complete, true)) {
+      if (plain) {
+        return {
+          entries: [...entries.values()],
+          notice: `${notice}\nPartial directory; use match: to search for a name.`,
+        };
+      }
+
+      notice +=
+        cursor === undefined
+          ? "\nDirectory search unavailable; results may be incomplete. Try again with status: live or all: true."
+          : `\nPartial search; continue with cursor: ${JSON.stringify(cursor)} and the same match.`;
+    }
+
+    return { entries: [...entries.values()], notice };
+  }
+);
 
 export const directoryPage = Effect.fn("RatKing.directoryPage")(
   function* directoryPage(

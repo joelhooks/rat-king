@@ -1,12 +1,117 @@
 import { it } from "@effect/vitest";
 import * as ListNames from "@rat-king/lexicon/identity.listNames";
 import { IssuerError } from "@rat-king/ratking-client/issuer";
-import { Arbitrary, Effect, Schema } from "effect";
+import { Arbitrary, Effect, Fiber, Option, Schema } from "effect";
+import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
-import { directoryPage } from "../src/directory-page.ts";
+import { directoryPage, directorySearch } from "../src/directory-page.ts";
+
+const service = {
+  issuer: Option.some({
+    endpoint: "https://issuer.example.invalid",
+    host: "example",
+  }),
+  reserved: {},
+};
 
 const Status = Schema.Literals(["live", "idle", "retired"]);
+
+it.effect.prop(
+  "an unavailable search never presents an incomplete directory as an authoritative miss",
+  [Schema.Boolean],
+  ([first]) =>
+    Effect.gen(function* partialSearch() {
+      const result = yield* directorySearch(
+        {
+          directory: ({ cursor }) =>
+            first || cursor !== undefined
+              ? Effect.fail(new IssuerError({ reason: "unavailable" }))
+              : Effect.succeed({ cursor: "next", names: [] }),
+          list: Effect.succeed([]),
+        },
+        "project/",
+        service
+      );
+
+      expect(result.notice).toContain(
+        first ? "results may be incomplete" : 'continue with cursor: "next"'
+      );
+    })
+);
+
+it.effect.prop(
+  "a filtered search stops on a cursor cycle or the page budget and reports where it stopped",
+  [
+    Arbitrary.schema(
+      Schema.Int.check(Schema.isBetween({ maximum: 30, minimum: 1 }))
+    ),
+  ],
+  ([period]) =>
+    Effect.gen(function* cursorBudget() {
+      let calls = 0;
+
+      const result = yield* directorySearch(
+        {
+          directory: () =>
+            Effect.sync(() => {
+              const next = calls % period;
+              calls += 1;
+              expect(calls).toBeLessThanOrEqual(20);
+
+              return { cursor: `page-${next}`, names: [] };
+            }),
+          list: Effect.die(
+            "a partial search must not restart the unfiltered scan"
+          ),
+        },
+        "project/",
+        service
+      );
+
+      expect(calls).toBe(Math.min(20, period + 1));
+      expect(result.notice).toContain(
+        `continue with cursor: "page-${Math.min(period, 20) - 1}"`
+      );
+    })
+);
+
+it.effect.prop(
+  "both plain and matched service searches use active standings and return completed pages after twenty seconds",
+  [Schema.Boolean],
+  ([plain]) =>
+    Effect.gen(function* partialDeadline() {
+      let calls = 0;
+
+      const search = yield* directorySearch(
+        {
+          directory: (params) =>
+            Effect.gen(function* slowPage() {
+              expect(params.status).toBe("live,idle,unknown");
+              expect(params.all).toBeUndefined();
+              calls += 1;
+              const cursor = `page-${calls}`;
+              yield* Effect.sleep("9 seconds");
+
+              return { cursor, names: [] };
+            }),
+          list: Effect.die("do not restart on timeout"),
+        },
+        plain ? undefined : "project/",
+        service
+      ).pipe(Effect.forkChild);
+
+      yield* TestClock.adjust("20 seconds");
+      expect(search.pollUnsafe()).toBeDefined();
+      const result = yield* Fiber.join(search);
+      expect(calls).toBe(3);
+      expect(result.notice).toContain(
+        plain
+          ? "Partial directory; use match:"
+          : 'continue with cursor: "page-2"'
+      );
+    })
+);
 
 it.effect.prop(
   "a refused lease page is surfaced without retrying or following the cursor",

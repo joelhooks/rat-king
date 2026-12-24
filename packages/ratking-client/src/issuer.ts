@@ -264,6 +264,12 @@ export const issuerLayer = Layer.effect(
           }
         }
 
+        if (Option.isSome(cursor)) {
+          yield* Effect.logWarning(
+            "Partial issuer directory; use match: to search for a name."
+          );
+        }
+
         return found;
       },
       (effect) =>
