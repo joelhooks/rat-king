@@ -9,13 +9,10 @@ const pause = "The nightly backup may have paused mail.";
 const failure = "Mailbox connection failed";
 
 it.prop(
-  "display advice follows the UTC boundaries and the Pacific offset on the day of the failure",
+  "display advice follows the UTC window and gives reads a fixed outage threshold",
   [Schema.Int.check(Schema.isBetween({ maximum: 28, minimum: 1 }))],
   ([day]) => {
-    for (const [month, cutoff] of [
-      [0, "4:30 AM PT"],
-      [6, "5:30 AM PT"],
-    ] as const) {
+    for (const month of [0, 6]) {
       const start = Date.UTC(2026, month, day, 10, 30);
       const end = Date.UTC(2026, month, day, 12, 30);
 
@@ -23,7 +20,7 @@ it.prop(
         expect(
           backupNotice("Read", `Mailbox unreachable: ${failure}`, now)
         ).toEqual([
-          `${pause} If it still fails after ${cutoff}, treat it as an outage.`,
+          `${pause} The pause usually lasts under 5 minutes. If mail is still failing after 15 minutes, treat it as an outage.`,
         ]);
         expect(backupNotice("NotAttempted", failure, now)).toEqual([
           `${pause} Nothing was sent. The pause usually lasts under 5 minutes. Try again shortly.`,

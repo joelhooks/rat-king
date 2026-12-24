@@ -151,7 +151,7 @@ it.effect.prop(
       const text = me.stderr.join("\n");
 
       expect(text).toContain(
-        "If it still fails after 4:30 AM PT, treat it as an outage."
+        "The nightly backup may have paused mail. The pause usually lasts under 5 minutes. If mail is still failing after 15 minutes, treat it as an outage."
       );
       expect(text).not.toContain("It may have landed");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
