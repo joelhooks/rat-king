@@ -4134,6 +4134,9 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
+const asks: NonNullable<State["check"]> = (_thread, _quietMs, gate) =>
+  (gate?.hold("waiting on a question") ?? Effect.void).pipe(Effect.as(null));
+
 const turnBlockers = {
   "T3 is down": (state: State) => {
     state.send = () => Effect.succeed("unavailable");
@@ -4176,6 +4179,57 @@ it.effect.each(Object.entries(turnBlockers))(
       expect(saved()).toEqual([expect.stringContaining("1 held")]);
       yield* TestClock.adjust("3 hours");
       expect(saved()).toHaveLength(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "mail a command printed is reported once when its turn has stayed open on a question for 45 minutes, even if another question follows",
+  () =>
+    Effect.gen(function* printedBehindQuestion() {
+      const rig = yield* busyRig();
+
+      const answered = Effect.sync(() => {
+        delete rig.state.check;
+      });
+
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1, "vip");
+      yield* TestClock.adjust("3 minutes");
+      expect(savedIds(rig)).toEqual([[1]]);
+      rig.state.printed = new Set(["mail-1"]);
+      yield* TestClock.adjust("130 minutes");
+      expect(rig.reads.length).toBeGreaterThan(0);
+
+      rig.state.check = asks;
+      yield* TestClock.adjust("30 minutes");
+      yield* answered;
+      yield* TestClock.adjust("1 minute");
+      rig.state.check = asks;
+      yield* TestClock.adjust("44 minutes");
+      expect(rig.actual.notices).toEqual([]);
+      yield* TestClock.adjust("90 seconds");
+      expect(rig.loud()).toEqual([
+        expect.stringMatching(
+          /saved mail stranded: 1 held, .*waiting on a question, which only a person can clear/u
+        ),
+      ]);
+
+      yield* TestClock.adjust("2 hours");
+      yield* answered;
+      yield* TestClock.adjust("10 minutes");
+      rig.state.check = asks;
+      yield* TestClock.adjust("2 hours");
+      expect(rig.actual.notices).toHaveLength(1);
+      expect(savedIds(rig)).toEqual([[1]]);
+      expect(rig.actual.attempts).toBe(0);
+
+      yield* answered;
+      yield* rig.turnEnds;
+      yield* TestClock.adjust("20 minutes");
+      expect(rig.actual.notices).toHaveLength(1);
+      expect(yield* rig.receipts.unread(record.name)).toEqual([]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
