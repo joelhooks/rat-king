@@ -72,7 +72,13 @@ import {
   probeUnavailable,
 } from "./t3-probe.ts";
 import { mailRow, mailView } from "./t3-view.ts";
-import { needsPerson, RelayFault, stoppedInT3, t3 } from "./t3-wake.ts";
+import {
+  mayNeedPerson,
+  needsPerson,
+  RelayFault,
+  stoppedInT3,
+  t3,
+} from "./t3-wake.ts";
 import type { HoldBound } from "./t3-wake.ts";
 
 const PositiveInt = Schema.Int.check(Schema.isGreaterThan(0));
@@ -115,6 +121,10 @@ const interval = Schedule.spaced(sweep);
 const alarmAfter = 3;
 
 const strandedMargin = 15 * 60_000;
+
+const strandedGap = 45 * 60_000;
+
+const strandedUrgentGap = 10 * 60_000;
 
 const longestTurn = 2 * 3_600_000;
 
@@ -265,6 +275,7 @@ interface Waiting {
   readonly copied: boolean;
   readonly id: string;
   readonly lateAt: number;
+  readonly lateWhenAsked?: boolean;
   readonly place: "held" | "saved" | "woken";
   readonly seenAt: number;
   readonly sender: string;
@@ -272,6 +283,8 @@ interface Waiting {
 }
 
 const printed = (id: string) => `printed:${id}`;
+
+const stranded = (id: string) => `stranded:${id}`;
 
 const oldestFirst = (
   left: { readonly seenAt: number },
@@ -326,7 +339,18 @@ const remedy = (hold: string, saved: boolean) => {
     : `${hold}, so check the thread in T3`;
 };
 
-type WaitKind = "ordinary" | "saved" | "urgent";
+const waitKinds = ["urgent", "saved", "ordinary"] as const;
+
+const kindOf = ({
+  place,
+  urgent: isUrgent,
+}: Waiting): (typeof waitKinds)[number] => {
+  if (place !== "held") {
+    return "saved";
+  }
+
+  return isUrgent ? "urgent" : "ordinary";
+};
 
 interface HeldMail {
   readonly ack: Parameters<HeldDelivery>[1];
@@ -474,9 +498,12 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     Effect.gen(function* recordHold() {
       holdBound = bound;
 
+      if (!mayNeedPerson(lastHold)) {
+        heldSince = yield* Clock.currentTimeMillis;
+      }
+
       if (reason !== lastHold) {
         lastHold = reason;
-        heldSince = yield* Clock.currentTimeMillis;
         yield* Effect.logInfo("T3 relay holding mail", { name, reason });
       }
     });
@@ -585,11 +612,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
   let terminalPasses = 0;
 
-  const strandedEpisode: Record<WaitKind, boolean> = {
-    ordinary: false,
-    saved: false,
-    urgent: false,
-  };
+  let strandedOpen = false;
 
   const reader = follow(
     (mail, ack) =>
@@ -829,7 +852,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       return;
     }
 
-    const last = yield* receipts.lastNotice(name, "urgent-rate-at");
+    const last = yield* receipts.lastNotice(name, "urgent-rate-at", now);
 
     if (last !== null && now - last < 3_600_000) {
       return;
@@ -1196,18 +1219,27 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       }
     }
 
-    const unstarted = unknown.filter(({ wokenAt }) => wokenAt === null);
+    const unasked = new Set<UnreadMail>();
 
-    const mayRead = trusted && !strandedEpisode.saved;
+    for (const mail of unknown) {
+      if (
+        mail.wokenAt === null &&
+        !(yield* receipts.notice(name, stranded(mail.mailId)))
+      ) {
+        unasked.add(mail);
+      }
+    }
 
-    const nextRead = mayRead ? printedAt + printedGap : now;
+    const nextRead = trusted ? printedAt + printedGap : now;
 
     const shown =
-      mayRead && now >= nextRead && unstarted.some((mail) => now >= late(mail))
+      trusted &&
+      now >= nextRead &&
+      [...unasked].some((mail) => now >= late(mail))
         ? yield* adapter
             .printedBy(
               thread,
-              Math.min(...unstarted.map(({ seenAt }) => seenAt))
+              Math.min(...[...unasked].map(({ seenAt }) => seenAt))
             )
             .pipe(
               Effect.orElseSucceed(() => new Set<string>()),
@@ -1222,14 +1254,16 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     const waiting: Waiting[] = [];
 
     for (const mail of unknown) {
-      if (shown.has(mail.mailId)) {
+      if (unasked.has(mail) && shown.has(mail.mailId)) {
         yield* receipts.noted(name, printed(mail.mailId));
       } else {
         waiting.push({
           copied: mail.role === "copy",
           id: mail.mailId,
-          lateAt:
-            mail.wokenAt === null ? Math.max(late(mail), nextRead) : late(mail),
+          lateAt: unasked.has(mail)
+            ? Math.max(late(mail), nextRead)
+            : late(mail),
+          lateWhenAsked: late(mail) <= printedAt,
           place: mail.wokenAt === null ? "saved" : "woken",
           seenAt: mail.seenAt,
           sender: mail.sender ?? "an unknown sender",
@@ -1241,19 +1275,62 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     return waiting.toSorted(oldestFirst);
   });
 
+  const strandedCause = (oldest: Waiting, now: number) => {
+    if (oldest.place === "woken") {
+      return Effect.succeed(
+        remedy(
+          "no turn has read it in T3, even after one was started for it",
+          true
+        )
+      );
+    }
+
+    const isSaved = oldest.place === "saved";
+
+    return overdueCause(now, (reason) => remedy(reason, isSaved)).pipe(
+      Effect.map((reason) =>
+        isSaved
+          ? `not delivered in T3, though the thread may have read it with ratking inbox; ${reason}`
+          : reason
+      )
+    );
+  };
+
+  const strandedDue = Effect.fn("T3Relay.strandedDue")(function* strandedDue(
+    hasUrgent: boolean,
+    now: number
+  ) {
+    const last = yield* receipts.lastNotice(name, "stranded-at", now);
+
+    if (last === null || now - last >= strandedGap) {
+      return true;
+    }
+
+    const lastUrgent = yield* receipts.lastNotice(
+      name,
+      "stranded-urgent-at",
+      now
+    );
+
+    return (
+      hasUrgent &&
+      (lastUrgent === null || now - lastUrgent >= strandedUrgentGap)
+    );
+  });
+
   const reportStranded = Effect.fn("T3Relay.reportStranded")(
     function* reportStranded(
-      kind: WaitKind,
-      mail: readonly Waiting[],
       everything: readonly Waiting[],
       desk: string | undefined,
       now: number
     ) {
-      const oldest = mail.find(({ lateAt }) => now >= lateAt);
+      const late = everything
+        .filter(({ lateAt }) => now >= lateAt)
+        .toSorted(oldestFirst);
 
-      if (oldest === undefined) {
-        if (strandedEpisode[kind]) {
-          strandedEpisode[kind] = false;
+      if (late.length === 0) {
+        if (strandedOpen) {
+          strandedOpen = false;
           yield* Effect.logInfo("T3 relay delivered its stranded mail", {
             name,
           });
@@ -1262,43 +1339,71 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
         return;
       }
 
-      const key = `stranded:${oldest.id}`;
+      const fresh = new Set<Waiting>();
 
-      if (strandedEpisode[kind]) {
-        yield* receipts.noted(name, key);
+      for (const mail of everything) {
+        if (!(yield* receipts.notice(name, stranded(mail.id)))) {
+          fresh.add(mail);
+        }
+      }
 
+      const news = late.filter((mail) => fresh.has(mail));
+
+      const hasUrgent = news.some(({ urgent: isUrgent }) => isUrgent);
+
+      strandedOpen ||= news.length < late.length;
+
+      if (news.length === 0 || !(yield* strandedDue(hasUrgent, now))) {
         return;
       }
 
-      const cause =
-        oldest.place === "woken"
-          ? Effect.succeed(
-              remedy(
-                "no turn has read it in T3, even after one was started for it",
-                true
-              )
-            )
-          : overdueCause(now, (reason) =>
-              remedy(reason, oldest.place === "saved")
-            ).pipe(
-              Effect.map((reason) =>
-                oldest.place === "saved"
-                  ? `not delivered in T3, though the thread may have read it with ratking inbox; ${reason}`
-                  : reason
-              )
-            );
-
-      strandedEpisode[kind] = yield* alarmOnce(receipts, name, (summary) =>
-        desk === undefined ? Effect.succeed(false) : sendNotice(desk, summary)
-      )(
-        key,
-        cause.pipe(
-          Effect.map(
-            (reason) =>
-              `T3 relay ${kind} mail stranded: ${mail.length} held, oldest ${elapsed(now - oldest.seenAt)}; ${reason}; ${urgency(everything)}`
-          )
+      const listed = everything
+        .filter(
+          (mail) =>
+            fresh.has(mail) &&
+            (mail.lateWhenAsked === true || now >= mail.lateAt)
         )
-      );
+        .toSorted(oldestFirst);
+
+      const parts: string[] = [];
+      const counted: Waiting[] = [];
+
+      for (const kind of waitKinds) {
+        const oldest = listed.find((mail) => kindOf(mail) === kind);
+
+        if (oldest !== undefined) {
+          const mail = everything.filter((item) => kindOf(item) === kind);
+          const added = mail.filter((item) => fresh.has(item));
+
+          const age =
+            added.length === mail.length
+              ? "oldest"
+              : `${added.length} not reported before, oldest of those`;
+
+          counted.push(...added);
+          parts.push(
+            `${kind} mail stranded: ${mail.length} held, ${age} ${elapsed(now - oldest.seenAt)}; ${yield* strandedCause(oldest, now)}`
+          );
+        }
+      }
+
+      const summary = `T3 relay ${parts.join("; also ")}; ${urgency(everything)}`;
+
+      yield* Effect.logWarning(summary, { name });
+
+      if (desk === undefined || !(yield* sendNotice(desk, summary))) {
+        return;
+      }
+
+      yield* receipts.noted(name, noticeAt("stranded-at", now));
+
+      if (hasUrgent) {
+        yield* receipts.noted(name, noticeAt("stranded-urgent-at", now));
+      }
+
+      for (const { id } of counted) {
+        yield* receipts.noted(name, stranded(id));
+      }
     }
   );
 
@@ -1330,7 +1435,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
       const [first] = fresh;
       const [oldest] = mail;
-      const last = yield* receipts.lastNotice(name, "overdue-at");
+      const last = yield* receipts.lastNotice(name, "overdue-at", now);
       const desk = alarmDesk;
 
       if (
@@ -1551,21 +1656,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
       const everything = [...stillHeld, ...unread];
 
-      yield* reportStranded(
-        "ordinary",
-        stillHeld.filter(({ urgent: isUrgent }) => !isUrgent),
-        everything,
-        desks.stranded,
-        now
-      );
-      yield* reportStranded("saved", unread, everything, desks.stranded, now);
-      yield* reportStranded(
-        "urgent",
-        stillHeld.filter(({ urgent: isUrgent }) => isUrgent),
-        everything,
-        desks.stranded,
-        now
-      );
+      yield* reportStranded(everything, desks.stranded, now);
     }
 
     yield* tellTurn(

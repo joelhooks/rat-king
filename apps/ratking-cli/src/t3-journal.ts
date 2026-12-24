@@ -44,7 +44,11 @@ export const savedSettle = (mailId: string) => `${savedPrefix}${mailId}`;
 
 export const isSavedSettle = (settle: string) => settle.startsWith(savedPrefix);
 
-export type HourlyNotice = "overdue-at" | "urgent-rate-at";
+export type HourlyNotice =
+  | "overdue-at"
+  | "stranded-at"
+  | "stranded-urgent-at"
+  | "urgent-rate-at";
 
 export const noticeAt = (kind: HourlyNotice, now: number) => `${kind}:${now}`;
 
@@ -388,12 +392,14 @@ export const journal = (db: DatabaseSync) => {
         });
       }),
     init: Effect.andThen(enableWal, init),
-    lastNotice: (name: string, kind: HourlyNotice) =>
+    lastNotice: (name: string, kind: HourlyNotice, now: number) =>
       local("Could not read the last T3 relay notice", () => {
         const row = prepare(
-          `SELECT MAX(CAST(substr(notice, ?) AS INTEGER)) AS at
-            FROM t3_notices WHERE name = ? AND notice >= ? AND notice < ?`
-        ).get(kind.length + 2, name, `${kind}:`, `${kind};`);
+          `SELECT MAX(at) AS at FROM (
+            SELECT CAST(substr(notice, ?) AS INTEGER) AS at
+            FROM t3_notices WHERE name = ? AND notice >= ? AND notice < ?
+          ) WHERE at <= ?`
+        ).get(kind.length + 2, name, `${kind}:`, `${kind};`, now);
 
         return Schema.decodeUnknownSync(Schema.Struct({ at: Whole }))(row).at;
       }),

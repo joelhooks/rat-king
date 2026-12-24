@@ -232,6 +232,14 @@ export const needsPerson: ReadonlySet<string> = new Set([
   waitingOnApproval,
 ]);
 
+const unknownWait = "unknown wait";
+
+const pendingRequest = "pending request";
+
+export const mayNeedPerson = (hold: string | undefined) =>
+  hold !== undefined &&
+  (needsPerson.has(hold) || hold === unknownWait || hold === pendingRequest);
+
 const turnUnsettled = "thread active or not settled";
 
 const insideQuietWindow = "quiet window or projection mismatch";
@@ -243,11 +251,11 @@ const refusal = (
   >
 ) => {
   if (thread.pendingRequestCount !== 0) {
-    return "pending request";
+    return pendingRequest;
   }
 
   if (thread.activeRunId !== null || !idle.has(thread.status)) {
-    return thread.status === "waiting" ? "unknown wait" : turnUnsettled;
+    return thread.status === "waiting" ? unknownWait : turnUnsettled;
   }
 
   return insideQuietWindow;
@@ -320,11 +328,11 @@ const requestCause = (file: string, threadId: string) =>
       return requests.length > 0 &&
         requests.every(({ kind }) => Schema.is(Approval)(kind))
         ? waitingOnApproval
-        : "unknown wait";
+        : unknownWait;
     } finally {
       db.close();
     }
-  }).pipe(Effect.orElseSucceed(() => "unknown wait"));
+  }).pipe(Effect.orElseSucceed(() => unknownWait));
 
 const serverNotRunning = (sent: CommandResult, base: string) => {
   const missing = `No running T3 Code server uses ${base}. Start T3 Code, then retry.`;

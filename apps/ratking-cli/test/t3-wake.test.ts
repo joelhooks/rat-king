@@ -349,6 +349,21 @@ it.effect.each([
     "unknown",
   ],
   [
+    "prints the shell's error line but exits 1",
+    '#!/bin/sh\necho "$0: line 2: /nonexistent: No such file or directory" >&2\nexit 1\n',
+    "unknown",
+  ],
+  [
+    "prints a second line after the shell's error line",
+    '#!/bin/sh\necho "$0: line 2: /nonexistent: No such file or directory" >&2\necho working >&2\nexit 127\n',
+    "unknown",
+  ],
+  [
+    "prints its own path and then ordinary text",
+    '#!/bin/sh\necho "$0: working" >&2\nexit 127\n',
+    "unknown",
+  ],
+  [
     "does something before its program turns out to be missing",
     '#!/bin/sh\necho working >&2\nexec /nonexistent/t3 "$@"\n',
     "unknown",

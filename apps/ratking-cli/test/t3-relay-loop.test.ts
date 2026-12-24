@@ -3111,7 +3111,7 @@ it.effect(
 );
 
 it.effect.prop(
-  "mail stranded past the maximum hold tells the fleet desk once per episode, across restarts, until it is delivered",
+  "mail stranded past the maximum hold tells the fleet desk once, and once more for mail that came later, across restarts",
   [
     Arbitrary.schema(
       Schema.Int.check(Schema.isBetween({ maximum: 5, minimum: 1 }))
@@ -3154,9 +3154,9 @@ it.effect.prop(
 
         yield* deliver;
         yield* TestClock.adjust("44 minutes");
-        expect(alarms()).toHaveLength(episode - 1);
+        expect(alarms()).toHaveLength(episode * 2 - 2);
         yield* TestClock.adjust("75 seconds");
-        expect(alarms()).toHaveLength(episode);
+        expect(alarms()).toHaveLength(episode * 2 - 1);
         expect(alarms().at(-1)?.desk).toBe(state.noticeDesk);
         expect(alarms().at(-1)?.summary).toContain(
           `stranded: ${size} held, oldest 45 min; the turn has been running`
@@ -3171,7 +3171,10 @@ it.effect.prop(
 
         yield* add(episode * 10 + 9);
         yield* TestClock.adjust("3 hours");
-        expect(alarms()).toHaveLength(episode);
+        expect(alarms()).toHaveLength(episode * 2);
+        expect(alarms().at(-1)?.summary).toContain(
+          `stranded: ${size + 1} held, 1 not reported before, oldest of those 45 min; `
+        );
         state.status = "idle";
         yield* tick;
         expect(actual.sent.at(-1)).toEqual([...ids, episode * 10 + 9]);
@@ -3189,7 +3192,7 @@ it.effect.prop(
       yield* add(50);
       yield* tick;
       expect(actual.sent.at(-1)).toEqual([50]);
-      expect(alarms()).toHaveLength(2);
+      expect(alarms()).toHaveLength(4);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 8 } }
 );
@@ -4233,7 +4236,371 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
-it.effect.each(["a turn runs with wake off", "the quiet window is open"])(
+const newlyReported = (notice: string) => {
+  let total = 0;
+
+  for (const { groups } of notice.matchAll(
+    /mail stranded: (?<held>\d+) held(?:, (?<fresh>\d+) not reported before)?/gu
+  )) {
+    total += Number(groups?.fresh ?? groups?.held);
+  }
+
+  return total;
+};
+
+it.effect.prop(
+  "stuck mail is counted as new in exactly one notice, 45 minutes apart per thread or 10 for urgent mail, whatever arrives and however often the relay restarts",
+  [
+    Arbitrary.schema(
+      Schema.Array(
+        Schema.Struct({
+          gap: Schema.Int.check(Schema.isBetween({ maximum: 40, minimum: 1 })),
+          restart: Schema.Boolean,
+          urgent: Schema.Boolean,
+        })
+      ).check(Schema.isMinLength(1), Schema.isMaxLength(8))
+    ),
+  ],
+  ([arrivals]) =>
+    Effect.gen(function* strandedModel() {
+      const rig = yield* busyRig();
+      const reports: { at: number; notice: string }[] = [];
+      const senders: string[] = [];
+      let elapsed = 0;
+
+      const pass = (minutes: number) =>
+        Effect.gen(function* watch() {
+          for (let step = 0; step < minutes; step += 1) {
+            const before = rig.loud().length;
+            yield* TestClock.adjust("1 minute");
+            elapsed += 1;
+
+            for (const notice of rig.loud().slice(before)) {
+              reports.push({ at: elapsed, notice });
+            }
+          }
+        });
+
+      rig.state.check = asks;
+      rig.state.saveBlocked = true;
+      let reader = yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+
+      for (const { gap, restart, urgent } of arrivals) {
+        if (restart) {
+          yield* Fiber.interrupt(reader);
+          reader = yield* Effect.forkScoped(rig.loop);
+          yield* tick;
+
+          for (const [index, sender] of senders.entries()) {
+            yield* rig.add(index + 1, sender);
+          }
+        }
+
+        senders.push(urgent ? "vip" : "sender");
+        yield* rig.add(senders.length, senders.at(-1));
+        yield* pass(gap);
+      }
+
+      yield* pass(120);
+
+      let counted = 0;
+      let last = Number.NEGATIVE_INFINITY;
+      let lastUrgent = Number.NEGATIVE_INFINITY;
+
+      for (const { at, notice } of reports) {
+        const isUrgent = notice.includes("urgent mail stranded");
+
+        expect(at - (isUrgent ? lastUrgent : last)).toBeGreaterThanOrEqual(
+          isUrgent ? 9 : 44
+        );
+        last = at;
+        lastUrgent = isUrgent ? at : lastUrgent;
+        counted += newlyReported(notice);
+      }
+
+      expect(counted).toBe(arrivals.length);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 20 } }
+);
+
+it.effect(
+  "after an earlier notice and a restart, a question left open reports the newer mail no notice has counted, once",
+  () =>
+    Effect.gen(function* newerMail() {
+      const rig = yield* busyRig();
+      const reader = yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1);
+      yield* TestClock.adjust("125 minutes");
+      expect(rig.loud()).toEqual([
+        expect.stringContaining("saved mail stranded: 1 held, oldest 2 h"),
+      ]);
+
+      yield* rig.add(2);
+      yield* rig.add(3, "vip");
+      yield* TestClock.adjust("35 minutes");
+      expect(savedIds(rig).flat()).toHaveLength(3);
+      rig.state.printed = new Set(["mail-1", "mail-2", "mail-3"]);
+      yield* Fiber.interrupt(reader);
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* rig.add(1);
+      yield* TestClock.adjust("2 hours");
+      expect(rig.loud()).toHaveLength(1);
+
+      rig.state.check = asks;
+      yield* TestClock.adjust("47 minutes");
+      expect(rig.loud().slice(1)).toEqual([
+        expect.stringMatching(
+          /saved mail stranded: 3 held, 2 not reported before, .*waiting on a question.*; 1 urgent, the oldest from vip$/u
+        ),
+      ]);
+      yield* TestClock.adjust("8 hours");
+      expect(rig.loud()).toHaveLength(2);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "saved mail a command printed isn't reported just because older mail already was, and the older mail isn't logged as delivered",
+  () =>
+    Effect.gen(function* printedLater() {
+      const rig = yield* busyRig();
+      const logs: string[] = [];
+
+      yield* Effect.forkScoped(
+        rig.loop.pipe(
+          Effect.provide(
+            Logger.layer([
+              Logger.make(({ message }) => {
+                logs.push(JSON.stringify(message));
+              }),
+            ])
+          )
+        )
+      );
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1);
+      yield* TestClock.adjust("125 minutes");
+      expect(rig.loud()).toHaveLength(1);
+      yield* rig.add(2);
+      rig.state.printed = new Set(["mail-1", "mail-2"]);
+      yield* TestClock.adjust("5 hours");
+      expect(rig.loud()).toHaveLength(1);
+      expect(logs.join("\n")).not.toContain("delivered its stranded mail");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "two urgent messages that get stuck two minutes apart bring notices 10 minutes apart",
+  () =>
+    Effect.gen(function* urgentPair() {
+      const rig = yield* busyRig();
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1, "vip");
+      yield* TestClock.adjust("32 minutes");
+      expect(savedIds(rig)).toEqual([[1]]);
+      rig.state.check = asks;
+      rig.state.saveBlocked = true;
+      yield* rig.add(2, "vip");
+      yield* TestClock.adjust("22 minutes");
+      expect(rig.loud()).toEqual([
+        expect.stringContaining("T3 relay saved mail stranded: 1 held"),
+      ]);
+      yield* TestClock.adjust("2 minutes");
+      expect(rig.loud().slice(1)).toEqual([
+        expect.stringContaining("T3 relay urgent mail stranded: 1 held"),
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "notice times saved 12 hours ahead by a wrong clock don't delay the next notices or lift their limits",
+  () =>
+    Effect.gen(function* clockJump() {
+      const rig = yield* busyRig();
+      const ahead = (yield* Clock.currentTimeMillis) + 12 * 60 * minute;
+
+      for (const kind of ["stranded-at", "stranded-urgent-at"]) {
+        yield* rig.receipts.noted(record.name, `${kind}:${ahead}`);
+      }
+
+      rig.state.check = asks;
+      rig.state.saveBlocked = true;
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* rig.add(1);
+      yield* rig.add(2, "vip");
+      yield* TestClock.adjust("16 minutes");
+      expect(rig.loud()).toEqual([
+        expect.stringContaining("T3 relay urgent mail stranded: 1 held"),
+      ]);
+      yield* TestClock.adjust("40 minutes");
+      expect(rig.loud()).toHaveLength(1);
+      yield* TestClock.adjust("5 minutes");
+      expect(rig.loud().slice(1)).toEqual([
+        expect.stringContaining("T3 relay ordinary mail stranded: 1 held"),
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "an urgent notice between two looks for printed mail lists saved mail that was already late at the last look",
+  () =>
+    Effect.gen(function* betweenLooks() {
+      const rig = yield* busyRig();
+      rig.state.maxHoldMinutes = 5;
+      rig.state.check = asks;
+      rig.state.saveBlocked = true;
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1, "vip");
+      yield* TestClock.adjust("16 minutes");
+      expect(rig.loud()).toHaveLength(1);
+
+      delete rig.state.check;
+      rig.state.saveBlocked = false;
+      yield* rig.add(2);
+      yield* TestClock.adjust("1 minute");
+      expect(savedIds(rig).flat()).toHaveLength(2);
+      rig.state.saveBlocked = true;
+      yield* TestClock.adjust("11 minutes");
+      rig.state.check = asks;
+      yield* tick;
+      yield* rig.add(3, "vip");
+      yield* TestClock.adjust("16 minutes");
+      expect(rig.reads.length).toBeGreaterThan(0);
+      expect(
+        (yield* Clock.currentTimeMillis) - (rig.reads.at(-1) ?? 0)
+      ).toBeGreaterThan(minute);
+      expect(rig.loud().slice(1)).toEqual([
+        expect.stringMatching(
+          /urgent mail stranded: 1 held, .*; also saved mail stranded: 2 held, 1 not reported before/u
+        ),
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "an urgent notice leaves out saved mail that became late after the last look, because the thread may have printed it",
+  () =>
+    Effect.gen(function* lateSinceLook() {
+      const rig = yield* busyRig();
+      rig.state.maxHoldMinutes = 5;
+      rig.state.check = asks;
+      rig.state.saveBlocked = true;
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1, "vip");
+      yield* TestClock.adjust("16 minutes");
+      expect(rig.loud()).toHaveLength(1);
+
+      delete rig.state.check;
+      rig.state.saveBlocked = false;
+      yield* rig.add(2);
+      yield* TestClock.adjust("345 seconds");
+      yield* rig.add(3);
+      yield* TestClock.adjust("375 seconds");
+      expect(savedIds(rig).flat()).toHaveLength(3);
+      rig.state.saveBlocked = true;
+      rig.state.check = asks;
+      yield* tick;
+      yield* rig.add(4, "vip");
+      yield* TestClock.adjust("10 minutes");
+      expect(rig.reads.length).toBeGreaterThan(0);
+      rig.state.printed = new Set(["mail-2"]);
+      yield* TestClock.adjust("210 seconds");
+      rig.state.printed = new Set(["mail-2", "mail-3"]);
+      yield* TestClock.adjust("105 seconds");
+      expect(rig.loud().slice(1)).toEqual([
+        expect.stringMatching(
+          /^(?!.*saved mail).*T3 relay urgent mail stranded: 1 held/u
+        ),
+      ]);
+      yield* TestClock.adjust("3 minutes");
+      expect(rig.loud()).toHaveLength(2);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "newly stuck urgent mail skips the 45 minutes, and its notice lists what else is new and starts them again",
+  () =>
+    Effect.gen(function* urgentSkips() {
+      const rig = yield* busyRig();
+      rig.state.check = asks;
+      rig.state.saveBlocked = true;
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* rig.add(1);
+      yield* TestClock.adjust("46 minutes");
+      expect(rig.loud()).toEqual([
+        expect.stringContaining(
+          "ordinary mail stranded: 1 held, oldest 45 min"
+        ),
+      ]);
+      yield* rig.add(2);
+      yield* TestClock.adjust("10 minutes");
+      yield* rig.add(3, "vip");
+      yield* TestClock.adjust("16 minutes");
+      expect(rig.loud().slice(1)).toEqual([
+        expect.stringMatching(/T3 relay urgent mail stranded: 1 held, /u),
+      ]);
+      yield* TestClock.adjust("6 minutes");
+      yield* rig.add(4, "vip");
+      yield* TestClock.adjust("16 minutes");
+      expect(rig.loud().slice(2)).toEqual([
+        expect.stringMatching(
+          /urgent mail stranded: 2 held, 1 not reported before, oldest of those 15 min; .*; also ordinary mail stranded: 2 held, 1 not reported before, oldest of those 4\d min; /u
+        ),
+      ]);
+      yield* rig.add(5);
+      yield* TestClock.adjust("3 hours");
+      expect(rig.loud()).toHaveLength(4);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each(["waiting on approval", "unknown wait", "pending request"])(
+  "a question that turns into '%s' and back keeps its 45 minutes running",
+  (other) =>
+    Effect.gen(function* changingWait() {
+      const rig = yield* busyRig();
+      let reason = "waiting on a question";
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1, "vip");
+      yield* TestClock.adjust("3 minutes");
+      expect(savedIds(rig)).toEqual([[1]]);
+      rig.state.printed = new Set(["mail-1"]);
+      yield* TestClock.adjust("130 minutes");
+      expect(rig.reads.length).toBeGreaterThan(0);
+
+      rig.state.check = (_thread, _quietMs, gate) =>
+        (gate?.hold(reason) ?? Effect.void).pipe(Effect.as(null));
+      yield* TestClock.adjust("20 minutes");
+      reason = other;
+      yield* tick;
+      reason = "waiting on a question";
+      yield* TestClock.adjust("24 minutes");
+      expect(rig.actual.notices).toEqual([]);
+      yield* TestClock.adjust("90 seconds");
+      expect(rig.loud()).toEqual([
+        expect.stringContaining("saved mail stranded: 1 held"),
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
+  "a turn runs with wake off",
+  "the quiet window is open",
+  "T3 says only that the thread is waiting",
+])(
   "mail a command printed isn't stranded while %s, however long that lasts",
   (when) =>
     Effect.gen(function* stillTrusted() {
@@ -4253,6 +4620,10 @@ it.effect.each(["a turn runs with wake off", "the quiet window is open"])(
         yield* TestClock.adjust("10 minutes");
         yield* rig.turnEnds;
         yield* TestClock.adjust("14 minutes");
+      } else if (when === "T3 says only that the thread is waiting") {
+        rig.state.check = (_thread, _quietMs, gate) =>
+          (gate?.hold("unknown wait") ?? Effect.void).pipe(Effect.as(null));
+        yield* TestClock.adjust("3 hours");
       } else {
         rig.state.wake = "off";
         yield* TestClock.adjust("3 hours");
@@ -4882,7 +5253,7 @@ it.effect(
 );
 
 it.effect.prop(
-  "a host that cannot save still warns quietly at most once an hour however much urgent mail arrives, with one loud notice per kind",
+  "a host that cannot save still warns quietly at most once an hour however much urgent mail arrives, and counts each message in one loud notice",
   [
     Arbitrary.schema(
       Schema.Array(
@@ -4911,14 +5282,16 @@ it.effect.prop(
       const hours =
         Math.floor((yield* Clock.currentTimeMillis) / (60 * minute)) + 1;
 
-      const kinds = new Set(arrivals.map(({ urgent: isUrgent }) => isUrgent));
-
       expect(rig.actual.quietly.length).toBeGreaterThan(0);
       expect(rig.actual.quietly.length).toBeLessThanOrEqual(hours);
-      expect(rig.loud()).toHaveLength(kinds.size);
+      expect(newlyReported(rig.loud().join("\n"))).toBe(arrivals.length);
       expect(rig.actual.saved).toEqual([]);
       expect(rig.actual.attempts).toBe(0);
+
+      const loud = rig.loud().length;
+
       yield* TestClock.adjust("12 hours");
+      expect(rig.loud()).toHaveLength(loud);
       expect(rig.actual.quietly.length).toBeLessThanOrEqual(hours + 1);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 12 } }
