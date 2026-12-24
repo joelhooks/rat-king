@@ -103,7 +103,7 @@ const RelayConfig = Schema.fromJsonString(
     quietMinutes: Schema.optionalKey(PositiveInt),
     threadAllowlist: Schema.optionalKey(Schema.Array(AgentName)),
     threads: Schema.optionalKey(Schema.Record(AgentName, Policy)),
-    urgentHintMinutes: Schema.optionalKey(PositiveInt),
+    urgentHintMinutes: Schema.optionalKey(Schema.Unknown),
     wakesPerHour: Schema.optionalKey(PositiveInt),
   })
 );
@@ -179,27 +179,20 @@ const wakeEnabled = (config: typeof RelayConfig.Type, name: string) =>
   config.threads?.[name]?.wake !== "off" &&
   inHostScope(name, config.threadAllowlist);
 
-const threadNumbers = ["urgentHintMinutes", "wakesPerHour"] as const;
+const hourlyCap = (config: typeof RelayConfig.Type, name: string) => {
+  const own = config.threads?.[name]?.wakesPerHour;
 
-const numberFor = (
-  config: typeof RelayConfig.Type,
-  name: string,
-  key: (typeof threadNumbers)[number]
-) => {
-  const own = config.threads?.[name]?.[key];
-
-  return Schema.is(PositiveInt)(own) ? own : config[key];
+  return Schema.is(PositiveInt)(own) ? own : (config.wakesPerHour ?? 6);
 };
 
-const hourlyCap = (config: typeof RelayConfig.Type, name: string) =>
-  numberFor(config, name, "wakesPerHour") ?? 6;
-
 const hintPatience = (config: typeof RelayConfig.Type, name: string) => {
-  const minutes = numberFor(config, name, "urgentHintMinutes");
+  const own = config.threads?.[name]?.urgentHintMinutes;
 
-  return minutes === undefined || !wakeEnabled(config, name)
-    ? undefined
-    : minutes * 60_000;
+  const minutes = own === undefined ? config.urgentHintMinutes : own;
+
+  return Schema.is(PositiveInt)(minutes) && wakeEnabled(config, name)
+    ? minutes * 60_000
+    : undefined;
 };
 
 const noticeDesks = (
@@ -1806,6 +1799,19 @@ export const configuration = Effect.gen(function* configuration() {
       )
     );
 
+  const warnHint = (
+    { urgentHintMinutes }: Pick<typeof Policy.Type, "urgentHintMinutes">,
+    thread: string
+  ) =>
+    urgentHintMinutes === undefined ||
+    urgentHintMinutes === 0 ||
+    Schema.is(PositiveInt)(urgentHintMinutes)
+      ? Effect.void
+      : warnThread(
+          "T3 relay found an urgentHintMinutes that isn't a whole number above zero; hints are off there",
+          thread
+        );
+
   const read = readConfiguration.pipe(
     Effect.provideService(FileSystem.FileSystem, fs),
     Effect.tap((config) =>
@@ -1831,17 +1837,19 @@ export const configuration = Effect.gen(function* configuration() {
           );
         }
 
+        yield* warnHint(config, "every thread");
+
         for (const [thread, policy] of Object.entries(config.threads ?? {})) {
-          for (const key of threadNumbers) {
-            if (
-              policy[key] !== undefined &&
-              !Schema.is(PositiveInt)(policy[key])
-            ) {
-              yield* warnThread(
-                `T3 relay ignores a thread's ${key} that isn't a whole number above zero; the global value applies`,
-                thread
-              );
-            }
+          yield* warnHint(policy, thread);
+
+          if (
+            policy.wakesPerHour !== undefined &&
+            !Schema.is(PositiveInt)(policy.wakesPerHour)
+          ) {
+            yield* warnThread(
+              "T3 relay ignores a thread's wakesPerHour that isn't a whole number above zero; the global value applies",
+              thread
+            );
           }
         }
       })

@@ -24,6 +24,9 @@ interface UrgentMail {
 
 const shownKey = (id: string) => `hinted:${id}`;
 
+const shortName = (sender: string) =>
+  sender.replaceAll(/[^\w/-]/gu, "").slice(0, 64);
+
 const seconds = (ms: number) => Math.floor(ms / 1000);
 
 const hintFault = () =>
@@ -48,7 +51,7 @@ export const hintFolder = Effect.fn("T3Relay.hintFolder")(function* hintFolder(
         yield* fs.makeDirectory(folder, { mode: 0o700, recursive: true });
         yield* fs.writeFileString(
           next,
-          `${seconds(now + lifetime)} ${hint.count} ${seconds(hint.arrivedAt)} ${hint.afterSeq} ${hint.sender}\n`,
+          `${seconds(now + lifetime)} ${hint.count} ${seconds(hint.arrivedAt)} ${hint.afterSeq} ${shortName(hint.sender)}\n`,
           { mode: 0o600 }
         );
         yield* fs.remove(markerFor(session), { force: true });

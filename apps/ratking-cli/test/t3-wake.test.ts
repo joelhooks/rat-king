@@ -328,6 +328,36 @@ it.effect.each([true, false])(
 it.effect.each([
   ["never starts", undefined, "unavailable"],
   ["is killed partway", "#!/bin/sh\nkill -9 $$\n", "unknown"],
+  [
+    "is a script whose program is missing",
+    '#!/bin/sh\nexec /nonexistent/t3 "$@"\n',
+    "unavailable",
+  ],
+  [
+    "is a script whose program isn't executable",
+    '#!/bin/sh\nexec /etc/hosts "$@"\n',
+    "unavailable",
+  ],
+  [
+    "exits 127 with its own message",
+    "#!/bin/sh\necho 'no such command' >&2\nexit 127\n",
+    "unknown",
+  ],
+  [
+    "passes on another script's error",
+    '#!/bin/sh\necho "$(dirname $0)/t4: line 2: /nonexistent: No such file or directory" >&2\nexit 127\n',
+    "unknown",
+  ],
+  [
+    "does something before its program turns out to be missing",
+    '#!/bin/sh\necho working >&2\nexec /nonexistent/t3 "$@"\n',
+    "unknown",
+  ],
+  [
+    "prints a result before its program turns out to be missing",
+    '#!/bin/sh\necho working\nexec /nonexistent/t3 "$@"\n',
+    "unknown",
+  ],
 ] as const)(
   "a send whose T3 command %s is only called unsent when nothing ran",
   ([, script, outcome]) =>

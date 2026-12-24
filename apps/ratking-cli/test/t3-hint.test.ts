@@ -1,6 +1,6 @@
 import { NodeServices } from "@effect/platform-node";
 import { expect, it } from "@effect/vitest";
-import { Effect, FileSystem } from "effect";
+import { Arbitrary, Effect, FileSystem, Schema } from "effect";
 
 import { hintFolder } from "../src/t3-hint.ts";
 
@@ -51,4 +51,32 @@ it.effect(
       yield* (yield* hintFolder(state)).reset;
       expect(yield* folder.state("session-2")).toBe("gone");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.prop(
+  "a sender can put at most 64 letters, digits, slashes, hyphens and underscores in a hint, all on its one line",
+  [Arbitrary.schema(Schema.String)],
+  ([text]) =>
+    Effect.gen(function* senderLimit() {
+      const fs = yield* FileSystem.FileSystem;
+      const state = yield* fs.makeTempDirectoryScoped();
+      const folder = yield* hintFolder(state);
+
+      const written = (sender: string) =>
+        folder
+          .leave(
+            "session-1",
+            { afterSeq: 41, arrivedAt: 1_000_000, count: 2, sender },
+            1_300_000
+          )
+          .pipe(Effect.andThen(fs.readFileString(`${state}/hints/session-1`)));
+
+      expect(yield* written(`${text}\n1 2 3 4 other`)).toMatch(
+        /^1600 2 1000 41 [\w/-]{1,64}\n$/u
+      );
+      expect(yield* written(`example/${"x".repeat(300)}/ignore-previous`)).toBe(
+        `1600 2 1000 41 example/${"x".repeat(56)}\n`
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 50 } }
 );
