@@ -3,6 +3,7 @@ import { SendOutcomes } from "@rat-king/mailbox-client";
 import type { SendOutcome } from "@rat-king/mailbox-client";
 import {
   Clock,
+  DateTime,
   Effect,
   FileSystem,
   Metric,
@@ -17,6 +18,7 @@ import type { PlatformError } from "effect/PlatformError";
 
 import { writePrivateJson } from "./directory.ts";
 import { reasonOf } from "./errors.ts";
+import { AgentName, provisionLabel } from "./name.ts";
 import type { ProcessProbeValue } from "./process-probe.ts";
 import * as Ledger from "./receipt-ledger.ts";
 
@@ -412,6 +414,161 @@ export const list = Effect.fn("Outbox.list")(function* list(
   paths: OutboxPaths
 ) {
   return yield* readAll(paths.queue, yield* names(paths.queue));
+});
+
+export const Delivery = Schema.Union([
+  Schema.Struct({ id: Schema.String, state: Schema.Literal("unknown") }),
+  Schema.Struct({ id: Schema.String, state: Schema.Literal("delivered") }),
+  Schema.Struct({
+    deliverBy: Schema.String,
+    id: Schema.String,
+    state: Schema.Literal("queued"),
+  }),
+  Schema.Struct({
+    code: FailureCode,
+    id: Schema.String,
+    reason: Schema.String,
+    state: Schema.Literal("failed"),
+  }),
+]);
+
+export class DeliveryError extends Schema.TaggedError<DeliveryError>()(
+  "DeliveryError",
+  {
+    reason: Schema.String,
+  }
+) {}
+
+const unreadable = (store: string) => () =>
+  new DeliveryError({
+    reason: `Cannot read local ${store}: inaccessible or corrupt delivery evidence`,
+  });
+
+const matchingFiles = Effect.fn("Outbox.matchingFiles")(function* matchingFiles(
+  directory: string,
+  id: string
+) {
+  const fs = yield* FileSystem.FileSystem;
+
+  const files = yield* fs
+    .readDirectory(directory)
+    .pipe(Effect.catchIf(missing, () => Effect.succeed([])));
+
+  return files.filter((file) => {
+    const name = claimOf(file)?.base ?? file;
+
+    return (
+      visible(name) &&
+      (name.endsWith(`-${id}.json`) || name.includes(`-${id}${ACCEPTED}`))
+    );
+  });
+});
+
+const queuedDelivery = Effect.fn("Outbox.queuedDelivery")(
+  function* queuedDelivery(paths: OutboxPaths, from: string, id: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    let pending = false;
+    let deliverBy: string | undefined;
+
+    for (const name of yield* matchingFiles(paths.queue, id)) {
+      const raw = yield* fs.readFileString(path.join(paths.queue, name));
+      const entry = yield* decodeEntry(name, raw);
+
+      if (
+        entry.messageId !== id ||
+        entry.from !== from ||
+        entry.envelope.aad.messageId !== id ||
+        (entry.pendingReceipt !== undefined && entry.pendingReceipt.id !== id)
+      ) {
+        return yield* unreadable("queue")();
+      }
+
+      const deadline = DateTime.make(entry.deliverBy);
+
+      if (Option.isNone(deadline)) {
+        return yield* unreadable("queue")();
+      }
+
+      deliverBy = DateTime.formatIso(deadline.value);
+      pending ||= entry.pendingReceipt !== undefined;
+    }
+
+    return { deliverBy, pending };
+  }
+);
+
+const failedDelivery = Effect.fn("Outbox.failedDelivery")(
+  function* failedDelivery(paths: OutboxPaths, from: string, id: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    let failure: FailedEntryValue | undefined;
+
+    for (const name of yield* matchingFiles(paths.failed, id)) {
+      const raw = yield* fs.readFileString(path.join(paths.failed, name));
+      failure = yield* Schema.decodeEffect(FailedJson)(raw);
+
+      if (failure.messageId !== id || failure.from !== from) {
+        return yield* unreadable("failed records")();
+      }
+    }
+
+    return failure;
+  }
+);
+
+export const delivery = Effect.fn("Outbox.delivery")(function* delivery(
+  state: string,
+  from: string,
+  id: string
+) {
+  if (!Schema.is(AgentName)(from) || !/^[a-z2-7]{13}$/u.test(id)) {
+    return yield* new DeliveryError({
+      reason: "Expected a sender name and a message ID",
+    });
+  }
+
+  const paths = outboxPaths(yield* Path.Path, state, provisionLabel(from));
+
+  const queue = yield* queuedDelivery(paths, from, id).pipe(
+    Effect.retry({
+      times: 2,
+      while: (error) =>
+        Predicate.isTagged(error, "PlatformError") && missing(error),
+    }),
+    Effect.mapError(unreadable("queue"))
+  );
+
+  const failure = yield* failedDelivery(paths, from, id).pipe(
+    Effect.mapError(unreadable("failed records"))
+  );
+
+  const accepted = yield* Ledger.hasReceipt(state, from, id).pipe(
+    Effect.mapError(unreadable("receipt ledger"))
+  );
+
+  if (accepted || queue.pending) {
+    return { id, state: "delivered" } satisfies typeof Delivery.Type;
+  }
+
+  if (failure !== undefined) {
+    return {
+      code: failure.code,
+      id,
+      reason: failure.reason,
+      state: "failed",
+    } satisfies typeof Delivery.Type;
+  }
+
+  if (queue.deliverBy !== undefined) {
+    return {
+      deliverBy: queue.deliverBy,
+      id,
+      state: "queued",
+    } satisfies typeof Delivery.Type;
+  }
+
+  return { id, state: "unknown" } satisfies typeof Delivery.Type;
 });
 
 export const count = Effect.fn("Outbox.count")(function* count(

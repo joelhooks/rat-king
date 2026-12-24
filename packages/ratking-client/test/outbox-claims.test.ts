@@ -5,6 +5,7 @@ import * as Send from "@rat-king/lexicon/mailbox.send";
 import { MailboxClientError, SendOutcomes } from "@rat-king/mailbox-client";
 import {
   Clock,
+  DateTime,
   Effect,
   FileSystem,
   Metric,
@@ -22,7 +23,7 @@ import { expect } from "vitest";
 import { tid } from "../../mailbox-client/src/tid.ts";
 import { outboxNotices } from "../src/outbox-view.ts";
 import * as Outbox from "../src/outbox.ts";
-import { readReceipts } from "../src/receipt-ledger.ts";
+import { readReceipts, recordReceipt } from "../src/receipt-ledger.ts";
 
 const SENDER = "did:web:sender.invalid";
 
@@ -184,6 +185,141 @@ it.live.prop(
   { arbitrary: { runs: 20 }, timeout: 60_000 }
 );
 
+const claimant = { alive: () => true, pid: 1 };
+
+const refused = (error: string) =>
+  Effect.succeed(
+    SendOutcomes.Rejected({
+      error: new MailboxClientError({ error, reason: "refused", status: 409 }),
+    })
+  );
+
+const parkedHead = (paths: Outbox.OutboxPaths, count: number) =>
+  Effect.gen(function* loadHead() {
+    yield* parked(paths, count);
+    const [first] = yield* Outbox.list(paths);
+
+    if (first === undefined) {
+      return yield* Effect.die("missing entry");
+    }
+
+    const entry = Result.getOrThrow(first.entry);
+
+    return { entry, file: first.file, id: entry.messageId };
+  });
+
+it.effect.prop(
+  "delivery follows a queue rename into a claim, acceptance or refusal without an unknown gap",
+  [Schema.Int.check(Schema.isBetween({ maximum: 4, minimum: 1 }))],
+  ([count]) =>
+    Effect.gen(function* movingDelivery() {
+      const fs = yield* FileSystem.FileSystem;
+
+      for (const move of ["claim", "accept", "reject"] as const) {
+        const paths = yield* pathsIn;
+        const { entry, file: queuedFile, id } = yield* parkedHead(paths, count);
+        const lookup = Outbox.delivery(paths.state, entry.from, id);
+
+        const queued = {
+          deliverBy: DateTime.formatIso(DateTime.makeUnsafe(entry.deliverBy)),
+          id,
+          state: "queued",
+        };
+
+        expect(yield* lookup).toEqual(queued);
+
+        const transition =
+          move === "claim"
+            ? fs.rename(queuedFile, `${queuedFile}.inflight.123.456`)
+            : Outbox.flush(paths, SENDER, claimant, (item) =>
+                move === "accept"
+                  ? acceptedFor(item, 1)
+                  : refused("UnknownName")
+              ).pipe(Effect.asVoid, Effect.orDie);
+
+        let moved = false;
+
+        const observed = yield* lookup.pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            readFileString: (file, encoding) => {
+              if (file !== queuedFile || moved) {
+                return fs.readFileString(file, encoding);
+              }
+
+              moved = true;
+
+              return transition.pipe(
+                Effect.provideService(FileSystem.FileSystem, fs),
+                Effect.andThen(fs.readFileString(file, encoding))
+              );
+            },
+          })
+        );
+
+        expect(moved).toBe(true);
+        expect(observed).toEqual(
+          {
+            accept: { id, state: "delivered" },
+            claim: queued,
+            reject: {
+              code: "Rejected",
+              id,
+              reason: "UnknownName (409): refused",
+              state: "failed",
+            },
+          }[move]
+        );
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 4 } }
+);
+
+it.effect.prop(
+  "delivery reports unreadable stores and corrupt matching records rather than unknown",
+  [Schema.Boolean],
+  ([corrupt]) =>
+    Effect.gen(function* unreadableDelivery() {
+      const fs = yield* FileSystem.FileSystem;
+
+      for (const store of ["queue", "ledger", "failed"] as const) {
+        const paths = yield* pathsIn;
+        const { file: queuedFile, id } = yield* parkedHead(paths, 1);
+
+        const directory =
+          store === "ledger" ? `${paths.state}/receipts` : paths[store];
+
+        const path = yield* Path.Path;
+
+        const file =
+          store === "ledger" ? "0-0.jsonl" : path.basename(queuedFile);
+
+        if (corrupt) {
+          yield* fs.makeDirectory(directory, { recursive: true });
+          yield* fs.writeFileString(
+            path.join(directory, file),
+            `{"id":"${id}","body":"PRIVATE"`
+          );
+        } else {
+          if (store === "queue") {
+            yield* fs.rename(directory, `${directory}-hidden`);
+          }
+
+          yield* fs.makeDirectory(path.dirname(directory), { recursive: true });
+          yield* fs.writeFileString(directory, "unreadable");
+        }
+
+        const failure = yield* Outbox.delivery(paths.state, "tester", id).pipe(
+          Effect.flip
+        );
+
+        expect(failure.reason).toContain(store);
+        expect(failure.reason).not.toContain("PRIVATE");
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 6 } }
+);
+
 const full = Effect.fail(
   systemError(
     Schema.TaggedStruct("Unknown", {
@@ -197,15 +333,6 @@ const full = Effect.fail(
     })
   )
 );
-
-const claimant = { alive: () => true, pid: 1 };
-
-const refused = (error: string) =>
-  Effect.succeed(
-    SendOutcomes.Rejected({
-      error: new MailboxClientError({ error, reason: "refused", status: 409 }),
-    })
-  );
 
 it.effect.prop(
   "a lease mismatch stalls the head and preserves every sealed message in order until admission",
@@ -416,6 +543,68 @@ it.effect.prop(
       expect((yield* Outbox.summarize(paths)).failed).toBe(1);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 24 }, timeout: 30_000 }
+);
+
+it.effect.prop(
+  "delivery is read-only, scoped to sender and prefers pending or recorded acceptance over failure",
+  [Schema.Boolean],
+  ([pending]) =>
+    Effect.gen(function* acceptedDelivery() {
+      const paths = yield* pathsIn;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const first = yield* parkedHead(paths, 1);
+      const { entry, id } = first;
+
+      const receipt = {
+        acceptedAt: 0,
+        ackedAt: "unknown",
+        from: entry.from,
+        id,
+        recipientGeneration: "unknown",
+        senderSession: "test",
+        seq: 1,
+        to: entry.to,
+      } as const;
+
+      yield* fs.makeDirectory(paths.failed, { recursive: true });
+      yield* fs.writeFileString(
+        path.join(paths.failed, path.basename(first.file)),
+        JSON.stringify({
+          code: "Uncertain",
+          failedAt: 0,
+          from: entry.from,
+          messageId: id,
+          queuedAt: 0,
+          reason: "timeout",
+          recipientDid: entry.envelope.aad.recipientDid,
+          to: entry.to,
+        })
+      );
+
+      if (pending) {
+        yield* Outbox.deferReceipt(first.file, entry, receipt);
+      } else {
+        expect(yield* recordReceipt(paths.state, receipt)).toBe(true);
+      }
+
+      yield* TestClock.adjust("20 days");
+      const original = yield* fs.readFileString(first.file);
+
+      for (let n = 0; n < 2; n += 1) {
+        expect(yield* Outbox.delivery(paths.state, "tester", id)).toEqual({
+          id,
+          state: "delivered",
+        });
+        expect(yield* Outbox.delivery(paths.state, "another", id)).toEqual({
+          id,
+          state: "unknown",
+        });
+      }
+
+      expect(yield* fs.readFileString(first.file)).toBe(original);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 6 } }
 );
 
 const firstReceipt = (paths: Outbox.OutboxPaths, session: string) =>

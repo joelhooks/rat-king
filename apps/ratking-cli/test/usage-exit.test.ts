@@ -1,6 +1,6 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { Console, Effect, Schema, Stream } from "effect";
+import { Console, Effect, FileSystem, Schema, Stream } from "effect";
 import { Command } from "effect/cli";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { expect } from "vitest";
@@ -16,6 +16,7 @@ const clientCommands = [
   ["", true],
   ["send", true],
   ["sent", false],
+  ["delivery", true],
   ["ask", true],
   ["reply", true],
   ["inbox", false],
@@ -244,7 +245,8 @@ const subprocess = Effect.fn("UsageTest.subprocess")(
   function* subprocess(
     bin: string,
     args: readonly string[],
-    nodeArgs: readonly string[] = []
+    nodeArgs: readonly string[] = [],
+    config?: string
   ) {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
@@ -254,7 +256,8 @@ const subprocess = Effect.fn("UsageTest.subprocess")(
         env: {
           HOME: "/nonexistent/ratking-usage-test",
           NO_COLOR: "1",
-          RATKING_CONFIG: "/nonexistent/ratking-usage-test/config.json",
+          RATKING_CONFIG:
+            config ?? "/nonexistent/ratking-usage-test/config.json",
         },
         extendEnv: false,
         stdin: "ignore",
@@ -288,6 +291,59 @@ const withoutPi = `data:text/javascript,${encodeURIComponent(`
     return result;
   }});
 `)}`;
+
+it.effect.prop(
+  "delivery reads local evidence offline on a slim install and exits nonzero for unreadable evidence",
+  [Schema.Boolean],
+  ([json]) =>
+    Effect.gen(function* offlineLookup() {
+      const fs = yield* FileSystem.FileSystem;
+      const state = yield* fs.makeTempDirectoryScoped();
+      const config = `${state}/config.json`;
+      yield* fs.writeFileString(
+        config,
+        JSON.stringify({
+          didTemplate: "did:web:{agent}.invalid",
+          endpoint: "https://offline.invalid",
+          serviceDid: "did:web:offline.invalid",
+          state,
+        })
+      );
+      const id = "222222222222a";
+
+      const lookup = subprocess(
+        "apps/ratking-cli/bin/ratking.ts",
+        ["delivery", id, "--as", "sample/desk", ...(json ? ["--json"] : [])],
+        ["--import", withoutPi],
+        config
+      );
+
+      const result = yield* lookup;
+      expect(result.status, result.stderr).toBe(0);
+
+      if (json) {
+        expect(
+          yield* Schema.decodeEffect(Schema.fromJsonString(Schema.Json))(
+            result.stdout
+          )
+        ).toEqual({
+          command: "delivery",
+          id,
+          ok: true,
+          state: "unknown",
+        });
+      } else {
+        expect(result.stdout.trim()).toBe(`${id} unknown`);
+      }
+
+      expect(yield* fs.readDirectory(state)).toEqual(["config.json"]);
+      yield* fs.writeFileString(`${state}/receipts`, "not a folder");
+      const failure = yield* lookup;
+      expect(failure.status).not.toBe(0);
+      expect(failure.stderr).toContain("ledger");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 3 }, timeout: 30_000 }
+);
 
 it.effect.prop(
   "standing needs no Pi package on a slim CLI install",

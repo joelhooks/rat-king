@@ -317,6 +317,42 @@ export const recordReceipt = (
     Effect.orElseSucceed(() => false)
   );
 
+export const hasReceipt = Effect.fn("ReceiptLedger.hasReceipt")(
+  function* hasReceipt(state: string, from: string, id: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const segments = yield* list(path.join(state, "receipts"));
+
+    for (const segment of segments) {
+      const text = yield* fs.readFileString(segment.file);
+
+      if (!text.includes(id)) {
+        continue;
+      }
+
+      const lines = text.split("\n");
+
+      for (const [index, line] of lines.entries()) {
+        if (!line.includes(id)) {
+          continue;
+        }
+
+        const { row, torn } = frame(line);
+
+        if (torn || Option.isNone(row) || index === lines.length - 1) {
+          return yield* new LedgerError({ reason: "Corrupt receipt frame" });
+        }
+
+        if (row.value.id === id && row.value.from === from) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+);
+
 interface Query {
   readonly from: string;
   readonly since?: number | undefined;
