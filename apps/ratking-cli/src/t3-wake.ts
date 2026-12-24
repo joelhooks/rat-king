@@ -218,6 +218,20 @@ export const stoppedInT3 = "thread stopped in T3";
 
 const queueHeldInT3 = "message queue held in T3";
 
+const waitingOnPerson = "waiting on a person";
+
+const waitingOnQuestion = "waiting on a question";
+
+const waitingOnApproval = "waiting on approval";
+
+export const needsPerson: ReadonlySet<string> = new Set([
+  stoppedInT3,
+  queueHeldInT3,
+  waitingOnPerson,
+  waitingOnQuestion,
+  waitingOnApproval,
+]);
+
 const turnUnsettled = "thread active or not settled";
 
 const insideQuietWindow = "quiet window or projection mismatch";
@@ -300,12 +314,12 @@ const requestCause = (file: string, threadId: string) =>
         .all(threadId);
 
       if (requests.some(({ kind }) => kind === "user_input")) {
-        return "waiting on a question";
+        return waitingOnQuestion;
       }
 
       return requests.length > 0 &&
         requests.every(({ kind }) => Schema.is(Approval)(kind))
-        ? "waiting on approval"
+        ? waitingOnApproval
         : "unknown wait";
     } finally {
       db.close();
@@ -755,7 +769,7 @@ export const t3 = (binary: string, base: string) => {
       wait.delegated !== true &&
       (yield* taskNeedsPerson(threadId))
     ) {
-      yield* gate.hold("waiting on a person");
+      yield* gate.hold(waitingOnPerson);
 
       return null;
     }

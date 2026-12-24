@@ -28,6 +28,7 @@ const Unread = Schema.Struct({
   messageId: Schema.String,
   prioritySender: Flag,
   seenAt: Schema.Int,
+  sender: Schema.NullOr(Schema.String),
   settle: Schema.String,
   urgent: Flag,
   wokenAt: Schema.NullOr(Schema.Int),
@@ -284,10 +285,12 @@ export const journal = (db: DatabaseSync) => {
         prioritySender = false,
         startsSaved = false,
         urgent = false,
+        urgentIds,
       }: {
         readonly prioritySender?: boolean;
         readonly startsSaved?: boolean;
         readonly urgent?: boolean;
+        readonly urgentIds?: readonly string[];
       } = {}
     ) =>
       local(
@@ -306,6 +309,7 @@ export const journal = (db: DatabaseSync) => {
               prioritySender,
               startsSaved,
               urgent,
+              urgentIds,
             })
           ).changes === 1
       ),
@@ -462,7 +466,8 @@ export const journal = (db: DatabaseSync) => {
           ).get(name) !== undefined;
 
         const recent = prepare(`SELECT
-        (SELECT COUNT(*) FROM deliveries WHERE name = ? AND attempted > ? AND NOT (${isSaved})) +
+        (SELECT COUNT(*) FROM deliveries WHERE name = ? AND attempted > ? AND NOT (${isSaved})
+          AND json_extract(checks, '$.urgent') IS NOT 1) +
         (SELECT COUNT(*) FROM t3_backoffs WHERE name = ? AND attempted > ?) AS count`).get(
           name,
           now - 3_600_000,
@@ -527,8 +532,10 @@ export const journal = (db: DatabaseSync) => {
 
         return Schema.decodeUnknownSync(Schema.Array(Unread))(
           prepare(
-            `SELECT saved.settle, saved.messageId, saved.urgent, saved.prioritySender,
-              t3_mail.mail_id AS mailId, t3_mail.seen_at AS seenAt,
+            `SELECT saved.settle, saved.messageId, saved.prioritySender,
+              CASE WHEN saved.urgentIds IS NULL THEN saved.urgent
+                ELSE t3_mail.mail_id IN (SELECT value FROM json_each(saved.urgentIds)) END AS urgent,
+              t3_mail.mail_id AS mailId, t3_mail.seen_at AS seenAt, t3_mail.sender AS sender,
               (SELECT MAX(turn.attempted) FROM deliveries turn
                 WHERE turn.name = saved.name AND turn.receipt IS NOT NULL AND turn.attempted >= saved.attempted
                 AND json_extract(turn.checks, '$.startsSaved') IS 1
@@ -536,6 +543,7 @@ export const journal = (db: DatabaseSync) => {
                   AND json_extract(done.receipt, '$.readAt') > turn.attempted)) AS wokenAt
               FROM (SELECT name, settle, attempted, ids, json_extract(receipt, '$.messageId') AS messageId,
                 json_extract(checks, '$.urgent') IS 1 AS urgent,
+                json_extract(checks, '$.urgentIds') AS urgentIds,
                 json_extract(checks, '$.prioritySender') IS 1 AS prioritySender
                 FROM deliveries WHERE name = ? AND ${isUnread}) saved, json_each(saved.ids) item
               JOIN t3_mail ON t3_mail.name = saved.name AND t3_mail.mail_id = item.value AND t3_mail.verdict = 'Now'
