@@ -66,6 +66,24 @@ For the last rule, each wait records the store's start time in `~/.local/state/s
 
 Ship safety: the script is a `RemoteFile` whose digest feeds only the retention and grow units' `restartOn`. Celld lists it in `prepared`, which orders creation but is stripped before diffing and never restarts it. Celld's `restartOn` is its environment and binary digests; the seaweed unit's is its identity and binary digests. The celld and seaweed unit bytes are unchanged (`render-units.test.ts`), so shipping adds the grow service and timer and rewrites the script file only. Existing oneshot retention is already `started: false`.
 
+## Stored-file check
+
+A host crash can leave a file entry whose data never reached the disk. The entry still lists, but reading it returns a 500. `chunk-check.py` looks for those entries. Only the dedicated cells stack declares it; the mail store has no part of it, and its units and scripts are unchanged.
+
+`rat-king-chunk-check.timer` fires at 12:05 AM Pacific and hourly from 6:05 AM to 11:05 PM, so nothing runs between 1:00 and 5:45 AM. It does not catch up on missed ticks. Most ticks do nothing. A tick runs the check when:
+
+- the store has started since the last pass (it waits until the store has been up for five minutes), or
+- the last pass is a week old, or
+- there is no recorded pass, including after a failure. A failing check therefore runs every hour and keeps its unit failed until the data is back or the file is set aside.
+
+The check only sends GET and HEAD. It lists every file under `/buckets/<bucket>` and asks the volume server for each chunk. When a chunk is missing it reads the entry again, up to three looks one second apart, so a file deleted or rewritten during the check does not count. It exits 1 and names up to 50 files as `MISSING CHUNK in <path>` in the unit's journal. Any other error also exits 1, with `"checked": false`.
+
+Top-level folders named like `quarantine-20260102` or `<word>-quarantine-20260102` are skipped and counted as `quarantined`. Move a damaged file into one instead of deleting it.
+
+It proves that each chunk answers, not that its contents are right. For a file stored through a chunk manifest it checks the manifest but not the chunks listed inside, and warns. It is not paced for a large store.
+
+Run it by hand, whether or not it is due, with `/usr/bin/python3 ~/.local/share/rat-king/bin/chunk-check.py --now`. A pass is recorded in `~/.local/state/storage-maintenance/<store unit>.chunk-check.json`.
+
 ## Qualification and rollback
 
 The property test runs the real Python functions against fake HTTP responses. It covers generated retention ages, pagination, path confinement, boundary-day preservation, malformed-listing refusal, read-only diagnostics, the alarm edges (free 15, 16, 64, 65), the grow edges (writable 3 and 4, free 64 and 65), grow errors and non-`count` responses, and that `diagnose` never POSTs. `storage-fresh-start.test.ts` runs the default and named scripts on a fake clock with fake systemd answers. It covers a fresh start that becomes ready, one that never does, a crash-restarted store, a filer that never answers, sequences of clean restarts, a store restarted during the wait, a crash while the record is written, a record that cannot be deleted, missing counters long after start, unprovable start times and other malformed counters. It also validates the unit declarations and celld's exit diagnostic hook.

@@ -36,6 +36,12 @@ export type { BucketOutput } from "./object-store.ts";
 
 export { Celld } from "./celld.ts";
 
+export {
+  chunkCheckScript,
+  chunkCheckTimer,
+  chunkCheckUnit,
+} from "./chunk-check.ts";
+
 export { Darwin, LaunchdService, LaunchdServiceProvider } from "./darwin.ts";
 
 export { DarwinInstance, darwinProviders } from "./darwin-instance.ts";
