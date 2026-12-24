@@ -531,7 +531,7 @@ export const replyCommand = Command.make(
     )
 ).pipe(
   Command.withDescription(
-    "Reply to a message by id, to everyone on its thread unless --only-sender. Never takes the lease."
+    "Reply by id to the thread unless --only-sender. --to must name the sender or relay. Use --cc for a quiet copy or send to wake someone else. Never takes the lease."
   )
 );
 

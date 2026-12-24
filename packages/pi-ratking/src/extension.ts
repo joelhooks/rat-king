@@ -1055,7 +1055,10 @@ const forwardSend = (request: typeof SendRequest.Type) =>
     const delivered =
       request.replyTo === undefined || request.replyToDid !== undefined
         ? yield* ratking.send(request.to ?? "", body, options)
-        : yield* ratking.reply(request.replyTo, body, options);
+        : yield* ratking.reply(request.replyTo, body, {
+            ...options,
+            to: request.to,
+          });
 
     const result = {
       id: delivered.id,

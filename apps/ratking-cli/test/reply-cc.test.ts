@@ -56,12 +56,13 @@ it.live.prop(
   "a reply from any surface reaches its thread participants plus every named cc once, wakes only the sender, reports each recipient, and may address a cc by name when ccOnPurpose is set",
   [
     Surface,
+    Schema.Literals(["peer", "old-peer", "previous"]),
     Schema.Array(Name).check(Schema.isMaxLength(5)),
     Schema.Boolean,
     Schema.Boolean,
     Schema.Boolean,
   ],
-  ([surface, cc, replyAll, encrypt, ccOnPurpose]) =>
+  ([surface, to, cc, replyAll, encrypt, ccOnPurpose]) =>
     Effect.gen(function* replyWithCc() {
       const fs = yield* FileSystem.FileSystem;
       const who = yield* people;
@@ -122,12 +123,16 @@ it.live.prop(
         yield* fs.makeTempDirectoryScoped(),
         mailbox.http,
         [],
-        { secrets: seeded(who) }
+        {
+          reserved: { peer: { aliases: ["old-peer"], did: who.peer.did } },
+          secrets: seeded(who),
+        }
       );
 
       yield* Effect.gen(function* contacts() {
         const directory = yield* Directory;
         yield* directory.record("peer", who.peerDocument);
+        yield* directory.record("previous", who.peerDocument);
         yield* directory.record("other", who.otherDocument);
         yield* directory.record("extra", yield* document(extra));
         yield* directory.record(
@@ -149,14 +154,53 @@ it.live.prop(
         ...(ccOnPurpose ? { ccOnPurpose } : undefined),
       };
 
+      const misaddressed = {
+        ...reply,
+        cc: ["peer"],
+        message: "decline",
+        replyAll: false,
+        to: "other",
+      };
+
+      const mismatch =
+        "Reply goes to peer, not other. Leave out to: to answer peer, or use send to wake other.";
+
       const receipt = yield* Match.value(surface).pipe(
         Match.when("cli", () =>
           Effect.gen(function* cli() {
+            const rejected = captured();
+            const previous = process.exitCode;
+
+            yield* runRatking([
+              "reply",
+              id,
+              "--as",
+              "tester",
+              "--body",
+              misaddressed.message,
+              "--to",
+              misaddressed.to,
+              "--only-sender",
+              ...misaddressed.cc.flatMap((name) => ["--cc", name]),
+            ]).pipe(
+              Effect.provideService(Console.Console, rejected.console),
+              Effect.provideService(Wiring, wiring),
+              Effect.ensuring(
+                Effect.sync(() => {
+                  process.exitCode = previous;
+                })
+              )
+            );
+
+            expect(rejected.stderr.join("\n")).toContain(mismatch);
+
             const out = captured();
 
             yield* runRatking([
               "reply",
               id,
+              "--to",
+              to,
               "--as",
               "tester",
               "--body",
@@ -182,8 +226,18 @@ it.live.prop(
           Effect.gen(function* mcp() {
             const client = yield* stdio("tester");
 
+            expect(
+              yield* client.call("reply", {
+                ...misaddressed,
+                summary: "done",
+              })
+            ).toMatchObject({
+              failed: "ReplyRecipientMismatch",
+              why: mismatch,
+            });
+
             const { delivered } = yield* client
-              .call("reply", { ...reply, message: answer, summary: "done" })
+              .call("reply", { ...reply, message: answer, summary: "done", to })
               .pipe(Effect.flatMap(Schema.decodeUnknownEffect(Delivered)));
 
             return delivered;
@@ -195,10 +249,19 @@ it.live.prop(
             yield* inbox.attach("tester");
             yield* inbox.peek();
 
+            const rejected = yield* runAction("ratking", "1 second", {
+              ...misaddressed,
+              action: "reply",
+            });
+
+            expect(rejected.isError).toBe(true);
+            expect(rejected.text).toContain(mismatch);
+
             const result = yield* runAction("ratking", "1 second", {
               ...reply,
               action: "reply",
               message: answer,
+              to,
             });
 
             expect(result.isError).toBe(false);

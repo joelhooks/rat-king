@@ -367,6 +367,25 @@ it.live.prop(
           pending: [{ id: replyTo }],
         });
 
+        const folder = `${home}/.local/state/rats-nest/t3-dead-letters`;
+
+        expect(
+          yield* client.call("reply", {
+            message: "mistaken recipient",
+            replyTo,
+            summary: "test",
+            to: "other",
+          })
+        ).toMatchObject({
+          failed: "ReplyRecipientMismatch",
+          next: "Leave out to: or correct it and try the reply again. Nothing was sent.",
+        });
+        expect(yield* fs.exists(folder)).toBe(false);
+        expect(fake.sends).toHaveLength(0);
+        expect(yield* client.call("pending")).toMatchObject({
+          pending: [{ id: replyTo }],
+        });
+
         for (const kind of ["send", "ask", "reply"]) {
           const result = yield* client.call(kind, {
             message: kind,
@@ -386,7 +405,6 @@ it.live.prop(
           expect(result).not.toHaveProperty("delivered");
         }
 
-        const folder = `${home}/.local/state/rats-nest/t3-dead-letters`;
         const files = yield* fs.readDirectory(folder);
         expect(files).toHaveLength(3);
 

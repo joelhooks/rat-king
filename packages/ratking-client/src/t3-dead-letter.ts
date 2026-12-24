@@ -95,8 +95,14 @@ const save = Effect.fn("RatkingCli.t3DeadLetter")(function* save(
   return { file, redact };
 });
 
-export const deadLetter = (send: FailedSend, fault: Fault | "Interrupted") =>
-  save(send, fault).pipe(
+export const deadLetter = (send: FailedSend, fault: Fault | "Interrupted") => {
+  if (fault !== "Interrupted" && fault.code === "ReplyRecipientMismatch") {
+    return Effect.succeed(
+      "Leave out to: or correct it and try the reply again. Nothing was sent."
+    );
+  }
+
+  return save(send, fault).pipe(
     Effect.match({
       onFailure: () =>
         "The dead letter could not be saved. Keep the original message and ask the owning desk to check delivery before sending again.",
@@ -104,3 +110,4 @@ export const deadLetter = (send: FailedSend, fault: Fault | "Interrupted") =>
         `${redact ? "Saved a redacted failure receipt" : "Saved the message for desk review"} at ${file}. Do not replay it; ask the owning desk to reconcile delivery first.`,
     })
   );
+};

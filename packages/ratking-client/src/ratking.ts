@@ -227,6 +227,7 @@ export const NotDeliveredCode = Schema.Literals([
   "Retired",
   "RoleUnresolved",
   "ReaderCannotRender",
+  "ReplyRecipientMismatch",
   "AskAimedAtCc",
   "SecretInMessage",
   "SecretOverrideUnsealed",
@@ -2841,6 +2842,80 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       ),
       Effect.provideService(HttpClient.HttpClient, http)
     );
+
+  const replyRecipient = Effect.fn("RatKing.replyRecipient")(
+    function* replyRecipient(
+      stored: Option.Option<Received>,
+      sender: string,
+      requested: string | undefined,
+      identity: RuntimeIdentity
+    ) {
+      if (Option.isNone(stored) || requested === undefined) {
+        return sender;
+      }
+
+      const record = stored.value;
+
+      const targets = [
+        { did: record.via?.deskDid ?? record.did, name: sender },
+        ...[record.relay, record.threadRouter].filter(Predicate.isNotUndefined),
+      ];
+
+      const name = canonicalName(settings.reserved, requested);
+
+      const matches = (did: string | undefined) =>
+        targets.some((target) => target.did === did);
+
+      const named = (candidate: string) =>
+        targets.some(
+          (target) =>
+            canonicalName(settings.reserved, target.name) === candidate
+        ) ||
+        (Schema.is(AgentName)(candidate) &&
+          matches(didFor(settings.didTemplate, settings.reserved, candidate)));
+
+      if (matches(requested) || named(name)) {
+        return sender;
+      }
+
+      const local = yield* directory.resolve(name).pipe(Effect.option);
+
+      if (Option.exists(local, (entry) => matches(entry.did))) {
+        return sender;
+      }
+
+      const [asked, ...destinations] = yield* Effect.forEach(
+        [name, ...targets.map((target) => target.name)],
+        (candidate) =>
+          resolveRecipient(issuerCall(identity), candidate).pipe(
+            Deadline.timeout(ROUTE_MS),
+            Effect.orElseSucceed(() => Option.none<Route>())
+          ),
+        { concurrency: "unbounded" }
+      );
+
+      const route = Option.getOrUndefined(asked ?? Option.none<Route>());
+
+      const same = (destination: Route) =>
+        destination.name === name ||
+        destination.name === route?.name ||
+        (destination.did !== undefined &&
+          (destination.did === requested || destination.did === route?.did));
+
+      if (
+        (route !== undefined && (matches(route.did) || named(route.name))) ||
+        destinations.some((destination) => Option.exists(destination, same))
+      ) {
+        return sender;
+      }
+
+      return yield* refused("ReplyRecipientMismatch")(
+        Option.isNone(local) && route === undefined
+          ? `This reply goes to ${sender}, and Rat King couldn't check whether ${requested} is the same agent. Leave out to: to answer ${sender}.`
+          : `Reply goes to ${sender}, not ${requested}. Leave out to: to answer ${sender}, or use send to wake ${requested}.`
+      );
+    }
+  );
 
   const foreground = Deadline.timeoutOrElse({
     duration: Deadline.OPERATION_MS,
@@ -6376,8 +6451,15 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
       const own = yield* awaitSelf;
 
+      const from = yield* replyRecipient(
+        stored,
+        sender.value,
+        options?.to,
+        own.identity
+      );
+
       const recipients = recipientsFor(
-        { ...record.value, from: sender.value },
+        { ...record.value, from },
         own.name,
         options
       );

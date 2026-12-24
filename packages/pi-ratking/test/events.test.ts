@@ -1109,12 +1109,33 @@ it.live.prop(
           Schema.SchemaError
         >();
 
+        const rejected = yield* Deferred.make<
+          typeof Result.Type,
+          Schema.SchemaError
+        >();
+
         pi.events.on(SEND_RESULT_EVENT, (data) => {
+          const result = Schema.decodeUnknownEffect(Result)(data);
           Deferred.doneUnsafe(
-            answered,
-            Schema.decodeUnknownEffect(Result)(data)
+            Deferred.isDoneUnsafe(rejected) ? answered : rejected,
+            result
           );
         });
+        pi.events.emit(SEND_EVENT, {
+          body: "answer",
+          replyAll: false,
+          replyTo: "3m7x2ka4xv22a",
+          requestId: "wrong-recipient",
+          to: "somebody-else",
+        });
+        expect(
+          yield* Deferred.await(rejected).pipe(Effect.timeout("5 seconds"))
+        ).toMatchObject({
+          code: "ReplyRecipientMismatch",
+          requestId: "wrong-recipient",
+          status: "not-delivered",
+        });
+        expect(outbound).toEqual([]);
         pi.events.emit(SEND_EVENT, {
           body: "answer",
           replyAll: false,

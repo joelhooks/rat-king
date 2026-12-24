@@ -109,7 +109,7 @@
     },
     {
       "name": "reply",
-      "description": "Reply by full message id, to all thread participants by default. cc adds names, each with a quiet copy.",
+      "description": "Reply by full message id to all thread participants by default. Optional to must name the sender or relay; it cannot redirect a reply. Use cc for a quiet copy or send to wake someone else.",
       "inputSchema": {
         "type": "object",
         "properties": {

@@ -231,6 +231,7 @@ it.live.prop(
         ).toContain(marker);
         yield* ratking.reply(receipt.message.messageId, "Reply content", {
           replyAll: false,
+          to: desk.did,
         });
         const [reply] = envelopes;
 

@@ -25,8 +25,9 @@ it.live.prop(
     Arbitrary.schema(Schema.Boolean),
     Arbitrary.schema(Schema.NonEmptyString),
     Arbitrary.schema(Schema.Literals(["forward", "relay", "dispatch"])),
+    Arbitrary.schema(Schema.Boolean),
   ],
-  ([encrypt, body, source]) =>
+  ([encrypt, body, source, viaRouter]) =>
     Effect.gen(function* ownershipProof() {
       const fs = yield* FileSystem.FileSystem;
       const state = yield* fs.makeTempDirectoryScoped();
@@ -108,7 +109,11 @@ it.live.prop(
         }
 
         yield* threads.remember(message);
-        const reply = yield* ratking.reply(originalId, body);
+
+        const reply = yield* ratking.reply(originalId, body, {
+          to: source === "dispatch" || viaRouter ? "router" : router.did,
+        });
+
         const recipient = source === "dispatch" ? router : sender;
         const recipientName = source === "dispatch" ? "router" : "sender";
 
