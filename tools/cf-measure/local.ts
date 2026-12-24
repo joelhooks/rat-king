@@ -121,79 +121,95 @@ const supervise = Effect.fn("Measure.supervise")(function* supervise(
   );
 });
 
+export const prepareLocal = Effect.fn("Measure.prepareLocal")(
+  function* prepareLocal(
+    inputs: typeof Inputs.Type,
+    documents: string,
+    views?: "names" | "replica" | "drill" | "rehearsal" | "standby"
+  ) {
+    const path = yield* Path.Path;
+
+    const entrypoint = path.resolve(
+      import.meta.dirname,
+      {
+        drill: "../../apps/mailbox/src/hosted-worker.ts",
+        names: "../../apps/mailbox/src/hosted-worker.ts",
+        rehearsal: "../../apps/mailbox/src/replica-rehearsal.ts",
+        replica: "../../apps/mailbox/test/fixtures/replica-worker.ts",
+        standby: "../../apps/mailbox/src/replica-worker.ts",
+      }[views ?? "drill"]
+    );
+
+    const vars = hostedVars({
+      bundleDocuments: true,
+      documents,
+      gatewayModel: "",
+      gatewayUrl: "",
+      hostedDid: inputs.hosted.did,
+      model: "faux",
+      serviceDid: inputs.service.did,
+      sidecar: false,
+    });
+
+    if (views === "names") {
+      Object.assign(vars, { NAME_STATE_VIEWS: views });
+    }
+
+    const prepared = yield* prepareDeployment(entrypoint, hostedBindings, {
+      commit: "local",
+      documents,
+      vars,
+      version: "local",
+    }).pipe(
+      Effect.mapError(
+        () => new MeasureError({ reason: "Hosted bundle build failed" })
+      )
+    );
+
+    const configuration = yield* Schema.decodeEffect(
+      Schema.fromJsonString(GeneratedConfiguration)
+    )(prepared.configuration).pipe(
+      Effect.mapError(
+        () => new MeasureError({ reason: "Invalid generated configuration" })
+      )
+    );
+
+    return Effect.fn("Measure.launchLocal")(function* launchLocal(
+      sharedStorage?: string
+    ) {
+      const fs = yield* FileSystem.FileSystem;
+      const directory = yield* fs.makeTempDirectoryScoped();
+      const port = yield* freePort;
+      const storage = sharedStorage ?? path.join(directory, "storage");
+
+      yield* fs.makeDirectory(storage, { recursive: true });
+      yield* fs.writeFileString(
+        path.join(directory, "worker.mjs"),
+        prepared.bundle
+      );
+      yield* fs.writeFileString(
+        path.join(directory, "config.capnp"),
+        workerdConfig({
+          compatibilityDate: workerd.compatibilityDate,
+          configuration,
+          port,
+          storage,
+        })
+      );
+      yield* supervise(directory, port, inputs);
+
+      return `http://127.0.0.1:${port}`;
+    });
+  }
+);
+
 export const serveLocal = Effect.fn("Measure.serveLocal")(function* serveLocal(
   inputs: typeof Inputs.Type,
   documents: string,
-  views?: "names" | "replica" | "drill" | "rehearsal" | "standby",
+  views?: Parameters<typeof prepareLocal>[2],
   sharedStorage?: string
 ) {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const directory = yield* fs.makeTempDirectoryScoped();
+  const launch = yield* prepareLocal(inputs, documents, views);
 
-  const entrypoint = path.resolve(
-    import.meta.dirname,
-    {
-      drill: "../../apps/mailbox/src/hosted-worker.ts",
-      names: "../../apps/mailbox/src/hosted-worker.ts",
-      rehearsal: "../../apps/mailbox/src/replica-rehearsal.ts",
-      replica: "../../apps/mailbox/test/fixtures/replica-worker.ts",
-      standby: "../../apps/mailbox/src/replica-worker.ts",
-    }[views ?? "drill"]
-  );
-
-  const vars = hostedVars({
-    bundleDocuments: true,
-    documents,
-    gatewayModel: "",
-    gatewayUrl: "",
-    hostedDid: inputs.hosted.did,
-    model: "faux",
-    serviceDid: inputs.service.did,
-    sidecar: false,
-  });
-
-  if (views === "names") {
-    Object.assign(vars, { NAME_STATE_VIEWS: views });
-  }
-
-  const prepared = yield* prepareDeployment(entrypoint, hostedBindings, {
-    commit: "local",
-    documents,
-    vars,
-    version: "local",
-  }).pipe(
-    Effect.mapError(
-      () => new MeasureError({ reason: "Hosted bundle build failed" })
-    )
-  );
-
-  const configuration = yield* Schema.decodeEffect(
-    Schema.fromJsonString(GeneratedConfiguration)
-  )(prepared.configuration).pipe(
-    Effect.mapError(
-      () => new MeasureError({ reason: "Invalid generated configuration" })
-    )
-  );
-
-  const port = yield* freePort;
-  const storage = sharedStorage ?? path.join(directory, "storage");
-
-  yield* fs.makeDirectory(storage, { recursive: true });
-  yield* fs.writeFileString(
-    path.join(directory, "worker.mjs"),
-    prepared.bundle
-  );
-  yield* fs.writeFileString(
-    path.join(directory, "config.capnp"),
-    workerdConfig({
-      compatibilityDate: workerd.compatibilityDate,
-      configuration,
-      port,
-      storage,
-    })
-  );
-  yield* supervise(directory, port, inputs);
-
-  return `http://127.0.0.1:${port}`;
+  return yield* launch(sharedStorage);
 });

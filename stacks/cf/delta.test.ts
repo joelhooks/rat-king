@@ -11,7 +11,7 @@ import { Clock, Effect, FileSystem, Path, Schema } from "effect";
 import { pendingKey, tables } from "../../apps/mailbox/src/replica.ts";
 import { textDigest } from "../../packages/alchemy-nest/src/files.ts";
 import { document, makeIdentity } from "../../tools/cf-measure/identities.ts";
-import { serveLocal } from "../../tools/cf-measure/local.ts";
+import { prepareLocal } from "../../tools/cf-measure/local.ts";
 import { exportCell } from "./export.ts";
 
 const classes = {
@@ -64,7 +64,15 @@ const use = <A>(
   const db = new DatabaseSync(file, { readOnly });
 
   try {
-    return f(db);
+    if (readOnly) {
+      return f(db);
+    }
+
+    db.exec("BEGIN");
+    const result = f(db);
+    db.exec("COMMIT");
+
+    return result;
   } finally {
     db.close();
   }
@@ -165,9 +173,12 @@ const setup = Effect.gen(function* standbyInputs() {
   const service = yield* makeIdentity("did:web:cfpreview-service.test.invalid");
   const documents = JSON.stringify([document(hosted), document(service)]);
 
-  return (storage: string) =>
-    serveLocal({ hosted, readers: [], service }, documents, "replica", storage);
-});
+  return yield* prepareLocal(
+    { hosted, readers: [], service },
+    documents,
+    "replica"
+  );
+}).pipe(Effect.cached, Effect.runSync);
 
 const send = (
   url: string,
@@ -177,6 +188,7 @@ const send = (
   Effect.promise(
     fetch.bind(globalThis, url, {
       body: JSON.stringify({ name, objects, probe: "delta" }),
+      headers: { connection: "close" },
       method: "POST",
     })
   );
