@@ -31,6 +31,7 @@ import {
 import { recordSent } from "@rat-king/ratking-client/sent";
 import { withSummaryLead } from "@rat-king/ratking-client/summary";
 import { deadLetter } from "@rat-king/ratking-client/t3-dead-letter";
+import { askGuidance } from "@rat-king/ratking-client/t3-serving";
 import {
   Clock,
   Effect,
@@ -426,12 +427,24 @@ export const askCommand = Command.make(
             to: delivered.to,
           });
 
+          const instruction =
+            reply === undefined
+              ? yield* askGuidance(
+                  me.name,
+                  Option.getOrUndefined(yield* t3Thread)
+                )
+              : undefined;
+
           return {
             document: withField(
-              {
-                delivered: deliveredDocument(delivered),
-                replyMailbox: me.name,
-              },
+              withField(
+                {
+                  delivered: deliveredDocument(delivered),
+                  replyMailbox: me.name,
+                },
+                "instruction",
+                instruction
+              ),
               "reply",
               reply === undefined
                 ? undefined
@@ -442,7 +455,7 @@ export const askCommand = Command.make(
                 ? [
                     sentLine("asked", delivered),
                     ...deliveryNotes(delivered),
-                    replyMailboxLine(me.name, args.as),
+                    instruction ?? replyMailboxLine(me.name, args.as),
                   ]
                 : [
                     sentLine("asked", delivered),

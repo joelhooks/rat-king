@@ -18,6 +18,7 @@
     "./sent": "./src/sent.ts",
     "./t3-dead-letter": "./src/t3-dead-letter.ts",
     "./local-asks": "./src/local-asks.ts",
+    "./t3-serving": "./src/t3-serving.ts",
     "./t3-signer": "./src/t3-signer.ts",
     "./*": "./src/*.ts"
   },

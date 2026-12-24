@@ -30,6 +30,7 @@ import {
   readProbeProjection,
   t3Base,
 } from "@rat-king/ratking-client/t3-projection";
+import { servingFolder } from "@rat-king/ratking-client/t3-serving";
 import {
   Clock,
   Config,
@@ -387,6 +388,10 @@ interface SeatOptions {
   ) => Effect.Effect<void, RelayFault>;
   readonly gone: Effect.Effect<void, RelayFault>;
   readonly hints: HintFolder;
+  readonly serving?: {
+    readonly clear: Effect.Effect<void>;
+    readonly refresh: Effect.Effect<void>;
+  };
   readonly readConfig: Effect.Effect<typeof RelayConfig.Type, RelayFault>;
   readonly receipts: ReturnType<typeof journal>;
   readonly record: EnrollmentValue;
@@ -434,6 +439,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
   record,
   sendNotice,
   sentBySelf,
+  serving = { clear: Effect.void, refresh: Effect.void },
   thread,
 }: SeatOptions) {
   const { name } = record;
@@ -1680,6 +1686,14 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
   const pass = Effect.gen(function* pass() {
     const config = yield* readConfig;
 
+    const enabled =
+      wakeEnabled(config, name) &&
+      (config.threads?.[name]?.block?.length ?? 0) === 0;
+
+    if (!enabled) {
+      yield* serving.clear;
+    }
+
     const desks = noticeDesks(config, name, record.desk);
 
     alarmDesk = desks.alarm;
@@ -1695,6 +1709,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     const terminal = current.deleted_at ?? current.archived_at;
 
     if (terminal !== null) {
+      yield* serving.clear;
       terminalPasses += 1;
 
       if (
@@ -1720,7 +1735,15 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
     yield* resolveAttempt(current.run_id);
 
-    return yield* processHeld(config, desks);
+    const result = yield* processHeld(config, desks);
+
+    if ((yield* receipts.uncertain(name)) !== null) {
+      yield* serving.clear;
+    } else if (enabled && drained && result) {
+      yield* serving.refresh;
+    }
+
+    return result;
   }).pipe(
     Effect.tap(() =>
       Effect.sync(() => {
@@ -1730,6 +1753,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     Effect.matchEffect({
       onFailure: (failure) =>
         Effect.gen(function* failedPass() {
+          yield* serving.clear;
           terminalPasses = 0;
           failures += 1;
 
@@ -1769,7 +1793,9 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     }
   });
 
-  yield* Effect.raceFirst(reader, processMail);
+  yield* Effect.raceFirst(reader, processMail).pipe(
+    Effect.ensuring(serving.clear)
+  );
 });
 
 const eligibleSeats = activeSeats.pipe(
@@ -2143,6 +2169,8 @@ export const relay = Effect.gen(function* relay() {
 
   yield* receipts.init;
 
+  const serving = yield* servingFolder(state);
+  yield* serving.reset;
   const hints = yield* hintFolder(state);
 
   yield* hints.reset.pipe(
@@ -2278,6 +2306,7 @@ export const relay = Effect.gen(function* relay() {
           inbox
             .sentBySelf(id)
             .pipe(Effect.mapError(({ reason }) => new RelayFault({ reason }))),
+        serving: serving.seat(seat.record.name, seat.thread),
       });
     }).pipe(
       Effect.provide(clientLayer),

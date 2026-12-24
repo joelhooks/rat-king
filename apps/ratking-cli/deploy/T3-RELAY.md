@@ -16,6 +16,12 @@ Ordinary mail waits for an idle thread and a quiet window (default 15 minutes, `
 - **Saved for the next turn.** After `maxHoldMinutes` (default 30), or two minutes for urgent mail, mail that still can't start a turn is saved in the thread instead. See [Saved mail](#saved-mail).
 - **Maximum hold, on a T3 that can't save.** After `maxHoldMinutes`, ordinary mail goes as soon as the thread is idle, without the quiet window. A T3 that can save keeps the quiet window and saves the mail instead. On both, delegated tasks, monitors and commands (awaited or not) no longer hold it. A running turn, a pending request, a monitor or command that needs a person, provider background work or an unknown wait still does. A reply to this thread's own ask waits two minutes behind an awaited monitor or command, because either may be waiting for that reply. Behind pull request watches alone, which T3 runs itself, it goes at once, as it does behind delegated tasks. The hold's reason names what is open. While mail waits inside this limit, the deadline notice waits too, until 2 minutes past it. Turns for ordinary mail past this limit stop once the seat has used half its hourly cap.
 
+### Ask guidance
+
+After a successful pass with the inbox drained, the relay writes a private marker in `$STATE_DIRECTORY/serving` for each wake-enabled seat with no blocked senders. It refreshes the marker at most once every 30 seconds and clears it on startup, exclusion, a failed pass, an unresolved send or retirement. If the reader loses its connection, the marker expires within two minutes. Marker failures log once and do not stop mail.
+
+Only a T3 ask on the same host and account checks `~/.local/state/ratking-t3-relay/serving`. The name and thread must match and the marker must be less than two minutes old. A custom state path or a missing marker leaves the usual mailbox guidance in place. A normal reply can start a turn after the current turn ends. Quiet replies need not wake the thread, and Stop still applies.
+
 ### Awaited commands
 
 A command may be waiting for something only this thread can do, so mail doesn't wait for the command to end. A direct message or ask starts a turn five minutes after the relay first sees it, and a reply to the thread's own ask after two. A copied ask starts that five minutes only if a filter rule wakes for it, the operator sent it or routing chose this thread for it. Other copies don't. Mail that is waiting by then goes in the same turn. These turns can use the whole hourly cap.

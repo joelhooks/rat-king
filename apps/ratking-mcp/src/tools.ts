@@ -20,6 +20,7 @@ import { recordSent, sentBy } from "@rat-king/ratking-client/sent";
 import { withSummaryLead } from "@rat-king/ratking-client/summary";
 import { deadLetter } from "@rat-king/ratking-client/t3-dead-letter";
 import type { FailedSend } from "@rat-king/ratking-client/t3-dead-letter";
+import { askGuidance } from "@rat-king/ratking-client/t3-serving";
 import type { SigningServices } from "@rat-king/ratking-client/t3-signer";
 import { threadIdentity } from "@rat-king/ratking-client/t3-signer";
 import type { FileSystem, Path } from "effect";
@@ -549,7 +550,18 @@ const makeHandlers = Effect.fn("RatkingMcp.makeHandlers")(
 
             yield* remember(asking.delivered, args.message, args.summary);
 
-            return { delivered: delivery(asking.delivered) };
+            const delivered = delivery(asking.delivered);
+
+            const instruction = Predicate.isString(session)
+              ? undefined
+              : yield* askGuidance(
+                  (yield* attached(false)).name,
+                  session.thread
+                );
+
+            return instruction === undefined
+              ? { delivered }
+              : { delivered, instruction };
           })
         ),
       dismiss: ({ id }) =>

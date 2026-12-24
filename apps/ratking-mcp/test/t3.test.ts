@@ -7,6 +7,7 @@ import type { Peeked, ReadPageOptions } from "@rat-king/ratking-client/ratking";
 import { SecretKind } from "@rat-king/ratking-client/secret-guard";
 import { recordSent } from "@rat-king/ratking-client/sent";
 import { enrolThread } from "@rat-king/ratking-client/t3-enrollment";
+import { servingFolder } from "@rat-king/ratking-client/t3-serving";
 import {
   Arbitrary,
   Clock,
@@ -776,13 +777,21 @@ it.live.prop(
           yield* cli(["reply", first, "--body", "done", "--summary", "done"])
         ).toHaveProperty("delivered");
         yield* check([second]);
-        expect(
-          yield* client.call("reply", {
-            message: "ok",
-            replyTo: second,
-            summary: "ok",
-          })
-        ).toHaveProperty("delivered");
+
+        const folder = yield* servingFolder(
+          `${home}/.local/state/ratking-t3-relay`
+        );
+
+        yield* folder.seat(name, thread).refresh;
+
+        const sent = yield* client.call("reply", {
+          message: "ok",
+          replyTo: second,
+          summary: "ok",
+        });
+
+        expect(sent).toHaveProperty("delivered");
+        expect(sent).not.toHaveProperty("instruction");
         yield* check([]);
         yield* fs.remove(file);
         yield* check([]);
@@ -834,7 +843,20 @@ it.live.prop(
         const ask = (message: string) =>
           client.call("ask", { message, summary: message, to: "peer" });
 
-        expect(yield* ask("first")).toHaveProperty("delivered");
+        const first = yield* ask("first");
+        expect(first).toHaveProperty("delivered");
+        expect(first).not.toHaveProperty("instruction");
+
+        const folder = yield* servingFolder(
+          `${home}/.local/state/ratking-t3-relay`
+        );
+
+        const seat = folder.seat(`sample/t3-${thread}`, thread);
+        yield* seat.refresh;
+
+        const line =
+          "A normal reply starts a new turn here. When nothing else is left to do, end your turn; don't wait or poll.";
+
         const capture = captured();
         yield* runRatking([
           "ask",
@@ -850,9 +872,24 @@ it.live.prop(
           Effect.provideService(Cwd, cwd),
           Effect.provideService(Wiring, Layer.fresh(wiring()))
         );
-        expect(capture.stdout.join("")).toContain("delivered");
-        expect(yield* ask("third")).toHaveProperty("delivered");
-        expect(fake.sends).toHaveLength(3);
+        expect(capture.stdout.join("")).toContain(line);
+        expect(yield* ask("third")).toHaveProperty("instruction", line);
+        const human = captured();
+        yield* runRatking([
+          "ask",
+          "--to",
+          "peer",
+          "--body",
+          "fourth",
+          "--summary",
+          "fourth",
+        ]).pipe(
+          Effect.provideService(Console.Console, human.console),
+          Effect.provideService(Cwd, cwd),
+          Effect.provideService(Wiring, Layer.fresh(wiring()))
+        );
+        expect(human.stdout.join("")).toContain(line);
+        expect(fake.sends).toHaveLength(4);
         const result = yield* client.call("pending");
 
         const { pending } = yield* Schema.decodeUnknownEffect(

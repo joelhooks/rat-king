@@ -250,6 +250,7 @@ interface State {
   maxHoldMinutes?: number;
   quietMinutes?: number;
   noPolicy?: boolean;
+  emptyBlock?: boolean;
   threadCap?: number;
   wakesPerHour?: number;
 }
@@ -361,6 +362,7 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
     });
 
   let lostMarker = "";
+  let marked = false;
 
   const loop = relaySeat({
     adapter: {
@@ -606,7 +608,7 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
 
       if (state.noPolicy !== true) {
         const policy = {
-          block: ["other"],
+          block: state.emptyBlock === true ? [] : ["other"],
           senders: ["other"],
           urgentSenders: state.urgentSenders ?? [],
           wake: state.wake,
@@ -646,6 +648,14 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
         return state.noticesFail !== true;
       }),
     sentBySelf,
+    serving: {
+      clear: Effect.sync(() => {
+        marked = false;
+      }),
+      refresh: Effect.sync(() => {
+        marked = true;
+      }),
+    },
     thread,
   });
 
@@ -656,6 +666,7 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
     drain: () => ready,
     hints,
     loop,
+    marked: () => marked,
     reads,
     receipts,
     retry: () => retrying,
@@ -666,6 +677,50 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
 });
 
 const tick = TestClock.adjust("15 seconds");
+
+it.effect.prop(
+  "only drained, active and unblocked seats advertise wake guidance until policy or retirement removes it",
+  [Schema.Boolean],
+  ([blocked]) =>
+    Effect.gen(function* serving() {
+      const rig = yield* modelRig();
+      rig.state.emptyBlock = true;
+      rig.state.wake = "on";
+      const fiber = yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      expect(rig.marked()).toBe(false);
+      yield* rig.drain();
+      yield* tick;
+      expect(rig.marked()).toBe(true);
+      rig.state.wake = "off";
+      yield* tick;
+      expect(rig.marked()).toBe(false);
+      rig.state.wake = "on";
+      yield* tick;
+      expect(rig.marked()).toBe(true);
+      rig.state.emptyBlock = !blocked;
+      rig.state.allowlist = blocked ? [record.name] : ["elsewhere"];
+      yield* tick;
+      expect(rig.marked()).toBe(false);
+      rig.state.emptyBlock = true;
+      rig.state.allowlist = [record.name];
+
+      for (const status of ["missing", "archived"]) {
+        yield* tick;
+        expect(rig.marked()).toBe(true);
+        rig.state.status = status;
+        yield* tick;
+        expect(rig.marked()).toBe(false);
+        rig.state.status = "idle";
+      }
+
+      yield* tick;
+      expect(rig.marked()).toBe(true);
+      yield* Fiber.interrupt(fiber);
+      expect(rig.marked()).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 4 } }
+);
 
 const spendWakes = Effect.fn("Test.spendWakes")(function* spendWakes(
   { receipts }: Pick<Effect.Success<ReturnType<typeof modelRig>>, "receipts">,
@@ -809,7 +864,10 @@ it.effect.each(["advanced", "unchanged", "legacy next attempt"])(
   "%s thread waits for marker proof after lost receipt without repeating alarms or sending again",
   (mode) =>
     Effect.gen(function* recover() {
-      const { actual, add, loop, receipts, state } = yield* modelRig();
+      const { actual, add, loop, receipts, state, marked, drain } =
+        yield* modelRig();
+
+      state.emptyBlock = true;
       state.urgentSenders = ["vip"];
       state.wake = "on";
       state.ready = true;
@@ -821,11 +879,16 @@ it.effect.each(["advanced", "unchanged", "legacy next attempt"])(
       state.status = mode === "unchanged" ? "lost" : "lost-advanced";
       const reader = yield* Effect.forkScoped(loop);
       yield* tick;
+      yield* drain();
+      yield* tick;
+      expect(marked()).toBe(true);
       yield* add(1, "vip");
       yield* tick;
+      expect(marked()).toBe(false);
       expect(actual.attempts).toBe(1);
 
       yield* TestClock.adjust("3 minutes");
+      expect(marked()).toBe(false);
       const noticeCount = mode === "advanced" ? 1 : 2;
       expect(actual.notices).toHaveLength(noticeCount);
       expect(
@@ -848,6 +911,7 @@ it.effect.each(["advanced", "unchanged", "legacy next attempt"])(
       yield* tick;
       expect(yield* receipts.uncertain(record.name)).toBeNull();
       expect(yield* receipts.seen(record.name, "mail-1")).toBe("accepted");
+      expect(marked()).toBe(true);
       expect(actual.acked).toEqual([1]);
       expect(actual.attempts).toBe(1);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
@@ -857,15 +921,22 @@ it.effect(
   "a question answered by the CLI alarms once and stays unresolved without ack or retry after restart",
   () =>
     Effect.gen(function* answered() {
-      const { actual, add, loop, receipts, state } = yield* modelRig();
+      const { actual, add, loop, receipts, state, marked, drain } =
+        yield* modelRig();
+
+      state.emptyBlock = true;
       state.urgentSenders = ["vip"];
       state.wake = "on";
       state.ready = true;
       state.status = "answered";
       const reader = yield* Effect.forkScoped(loop);
       yield* tick;
+      yield* drain();
+      yield* tick;
+      expect(marked()).toBe(true);
       yield* add(1, "vip");
       yield* tick;
+      expect(marked()).toBe(false);
       expect(actual.notices).toHaveLength(1);
       expect(actual.notices[0]).toContain("answered a pending question");
       yield* Fiber.interrupt(reader);
@@ -877,6 +948,7 @@ it.effect(
       expect(actual.notices[1]).toContain(
         "urgent mail still held beyond deadline"
       );
+      expect(marked()).toBe(false);
       expect(actual.attempts).toBe(1);
       expect(actual.acked).toEqual([]);
       expect(yield* receipts.seen(record.name, "mail-1")).toBeNull();
