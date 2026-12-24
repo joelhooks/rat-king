@@ -94,30 +94,47 @@ def receipt_pins(data):
     return json.loads(run(['node', '--input-type=module', '-e', PINS], Path(__file__).parent, data))
 
 
+def known_commits(source, objects):
+    if not objects:
+        return set()
+    lines = git(source, 'cat-file', '--batch-check=%(objectname) %(objecttype)',
+                data='\n'.join(sorted(objects)).encode()).splitlines()
+    require(len(lines) == len(objects), 'incomplete object inventory')
+    return {line.split()[0] for line in lines if line.endswith(' commit')}
+
+
 def published(site):
     source = site['source']
     repo = re.escape(site['repository'])
     url = git(source, 'remote', 'get-url', 'origin')
     require(re.fullmatch(r'(?:git@github\.com:|https://github\.com/)' + repo + r'(?:\.git)?', url),
             'ship origin is not the configured GitHub repository')
-    refs = git(source, 'ls-remote', '--heads', 'origin').splitlines()
-    tips = {line.split('\t')[0] for line in refs}
-    require(tips and all(SHA.fullmatch(t) for t in tips), 'no verified remote heads')
-    known = git(source, 'cat-file', '--batch-check=%(objectname) %(objecttype)',
-                data='\n'.join(tips).encode()).splitlines()
-    heads = [line.split()[0] for line in known if line.endswith(' commit')]
-    require(heads, 'remote heads unavailable in ship source')
-    return set(git(source, 'rev-list', '--stdin', data='\n'.join(heads).encode()).splitlines())
+    mirror = git(source, 'remote', 'get-url', 'walgit')
+    require(re.fullmatch(r'https://[^/]+/' + repo + r'(?:\.git)?', mirror), 'unexpected walgit repository')
+    tips = set()
+    for remote in ('origin', 'walgit'):
+        refs = git(source, 'ls-remote', remote).splitlines()
+        require(refs and all(SHA.fullmatch(line.partition('\t')[0]) for line in refs),
+                f'no verified refs on {remote}')
+        tips.update(line.partition('\t')[0] for line in refs)
+    heads = known_commits(source, tips)
+    require(heads, 'remote commits unavailable in ship source')
+    return set(git(source, 'rev-list', '--stdin', data='\n'.join(sorted(heads)).encode()).splitlines())
 
 
-def checkout(path, pinned, site):
+def checkout(path, pinned, site, item):
     require(stat.S_ISDIR((path / '.git').lstat().st_mode), 'not a standalone checkout')
     require(git(path, 'rev-parse', '--show-toplevel') == str(path), 'wrong worktree')
     head = git(path, 'rev-parse', '--verify', 'HEAD')
     require(head not in pinned, 'checkout is live or rollback')
     require(not SHA.fullmatch(path.name) or head == path.name, 'checkout SHA mismatch')
-    require(not git(path, '-c', 'core.fsmonitor=false', 'status', '--porcelain=v1', '-z',
-                    '--untracked-files=all', '--ignore-submodules=none'), 'dirty or untracked files')
+    status = git(path, '-c', 'core.fsmonitor=false', 'status', '--porcelain=v1', '-z',
+                 '--untracked-files=all', '--ignored=matching', '--ignore-submodules=none')
+    for row in status.split('\0'):
+        if row:
+            require(row.startswith('!! '), 'dirty or untracked files')
+            require(any(part in ('node_modules', 'dist', 'build') for part in row[3:].split('/')[:-1]),
+                    f'unexpected ignored path: {row[3:]!r}')
     require(all(row.startswith('H ') for row in git(path, 'ls-files', '-v', '-z').split('\0') if row),
             'hidden index changes possible')
     require(not any((path / '.git' / part).exists() for part in
@@ -125,7 +142,12 @@ def checkout(path, pinned, site):
     require(git(path, 'fsck', '--full', '--no-dangling') == '', 'cannot verify Git objects')
     objects = git(path, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname) %(objecttype)')
     commits = {line.split()[0] for line in objects.splitlines() if line.endswith(' commit')}
-    require(head in commits and commits <= published(site), 'commit or stash not proven on GitHub')
+    reachable = set(git(path, 'rev-list', '--all', '--reflog', 'HEAD').splitlines())
+    require(head in reachable and reachable <= commits, 'incomplete local history')
+    leftovers = commits - reachable
+    retained = known_commits(site['source'], leftovers)
+    item['unreachable'] = [dict(sha=sha, inSource=sha in retained) for sha in sorted(leftovers)]
+    require(reachable <= published(site), 'commit or stash not proven on GitHub or walgit')
 
 
 def locations(root, site):
@@ -137,12 +159,15 @@ def locations(root, site):
 
 def references(path, places):
     for place in places:
+        launchd = place.name in ('LaunchAgents', 'LaunchDaemons')
         direct = place in (path.parent.parent, places[-1])
         for folder, dirs, files in place.walk(on_error=raise_error):
             if direct:
                 dirs.clear()
             for name in files:
                 file = folder / name
+                if launchd and file.suffix != '.plist':
+                    continue
                 info = file.lstat()
                 if stat.S_ISLNK(info.st_mode):
                     raw = Path(os.path.abspath(file.parent / file.readlink()))
@@ -151,6 +176,7 @@ def references(path, places):
                     try:
                         info = target.stat()
                     except FileNotFoundError:
+                        require(not launchd, f'unreadable plist: {file}')
                         continue
                 if not stat.S_ISREG(info.st_mode):
                     continue
@@ -160,7 +186,11 @@ def references(path, places):
                 with file.open('rb') as stream:
                     first = stream.read(4096)
                     if file.suffix == '.plist':
-                        content = str(plistlib.loads(first + stream.read()))
+                        raw_plist = first + stream.read()
+                        try:
+                            content = str(plistlib.loads(raw_plist))
+                        except ExpatError:
+                            content = raw_plist.decode('utf-8')
                     elif b'\0' in first:
                         continue
                     else:
@@ -234,7 +264,7 @@ def snapshot(parent, name, device, tree):
     return dict(bytes=visit(parent, name, name), digest=digest.hexdigest(), repositories=repos)
 
 
-def walk_checked(fd, name, relative, tree, opened, unlinked=None):
+def walk_checked(fd, name, relative, tree, opened, unlinked=None, report=None):
     info = os.stat(name, dir_fd=fd, follow_symlinks=False)
     expected = tree.get(relative)
     actual = stamp(info)
@@ -244,13 +274,15 @@ def walk_checked(fd, name, relative, tree, opened, unlinked=None):
     if stat.S_ISDIR(info.st_mode):
         with directory(name, fd) as child:
             require(os.path.samestat(info, os.fstat(child)), 'directory replaced')
-            for leaf in os.listdir(child):
-                walk_checked(child, leaf, relative + '/' + leaf, tree, opened, unlinked)
+            for leaf in sorted(os.listdir(child), key=lambda entry: entry == '.git'):
+                walk_checked(child, leaf, relative + '/' + leaf, tree, opened, unlinked, report)
         if unlinked is not None:
             require(os.path.samestat(info, os.stat(name, dir_fd=fd, follow_symlinks=False)), 'directory replaced')
             os.rmdir(name, dir_fd=fd)
+            report['action'] = 'partial'
     elif unlinked is not None:
         os.unlink(name, dir_fd=fd)
+        report['action'] = 'partial'
         if info.st_nlink > 1:
             unlinked.add(expected[:2])
 
@@ -265,7 +297,7 @@ def eligible(path, item, site, places):
     elif item['repositories']:
         require(item['repositories'] == [name + '/.git'] and
                 ((SHA.fullmatch(name) and name in seen) or PROBE.fullmatch(name)), 'unexpected checkout')
-        checkout(path, pinned, site)
+        checkout(path, pinned, site, item)
     elif ATTEMPT.fullmatch(name):
         files = {p.name for p in path.iterdir()}
         require('stage.json' in files and files <= {'stage.json', 'deploy.log', 'restart-events.jsonl',
@@ -300,6 +332,8 @@ def entry(root, fd, name, site, places, approved):
             require(prior and prior['action'] == 'remove', 'not approved')
             require(all(prior.get(k) == v for k, v in item.items() if k != 'action'), 'changed since review')
         opened, evidence = eligible(path, item, site, places)
+        if approved is not None:
+            require(prior.get('unreachable') == item.get('unreachable'), 'unreachable commit evidence changed')
         walk_checked(fd, name, name, tree, opened)
         require(layout(root) == site and os.path.samestat(info, path.lstat()), 'target replaced')
         if approved is None:
@@ -308,8 +342,11 @@ def entry(root, fd, name, site, places, approved):
             require(pins(root.parent) == evidence, 'ship receipts changed before removal')
             opened = idle(path)
             require(opened.isdisjoint(value[:2] for value in tree.values()), 'open file or working directory')
-            walk_checked(fd, name, name, tree, opened, unlinked=set())
+            walk_checked(fd, name, name, tree, opened, unlinked=set(), report=item)
             item.update(action='removed', reason='approved and rechecked')
+    except KeyboardInterrupt:
+        print(item['action'], repr(name), 'interrupted', flush=True)
+        raise
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError,
             plistlib.InvalidFileException, ExpatError) as error:
         item['reason'] = str(error) or type(error).__name__
@@ -320,10 +357,14 @@ def entry(root, fd, name, site, places, approved):
 def audit(root, manifest, sha256=None):
     site = layout(root)
     require(not manifest.resolve().is_relative_to(root), 'manifest belongs outside target')
+    if sha256 is None and os.path.lexists(manifest):
+        raise FileExistsError(f'manifest already exists: {manifest}')
     places = locations(root, site)
     scope = [str(p) for p in places]
     print('Search lsof and', *scope, '(last two top-level only)', flush=True)
-    header = dict(site=site, search=scope)
+    visibility = 'lsof covers only the invoking user. Check the target with sudo lsof before apply.'
+    print(visibility, flush=True)
+    header = dict(site=site, search=scope, processVisibility=visibility, uid=os.getuid())
     approved = None
     if sha256 is not None:
         data = manifest.read_bytes()
@@ -350,13 +391,13 @@ def main():
     parser = argparse.ArgumentParser(description='Review retired fleet releases. No removal without the reviewed file and its approved SHA-256.')
     parser.add_argument('target', type=Path)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument('--manifest', type=Path, help='new dry-run file (default: retired-ship-releases.json)')
+    mode.add_argument('--manifest', type=Path, help='new dry-run file (default: ~/retired-ship-releases.json)')
     mode.add_argument('--apply', type=Path)
     parser.add_argument('--sha256')
     args = parser.parse_args()
     if (args.apply is None) != (args.sha256 is None):
         parser.error('--apply and --sha256 are required together')
-    audit(args.target, args.manifest or args.apply or Path('retired-ship-releases.json'), args.sha256)
+    audit(args.target, args.manifest or args.apply or Path.home() / 'retired-ship-releases.json', args.sha256)
 
 
 if __name__ == '__main__':
