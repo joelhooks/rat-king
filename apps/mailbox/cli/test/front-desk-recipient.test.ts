@@ -531,7 +531,7 @@ const recipients: readonly {
   readonly recipient: { readonly to?: Schema.Json };
 }[] = [
   { recipient: { to: "home" } },
-  { fallback: frontDeskFallbacks.notPassed, recipient: {} },
+  { recipient: {} },
   { fallback: frontDeskFallbacks.notAllowed, recipient: { to: "unlisted" } },
   { fallback: frontDeskFallbacks.notAllowed, recipient: { to: "" } },
   { fallback: frontDeskFallbacks.notAllowed, recipient: { to: ["desk"] } },

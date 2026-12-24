@@ -24,7 +24,6 @@ export const frontDeskFallbacks = {
   lookup: "recipient lookup failed",
   noEncryptionKey: "recipient lacks an encryption key",
   notAllowed: "recipient not on the allowlist",
-  notPassed: "no allowed recipient passed",
   refused: "send refused",
   unknownRecipient: "recipient unknown",
   unusable: "recipient could not be prepared",

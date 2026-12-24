@@ -225,7 +225,6 @@ it.effect.prop(
       expect(yield* admitted).toEqual({ copy: 1, primary: 1 });
 
       const receipt = JSON.stringify({
-        fallback: "no allowed recipient passed",
         messageId: posted[0]?.envelope.aad.messageId,
         ok: true,
       });

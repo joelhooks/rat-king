@@ -203,9 +203,6 @@ const beforeSendFallbacks = new Map<string | undefined, FrontDeskFallback>([
   [frontDeskCauses.unknownRecipient, frontDeskFallbacks.unknownRecipient],
 ]);
 
-const fallbackOf = ({ fallback, to }: Route) =>
-  fallback ?? (to === undefined ? frontDeskFallbacks.notPassed : undefined);
-
 const routeOf = ({ fallback, to }: Route): Route => {
   if (fallback !== undefined) {
     return { fallback };
@@ -214,13 +211,10 @@ const routeOf = ({ fallback, to }: Route): Route => {
   return to === undefined ? {} : { to };
 };
 
-const receiptOf = (messageId: string, route: Route) => {
-  const fallback = fallbackOf(route);
-
-  return fallback === undefined
+const receiptOf = (messageId: string, { fallback }: Route) =>
+  fallback === undefined
     ? { messageId, ok: true }
     : { fallback, messageId, ok: true };
-};
 
 const answeredAfterReplayCheck = "Retired";
 
@@ -244,12 +238,10 @@ const sealDelivery = Effect.fn("Nest.sealFrontDeskDelivery")(
     { hash, payload }: Notice,
     route: Route
   ) {
-    const fallback = fallbackOf(route);
-
     const note =
-      fallback === undefined
+      route.fallback === undefined
         ? ""
-        : `\n\nFallback: sent to ${primary.name}. Reason: ${fallback}.`;
+        : `\n\nFallback: sent to ${primary.name}. Reason: ${route.fallback}.`;
 
     const body = yield* Schema.encodeEffect(PayloadJson)({
       body: `${payload.body}${note}`,
