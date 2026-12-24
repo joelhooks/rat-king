@@ -15,7 +15,7 @@ import { localExec } from "../src/local-exec.ts";
 import type { UnitProps } from "../src/systemd.ts";
 
 const fixture = String.raw`
-import contextlib, io, json, os, re, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+import contextlib, http.client, io, json, os, re, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 script, case = sys.argv[1], json.loads(sys.argv[2])
 os.environ['HOME'] = case['home']
 clock = {'mono': 100000.0, 'wall': case['now'], 'slept': 0.0}
@@ -37,9 +37,11 @@ gone, broken = set(case['gone']), set(case['broken'])
 methods, first_listing, errors, asked, reads = set(), [], {}, [], []
 def refuse(url, code): raise urllib.error.HTTPError(url, code, 'refused', {}, None)
 def folder(path): return path == root or any(name.startswith(path + '/') for name in files)
+def size_of(chunk): return abs(case['sizes'].get(chunk, 9))
+def listed(chunk): return {'file_id': chunk} if case['sizes'].get(chunk, 9) < 0 else {'file_id': chunk, 'size': size_of(chunk)}
 def metadata(path):
     entry = {'FullPath': path, 'Mode': 1 << 31 if folder(path) else 432}
-    if path in files: entry.update({'FileSize': 9, 'Mtime': 'then', 'chunks': [{'file_id': chunk} for chunk in files[path]] or None})
+    if path in files: entry.update({'FileSize': 9, 'Mtime': 'then', 'chunks': [listed(chunk) for chunk in files[path]] or None})
     return entry
 def settle():
     if first_listing: return
@@ -50,33 +52,45 @@ def settle():
         if change is None: files.pop(path, None)
         else: files[path] = [change]
 class Reply:
-    def __init__(self, value=None): self.body = json.dumps(value).encode()
+    def __init__(self, body=b'', length=None, tail=None):
+        self.body, self.at, self.tail = body, 0, tail
+        self.headers = {'Content-Length': str(len(body) if length is None else length)}
     def __enter__(self): return self
     def __exit__(self, *args): return False
-    def read(self, limit): return self.body
+    def read(self, limit):
+        piece = self.body[self.at:self.at + limit]
+        self.at += len(piece)
+        if not piece and self.tail: raise self.tail
+        return piece
+def answer(value): return Reply(json.dumps(value).encode())
+def broken_answer(url, size, head):
+    kind = case['answer']
+    if kind == 'silent' or kind == 'stall' and head: raise TimeoutError('timed out')
+    if kind == '500' or head: refuse(url, 500)
+    return Reply(bytes(size - 600), size, {'short': None, 'reset': ConnectionResetError('reset'), 'partial': http.client.IncompleteRead(b''), 'stall': TimeoutError('timed out')}[kind])
 class Store:
     def open(self, request, **kwargs):
         methods.add(request.get_method())
         asked.append(request.full_url)
-        if case['refusedAt'] <= len(asked) < case['refusedAt'] + case['refusals']: raise TimeoutError('timed out') if case['silent'] else urllib.error.URLError(ConnectionRefusedError(111, 'refused'))
+        if case['refusedAt'] <= len(asked) < case['refusedAt'] + case['refusals']: raise TimeoutError('timed out') if case['slow'] else urllib.error.URLError(ConnectionRefusedError(111, 'refused'))
         url = urllib.parse.urlsplit(request.full_url)
         path, query = urllib.parse.unquote(url.path), urllib.parse.parse_qs(url.query, keep_blank_values=True)
         if url.port == case['volumePort']:
             settle()
             reads.append(path[1:])
             if case['fault'] == 'volume-400': refuse(request.full_url, 400)
-            if path[1:] in broken:
+            size, head = size_of(path[1:]), request.get_method() == 'HEAD'
+            if path[1:] in gone: refuse(request.full_url, 404)
+            if path[1:] in broken and not (head and size + 1000 > 1024 * 1024):
                 volume = path[1:].split(',')[0]
                 errors[volume] = errors.get(volume, 0) + 1
-                if case['silent']: raise TimeoutError('timed out')
-                refuse(request.full_url, 500)
-            if request.get_method() != 'HEAD' or path[1:] in gone: refuse(request.full_url, 404)
-            return Reply()
+                return broken_answer(request.full_url, size, head)
+            return Reply(b'' if head else bytes(size), size)
         assert url.port == case['filerPort'], request.full_url
         if 'metadata' in query:
             if case['fault'] == 'recheck-500': refuse(request.full_url, 500)
             if case['fault'] == 'root-404' or path not in files and not folder(path): refuse(request.full_url, 404)
-            return Reply(metadata(path))
+            return answer(metadata(path))
         path = path.rstrip('/')
         if case['fault'] == 'filer-500' and path != root: refuse(request.full_url, 500)
         if case['fault'] == 'root-404' or not folder(path) or path[len(root) + 1:] in case['unlisted']: refuse(request.full_url, 404)
@@ -87,7 +101,7 @@ class Store:
         if case['fault'] == 'stalled-cursor': reply.update({'ShouldDisplayLoadMore': True, 'LastFileName': ''})
         if case['fault'] == 'other-folder': reply['Path'] = path + '-other'
         if case['fault'] == 'stray-entry': reply['Entries'] = [metadata('/buckets/other/file')]
-        return Reply(reply)
+        return answer(reply)
 urllib.request.build_opener = lambda *args: Store()
 sys.argv = ['chunk-check', *case['arguments']]
 out, err = io.StringIO(), io.StringIO()
@@ -97,8 +111,8 @@ with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
     except SystemExit as result:
         code = result.code
 def named(problem): return sorted(re.findall(problem + ' ' + root + r'/(.+?): ', err.getvalue()))
-print(json.dumps({'code': code, 'errors': errors, 'methods': sorted(methods), 'reads': len(reads), 'named': named('MISSING CHUNK in'), 'unlisted': named('UNLISTED FOLDER'), 'unreadable': named('UNREADABLE CHUNK in'),
-    'record': json.loads(out.getvalue().splitlines()[-1]), 'slept': clock['slept']}))
+print(json.dumps({'code': code, 'errors': errors, 'methods': sorted(methods), 'reads': len(reads), 'named': named('MISSING CHUNK in'), 'skipped': 'NOT CHECKED: ' in err.getvalue(), 'unanswered': named('NO ANSWER FOR CHUNK in'), 'unlisted': named('UNLISTED FOLDER'), 'unreadable': named('UNREADABLE CHUNK in'),
+    'record': json.loads(out.getvalue()), 'slept': clock['slept']}))
 `;
 
 const Outcome = Schema.Struct({
@@ -110,7 +124,9 @@ const Outcome = Schema.Struct({
   record: Schema.StructWithRest(Schema.Struct({ checked: Schema.Boolean }), [
     Schema.Record(Schema.String, Schema.Unknown),
   ]),
+  skipped: Schema.Boolean,
   slept: Schema.Finite,
+  unanswered: Schema.Array(Schema.String),
   unlisted: Schema.Array(Schema.String),
   unreadable: Schema.Array(Schema.String),
 });
@@ -126,6 +142,7 @@ const layout = instanceLayout(host, {});
 
 const run = (input: {
   readonly age?: number;
+  readonly answer?: string;
   readonly arguments?: readonly string[];
   readonly broken?: readonly string[];
   readonly fault?: string;
@@ -136,7 +153,8 @@ const run = (input: {
   readonly races?: Readonly<Record<string, string | null>>;
   readonly refusals?: number;
   readonly refusedAt?: number;
-  readonly silent?: boolean;
+  readonly sizes?: Readonly<Record<string, number>>;
+  readonly slow?: boolean;
   readonly start?: string;
   readonly state?: string;
   readonly unlisted?: readonly string[];
@@ -152,6 +170,7 @@ const run = (input: {
       chunkCheckScript(layout, "hosted-cells"),
       JSON.stringify({
         age: 4000,
+        answer: "500",
         arguments: [],
         broken: [],
         fault: "none",
@@ -161,7 +180,8 @@ const run = (input: {
         races: {},
         refusals: 0,
         refusedAt: 1,
-        silent: false,
+        sizes: {},
+        slow: false,
         start: "first",
         state: "active",
         unit: layout.storeUnit,
@@ -272,19 +292,22 @@ it.effect.prop(
 const Placed = Schema.Struct({
   folder: Schema.Literals(["", "a/", "a/b/", "c/"]),
   nested: Schema.Boolean,
+  size: Schema.Literals([9, 9, 500_000, 1_048_000, 3_000_000, -3_000_000]),
   state: Schema.Literals(["whole", "whole", "missing", "unreadable"]),
   volume: Schema.Literals([1, 2, 3]),
 });
 
 it.effect.prop(
-  "an unreadable chunk is named, read once, and ends the reading of its volume, while other volumes are still checked in full, including data kept on a folder's own entry",
+  "a chunk of any size that does not read back, or gets no answer, is named as such, read once, and ends the reading of its volume, while other volumes are still checked in full, including data kept on a folder's own entry",
   {
+    answer: Arbitrary.schema(
+      Schema.Literals(["500", "partial", "reset", "short", "silent", "stall"])
+    ),
     placed: Arbitrary.schema(
       Schema.Array(Placed).check(Schema.isMinLength(1), Schema.isMaxLength(10))
     ),
-    silent: Arbitrary.schema(Schema.Boolean),
   },
-  ({ placed, silent }) =>
+  ({ answer, placed }) =>
     Effect.gen(function* unreadable() {
       const items = placed.map((item, index) => ({
         ...item,
@@ -293,6 +316,7 @@ it.effect.prop(
       }));
 
       const outcome = yield* run({
+        answer,
         broken: items.flatMap(({ id, state }) =>
           state === "unreadable" ? [id] : []
         ),
@@ -315,7 +339,7 @@ it.effect.prop(
         gone: items.flatMap(({ id, state }) =>
           state === "missing" ? [id] : []
         ),
-        silent,
+        sizes: Object.fromEntries(items.map(({ id, size }) => [id, size])),
       });
 
       const inState = (state: string) =>
@@ -328,9 +352,14 @@ it.effect.prop(
       expect(outcome.errors).toEqual(
         Object.fromEntries([...stopped].map((volume) => [volume, 1]))
       );
-      expect(outcome.unreadable).toHaveLength(stopped.size);
+      const silent = answer === "silent" || answer === "stall";
+
+      const failed = silent ? outcome.unanswered : outcome.unreadable;
+
+      expect(silent ? outcome.unreadable : outcome.unanswered).toEqual([]);
+      expect(failed).toHaveLength(stopped.size);
       expect(inState("unreadable").map(({ name }) => name)).toEqual(
-        expect.arrayContaining([...outcome.unreadable])
+        expect.arrayContaining([...failed])
       );
       expect(inState("missing").map(({ name }) => name)).toEqual(
         expect.arrayContaining([...outcome.named])
@@ -375,7 +404,7 @@ it.effect.prop(
 );
 
 it.effect.prop(
-  "a check that could not finish fails, and does not count as a pass",
+  "a check that could not finish fails, does not count as a pass, and has already named what it found",
   {
     fault: Arbitrary.schema(
       Schema.Literals([
@@ -396,12 +425,17 @@ it.effect.prop(
     Effect.gen(function* unfinished() {
       const fs = yield* FileSystem.FileSystem;
       const home = yield* fs.makeTempDirectoryScoped();
-      const files = { "nodes/one.json": ["1,abc"] };
+      const files = { "early.json": ["2,abc"], "nodes/one.json": ["1,abc"] };
+
+      const lost = new Map([
+        ["filer-500", ["2,abc"]],
+        ["recheck-500", ["1,abc"]],
+      ]);
 
       const failed = yield* run({
         fault,
         files,
-        gone: fault === "recheck-500" ? ["1,abc"] : [],
+        gone: lost.get(fault) ?? [],
         home: fault === "no-record" ? "/dev/null" : home,
         refusals: fault === "refused-twice" ? 2 : 0,
         state: fault === "store-not-active" ? "deactivating" : "active",
@@ -409,6 +443,7 @@ it.effect.prop(
 
       expect(failed.code).toBe(1);
       expect(failed.record).toMatchObject({ checked: false });
+      expect(failed.named).toEqual(fault === "filer-500" ? ["early.json"] : []);
       expect(fault === "no-record" ? failed.reads : 0).toBe(0);
       expect((yield* run({ files, home })).record).toMatchObject({
         checked: true,
@@ -429,7 +464,7 @@ it.effect.prop(
         files: { "nodes/one.json": ["1,abc"] },
         refusals: 1,
         refusedAt,
-        silent: slow && refusedAt < 3,
+        slow: slow && refusedAt < 3,
       });
 
       expect(outcome.record).toMatchObject({ checked: true, missing: 0 });
@@ -442,6 +477,14 @@ const day = 86_400;
 
 const week = 7 * day;
 
+const Data = Schema.Literals([
+  "whole",
+  "missing",
+  "unreadable",
+  "silent",
+  "set-aside",
+]);
+
 const Step = Schema.Union([
   Schema.TaggedStruct("Tick", {}),
   Schema.TaggedStruct("AskNow", {}),
@@ -449,14 +492,37 @@ const Step = Schema.Union([
     seconds: Schema.Literals([30, 3600, day - 3600, day, week - 3600, week]),
   }),
   Schema.TaggedStruct("RestartStore", {}),
-  Schema.TaggedStruct("DataBecomes", {
-    data: Schema.Literals(["whole", "missing", "unreadable", "unreadable"]),
+  Schema.TaggedStruct("DataBecomes", { data: Data }),
+  Schema.TaggedStruct("SpoilRecord", {
+    errors: Schema.Literals([
+      "not json",
+      "[]",
+      '{"1":5}',
+      '{"1":{"at":0,"chunk":"1,abc","fault":[],"until":9e9}}',
+      '{"1":{"at":0,"chunk":5,"fault":"unreadable","until":9e9}}',
+      '{"1":{"at":0,"chunk":"1,abc","fault":"unreadable","until":"9"}}',
+    ]),
   }),
 ]);
 
+const Failing = Schema.Union([
+  Schema.Struct({
+    data: Schema.Literal("unreadable"),
+    seconds: Schema.Literals([day - 3600, day]),
+  }),
+  Schema.Struct({
+    data: Schema.Literal("silent"),
+    seconds: Schema.Literals([2400, 3600]),
+  }),
+]);
+
+type Fault = "unanswered" | "unreadable";
+
 interface Model {
-  data: "missing" | "unreadable" | "whole";
-  held: { readonly at: number; readonly start: number } | undefined;
+  data: typeof Data.Type;
+  held:
+    | { readonly fault: Fault; readonly start: number; readonly until: number }
+    | undefined;
   now: number;
   passed: { readonly at: number; readonly start: number } | undefined;
   start: number;
@@ -476,29 +542,37 @@ interface Real {
   readonly home: string;
 }
 
+const faultOf = new Map<typeof Data.Type, Fault>([
+  ["silent", "unanswered"],
+  ["unreadable", "unreadable"],
+]);
+
+const isDue = (model: Model, asked: boolean) =>
+  asked ||
+  model.passed === undefined ||
+  model.passed.start !== model.start ||
+  model.now - model.passed.at >= week;
+
 const predict = (model: Model, asked: boolean) => {
-  const due =
-    asked ||
-    model.passed === undefined ||
-    model.passed.start !== model.start ||
-    model.now - model.passed.at >= week;
-
+  const due = isDue(model, asked);
   const settling = due ? Math.max(0, 300 - (model.now - model.startedAt)) : 0;
-
   const reading = model.now + settling;
-
-  const held =
-    model.held?.start === model.start && reading - model.held.at < day;
-
-  const unreadable = held || model.data === "unreadable";
+  const last = model.held?.start === model.start ? model.held : undefined;
+  const held = last !== undefined && reading < last.until ? last : undefined;
+  const fault = held?.fault ?? faultOf.get(model.data);
+  const first = fault === "unanswered" && last?.fault !== "unanswered";
 
   return {
-    bad: unreadable || model.data === "missing",
     due,
-    reading,
-    reads: due && !held,
+    fault: due ? fault : undefined,
+    held: fault && {
+      fault,
+      start: model.start,
+      until: reading + (first ? 3000 : day),
+    },
+    lost: due && fault === undefined && model.data === "missing",
+    reads: due && held === undefined,
     settling,
-    unreadable,
   };
 };
 
@@ -509,39 +583,59 @@ const tick = Effect.fn("Test.chunkCheck.tick")(function* tick(
 ) {
   const outcome = yield* run({
     age: model.now - model.startedAt,
+    answer: model.data === "silent" ? "silent" : "500",
     arguments: asked ? ["--now"] : [],
-    broken: model.data === "unreadable" ? ["1,abc"] : [],
-    files: { "nodes/one.json": ["1,abc"], "nodes/two.json": ["1,def"] },
+    broken: faultOf.has(model.data) ? ["1,abc"] : [],
+    files: {
+      [`${model.data === "set-aside" ? "quarantine-20260102" : "nodes"}/one.json`]:
+        ["1,abc"],
+      "nodes/two.json": ["1,def"],
+    },
     gone: model.data === "missing" ? ["1,abc"] : [],
     home: real.home,
     now: model.now,
     start: `start${model.start}`,
   });
 
-  const { bad, due, reading, reads, settling, unreadable } = predict(
-    model,
-    asked
-  );
+  const { due, fault, held, lost, reads, settling } = predict(model, asked);
+  const named = model.data === "set-aside" ? [] : ["nodes/one.json"];
 
   expect(outcome.record.checked).toBe(due);
-  expect(outcome.code).toBe(due && bad ? 1 : 0);
-  expect(outcome.unreadable).toEqual(
-    due && unreadable ? ["nodes/one.json"] : []
-  );
+  expect(outcome.code).toBe(fault || lost ? 1 : 0);
+  expect(outcome.named).toEqual(lost ? named : []);
+  expect(outcome.unanswered).toEqual(fault === "unanswered" ? named : []);
+  expect(outcome.unreadable).toEqual(fault === "unreadable" ? named : []);
+  expect(outcome.skipped).toBe(fault !== undefined);
   expect(outcome.reads > 0).toBe(reads);
-  expect(outcome.errors).toEqual(
-    reads && model.data === "unreadable" ? { "1": 1 } : {}
-  );
+  expect(outcome.errors).toEqual(reads && fault ? { "1": 1 } : {});
   expect(outcome.slept).toBeGreaterThanOrEqual(settling);
   model.now += outcome.slept;
 
   if (due) {
-    model.passed = bad ? undefined : { at: model.now, start: model.start };
+    model.passed =
+      fault || lost ? undefined : { at: model.now, start: model.start };
   }
 
   if (reads) {
-    model.held = unreadable ? { at: reading, start: model.start } : undefined;
+    model.held = held;
   }
+});
+
+const spoil = Effect.fn("Test.chunkCheck.spoil")(function* spoil(
+  model: Model,
+  real: Real,
+  errors: string
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const folder = `${real.home}/.local/state/storage-maintenance`;
+
+  yield* fs.makeDirectory(folder, { recursive: true });
+  yield* fs.writeFileString(
+    `${folder}/${layout.storeUnit}.chunk-check.json`,
+    `{"start":"start${model.start}","passedAt":"never","errors":${errors}}`
+  );
+  model.passed = undefined;
+  model.held = undefined;
 });
 
 const stepCommand = (step: typeof Step.Type): AsyncCommand<Model, Real> => ({
@@ -560,6 +654,7 @@ const stepCommand = (step: typeof Step.Type): AsyncCommand<Model, Real> => ({
               model.start += 1;
               model.startedAt = model.now;
             }),
+          SpoilRecord: ({ errors }) => spoil(model, real, errors),
           Tick: () => tick(model, real, false),
           Wait: ({ seconds }) =>
             Effect.sync(() => {
@@ -576,14 +671,14 @@ const stepCommand = (step: typeof Step.Type): AsyncCommand<Model, Real> => ({
 });
 
 it.effect.prop(
-  "ticks check once after each store start, once the store has settled, then weekly, or when asked, and keep failing until the data is back, but a volume that gave an error is not read again for a day unless the store restarts",
+  "ticks check once after each store start, once the store has settled, then weekly, or when asked, and fail until every chunk has been read back, but a volume that failed a read is left alone for a day, or 50 minutes after its first silence, unless the store restarts or the record is lost",
   {
-    held: Arbitrary.schema(Schema.Literals([day - 3600, day])),
+    failing: Arbitrary.schema(Failing),
     steps: Arbitrary.schema(
-      Schema.Array(Step).check(Schema.isMinLength(6), Schema.isMaxLength(16))
+      Schema.Array(Step).check(Schema.isMinLength(4), Schema.isMaxLength(12))
     ),
   },
-  ({ held, steps }) =>
+  ({ failing, steps }) =>
     Effect.gen(function* schedule() {
       const fs = yield* FileSystem.FileSystem;
       const home = yield* fs.makeTempDirectoryScoped();
@@ -597,9 +692,11 @@ it.effect.prop(
           }),
           [
             ...steps,
-            { _tag: "DataBecomes" as const, data: "unreadable" as const },
+            { _tag: "DataBecomes" as const, data: failing.data },
             { _tag: "RestartStore" as const },
-            { _tag: "Wait" as const, seconds: held },
+            { _tag: "Wait" as const, seconds: failing.seconds },
+            { _tag: "Wait" as const, seconds: 3600 as const },
+            { _tag: "DataBecomes" as const, data: "set-aside" as const },
           ]
             .flatMap((step) => [step, { _tag: "Tick" as const }])
             .map(stepCommand)

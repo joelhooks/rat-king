@@ -7,7 +7,8 @@ export const chunkCheckService = (layout: InstanceLayout) =>
 export const chunkCheckTimerName = (layout: InstanceLayout) =>
   `${layout.instance}-chunk-check.timer`;
 
-const implementation = String.raw`import json
+const implementation = String.raw`import http.client
+import json
 import os
 import pathlib
 import re
@@ -20,12 +21,15 @@ import urllib.request
 
 DAY_SECONDS = 86400
 WEEK_SECONDS = 7 * DAY_SECONDS
+NO_ANSWER_SECONDS = 50 * 60
 SETTLE_SECONDS = 300
 PAGE = 200
 BODY_LIMIT = 32 * 1024 * 1024
+HEAD_LIMIT = 512 * 1024
 LOOKS = 3
 RETRY_SECONDS = 2
 NAMED = 50
+PROBLEMS = {'missing': 'MISSING CHUNK', 'unreadable': 'UNREADABLE CHUNK', 'unanswered': 'NO ANSWER FOR CHUNK'}
 DIRECTORY = 1 << 31
 QUARANTINE = re.compile(r'(?:[a-z0-9]+-)*quarantine-[0-9]{8}')
 CHUNK = re.compile(r'[1-9][0-9]*,[0-9a-f]+(?:_[0-9]+)?')
@@ -37,29 +41,42 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
 state = {}
-unreadable = set()
+faults = {}
+quiet = set()
 unchecked = set()
+reported = []
 
-def send(url, method):
+def report(line):
+    reported.append(line)
+    if len(reported) <= NAMED:
+        print(line, file=sys.stderr, flush=True)
+
+def drained(response):
+    size = 0
+    try:
+        while piece := response.read(1024 * 1024):
+            size += len(piece)
+    except TimeoutError:
+        raise
+    except (OSError, http.client.HTTPException):
+        return False
+    return size == int(response.headers['Content-Length'])
+
+def send(url, method, receive):
     request = urllib.request.Request(url, headers={'Accept': 'application/json'}, method=method)
     for last in (False, True):
         try:
             with opener.open(request, timeout=30) as response:
-                return 200, response.read(BODY_LIMIT + 1)
+                return 200, receive(response)
         except urllib.error.HTTPError as error:
-            return error.code, b''
-        except TimeoutError as error:
-            if method == 'HEAD':
-                return 504, b''
-            if last:
-                raise RuntimeError(f'{method} {urllib.parse.urlsplit(url).path}: {error}') from error
+            return error.code, None
         except OSError as error:
-            if last:
-                raise RuntimeError(f'{method} {urllib.parse.urlsplit(url).path}: {error}') from error
+            if last or isinstance(error, TimeoutError) and url.startswith(VOLUME):
+                raise type(error)(f'{method} {urllib.parse.urlsplit(url).path}: {error}') from error
         time.sleep(RETRY_SECONDS)
 
 def fetch(url):
-    code, body = send(url, 'GET')
+    code, body = send(url, 'GET', lambda response: response.read(BODY_LIMIT + 1))
     if code == 404:
         return None
     if code != 200:
@@ -68,20 +85,30 @@ def fetch(url):
         raise RuntimeError('filer response too large')
     return json.loads(body)
 
+def hold(volume, chunk, fault, seconds):
+    faults[chunk] = fault
+    state['errors'][volume] = {'at': time.time(), 'chunk': chunk, 'fault': fault, 'until': time.time() + seconds}
+    save()
+
 def whole(chunk):
-    if chunk in unreadable:
+    name, size = chunk['file_id'], chunk.get('size')
+    if name in faults:
         return False
-    volume = chunk.split(',')[0]
+    volume = name.split(',')[0]
     if volume in state['errors']:
-        unchecked.add(chunk)
+        unchecked.add(name)
         return True
-    code, _ = send(VOLUME + '/' + chunk, 'HEAD')
-    if code >= 500:
-        unreadable.add(chunk)
-        state['errors'][volume] = {'at': time.time(), 'chunk': chunk}
-        save()
-    elif code not in (200, 404):
-        raise RuntimeError(f'HEAD {chunk} answered {code}')
+    small = type(size) is int and size <= HEAD_LIMIT
+    try:
+        code, complete = send(VOLUME + '/' + name, 'HEAD' if small else 'GET', lambda response: small or drained(response))
+    except TimeoutError:
+        hold(volume, name, 'unanswered', DAY_SECONDS if volume in quiet else NO_ANSWER_SECONDS)
+        return False
+    if code >= 500 or code == 200 and not complete:
+        hold(volume, name, 'unreadable', DAY_SECONDS)
+        return False
+    if code not in (200, 404):
+        raise RuntimeError(f'reading {name} answered {code}')
     return code == 200
 
 def address(path):
@@ -93,7 +120,7 @@ def metadata(path):
         raise RuntimeError(f'unexpected metadata for {path}')
     return entry
 
-def listing(path, unlisted):
+def listing(path, counts):
     cursor, looks = '', 0
     while True:
         page = fetch(address(path) + '/?' + urllib.parse.urlencode({'limit': PAGE, 'lastFileName': cursor}))
@@ -104,7 +131,8 @@ def listing(path, unlisted):
                 return
             looks += 1
             if looks == LOOKS:
-                unlisted.append(path)
+                counts['unlisted'] += 1
+                report(f'UNLISTED FOLDER {path}: it exists, but the filer cannot list it, so its files were not all checked')
                 return
             time.sleep(1)
             continue
@@ -133,7 +161,7 @@ def chunks(entry):
 
 def damaged(entry):
     for look in range(LOOKS):
-        bad = [chunk['file_id'] for chunk in chunks(entry) if not whole(chunk['file_id'])]
+        bad = [chunk['file_id'] for chunk in chunks(entry) if not whole(chunk)]
         if not bad or look == LOOKS - 1:
             return entry, bad
         time.sleep(1)
@@ -143,12 +171,11 @@ def damaged(entry):
         entry = latest
 
 def check():
-    counts = {'files': 0, 'chunks': 0, 'manifests': 0, 'quarantined': 0}
-    found, unlisted = [], []
+    counts = dict.fromkeys(('files', 'chunks', 'manifests', 'quarantined', *PROBLEMS, 'unlisted'), 0)
     pending = [ROOT]
     while pending:
         path = pending.pop()
-        for entry in listing(path, unlisted):
+        for entry in listing(path, counts):
             name = entry['FullPath']
             folder = entry['Mode'] & DIRECTORY
             if folder and path == ROOT and QUARANTINE.fullmatch(name[len(ROOT) + 1:]):
@@ -162,10 +189,12 @@ def check():
             counts['chunks'] += len(chunks(entry))
             counts['manifests'] += sum(chunk.get('is_chunk_manifest') is True for chunk in chunks(entry))
             seen, bad = damaged(entry)
-            for problem, ids in (('MISSING', [chunk for chunk in bad if chunk not in unreadable]), ('UNREADABLE', [chunk for chunk in bad if chunk in unreadable])):
+            for problem, label in PROBLEMS.items():
+                ids = [chunk for chunk in bad if faults.get(chunk, 'missing') == problem]
                 if ids:
-                    found.append((problem, name, ids, seen.get('FileSize'), seen.get('Mtime')))
-    return counts, found, unlisted
+                    counts[problem] += 1
+                    report(f"{label} in {name}: {', '.join(ids[:5])}{' and more' if len(ids) > 5 else ''} (file size {seen.get('FileSize')}, written {seen.get('Mtime')})")
+    return counts
 
 def store_start():
     shown = subprocess.run(
@@ -207,12 +236,13 @@ def due(saved, start):
         return 'store start'
     return None if within(saved['passedAt'], WEEK_SECONDS) else 'weekly'
 
-def held(saved, start):
+def recorded(saved, start):
     errors = saved.get('errors')
     if saved.get('start') != start or not isinstance(errors, dict):
         return {}
     return {volume: error for volume, error in errors.items()
-            if isinstance(error, dict) and isinstance(error.get('chunk'), str) and within(error.get('at'), DAY_SECONDS)}
+            if isinstance(error, dict) and isinstance(error.get('chunk'), str) and error.get('fault') in tuple(PROBLEMS)
+            and type(error.get('at')) in (int, float) and type(error.get('until')) in (int, float)}
 
 def main():
     if sys.argv[1:] not in ([], ['--now']):
@@ -225,23 +255,21 @@ def main():
         return 0
     if age < SETTLE_SECONDS:
         time.sleep(SETTLE_SECONDS - age)
-    state.update({'start': start, 'errors': held(saved, start)})
-    unreadable.update(error['chunk'] for error in state['errors'].values())
+    errors = recorded(saved, start)
+    quiet.update(volume for volume, error in errors.items() if error['fault'] == 'unanswered')
+    state.update({'start': start, 'errors': {volume: error for volume, error in errors.items() if error['at'] <= time.time() < error['until']}})
+    faults.update((error['chunk'], error['fault']) for error in state['errors'].values())
     save()
-    counts, found, unlisted = check()
-    totals = {problem.lower(): sum(kind == problem for kind, *_ in found) for problem in ('MISSING', 'UNREADABLE')}
-    print(json.dumps({'checked': True, 'reason': reason, **counts, **totals, 'unlisted': len(unlisted), 'unchecked': len(unchecked)}), flush=True)
+    counts = check()
+    print(json.dumps({'checked': True, 'reason': reason, **counts, 'unchecked': len(unchecked)}), flush=True)
     if counts['manifests']:
         print(f"WARNING: {counts['manifests']} chunk manifests are present, but the chunks they list were not checked", file=sys.stderr, flush=True)
-    problems = [f"{problem} CHUNK in {name}: {', '.join(ids[:5])}{' and more' if len(ids) > 5 else ''} (file size {size}, written {written})" for problem, name, ids, size, written in found]
-    problems += [f'UNLISTED FOLDER {path}: it exists, but the filer cannot list it, so its files were not all checked' for path in unlisted]
-    for problem in problems[:NAMED]:
-        print(problem, file=sys.stderr, flush=True)
-    if len(problems) > NAMED:
-        print(f'and {len(problems) - NAMED} more', file=sys.stderr, flush=True)
+    if len(reported) > NAMED:
+        print(f'and {len(reported) - NAMED} more', file=sys.stderr, flush=True)
     if unchecked:
-        print(f"NOT CHECKED: {len(unchecked)} more chunks in volumes {', '.join(sorted(state['errors']))}, because a volume that gave an error is not read again for a day, or until the store restarts", file=sys.stderr, flush=True)
-    if problems or unchecked:
+        until = ', '.join(f"{volume} until {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(error['until']))}" for volume, error in sorted(state['errors'].items()))
+        print(f"NOT CHECKED: {len(unchecked)} more chunks, because a volume is left alone after a failed read (volume {until}, or until the store restarts)", file=sys.stderr, flush=True)
+    if reported or unchecked:
         return 1
     state['passedAt'] = time.time()
     try:
