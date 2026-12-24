@@ -173,6 +173,7 @@ it("fences every registered operator command in T3", () => {
   const agentCommands = new Set([
     "ask",
     "attention",
+    "delivery",
     "doctor",
     "envelope",
     "filter",

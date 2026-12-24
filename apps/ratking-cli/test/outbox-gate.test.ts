@@ -113,6 +113,19 @@ it.live.prop(
   { arbitrary: { runs: 4 }, timeout: 30_000 }
 );
 
+const queuedSend = Schema.fromJsonString(
+  Schema.Struct({
+    command: Schema.Literal("send"),
+    ok: Schema.Literal(true),
+    queued: Schema.Struct({
+      deliverBy: Schema.String,
+      id: Schema.String,
+      outbox: Schema.Int,
+      to: Schema.String,
+    }),
+  })
+);
+
 const LIVE_PID = 4242;
 
 const DEAD_PID = 4343;
@@ -215,10 +228,40 @@ it.live.prop(
       );
 
       const attempts = mailbox.sends.length;
+
+      const receipt =
+        reader === "live"
+          ? yield* Schema.decodeEffect(queuedSend)(output.stdout.at(-1) ?? "")
+          : undefined;
+
+      const check = (evidence: typeof Outbox.Delivery.Type) =>
+        Effect.gen(function* deliveryReport() {
+          yield* cli(["delivery", evidence.id]);
+          expect(process.exitCode).toBeUndefined();
+          expect(
+            yield* Schema.decodeEffect(Schema.fromJsonString(Schema.Json))(
+              output.stdout.at(-1) ?? ""
+            )
+          ).toEqual({ command: "delivery", ok: true, ...evidence });
+        });
+
+      if (receipt !== undefined) {
+        yield* check({
+          deliverBy: receipt.queued.deliverBy,
+          id: receipt.queued.id,
+          state: "queued",
+        });
+        expect(mailbox.sends).toHaveLength(attempts);
+      }
+
       down = false;
       yield* cli(["pending"]);
       yield* cli(["pending"]);
       process.exitCode = undefined;
+
+      if (receipt !== undefined) {
+        yield* check({ id: receipt.queued.id, state: "delivered" });
+      }
 
       expect(mailbox.sends).toHaveLength(
         attempts + (reader === "live" ? 1 : 0)

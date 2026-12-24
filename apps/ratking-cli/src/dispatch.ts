@@ -16,12 +16,14 @@ export const cliLogger = Logger.layer([
 
 export type FastSubcommand =
   | "ask"
+  | "delivery"
   | "doctor"
   | "inbox"
   | "pending"
   | "read"
   | "reply"
   | "send"
+  | "standing"
   | "thread"
   | "whoami";
 
@@ -33,6 +35,8 @@ const isFastSubcommand = (value: string): value is FastSubcommand =>
   value === "inbox" ||
   value === "read" ||
   value === "thread" ||
+  value === "delivery" ||
+  value === "standing" ||
   value === "whoami" ||
   value === "doctor";
 

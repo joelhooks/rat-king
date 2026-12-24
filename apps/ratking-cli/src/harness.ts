@@ -4,16 +4,16 @@ import {
   canonicalName,
   isReserved,
 } from "@rat-king/ratking-client/name";
+import {
+  foreignSessionMarkers,
+  piSessionStamp,
+} from "@rat-king/ratking-client/session-markers";
 import * as Config from "effect/Config";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
-import {
-  foreignSessionMarkers,
-  piSessionStamp,
-} from "../../../packages/pi-ratking/src/shell-identity.ts";
 import { Usage } from "./faults.ts";
 
 const envText = (key: string) =>
