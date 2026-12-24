@@ -1339,14 +1339,8 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       );
     }
 
-    const isSaved = oldest.place === "saved";
-
-    return overdueCause(now, (reason) => remedy(reason, isSaved)).pipe(
-      Effect.map((reason) =>
-        isSaved
-          ? `not delivered in T3, though the thread may have read it with ratking inbox; ${reason}`
-          : reason
-      )
+    return overdueCause(now, (reason) =>
+      remedy(reason, oldest.place === "saved")
     );
   };
 
@@ -1419,7 +1413,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
         )
         .toSorted(oldestFirst);
 
-      const parts: string[] = [];
+      const parts: { readonly cause: string; readonly text: string }[] = [];
       const counted: Waiting[] = [];
 
       for (const kind of waitKinds) {
@@ -1435,13 +1429,18 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
               : `${added.length} not reported before, oldest of those`;
 
           counted.push(...added);
-          parts.push(
-            `${kind} mail stranded: ${mail.length} held, ${age} ${elapsed(now - oldest.seenAt)}; ${yield* strandedCause(oldest, now)}`
-          );
+          parts.push({
+            cause: yield* strandedCause(oldest, now),
+            text: `${kind} mail stranded: ${mail.length} held, ${age} ${elapsed(now - oldest.seenAt)}${oldest.place === "saved" ? "; not delivered in T3, though the thread may have read it with ratking inbox" : ""}`,
+          });
         }
       }
 
-      const summary = `T3 relay ${parts.join("; also ")}; ${urgency(everything)}`;
+      const reasons = parts.map(({ cause, text }, index) =>
+        parts[index + 1]?.cause === cause ? text : `${text}; ${cause}`
+      );
+
+      const summary = `T3 relay ${reasons.join("; also ")}; ${urgency(everything)}`;
 
       yield* Effect.logWarning(summary, { name });
 

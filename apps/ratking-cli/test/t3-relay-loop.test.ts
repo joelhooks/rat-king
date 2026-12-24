@@ -4678,7 +4678,7 @@ it.effect(
       ).toBeGreaterThan(minute);
       expect(rig.loud().slice(1)).toEqual([
         expect.stringMatching(
-          /urgent mail stranded: 1 held, .*; also saved mail stranded: 2 held, 1 not reported before/u
+          /urgent mail stranded: 1 held, oldest \d+ min; also saved mail stranded: 2 held, 1 not reported before/u
         ),
       ]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
@@ -4727,6 +4727,73 @@ it.effect(
 );
 
 it.effect(
+  "a notice about several kinds of mail with one cause says the cause once and fits a 280-character summary",
+  () =>
+    Effect.gen(function* oneCause() {
+      const rig = yield* busyRig();
+      rig.state.check = asks;
+      rig.state.saveBlocked = true;
+      rig.state.noticesFail = true;
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+
+      for (let id = 1; id <= 25; id += 1) {
+        yield* rig.add(id, id <= 16 ? "vip" : "sender");
+      }
+
+      yield* TestClock.adjust("7 hours");
+      rig.actual.notices.length = 0;
+      rig.state.noticesFail = false;
+      yield* tick;
+
+      const [notice = ""] = rig.loud();
+
+      expect(notice).toBe(
+        "T3 relay urgent mail stranded: 16 held, oldest 7 h; also ordinary mail stranded: 9 held, oldest 7 h; waiting on a question, which only a person can clear; 16 urgent, the oldest from vip"
+      );
+
+      const longest = notice
+        .replaceAll("oldest 7 h", "15 not reported before, oldest of those 7 h")
+        .replace("vip", "example-project/example-desk");
+
+      expect(longest.length).toBeLessThanOrEqual(280);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "a notice about kinds of mail that need different fixes gives each its own",
+  () =>
+    Effect.gen(function* twoCauses() {
+      const rig = yield* busyRig();
+      rig.state.maxHoldMinutes = 5;
+      rig.state.noticesFail = true;
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1);
+      yield* TestClock.adjust("6 minutes");
+      expect(savedIds(rig)).toEqual([[1]]);
+      yield* spendWakes(rig, 3);
+      yield* rig.turnEnds;
+      yield* rig.add(2);
+      yield* TestClock.adjust("30 minutes");
+      rig.actual.notices.length = 0;
+      rig.state.noticesFail = false;
+      yield* tick;
+
+      const notice = rig.loud().find((sent) => sent.includes("stranded")) ?? "";
+
+      const [saved = "", ordinary = ""] = notice.split("; also ");
+
+      expect(saved).toMatch(/saved mail stranded: .*send it a message in T3$/u);
+      expect(ordinary).toMatch(
+        /^ordinary mail stranded: 1 held, oldest \d+ min; .*wakesPerHour/u
+      );
+      expect(ordinary).not.toContain("send it a message in T3");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
   "newly stuck urgent mail skips the 45 minutes, and its notice lists what else is new and starts them again",
   () =>
     Effect.gen(function* urgentSkips() {
@@ -4754,7 +4821,7 @@ it.effect(
       yield* TestClock.adjust("16 minutes");
       expect(rig.loud().slice(2)).toEqual([
         expect.stringMatching(
-          /urgent mail stranded: 2 held, 1 not reported before, oldest of those 15 min; .*; also ordinary mail stranded: 2 held, 1 not reported before, oldest of those 4\d min; /u
+          /urgent mail stranded: 2 held, 1 not reported before, oldest of those 15 min; also ordinary mail stranded: 2 held, 1 not reported before, oldest of those 4\d min; /u
         ),
       ]);
       yield* rig.add(5);
