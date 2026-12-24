@@ -109,6 +109,8 @@ Top-level folders named like `quarantine-20260102` or `<word>-quarantine-2026010
 
 It proves that each chunk answers, not that its contents are right. For a file stored through a chunk manifest it checks the manifest but not the chunks listed inside, and warns. It is not paced for a large store.
 
+A tick while the store is stopped is skipped and doesn't mark the unit as failed. If the store is stopped during a run, systemd stops the check too. That doesn't count as a failure or as a pass, so the next tick starts again. If the store crashes instead, the run fails.
+
 Run it by hand, whether or not it is due, with `/usr/bin/python3 ~/.local/share/rat-king/bin/chunk-check.py --now`. Passes and volume errors are recorded in `~/.local/state/storage-maintenance/<store unit>.chunk-check.json`.
 
 ## Qualification and rollback

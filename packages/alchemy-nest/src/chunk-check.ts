@@ -322,6 +322,7 @@ export const chunkCheckUnit = (
         ["UMask", "0077"],
         ["TimeoutStartSec", "30min"],
         ["Restart", "no"],
+        ["SuccessExitStatus", "SIGTERM"],
       ],
       name: "Service",
     },

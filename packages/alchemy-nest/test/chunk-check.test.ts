@@ -747,7 +747,7 @@ it("no tick starts, or can still be running, between 1:00 and 5:45 AM Pacific, a
   );
 });
 
-it("the check only runs against a running store, within its limits, and never catches up on a missed tick", () => {
+it("the check only runs against a running store, within its limits, is not marked failed when it is told to stop, and never catches up on a missed tick", () => {
   const service = chunkCheckUnit(host.home, "/example.py", [], layout);
 
   expect(service).toMatchObject({ enabled: false, started: false });
@@ -755,6 +755,7 @@ it("the check only runs against a running store, within its limits, and never ca
   expect(lines(service, "Type")).toEqual(["oneshot"]);
   expect(lines(service, "MemoryMax")).toEqual(["128M"]);
   expect(lines(service, "CPUQuota")).toEqual(["10%"]);
+  expect(lines(service, "SuccessExitStatus")).toEqual(["SIGTERM"]);
   expect(lines(chunkCheckTimer(host.home, [], layout), "Persistent")).toEqual([
     "false",
   ]);
