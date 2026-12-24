@@ -189,9 +189,10 @@ type Hint = Parameters<Parameters<typeof relaySeat>[0]["hints"]["leave"]>[1];
 interface State {
   hintFault?: boolean;
   hintMinutes?: unknown;
-  hintMinutesForAll?: number;
+  hintMinutesForAll?: unknown;
   ignoresSaved?: boolean;
   printed?: Set<string>;
+  printedFault?: boolean;
   noticesFail?: boolean;
   loseSave?: "after T3 stored it" | "before T3 stored it";
   saveBlocked?: boolean;
@@ -380,13 +381,15 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
       hookSession: () =>
         Effect.sync(() => (state.status === "running" ? "session-1" : null)),
       printedBy: () =>
-        Clock.currentTimeMillis.pipe(
-          Effect.map((now) => {
-            reads.push(now);
+        Effect.gen(function* printedBy() {
+          reads.push(yield* Clock.currentTimeMillis);
 
-            return state.printed ?? new Set<string>();
-          })
-        ),
+          if (state.printedFault === true) {
+            return yield* thrown;
+          }
+
+          return state.printed ?? new Set<string>();
+        }),
       projection: () =>
         Effect.sync(() => {
           const projected =
@@ -1001,6 +1004,57 @@ it.effect.each([0, -1, 1.5, "30", null])(
         expect.stringContaining('"t3-other"'),
       ]);
       expect(logs[0]).toContain("wakesPerHour");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([0, -1, 1.5, "30", null])(
+  "an urgentHintMinutes of %j never stops the config from loading, and warns once per setting unless it is 0",
+  (urgentHintMinutes) =>
+    Effect.gen(function* badHint() {
+      const fs = yield* FileSystem.FileSystem;
+      const file = `${yield* fs.makeTempDirectoryScoped()}/relay.json`;
+      const logs: string[] = [];
+
+      yield* fs.writeFileString(
+        file,
+        JSON.stringify({
+          noticeDesk: "example/fleet-desk",
+          threads: {
+            "example/t3-other": { urgentHintMinutes: 5 },
+            [record.name]: { block: ["other"], urgentHintMinutes },
+          },
+          urgentHintMinutes,
+        })
+      );
+
+      yield* Effect.gen(function* reload() {
+        const { read } = yield* configuration;
+        const config = yield* read;
+        expect(config.threads?.[record.name]?.block).toEqual(["other"]);
+        yield* read;
+      }).pipe(
+        Effect.provide(
+          Layer.merge(
+            ConfigProvider.layer(
+              ConfigProvider.fromEnv({ env: { RATKING_T3_RELAY_CONFIG: file } })
+            ),
+            Logger.layer([
+              Logger.make(({ message }) => {
+                logs.push(JSON.stringify(message));
+              }),
+            ])
+          )
+        )
+      );
+
+      expect(logs).toEqual(
+        urgentHintMinutes === 0
+          ? []
+          : [
+              expect.stringMatching(/urgentHintMinutes.*every thread/u),
+              expect.stringContaining(record.name),
+            ]
+      );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
@@ -3588,6 +3642,35 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
+it.effect("a failed count of urgent turns never fails the pass", () =>
+  Effect.gen(function* countFails() {
+    const rig = yield* busyRig();
+    const logs: string[] = [];
+
+    Object.assign(rig.receipts, {
+      urgentHour: () =>
+        Effect.fail(new RelayFault({ reason: "fake journal failure" })),
+    });
+    yield* Effect.forkScoped(
+      rig.loop.pipe(
+        Effect.provide(
+          Logger.layer([
+            Logger.make(({ message }) => {
+              logs.push(JSON.stringify(message));
+            }),
+          ])
+        )
+      )
+    );
+    yield* tick;
+    yield* rig.add(1, "vip");
+    yield* tick;
+    expect(rig.actual.acked).toEqual([1]);
+    expect(logs.join("\n")).toContain("could not check its urgent turn count");
+    expect(logs.join("\n")).not.toContain("pass failed");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
 const savedIds = ({ actual }: Pick<LoopRig, "actual">) =>
   actual.saved.map(({ ids }) => ids);
 
@@ -4009,6 +4092,24 @@ it.effect(
 );
 
 it.effect(
+  "when T3 can't be asked what the thread printed, saved mail counts as unread and is reported",
+  () =>
+    Effect.gen(function* printedUnknown() {
+      const rig = yield* busyRig();
+      rig.state.printedFault = true;
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1, "vip");
+      yield* TestClock.adjust("3 hours");
+      expect(rig.reads.length).toBeGreaterThan(0);
+      expect(rig.loud()).toEqual([
+        expect.stringContaining("saved mail stranded: 1 held"),
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
   "mail a command printed during a long turn is still reported once a turn started for it leaves it unread",
   () =>
     Effect.gen(function* printedNotSeen() {
@@ -4294,6 +4395,12 @@ it.effect.each([
   [
     "an unusable value for this thread and one for every thread",
     { hintMinutes: 0, hintMinutesForAll: 5 },
+    false,
+  ],
+  ["an unusable value for every thread", { hintMinutesForAll: "5" }, false],
+  [
+    "an unusable value for every thread and one for this thread",
+    { hintMinutes: 5, hintMinutesForAll: 0 },
     true,
   ],
   ["a longer wait", { hintMinutes: 30, hintMinutesForAll: 5 }, false],
@@ -4443,11 +4550,20 @@ it.effect.each(["send", "save"] as const)(
 );
 
 it.effect(
-  "a send that hangs holds up a stop for 10 seconds at most, and the notice afterwards says the relay stopped during it",
+  "a send that hangs is ended 10 seconds into a stop, and the notice afterwards says the relay stopped during it",
   () =>
     Effect.gen(function* hungSend() {
       const rig = yield* busyRig();
-      rig.state.send = () => Effect.never;
+      let ended = false;
+
+      rig.state.send = () =>
+        Effect.never.pipe(
+          Effect.onInterrupt(() =>
+            Effect.sync(() => {
+              ended = true;
+            })
+          )
+        );
       const reader = yield* Effect.forkScoped(rig.loop);
       yield* tick;
       yield* rig.add(1, "vip");
@@ -4456,8 +4572,10 @@ it.effect(
       const stopped = yield* stopRelay(reader);
       yield* TestClock.adjust("9 seconds");
       expect(stopped.pollUnsafe()).toBeUndefined();
+      expect(ended).toBe(false);
       yield* TestClock.adjust("1 second");
       yield* Fiber.join(stopped);
+      expect(ended).toBe(true);
 
       yield* Effect.forkScoped(rig.loop);
       yield* tick;

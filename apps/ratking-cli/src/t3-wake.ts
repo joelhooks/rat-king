@@ -346,6 +346,17 @@ const serverNotRunning = (sent: CommandResult, base: string) => {
   );
 };
 
+const programMissing = (sent: CommandResult, binary: string) => {
+  const line = sent.stderrTail?.trim() ?? "";
+
+  return (
+    (sent.code === 126 || sent.code === 127) &&
+    sent.stdout === "" &&
+    line.startsWith(`${binary}: `) &&
+    /^(?:line )?\d+: .+$/u.test(line.slice(binary.length + 2))
+  );
+};
+
 const sameThread = <A extends { readonly threadId: string }>(
   receipt: A,
   threadId: string
@@ -961,7 +972,7 @@ export const t3 = (binary: string, base: string) => {
       )
     );
 
-    if (sent === null) {
+    if (sent === null || programMissing(sent, binary)) {
       yield* Effect.logWarning(
         "The T3 command could not start, so nothing was sent; holding mail for retry"
       );
