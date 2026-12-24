@@ -14,8 +14,10 @@ import { RestartEvent } from "../../../stacks/nest/ship-config.ts";
 import type { RestartSettings } from "../../../stacks/nest/ship-config.ts";
 import {
   guardedShell,
+  observeShipDeploy,
   restartScript,
 } from "../../../stacks/nest/ship-restart.ts";
+import { testLayer } from "../src/host-shell.ts";
 import { localExec } from "../src/local-exec.ts";
 import { RestartCause } from "../src/systemd.ts";
 
@@ -28,9 +30,12 @@ if 'show' in sys.argv:
         backup = 'backup.invalid.service' in sys.argv
         print('active' if value.get('backup' if backup else 'busy') else 'inactive')
     else:
-        print('ActiveState=active\nInvocationID='+value['id']+'\nRequires=store.invalid.service\nNames=cell.invalid.service alias.invalid.service\nActiveEnterTimestampMonotonic='+str(value['enter'])+'\nActiveExitTimestampMonotonic='+str(value['exit']))
+        active = value.get('state','active')
+        if 'MainPID' in sys.argv and value['id']=='after': active = value.get('final',active)
+        print('ActiveState='+active+'\nMainPID=17\nInvocationID='+value['id']+'\nRequires=store.invalid.service\nNames=cell.invalid.service alias.invalid.service\nActiveEnterTimestampMonotonic='+str(value['enter'])+'\nActiveExitTimestampMonotonic='+str(value['exit']))
 elif 'restart' in sys.argv:
     value.update(id='after',exit=1000000,enter=1000000+value['duration']*1000000)
+    if value.get('fresh'): value.update(enter=999999000000)
     path.write_text(json.dumps(value))
 `;
 
@@ -47,6 +52,12 @@ const run = Effect.fn("Test.shipGuard")(function* run(
     duration: number;
     cascade?: boolean;
     noop?: boolean;
+    phase?: "done" | "restarting";
+    resume?: boolean;
+    state?: string;
+    final?: string;
+    old?: boolean;
+    locked?: boolean;
   },
   mode: "probe" | "restart"
 ) {
@@ -65,17 +76,23 @@ const run = Effect.fn("Test.shipGuard")(function* run(
       backup: input.backup === true,
       busy: input.busy,
       duration: input.duration,
-      enter: 1000,
+      enter:
+        input.phase === "restarting" && input.old !== true
+          ? 999_999_000_000
+          : 1000,
       exit: 0,
+      final: input.final,
+      fresh: input.phase === "restarting",
       id: "before",
+      state: input.state,
     })
   );
   const now = 1_577_836_800 + input.hour * 3600;
   const marker = `${root}/marker.json`;
 
   const seeded = JSON.stringify({
-    phase: "done",
-    sha: "b".repeat(40),
+    phase: input.phase ?? "done",
+    sha: (input.resume === true ? "a" : "b").repeat(40),
     started: now - input.age * 3600,
   });
 
@@ -112,13 +129,18 @@ const run = Effect.fn("Test.shipGuard")(function* run(
     unit = "other.invalid.service";
   }
 
-  const prefix = `import time; time.time=lambda:${now}\n`;
+  const prefix = `import time; time.time=lambda:${now}; time.monotonic=lambda:1000000\n`;
   const exec = yield* localExec;
 
-  const result = yield* exec.exec([
-    "env",
-    `PATH=${root}/bin:/usr/bin:/bin`,
-    `FIXTURE_STATE=${root}/state.json`,
+  const local = (argv: readonly string[]) =>
+    exec.exec([
+      "env",
+      `PATH=${root}/bin:/usr/bin:/bin`,
+      `FIXTURE_STATE=${root}/state.json`,
+      ...argv,
+    ]);
+
+  const command = local([
     "python3",
     "-c",
     prefix + restartScript,
@@ -129,6 +151,48 @@ const run = Effect.fn("Test.shipGuard")(function* run(
     input.noop === true ? "start" : "restart",
     unit,
   ]);
+
+  const deploy = Effect.gen(function* deployFixture() {
+    const result = yield* command;
+
+    return { ...result, immediate: yield* fs.readFileString(marker) };
+  });
+
+  yield* fs.writeFileString(base.events, "");
+
+  const result = yield* input.final === undefined
+    ? deploy
+    : observeShipDeploy(true)(deploy).pipe(
+        Effect.provide([
+          testLayer({
+            exec: (argv) => {
+              const lock =
+                input.locked === true
+                  ? `import fcntl; guard=open(${JSON.stringify(restart.lock)},'a'); fcntl.flock(guard,fcntl.LOCK_EX)\n`
+                  : "";
+
+              return local([
+                "python3",
+                "-c",
+                prefix + lock + argv[2],
+                ...argv.slice(3),
+              ]);
+            },
+            mkdir: () => Effect.void,
+            purgeRoots: [],
+            read: () => Effect.die("Unexpected file read"),
+            remove: () => Effect.void,
+            rmdir: () => Effect.void,
+            stat: () => Effect.die("Unexpected file stat"),
+            write: () => Effect.void,
+          }),
+          ConfigProvider.layer(
+            ConfigProvider.fromUnknown({
+              RAT_KING_SHIP_ATTEMPT: JSON.stringify(attempt),
+            })
+          ),
+        ])
+      );
 
   return { ...result, marker: yield* fs.readFileString(marker), seeded };
 });
@@ -403,6 +467,84 @@ it.live.prop(
       })
     ).pipe(Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 10 } }
+);
+
+const decodeMarker = Schema.decodeSync(
+  Schema.fromJsonString(
+    Schema.Struct({
+      phase: Schema.String,
+      sha: Schema.String,
+      started: Schema.Number,
+    })
+  )
+);
+
+it.live.prop(
+  "an idempotent start reconciles the previous marker with actual activity without changing its identity",
+  [Schema.Int.check(Schema.isBetween({ maximum: 72, minimum: 1 }))],
+  ([age]) =>
+    Effect.gen(function* reconcile() {
+      const base = { age, busy: false, duration: 1, hour: 12, noop: true };
+      const active = yield* run({ ...base, phase: "restarting" }, "restart");
+      expect(decodeMarker(active.marker)).toEqual({
+        ...decodeMarker(active.seeded),
+        phase: "done",
+      });
+
+      for (const state of [
+        { state: "activating" },
+        { final: "active", old: true },
+      ]) {
+        const unchanged = yield* run(
+          { ...base, phase: "restarting", ...state },
+          "restart"
+        );
+
+        expect(decodeMarker(unchanged.immediate)).toEqual(
+          decodeMarker(unchanged.seeded)
+        );
+        expect(decodeMarker(unchanged.marker)).toEqual(
+          decodeMarker(unchanged.seeded)
+        );
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 3 }, timeout: 30_000 }
+);
+
+it.live.prop(
+  "a resumed restart keeps its start time and finishes only when the final ship sample sees active",
+  [Schema.Int.check(Schema.isBetween({ maximum: 72, minimum: 1 }))],
+  ([age]) =>
+    Effect.gen(function* finishRestart() {
+      for (const [final, locked] of [
+        ["active", false],
+        ["activating", false],
+        ["active", true],
+      ] as const) {
+        const result = yield* run(
+          {
+            age,
+            busy: false,
+            duration: 1,
+            final,
+            hour: 12,
+            locked,
+            phase: "restarting",
+            resume: true,
+            state: "activating",
+          },
+          "restart"
+        );
+
+        const original = decodeMarker(result.seeded);
+        expect(decodeMarker(result.immediate)).toEqual(original);
+        expect(decodeMarker(result.marker)).toEqual({
+          ...original,
+          phase: final === "active" && !locked ? "done" : "restarting",
+        });
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 3 }, timeout: 30_000 }
 );
 
 const Cause = Schema.Array(

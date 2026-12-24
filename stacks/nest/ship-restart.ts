@@ -9,8 +9,25 @@ import { RestartCause } from "../../packages/alchemy-nest/src/systemd.ts";
 import { RestartEvent, ShipAttempt } from "./ship-config.ts";
 import { observedRestartEvent, ProcessStart } from "./ship-observation.ts";
 
+const markerScript = String.raw`
+import fcntl, json, os, pathlib, subprocess, sys, tempfile, time
+def mark(marker,phase,started,sha):
+    fd,name = tempfile.mkstemp(dir=marker.parent)
+    with os.fdopen(fd,'w') as target:
+        json.dump(dict(sha=sha,started=started,phase=phase),target)
+        target.flush(); os.fsync(target.fileno())
+    os.replace(name,marker)
+def completed(previous,fields):
+    if previous['phase'] != 'restarting' or fields.get('ActiveState') != 'active': return False
+    if type(previous['started']) not in (int,float) or previous['started'] < 0: return False
+    entered = int(fields.get('ActiveEnterTimestampMonotonic','0'))/1000000
+    wall,mono = time.time(),time.monotonic()
+    return 0 < entered <= mono and wall-(mono-entered) >= previous['started']
+`;
+
 export const restartScript = String.raw`
-import datetime, fcntl, fnmatch, json, os, pathlib, subprocess, sys, tempfile, time
+${markerScript}
+import datetime, fnmatch
 settings = json.loads(sys.argv[1])
 mode = sys.argv[2]
 policy = settings['restart']
@@ -66,14 +83,8 @@ try:
             if check.stdout.strip() in ['active','activating','deactivating']: defer(now+60)
         if mode == 'probe': sys.exit(0)
         marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        def mark(phase,started,sha=settings['sha']):
-            fd,name = tempfile.mkstemp(dir=marker.parent)
-            with os.fdopen(fd,'w') as target:
-                json.dump(dict(sha=sha,started=started,phase=phase),target)
-                target.flush(); os.fsync(target.fileno())
-            os.replace(name,marker)
         started = previous['started'] if previous is not None and previous.get('sha') == settings['sha'] and previous['phase'] == 'restarting' else now
-        mark('restarting',started)
+        mark(marker,'restarting',started,settings['sha'])
         result = subprocess.run(sys.argv[3:],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         after = state()
         changed = after.get('InvocationID','') != before.get('InvocationID','')
@@ -83,8 +94,8 @@ try:
         duration = max(0,(entered-exited)/1000000) if changed and active and exited > 0 else 0
         if not changed and result.returncode == 0:
             if previous is None: marker.unlink()
-            else: mark(previous['phase'],previous['started'],previous['sha'])
-        else: mark('done' if active or result.returncode != 0 else 'restarting',started)
+            else: mark(marker,'done' if completed(previous,after) else previous['phase'],previous['started'],previous['sha'])
+        else: mark(marker,'done' if active or result.returncode != 0 else 'restarting',started,settings['sha'])
         outcome = dict(code=result.returncode,durationSeconds=duration,restarted=changed if result.returncode == 0 and active else None)
         if override is not None: outcome['override'] = override
         print(json.dumps(outcome),flush=True)
@@ -98,20 +109,34 @@ const attempt = Config.option(
 );
 
 const processStartScript = String.raw`
-import json, subprocess, sys
+${markerScript}
 result = subprocess.run(['systemctl','--user','show',sys.argv[1],'-p','ActiveState','-p','MainPID','-p','ActiveEnterTimestampMonotonic','-p','ActiveExitTimestampMonotonic'], capture_output=True, text=True)
 if result.returncode != 0: sys.exit(2)
 fields = dict(line.split('=',1) for line in result.stdout.splitlines() if '=' in line)
 print(json.dumps(dict(active=fields['ActiveState']=='active',pid=int(fields['MainPID']),enteredMicros=int(fields['ActiveEnterTimestampMonotonic']),exitedMicros=int(fields['ActiveExitTimestampMonotonic']))))
+if len(sys.argv) == 4 and fields['ActiveState'] == 'active':
+    lock,marker = map(pathlib.Path,sys.argv[2:])
+    if not marker.exists() or any(p.is_symlink() for path in [lock,marker] for p in [path,*path.parents]): sys.exit(0)
+    try:
+        with open(lock,'a') as held:
+            fcntl.flock(held,fcntl.LOCK_EX | fcntl.LOCK_NB)
+            previous = json.loads(marker.read_text())
+            if completed(previous,fields): mark(marker,'done',previous['started'],previous['sha'])
+    except (OSError,ValueError,TypeError,KeyError): pass
 `;
 
 const readProcessStart = Effect.fn("Ship.readProcessStart")(
-  function* readProcessStart(shell: Interface, unit: string) {
+  function* readProcessStart(
+    shell: Interface,
+    unit: string,
+    reconcile?: typeof ShipAttempt.Type.restart
+  ) {
     const result = yield* shell.exec([
       "python3",
       "-c",
       processStartScript,
       unit,
+      ...(reconcile === undefined ? [] : [reconcile.lock, reconcile.marker]),
     ]);
 
     if (result.code !== 0) {
@@ -176,7 +201,12 @@ export const observeShipDeploy =
       return yield* deployment.pipe(
         Effect.onExit(() =>
           Effect.gen(function* recordObservation() {
-            const after = yield* readProcessStart(shell, target.restart.unit);
+            const after = yield* readProcessStart(
+              shell,
+              target.restart.unit,
+              target.restart
+            );
+
             const fs = yield* FileSystem.FileSystem;
 
             const events = yield* Effect.forEach(
