@@ -58,6 +58,7 @@ const run = Effect.fn("Test.shipGuard")(function* run(
     final?: string;
     old?: boolean;
     locked?: boolean;
+    underLock?: string;
   },
   mode: "probe" | "restart"
 ) {
@@ -130,6 +131,19 @@ const run = Effect.fn("Test.shipGuard")(function* run(
   }
 
   const prefix = `import time; time.time=lambda:${now}; time.monotonic=lambda:1000000\n`;
+
+  const observeLock = `import fcntl,json,pathlib
+flock = fcntl.flock
+def inspect_lock(file,flags):
+    flock(file,flags)
+    root = pathlib.Path(file.name).parent
+    (root/'sample-locked').touch()
+    state = root/'state.json'
+    if ${JSON.stringify(input.underLock ?? "")}:
+        state.write_text(json.dumps(dict(json.loads(state.read_text()), final=${JSON.stringify(input.underLock ?? "")})))
+fcntl.flock = inspect_lock
+`;
+
   const exec = yield* localExec;
 
   const local = (argv: readonly string[]) =>
@@ -174,7 +188,7 @@ const run = Effect.fn("Test.shipGuard")(function* run(
               return local([
                 "python3",
                 "-c",
-                prefix + lock + argv[2],
+                prefix + lock + observeLock + argv[2],
                 ...argv.slice(3),
               ]);
             },
@@ -194,7 +208,12 @@ const run = Effect.fn("Test.shipGuard")(function* run(
         ])
       );
 
-  return { ...result, marker: yield* fs.readFileString(marker), seeded };
+  return {
+    ...result,
+    marker: yield* fs.readFileString(marker),
+    sampleLocked: yield* fs.exists(`${root}/sample-locked`),
+    seeded,
+  };
 });
 
 const forms = [
@@ -543,6 +562,55 @@ it.live.prop(
           phase: final === "active" && !locked ? "done" : "restarting",
         });
       }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 3 }, timeout: 30_000 }
+);
+
+it.effect.prop(
+  "the final sample leaves the backup lock alone for a completed marker",
+  [Schema.Int.check(Schema.isBetween({ maximum: 72, minimum: 1 }))],
+  ([age]) =>
+    Effect.gen(function* noLock() {
+      const result = yield* run(
+        {
+          age,
+          busy: false,
+          duration: 1,
+          final: "active",
+          hour: 12,
+          phase: "done",
+        },
+        "restart"
+      );
+
+      expect(decodeMarker(result.immediate).phase).toBe("done");
+      expect(result.sampleLocked).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 3 }, timeout: 30_000 }
+);
+
+it.effect.prop(
+  "the final sample cannot promote a service that stopped being active before lock acquisition",
+  [Schema.Literals(["activating", "failed", "inactive"])],
+  ([underLock]) =>
+    Effect.gen(function* staleSample() {
+      const result = yield* run(
+        {
+          age: 1,
+          busy: false,
+          duration: 1,
+          final: "active",
+          hour: 12,
+          phase: "restarting",
+          resume: true,
+          state: "activating",
+          underLock,
+        },
+        "restart"
+      );
+
+      expect(result.sampleLocked).toBe(true);
+      expect(decodeMarker(result.marker)).toEqual(decodeMarker(result.seeded));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 3 }, timeout: 30_000 }
 );

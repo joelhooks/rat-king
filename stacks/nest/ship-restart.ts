@@ -110,18 +110,22 @@ const attempt = Config.option(
 
 const processStartScript = String.raw`
 ${markerScript}
-result = subprocess.run(['systemctl','--user','show',sys.argv[1],'-p','ActiveState','-p','MainPID','-p','ActiveEnterTimestampMonotonic','-p','ActiveExitTimestampMonotonic'], capture_output=True, text=True)
-if result.returncode != 0: sys.exit(2)
-fields = dict(line.split('=',1) for line in result.stdout.splitlines() if '=' in line)
+def sample():
+    result = subprocess.run(['systemctl','--user','show',sys.argv[1],'-p','ActiveState','-p','MainPID','-p','ActiveEnterTimestampMonotonic','-p','ActiveExitTimestampMonotonic'], capture_output=True, text=True)
+    if result.returncode != 0: return {}
+    return dict(line.split('=',1) for line in result.stdout.splitlines() if '=' in line)
+fields = sample()
+if not fields: sys.exit(2)
 print(json.dumps(dict(active=fields['ActiveState']=='active',pid=int(fields['MainPID']),enteredMicros=int(fields['ActiveEnterTimestampMonotonic']),exitedMicros=int(fields['ActiveExitTimestampMonotonic']))))
 if len(sys.argv) == 4 and fields['ActiveState'] == 'active':
     lock,marker = map(pathlib.Path,sys.argv[2:])
     if not marker.exists() or any(p.is_symlink() for path in [lock,marker] for p in [path,*path.parents]): sys.exit(0)
     try:
+        if json.loads(marker.read_text())['phase'] != 'restarting': sys.exit(0)
         with open(lock,'a') as held:
             fcntl.flock(held,fcntl.LOCK_EX | fcntl.LOCK_NB)
             previous = json.loads(marker.read_text())
-            if completed(previous,fields): mark(marker,'done',previous['started'],previous['sha'])
+            if completed(previous,sample()): mark(marker,'done',previous['started'],previous['sha'])
     except (OSError,ValueError,TypeError,KeyError): pass
 `;
 
