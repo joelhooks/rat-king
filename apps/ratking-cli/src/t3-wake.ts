@@ -9,7 +9,7 @@ import {
   readWakeProjection,
 } from "@rat-king/ratking-client/t3-projection";
 import type { Projection } from "@rat-king/ratking-client/t3-projection";
-import { Clock, Effect, Schema } from "effect";
+import { Clock, Effect, Option, Schema } from "effect";
 
 export class RelayFault extends Schema.TaggedError<RelayFault>()("RelayFault", {
   reason: Schema.String,
@@ -360,6 +360,29 @@ const sameThread = <A extends { readonly threadId: string }>(
 
 const supportTtl = 600_000;
 
+const Printout = Schema.fromJsonString(
+  Schema.Struct({
+    message: Schema.optionalKey(Schema.Unknown),
+    messages: Schema.optionalKey(Schema.Array(Schema.Unknown)),
+  })
+);
+
+const PrintedMail = Schema.Struct({
+  body: Schema.NonEmptyString,
+  id: Schema.String,
+});
+
+const printedIds = (output: string) =>
+  [output, ...output.split("\n")].flatMap((text) => {
+    const printout = Schema.decodeOption(Printout)(text);
+
+    return Option.isSome(printout)
+      ? [printout.value.message, ...(printout.value.messages ?? [])].flatMap(
+          (entry) => (Schema.is(PrintedMail)(entry) ? [entry.id] : [])
+        )
+      : [];
+  });
+
 export const t3 = (binary: string, base: string) => {
   const file = projectionFile(base);
 
@@ -463,10 +486,12 @@ export const t3 = (binary: string, base: string) => {
         return (
           db
             .prepare(`SELECT 1 FROM orchestration_v2_projection_runs r
-              JOIN orchestration_v2_projection_messages m ON m.run_id = r.run_id AND m.thread_id = r.thread_id
+              CROSS JOIN orchestration_v2_projection_messages m ON m.run_id = r.run_id AND m.thread_id = r.thread_id
               WHERE r.thread_id = ? AND (r.completed_at IS NULL OR unixepoch(r.completed_at, 'subsec') * 1000 > ?) AND m.role = 'user'
-                AND COALESCE(json_extract(m.payload_json, '$.createdBy'), 'user') = 'user' LIMIT 1`)
-            .get(thread, since) !== undefined
+                AND COALESCE(json_extract(m.payload_json, '$.createdBy'), 'user') = 'user'
+              UNION ALL SELECT 1 FROM orchestration_v2_projection_runtime_requests
+              WHERE thread_id = ? AND status = 'resolved' AND unixepoch(resolved_at, 'subsec') * 1000 > ? LIMIT 1`)
+            .get(thread, since, thread, since) !== undefined
         );
       } finally {
         db.close();
@@ -536,6 +561,30 @@ export const t3 = (binary: string, base: string) => {
           .get(thread, messageId);
 
         return Schema.is(Schema.String)(row?.runId) ? row.runId : null;
+      } finally {
+        db.close();
+      }
+    });
+
+  const printedBy = (thread: string, since: number) =>
+    local("Could not read what the T3 thread printed", () => {
+      const db = new DatabaseSync(file, { readOnly: true });
+
+      try {
+        return new Set(
+          db
+            .prepare(`SELECT json_extract(i.payload_json, '$.output') AS output
+              FROM orchestration_v2_projection_runs r
+              CROSS JOIN orchestration_v2_projection_turn_items i ON i.run_id = r.run_id AND +i.thread_id = r.thread_id
+              WHERE r.thread_id = ? AND (r.completed_at IS NULL OR unixepoch(r.completed_at, 'subsec') * 1000 >= ?)
+                AND i.type = 'command_execution' AND i.status = 'completed'
+                AND unixepoch(json_extract(i.payload_json, '$.startedAt'), 'subsec') * 1000 >= ?
+                AND instr(json_extract(i.payload_json, '$.input'), 'ratking') > 0`)
+            .all(thread, since, since)
+            .flatMap(({ output }) =>
+              Schema.is(Schema.String)(output) ? printedIds(output) : []
+            )
+        );
       } finally {
         db.close();
       }
@@ -708,11 +757,11 @@ export const t3 = (binary: string, base: string) => {
 
   const quietBehind = Effect.fn("T3Relay.quietBehind")(function* quietBehind(
     wait: BackgroundWait | undefined,
-    released: boolean,
+    gate: Gate | undefined,
     threadId: string,
     quietMs: number
   ) {
-    if (!released || wait?.releases !== "command") {
+    if (wait?.releases !== "command" || gate?.pastCommandPatience !== true) {
       return quietMs;
     }
 
@@ -777,7 +826,7 @@ export const t3 = (binary: string, base: string) => {
     return yield* proveFallback({
       gate,
       projection: latest,
-      quietMs: yield* quietBehind(wait, released, threadId, quietMs),
+      quietMs: yield* quietBehind(wait, gate, threadId, quietMs),
       released,
       thread,
       wait,
@@ -990,6 +1039,7 @@ export const t3 = (binary: string, base: string) => {
   return {
     acceptedRun,
     check,
+    printedBy,
     projection,
     readBy,
     runningSince,

@@ -224,6 +224,65 @@ it.effect.prop(
     )
 );
 
+const endedAt = (minutes: number | null) =>
+  minutes === null ? null : `1969-12-31T23:0${minutes}:00.000Z`;
+
+const limitedRuns = {
+  "a later turn finished": [["failed", 1], ["completed", 2], null],
+  "it retried and finished": [["completed", 1], null, null],
+  "it was the last turn": [
+    ["failed", 1],
+    null,
+    "T3 may present a different run after a usage limit",
+  ],
+  "the turn after it is still queued": [
+    ["failed", 1],
+    ["queued", null],
+    "T3 may present a different run after a usage limit",
+  ],
+  "the turn after it was cancelled before it started": [
+    ["failed", 1],
+    ["cancelled", 2],
+    "T3 may present a different run after a usage limit",
+  ],
+} as const;
+
+it.effect.each(
+  Object.entries(limitedRuns).map(
+    ([name, [limited, after, reason]]) =>
+      [name, reason, limited, after] as const
+  )
+)(
+  "a usage limit sends the wake check to T3 only while T3 shows that turn: when %s, the reason is %s",
+  ([, reason, limited, after]) =>
+    Effect.gen(function* limitedTurn() {
+      const { file } = yield* fixture("idle", 0);
+      const db = new DatabaseSync(file);
+
+      const run = db.prepare(
+        "INSERT INTO orchestration_v2_projection_runs VALUES (?, 'thread-1', ?, ?, ?, '{}')"
+      );
+
+      try {
+        run.run("limited", 1, limited[0], endedAt(limited[1]));
+
+        if (after !== null) {
+          run.run("after", 2, after[0], endedAt(after[1]));
+        }
+
+        db.exec(
+          `INSERT INTO orchestration_v2_projection_turn_items VALUES ('thread-1', 'error', 'failed', '{"failure":{"class":"usage_limit"}}', 'limited')`
+        );
+      } finally {
+        db.close();
+      }
+
+      const row = yield* readWakeProjection(file, "thread-1");
+
+      expect(row?.fallbackReason).toBe(reason);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
 it.effect(
   "checks a 17,000-item thread in under a second without spawning thread show",
   () =>

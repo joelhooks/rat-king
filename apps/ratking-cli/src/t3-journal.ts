@@ -27,6 +27,7 @@ const Unread = Schema.Struct({
   mailId: Schema.String,
   messageId: Schema.String,
   prioritySender: Flag,
+  role: Schema.NullOr(Schema.Literals(["to", "copy"])),
   seenAt: Schema.Int,
   sender: Schema.NullOr(Schema.String),
   settle: Schema.String,
@@ -42,9 +43,11 @@ export const savedSettle = (mailId: string) => `${savedPrefix}${mailId}`;
 
 export const isSavedSettle = (settle: string) => settle.startsWith(savedPrefix);
 
-const overduePrefix = "overdue-at:";
+export type HourlyNotice = "overdue-at" | "urgent-rate-at";
 
-export const overdueAt = (now: number) => `${overduePrefix}${now}`;
+export const noticeAt = (kind: HourlyNotice, now: number) => `${kind}:${now}`;
+
+const Sender = Schema.Struct({ count: Schema.Int, sender: Schema.String });
 
 const isSaved = "settle >= 'next:' AND settle < 'next;'";
 
@@ -384,12 +387,12 @@ export const journal = (db: DatabaseSync) => {
         });
       }),
     init: Effect.andThen(enableWal, init),
-    lastOverdue: (name: string) =>
-      local("Could not read the last T3 deadline notice", () => {
+    lastNotice: (name: string, kind: HourlyNotice) =>
+      local("Could not read the last T3 relay notice", () => {
         const row = prepare(
-          `SELECT MAX(CAST(substr(notice, ${overduePrefix.length + 1}) AS INTEGER)) AS at
-            FROM t3_notices WHERE name = ? AND notice >= '${overduePrefix}' AND notice < 'overdue-at;'`
-        ).get(name);
+          `SELECT MAX(CAST(substr(notice, ?) AS INTEGER)) AS at
+            FROM t3_notices WHERE name = ? AND notice >= ? AND notice < ?`
+        ).get(kind.length + 2, name, `${kind}:`, `${kind};`);
 
         return Schema.decodeUnknownSync(Schema.Struct({ at: Whole }))(row).at;
       }),
@@ -535,7 +538,7 @@ export const journal = (db: DatabaseSync) => {
             `SELECT saved.settle, saved.messageId, saved.prioritySender,
               CASE WHEN saved.urgentIds IS NULL THEN saved.urgent
                 ELSE t3_mail.mail_id IN (SELECT value FROM json_each(saved.urgentIds)) END AS urgent,
-              t3_mail.mail_id AS mailId, t3_mail.seen_at AS seenAt, t3_mail.sender AS sender,
+              t3_mail.mail_id AS mailId, t3_mail.role AS role, t3_mail.seen_at AS seenAt, t3_mail.sender AS sender,
               (SELECT MAX(turn.attempted) FROM deliveries turn
                 WHERE turn.name = saved.name AND turn.receipt IS NOT NULL AND turn.attempted >= saved.attempted
                 AND json_extract(turn.checks, '$.startsSaved') IS 1
@@ -550,6 +553,33 @@ export const journal = (db: DatabaseSync) => {
               ORDER BY saved.attempted, t3_mail.seen_at, t3_mail.seq`
           ).all(name)
         );
+      }),
+    urgentHour: (name: string, now: number) =>
+      local("Could not count urgent T3 turns", () => {
+        const turns = `FROM deliveries WHERE name = ? AND attempted > ? AND receipt IS NOT NULL
+          AND NOT (${isSaved}) AND json_extract(checks, '$.urgent') IS 1`;
+
+        const since = now - 3_600_000;
+
+        const count = prepare(`SELECT COUNT(*) AS count ${turns}`).get(
+          name,
+          since
+        );
+
+        const senders =
+          prepare(`SELECT t3_mail.sender AS sender, COUNT(*) AS count
+          FROM (SELECT name, COALESCE(json_extract(checks, '$.urgentIds'), ids) AS urgentIds ${turns}) turn,
+            json_each(turn.urgentIds) item
+          JOIN t3_mail ON t3_mail.name = turn.name AND t3_mail.mail_id = item.value AND t3_mail.sender IS NOT NULL
+          GROUP BY t3_mail.sender ORDER BY COUNT(*) DESC, t3_mail.sender LIMIT 2`).all(
+            name,
+            since
+          );
+
+        return {
+          count: Integer("count")(count).count ?? 0,
+          senders: Schema.decodeUnknownSync(Schema.Array(Sender))(senders),
+        };
       }),
     urgentLimited: (name: string, now: number) =>
       local(

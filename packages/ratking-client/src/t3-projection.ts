@@ -122,10 +122,17 @@ const wakeSql = projectionSql(
                 AND json_extract(prompt.payload_json, '$.creationSource') = 'server'))
         ) THEN 'T3 may hide an idle compaction run'
       WHEN EXISTS (
-        SELECT 1 FROM orchestration_v2_projection_turn_items item WHERE item.thread_id = t.thread_id
-          AND item.type = 'error' AND item.status = 'failed'
+        SELECT 1 FROM orchestration_v2_projection_turn_items item
+          CROSS JOIN ${runTable} limited ON limited.run_id = item.run_id
+          WHERE item.thread_id = t.thread_id AND item.type = 'error' AND item.status = 'failed'
           AND CASE WHEN json_valid(item.payload_json) THEN
             json_extract(item.payload_json, '$.failure.class') = 'usage_limit' ELSE 0 END
+          AND limited.status = 'failed' AND limited.run_id = (
+            SELECT ended.run_id FROM ${runTable} ended
+              WHERE ended.thread_id = t.thread_id AND ended.status <> 'queued'
+              AND NOT (ended.status = 'cancelled' AND json_extract(ended.payload_json, '$.startedAt') IS NULL)
+              ORDER BY ended.completed_at IS NULL DESC, ended.completed_at DESC, ended.ordinal DESC, ended.run_id DESC
+              LIMIT 1)
         ) THEN 'T3 may present a different run after a usage limit'
       WHEN EXISTS (
         SELECT 1 FROM orchestration_v2_projection_provider_threads p WHERE p.thread_id = t.thread_id
