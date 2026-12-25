@@ -422,13 +422,18 @@
     },
     "messageEvent": {
       "type": "object",
-      "description": "Message admission event; seq equals receipt.seq. Later transitions are separate receiptEvent objects.",
+      "description": "Admission or redelivery. At admission seq equals receipt.seq. A redelivery carries the last delivery receipt unchanged.",
       "required": [
         "seq",
         "envelope",
         "receipt"
       ],
       "properties": {
+        "admittedAt": {
+          "type": "string",
+          "format": "datetime",
+          "description": "On pass redelivery, the mailbox's original admission time for checking the pass, not the time of delivery."
+        },
         "previousSeq": {
           "type": "integer",
           "description": "Sequence of the preceding event in this mailbox, or zero for the first. If absent, the preceding sequence is seq minus one.",

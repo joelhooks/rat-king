@@ -1381,6 +1381,13 @@ var Receipt = lexObject(
 );
 var MessageEvent = lexObject(
   Schema3.Struct({
+    admittedAt: Schema3.optionalKey(
+      lexString({
+        description: "On pass redelivery, the mailbox's original admission time for checking the pass, not the time of delivery.",
+        format: "datetime",
+        type: "string"
+      }).pipe(Schema3.brand("Lexicon:datetime"))
+    ),
     envelope: EncryptedEnvelope,
     previousSeq: Schema3.optionalKey(
       Schema3.Int.check(
@@ -2531,6 +2538,13 @@ var Output8 = lexObject(
         lexObject(
           Schema18.Struct({
             $type: Schema18.Literal("sh.mschf.ratking.defs#messageEvent"),
+            admittedAt: Schema18.optionalKey(
+              lexString({
+                description: "On pass redelivery, the mailbox's original admission time for checking the pass, not the time of delivery.",
+                format: "datetime",
+                type: "string"
+              }).pipe(Schema18.brand("Lexicon:datetime"))
+            ),
             envelope: EncryptedEnvelope,
             previousSeq: Schema18.optionalKey(
               Schema18.Int.check(
@@ -5305,6 +5319,7 @@ var watch = (config, poll, afterSeq, fence, onRetry, idlePollInterval, recheck) 
 
 // packages/mailbox-client/src/mailbox.ts
 var POLL_MAX_PAGES = 10;
+var forOpening = (event) => Schema47.is(MessageEvent)(event) && event.receipt.state === "delivered" && event.receipt.via !== void 0 && event.admittedAt !== void 0 ? { ...event, receipt: { ...event.receipt, recordedAt: event.admittedAt } } : event;
 var decodeBody = (body) => Effect30.try({
   catch: () => new MailboxClientError({ reason: "Invalid UTF-8 body" }),
   try: () => new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(body)
@@ -5436,7 +5451,7 @@ var layer = (config, resolverLayer = staticResolver(config.documents)) => Layer5
     const poll = Effect30.fn("RatKingMailbox.poll")(
       function* poll2(afterSeq) {
         const first = yield* list({ afterSeq, limit: 100 });
-        const events = [...first.events];
+        const events = first.events.map(forOpening);
         let { cursor } = first;
         let pages = 1;
         const cursors = /* @__PURE__ */ new Set();
@@ -5454,7 +5469,7 @@ var layer = (config, resolverLayer = staticResolver(config.documents)) => Layer5
               reason: "Snapshot watermark changed during pagination"
             });
           }
-          events.push(...page.events);
+          events.push(...page.events.map(forOpening));
           ({ cursor } = page);
         }
         if (cursor !== void 0) {
@@ -7693,6 +7708,13 @@ var Output21 = lexObject(
         lexObject(
           Schema65.Struct({
             $type: Schema65.Literal("sh.mschf.ratking.defs#messageEvent"),
+            admittedAt: Schema65.optionalKey(
+              lexString({
+                description: "On pass redelivery, the mailbox's original admission time for checking the pass, not the time of delivery.",
+                format: "datetime",
+                type: "string"
+              }).pipe(Schema65.brand("Lexicon:datetime"))
+            ),
             envelope: EncryptedEnvelope,
             previousSeq: Schema65.optionalKey(
               Schema65.Int.check(

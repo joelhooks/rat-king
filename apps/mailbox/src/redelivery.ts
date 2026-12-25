@@ -12,6 +12,10 @@ export const redeliver = (tx: Transaction, now: number) => {
 
     tx.append({
       $type: "sh.mschf.ratking.defs#messageEvent",
+      ...(message.admission.via !== undefined &&
+      message.admission.recordedAt !== undefined
+        ? { admittedAt: message.admission.recordedAt }
+        : undefined),
       envelope: message.envelope,
       previousSeq,
       receipt: message.current,

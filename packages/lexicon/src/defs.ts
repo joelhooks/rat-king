@@ -336,6 +336,14 @@ export type ReceiptValue = typeof Receipt.Type;
 
 export const MessageEvent = Runtime.lexObject(
   Schema.Struct({
+    admittedAt: Schema.optionalKey(
+      Runtime.lexString({
+        description:
+          "On pass redelivery, the mailbox's original admission time for checking the pass, not the time of delivery.",
+        format: "datetime",
+        type: "string",
+      }).pipe(Schema.brand("Lexicon:datetime"))
+    ),
     envelope: EncryptedEnvelope,
     previousSeq: Schema.optionalKey(
       Schema.Int.check(

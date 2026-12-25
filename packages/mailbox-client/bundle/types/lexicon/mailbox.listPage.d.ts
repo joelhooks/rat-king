@@ -99,6 +99,7 @@ export type InputValue = typeof Input.Type;
 export declare const Output: Runtime.LexObject<Schema.Struct<{
     readonly events: Schema.$Array<Schema.Union<readonly [Runtime.LexObject<Schema.Struct<{
         readonly $type: Schema.Literal<"sh.mschf.ratking.defs#messageEvent">;
+        readonly admittedAt: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:datetime">>;
         readonly envelope: Runtime.LexObject<Schema.Struct<{
             readonly aad: Runtime.LexObject<Schema.Struct<{
                 readonly expiresAt: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:datetime">>;
@@ -378,6 +379,7 @@ export declare const Method: {
     readonly output: Runtime.LexObject<Schema.Struct<{
         readonly events: Schema.$Array<Schema.Union<readonly [Runtime.LexObject<Schema.Struct<{
             readonly $type: Schema.Literal<"sh.mschf.ratking.defs#messageEvent">;
+            readonly admittedAt: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:datetime">>;
             readonly envelope: Runtime.LexObject<Schema.Struct<{
                 readonly aad: Runtime.LexObject<Schema.Struct<{
                     readonly expiresAt: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:datetime">>;

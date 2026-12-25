@@ -132,6 +132,14 @@ export interface Batch {
   readonly throughSeq: number;
 }
 
+const forOpening = (event: Batch["events"][number]): Batch["events"][number] =>
+  Schema.is(Defs.MessageEvent)(event) &&
+  event.receipt.state === "delivered" &&
+  event.receipt.via !== undefined &&
+  event.admittedAt !== undefined
+    ? { ...event, receipt: { ...event.receipt, recordedAt: event.admittedAt } }
+    : event;
+
 export interface OpenedMessage {
   readonly expiresAt?: string;
   readonly via?: Pick<Defs.ViaValue, "desk" | "deskDid" | "run">;
@@ -448,7 +456,7 @@ export const layer = (
       const poll = Effect.fn("RatKingMailbox.poll")(
         function* poll(afterSeq: number) {
           const first = yield* list({ afterSeq, limit: 100 });
-          const events = [...first.events];
+          const events = first.events.map(forOpening);
           let { cursor } = first;
           let pages = 1;
           const cursors = new Set<string>();
@@ -470,7 +478,7 @@ export const layer = (
               });
             }
 
-            events.push(...page.events);
+            events.push(...page.events.map(forOpening));
             ({ cursor } = page);
           }
 

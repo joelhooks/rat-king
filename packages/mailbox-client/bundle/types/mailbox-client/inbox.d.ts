@@ -14,6 +14,7 @@ export declare const listPage: (transport: {
         readonly $type: string;
     } & import("../lexicon/runtime.js").LexMap) | ({
         readonly $type: "sh.mschf.ratking.defs#messageEvent";
+        readonly admittedAt?: string & import("effect/Brand").Brand<"Lexicon:datetime">;
         readonly envelope: {
             readonly aad: {
                 readonly expiresAt?: string & import("effect/Brand").Brand<"Lexicon:datetime">;

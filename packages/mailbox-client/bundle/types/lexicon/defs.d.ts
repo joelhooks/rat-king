@@ -212,6 +212,7 @@ export declare const Receipt: Runtime.LexObject<Schema.Struct<{
 }>>;
 export type ReceiptValue = typeof Receipt.Type;
 export declare const MessageEvent: Runtime.LexObject<Schema.Struct<{
+    readonly admittedAt: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:datetime">>;
     readonly envelope: Runtime.LexObject<Schema.Struct<{
         readonly aad: Runtime.LexObject<Schema.Struct<{
             readonly expiresAt: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:datetime">>;
