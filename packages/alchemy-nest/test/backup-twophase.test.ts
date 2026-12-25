@@ -56,7 +56,8 @@ def exercise(phase, tmp):
             assert tree(staging/name) == tree(data/name), 'Staging differs from source: ' + name
     staging = pathlib.Path(run('stage'))
     if phase == 'cold':
-        run('snapshot', str(staging))
+        report = run('snapshot', str(staging))
+        assert json.loads(report.split(' ', 1)[1])['timing']['copyProfile'] == {'status': 'unavailable'}
         same(staging)
         return
     if phase == 'budget':
@@ -71,6 +72,16 @@ def exercise(phase, tmp):
         return
     assert run('precopy', str(staging)) == 'BACKUP_PRECOPY_DONE'
     assert (staging/'precopy.json').is_file()
+    if phase == 'counter-timeout':
+        (data/'celld/changed').write_bytes(b'changed')
+        counter = 'def count_copy(tree, kind, size, modified):'
+        expired = script.replace(counter, counter + '\n    signal.raise_signal(signal.SIGALRM)')
+        try:
+            run('snapshot', str(staging), source=expired)
+            raise AssertionError('Counter swallowed the stop deadline')
+        except RuntimeError as error:
+            assert str(error) == 'Snapshot copy exceeded its stop budget', str(error)
+        return
     kept = (staging/'seaweedfs/keep').stat().st_ino
     staged_volume = staging/'seaweedfs/vol.dat'
     volume_inode = staged_volume.stat().st_ino
@@ -113,8 +124,12 @@ def exercise(phase, tmp):
         report = run('snapshot', str(staging))
         measured = json.loads(report.split(' ', 1)[1])['timing']
         assert measured['coldCopy'] == (phase == 'bad-manifest')
+        if phase == 'bad-manifest':
+            assert measured['copyProfile'] == {'status': 'unavailable'}
         assert measured['tailFiles'] == int(phase in ['append', 'interior-corruption'])
         if phase == 'append':
+            tail = measured['copyProfile']['bands']['seaweedfs.tail.lt64KiB']
+            assert tail['files'] == 1 and tail['bytes'] == len(b'appended' * 100)
             assert measured['copiedBytes'] >= len(b'appended' * 100)
             assert measured['copiedBytes'] <= len(b'appended' * 100) + len(b'fresh')
         if phase == 'interior-corruption':
@@ -164,6 +179,7 @@ const phases = [
   "cold",
   "budget",
   "append",
+  "counter-timeout",
   "interior-corruption",
   "tail",
   "prefix-mismatch",

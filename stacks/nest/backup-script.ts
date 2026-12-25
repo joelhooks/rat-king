@@ -289,10 +289,37 @@ def append_tail(source, target, info, prior, key):
     os.chmod(target, stat.S_IMODE(info.st_mode))
     os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns))
     return [size, prior[4], checksum]
+class SnapshotTimeout(RuntimeError):
+    pass
+def snapshot_timeout(*_):
+    raise SnapshotTimeout('Snapshot copy exceeded its stop budget')
+def count_copy(tree, kind, size, modified):
+    band = 'lt64KiB' if size < 65536 else 'lt1MiB' if size < 1048576 else 'lt64MiB' if size < 67108864 else 'ge64MiB'
+    bands = timing['copyProfile']['bands']
+    key = tree + '.' + kind + '.' + band
+    if key not in bands:
+        bands[key] = dict(files=0, bytes=0, afterFiles=0, afterBytes=0)
+    row = bands[key]
+    row['files'] += 1
+    row['bytes'] += size
+    if modified > ready_ns:
+        row['afterFiles'] += 1
+        row['afterBytes'] += size
+def profile_copy(key, info, prior, before, tail=False):
+    if ready_ns is None or timing['copyProfile']['status'] != 'ok':
+        return
+    try:
+        kind = 'tail' if tail else 'replaced' if prior is not None else 'new'
+        count_copy(key.partition('/')[0], kind, timing['copiedBytes'] - before, info.st_mtime_ns)
+    except SnapshotTimeout:
+        raise
+    except Exception:
+        timing['copyProfile'] = {'status': 'unavailable'}
 def sync_file(source, target, info, prior, live, key, observed_at):
     if same_file(info, prior):
         return prior
     if not live:
+        before = timing['copiedBytes']
         timing['changedFiles'] += 1
         if prior is not None:
             timing['updatedFiles'] += 1
@@ -301,6 +328,7 @@ def sync_file(source, target, info, prior, live, key, observed_at):
             tail = append_tail(source, target, info, prior, key)
             timing['tailCheckNs'] += time.monotonic_ns() - started - (timing['copyNs'] - copied)
             if tail is not None:
+                profile_copy(key, info, prior, before, tail=True)
                 return file_record(info, tail, False, prior[5], observed_at)
         started = time.monotonic_ns()
     copy_file(source, target)
@@ -309,6 +337,7 @@ def sync_file(source, target, info, prior, live, key, observed_at):
         timing['fallbackFiles'] += 1
         if target.stat().st_size != info.st_size:
             fail('Changed snapshot entry does not match source')
+        profile_copy(key, info, prior, before)
         return file_record(info, None, False, '', observed_at)
     checksum = digest(target, info.st_size)
     return file_record(info, checksum, live, prefix_guard(target, info.st_size), observed_at)
@@ -833,7 +862,7 @@ elif operation == 'precopy':
     signal.alarm(0)
     print('BACKUP_PRECOPY_DONE')
 elif operation == 'snapshot':
-    signal.signal(signal.SIGALRM, lambda *_: fail('Snapshot copy exceeded its stop budget'))
+    signal.signal(signal.SIGALRM, snapshot_timeout)
     signal.alarm(SNAPSHOT_BUDGET)
     inactive(store_stopped=True)
     staging = staging_path()
@@ -846,6 +875,18 @@ elif operation == 'snapshot':
     children = prior_children(known)
     indexed = time.monotonic_ns()
     timing.update(loadNs=loaded-started, indexNs=indexed-loaded, coldCopy=not known)
+    ready_ns = None
+    timing['copyProfile'] = {'status': 'unavailable'}
+    if known:
+        try:
+            ready = (staging / 'precopy-ready.json').lstat()
+            if stat.S_ISREG(ready.st_mode):
+                ready_ns = ready.st_mtime_ns
+                timing['copyProfile'] = {'status': 'ok', 'bands': {}}
+        except SnapshotTimeout:
+            raise
+        except Exception:
+            pass
     for name in SNAPSHOT_ROOTS:
         started = time.monotonic_ns()
         prior_io = timing['copyNs'] + timing['tailCheckNs']

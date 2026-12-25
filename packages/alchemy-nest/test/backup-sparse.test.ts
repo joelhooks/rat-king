@@ -57,6 +57,10 @@ with tempfile.TemporaryDirectory() as tmp:
         os.pread = pread
     measured = json.loads(report.split(' ', 1)[1])['timing']
     assert measured['copiedBytes'] == sum(reads)
+    bands = measured['copyProfile']['bands']
+    assert all(key.startswith('celld.replaced.') for key in bands)
+    assert sum(row['bytes'] for row in bands.values()) == sum(reads)
+    assert sum(row['files'] for row in bands.values()) == len(keys)
     assert measured['fallbackFiles'] == len(keys)
     entries = json.loads((staging/'entries.json').read_text())
     for key in keys:

@@ -52,6 +52,7 @@ with tempfile.TemporaryDirectory() as tmp:
     staging = pathlib.Path(run('stage'))
     run('precopy', str(staging))
     assert json.loads((staging/'precopy.json').read_text())['celld/race'][3], 'Copy duration hid the recent stat race'
+    ready = (staging/'precopy-ready.json').stat().st_mtime_ns
     changed = {'celld/replace', 'celld/new', 'celld/race'}
     replacement = data/'celld/replacement'
     replacement.write_bytes(b'after!')
@@ -61,6 +62,8 @@ with tempfile.TemporaryDirectory() as tmp:
     (data/'celld/deleted').rmdir()
     (data/'celld/empty').rmdir()
     put('celld/new', b'new')
+    os.utime(data/'celld/new', ns=(ready + 10**9, ready + 10**9))
+    os.utime(data/'celld/replace', ns=(ready, ready))
     for index, payload in enumerate(payloads):
         key = 'seaweedfs/f' + str(index)
         if index % 3 == 0:
@@ -69,7 +72,10 @@ with tempfile.TemporaryDirectory() as tmp:
         elif index % 3 == 1:
             (data/key).unlink()
     events.clear()
-    report = run('snapshot', str(staging))
+    counter = 'def count_copy(tree, kind, size, modified):'
+    if fault == 'archive':
+        script = script.replace(counter, counter + '\n    raise ValueError("private-fixture")')
+    report = run('snapshot', str(staging), source=script)
     assert report.count('\n') == 0 and report.startswith('BACKUP_SNAPSHOT_CAPTURED '), report
     capture = json.loads(report.split(' ', 1)[1])
     measured = capture.pop('timing')
@@ -81,7 +87,22 @@ with tempfile.TemporaryDirectory() as tmp:
     assert not measured['coldCopy']
     for key in ['loadNs', 'indexNs', 'celldWalkCompareNs', 'seaweedfsWalkCompareNs', 'copyNs', 'tailCheckNs', 'countNs', 'inventoryNs', 'fsyncNs']:
         assert measured[key] >= 0, measured
+    profile = measured.pop('copyProfile')
     assert all(isinstance(value, (int, bool)) for value in measured.values())
+    assert 'private-fixture' not in report and not any(key in report for key in changed)
+    if fault == 'archive':
+        assert profile == {'status': 'unavailable'}
+    else:
+        rows = profile['bands']
+        assert profile['status'] == 'ok'
+        assert sum(row['bytes'] for row in rows.values()) == measured['copiedBytes']
+        assert sum(row['files'] for row in rows.values()) == len(changed)
+        new = rows['celld.new.lt64KiB']
+        assert new['afterFiles'] == new['files'] == 1 and new['afterBytes'] == new['bytes']
+        assert rows['celld.replaced.lt64KiB']['files'] == 2
+        assert rows['celld.replaced.lt64KiB']['afterFiles'] == 0
+        if payloads:
+            assert rows['seaweedfs.replaced.lt64KiB']['files'] == len(payloads[::3])
     assert {key for event, key in events if event == 'copy'} == changed, events
     assert not any(event in {'digest', 'verify'} for event, key in events), events
     pending = json.loads((staging/'entries.json').read_text())
@@ -132,7 +153,7 @@ it.effect.prop(
         fault,
       ]);
 
-      expect(result.code).toBe(0);
+      expect(result.code, result.stdout).toBe(0);
       expect(result.stdout.trim()).toBe("DELTA_PASSED");
     }).pipe(Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 12 } }
