@@ -127,8 +127,10 @@ it.effect.prop(
       });
 
       const read = yield* recipient.list(params);
-      expect(read.throughSeq).toBe(1);
+      expect(first.receipt.seq).toBeGreaterThan(0);
+      expect(read.throughSeq).toBe(first.receipt.seq);
       expect(read.events.length).toBe(1);
+      expect(read.events[0]?.previousSeq).toBe(0);
       expect(
         (yield* Schema.decodeUnknownEffect(Schema.toType(Defs.MessageEvent))(
           read.events[0]
@@ -168,7 +170,8 @@ it.effect.prop(
 
       expect(delivered.receipt.recordedAt).toBe(transitionTime);
       const page1 = yield* recipient.list(params);
-      expect(page1.throughSeq).toBe(3);
+      expect(page1.throughSeq).toBe(delivered.receipt.seq);
+      expect(page1.events[0]?.seq).toBe(first.receipt.seq);
       expect(page1.cursor).toBeDefined();
       yield* leases.release({
         did: input.did,
@@ -203,8 +206,10 @@ it.effect.prop(
       });
 
       const page2 = yield* recipient.list(nextParams);
-      expect(page2.throughSeq).toBe(3);
-      expect(page2.events[0]?.seq).toBe(2);
+      expect(page2.throughSeq).toBe(page1.throughSeq);
+      expect(page2.events[0]?.previousSeq).toBe(first.receipt.seq);
+      expect(page2.events[0]?.seq).toBeGreaterThan(first.receipt.seq);
+      expect(page2.events[0]?.seq).toBeLessThan(delivered.receipt.seq);
       expect(
         (yield* Schema.decodeUnknownEffect(Schema.toType(Defs.ReceiptEvent))(
           page2.events[0]
@@ -216,15 +221,18 @@ it.effect.prop(
         cursor: page2.cursor ?? "",
       });
 
-      expect(page3.throughSeq).toBe(3);
-      expect(page3.events[0]?.seq).toBe(3);
+      expect(page3.throughSeq).toBe(page1.throughSeq);
+      expect(page3.events[0]?.previousSeq).toBe(page2.events[0]?.seq);
+      expect(page3.events[0]?.seq).toBe(delivered.receipt.seq);
+      expect(acknowledged.receipt.seq).toBeGreaterThan(page3.throughSeq);
       expect(page3.cursor).toBeUndefined();
       expect((yield* sender.list(params).pipe(Effect.exit))._tag).toBe(
         "Failure"
       );
       expect(
-        (yield* recipient.list({ ...params, afterSeq: 10 }).pipe(Effect.exit))
-          ._tag
+        (yield* recipient
+          .list({ ...params, afterSeq: Number.MAX_SAFE_INTEGER })
+          .pipe(Effect.exit))._tag
       ).toBe("Failure");
       yield* TestClock.adjust(1001);
       expect((yield* recipient.ack(valid).pipe(Effect.exit))._tag).toBe(

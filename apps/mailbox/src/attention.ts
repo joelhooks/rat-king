@@ -21,13 +21,14 @@ import type { Transaction } from "./store.ts";
 
 const recordChange = (
   tx: Transaction,
-  operation: Receipt.MainValue["operation"]
+  operation: Receipt.MainValue["operation"],
+  now: number
 ) => {
   tx.append(
     Schema.decodeUnknownSync(Receipt.Main)({
       $type: "sh.mschf.ratking.attention.receipt",
       operation,
-      seq: tx.watermark() + 1,
+      ...tx.nextPosition(now),
     })
   );
 };
@@ -97,10 +98,12 @@ export const attentionHandlers = Effect.gen(function* attentionHandlers() {
       function* putPreferences(input) {
         yield* signed(input, PutPreferences.Method.nsid, input.prefs);
 
+        const now = yield* Clock.currentTimeMillis;
+
         return yield* store.transaction((tx) => {
           recipient(tx.recipient(), input.did);
           tx.setAttentionPreferences(input.prefs);
-          recordChange(tx, "putPreferences");
+          recordChange(tx, "putPreferences", now);
 
           return { prefs: input.prefs };
         });
@@ -136,10 +139,12 @@ export const attentionHandlers = Effect.gen(function* attentionHandlers() {
         }
       }
 
+      const now = yield* Clock.currentTimeMillis;
+
       return yield* store.transaction((tx) => {
         recipient(tx.recipient(), input.did);
         tx.setAttentionStatus(input.status);
-        recordChange(tx, "putStatus");
+        recordChange(tx, "putStatus", now);
 
         return { status: input.status };
       });

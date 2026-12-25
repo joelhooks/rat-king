@@ -201,11 +201,7 @@ export const acceptDelegated = Effect.fn("Delegation.accept")(
       }
 
       refuseRetired(tx);
-      const seq = tx.watermark() + 1;
-
-      if (!Number.isSafeInteger(seq)) {
-        throw failure("MailboxUnavailable", 503);
-      }
+      const { previousSeq, seq } = tx.nextPosition(now);
 
       const receipt = Schema.decodeUnknownSync(Defs.Receipt)({
         delegatedFor: copy.delegatedFor,
@@ -225,6 +221,7 @@ export const acceptDelegated = Effect.fn("Delegation.accept")(
       tx.append({
         $type: "sh.mschf.ratking.defs#messageEvent",
         envelope: copy.envelope,
+        previousSeq,
         receipt,
         seq,
       });

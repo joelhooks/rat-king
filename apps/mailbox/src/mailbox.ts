@@ -22,16 +22,6 @@ import { SenderFence } from "./sender-fence.ts";
 import { MailboxStore } from "./store.ts";
 import type { Message, ReadTransaction, Transaction } from "./store.ts";
 
-const nextSeq = (tx: Transaction) => {
-  const next = tx.watermark() + 1;
-
-  if (!Number.isSafeInteger(next) || next <= 0) {
-    throw failure("MailboxUnavailable", 503, "Sequence exhausted");
-  }
-
-  return next;
-};
-
 export const transitionMessage = (
   tx: Transaction,
   message: Message,
@@ -59,7 +49,7 @@ export const transitionMessage = (
     throw failure("InvalidTransition");
   }
 
-  const seq = nextSeq(tx);
+  const { previousSeq, seq } = tx.nextPosition(now);
 
   const receipt = Schema.decodeUnknownSync(Defs.Receipt)({
     ...message.current,
@@ -72,7 +62,12 @@ export const transitionMessage = (
     Object.assign(receipt, { detail });
   }
 
-  tx.append({ $type: "sh.mschf.ratking.defs#receiptEvent", receipt, seq });
+  tx.append({
+    $type: "sh.mschf.ratking.defs#receiptEvent",
+    previousSeq,
+    receipt,
+    seq,
+  });
   tx.put({ ...message, current: receipt });
 
   return receipt;
@@ -511,7 +506,7 @@ export const mailboxHandlers = (policy: MailboxPolicy, onReplay?: () => void) =>
               throw failure("InvalidRequest", 400, "Envelope expired");
             }
 
-            const seq = nextSeq(tx);
+            const { previousSeq, seq } = tx.nextPosition(now);
 
             const receipt = Schema.decodeUnknownSync(Defs.Receipt)({
               message: {
@@ -564,6 +559,7 @@ export const mailboxHandlers = (policy: MailboxPolicy, onReplay?: () => void) =>
             tx.append({
               $type: "sh.mschf.ratking.defs#messageEvent",
               envelope,
+              previousSeq,
               receipt,
               seq,
             });

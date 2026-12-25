@@ -148,9 +148,15 @@ const modelStep = (model: Model, real: Real, command: CommandValue) =>
     );
 
     expect(events).toHaveLength(model.seq);
-    expect(events.map((event) => event.seq)).toEqual(
-      Array.from({ length: model.seq }, (_, index) => index + 1)
-    );
+    let previous = 0;
+
+    for (const event of events) {
+      expect(event.previousSeq).toBe(previous);
+      const seq = yield* Schema.decodeUnknownEffect(Schema.Int)(event.seq);
+      expect(seq).toBeGreaterThan(previous);
+      previous = seq;
+    }
+
     expect(JSON.stringify(events)).not.toContain("allow");
   });
 

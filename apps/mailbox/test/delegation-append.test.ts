@@ -298,6 +298,7 @@ it.effect.prop(
 
         expect(copies).toHaveLength(1);
         const [copy] = copies;
+        expect(copy?.previousSeq).toBe(0);
         expect(copy).toHaveProperty("receipt.delegatedFor", "alpha/desk");
         expect(copy).toHaveProperty(
           "receipt.originalId",

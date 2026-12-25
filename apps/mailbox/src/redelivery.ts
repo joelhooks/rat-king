@@ -1,4 +1,3 @@
-import { failure } from "./failure.ts";
 import type { Transaction } from "./store.ts";
 
 export const redeliver = (tx: Transaction, now: number) => {
@@ -9,15 +8,12 @@ export const redeliver = (tx: Transaction, now: number) => {
       continue;
     }
 
-    const seq = tx.watermark() + 1;
-
-    if (!Number.isSafeInteger(seq)) {
-      throw failure("MailboxUnavailable", 503, "Sequence exhausted");
-    }
+    const { previousSeq, seq } = tx.nextPosition(now);
 
     tx.append({
       $type: "sh.mschf.ratking.defs#messageEvent",
       envelope: message.envelope,
+      previousSeq,
       receipt: message.current,
       seq,
     });

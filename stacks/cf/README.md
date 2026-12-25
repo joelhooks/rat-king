@@ -4,6 +4,8 @@ Code-ready only. This is a second deployment target for the shared hosted mailbo
 
 The stack is `cf`, stage `preview`. Its deterministic Worker name is `rat-king-mailbox-preview`. It uses stock Alchemy `Cloudflare.Worker` and `Cloudflare.DurableObject`. No deployment or continuous delivery is enabled by this code.
 
+Before importing any clock-numbered mailbox into a [standby or rehearsal](REPLICA.md), deploy a reader that verifies `previousSeq` there first. Release 73 cannot read those snapshots. The replica importer accepts only synthetic mailbox names, and preview has separate storage.
+
 ## Inputs
 
 Run from the repository with private inputs outside it:

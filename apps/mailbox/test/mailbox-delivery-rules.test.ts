@@ -220,7 +220,7 @@ it.effect(
             : {
                 ...current,
                 recordedAt: iso(at + current.seq),
-                seq: current.seq + 1,
+                seq: at + current.seq,
                 state: expected,
               };
 
@@ -305,7 +305,7 @@ it.effect.prop(
       const result = yield* deliver(message, now);
       expect(result).toMatchObject({
         recordedAt: iso(now),
-        seq: n + 1,
+        seq: now,
         state: "expired",
       });
     })
@@ -323,7 +323,7 @@ it.effect.prop(
 
       expect(result).toMatchObject({
         recordedAt: iso(now),
-        seq: n + 1,
+        seq: now,
         state: "delivered",
       });
     })
@@ -336,7 +336,7 @@ it.effect.prop(
     Effect.gen(function* noExpiry() {
       const box = fixture("accepted", now - days * 86_400_000, n);
       const result = yield* deliver(box, now);
-      expect(result).toMatchObject({ seq: n + 2, state: "delivered" });
+      expect(result).toMatchObject({ seq: now + 1, state: "delivered" });
     })
 );
 
@@ -446,7 +446,7 @@ it.effect.prop(
 
       expect(result.stored?.current).toEqual(message.current);
       expect(result.events).toMatchObject([
-        { receipt: message.current, seq: n + 1 },
+        { previousSeq: n, receipt: message.current, seq: now + 1 },
       ]);
     }).pipe(Effect.scoped)
 );
@@ -561,25 +561,40 @@ it.effect.prop(
       const { events, throughSeq } = yield* deliveryLog(at, repeats);
       const cut = 1 + (split % (events.length - 1));
       const cache = {};
-      const changed = yield* deliveryLog(at + 999, repeats);
 
-      const read = (tail: readonly unknown[], through: number) =>
+      const changed = events.slice(0, cut).map((row) => ({
+        ...row,
+        previousSeq: 0,
+      }));
+
+      const position = (index: number) =>
+        Schema.decodeUnknownSync(Schema.Int)(events.at(index)?.seq);
+
+      const frontier = position(cut - 1);
+
+      const read = (tail: typeof events, through: number) =>
         pendingSnapshot(
           recipient,
           (_cursor, after) =>
-            Effect.succeed({ events: tail.slice(after), throughSeq: through }),
+            Effect.succeed({
+              events: tail.filter(
+                (row) => Schema.decodeUnknownSync(Schema.Int)(row.seq) > after
+              ),
+              throughSeq: through,
+            }),
           cache
         );
 
-      const expected = yield* read(events.slice(0, cut), cut);
+      const expected = yield* read(events.slice(0, cut), frontier);
       expect(
         yield* read(events.slice(0, -1), throughSeq).pipe(Effect.isFailure)
       ).toBe(true);
+      expect(yield* read(changed, frontier).pipe(Effect.isFailure)).toBe(true);
       expect(
-        yield* read(changed.events.slice(0, cut), cut).pipe(Effect.isFailure)
-      ).toBe(true);
-      expect(
-        yield* read(events.slice(0, cut - 1), cut - 1).pipe(Effect.isFailure)
+        yield* read(
+          events.slice(0, cut - 1),
+          cut === 1 ? 0 : position(cut - 2)
+        ).pipe(Effect.isFailure)
       ).toBe(true);
       const starts: number[] = [];
 
@@ -588,12 +603,12 @@ it.effect.prop(
         (_cursor, after) => {
           starts.push(after);
 
-          return Effect.succeed({ events: events.slice(after), throughSeq });
+          return Effect.succeed({ events: events.slice(cut - 1), throughSeq });
         },
         cache
       );
 
-      expect(starts).toEqual([cut - 1]);
+      expect(starts).toEqual([frontier - 1]);
       expect(actual).toEqual(expected);
     }).pipe(Effect.scoped),
   { arbitrary: { runs: 12 } }

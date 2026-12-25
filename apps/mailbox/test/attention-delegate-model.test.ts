@@ -165,7 +165,7 @@ it.effect.prop(
             }
 
             const observed = yield* store.transaction((tx) => ({
-              seq: tx.watermark(),
+              seq: tx.events(0, tx.watermark(), 100).length,
               status: tx.attentionStatus() ?? defaultStatus(),
             }));
 

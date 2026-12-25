@@ -97,6 +97,7 @@ export interface ReadTransaction {
 }
 
 export interface Transaction extends ReadTransaction {
+  readonly nextPosition: (now: number) => { previousSeq: number; seq: number };
   readonly setAttentionPreferences: (prefs: Prefs.MainValue) => void;
   readonly setAttentionStatus: (status: Status.MainValue) => void;
   readonly put: (message: Message) => void;

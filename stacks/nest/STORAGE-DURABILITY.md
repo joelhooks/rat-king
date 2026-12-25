@@ -2,6 +2,12 @@
 
 Leave both settings absent for rollout. Enabling the mirror requires a separate memory allocation: the two service high marks already fill the 28G slice. The fsync and mirror features are optional fleet runtime settings. Omission creates no unit. Neither replaces the nightly [consistent backup](BACKUP-DESIGN.md).
 
+## Restoring mailbox event positions
+
+After the first clock-numbered write, **do not roll back to release 73**. Its hosted reader rejects gaps in event numbers. Use a build that verifies `previousSeq` on mailbox events, including when reading a backup, a replica or a restored copy. That reader also accepts older consecutive events. Rolling back the writer to a compatible consecutive build preserves the stored numbers but removes the extra protection against another loss.
+
+A reader keeps its position outside the mailbox. After a restore, new mail clears that position only once the clock has passed the highest lost number. In a test, 1,001 events in one millisecond put the last position 1,000 ahead. A new letter after 1,000 ms was skipped; after 1,001 ms it was visible. A backward clock jump can extend the risk. If the clock jumps a day ahead during a write and is then corrected, that mailbox can remain ahead for a day. Further writes can trigger warnings even though the clock is now correct. Save reader positions before restarting readers and compare them with waiting mail after an unclean stop. A gap alone does not prove loss. `MAILBOX_CLOCK_BEHIND` reports a clock more than a minute behind the stored number during a write; silence does not prove recovery.
+
 ## Acknowledge after the volume flush
 
 SeaweedFS 4.48 has no `server -volume.fsync` switch. `RAT_KING_BUCKET_FSYNC: true` installs `rat-king-bucket-fsync.service`. After storage starts, it reads the filer rules, sets `fs.configure -locationPrefix=/buckets/<bucket>/ -fsync=true -apply` if needed, then reads the rule back. It uses the stack's bucket and loopback addresses. Serialize this with other filer configuration changes: the shell saves the whole rule set. Preserve a copy first. Check for broader inherited rules. The unit waits for the filer, retries failures, and is enabled under the store as well as the default target. PartOf stops it with the store; a store start after restore pulls it back in. A conflicting child rule, inherited sync during rollback or an exact rule with existing collection, replication or TTL that needs editing requires manual reconciliation. The local lock serializes this writer only.

@@ -137,7 +137,9 @@ const checkModel = async (model: Model, real: Real) => {
 
   if (line === undefined) {
     expect(Result.isSuccess(sent)).toBe(true);
-    expect(await real.watermark()).toBe(before + 1);
+    const after = await real.watermark();
+    expect(after).toBeGreaterThan(before);
+    expect(sent).toEqual(Result.succeed(after));
   } else {
     expect(sent).toEqual(Result.fail(`Retired: ${line}`));
     expect(await real.watermark()).toBe(before);

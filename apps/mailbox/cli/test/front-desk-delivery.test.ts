@@ -166,7 +166,7 @@ const fixtureMailbox = Effect.fn("Test.frontDeskMailbox")(
 
     const admitted = (db: typeof primary) =>
       MailboxStore.use((store) =>
-        store.transaction((tx) => tx.watermark())
+        store.transaction((tx) => tx.events(0, tx.watermark(), 2).length)
       ).pipe(Effect.provide(db.layer));
 
     return {

@@ -8,6 +8,7 @@ import { Effect, Layer, Schema } from "effect";
 
 import { base64url, unbase64url } from "./auth.ts";
 import { cellNameTables, writeNameState } from "./cell-name-state.ts";
+import { eventPositions } from "./event-position.ts";
 import { failure } from "./failure.ts";
 import type { NameStateValue } from "./name-state.ts";
 import { Lease, MailboxStore, Retirement, storageOperation } from "./store.ts";
@@ -338,6 +339,7 @@ export const sqliteStore = (
         )
       );
     },
+    nextPosition: eventPositions(reader.watermark),
     put: (message: Message) => {
       sql.exec(
         "INSERT INTO messages (sender,tid,value) VALUES (?,?,?) ON CONFLICT(sender,tid) DO UPDATE SET value=excluded.value",
