@@ -1200,6 +1200,7 @@ it.live.prop(
           )
         ).toEqual({
           $type: "sh.mschf.ratking.relay#handled",
+          did: person.did,
           id: "3m7x2ka4xv22a",
         });
         expect(records).toEqual([]);

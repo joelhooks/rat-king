@@ -15,6 +15,7 @@ import {
   document,
   identity,
 } from "../../../packages/mailbox-client/test/identity.ts";
+import { withId } from "../../../packages/pi-ratking/test/same-tid.ts";
 
 export const ENDPOINT = "https://mailbox.example.invalid";
 
@@ -72,24 +73,28 @@ export const mail = Effect.fn("Fixture.mail")(
     who: People,
     seq: number,
     state: string,
-    payload: Omit<PayloadValue, "from"> & { readonly from?: string }
+    payload: Omit<PayloadValue, "from"> & { readonly from?: string },
+    {
+      id,
+      sender = "peer",
+    }: { readonly id?: string; readonly sender?: "other" | "peer" } = {}
   ) {
     const client = yield* prepare({
       endpoint: ENDPOINT,
-      own: yield* ownIdentity(who.peer),
+      own: yield* ownIdentity(who[sender]),
       peers: [who.testerDocument],
       serviceDid: SERVICE,
     });
 
     const text = yield* Schema.encodeEffect(PayloadJson)({
-      from: "peer",
+      from: sender,
       to: "tester",
       ...payload,
     });
 
-    const envelope = yield* client.seal(who.tester.did, text, {
-      encrypt: false,
-    });
+    const seal = client.seal(who.tester.did, text, { encrypt: false });
+
+    const envelope = yield* id === undefined ? seal : withId(id, seal);
 
     const event = yield* Schema.decodeUnknownEffect(
       Schema.toType(Defs.MessageEvent)
@@ -126,7 +131,10 @@ const Fenced = Schema.Struct({
 });
 
 const Referenced = Schema.Struct({
-  message: Schema.Struct({ messageId: Schema.String }),
+  message: Schema.Struct({
+    messageId: Schema.String,
+    senderDid: Schema.String,
+  }),
 });
 
 const Sent = Schema.Struct({
@@ -176,6 +184,8 @@ export interface FakeIssuer {
 }
 
 const ROLE_PAGE = 2;
+
+const LIST_PAGE = 100;
 
 const unavailable = { body: { error: "MailboxUnavailable" }, status: 503 };
 
@@ -259,15 +269,20 @@ export const fakeMailbox = (
   const sends: Defs.EncryptedEnvelopeValue[] = [];
   let lease = held;
 
-  const listing = (after: number) =>
-    Schema.decodeUnknownEffect(Schema.toType(List.Output))({
-      events: mails.flatMap((entry) =>
-        entry.event.seq > after
-          ? [{ ...entry.event, receipt: receiptOf(entry) }]
-          : []
-      ),
+  const listing = (params: URLSearchParams) => {
+    const after = Number(params.get("afterSeq") ?? 0);
+    const skip = Number(params.get("cursor") ?? 0);
+    const waiting = mails.filter((entry) => entry.event.seq > after);
+    const next = skip + LIST_PAGE;
+
+    return Schema.decodeUnknownEffect(Schema.toType(List.Output))({
+      ...(next < waiting.length ? { cursor: String(next) } : undefined),
+      events: waiting
+        .slice(skip, next)
+        .map((entry) => ({ ...entry.event, receipt: receiptOf(entry) })),
       throughSeq: Math.max(0, ...mails.map((entry) => entry.event.seq)),
     }).pipe(Effect.flatMap(Schema.encodeEffect(List.Output)));
+  };
 
   const acquisition = (text: string, now: number) =>
     Effect.gen(function* acquire() {
@@ -330,7 +345,9 @@ export const fakeMailbox = (
 
       const entry = mails.find(
         (candidate) =>
-          candidate.event.receipt.message.messageId === input.message.messageId
+          candidate.event.receipt.message.messageId ===
+            input.message.messageId &&
+          candidate.event.receipt.message.senderDid === input.message.senderDid
       );
 
       if (entry === undefined) {
@@ -407,7 +424,7 @@ export const fakeMailbox = (
 
       if (nsid.endsWith(".list")) {
         return {
-          body: yield* listing(Number(url.searchParams.get("afterSeq") ?? 0)),
+          body: yield* listing(url.searchParams),
           status: 200,
         };
       }
@@ -433,7 +450,7 @@ export const fakeMailbox = (
           events: [],
           latestSeq: Math.max(0, ...mails.map(({ event }) => event.seq)),
           ...(id === null ? undefined : { matchedId: id }),
-          messages: id === null ? rows : rows.slice(0, 2),
+          messages: id === null ? rows : rows.slice(0, 100),
         }).pipe(Effect.flatMap(Schema.encodeEffect(Page.Output)));
 
         return { body, status: 200 };

@@ -149,6 +149,7 @@ import {
   MAIL_HOLD_MS,
   MAIL_MESSAGE,
   NEXT_TURN_DELIVERY,
+  shownAs,
   shownIds,
   shownCursor,
   shownPending,
@@ -1816,7 +1817,7 @@ export const ratkingExtension = (options: ExtensionOptions) =>
             {
               content: notice,
               customType: "ratking_record_notice",
-              details: { from: inbound.from, id: inbound.id },
+              details: { did: inbound.did, from: inbound.from, id: inbound.id },
               display: true,
             },
             { deliverAs: "followUp", triggerTurn: false }
@@ -2756,6 +2757,7 @@ export const ratkingExtension = (options: ExtensionOptions) =>
                 void reportTurn((reporter) => reporter.idle());
               }
             },
+            shownBy: (id) => Effect.sync(() => shownAs(inSession(), id)),
           };
 
           if (current()) {

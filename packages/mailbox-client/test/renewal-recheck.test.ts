@@ -1,7 +1,6 @@
 import { it } from "@effect/vitest";
 import * as Lease from "@rat-king/lexicon/runtime.lease";
 import {
-  Arbitrary,
   Clock,
   DateTime,
   Effect,
@@ -121,18 +120,50 @@ it.effect.prop(
 
 const Step = Schema.Literals([
   "failed check",
+  "long failure",
   "notice",
   "quiet check",
   "refused check",
 ]);
 
+const renewalsIn = (seen: readonly string[]) => {
+  let failing = true;
+  let refused = 0;
+  const due: string[] = [];
+  const counted: string[] = [];
+
+  for (const entry of seen) {
+    if (entry === "renewal counts" || entry === "renewal doesn't count") {
+      counted.push(entry);
+      due.push(
+        failing || refused >= 3 ? "renewal doesn't count" : "renewal counts"
+      );
+    } else if (entry === "retrying") {
+      failing = true;
+    } else if (entry === "progress") {
+      failing = false;
+      refused = 0;
+    } else if (entry === "refused check") {
+      refused += 1;
+    } else if (entry === "quiet check") {
+      refused = 0;
+    }
+  }
+
+  return { counted, due };
+};
+
 it.effect.prop(
-  "a check nobody prompted never counts as the reader making progress; a notice, a new connection and the first answer after a failure do; from the third refused check in a row until the next answer, renewals don't count either",
-  [Arbitrary.schema(Schema.Array(Step).check(Schema.isMaxLength(8)))],
-  ([random]) =>
+  "a check nobody prompted never counts as the reader making progress; a notice, a new connection and the first answer after a failure do; from a failure, or the third refused check in a row, until the next answer, renewals don't count either",
+  {
+    random: Schema.Array(Step).check(Schema.isMaxLength(8)),
+    seed: Schema.String,
+  },
+  ({ random, seed }) =>
     Effect.gen(function* progress() {
       const steps = [
         ...random,
+        "long failure" as const,
         ...Array.from({ length: 3 }, () => "refused check" as const),
         "quiet check" as const,
         "quiet check" as const,
@@ -141,7 +172,7 @@ it.effect.prop(
       const current = lease(yield* Clock.currentTimeMillis);
       const left = [...steps];
       const seen: string[] = [];
-      let counting = true;
+      let returning = Effect.void;
 
       const answer = Effect.succeed({
         events: [],
@@ -193,6 +224,10 @@ it.effect.prop(
                   );
                 }
 
+                if (step === "long failure") {
+                  returning = Effect.sleep("200 seconds");
+                }
+
                 return Effect.andThen(
                   Effect.andThen(ask, reached),
                   step === "quiet check" ? answer : Effect.fail(refusal)
@@ -200,7 +235,14 @@ it.effect.prop(
               });
 
               return Stream.concat(
-                Stream.fromEffect(answer),
+                Stream.fromEffect(
+                  Effect.suspend(() => {
+                    const wait = returning;
+                    returning = Effect.void;
+
+                    return Effect.andThen(wait, answer);
+                  })
+                ),
                 Stream.fromEffectRepeat(next)
               );
             },
@@ -216,11 +258,11 @@ it.effect.prop(
               seen.push("progress");
             }
 
-            if (source === "renew" && counting && !progressed) {
-              seen.push("renewals stop counting");
+            if (source === "renew") {
+              seen.push(
+                progressed ? "renewal counts" : "renewal doesn't count"
+              );
             }
-
-            counting = progressed;
           }),
         onRetry: () =>
           Effect.sync(() => {
@@ -231,25 +273,27 @@ it.effect.prop(
 
       let refused = 0;
 
-      const expected = steps.flatMap((step, index) => {
+      const expected = steps.flatMap((step) => {
         const failing = refused >= 3;
         refused = step === "refused check" ? refused + 1 : 0;
 
-        if (step === "refused check") {
-          return refused === 3 && steps[index + 1] !== "notice"
-            ? [step, "renewals stop counting"]
-            : [step];
-        }
-
-        if (step === "failed check") {
+        if (step === "failed check" || step === "long failure") {
           return [step, "retrying", "progress"];
         }
 
-        return step === "notice" || failing ? [step, "progress"] : [step];
+        return step === "notice" || (step === "quiet check" && failing)
+          ? [step, "progress"]
+          : [step];
       });
 
-      expect(seen).toEqual(["progress", ...expected]);
-    }).pipe(Effect.scoped),
+      expect(seen.filter((entry) => !entry.startsWith("renewal"))).toEqual([
+        "progress",
+        ...expected,
+      ]);
+
+      const { counted, due } = renewalsIn(seen);
+      expect(counted).toEqual(due);
+    }).pipe(Random.withSeed(seed), Effect.scoped),
   { arbitrary: { runs: 60 } }
 );
 

@@ -16,6 +16,7 @@
     "./session-markers": "./src/session-markers.ts",
     "./standing": "./src/standing.ts",
     "./sent": "./src/sent.ts",
+    "./shared-id": "./src/shared-id.ts",
     "./t3-dead-letter": "./src/t3-dead-letter.ts",
     "./local-asks": "./src/local-asks.ts",
     "./t3-serving": "./src/t3-serving.ts",

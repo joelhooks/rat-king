@@ -72,7 +72,7 @@ it.effect.prop(
 
       const result = yield* transferCustody(
         send,
-        relay.forwarded(original.id).pipe(
+        relay.forwarded(original).pipe(
           Effect.tap(() =>
             Effect.sync(() => {
               steps.push("recorded");
@@ -88,7 +88,7 @@ it.effect.prop(
       );
 
       if (!accepted) {
-        yield* relay.failed(original.id);
+        yield* relay.failed(original);
         expect(injected).toEqual([original.id]);
         expect(steps).toEqual(["send"]);
       }
@@ -97,12 +97,66 @@ it.effect.prop(
       const replay = yield* restarted.receive(original, false, true, 0, true);
 
       expect(Option.isNone(replay)).toBe(true);
-      expect(yield* restarted.transferred(original.id)).toBe(accepted);
+      expect(yield* restarted.transferred(original)).toBe(accepted);
       expect(injected).toEqual(accepted ? [] : [original.id, original.id]);
 
       if (!accepted) {
         yield* ack;
         expect(steps).toEqual(["send", "ack"]);
       }
+    })
+);
+
+it.effect.prop(
+  "a front desk keeps two senders' mail apart when they use the same id: a confirmation closes the named sender's message, and closes neither when it names no sender",
+  { named: Schema.Literals(["first", "nobody", "second"]) },
+  ({ named }) =>
+    Effect.gen(function* proof() {
+      let saved: readonly RelayEntryValue[] = [];
+      const senders = ["first", "second"];
+
+      const originals = senders.map((from) => ({
+        body: from,
+        cc: false,
+        did: `did:web:${from}.invalid`,
+        from,
+        id: "shared-id",
+        kind: "message" as const,
+        label: Option.none<string>(),
+        replyTo: Option.none<string>(),
+        summary: Option.none<string>(),
+        verified: true,
+      }));
+
+      const relay = yield* openRelay(
+        { fallbackMinutes: 10, mode: "front", name: "desk", to: "desk/staff" },
+        {
+          inject: () => Effect.void,
+          load: Effect.sync(() => saved),
+          now: Effect.succeed(0),
+          save: (entries) =>
+            Effect.sync(() => {
+              saved = entries;
+            }),
+        }
+      );
+
+      for (const original of originals) {
+        expect(
+          Option.isSome(yield* relay.receive(original, false, true, 0))
+        ).toBe(true);
+      }
+
+      yield* relay.handled({
+        id: "shared-id",
+        ...(named === "nobody"
+          ? undefined
+          : { did: `did:web:${named}.invalid` }),
+      });
+
+      expect(saved).toHaveLength(2);
+      expect(yield* Effect.all(originals.map(relay.closed))).toEqual(
+        senders.map((sender) => sender === named)
+      );
     })
 );

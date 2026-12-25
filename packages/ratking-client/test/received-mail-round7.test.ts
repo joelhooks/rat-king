@@ -105,7 +105,7 @@ it.effect.prop(
         const untouched = mail("other", body);
         yield* journal.save(settled);
         yield* journal.save(untouched);
-        yield* journal.markOutcome(settled.received.id, outcome);
+        yield* journal.markOutcome(settled.received, outcome);
         expect(yield* journal.find(settled.received.id)).toEqual(
           Option.some({
             ...settled,

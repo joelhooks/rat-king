@@ -19,6 +19,8 @@ import {
 } from "@rat-king/ratking-client/secrets";
 import { sentBy } from "@rat-king/ratking-client/sent";
 import type { SentRecordValue } from "@rat-king/ratking-client/sent";
+import { realId } from "@rat-king/ratking-client/shared-id";
+import type { ShownAs } from "@rat-king/ratking-client/shared-id";
 import {
   activeSeats,
   isThreadName,
@@ -738,6 +740,10 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
         drained = false;
       }),
       session: `t3-relay:${thread}`,
+      shownBy: (id) =>
+        receipts
+          .keptFrom(name, id)
+          .pipe(Effect.orElseSucceed((): ShownAs => ({}))),
     }
   );
 
@@ -783,7 +789,8 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     const answered = [...plan.urgent, ...plan.wake, ...plan.ride].filter(
       ({ mail: { received } }) =>
         sent.some(
-          ({ replyTo, to }) => replyTo === received.id && to === received.from
+          ({ replyTo, to }) =>
+            replyTo === realId(received) && to === received.from
         )
     );
 

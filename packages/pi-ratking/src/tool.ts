@@ -59,6 +59,7 @@ import {
   findSecret,
   secretRefusalPrompt,
 } from "@rat-king/ratking-client/secret-guard";
+import { oneEach, sharedReason } from "@rat-king/ratking-client/shared-id";
 import { withSummaryLead } from "@rat-king/ratking-client/summary";
 import { ThreadControl } from "@rat-king/ratking-client/thread-routing";
 import {
@@ -751,7 +752,22 @@ const readMail = Effect.fn("RatKing.readMail")(function* readMail(
     Effect.match({
       onFailure: (error) => loud(error.reason),
       onSuccess: ({ messages }) => {
-        const found = messages.find(({ received }) => received.id === id);
+        const [found, ...others] = oneEach(
+          messages,
+          id,
+          ({ received }) => received
+        );
+
+        if (others.length > 0) {
+          return loud(
+            sharedReason(
+              id,
+              [found, ...others].flatMap((item) =>
+                item === undefined ? [] : [item.received]
+              )
+            )
+          );
+        }
 
         if (found === undefined) {
           return Result.isFailure(local)

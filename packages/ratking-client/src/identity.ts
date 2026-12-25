@@ -35,6 +35,7 @@ import type { OwnName } from "./name.ts";
 import type { FlushReport } from "./outbox.ts";
 import type { ReaderState } from "./ratking.ts";
 import { locateIdentitySecret, SecretStore } from "./secrets.ts";
+import type { ShownBy } from "./shared-id.ts";
 
 export class IdentityError extends Schema.TaggedError<IdentityError>()(
   "IdentityError",
@@ -65,6 +66,7 @@ export interface SessionFacts {
   readonly restartGate?: string | undefined;
   readonly onState?: (reader: ReaderState) => void;
   readonly onOutbox?: (report: FlushReport) => void;
+  readonly shownBy?: ShownBy;
 }
 
 const Claims = Schema.Record(

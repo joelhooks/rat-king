@@ -56,6 +56,7 @@ export const mailRow = (
     replyAll: replyAll(received, own),
     role: copied(received) ? "copy" : "to",
     sender: received.from,
+    senderDid: received.did,
     seq,
     summary: safeSummary(received),
     verdict: verdict._tag,

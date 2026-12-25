@@ -9,6 +9,7 @@ import {
   RECEIVED_MAIL_TTL_MS,
   receivedMail,
 } from "../../ratking-client/src/received-mail.ts";
+import { localId } from "../../ratking-client/src/shared-id.ts";
 
 it.live.prop(
   "only explicitly signed plaintext is recoverable, and updates privately replace the journal instead of overwriting it",
@@ -156,4 +157,49 @@ it.effect.prop(
       expect(yield* fs.exists(stale)).toBe(false);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 4 } }
+);
+
+it.live.prop(
+  "saved messages that share an id stay apart: neither replaces the other, an acknowledgement marks one, and the shared id alone finds neither",
+  { acked: Schema.Literals(["first", "second"]) },
+  ({ acked }) =>
+    Effect.gen(function* sharedId() {
+      const fs = yield* FileSystem.FileSystem;
+      const state = yield* fs.makeTempDirectoryScoped();
+      const journal = yield* receivedMail(state, "tester");
+      const id = "3m7x2ka4xv22a";
+      const senders = ["first", "second"] as const;
+
+      const mails = senders.map((did) => ({
+        body: did,
+        cc: false,
+        did,
+        from: did,
+        id,
+        kind: "message" as const,
+        label: Option.none<string>(),
+        replyTo: Option.none<string>(),
+        summary: Option.none<string>(),
+        verified: true,
+      }));
+
+      for (const received of mails) {
+        yield* journal.save({ encrypted: false, received });
+      }
+
+      yield* journal.markOutcome({ did: acked, id }, "acked");
+      expect(yield* journal.find(id)).toEqual(Option.none());
+
+      for (const received of mails) {
+        expect(yield* journal.find(localId(id, received.did))).toEqual(
+          Option.some({
+            encrypted: false,
+            received,
+            ...(received.did === acked
+              ? { ackOutcome: "acked", acked: true }
+              : undefined),
+          })
+        );
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );

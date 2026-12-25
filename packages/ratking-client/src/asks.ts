@@ -58,6 +58,7 @@ export interface AskPorts<E> {
 export interface AsksApi<E> {
   readonly reload: Effect.Effect<void, E>;
   readonly ack: (id: string) => Effect.Effect<void, E>;
+  readonly knows: (id: string) => Effect.Effect<boolean>;
   readonly match: (
     inbound: Inbound
   ) => Effect.Effect<Option.Option<PendingAskValue>, E>;
@@ -144,6 +145,8 @@ export const openAsks = <E>(
             }
           })
         ),
+      knows: (id) =>
+        Effect.sync(() => entries.some((entry) => entry.id === id)),
       match: (inbound) =>
         Effect.gen(function* receiveReply() {
           if (Option.isNone(inbound.replyTo)) {

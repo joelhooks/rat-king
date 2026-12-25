@@ -1,6 +1,7 @@
 import { createEventBus } from "@earendil-works/pi-coding-agent";
 import * as Defs from "@rat-king/lexicon/defs";
 import * as List from "@rat-king/lexicon/mailbox.list";
+import * as Page from "@rat-king/lexicon/mailbox.listPage";
 import * as Acquire from "@rat-king/lexicon/runtime.acquireLease";
 import type { SessionFacts } from "@rat-king/ratking-client/identity";
 import { RatKing, ReaderState } from "@rat-king/ratking-client/ratking";
@@ -27,6 +28,8 @@ import { WebSocketPort } from "../../mailbox-client/src/watch.ts";
 import { fakeMailbox } from "./fake-mailbox.ts";
 import type { harness } from "./harness.ts";
 
+const PAGE = 100;
+
 type TestResponse =
   | { readonly error: string }
   | { readonly released: boolean }
@@ -46,6 +49,55 @@ const fenceBlocked = (
 ) =>
   active &&
   (input.generation !== generation || input.leaseId !== "3mxcx45mn7sex");
+
+const pageOf = (
+  events: readonly Defs.MessageEventValue[],
+  params: URLSearchParams
+) => {
+  const [after = 0, throughSeq = events.length] = (
+    params.get("cursor") ??
+    params.get("afterSeq") ??
+    "0"
+  )
+    .split(":")
+    .map(Number);
+
+  const waiting = events.filter(({ seq }) => seq > after && seq <= throughSeq);
+  const page = { events: waiting.slice(0, PAGE), throughSeq };
+
+  if (waiting.length > PAGE) {
+    Object.assign(page, {
+      cursor: `${page.events.at(-1)?.seq}:${throughSeq}`,
+    });
+  }
+
+  return page;
+};
+
+const lookup = (
+  events: readonly Defs.MessageEventValue[],
+  params: URLSearchParams
+) => {
+  const id = params.get("id");
+
+  return Schema.decodeUnknownEffect(Schema.toType(Page.Output))({
+    events: [],
+    latestSeq: events.length,
+    ...(id === null ? undefined : { matchedId: id }),
+    messages: events.flatMap(({ envelope, receipt, seq }) =>
+      id === null || envelope.aad.messageId === id
+        ? [{ admissionSeq: seq, envelope, receipt }]
+        : []
+    ),
+  }).pipe(
+    Effect.flatMap(Schema.encodeEffect(Schema.fromJsonString(Page.Output))),
+    Effect.map(
+      (json) =>
+        new Response(json, { headers: { "content-type": "application/json" } })
+    ),
+    Effect.orDie
+  );
+};
 
 export const successorMailbox = () => {
   const mailbox = fakeMailbox("accept");
@@ -150,23 +202,24 @@ export const successorMailbox = () => {
         return response({ released: true });
       }
 
+      if (nsid.endsWith(".listPage")) {
+        return HttpClientResponse.fromWeb(
+          request,
+          yield* lookup(events, url.searchParams)
+        );
+      }
+
       if (nsid.endsWith(".list")) {
-        const after = Number(url.searchParams.get("afterSeq") ?? 0);
+        const page = pageOf(events, url.searchParams);
 
         const json = yield* Schema.encodeEffect(
           Schema.fromJsonString(List.Output)
         )({
-          events: events.flatMap((event) =>
-            event.seq > after
-              ? [
-                  {
-                    ...event,
-                    $type: "sh.mschf.ratking.defs#messageEvent" as const,
-                  },
-                ]
-              : []
-          ),
-          throughSeq: events.length,
+          ...page,
+          events: page.events.map((event) => ({
+            ...event,
+            $type: "sh.mschf.ratking.defs#messageEvent" as const,
+          })),
         }).pipe(Effect.orDie);
 
         return HttpClientResponse.fromWeb(
@@ -183,7 +236,9 @@ export const successorMailbox = () => {
         )(body).pipe(Effect.orDie);
 
         const event = events.find(
-          (item) => item.receipt.message.messageId === input.message.messageId
+          (item) =>
+            item.receipt.message.messageId === input.message.messageId &&
+            item.receipt.message.senderDid === input.message.senderDid
         );
 
         return response({

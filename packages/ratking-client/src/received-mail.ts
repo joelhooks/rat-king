@@ -5,6 +5,8 @@ import { writePrivateJson } from "./directory.ts";
 import { withLock } from "./lock.ts";
 import { provisionLabel } from "./name.ts";
 import { Kind, LexiconRecord, PassSource, RelaySource } from "./payload.ts";
+import { mailKey, oneEach, realId } from "./shared-id.ts";
+import type { MailRef } from "./shared-id.ts";
 
 const mailFields = {
   did: Schema.String,
@@ -13,6 +15,7 @@ const mailFields = {
   from: Schema.String,
   id: Schema.String,
   replyTo: Schema.OptionFromNullOr(Schema.String),
+  sharedId: Schema.optionalKey(Schema.String),
   verified: Schema.Boolean,
 };
 
@@ -62,6 +65,8 @@ const ReceivedEntry = Schema.Struct({
 });
 
 export type ReceivedMail = typeof ReceivedEntry.Type;
+
+const keyOf = (mail: MailRef) => mailKey(mail.did, realId(mail));
 
 export const RECEIVED_MAIL_BYTES = 256 * 1024;
 
@@ -172,7 +177,7 @@ export const receivedMail = (state: string, name: string) =>
 
     const transact = (
       entry?: ReceivedMail,
-      ack?: { readonly id: string; readonly outcome: typeof AckOutcome.Type }
+      ack?: { readonly key: string; readonly outcome: typeof AckOutcome.Type }
     ) =>
       withLock(
         path.join(state, "locks"),
@@ -211,7 +216,7 @@ export const receivedMail = (state: string, name: string) =>
             ack === undefined
               ? safe
               : safe.map((item) =>
-                  item.entry.received.id === ack.id
+                  keyOf(item.entry.received) === ack.key
                     ? {
                         ...item,
                         entry: {
@@ -233,7 +238,8 @@ export const receivedMail = (state: string, name: string) =>
                 ? [
                     ...safe
                       .filter(
-                        (other) => other.entry.received.id !== entry.received.id
+                        (other) =>
+                          keyOf(other.entry.received) !== keyOf(entry.received)
                       )
                       .slice(1 - RECEIVED_MAIL_LIMIT),
                     { entry: journalEntry(entry), savedAt: now },
@@ -260,14 +266,20 @@ export const receivedMail = (state: string, name: string) =>
     return {
       find: (id: string) =>
         transact().pipe(
-          Effect.map((entries) =>
-            Option.fromNullishOr(
-              entries.find(({ entry }) => entry.received.id === id)?.entry
-            )
-          )
+          Effect.map((entries) => {
+            const [found, ...others] = oneEach(
+              entries,
+              id,
+              ({ entry }) => entry.received
+            );
+
+            return others.length === 0
+              ? Option.fromNullishOr(found?.entry)
+              : Option.none();
+          })
         ),
-      markOutcome: (id: string, outcome: typeof AckOutcome.Type) =>
-        transact(undefined, { id, outcome }).pipe(Effect.asVoid),
+      markOutcome: (mail: MailRef, outcome: typeof AckOutcome.Type) =>
+        transact(undefined, { key: keyOf(mail), outcome }).pipe(Effect.asVoid),
       save: (entry: ReceivedMail) => transact(entry).pipe(Effect.asVoid),
       stage: (entry: ReceivedMail) => transact({ ...entry, acked: false }),
     };

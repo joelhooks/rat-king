@@ -20,9 +20,12 @@ import { testStore, unleasedSender } from "./helpers.ts";
 
 const operator = "did:web:operator.invalid";
 
+const visitor = "did:web:a-visitor.invalid";
+
 const seed = Effect.fn("Test.admissions")(function* seed(
   count: number,
-  duplicate?: string
+  duplicate?: string,
+  duplicateBy: string = operator
 ) {
   const { envelope } = yield* sealed();
   const store = yield* MailboxStore;
@@ -33,7 +36,7 @@ const seed = Effect.fn("Test.admissions")(function* seed(
 
       const message = {
         messageId: duplicate ?? tid(1_800_000_000_000 + seq, 0),
-        senderDid: duplicate === undefined ? senderDid : operator,
+        senderDid: duplicate === undefined ? senderDid : duplicateBy,
       };
 
       const copy = Schema.decodeUnknownSync(
@@ -131,7 +134,7 @@ it.effect(
 );
 
 it.effect.prop(
-  "an exact lookup returns a definite hit or miss only to the recipient and leaves custody and the log untouched",
+  "an exact lookup returns a definite hit or miss only to the recipient, lists every sender who used the ID in the order they arrived, and leaves custody and the log untouched",
   [Schema.Int.check(Schema.isBetween({ maximum: 10, minimum: 1 }))],
   ([seq]) =>
     Effect.gen(function* lookup() {
@@ -188,14 +191,13 @@ it.effect.prop(
       ).toBeUndefined();
 
       yield* seed(1, id).pipe(Effect.provide(storage.layer));
+      yield* seed(1, id, visitor).pipe(Effect.provide(storage.layer));
 
       const collision = yield* list({ ...params, id, limit: 1 });
 
       expect(
-        collision.messages
-          ?.map(({ receipt }) => receipt.message.senderDid)
-          .toSorted()
-      ).toEqual([operator, senderDid].toSorted());
+        collision.messages?.map(({ receipt }) => receipt.message.senderDid)
+      ).toEqual([senderDid, operator, visitor]);
     }).pipe(Effect.scoped)
 );
 

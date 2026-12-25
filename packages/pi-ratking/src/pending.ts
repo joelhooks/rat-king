@@ -1,6 +1,7 @@
 import { Reasons, Verdicts } from "@rat-king/ratking-client/attend";
 import type { Reason, Verdict } from "@rat-king/ratking-client/attend";
 import { DIGEST_REASON } from "@rat-king/ratking-client/delivery";
+import type { ShownAs } from "@rat-king/ratking-client/shared-id";
 import { Data, Option, Schema } from "effect";
 
 export const MAIL_MESSAGE = "ratking_message";
@@ -187,33 +188,77 @@ export const shownIds = (message: SessionMessage): readonly string[] =>
     ? shownIn({ customType: message.customType, details: message.details })
     : [];
 
+const ShownParty = Schema.Struct({
+  did: Schema.optional(Schema.String),
+  from: Schema.optional(Schema.String),
+  id: Schema.String,
+});
+
+const ShownParties = Schema.Struct({ messages: Schema.Array(Schema.Unknown) });
+
+const ArbitedParties = Schema.Struct({ receipt: ShownParties });
+
+const decodeParty = Schema.decodeUnknownOption(ShownParty);
+
+const decodeParties = Schema.decodeUnknownOption(ShownParties);
+
+const decodeArbitedParties = Schema.decodeUnknownOption(ArbitedParties);
+
+const partiesIn = ({ details }: Carried) => {
+  const listed = decodeParties(details).pipe(
+    Option.orElse(() =>
+      Option.map(decodeArbitedParties(details), ({ receipt }) => receipt)
+    )
+  );
+
+  return [
+    details,
+    ...(Option.isSome(listed) ? listed.value.messages : []),
+  ].flatMap((item) => Option.toArray(decodeParty(item)));
+};
+
 export interface HistoryEntry {
   readonly customType?: string;
   readonly details?: unknown;
   readonly type: string;
 }
 
-export const shownInHistory = (
-  entries: readonly HistoryEntry[]
-): ReadonlySet<string> =>
-  new Set(
-    entries.flatMap((entry) =>
-      entry.type === "custom_message" && entry.customType !== undefined
-        ? shownIn({ customType: entry.customType, details: entry.details })
-        : []
-    )
-  );
+type Senders = Map<string, ShownAs>;
+
+const sendersOf = new WeakMap<ReadonlySet<string>, Senders>();
 
 class ShownIndex extends Set<string> {
   readonly order = new Map<string, number>();
+  readonly senders: Senders = new Map();
 
-  record(id: string) {
-    if (!this.has(id)) {
-      this.order.set(id, this.size);
-      this.add(id);
+  constructor() {
+    super();
+    sendersOf.set(this, this.senders);
+  }
+
+  record(entry: Carried) {
+    for (const id of shownIn(entry)) {
+      if (!this.has(id)) {
+        this.order.set(id, this.size);
+        this.add(id);
+      }
+    }
+
+    for (const { did, from, id } of partiesIn(entry)) {
+      if (did !== undefined) {
+        this.senders.set(id, { did });
+      } else if (from !== undefined && !this.senders.has(id)) {
+        this.senders.set(id, { name: from });
+      }
     }
   }
 }
+
+export const shownAs = (
+  shown: ReadonlySet<string>,
+  id: string
+): ShownAs | undefined =>
+  shown.has(id) ? (sendersOf.get(shown)?.get(id) ?? {}) : undefined;
 
 export const shownCursor = () => {
   let index = new ShownIndex();
@@ -230,12 +275,10 @@ export const shownCursor = () => {
       const entry = entries[through];
 
       if (entry?.type === "custom_message" && entry.customType !== undefined) {
-        for (const id of shownIn({
+        index.record({
           customType: entry.customType,
           details: entry.details,
-        })) {
-          index.record(id);
-        }
+        });
       }
     }
 
@@ -243,6 +286,17 @@ export const shownCursor = () => {
 
     return index;
   };
+};
+
+export const shownInHistory = (
+  entries: readonly HistoryEntry[]
+): ReadonlySet<string> => {
+  const index = shownCursor()(entries);
+  const shown = new Set(index);
+
+  sendersOf.set(shown, new Map(sendersOf.get(index)));
+
+  return shown;
 };
 
 export const shownPending = (

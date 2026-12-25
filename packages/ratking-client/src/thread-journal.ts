@@ -4,6 +4,7 @@ import type { Inbound } from "./payload.ts";
 import type { ThreadJournal, ThreadsApi } from "./threads.ts";
 
 export interface ThreadPorts<E> {
+  readonly forwards: (name: string) => boolean;
   readonly load: (
     name: string
   ) => Effect.Effect<Option.Option<typeof ThreadJournal.Type>, E>;
@@ -38,7 +39,7 @@ export const durableThreads = <E>(memory: ThreadsApi, ports: ThreadPorts<E>) =>
             const entries = yield* ports.load(own);
 
             if (Option.isSome(entries)) {
-              yield* memory.restore(entries.value);
+              yield* memory.restore(entries.value, ports.forwards(own));
             }
 
             name = own;

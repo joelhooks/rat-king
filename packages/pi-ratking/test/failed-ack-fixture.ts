@@ -17,7 +17,9 @@ import {
 import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
 
 import { document, identity } from "../../mailbox-client/test/identity.ts";
+import { missingPeerResponse } from "./fake-mailbox.ts";
 import { harness } from "./harness.ts";
+import { withId } from "./same-tid.ts";
 import { successorMailbox } from "./successor-fixture.ts";
 
 const Settled = Schema.fromJsonString(
@@ -32,9 +34,16 @@ const refusals = {
   refuse: ["Forbidden", 403],
 } as const;
 
+const keyOf = (message: {
+  readonly messageId: string;
+  readonly senderDid: string;
+}) => `${message.senderDid} ${message.messageId}`;
+
 const noFault = (_id: string): AckFault => "none";
 
-export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox() {
+export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox(
+  overrides: Parameters<typeof harness>[3] = {}
+) {
   const fs = yield* FileSystem.FileSystem;
   const state = yield* fs.makeTempDirectoryScoped();
   const own = yield* identity("did:web:tester.agents.example.invalid");
@@ -43,6 +52,7 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox() {
   const people = {
     other: yield* identity("did:web:other.agents.example.invalid"),
     peer: yield* identity("did:web:peer.agents.example.invalid"),
+    stranger: yield* identity("did:web:stranger.agents.example.invalid"),
   };
 
   const documents = {
@@ -54,6 +64,7 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox() {
   const server = successorMailbox();
   const attempts: { readonly at: number; readonly id: string }[] = [];
   const acked: string[] = [];
+  const ackedKeys: string[] = [];
   const sealed = new Map<string, Defs.EncryptedEnvelopeValue>();
   const renewals = { failed: 0, worked: 0 };
   let fault = noFault;
@@ -72,6 +83,12 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox() {
         ? new TextDecoder().decode(request.body.body)
         : "{}";
 
+      const missing = missingPeerResponse(request, people.stranger.did);
+
+      if (missing !== undefined) {
+        return HttpClientResponse.fromWeb(request, missing);
+      }
+
       if (nsid.endsWith(".list")) {
         lists += 1;
         yield* listing;
@@ -85,6 +102,13 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox() {
             )
           );
         }
+      }
+
+      if (nsid.endsWith(".listPage") && outage) {
+        return HttpClientResponse.fromWeb(
+          request,
+          Response.json({ error: "MailboxUnavailable" }, { status: 503 })
+        );
       }
 
       if (nsid.endsWith(".renewLease")) {
@@ -144,6 +168,7 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox() {
         }
 
         acked.push(message.messageId);
+        ackedKeys.push(keyOf(message));
       }
 
       return yield* server.http.execute(request);
@@ -164,6 +189,7 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox() {
   ).pipe(
     Layer.provideMerge(
       harness(state, http, [], {
+        ...overrides,
         secrets: new Map([[secretName("tester"), JSON.stringify(own)]]),
       })
     ),
@@ -204,7 +230,9 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox() {
   const add = Effect.fn("Test.addAckMail")(function* add(
     from: keyof typeof people,
     extra: Partial<PayloadValue> = {},
-    notice: "held" | "sent" = "sent"
+    notice: "held" | "sent" = "sent",
+    id?: string,
+    text?: string
   ) {
     const sender = yield* prepare({
       endpoint: "https://mailbox.example.invalid",
@@ -213,22 +241,32 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox() {
       serviceDid: "did:web:mailbox.example.invalid",
     }).pipe(Effect.provideService(HttpClient.HttpClient, http));
 
-    const envelope = yield* sender
-      .seal(
-        own.did,
-        (id) =>
-          Schema.encodeSync(PayloadJson)({
-            body: "mail",
-            from,
-            thread: id,
-            to: "tester",
-            ...extra,
-          }),
-        { encrypt: false }
-      )
-      .pipe(Effect.repeat({ until: ({ aad }) => !sealed.has(aad.messageId) }));
+    const seal = sender.seal(
+      own.did,
+      (thread) =>
+        text ??
+        Schema.encodeSync(PayloadJson)({
+          body: "mail",
+          from,
+          thread,
+          to: "tester",
+          ...extra,
+        }),
+      { encrypt: false }
+    );
 
-    sealed.set(envelope.aad.messageId, envelope);
+    const envelope = yield* id === undefined
+      ? seal.pipe(
+          Effect.repeat({
+            until: ({ aad }) =>
+              ![...sealed.values()].some(
+                (other) => other.aad.messageId === aad.messageId
+              ),
+          })
+        )
+      : withId(id, seal);
+
+    sealed.set(keyOf(envelope.aad), envelope);
     yield* post(envelope, "accepted", notice);
 
     return envelope.aad.messageId;
@@ -236,9 +274,11 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox() {
 
   return {
     acked,
+    ackedKeys,
     add,
     attempts,
     connected: server.connected,
+    documents,
     fail: (next: (id: string) => AckFault) => {
       fault = next;
     },
@@ -249,9 +289,10 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox() {
     outage: (down: boolean) => {
       outage = down;
     },
+    people,
     redeliver: Effect.suspend(() =>
       Effect.forEach(
-        [...sealed].filter(([id]) => !acked.includes(id)),
+        [...sealed].filter(([key]) => !ackedKeys.includes(key)),
         ([, envelope]) => post(envelope, "delivered"),
         { discard: true }
       )
@@ -261,8 +302,24 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox() {
     },
     releases: () => releases,
     renewals,
+    sent: server.requests,
     slowLists: (wait: Effect.Effect<void>) => {
       listing = wait;
+    },
+    spoil: (from: keyof typeof people, id: string) => {
+      const key = keyOf({ messageId: id, senderDid: people[from].did });
+
+      for (const [index, event] of server.events.entries()) {
+        if (keyOf(event.envelope.aad) === key) {
+          server.events[index] = {
+            ...event,
+            envelope: {
+              ...event.envelope,
+              ciphertext: event.envelope.ciphertext.map((byte) => 255 - byte),
+            },
+          };
+        }
+      }
     },
     state,
   };

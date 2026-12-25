@@ -195,6 +195,17 @@ import {
 } from "./secret-guard.ts";
 import { locateIdentitySecret, SecretStore } from "./secrets.ts";
 import {
+  CLOSED,
+  localId,
+  mailKey,
+  oneEach,
+  realId,
+  refParts,
+  sharedReason,
+  wireId,
+} from "./shared-id.ts";
+import type { MailRef, ShownBy } from "./shared-id.ts";
+import {
   deskOnRecord,
   enrolAndMint,
   isThreadName,
@@ -350,6 +361,8 @@ export class AskFailed extends Schema.TaggedError<AskFailed>()("AskFailed", {
 const SUCCESSION_WINDOW_MS = 900_000;
 
 const ROUTE_MS = "3 seconds";
+
+const WHOSE_ID_MS = "3 seconds";
 
 const PEER_TTL_MS = 60_000;
 
@@ -669,7 +682,10 @@ interface FrontLoops {
   readonly answered: (
     names: readonly string[]
   ) => Effect.Effect<void, NotDelivered>;
-  readonly handled: (id: string) => Effect.Effect<void, NotDelivered>;
+  readonly handled: (mail: {
+    readonly did: string;
+    readonly id: string;
+  }) => Effect.Effect<void, NotDelivered>;
 }
 
 interface Sent extends RecipientWarnings {
@@ -912,6 +928,7 @@ export class RatKing extends Context.Service<
         | "summary"
       > & {
         readonly replyAll?: boolean;
+        readonly senderDid?: string | undefined;
         readonly to?: string | undefined;
       }
     ) => Effect.Effect<Delivered, NotDelivered | AskFailed | QuietAsk | Queued>;
@@ -937,6 +954,7 @@ interface FollowOptions {
   readonly session: string;
   readonly ready: Effect.Effect<void>;
   readonly retrying: Effect.Effect<void>;
+  readonly shownBy?: ShownBy;
 }
 
 export const T3_PROBE_MARKER = "ratking:t3-relay-probe:v1:";
@@ -1190,6 +1208,17 @@ const queuedFailure = (parked: Parked, outbox: number) =>
     to: parked.to,
   });
 
+const sendersIn = ({ messages, unreadable }: ReadPage) =>
+  new Set([
+    ...messages.map(({ received }) => received.did),
+    ...unreadable.map(({ senderDid }) => senderDid),
+  ]);
+
+const asRecord = (record: Received) => ({
+  id: record.id,
+  stored: Option.some(record),
+});
+
 export const makeRatKing = Effect.gen(function* makeRatKing() {
   const settings = yield* Settings;
   const lifetime = yield* Effect.scope;
@@ -1210,6 +1239,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     path.join(settings.state, "threads", `${provisionLabel(name)}.json`);
 
   const threads = yield* durableThreads(threadMemory, {
+    forwards: (name) => settings.relays.some((relay) => relay.to === name),
     load: (name) =>
       fs.exists(threadFile(name)).pipe(
         Effect.flatMap((exists) =>
@@ -1247,7 +1277,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       return Option.none();
     }
 
-    const stored = yield* threads.lookup(parent.messageId);
+    const stored = yield* threads.lookup(parent.messageId, parent.senderDid);
 
     return Option.some(
       Option.match(stored, {
@@ -1531,7 +1561,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       clipsCopy(inbound)
         ? (outcome) =>
             localMail(name).pipe(
-              Effect.flatMap((mail) => mail.markOutcome(inbound.id, outcome)),
+              Effect.flatMap((mail) => mail.markOutcome(inbound, outcome)),
               Effect.matchEffect({
                 onFailure: (error) => warnSave(inbound.id, error._tag),
                 onSuccess: () => Effect.void,
@@ -1824,6 +1854,70 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     return Option.orElse(yield* directory.nameOf(record.did), () => claimed);
   });
 
+  const askedByUs = (id: string) =>
+    Deferred.isDone(asks).pipe(
+      Effect.flatMap((open) =>
+        open
+          ? Deferred.await(asks).pipe(
+              Effect.flatMap((journal) => journal.knows(id)),
+              Effect.orElseSucceed(() => false)
+            )
+          : Effect.succeed(false)
+      )
+    );
+
+  let shownBy: ShownBy | undefined;
+
+  const shownForAnother = Effect.fn("RatKing.shownForAnother")(
+    function* shownForAnother(id: string, did: string) {
+      if (shownBy === undefined) {
+        return false;
+      }
+
+      if ((yield* shownBy(localId(id, did))) !== undefined) {
+        return true;
+      }
+
+      const shown = yield* shownBy(id);
+
+      if (shown === undefined) {
+        return false;
+      }
+
+      const { did: known, name } = shown;
+
+      if (known !== undefined || name === undefined) {
+        return known !== did;
+      }
+
+      const sender = yield* directory.resolve(name).pipe(Effect.option);
+
+      return Option.getOrUndefined(sender)?.did !== did;
+    }
+  );
+
+  const claimId = Effect.fn("RatKing.claimId")(function* claimId(
+    id: string,
+    did: string
+  ) {
+    return yield* threads.claim(
+      id,
+      did,
+      (yield* askedByUs(id)) || (yield* shownForAnother(id, did))
+    );
+  });
+
+  const underOwnId = (original: Inbound) =>
+    claimId(realId(original), original.did).pipe(
+      Effect.map((claimed): Inbound => ({ ...original, ...claimed }))
+    );
+
+  const underOwnIds = (original: Option.Option<Inbound>) =>
+    Option.match(original, {
+      onNone: () => Effect.succeedNone,
+      onSome: (value) => Effect.asSome(underOwnId(value)),
+    });
+
   const inboundOf = (own: Self, message: OpenedMessage) =>
     Effect.gen(function* decodeInbound() {
       const payload = yield* decodePayload(message.body);
@@ -1862,7 +1956,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         settings.reserved
       );
 
-      const inbound: Inbound = {
+      const inbound = yield* underOwnId({
         ...custodyOf(message),
         body: Option.match(payload, {
           onNone: () => message.body,
@@ -1888,7 +1982,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         ),
         summary: Option.flatMapNullishOr(payload, (value) => value.summary),
         verified,
-      };
+      });
 
       if (settings.attentionLevers === true) {
         Object.assign(inbound, {
@@ -1979,150 +2073,155 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
   const intake =
     (own: Self, route: RelayRoute) =>
     (message: OpenedMessage, meta: MessageMeta) =>
-      Effect.gen(function* takeIn() {
-        catchingUp();
+      Effect.flatMap(claimId(message.tid, message.senderDid), ({ id }) =>
+        Effect.gen(function* takeIn() {
+          const displayKey = mailKey(message.senderDid, message.tid);
+          catchingUp();
 
-        const checkpoint = yield* Deferred.make<boolean>();
+          const checkpoint = yield* Deferred.make<boolean>();
 
-        if (
-          seen.get(message.tid) === undefined &&
-          !acknowledgments.has(message.tid)
-        ) {
-          acknowledgments.set(
-            message.tid,
-            Deferred.await(checkpoint).pipe(Effect.andThen(meta.ackOutcome))
-          );
-          intakeMeta.set(message.tid, {
-            redelivered: meta.redelivered,
-            seq: meta.seq,
-          });
-          const { inbound, payload } = yield* inboundOf(own, message);
-          const displayKey = JSON.stringify([message.senderDid, message.tid]);
+          if (seen.get(displayKey) === undefined && !acknowledgments.has(id)) {
+            acknowledgments.set(
+              id,
+              Deferred.await(checkpoint).pipe(Effect.andThen(meta.ackOutcome))
+            );
+            intakeMeta.set(id, {
+              redelivered: meta.redelivered,
+              seq: meta.seq,
+            });
+            const { inbound, payload } = yield* inboundOf(own, message);
 
-          const decoded = yield* decodeRecord(message.body);
+            const decoded = yield* decodeRecord(message.body);
 
-          const record = Option.isNone(payload)
-            ? decoded
-            : Option.none<LexiconRecordValue>();
+            const record = Option.isNone(payload)
+              ? decoded
+              : Option.none<LexiconRecordValue>();
 
-          const turn = decoded.pipe(
-            Option.flatMap((value) =>
-              signedTurn(value, inbound.from, inbound.verified, {
-                alarmDid: settings.alarmCrashDid,
-                senderDid: inbound.did,
-              })
-            ),
-            Option.map((value) => JSON.stringify([value.turnId, value.state])),
-            Option.getOrUndefined
-          );
-
-          acknowledgments.set(
-            message.tid,
-            Deferred.await(checkpoint).pipe(
-              Effect.andThen(
-                displayed
-                  .shown(displayKey, turn)
-                  .pipe(
-                    Effect.mapError(
-                      (failure) =>
-                        new MailboxClientError({ reason: reasonOf(failure) })
-                    )
-                  )
+            const turn = decoded.pipe(
+              Option.flatMap((value) =>
+                signedTurn(value, inbound.from, inbound.verified, {
+                  alarmDid: settings.alarmCrashDid,
+                  senderDid: inbound.did,
+                })
               ),
-              Effect.andThen(meta.ackOutcome)
-            )
-          );
+              Option.map((value) =>
+                JSON.stringify([value.turnId, value.state])
+              ),
+              Option.getOrUndefined
+            );
 
-          if (displayed.skips(displayKey, turn)) {
-            yield* meta.ackOutcome;
+            acknowledgments.set(
+              id,
+              Deferred.await(checkpoint).pipe(
+                Effect.andThen(
+                  displayed
+                    .shown(displayKey, turn)
+                    .pipe(
+                      Effect.mapError(
+                        (failure) =>
+                          new MailboxClientError({ reason: reasonOf(failure) })
+                      )
+                    )
+                ),
+                Effect.andThen(meta.ackOutcome)
+              )
+            );
 
-            if (Option.isNone(record)) {
+            if (displayed.skips(displayKey, turn)) {
+              yield* meta.ackOutcome;
+
+              if (Option.isNone(record)) {
+                const original = yield* answeredAsk(inbound);
+
+                if (Option.isSome(original)) {
+                  yield* closeAsk(original.value.id);
+                }
+              }
+
+              yield* writeCursor(own.name, meta.seq);
+              yield* Deferred.succeed(checkpoint, true);
+              acknowledgments.delete(id);
+
+              return;
+            }
+
+            if (Option.isSome(record)) {
+              yield* threads.remember(inbound);
+
+              const direct: InboundRecord = {
+                alarmCrashDid: settings.alarmCrashDid,
+                cc: inbound.cc,
+                did: inbound.did,
+                encrypted: message.encrypted ?? true,
+                from: inbound.from,
+                id: inbound.id,
+                record: record.value,
+                replyTo: inbound.replyTo,
+                verified: inbound.verified,
+              };
+
+              if (inbound.sender !== undefined) {
+                Object.assign(direct, { sender: inbound.sender });
+              }
+
+              if (inbound.sharedId !== undefined) {
+                Object.assign(direct, { sharedId: inbound.sharedId });
+              }
+
+              if (message.expiresAt !== undefined) {
+                Object.assign(direct, { expiresAt: message.expiresAt });
+              }
+
+              yield* route.record(direct);
+            } else {
               const original = yield* answeredAsk(inbound);
 
               if (Option.isSome(original)) {
-                yield* closeAsk(original.value.id);
+                if (original.value.state !== "answered") {
+                  Object.assign(inbound, { kind: "reply", quiet: false });
+                }
+
+                if (original.value.summary !== undefined) {
+                  Object.assign(inbound, {
+                    askSummary: original.value.summary,
+                  });
+                }
+
+                const acknowledgment = acknowledgments.get(inbound.id);
+
+                if (acknowledgment !== undefined) {
+                  acknowledgments.set(
+                    inbound.id,
+                    acknowledgment.pipe(
+                      Effect.tap(() => closeAsk(original.value.id))
+                    )
+                  );
+                }
               }
+
+              const settled =
+                !inbound.cc &&
+                inbound.copy !== true &&
+                (yield* threads.settle(inbound));
+
+              yield* threads.remember(inbound);
+
+              yield* route.message(
+                inbound,
+                settled,
+                message.encrypted ?? true,
+                meta.redelivered
+              );
             }
 
-            yield* writeCursor(own.name, meta.seq);
-            yield* Deferred.succeed(checkpoint, true);
-            acknowledgments.delete(message.tid);
-
-            return;
+            seen.set(displayKey, true);
           }
 
-          if (Option.isSome(record)) {
-            yield* threads.remember(inbound);
-
-            const direct: InboundRecord = {
-              alarmCrashDid: settings.alarmCrashDid,
-              cc: inbound.cc,
-              did: inbound.did,
-              encrypted: message.encrypted ?? true,
-              from: inbound.from,
-              id: inbound.id,
-              record: record.value,
-              replyTo: inbound.replyTo,
-              verified: inbound.verified,
-            };
-
-            if (inbound.sender !== undefined) {
-              Object.assign(direct, { sender: inbound.sender });
-            }
-
-            if (message.expiresAt !== undefined) {
-              Object.assign(direct, { expiresAt: message.expiresAt });
-            }
-
-            yield* route.record(direct);
-          } else {
-            const original = yield* answeredAsk(inbound);
-
-            if (Option.isSome(original)) {
-              if (original.value.state !== "answered") {
-                Object.assign(inbound, { kind: "reply", quiet: false });
-              }
-
-              if (original.value.summary !== undefined) {
-                Object.assign(inbound, { askSummary: original.value.summary });
-              }
-
-              const acknowledgment = acknowledgments.get(inbound.id);
-
-              if (acknowledgment !== undefined) {
-                acknowledgments.set(
-                  inbound.id,
-                  acknowledgment.pipe(
-                    Effect.tap(() => closeAsk(original.value.id))
-                  )
-                );
-              }
-            }
-
-            const settled =
-              !inbound.cc &&
-              inbound.copy !== true &&
-              (yield* threads.settle(inbound));
-
-            yield* threads.remember(inbound);
-
-            yield* route.message(
-              inbound,
-              settled,
-              message.encrypted ?? true,
-              meta.redelivered
-            );
-          }
-
-          seen.set(message.tid, true);
-        }
-
-        yield* writeCursor(own.name, meta.seq);
-        yield* consumed;
-        yield* Deferred.succeed(checkpoint, true);
-      }).pipe(
-        Effect.onError(() =>
-          Effect.sync(() => acknowledgments.delete(message.tid))
+          yield* writeCursor(own.name, meta.seq);
+          yield* consumed;
+          yield* Deferred.succeed(checkpoint, true);
+        }).pipe(
+          Effect.onError(() => Effect.sync(() => acknowledgments.delete(id)))
         )
       );
 
@@ -2950,6 +3049,41 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       ),
       Effect.provideService(HttpClient.HttpClient, http)
     );
+
+  const unclear = (
+    id: string,
+    records: readonly Received[],
+    alsoUsedBy: Iterable<string> = []
+  ) =>
+    Effect.gen(function* refuseUnclear() {
+      const named: (MailRef & { readonly from: string })[] = [];
+
+      for (const record of records) {
+        const name = yield* senderOf(record);
+
+        named.push({
+          ...record,
+          from: Option.getOrElse(name, () => record.did),
+        });
+      }
+
+      for (const did of alsoUsedBy) {
+        if (!named.some((mail) => mail.did === did)) {
+          const name = yield* directory.nameOf(did);
+
+          named.push({
+            did,
+            from: `${Option.getOrElse(name, () => did)}; ${CLOSED}`,
+            id,
+          });
+        }
+      }
+
+      return yield* new AskFailed({
+        code: "AmbiguousId",
+        reason: `${sharedReason(id, named)}, or name the person with to. Nothing was sent`,
+      });
+    });
 
   const replyRecipient = Effect.fn("RatKing.replyRecipient")(
     function* replyRecipient(
@@ -4202,7 +4336,9 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         policy = isMessageId(ref.messageId)
           ? yield* answerPolicy(
               yield* awaitSelf,
-              Option.getOrUndefined(yield* threads.lookup(ref.messageId)),
+              Option.getOrUndefined(
+                yield* threads.lookup(ref.messageId, ref.senderDid)
+              ),
               ref.messageId,
               ref.senderDid,
               options.quiet === true
@@ -4255,8 +4391,27 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     );
 
   const confirmHandled = Effect.fn("RatKing.confirmHandled")(
-    function* confirmHandled(id: string) {
-      const record = yield* threads.lookup(id);
+    function* confirmHandled(requested: string, did?: string) {
+      const relays = (yield* threads.matching(requested)).filter(
+        (entry) =>
+          entry.relay !== undefined && (did === undefined || entry.did === did)
+      );
+
+      if (relays.length > 1) {
+        return yield* unclear(requested, relays);
+      }
+
+      const [relayedMail] = relays;
+
+      const record =
+        relayedMail === undefined
+          ? yield* threads.lookup(requested)
+          : Option.some(relayedMail);
+
+      const id = Option.match(record, {
+        onNone: () => requested,
+        onSome: (entry) => entry.id,
+      });
 
       if (Option.isNone(record) || record.value.relay === undefined) {
         const open = relayed.get(id);
@@ -4301,7 +4456,11 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
       const { delivered } = yield* transmit(
         config.name,
-        { $type: "sh.mschf.ratking.relay#handled", id },
+        {
+          $type: "sh.mschf.ratking.relay#handled",
+          did: record.value.did,
+          id: realId(record.value),
+        },
         { encrypt: record.value.relay.encrypted, kind: "data" },
         () => Effect.void
       );
@@ -4343,6 +4502,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           record: (inbound: InboundRecord) =>
             Effect.gen(function* staffRecord() {
               const accepted = yield* deliverRelay(config, own.name, inbound, {
+                claim: underOwnId,
                 deliver: (received, settled) =>
                   Effect.sync(() => {
                     relayed.set(received.id, inbound.id);
@@ -4374,7 +4534,10 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       );
 
       const relay = yield* openRelay(config, {
-        inject: deliver,
+        inject: (inbound, settled) =>
+          underOwnId(inbound).pipe(
+            Effect.flatMap((mail) => deliver(mail, settled))
+          ),
         load: fs.exists(file).pipe(
           Effect.flatMap((exists) =>
             exists
@@ -4402,8 +4565,10 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       });
 
       for (const original of yield* relay.originals) {
-        if (Option.isNone(yield* threads.lookup(original.id))) {
-          yield* threads.remember(original);
+        const listed = yield* threads.matching(original.id);
+
+        if (!listed.some((record) => record.did === original.did)) {
+          yield* threads.remember(yield* underOwnId(original));
         }
       }
 
@@ -4454,7 +4619,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
                   ? send
                   : transferCustody(
                       send,
-                      relay.forwarded(inbound.id),
+                      relay.forwarded(inbound),
                       displayAck(inbound.id) ?? Effect.void
                     );
 
@@ -4463,7 +4628,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
                   Effect.logWarning(
                     "Rat King relay forward failed",
                     error.code
-                  ).pipe(Effect.andThen(relay.failed(inbound.id)))
+                  ).pipe(Effect.andThen(relay.failed(inbound)))
                 ),
                 Effect.tapError(() =>
                   Effect.logWarning("Rat King relay fallback journal failed")
@@ -4472,8 +4637,8 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
                 Effect.forkIn(scope)
               );
             } else if (
-              (yield* relay.transferred(inbound.id)) ||
-              (yield* relay.closed(inbound.id))
+              (yield* relay.transferred(inbound)) ||
+              (yield* relay.closed(inbound))
             ) {
               yield* consumeAck(inbound.id);
             }
@@ -4489,7 +4654,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
             inbound.from === config.to &&
             Option.isSome(handled)
               ? relay
-                  .handled(handled.value.id)
+                  .handled(handled.value)
                   .pipe(Effect.andThen(consumeAck(inbound.id)))
               : deliver(inbound, false);
           }),
@@ -4627,7 +4792,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
             const original =
               relay === undefined
                 ? Option.none<Inbound>()
-                : projectRelay(relay, own.name, inbound);
+                : yield* underOwnIds(projectRelay(relay, own.name, inbound));
 
             if (
               Option.isSome(original) &&
@@ -4645,7 +4810,10 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
               );
 
               if (passed && relay?.mode === "front") {
-                yield* confirmHandled(original.value.id).pipe(
+                yield* confirmHandled(
+                  original.value.id,
+                  original.value.did
+                ).pipe(
                   Effect.catch(() =>
                     Effect.logWarning(
                       "Thread custody confirmation failed; using legacy relay delivery"
@@ -4682,7 +4850,9 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         message: base.message,
         record: (inbound) =>
           Effect.gen(function* projectThreadRecord() {
-            const projected = projectThread(settings, own.name, inbound);
+            const projected = yield* underOwnIds(
+              projectThread(settings, own.name, inbound)
+            );
 
             if (Option.isNone(projected)) {
               yield* base.record(inbound);
@@ -5104,11 +5274,11 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
               (name) =>
                 transmit(
                   name,
-                  `Forwarded copy from ${inbound.from} (original ${inbound.id}):\n${inbound.body}`,
+                  `Forwarded copy from ${inbound.from} (original ${inbound.sharedId ?? inbound.id}):\n${inbound.body}`,
                   {
                     copyTo: own.name,
                     encrypt: true,
-                    thread: inbound.thread ?? inbound.id,
+                    thread: inbound.thread ?? inbound.sharedId ?? inbound.id,
                   },
                   () => Effect.void
                 ).pipe(
@@ -5250,6 +5420,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
   ) =>
     Effect.gen(function* start() {
       observeDrain = onInboxDrained;
+      ({ shownBy } = facts);
       catchingUp();
 
       const startedAt = yield* Clock.currentTimeMillis;
@@ -5319,6 +5490,10 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
     if (inbound.sender !== undefined) {
       Object.assign(direct, { sender: inbound.sender });
+    }
+
+    if (inbound.sharedId !== undefined) {
+      Object.assign(direct, { sharedId: inbound.sharedId });
     }
 
     if (message.expiresAt !== undefined) {
@@ -5443,7 +5618,8 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
             return { messages, unreadable };
           }
 
-          const { beforeSeq, id } = options;
+          const { beforeSeq } = options;
+          const { did, id } = refParts(options.id);
 
           const params = yield* Schema.decodeUnknownEffect(InboxPage.Params)({
             limit: 100,
@@ -5472,7 +5648,13 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           );
 
           for (const row of page.messages ?? []) {
-            if (row.envelope.aad.messageId.startsWith(id)) {
+            const { messageId, senderDid } = row.envelope.aad;
+
+            if (
+              did === undefined
+                ? messageId.startsWith(id)
+                : messageId === id && senderDid === did
+            ) {
               yield* add({ ...row, seq: row.admissionSeq });
             }
           }
@@ -5493,6 +5675,204 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         Schema.is(NotDelivered)(error) ? error : unreachable(error)
       )
     );
+  });
+
+  const senderPage = (id: string) =>
+    readPage({ id, scope: "history" }).pipe(Effect.timeout(WHOSE_ID_MS));
+
+  const askMailbox = (id: string) =>
+    senderPage(id).pipe(Effect.map(sendersIn), Effect.option);
+
+  const onlySender = (id: string, saved: ReceivedMail) =>
+    realId(saved.received) === id && isMessageId(id)
+      ? senderPage(id).pipe(
+          Effect.map((page) =>
+            [...sendersIn(page)].some((did) => did !== saved.received.did)
+              ? Option.none<ReceivedMail>()
+              : Option.some(saved)
+          ),
+          Effect.orElseSucceed(() => Option.some(saved))
+        )
+      : Effect.succeedSome(saved);
+
+  const fromPerson = (records: readonly Received[], person: string) =>
+    Effect.gen(function* findPerson() {
+      const wanted = canonicalName(settings.reserved, person);
+      const found: Received[] = [];
+
+      for (const record of records) {
+        const sender = yield* senderOf(record);
+
+        const names = new Set([
+          Option.getOrUndefined(sender),
+          record.did,
+          record.relay?.name,
+          record.relay?.did,
+          record.threadRouter?.name,
+          record.threadRouter?.did,
+        ]);
+
+        if (names.has(wanted) || names.has(person)) {
+          found.push(record);
+        }
+      }
+
+      return found.length === 1 ? found[0] : undefined;
+    });
+
+  const meantBySender = Effect.fn("RatKing.meantBySender")(
+    function* meantBySender(id: string, did: string) {
+      const ref = localId(id, did);
+      const [listed] = yield* threads.matching(ref);
+
+      if (listed !== undefined) {
+        return asRecord(listed);
+      }
+
+      yield* askMailbox(id);
+
+      const [found] = yield* threads.matching(ref);
+
+      return found === undefined
+        ? yield* new AskFailed({
+            code: "NoSuchMessage",
+            reason: `Could not find message ${id} from ${did} in this mailbox. Nothing was sent`,
+          })
+        : asRecord(found);
+    }
+  );
+
+  const sentTo = (dids: Iterable<string>, person: string) =>
+    Effect.gen(function* findSender() {
+      const wanted = canonicalName(settings.reserved, person);
+
+      for (const did of dids) {
+        if (
+          did === person ||
+          Option.contains(yield* directory.nameOf(did), wanted)
+        ) {
+          return true;
+        }
+      }
+
+      return false;
+    });
+
+  const meantByName = Effect.fn("RatKing.meantByName")(function* meantByName(
+    ref: string,
+    to: string,
+    forwarded: boolean
+  ) {
+    const asked = yield* askMailbox(ref);
+    const found = yield* threads.matching(ref);
+    const record = yield* fromPerson(found, to);
+
+    if (record !== undefined) {
+      return asRecord(record);
+    }
+
+    const senders = Option.getOrElse(asked, () => new Set<string>());
+
+    if (forwarded || (yield* sentTo(senders, to))) {
+      return { id: ref, stored: Option.none<Received>() };
+    }
+
+    if (Option.isNone(asked)) {
+      return yield* refused("NotAttempted")(
+        `Could not check whether ${to} used id ${ref}. Nothing was sent`
+      );
+    }
+
+    const [only, ...others] = found;
+
+    return only !== undefined &&
+      others.length === 0 &&
+      [...senders].every((did) => did === only.did)
+      ? asRecord(only)
+      : yield* unclear(ref, found, senders);
+  });
+
+  const meant = Effect.fn("RatKing.meantMessage")(function* meant(
+    ref: string,
+    to?: string
+  ) {
+    const { did, id } = refParts(ref);
+
+    if (did !== undefined) {
+      return yield* meantBySender(id, did);
+    }
+
+    const records = yield* threads.matching(ref);
+    const [first, ...others] = records;
+
+    if (first === undefined) {
+      return { id: ref, stored: yield* threads.lookup(ref) };
+    }
+
+    const dropped = yield* threads.dropped(ref);
+    const hidden = dropped.forwarded || (yield* askedByUs(ref));
+
+    if (others.length === 0 && !hidden && !dropped.direct) {
+      return asRecord(first);
+    }
+
+    if (to !== undefined) {
+      const record = yield* fromPerson(records, to);
+
+      if (record !== undefined) {
+        return asRecord(record);
+      }
+
+      return hidden || dropped.direct
+        ? yield* meantByName(ref, to, hidden)
+        : yield* unclear(ref, records);
+    }
+
+    if (hidden || others.length > 0) {
+      return yield* unclear(ref, records);
+    }
+
+    const asked = yield* askMailbox(ref);
+
+    if (Option.isNone(asked)) {
+      return yield* refused("NotAttempted")(
+        `Could not check who else used id ${ref}. Name the person with to. Nothing was sent`
+      );
+    }
+
+    const found = yield* threads.matching(ref);
+    const [only, ...rest] = found;
+
+    return only !== undefined &&
+      rest.length === 0 &&
+      [...asked.value].every((sender) => sender === only.did)
+      ? asRecord(only)
+      : yield* unclear(ref, found, asked.value);
+  });
+
+  const chosen = Effect.fn("RatKing.chosenMessage")(function* chosen(
+    requested: string,
+    options?: {
+      readonly senderDid?: string | undefined;
+      readonly to?: string | undefined;
+    }
+  ) {
+    const { id, stored } = yield* options?.senderDid === undefined
+      ? meant(requested, options?.to)
+      : meantBySender(requested, options.senderDid);
+
+    const record = Option.orElse(stored, () =>
+      Option.map(Option.fromNullishOr(options?.to), (asker) =>
+        recalled(id, asker)
+      )
+    );
+
+    return Option.isNone(record)
+      ? yield* new AskFailed({
+          code: "NoSuchMessage",
+          reason: `No message ${id} reached this Pi since its reader started; pass to with the asker's name to answer it as a thread, or use send`,
+        })
+      : { id, record, stored };
   });
 
   const admitted = Effect.fn("RatKing.admitted")(function* admitted(
@@ -5637,6 +6017,8 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     function* follow(deliver: HeldDelivery, options: FollowOptions) {
       const own = yield* awaitSelf;
 
+      ({ shownBy } = options);
+
       if (
         settings.refuse.includes(own.name) ||
         settings.relays.some(
@@ -5677,50 +6059,57 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         event: Defs.MessageEventValue,
         meta: MessageMeta,
         invalidSignature: boolean
-      ) => {
-        const { message } = event.receipt;
+      ) =>
+        Effect.gen(function* deliverUnverified() {
+          const { message } = event.receipt;
 
-        const item: Peeked = {
-          encrypted: true,
-          received: {
-            body: "",
-            cc: false,
-            did: message.senderDid,
-            from: message.senderDid,
-            id: message.messageId,
-            kind: "message",
-            label: Option.none(),
-            replyTo: Option.none(),
-            summary: Option.none(),
-            verified: false,
-          },
-          redelivered: meta.redelivered,
-          seq: meta.seq,
-          state: meta.redelivered ? "delivered" : "accepted",
-        };
+          const claimed = yield* threads.claim(
+            message.messageId,
+            message.senderDid,
+            true
+          );
 
-        if (invalidSignature) {
-          Object.assign(item, { invalidSignature: true });
-        }
+          const item: Peeked = {
+            encrypted: true,
+            received: {
+              body: "",
+              cc: false,
+              did: message.senderDid,
+              from: message.senderDid,
+              ...claimed,
+              kind: "message",
+              label: Option.none(),
+              replyTo: Option.none(),
+              summary: Option.none(),
+              verified: false,
+            },
+            redelivered: meta.redelivered,
+            seq: meta.seq,
+            state: meta.redelivered ? "delivered" : "accepted",
+          };
 
-        return deliver(
-          item,
-          meta.ackOutcome.pipe(
-            Effect.mapError(unreachable),
-            Effect.flatMap((outcome) =>
-              outcome === "delegated"
-                ? refused("NotAttempted")(
-                    "Delegated mail cannot be acknowledged by this reader"
-                  )
-                : Effect.void
+          if (invalidSignature) {
+            Object.assign(item, { invalidSignature: true });
+          }
+
+          return yield* deliver(
+            item,
+            meta.ackOutcome.pipe(
+              Effect.mapError(unreachable),
+              Effect.flatMap((outcome) =>
+                outcome === "delegated"
+                  ? refused("NotAttempted")(
+                      "Delegated mail cannot be acknowledged by this reader"
+                    )
+                  : Effect.void
+              )
             )
-          )
-        ).pipe(
-          Effect.mapError(
-            (failure) => new MailboxClientError({ reason: failure.reason })
-          )
-        );
-      };
+          ).pipe(
+            Effect.mapError(
+              (failure) => new MailboxClientError({ reason: failure.reason })
+            )
+          );
+        });
 
       const relayRecovery: Pick<ConsumeOptions, "onUnverified" | "unopenable"> =
         {};
@@ -6041,7 +6430,9 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           const backlog = new Set<string>(
             currentMail(batch.events)
               .filter(unsettled)
-              .map((event) => event.receipt.message.messageId)
+              .map(({ receipt }) =>
+                mailKey(receipt.message.senderDid, receipt.message.messageId)
+              )
           );
 
           if (backlog.size === 0) {
@@ -6050,9 +6441,9 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
           const done = yield* Deferred.make<boolean>();
 
-          const settle = (id: string) =>
+          const settle = (did: string, id: string) =>
             Effect.suspend(() => {
-              backlog.delete(id);
+              backlog.delete(mailKey(did, id));
 
               return backlog.size === 0
                 ? Deferred.succeed(done, true)
@@ -6096,13 +6487,14 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
                     )
                   )
                 );
-                yield* settle(message.tid);
+                yield* settle(message.senderDid, message.tid);
               }),
             {
               ackOnReturn: false,
               afterSeq,
               harness,
-              onSkip: ({ messageId }) => settle(messageId),
+              onSkip: ({ messageId, senderDid }) =>
+                settle(senderDid, messageId),
               renders: RENDERS,
               resume: held,
               unopenable: (event, error) =>
@@ -6260,7 +6652,10 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     );
   };
 
-  const closeLoops = (sent: Sent, original?: string) =>
+  const closeLoops = (
+    sent: Sent,
+    original?: { readonly did: string; readonly id: string }
+  ) =>
     Ref.get(front).pipe(
       Effect.flatMap(
         Option.match({
@@ -6585,28 +6980,19 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         })),
       ];
     }),
-    reply: Effect.fn("RatKing.reply")(function* reply(id, body, options) {
-      yield* guardSecret("reply", options?.to ?? id, body, options);
+    reply: Effect.fn("RatKing.reply")(function* reply(
+      requested,
+      body,
+      options
+    ) {
+      yield* guardSecret("reply", options?.to ?? requested, body, options);
       yield* unlessBarred;
 
       if (options?.quiet === true && options.kind === "ask") {
         return yield* quietAsk();
       }
 
-      const stored = yield* threads.lookup(id);
-
-      const record = Option.isSome(stored)
-        ? stored
-        : Option.map(Option.fromNullishOr(options?.to), (asker) =>
-            recalled(id, asker)
-          );
-
-      if (Option.isNone(record)) {
-        return yield* new AskFailed({
-          code: "NoSuchMessage",
-          reason: `No message ${id} reached this Pi since its reader started; pass to with the asker's name to answer it as a thread, or use send`,
-        });
-      }
+      const { id, record, stored } = yield* chosen(requested, options);
 
       const sender = yield* senderOf(record.value);
 
@@ -6637,7 +7023,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         return yield* refused("Self")("No other thread participant");
       }
 
-      const originalId = record.value.originalId ?? id;
+      const originalId = wireId(record.value);
       const omitSelf = options?.replyAll !== false;
 
       const replyOptions: SendOptions = {
@@ -6686,7 +7072,10 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       );
 
       yield* copyOut(delivered, sent);
-      yield* closeLoops(sent, id);
+      yield* closeLoops(sent, {
+        did: record.value.did,
+        id: realId(record.value),
+      });
       yield* threads.answer(id);
       yield* claimRepliedThread(record.value, originalId).pipe(
         Effect.mapError((error) =>
@@ -6703,7 +7092,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
             relay.name === record.value.relay?.name && relay.mode === "front"
         )
       ) {
-        yield* confirmHandled(id).pipe(
+        yield* confirmHandled(id, record.value.did).pipe(
           Effect.mapError((error) =>
             refused("Partial")(
               `Reply accepted by ${delivered.to} (id ${delivered.id}); handled confirmation failed: ${reasonOf(error)}. Use handled to retry only the confirmation.`
@@ -6920,8 +7309,10 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
               .find(id)
               .pipe(Effect.orElseSucceed(() => Option.none<ReceivedMail>()));
 
+            const used = refParts(id).id;
+
             const findArrival = Effect.fnUntraced(function* findArrival() {
-              if (!isMessageId(id)) {
+              if (!isMessageId(used)) {
                 return null;
               }
 
@@ -6934,14 +7325,17 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
                   ...(beforeSeq === undefined ? undefined : { beforeSeq }),
                 });
 
-                if (page.unreadable.some((entry) => entry.id === id)) {
+                if (page.unreadable.some((entry) => entry.id === used)) {
                   return yield* refused("NotAttempted")(
                     "A matching message could not be verified"
                   );
                 }
 
-                const match = page.messages
-                  .filter(({ received }) => received.id === id)
+                const match = oneEach(
+                  page.messages,
+                  id,
+                  ({ received }) => received
+                )
                   .toSorted((a, b) => a.seq - b.seq)
                   .at(0);
 
@@ -7034,7 +7428,10 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
                   return Option.isNone(found) && failure !== undefined
                     ? Effect.fail(refused("NotAttempted")(failure))
-                    : Effect.succeed(found);
+                    : Option.match(found, {
+                        onNone: () => Effect.succeedNone,
+                        onSome: (saved) => onlySender(id, saved),
+                      });
                 })
               )
             )

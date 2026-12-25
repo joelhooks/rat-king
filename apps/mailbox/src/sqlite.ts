@@ -28,6 +28,8 @@ export interface Sql {
   readonly transaction: <A>(operation: () => A) => A;
 }
 
+const SHARED_ID_ROWS = 100;
+
 const Row = Schema.Struct({ value: Schema.String });
 
 const NumberRow = Schema.Struct({
@@ -156,8 +158,9 @@ export const sqliteStore = (
     admissionsById: (id) =>
       Array.from(
         sql.exec(
-          "SELECT value FROM messages WHERE (sender,tid) IN (SELECT sender,tid FROM messages WHERE tid = ? LIMIT 2)",
-          id
+          "SELECT value FROM messages WHERE (sender,tid) IN (SELECT sender,tid FROM messages WHERE tid = ?) ORDER BY json_extract(value,'$.admission.seq') ASC LIMIT ?",
+          id,
+          SHARED_ID_ROWS
         ),
         (row) => Schema.decodeUnknownSync(MessageRow)(row).value
       ),

@@ -29,6 +29,7 @@ import {
   recipientWarningLines,
 } from "@rat-king/ratking-client/ratking";
 import { recordSent } from "@rat-king/ratking-client/sent";
+import { realId } from "@rat-king/ratking-client/shared-id";
 import { withSummaryLead } from "@rat-king/ratking-client/summary";
 import { deadLetter } from "@rat-king/ratking-client/t3-dead-letter";
 import { askGuidance } from "@rat-king/ratking-client/t3-serving";
@@ -511,15 +512,17 @@ export const replyCommand = Command.make(
 
           const message = withSummaryLead(clamp?.full, text) ?? "";
 
-          const entry = yield* locateReply(args.id);
-          const parent = entry.received.id;
+          const to = Option.getOrUndefined(args.to);
+          const { received } = yield* locateReply(args.id, to);
+          const parent = realId(received);
 
           const delivered = yield* ratking.reply(parent, message, {
             ...options,
             cc: args.cc,
             queue: yield* hostReaderRunning(me.name),
             replyAll: !args.onlySender,
-            to: Option.getOrUndefined(args.to),
+            senderDid: received.did,
+            to,
           });
 
           yield* recordSent({
@@ -529,7 +532,7 @@ export const replyCommand = Command.make(
             replyTo: parent,
             seq: delivered.seq,
             summary: Option.getOrElse(args.summary, () => message),
-            thread: threadOf(entry.received),
+            thread: threadOf(received),
             to: delivered.to,
           });
 

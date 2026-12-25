@@ -7,6 +7,8 @@ import { asyncModelRun } from "fast-check";
 import type { AsyncCommand } from "fast-check";
 import { expect } from "vitest";
 
+const SENDER = "did:web:sender.example.invalid";
+
 const Step = Schema.Struct({
   event: Schema.Literals([
     "inbound",
@@ -96,7 +98,7 @@ it.effect.prop(
                 {
                   body: "body",
                   cc: false,
-                  did: "did:web:sender.example.invalid",
+                  did: SENDER,
                   from: step.staff ? "desk/ea" : "sender",
                   id: actualId,
                   kind: "message",
@@ -133,13 +135,13 @@ it.effect.prop(
               relay = yield* build();
               recoverModel(model);
             } else if (step.event === "handled") {
-              yield* relay.handled(id);
+              yield* relay.handled({ did: SENDER, id });
 
               if (model.pending.delete(id)) {
                 model.terminal.add(id);
               }
             } else {
-              yield* relay.failed(id);
+              yield* relay.failed({ did: SENDER, id });
 
               if (model.pending.delete(id)) {
                 count(model.injected, id);

@@ -36,6 +36,7 @@ export interface InboundRecord {
   readonly verified: boolean;
   readonly record: LexiconRecordValue;
   readonly sender?: string;
+  readonly sharedId?: string;
   readonly reply?: ReplyRefValue;
   readonly replyTo: Option.Option<string>;
   readonly thread?: string;
@@ -95,6 +96,7 @@ export interface Inbound {
   readonly delegatedFor?: string;
   readonly delegatedTo?: string;
   readonly originalId?: string;
+  readonly sharedId?: string;
   readonly levers?: Levers;
   readonly sender?: string;
   readonly askSummary?: string;

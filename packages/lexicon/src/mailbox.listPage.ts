@@ -118,7 +118,7 @@ export const Output = Runtime.lexObject(
     matchedId: Schema.optionalKey(
       Runtime.lexString({
         description:
-          "Present when the exact ID lookup ran, even with no matches. The messages array contains at most two rows, enough to detect an ID shared by different senders.",
+          "Present when the exact ID lookup ran, even with no matches. The messages array holds one row for each sender who used the ID, in admission order, up to 100.",
         format: "tid",
         type: "string",
       }).pipe(Schema.brand("Lexicon:tid"))

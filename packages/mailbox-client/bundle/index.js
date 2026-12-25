@@ -7687,7 +7687,7 @@ var Output21 = lexObject(
     ),
     matchedId: Schema65.optionalKey(
       lexString({
-        description: "Present when the exact ID lookup ran, even with no matches. The messages array contains at most two rows, enough to detect an ID shared by different senders.",
+        description: "Present when the exact ID lookup ran, even with no matches. The messages array holds one row for each sender who used the ID, in admission order, up to 100.",
         format: "tid",
         type: "string"
       }).pipe(Schema65.brand("Lexicon:tid"))

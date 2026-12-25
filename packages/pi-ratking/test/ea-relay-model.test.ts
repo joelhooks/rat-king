@@ -246,6 +246,7 @@ it.effect.prop(
                 verified: step.verified,
               },
               {
+                claim: Effect.succeed,
                 deliver: (inbound, settled) =>
                   Effect.sync(() => {
                     expect(settled).toBe(false);

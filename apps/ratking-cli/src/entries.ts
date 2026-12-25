@@ -1,13 +1,14 @@
 import type { Inbound, InboundRecord } from "@rat-king/ratking-client/payload";
 import type { ReceivedMail } from "@rat-king/ratking-client/received-mail";
+import { realId } from "@rat-king/ratking-client/shared-id";
 import { Option } from "effect";
 
 import { isRecord } from "./render.ts";
 
 export const threadOf = (received: Inbound | InboundRecord) =>
   isRecord(received)
-    ? received.id
-    : (received.reply?.root ?? received.thread ?? received.id);
+    ? realId(received)
+    : (received.reply?.root ?? received.thread ?? realId(received));
 
 export const entryDocument = (
   entry: ReceivedMail & { readonly state: string }

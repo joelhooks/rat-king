@@ -15,8 +15,15 @@ import {
 } from "@rat-king/ratking-client/operations";
 import { quoteMail } from "@rat-king/ratking-client/quoted-mail";
 import { Inbox, NotDelivered, RatKing } from "@rat-king/ratking-client/ratking";
-import type { Delivered, Peeked } from "@rat-king/ratking-client/ratking";
+import type { Delivered, Peek, Peeked } from "@rat-king/ratking-client/ratking";
 import { recordSent, sentBy } from "@rat-king/ratking-client/sent";
+import {
+  mailKey,
+  oneEach,
+  realId,
+  sharedReason,
+  unopened,
+} from "@rat-king/ratking-client/shared-id";
 import { withSummaryLead } from "@rat-king/ratking-client/summary";
 import { deadLetter } from "@rat-king/ratking-client/t3-dead-letter";
 import type { FailedSend } from "@rat-king/ratking-client/t3-dead-letter";
@@ -25,10 +32,12 @@ import type { SigningServices } from "@rat-king/ratking-client/t3-signer";
 import { threadIdentity } from "@rat-king/ratking-client/t3-signer";
 import type { FileSystem, Path } from "effect";
 import {
+  Array,
   Effect,
   Layer,
   Option,
   Predicate,
+  Result,
   Schema,
   SynchronizedRef,
 } from "effect";
@@ -159,10 +168,25 @@ const t3Tools = Toolkit.make(
   tools.tools.pending
 );
 
+const keyOf = ({ received }: Peeked) => mailKey(received.did, realId(received));
+
+const withRef = (messages: readonly Peeked[], ref: string) =>
+  oneEach(messages, ref, ({ received }) => received);
+
+const shared = (
+  ref: string,
+  found: readonly Peeked[],
+  closed: ReturnType<typeof unopened> = []
+) => ({
+  failed: "AmbiguousId",
+  next: "Repeat the call with the id of the message you mean.",
+  why: sharedReason(ref, [...found.map(({ received }) => received), ...closed]),
+});
+
 const rootOf = ({ received }: Peeked) =>
   "record" in received
-    ? received.id
-    : (received.reply?.root ?? received.thread ?? received.id);
+    ? realId(received)
+    : (received.reply?.root ?? received.thread ?? realId(received));
 
 export const entry = (item: Peeked) => {
   const { received } = item;
@@ -427,12 +451,14 @@ const makeHandlers = Effect.fn("RatkingMcp.makeHandlers")(
         yield* recordSent(
           parent === undefined
             ? record
-            : { ...record, replyTo: parent.received.id }
+            : { ...record, replyTo: realId(parent.received) }
         );
       });
 
     const pages = Effect.gen(function* pages() {
-      const found: { afterSeq: number; messages: readonly Peeked[] }[] = [];
+      const found: (Pick<Peek, "messages" | "unreadable"> & {
+        readonly afterSeq: number;
+      })[] = [];
 
       let afterSeq = 0;
 
@@ -442,7 +468,11 @@ const makeHandlers = Effect.fn("RatkingMcp.makeHandlers")(
           all: true,
         });
 
-        found.push({ afterSeq, messages: page.messages });
+        found.push({
+          afterSeq,
+          messages: page.messages,
+          unreadable: page.unreadable,
+        });
 
         if (page.hasMore !== true) {
           return found;
@@ -481,52 +511,73 @@ const makeHandlers = Effect.fn("RatkingMcp.makeHandlers")(
         citizen === undefined
           ? named(
               Effect.gen(function* acknowledge() {
-                const requested = new Set(ids);
                 const history = yield* pages;
+                const messages = history.flatMap((page) => page.messages);
+                const wanted = new Map<string, string>();
+                const settled = new Set<string>();
 
-                const available = new Set(
-                  history.flatMap((page) =>
-                    page.messages
-                      .filter(
-                        (item) =>
-                          item.state === "accepted" ||
-                          item.state === "delivered"
-                      )
-                      .map((item) => item.received.id)
-                  )
-                );
+                for (const ref of ids) {
+                  const found = withRef(messages, ref);
+                  const [item] = found;
 
-                if (ids.some((id) => !available.has(id))) {
-                  return yield* new NotDelivered({
-                    code: "NotAttempted",
-                    reason:
-                      "Some ids are not unsettled mail. Use inbox with its cursor; nothing was acknowledged.",
-                  });
+                  if (found.length > 1) {
+                    return yield* new NotDelivered({
+                      code: "NotAttempted",
+                      reason: `${shared(ref, found).why}. Nothing was acknowledged`,
+                    });
+                  }
+
+                  if (
+                    item === undefined ||
+                    (item.state !== "accepted" && item.state !== "delivered")
+                  ) {
+                    return yield* new NotDelivered({
+                      code: "NotAttempted",
+                      reason:
+                        "Some ids are not unsettled mail. Use inbox with its cursor; nothing was acknowledged.",
+                    });
+                  }
+
+                  wanted.set(ref, keyOf(item));
                 }
 
-                const acked: string[] = [];
+                const keys = new Set(wanted.values());
 
                 for (const page of history) {
-                  if (
-                    !page.messages.some((item) =>
-                      requested.has(item.received.id)
-                    )
-                  ) {
+                  if (!page.messages.some((item) => keys.has(keyOf(item)))) {
                     continue;
                   }
 
                   yield* inbox.hold(
-                    (item, ack) =>
-                      requested.has(item.received.id)
+                    (item, ack) => {
+                      const key = keyOf(item);
+
+                      return keys.has(key)
                         ? Effect.andThen(
                             ack,
                             Effect.sync(() => {
-                              acked.push(item.received.id);
+                              settled.add(key);
                             })
                           )
-                        : Effect.void,
+                        : Effect.void;
+                    },
                     { afterSeq: page.afterSeq, session: `mcp-${process.pid}` }
                   );
+                }
+
+                const [acked, missed] = Array.partition(ids, (id) => {
+                  const key = wanted.get(id);
+
+                  return key !== undefined && settled.has(key)
+                    ? Result.succeed(id)
+                    : Result.fail(id);
+                });
+
+                if (missed.length > 0) {
+                  return yield* new NotDelivered({
+                    code: "Partial",
+                    reason: `Not acknowledged: ${missed.join(", ")}. Acknowledged: ${acked.join(", ") || "none"}. Use inbox to see what is still open.`,
+                  });
                 }
 
                 return { acked };
@@ -619,17 +670,24 @@ const makeHandlers = Effect.fn("RatkingMcp.makeHandlers")(
         named(
           pages.pipe(
             Effect.map((history) => {
-              const found = history
-                .flatMap((page) => page.messages)
-                .find((item) => item.received.id === id);
+              const found = withRef(
+                history.flatMap((page) => page.messages),
+                id
+              );
 
-              return found === undefined
-                ? {
-                    failed: "NoSuchMessage",
-                    next: "Use inbox and its after cursor to find a full id.",
-                    why: "No such message in mailbox history.",
-                  }
-                : { message: entry(found) };
+              const [item] = found;
+
+              if (item === undefined) {
+                return {
+                  failed: "NoSuchMessage",
+                  next: "Use inbox and its after cursor to find a full id.",
+                  why: "No such message in mailbox history.",
+                };
+              }
+
+              return found.length > 1
+                ? shared(id, found)
+                : { message: entry(item) };
             })
           )
         ),
@@ -640,9 +698,28 @@ const makeHandlers = Effect.fn("RatkingMcp.makeHandlers")(
           Effect.gen(function* reply() {
             const history = yield* pages;
 
-            const parent = history
-              .flatMap((page) => page.messages)
-              .find((item) => item.received.id === args.replyTo);
+            const found = withRef(
+              history.flatMap((page) => page.messages),
+              args.replyTo
+            );
+
+            const wanted = found.filter(
+              ({ received }) =>
+                received.from === args.to || received.did === args.to
+            );
+
+            const closed = unopened(
+              args.replyTo,
+              found.map(({ received }) => received),
+              history.flatMap((page) => page.unreadable)
+            );
+
+            const several = found.length + closed.length > 1;
+            const [parent, ...others] = several ? wanted : found;
+
+            if (several && (parent === undefined || others.length > 0)) {
+              return shared(args.replyTo, found, closed);
+            }
 
             if (parent === undefined) {
               return {
@@ -656,7 +733,7 @@ const makeHandlers = Effect.fn("RatkingMcp.makeHandlers")(
 
             const replyOptions: NonNullable<
               Parameters<typeof ratking.reply>[2]
-            > = { ...options };
+            > = { ...options, senderDid: parent.received.did };
 
             if (args.replyAll !== undefined) {
               Object.assign(replyOptions, { replyAll: args.replyAll });
@@ -667,7 +744,7 @@ const makeHandlers = Effect.fn("RatkingMcp.makeHandlers")(
             }
 
             const delivered = yield* ratking.reply(
-              args.replyTo,
+              realId(parent.received),
               withSummaryLead(clamp?.full, args.message) ?? "",
               replyOptions
             );
@@ -707,13 +784,20 @@ const makeHandlers = Effect.fn("RatkingMcp.makeHandlers")(
           Effect.gen(function* thread() {
             const history = (yield* pages).flatMap((page) => page.messages);
 
-            const matches = history.filter((item) =>
-              item.received.id.startsWith(id)
-            );
+            const exact = withRef(history, id);
 
-            const anchor =
-              matches.find((item) => item.received.id === id) ??
-              (matches.length === 1 ? matches[0] : undefined);
+            if (exact.length > 1) {
+              return shared(id, exact);
+            }
+
+            const matches =
+              exact.length === 1
+                ? exact
+                : history.filter((item) =>
+                    realId(item.received).startsWith(id)
+                  );
+
+            const anchor = matches.length === 1 ? matches[0] : undefined;
 
             if (anchor === undefined) {
               return {

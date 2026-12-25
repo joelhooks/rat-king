@@ -1,10 +1,20 @@
 import { ReplyRef } from "@rat-king/mailbox-client/payload";
 import type { ReplyRefValue } from "@rat-king/mailbox-client/payload";
-import { Context, Deferred, Effect, Layer, Option, Schema } from "effect";
+import {
+  Clock,
+  Context,
+  Deferred,
+  Effect,
+  identity,
+  Layer,
+  Option,
+  Schema,
+} from "effect";
 
 import type { PendingAskValue } from "./asks.ts";
 import { inboundReply, PassSource, RelaySource } from "./payload.ts";
 import type { Inbound } from "./payload.ts";
+import { fromTheFuture, localId, oneEach, realId } from "./shared-id.ts";
 
 export interface Reply {
   readonly id: string;
@@ -17,6 +27,7 @@ export interface Received {
   readonly threadRouter?: NonNullable<Inbound["threadRouter"]>;
   readonly via?: NonNullable<Inbound["via"]>;
   readonly originalId?: string;
+  readonly sharedId?: string;
   readonly relay?: NonNullable<Inbound["relay"]>;
   readonly id: string;
   readonly from: string;
@@ -39,12 +50,15 @@ export const ThreadJournal = Schema.Array(
     ccNames: Schema.optionalKey(Schema.Array(Schema.String)),
     did: Schema.String,
     directAsk: Schema.optionalKey(Schema.Boolean),
+    droppedThrough: Schema.optionalKey(Schema.String),
+    forwardedThrough: Schema.optionalKey(Schema.String),
     from: Schema.String,
     id: Schema.String,
     originalId: Schema.optionalKey(Schema.String),
     preview: Schema.String,
     relay: Schema.optionalKey(RelaySource),
     reply: Schema.optionalKey(ReplyRef),
+    sharedId: Schema.optionalKey(Schema.String),
     thread: Schema.optionalKey(Schema.String),
     threadRouter: Schema.optionalKey(RelaySource),
     to: Schema.optionalKey(Schema.String),
@@ -52,9 +66,22 @@ export const ThreadJournal = Schema.Array(
   })
 );
 
+export interface ClaimedId {
+  readonly id: string;
+  readonly sharedId?: string;
+}
+
+export interface Dropped {
+  readonly direct: boolean;
+  readonly forwarded: boolean;
+}
+
 export interface ThreadsApi {
   readonly snapshot: Effect.Effect<typeof ThreadJournal.Type>;
-  readonly restore: (entries: typeof ThreadJournal.Type) => Effect.Effect<void>;
+  readonly restore: (
+    entries: typeof ThreadJournal.Type,
+    forwards?: boolean
+  ) => Effect.Effect<void>;
   readonly wait: (
     id: string,
     did: string
@@ -62,7 +89,17 @@ export interface ThreadsApi {
   readonly forget: (id: string) => Effect.Effect<void>;
   readonly settle: (inbound: Inbound) => Effect.Effect<boolean>;
   readonly remember: (inbound: Inbound) => Effect.Effect<void>;
-  readonly lookup: (id: string) => Effect.Effect<Option.Option<Received>>;
+  readonly lookup: (
+    id: string,
+    did?: string
+  ) => Effect.Effect<Option.Option<Received>>;
+  readonly claim: (
+    id: string,
+    did: string,
+    taken?: boolean
+  ) => Effect.Effect<ClaimedId>;
+  readonly dropped: (id: string) => Effect.Effect<Dropped>;
+  readonly matching: (ref: string) => Effect.Effect<readonly Received[]>;
   readonly answer: (id: string) => Effect.Effect<void>;
   readonly pending: Effect.Effect<readonly Received[]>;
 }
@@ -97,6 +134,21 @@ export const replyRecipients = (
 
 const keep = 200;
 
+const RESERVATIONS = 1000;
+
+const later = (left: string, right: string) => (left > right ? left : right);
+
+const claimOf = (record: ClaimedId): ClaimedId =>
+  record.sharedId === undefined
+    ? { id: record.id }
+    : { id: record.id, sharedId: record.sharedId };
+
+const passedOn = (record: Received) =>
+  record.relay !== undefined || record.threadRouter !== undefined;
+
+const closedIn = (received: ReadonlyMap<string, Received>) =>
+  [...received.values()].filter((entry) => !entry.ask || entry.answered);
+
 export class Threads extends Context.Service<Threads, ThreadsApi>()(
   "pi-ratking/Threads"
 ) {}
@@ -108,6 +160,58 @@ const makeThreads = Effect.sync((): ThreadsApi => {
   >();
 
   const received = new Map<string, Received>();
+  const reserved = new Map<string, string>();
+  let droppedThrough = "";
+  let forwardedThrough = "";
+
+  const store = (record: Received, now: number) => {
+    const answered = received.get(record.id)?.answered ?? false;
+
+    received.delete(record.id);
+    received.set(record.id, { ...record, answered });
+
+    if (reserved.get(record.id) === record.did) {
+      reserved.delete(record.id);
+    }
+
+    for (const entry of closedIn(received).slice(0, -keep)) {
+      const used = realId(entry);
+
+      received.delete(entry.id);
+
+      if (fromTheFuture(used, now)) {
+        continue;
+      }
+
+      if (passedOn(entry)) {
+        forwardedThrough = later(used, forwardedThrough);
+      } else {
+        droppedThrough = later(used, droppedThrough);
+      }
+    }
+  };
+
+  const claimed = (id: string, did: string, taken: boolean): ClaimedId => {
+    const mine = [...received.values()].find(
+      (record) => record.did === did && realId(record) === id
+    );
+
+    if (mine !== undefined) {
+      return claimOf(mine);
+    }
+
+    if (taken || received.has(id) || (reserved.get(id) ?? did) !== did) {
+      return { id: localId(id, did), sharedId: id };
+    }
+
+    reserved.set(id, did);
+
+    for (const oldest of [...reserved.keys()].slice(0, -RESERVATIONS)) {
+      reserved.delete(oldest);
+    }
+
+    return { id };
+  };
 
   return {
     answer: (id) =>
@@ -118,22 +222,42 @@ const makeThreads = Effect.sync((): ThreadsApi => {
           received.set(id, { ...record, answered: true });
         }
       }),
+    claim: (id, did, taken = false) =>
+      Clock.currentTimeMillis.pipe(
+        Effect.map((now) => claimed(id, did, taken || fromTheFuture(id, now)))
+      ),
+    dropped: (id) =>
+      Clock.currentTimeMillis.pipe(
+        Effect.map((now) => ({
+          direct: id <= droppedThrough || fromTheFuture(id, now),
+          forwarded: id <= forwardedThrough,
+        }))
+      ),
     forget: (id) =>
       Effect.sync(() => {
         waiters.delete(id);
       }),
-    lookup: (id) =>
-      Effect.sync(() =>
-        Option.fromNullishOr(
-          received.get(id) ??
-            [...received.values()].find((record) => record.originalId === id)
-        )
-      ),
+    lookup: (id, did) =>
+      Effect.sync(() => {
+        const entries = [...received.values()];
+
+        return Option.fromNullishOr(
+          entries.find(
+            (record) => record.did === did && realId(record) === id
+          ) ??
+            received.get(id) ??
+            entries.find((record) => record.originalId === id)
+        );
+      }),
+    matching: (ref) =>
+      Effect.sync(() => oneEach([...received.values()], ref, identity)),
     pending: Effect.sync(() =>
       [...received.values()].filter((record) => record.ask && !record.answered)
     ),
     remember: (inbound) =>
-      Effect.sync(() => {
+      Effect.gen(function* rememberMail() {
+        const now = yield* Clock.currentTimeMillis;
+
         const record: Received = {
           answered: false,
           ask: inbound.kind === "ask",
@@ -162,6 +286,8 @@ const makeThreads = Effect.sync((): ThreadsApi => {
           Object.assign(record, { originalId: inbound.originalId });
         }
 
+        Object.assign(record, claimOf(inbound));
+
         if (inbound.ccNames !== undefined) {
           Object.assign(record, { ccNames: inbound.ccNames });
         }
@@ -189,25 +315,44 @@ const makeThreads = Effect.sync((): ThreadsApi => {
           Object.assign(record, { relay: inbound.relay });
         }
 
-        received.set(inbound.id, {
-          ...record,
-          answered: received.get(inbound.id)?.answered ?? false,
-        });
-
-        const closed = [...received.values()].filter(
-          (entry) => !entry.ask || entry.answered
-        );
-
-        for (const entry of closed.slice(0, -keep)) {
-          received.delete(entry.id);
-        }
+        store(record, now);
       }),
-    restore: (entries) =>
-      Effect.sync(() => {
-        received.clear();
+    restore: (entries, forwards = false) =>
+      Effect.gen(function* restoreList() {
+        const now = yield* Clock.currentTimeMillis;
 
-        for (const entry of entries) {
+        received.clear();
+        reserved.clear();
+        droppedThrough = "";
+        forwardedThrough = "";
+
+        for (const {
+          droppedThrough: direct = "",
+          forwardedThrough: forwarded = "",
+          ...entry
+        } of entries) {
+          droppedThrough = later(direct, droppedThrough);
+          forwardedThrough = later(forwarded, forwardedThrough);
           received.set(entry.id, entry);
+        }
+
+        const closed = closedIn(received);
+
+        if (
+          closed.length >= keep &&
+          droppedThrough === "" &&
+          forwardedThrough === ""
+        ) {
+          droppedThrough =
+            closed
+              .map(realId)
+              .filter((used) => !fromTheFuture(used, now))
+              .toSorted()
+              .at(-1) ?? "";
+          forwardedThrough =
+            forwards || [...received.values()].some(passedOn)
+              ? (closed[0]?.id ?? "")
+              : "";
         }
       }),
     settle: (inbound) =>
@@ -235,7 +380,13 @@ const makeThreads = Effect.sync((): ThreadsApi => {
           id: inbound.id,
         });
       }),
-    snapshot: Effect.sync(() => [...received.values()]),
+    snapshot: Effect.sync(() =>
+      [...received.values()].map((record, index) =>
+        index === 0 && (droppedThrough !== "" || forwardedThrough !== "")
+          ? { ...record, droppedThrough, forwardedThrough }
+          : record
+      )
+    ),
     wait: (id, did) =>
       Effect.gen(function* register() {
         const reply = yield* Deferred.make<Reply>();

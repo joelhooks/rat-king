@@ -12,6 +12,7 @@ import {
   T3_PROBE_MARKER,
 } from "@rat-king/ratking-client/ratking";
 import type { HeldDelivery, Peeked } from "@rat-king/ratking-client/ratking";
+import type { ShownBy } from "@rat-king/ratking-client/shared-id";
 import { Enrollment, ThreadId } from "@rat-king/ratking-client/t3-enrollment";
 import type { EnrollmentValue } from "@rat-king/ratking-client/t3-enrollment";
 import {
@@ -36,7 +37,7 @@ import {
 } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { TestClock } from "effect/testing";
-import { expect } from "vitest";
+import { expect, vi } from "vitest";
 
 import { identity } from "../../../packages/mailbox-client/test/identity.ts";
 import { harness } from "../../../packages/pi-ratking/test/harness.ts";
@@ -346,12 +347,13 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
 
   let ready = Effect.void;
   let retrying = Effect.void;
+  let shownBy: ShownBy | undefined;
   const sentAt: number[] = [];
 
   const follow: Follow = (handler, options) =>
     Effect.sync(() => {
       deliver = handler;
-      ({ ready, retrying } = options);
+      ({ ready, retrying, shownBy } = options);
       cursors.push(options.afterSeq ?? 0);
     }).pipe(Effect.andThen(Effect.never));
 
@@ -710,12 +712,49 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
     receipts,
     retry: () => retrying,
     sentAt,
+    shownBy: (id: string) => shownBy?.(id) ?? Effect.die("no reader"),
     state,
     takeHint,
   };
 });
 
 const tick = TestClock.adjust("15 seconds");
+
+it.effect(
+  "the relay tells its reader who the thread saw each id from, and calls it somebody unknown when the journal can't be read",
+  () =>
+    Effect.gen(function* holders() {
+      const { add, loop, receipts, shownBy, state } = yield* modelRig();
+      const { keptFrom } = receipts;
+      let broken = false;
+
+      vi.spyOn(receipts, "keptFrom").mockImplementation((name, id) =>
+        broken
+          ? Effect.fail(new RelayFault({ reason: "fake" }))
+          : keptFrom(name, id)
+      );
+      state.ready = true;
+      state.wake = "on";
+      yield* Effect.forkScoped(loop);
+      yield* TestClock.adjust(1);
+      yield* add(1);
+      yield* add(2, "vip");
+      yield* tick;
+
+      expect(yield* shownBy("mail-1")).toEqual({
+        did: "did:example:sender",
+        name: "sender",
+      });
+      expect(yield* shownBy("mail-2")).toEqual({
+        did: "did:example:vip",
+        name: "vip",
+      });
+      expect(yield* shownBy("mail-3")).toBeUndefined();
+
+      broken = true;
+      expect(yield* shownBy("mail-3")).toEqual({});
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
 
 it.effect.prop(
   "only drained, active and unblocked seats advertise wake guidance until policy or retirement removes it",

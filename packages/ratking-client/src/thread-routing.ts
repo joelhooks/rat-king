@@ -7,6 +7,7 @@ import type { SettingsValue, ThreadRoutingValue } from "./config.ts";
 import { AgentName, Did } from "./name.ts";
 import type { Inbound, InboundRecord } from "./payload.ts";
 import { RelayRecord, relayedInbound, relayRecord } from "./relay.ts";
+import { realId } from "./shared-id.ts";
 
 export const ThreadOperation = Schema.Literals([
   "claim",
@@ -102,7 +103,7 @@ export const threadLifecycle = createMachine({
 export const threadKey = (inbound: Inbound) =>
   inbound.thread ??
   inbound.reply?.root ??
-  Option.getOrElse(inbound.replyTo, () => inbound.id);
+  Option.getOrElse(inbound.replyTo, () => realId(inbound));
 
 export const threadEnabled = (config: ThreadRoutingValue, inbound: Inbound) =>
   inbound.verified &&
@@ -118,7 +119,7 @@ const direct = (config: ThreadRoutingValue, inbound: Inbound) =>
   inbound.kind === "data" ||
   inbound.noReply === true ||
   inbound.askSummary !== undefined ||
-  (threadKey(inbound) === inbound.id && Option.isNone(inbound.replyTo)) ||
+  (threadKey(inbound) === realId(inbound) && Option.isNone(inbound.replyTo)) ||
   new RegExp(`(?:^|\\s)@${config.name}(?=\\s|[.,:!?]|$)`, "u").test(
     `${Option.getOrElse(inbound.summary, () => "")}\n${inbound.body}`
   );

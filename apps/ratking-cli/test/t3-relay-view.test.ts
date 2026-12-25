@@ -145,6 +145,7 @@ it.live.prop(
         replyAll: [],
         role: "to" as const,
         sender: "sender",
+        senderDid: "did:web:sender.example.invalid",
         seq,
         summary: "held",
         verdict: "Later" as const,
@@ -209,6 +210,7 @@ it.effect.prop(
           replyAll: [],
           role: "to",
           sender: "sender",
+          senderDid: "did:web:sender.example.invalid",
           seq: 1,
           summary: "redelivery",
           verdict: "Next",
@@ -284,6 +286,7 @@ it.effect.prop(
           replyAll: [],
           role: "to",
           sender: "sender",
+          senderDid: "did:web:sender.example.invalid",
           seq: 1,
           summary: "held",
           verdict: "Now",
@@ -591,6 +594,7 @@ const heldRow = {
   replyAll: [],
   role: "to" as const,
   sender: "peer",
+  senderDid: "did:web:sender.example.invalid",
   seq: 1,
   summary: "held",
   verdict: "Now" as const,
@@ -671,5 +675,35 @@ it.effect(
         held: "Barnum",
         "rolled-back": null,
       });
+    }).pipe(Effect.scoped)
+);
+
+it.effect(
+  "the journal says who an id was shown for: by name for rows from release 37, by DID for new ones, as somebody unknown when no sender was kept, and not at all for ids it never had",
+  () =>
+    Effect.gen(function* holders() {
+      const db = yield* store;
+      const receipts = journal(db);
+      db.exec(release37);
+      const insert = db.prepare(release37Insert);
+      insert.run(SEAT.name, "old", "peer");
+      insert.run(SEAT.name, "unnamed", null);
+      yield* receipts.init;
+      yield* receipts.observe(SEAT.name, { ...heldRow, mailId: "new" }, 30);
+
+      const holder = (id: string) => receipts.keptFrom(SEAT.name, id);
+
+      expect(yield* holder("old")).toEqual({ name: "peer" });
+      expect(yield* holder("new")).toEqual({
+        did: heldRow.senderDid,
+        name: "peer",
+      });
+      yield* receipts.quarantine(SEAT.name, "quarantined");
+      expect(yield* holder("unnamed")).toEqual({});
+      expect(yield* holder("quarantined")).toEqual({});
+      expect(yield* holder("never")).toBeUndefined();
+      expect(
+        yield* receipts.keptFrom("project/t3-76543210", "new")
+      ).toBeUndefined();
     }).pipe(Effect.scoped)
 );

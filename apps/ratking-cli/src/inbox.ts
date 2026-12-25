@@ -4,9 +4,16 @@ import {
   Inbox,
   isMessageId,
 } from "@rat-king/ratking-client/ratking";
-import type { Peeked } from "@rat-king/ratking-client/ratking";
+import type { Peek, Peeked } from "@rat-king/ratking-client/ratking";
 import type { ReceivedMail } from "@rat-king/ratking-client/received-mail";
 import { sentBy } from "@rat-king/ratking-client/sent";
+import {
+  oneEach,
+  realId,
+  refParts,
+  sharedReason,
+  unopened,
+} from "@rat-king/ratking-client/shared-id";
 import { Console, Effect, Option, Result, Schema } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
 
@@ -36,6 +43,35 @@ const ambiguous = (id: string, ids: readonly string[]) =>
     reason: `${id} matches ${ids.length} messages: ${ids.map(short).join(", ")}. Use more characters`,
   });
 
+const withRef = (entries: readonly Peeked[], ref: string) =>
+  oneEach(entries, ref, ({ received }) => received);
+
+const oneOf = (
+  id: string,
+  found: readonly Peeked[],
+  to?: string,
+  unreadable: Peek["unreadable"] = []
+) => {
+  const mails = found.map(({ received }) => received);
+  const closed = unopened(id, mails, unreadable);
+
+  const [entry, ...others] =
+    found.length + closed.length > 1
+      ? found.filter(
+          ({ received }) => received.from === to || received.did === to
+        )
+      : found;
+
+  return entry === undefined || others.length > 0
+    ? Effect.fail(
+        new AskFailed({
+          code: "AmbiguousId",
+          reason: sharedReason(id, [...mails, ...closed]),
+        })
+      )
+    : Effect.succeed(entry);
+};
+
 export const locate = Effect.fn("RatkingCli.locate")(function* locate(
   id: string
 ) {
@@ -51,13 +87,24 @@ export const locate = Effect.fn("RatkingCli.locate")(function* locate(
       reason: `Could not confirm message ${id}: ${searched(pages)} throughSeq ${throughSeq}; the search did not reach the end. Continue with ratking inbox --all --after ${throughSeq}`,
     });
 
+  const sharing = (found: readonly Peeked[]) =>
+    isMessageId(id) && found.some(({ received }) => realId(received) === id)
+      ? inbox.readPage({ id, scope: "history" }).pipe(
+          Effect.map((page) => withRef([...found, ...page.messages], id)),
+          Effect.orElseSucceed(() => found)
+        )
+      : Effect.succeed(found);
+
   return yield* Effect.gen(function* search() {
     const recent = yield* inbox.peek();
 
-    const unread = recent.messages.find((entry) => entry.received.id === id);
+    const unread = withRef(recent.messages, id);
 
-    if (unread !== undefined) {
-      return { entry: unread, history: recent.messages };
+    if (unread.length > 0) {
+      return {
+        entry: yield* oneOf(id, yield* sharing(unread)),
+        history: recent.messages,
+      };
     }
 
     const history: Peeked[] = [];
@@ -71,10 +118,10 @@ export const locate = Effect.fn("RatkingCli.locate")(function* locate(
 
       history.push(...page.messages);
 
-      const exact = page.messages.find((entry) => entry.received.id === id);
+      const exact = withRef(page.messages, id);
 
-      if (exact !== undefined) {
-        return { entry: exact, history };
+      if (exact.length > 0) {
+        return { entry: yield* oneOf(id, yield* sharing(exact)), history };
       }
 
       if (page.hasMore !== true) {
@@ -188,11 +235,20 @@ export const inboxCommand = Command.make(
   Command.withSubcommands([exportCommand])
 );
 
-export const locateRead = Effect.fn("RatkingCli.locateRead")(
-  function* locateRead(id: string, pageCap = HISTORY_PAGE_CAP) {
+interface Search {
+  readonly pageCap?: number;
+  readonly to?: string | undefined;
+}
+
+const searchHistory = Effect.fn("RatkingCli.searchHistory")(
+  function* searchHistory(
+    id: string,
+    { pageCap = HISTORY_PAGE_CAP, to }: Search
+  ) {
     const inbox = yield* Inbox;
 
-    const exact = isMessageId(id);
+    const { id: used } = refParts(id);
+    const exact = isMessageId(used);
 
     let pages = 0;
 
@@ -218,20 +274,26 @@ export const locateRead = Effect.fn("RatkingCli.locateRead")(
 
         pages += 1;
 
-        if (page.matchedId !== undefined && page.matchedId !== id) {
+        if (page.matchedId !== undefined && page.matchedId !== used) {
           return yield* incomplete("the mailbox confirmed a different ID");
         }
 
+        const sharers = withRef(page.messages, id);
+
+        if (exact && sharers.length > 0) {
+          return yield* oneOf(id, sharers, to, page.unreadable);
+        }
+
         const ids = [
-          ...page.messages.map(({ received }) => received.id),
+          ...page.messages.map(({ received }) => realId(received)),
           ...page.unreadable.map((entry) => entry.id),
         ];
 
         if (found !== undefined) {
-          ids.push(found.received.id);
+          ids.push(realId(found.received));
         }
 
-        if (ids.length > 1 && (page.matchedId === id || !exact)) {
+        if (ids.length > 1 && (page.matchedId === used || !exact)) {
           return yield* ambiguous(id, ids);
         }
 
@@ -274,9 +336,16 @@ export const locateRead = Effect.fn("RatkingCli.locateRead")(
   }
 );
 
+export const locateRead = (
+  id: string,
+  pageCap = HISTORY_PAGE_CAP,
+  to?: string
+) => searchHistory(id, { pageCap, to });
+
 const REPLY_PAGE_CAP = HISTORY_PAGE_CAP * 10;
 
-export const locateReply = (id: string) => locateRead(id, REPLY_PAGE_CAP);
+export const locateReply = (id: string, to?: string) =>
+  locateRead(id, REPLY_PAGE_CAP, to);
 
 const readEntry = (
   id: string,

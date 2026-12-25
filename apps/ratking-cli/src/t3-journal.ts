@@ -89,6 +89,7 @@ export interface MailRow {
   readonly answer?: { readonly parent: string; readonly signer: string };
   readonly seq: number;
   readonly sender: string;
+  readonly senderDid: string;
   readonly senderLabel?: string;
   readonly role: "to" | "copy";
   readonly quiet: boolean;
@@ -101,6 +102,8 @@ export interface MailRow {
   readonly replyAll: readonly string[];
 }
 
+const KeptFrom = Schema.Struct({ did: Text, name: Text });
+
 const decodeDisposition = Schema.decodeUnknownSync(
   Schema.Struct({
     disposition: Schema.Literals(["accepted", "dismissed", "quarantined"]),
@@ -111,8 +114,8 @@ const labelArrives =
   "t3_mail.sender_label IS NULL AND excluded.sender_label IS NOT NULL AND t3_mail.sender IS excluded.sender";
 
 const upsertMail = `INSERT INTO t3_mail (name, mail_id, seq, seen_at, sender, role, quiet, verdict, reason,
-  digest_due_at, summary, kind, ask_expires_at, reply_all, sender_label)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  digest_due_at, summary, kind, ask_expires_at, reply_all, sender_label, sender_did)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   ON CONFLICT(name, mail_id) DO UPDATE SET verdict = excluded.verdict, reason = excluded.reason,
   digest_due_at = COALESCE(t3_mail.digest_due_at, excluded.digest_due_at),
   sender_label = CASE WHEN ${labelArrives} THEN excluded.sender_label ELSE t3_mail.sender_label END
@@ -188,7 +191,8 @@ export const journal = (db: DatabaseSync) => {
       row.kind,
       row.askExpiresAt ?? null,
       JSON.stringify(row.replyAll),
-      row.senderLabel ?? null
+      row.senderLabel ?? null,
+      row.senderDid
     );
   };
 
@@ -208,10 +212,10 @@ export const journal = (db: DatabaseSync) => {
     }
   };
 
-  const storesLabels = () =>
-    prepare(
-      "SELECT 1 FROM pragma_table_info('t3_mail') WHERE name = 'sender_label'"
-    ).get() !== undefined;
+  const stores = (column: "sender_did" | "sender_label") =>
+    prepare("SELECT 1 FROM pragma_table_info('t3_mail') WHERE name = ?").get(
+      column
+    ) !== undefined;
 
   const enableWal = local(
     "Could not enable WAL for the T3 delivery journal",
@@ -280,8 +284,10 @@ export const journal = (db: DatabaseSync) => {
     `);
 
     transaction(() => {
-      if (!storesLabels()) {
-        db.exec("ALTER TABLE t3_mail ADD COLUMN sender_label TEXT");
+      for (const column of ["sender_label", "sender_did"] as const) {
+        if (!stores(column)) {
+          db.exec(`ALTER TABLE t3_mail ADD COLUMN ${column} TEXT`);
+        }
       }
     });
   });
@@ -461,6 +467,27 @@ export const journal = (db: DatabaseSync) => {
         });
       }),
     init: Effect.andThen(enableWal, init),
+    keptFrom: (name: string, mailId: string) =>
+      local("Could not read who sent journaled T3 mail", () => {
+        const row = Schema.decodeUnknownSync(Schema.UndefinedOr(KeptFrom))(
+          prepare(
+            "SELECT sender_did AS did, sender AS name FROM t3_mail WHERE name = ? AND mail_id = ?"
+          ).get(name, mailId)
+        );
+
+        if (row !== undefined) {
+          return {
+            ...(row.did === null ? undefined : { did: row.did }),
+            ...(row.name === null ? undefined : { name: row.name }),
+          };
+        }
+
+        const settled = prepare(
+          "SELECT 1 FROM t3_seen WHERE name = ? AND id = ?"
+        ).get(name, mailId);
+
+        return settled === undefined ? undefined : {};
+      }),
     lastNotice: (name: string, kind: HourlyNotice, now: number) =>
       local("Could not read the last T3 relay notice", () => {
         const row = prepare(
@@ -477,7 +504,7 @@ export const journal = (db: DatabaseSync) => {
         Schema.decodeUnknownSync(Schema.Array(StoredMail))(
           prepare(
             `SELECT mail_id AS mailId, seq, seen_at AS seenAt, sender, role, quiet, verdict, reason,
-              ${storesLabels() ? "sender_label" : "NULL"} AS senderLabel,
+              ${stores("sender_label") ? "sender_label" : "NULL"} AS senderLabel,
               digest_due_at AS dueAt, summary, kind, ask_expires_at AS askExpiresAt, reply_all AS replyAll,
               run_id AS runId, message_id AS messageId, accepted_at AS acceptedAt,
               EXISTS (SELECT 1 FROM t3_seen WHERE t3_seen.name = t3_mail.name AND t3_seen.id = t3_mail.mail_id

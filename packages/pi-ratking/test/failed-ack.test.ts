@@ -192,8 +192,8 @@ it.effect(
         const shown: string[] = [];
 
         while (shown.length <= ACK_RETRY_LIMIT) {
-          yield* box.add("peer");
-          shown.push(yield* pi.show);
+          shown.push(yield* box.add("peer"));
+          yield* pi.show;
         }
 
         expect(pi.drained()).toBe(false);

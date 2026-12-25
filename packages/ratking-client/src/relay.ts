@@ -5,6 +5,8 @@ import type { RelaySettingValue } from "./config.ts";
 import { addressedElsewhere } from "./name.ts";
 import { Kind, PassSource } from "./payload.ts";
 import type { Inbound, InboundRecord, LexiconRecordValue } from "./payload.ts";
+import { mailKey, realId } from "./shared-id.ts";
+import type { MailRef } from "./shared-id.ts";
 
 export const RelayRecord = Schema.Struct({
   $type: Schema.Literal("sh.mschf.ratking.relay#message"),
@@ -54,6 +56,7 @@ export const copiesOutbound = (
 
 export const RelayHandled = Schema.Struct({
   $type: Schema.Literal("sh.mschf.ratking.relay#handled"),
+  did: Schema.optionalKey(Schema.String),
   id: Schema.String,
 });
 
@@ -84,7 +87,7 @@ export const relayRecord = (
     did: inbound.did,
     encrypted,
     from: inbound.from,
-    id: inbound.id,
+    id: realId(inbound),
     kind: inbound.kind,
     label: Option.getOrNull(inbound.label),
     replyTo: Option.getOrNull(inbound.replyTo),
@@ -241,6 +244,7 @@ export const deliverRelay = (
   ownName: string,
   inbound: InboundRecord,
   ports: {
+    readonly claim: (original: Inbound) => Effect.Effect<Inbound>;
     readonly remember: (original: Inbound) => Effect.Effect<void>;
     readonly deliver: (
       original: Inbound,
@@ -255,11 +259,13 @@ export const deliverRelay = (
       return false;
     }
 
-    if (original.value.sentBy === undefined) {
-      yield* ports.remember(original.value);
+    const claimed = yield* ports.claim(original.value);
+
+    if (claimed.sentBy === undefined) {
+      yield* ports.remember(claimed);
     }
 
-    yield* ports.deliver(original.value, false);
+    yield* ports.deliver(claimed, false);
 
     return true;
   });
@@ -309,24 +315,48 @@ export const openRelay = <E>(config: RelaySettingValue, ports: RelayPorts<E>) =>
     const mutex = yield* Semaphore.make(1);
 
     const entries = new Map(
-      (yield* ports.load).map((entry) => [entry.record.id, entry])
+      (yield* ports.load).map((entry) => [
+        mailKey(entry.record.did, entry.record.id),
+        entry,
+      ])
     );
 
-    const saveEntry = (entry: RelayEntryValue) =>
-      ports
+    const entryOf = (mail: MailRef) =>
+      entries.get(mailKey(mail.did, realId(mail)));
+
+    const confirmed = ({
+      did,
+      id,
+    }: Omit<typeof RelayHandled.Type, "$type">) => {
+      if (did !== undefined) {
+        return entries.get(mailKey(did, id));
+      }
+
+      const [entry, ...others] = [...entries.values()].filter(
+        ({ record }) => record.id === id
+      );
+
+      return others.length === 0 ? entry : undefined;
+    };
+
+    const saveEntry = (entry: RelayEntryValue) => {
+      const key = mailKey(entry.record.did, entry.record.id);
+
+      return ports
         .save([
-          ...[...entries.values()].filter(
-            (current) => current.record.id !== entry.record.id
+          ...[...entries].flatMap(([current, value]) =>
+            current === key ? [] : [value]
           ),
           entry,
         ])
         .pipe(
           Effect.andThen(
             Effect.sync(() => {
-              entries.set(entry.record.id, entry);
+              entries.set(key, entry);
             })
           )
         );
+    };
 
     const finish = (entry: RelayEntryValue, event: "handled" | "fallback") =>
       Effect.gen(function* finishEntry() {
@@ -368,32 +398,32 @@ export const openRelay = <E>(config: RelaySettingValue, ports: RelayPorts<E>) =>
             }
           })
         ),
-      closed: (id: string) =>
-        Effect.sync(() => entries.get(id)?.state === "handled"),
-      failed: (id: string) =>
+      closed: (mail: MailRef) =>
+        Effect.sync(() => entryOf(mail)?.state === "handled"),
+      failed: (mail: MailRef) =>
         mutex.withPermit(
           Effect.gen(function* failed() {
-            const entry = entries.get(id);
+            const entry = entryOf(mail);
 
             if (entry !== undefined) {
               yield* finish(entry, "fallback");
             }
           })
         ),
-      forwarded: (id: string) =>
+      forwarded: (mail: MailRef) =>
         mutex.withPermit(
           Effect.gen(function* forwarded() {
-            const entry = entries.get(id);
+            const entry = entryOf(mail);
 
             if (entry !== undefined) {
               yield* saveEntry({ ...entry, forwarded: true });
             }
           })
         ),
-      handled: (id: string) =>
+      handled: (mail: Omit<typeof RelayHandled.Type, "$type">) =>
         mutex.withPermit(
           Effect.gen(function* handled() {
-            const entry = entries.get(id);
+            const entry = confirmed(mail);
 
             if (entry !== undefined) {
               yield* finish(entry, "handled");
@@ -432,7 +462,7 @@ export const openRelay = <E>(config: RelaySettingValue, ports: RelayPorts<E>) =>
               return Option.some<LexiconRecordValue>(record);
             }
 
-            const existing = entries.get(inbound.id);
+            const existing = entryOf(inbound);
 
             if (existing !== undefined) {
               if (
@@ -472,8 +502,8 @@ export const openRelay = <E>(config: RelaySettingValue, ports: RelayPorts<E>) =>
             }
           })
         ),
-      transferred: (id: string) =>
-        Effect.sync(() => entries.get(id)?.forwarded === true),
+      transferred: (mail: MailRef) =>
+        Effect.sync(() => entryOf(mail)?.forwarded === true),
     };
 
     yield* relay.recover(yield* ports.now);
