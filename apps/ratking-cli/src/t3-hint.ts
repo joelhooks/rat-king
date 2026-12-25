@@ -146,7 +146,7 @@ export const urgentHints = ({
 
     const [first, ...others] = news;
 
-    if (first === undefined || now - takenAt < hintGap) {
+    if (first === undefined || (now >= takenAt && now - takenAt < hintGap)) {
       return null;
     }
 

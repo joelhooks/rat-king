@@ -1,0 +1,151 @@
+import { DatabaseSync } from "node:sqlite";
+
+import { DateTime, Effect, FileSystem } from "effect";
+
+const watchId = "message:awakes:watch-1:key";
+
+const monitor = { source: { kind: "monitor" } };
+
+const starters = {
+  "a message with another id": {
+    createdBy: "agent",
+    creationSource: "server",
+    id: "message:monitor:key",
+    notification: monitor,
+  },
+  "a person": {
+    createdBy: "user",
+    creationSource: "web",
+    id: "message:app",
+  },
+  "a person's app that chose a watch's id": {
+    createdBy: "user",
+    creationSource: "server",
+    id: watchId,
+    notification: monitor,
+  },
+  "a schedule": {
+    createdBy: "agent",
+    creationSource: "mcp",
+    id: "message:mcp:scheduled-task:key",
+  },
+  "a system message with a watch's id": {
+    createdBy: "system",
+    creationSource: "server",
+    id: watchId,
+    notification: monitor,
+  },
+  "a tool that chose a watch's id": {
+    createdBy: "agent",
+    creationSource: "mcp",
+    id: watchId,
+    notification: monitor,
+  },
+  "a watch": {
+    createdBy: "agent",
+    creationSource: "server",
+    id: watchId,
+    notification: monitor,
+  },
+  "another notification with a watch's id": {
+    createdBy: "agent",
+    creationSource: "server",
+    id: watchId,
+    notification: { source: { kind: "delegated_task" } },
+  },
+  "the relay": {
+    createdBy: "agent",
+    creationSource: "mcp",
+    id: "message:mcp:client",
+  },
+};
+
+export type Starter = keyof typeof starters;
+
+const iso = (at: number) => DateTime.formatIso(DateTime.makeUnsafe(at));
+
+export const t3Record = Effect.fn("Test.t3Record")(function* t3Record(
+  thread: string
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const base = yield* fs.makeTempDirectoryScoped();
+  yield* fs.makeDirectory(`${base}/userdata`);
+
+  const db = yield* Effect.acquireRelease(
+    Effect.sync(() => new DatabaseSync(`${base}/userdata/statev2.sqlite`)),
+    (open) =>
+      Effect.sync(() => {
+        open.close();
+      })
+  );
+
+  db.exec(`
+    CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, archived_at TEXT, deleted_at TEXT, created_at TEXT, updated_at TEXT, payload_json TEXT);
+    CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT, ordinal INTEGER, status TEXT, completed_at TEXT, payload_json TEXT);
+    CREATE TABLE orchestration_v2_projection_runtime_requests (thread_id TEXT, status TEXT, resolved_at TEXT);
+    CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, role TEXT, payload_json TEXT);
+    CREATE TABLE orchestration_v2_projection_provider_threads (thread_id TEXT, payload_json TEXT);
+    CREATE TABLE orchestration_v2_projection_subagents (thread_id TEXT, run_id TEXT, status TEXT, completion_delivery_state TEXT, origin TEXT);
+    CREATE TABLE orchestration_v2_projection_turn_items (thread_id TEXT, type TEXT, status TEXT, payload_json TEXT, run_id TEXT);
+  `);
+  db.prepare(
+    "INSERT INTO orchestration_v2_projection_threads VALUES (?, NULL, NULL, ?, ?, '{}')"
+  ).run(thread, iso(0), iso(0));
+
+  let runs = 0;
+
+  const writes = (createdBy: "agent" | "user", id = `message:${runs}:more`) => {
+    db.prepare(
+      "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, 'user', ?)"
+    ).run(id, thread, `run-${runs}`, JSON.stringify({ createdBy }));
+  };
+
+  return {
+    answered: (at: number) => {
+      db.prepare(
+        "INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, 'resolved', ?)"
+      ).run(thread, iso(at));
+    },
+    backgroundWork: () => {
+      db.prepare(
+        "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, '{\"pendingBackgroundTasks\":[{}]}')"
+      ).run(thread);
+    },
+    base,
+    db,
+    ends: (at: number, run = runs) => {
+      db.prepare(
+        "UPDATE orchestration_v2_projection_runs SET status = 'completed', completed_at = ? WHERE run_id = ?"
+      ).run(iso(at), `run-${run}`);
+      db.prepare(
+        "UPDATE orchestration_v2_projection_threads SET updated_at = ?"
+      ).run(iso(at));
+    },
+    latestRun: () => (runs === 0 ? null : `run-${runs}`),
+    starts: (starter: Starter, at: number) => {
+      const { id, ...message } = starters[starter];
+      runs += 1;
+
+      const userMessageId = `${id}:${runs}`;
+
+      db.prepare(
+        "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, 'running', NULL, ?)"
+      ).run(
+        `run-${runs}`,
+        thread,
+        runs,
+        JSON.stringify({ startedAt: iso(at), userMessageId })
+      );
+      db.prepare(
+        "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, 'user', ?)"
+      ).run(userMessageId, thread, `run-${runs}`, JSON.stringify(message));
+    },
+    withdrawn: (at: number) => {
+      runs += 1;
+      db.prepare(
+        "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, 'cancelled', ?, '{}')"
+      ).run(`run-${runs}`, thread, runs, iso(at));
+    },
+    writes,
+  };
+});

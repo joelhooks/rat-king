@@ -35,6 +35,7 @@ import {
   Clock,
   Config,
   Console,
+  DateTime,
   Effect,
   Fiber,
   FiberMap,
@@ -45,6 +46,7 @@ import {
   Random,
   Schedule,
   Schema,
+  Semaphore,
 } from "effect";
 
 import { clientLayer } from "./session.ts";
@@ -404,6 +406,8 @@ interface SeatOptions {
   readonly thread: string;
 }
 
+const clockAlarm = Semaphore.makeUnsafe(1);
+
 const alarmOnce = (
   receipts: SeatOptions["receipts"],
   name: string,
@@ -429,12 +433,12 @@ const alarmOnce = (
     return true;
   });
 
-const rememberNotices = (journaled: SeatOptions["receipts"], name: string) => {
-  const unsaved = new Set<string>();
+const rememberNotices = (journaled: SeatOptions["receipts"]) => {
+  const unsaved = new Map<string, string>();
 
   const saveNotices = Effect.gen(function* saveNotices() {
-    for (const key of unsaved) {
-      yield* journaled.noted(name, key);
+    for (const [key, seat] of unsaved) {
+      yield* journaled.noted(seat, key);
       unsaved.delete(key);
     }
   });
@@ -446,7 +450,7 @@ const rememberNotices = (journaled: SeatOptions["receipts"], name: string) => {
         Effect.map((saved) => {
           let last = saved;
 
-          for (const key of unsaved) {
+          for (const key of unsaved.keys()) {
             const at = key.startsWith(`${kind}:`)
               ? Number(key.slice(kind.length + 1))
               : now + 1;
@@ -459,10 +463,10 @@ const rememberNotices = (journaled: SeatOptions["receipts"], name: string) => {
           return last;
         })
       ),
-    noted: (_seat: string, ...keys: readonly string[]) =>
+    noted: (seat: string, ...keys: readonly string[]) =>
       Effect.suspend(() => {
         for (const key of keys) {
-          unsaved.add(key);
+          unsaved.set(key, seat);
         }
 
         return Effect.ignore(saveNotices);
@@ -489,7 +493,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 }: SeatOptions) {
   const { name } = record;
 
-  const { receipts, saveNotices } = rememberNotices(journaled, name);
+  const { receipts, saveNotices } = rememberNotices(journaled);
 
   const begun = new Set<string>();
 
@@ -1232,6 +1236,52 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
   let turnSeenAt = Number.NEGATIVE_INFINITY;
 
+  let clockAt = Number.POSITIVE_INFINITY;
+
+  let tooFarAhead = 0;
+
+  const correctTimes = Effect.fn("T3Relay.correctTimes")(function* correctTimes(
+    now: number
+  ) {
+    if (now >= clockAt) {
+      clockAt = now;
+
+      return;
+    }
+
+    printedAt = printedAt > now ? Number.NEGATIVE_INFINITY : printedAt;
+    turnSeenAt = Math.min(turnSeenAt, now);
+    heldSince = Math.min(heldSince, now);
+
+    const { ahead, rows, tooFar } = yield* receipts.moveBack(name, now);
+
+    clockAt = now;
+    tooFarAhead = tooFar ? ahead : 0;
+
+    if (rows > 0) {
+      yield* Effect.logWarning(
+        "T3 relay moved back times saved by a clock that was ahead",
+        { name, rows, seconds: Math.ceil(ahead / 1000) }
+      );
+    }
+  });
+
+  const reportClock = Effect.fn("T3Relay.reportClock")(function* reportClock(
+    desk: string | undefined,
+    now: number
+  ) {
+    const told = yield* clockAlarm.withPermitsIfAvailable(1)(
+      alarmOnce(receipts, "t3-relay", (summary) =>
+        desk === undefined ? Effect.succeed(false) : sendNotice(desk, summary)
+      )(
+        `clock:${day(now)}`,
+        `T3 relay's clock moved back about ${elapsed(tooFarAhead)}. That is more than a day, so it left its saved times alone, and mail in T3 threads may wait until about ${DateTime.formatIso(DateTime.makeUnsafe(now + tooFarAhead)).slice(0, 16)} UTC. Ask rats-nest to check the clock and repair the journal; first seen`
+      )
+    );
+
+    tooFarAhead = Option.getOrElse(told, () => false) ? 0 : tooFarAhead;
+  });
+
   const trustsPrinted = Effect.fn("T3Relay.trustsPrinted")(
     function* trustsPrinted(now: number, patience: number) {
       if (
@@ -1561,6 +1611,16 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
     const now = yield* Clock.currentTimeMillis;
 
+    yield* correctTimes(now).pipe(
+      Effect.tapError(({ reason }) =>
+        Effect.logWarning(
+          "T3 relay could not move back times saved by a wrong clock; it will try again",
+          { name, reason }
+        )
+      ),
+      Effect.ignore
+    );
+
     const version = inboxVersion;
 
     const personSenders = config.personSenders ?? [];
@@ -1686,6 +1746,8 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
     const attempted = yield* Effect.result(attempt);
 
+    clockAt = Math.max(clockAt, yield* Clock.currentTimeMillis);
+
     const stillHeld = waiting.filter(({ id }) => held.has(id));
 
     if (plan.trigger && wakeEnabled(config, name)) {
@@ -1705,6 +1767,10 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       const everything = [...stillHeld, ...unread];
 
       yield* reportStranded(everything, desks.stranded, now);
+
+      if (tooFarAhead > 0) {
+        yield* reportClock(desks.stranded, now);
+      }
     }
 
     yield* tellTurn(

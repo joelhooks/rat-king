@@ -484,6 +484,17 @@ it.live.prop(
           })
         ).toHaveProperty("delivered");
         expect(fake.sends).toHaveLength(count + 1);
+        expect(
+          yield* client.call("reply", {
+            message: "separate update after checking the mailbox",
+            quiet: true,
+            replyTo,
+            summary: "new update",
+          })
+        ).toMatchObject({
+          delivered: { recipients: [{ level: "quiet" }] },
+          hint: "Sent quietly. If this answers their ask, it won't wake them; send again without quiet if they need it now.",
+        });
       }).pipe(
         Effect.provide(
           harness(home, http, [], { encrypt: true, secrets }).pipe(
@@ -493,6 +504,79 @@ it.live.prop(
       );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { ...runs, timeout: 120_000 }
+);
+
+it.live.prop(
+  "a refused quiet answer leaves the wake available, but local dismissal does not",
+  [hex],
+  ([tail]) =>
+    Effect.gen(function* retry() {
+      const { cwd, home } = yield* checkout;
+      const thread = `a${tail}`;
+      const name = `sample/t3-${thread}`;
+
+      const who = yield* peopleFor(
+        `did:web:sample.t3-${thread}.agents.example.invalid`
+      );
+
+      const questions = yield* Effect.forEach([1, 2], (seq) =>
+        mail(who, seq, "acked", {
+          body: "question",
+          cc: [],
+          kind: "ask",
+          to: name,
+        })
+      );
+
+      const [first = "", second = ""] = questions.map(
+        (item) => item.event.envelope.aad.messageId
+      );
+
+      const refused = new Set([who.peer.did]);
+
+      const fake = fakeMailbox(questions, undefined, undefined, {
+        unregisteredAtAdmission: refused,
+      });
+
+      const secrets = new Map([[secretName(name), JSON.stringify(who.tester)]]);
+      yield* Effect.gen(function* exercise() {
+        yield* enrolThread(thread, cwd);
+        yield* (yield* Directory).record("peer", who.peerDocument);
+        const client = yield* stdio({ cwd, thread });
+        yield* client.call("inbox");
+
+        const reply = (replyTo: string) =>
+          client.call("reply", {
+            message: "answer",
+            quiet: true,
+            replyTo,
+            summary: "answer",
+          });
+
+        expect(yield* reply(first)).toHaveProperty("failed");
+        expect(fake.sends).toHaveLength(0);
+        refused.clear();
+        expect(yield* reply(first)).toMatchObject({
+          delivered: { recipients: [{ level: "wake" }] },
+          hint: "Sent normally: it answers their open ask.",
+        });
+        expect(yield* client.call("dismiss", { id: second })).toEqual({
+          dismissed: second,
+        });
+        const later = yield* reply(second);
+        expect(later).toMatchObject({
+          delivered: { recipients: [{ level: "quiet" }] },
+        });
+        expect(later).not.toHaveProperty("hint");
+      }).pipe(
+        Effect.provide(
+          harness(home, fake.http, [], { secrets }).pipe(
+            Layer.provideMerge(environment(home, thread))
+          )
+        )
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  runs
 );
 
 it.live.prop(
@@ -774,8 +858,19 @@ it.live.prop(
         });
         expect(fake.sends).toHaveLength(0);
         expect(
-          yield* cli(["reply", first, "--body", "done", "--summary", "done"])
-        ).toHaveProperty("delivered");
+          yield* cli([
+            "reply",
+            first,
+            "--quiet",
+            "--body",
+            "done",
+            "--summary",
+            "done",
+          ])
+        ).toMatchObject({
+          delivered: { recipients: [{ level: "wake" }] },
+          hint: "Sent normally: it answers their open ask.",
+        });
         yield* check([second]);
 
         const folder = yield* servingFolder(
@@ -786,11 +881,15 @@ it.live.prop(
 
         const sent = yield* client.call("reply", {
           message: "ok",
+          quiet: true,
           replyTo: second,
           summary: "ok",
         });
 
-        expect(sent).toHaveProperty("delivered");
+        expect(sent).toMatchObject({
+          delivered: { recipients: [{ level: "wake" }] },
+          hint: "Sent normally: it answers their open ask.",
+        });
         expect(sent).not.toHaveProperty("instruction");
         yield* check([]);
         yield* fs.remove(file);
@@ -810,6 +909,23 @@ it.live.prop(
         ).toHaveProperty("isError", false);
         yield* check([second]);
         expect(fake.sends).toHaveLength(3);
+        expect(
+          yield* client.call("reply", {
+            message: "again",
+            quiet: true,
+            replyTo: first,
+            summary: "again",
+          })
+        ).toMatchObject({ delivered: { recipients: [{ level: "quiet" }] } });
+        yield* cli(["dismiss", second]);
+        expect(
+          yield* client.call("reply", {
+            message: "later",
+            quiet: true,
+            replyTo: second,
+            summary: "later",
+          })
+        ).toMatchObject({ delivered: { recipients: [{ level: "quiet" }] } });
         expect(
           fake.calls.some((call) =>
             /\.(?:acquireLease|ack|deliver)$/u.test(call.nsid)

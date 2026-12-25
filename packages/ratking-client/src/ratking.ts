@@ -57,7 +57,8 @@ import type { Scope } from "effect";
 import { HttpClient, HttpClientError } from "effect/http";
 
 import type { RetryEvent } from "../../mailbox-client/src/retry-metrics.ts";
-import { replyAttempt } from "./ask-resolutions.ts";
+import { answerPolicy, replyAttempt } from "./ask-resolutions.ts";
+import type { AnswerPolicy } from "./ask-resolutions.ts";
 import { AskJournal, askAge, openAsks } from "./asks.ts";
 import type { AskPorts, AsksApi, PendingAskValue } from "./asks.ts";
 import { forwardNames, senderName } from "./attend.ts";
@@ -681,6 +682,32 @@ interface Sent extends RecipientWarnings {
   readonly summary: string | null;
 }
 
+const replyKind = (kind: KindValue | undefined) =>
+  kind === "data" || kind === "ask" ? kind : "reply";
+
+const replyDelivery = (
+  policy: AnswerPolicy | undefined,
+  options: SendOptions,
+  did: string
+) => {
+  if (options.quiet !== true) {
+    return { quiet: false };
+  }
+
+  if (policy === "open" && did === options.replyTo?.senderDid) {
+    return { hint: "Sent normally: it answers their open ask.", quiet: false };
+  }
+
+  if (policy === "unknown" || policy === "open") {
+    return {
+      hint: "Sent quietly. If this answers their ask, it won't wake them; send again without quiet if they need it now.",
+      quiet: true,
+    };
+  }
+
+  return { quiet: true };
+};
+
 const quietHintFor = (sent: Sent, quiet: boolean | undefined, ask = false) =>
   quiet === true && !ask && sent.kind !== "data"
     ? quietHint({
@@ -691,7 +718,9 @@ const quietHintFor = (sent: Sent, quiet: boolean | undefined, ask = false) =>
     : undefined;
 
 const withHint = (delivered: Delivered, hint: string | undefined): Delivered =>
-  hint === undefined ? delivered : { ...delivered, hint };
+  delivered.hint !== undefined || hint === undefined
+    ? delivered
+    : { ...delivered, hint };
 
 const observed = (name: string, hook: Effect.Effect<void> | undefined) =>
   hook === undefined
@@ -1949,31 +1978,37 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           } else {
             const journal = yield* Deferred.await(asks);
 
-            const original = yield* journal.match(inbound).pipe(
-              Effect.catchTag("NotDelivered", () =>
-                Effect.gen(function* cachedAsk() {
-                  yield* Effect.logWarning(
-                    "Rat King could not reconcile the ask journal; showing mail using cached asks."
-                  );
-                  const pending = yield* journal.pending;
+            const candidate =
+              !inbound.cc &&
+              inbound.copy !== true &&
+              inbound.kind !== "ask" &&
+              inbound.kind !== "data";
 
-                  return Option.fromNullishOr(
-                    pending.find(
-                      (ask) =>
-                        ask.did === inbound.did &&
-                        Option.contains(inbound.replyTo, ask.id)
-                    )
-                  );
-                })
-              )
-            );
+            const original = candidate
+              ? yield* journal.match(inbound).pipe(
+                  Effect.catchTag("NotDelivered", () =>
+                    Effect.gen(function* cachedAsk() {
+                      yield* Effect.logWarning(
+                        "Rat King could not reconcile the ask journal; showing mail using cached asks."
+                      );
+                      const pending = yield* journal.pending;
+
+                      return Option.fromNullishOr(
+                        pending.find(
+                          (ask) =>
+                            ask.did === inbound.did &&
+                            Option.contains(inbound.replyTo, ask.id)
+                        )
+                      );
+                    })
+                  )
+                )
+              : Option.none<PendingAskValue>();
 
             if (Option.isSome(original)) {
-              Object.assign(inbound, {
-                copy: false,
-                kind: "reply",
-                quiet: false,
-              });
+              if (original.value.state !== "answered") {
+                Object.assign(inbound, { kind: "reply", quiet: false });
+              }
 
               if (original.value.summary !== undefined) {
                 Object.assign(inbound, { askSummary: original.value.summary });
@@ -2002,7 +2037,10 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
               }
             }
 
-            const settled = yield* threads.settle(inbound);
+            const settled =
+              !inbound.cc &&
+              inbound.copy !== true &&
+              (yield* threads.settle(inbound));
 
             yield* threads.remember(inbound);
 
@@ -3346,7 +3384,8 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     body: string | LexiconRecordValue,
     options: SendOptions,
     before: (id: string, did: string) => Effect.Effect<B, NotDelivered>,
-    omitSelf = false
+    omitSelf = false,
+    policy?: AnswerPolicy
   ) {
     if (!(yield* Deferred.isDone(self))) {
       yield* reportPhase(options, SendPhase.Identity());
@@ -3443,6 +3482,8 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     if (primary === undefined) {
       return yield* refused("NotAttempted")("No recipient");
     }
+
+    const { quiet, hint } = replyDelivery(policy, options, primary.did);
 
     const addressed = ccLint({
       body: Option.liftPredicate(body, Schema.is(Schema.String)),
@@ -3661,7 +3702,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           Object.assign(payload, { label: label.value });
         }
 
-        if (options.quiet === true) {
+        if (quiet) {
           Object.assign(payload, { quiet: true });
         }
 
@@ -3921,7 +3962,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           wakeIntent(
             options.kind,
             target.name === primary.name,
-            options.quiet,
+            quiet,
             Option.isNone(textBody),
             options.copyTo !== undefined
           ),
@@ -4003,7 +4044,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         primary.name,
         accepted.slice(1).map((target) => target.to),
         options.kind ?? "message",
-        options.quiet
+        quiet
       );
 
       const warnings = warningsOf();
@@ -4038,7 +4079,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         to: primary.name,
       };
 
-      return { delivered, extra, sent };
+      return { delivered: withHint(delivered, hint), extra, sent };
     }).pipe(
       Effect.scoped,
       Effect.provideService(HttpClient.HttpClient, http),
@@ -4072,6 +4113,47 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       (sending) => (queue ? settleBeforeCaller(sending) : sending)
     );
   });
+
+  const dispatchReply = Effect.fn("RatKing.dispatchReply")(
+    function* dispatchReply(
+      to: string,
+      body: string | LexiconRecordValue,
+      options: SendOptions,
+      attempt: ReturnType<typeof replyAttempt>,
+      omitSelf: boolean
+    ) {
+      const ref = options.replyTo;
+      let policy: AnswerPolicy = "unchanged";
+
+      if (
+        ref !== undefined &&
+        Schema.is(Schema.String)(body) &&
+        options.kind !== "data" &&
+        options.copyTo === undefined
+      ) {
+        policy = isMessageId(ref.messageId)
+          ? yield* answerPolicy(
+              yield* awaitSelf,
+              Option.getOrUndefined(yield* threads.lookup(ref.messageId)),
+              ref.messageId,
+              ref.senderDid,
+              options.quiet === true
+            )
+          : "unknown";
+      }
+
+      return yield* transmitQueued(
+        to,
+        body,
+        options,
+        attempt.start,
+        omitSelf,
+        policy
+      ).pipe(attempt.observe);
+    },
+    Effect.scoped,
+    services
+  );
 
   const transmit = <B>(
     to: string,
@@ -6477,19 +6559,34 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       }
 
       const originalId = record.value.originalId ?? id;
+      const omitSelf = options?.replyAll !== false;
 
       const replyOptions: SendOptions = {
         queue: true,
         ...options,
         ...inheritedThreadEncryption(record.value, options),
         cc: recipients.slice(1),
-        kind: options?.kind === "data" ? "data" : "reply",
+        kind: replyKind(options?.kind),
         replyTo: {
           messageId: originalId,
           senderDid: record.value.did,
         },
         thread: record.value.thread ?? originalId,
       };
+
+      if (replyOptions.kind === "ask") {
+        const { delivered, sent } = yield* transmitQueued(
+          target,
+          body,
+          replyOptions,
+          () => Effect.void,
+          omitSelf
+        );
+
+        yield* copyOut(delivered, sent);
+
+        return delivered;
+      }
 
       const attempt = replyAttempt(
         settings.state,
@@ -6501,13 +6598,13 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         }))
       );
 
-      const { delivered, sent } = yield* transmitQueued(
+      const { delivered, sent } = yield* dispatchReply(
         target,
         body,
         replyOptions,
-        attempt.start,
-        options?.replyAll !== false
-      ).pipe(attempt.observe, withFiles);
+        attempt,
+        omitSelf
+      );
 
       yield* copyOut(delivered, sent);
       yield* closeLoops(sent, id);
@@ -6641,16 +6738,11 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
               requireDid: options.replyTo.senderDid,
             });
 
-      const dispatch = transmitQueued(
-        to,
-        body,
-        { queue: true, ...options },
-        attempt?.start ?? (() => Effect.void)
-      );
+      const sending = { queue: true, ...options };
 
       const { delivered, sent } = yield* attempt === undefined
-        ? dispatch
-        : dispatch.pipe(attempt.observe, withFiles);
+        ? transmitQueued(to, body, sending, () => Effect.void)
+        : dispatchReply(to, body, sending, attempt, false);
 
       yield* copyOut(delivered, sent);
       yield* closeLoops(sent);

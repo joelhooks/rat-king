@@ -674,7 +674,11 @@ const makeHandlers = Effect.fn("RatkingMcp.makeHandlers")(
 
             yield* remember(delivered, args.message, args.summary, parent);
 
-            return { delivered: delivery(delivered) };
+            const result = { delivered: delivery(delivered) };
+
+            return delivered.hint === undefined
+              ? result
+              : { ...result, hint: delivered.hint };
           })
         ),
       send: (args) =>

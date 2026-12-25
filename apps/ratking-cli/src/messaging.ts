@@ -534,14 +534,19 @@ export const replyCommand = Command.make(
           });
 
           return {
-            document: {
-              delivered: deliveredDocument(delivered),
-              replyMailbox: me.name,
-              replyTo: parent,
-            },
+            document: withField(
+              {
+                delivered: deliveredDocument(delivered),
+                replyMailbox: me.name,
+                replyTo: parent,
+              },
+              "hint",
+              delivered.hint
+            ),
             lines: [
               `${sentLine("replied", delivered)} · to ${short(parent)}`,
               ...deliveryNotes(delivered),
+              ...(delivered.hint === undefined ? [] : [delivered.hint]),
               replyMailboxLine(me.name, args.as),
             ],
           } satisfies Report;

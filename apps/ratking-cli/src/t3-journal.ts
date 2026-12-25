@@ -119,8 +119,33 @@ const upsertMail = `INSERT INTO t3_mail (name, mail_id, seq, seen_at, sender, ro
     OR (t3_mail.digest_due_at IS NULL AND excluded.digest_due_at IS NOT NULL)
     OR (${labelArrives}))`;
 
+const longestRetry = 900_000;
+
 const retryAt = (now: number, count: number) =>
-  now + Math.min(900_000, 15_000 * 2 ** (count - 1));
+  now + Math.min(longestRetry, 15_000 * 2 ** (count - 1));
+
+const savedTimes = `(
+  SELECT seen_at AS at FROM t3_mail WHERE name = :name
+  UNION SELECT attempted FROM deliveries WHERE name = :name
+  UNION SELECT json_extract(receipt, '$.readAt') FROM deliveries WHERE name = :name
+  UNION SELECT attempted FROM t3_backoffs WHERE name = :name
+  UNION SELECT until_ms - ${longestRetry} FROM t3_outage WHERE name = :name
+  UNION SELECT accepted_at FROM t3_urgent WHERE name = :name)`;
+
+const moves = [
+  `UPDATE t3_mail SET seen_at = :to, digest_due_at = digest_due_at - seen_at + :to
+    WHERE name = :name AND seen_at = :at`,
+  "UPDATE deliveries SET attempted = :to WHERE name = :name AND attempted = :at",
+  `UPDATE deliveries SET receipt = json_set(receipt, '$.readAt', :to)
+    WHERE name = :name AND json_extract(receipt, '$.readAt') = :at`,
+  `UPDATE t3_backoffs SET attempted = :to, until_ms = until_ms - attempted + :to
+    WHERE name = :name AND attempted = :at`,
+  `UPDATE t3_outage SET until_ms = :to + ${longestRetry}
+    WHERE name = :name AND until_ms - ${longestRetry} = :at`,
+  "UPDATE t3_urgent SET accepted_at = :to WHERE name = :name AND accepted_at = :at",
+];
+
+const longestStep = 86_400_000;
 
 export const journal = (db: DatabaseSync) => {
   const statements = new Map<string, StatementSync>();
@@ -416,6 +441,45 @@ export const journal = (db: DatabaseSync) => {
               FROM t3_mail WHERE name = ? ORDER BY seen_at, seq, rowid`
           ).all(name)
         )
+      ),
+    moveBack: (name: string, now: number) =>
+      local("Could not move back times saved by a wrong clock", () =>
+        transaction(() => {
+          const later = Schema.decodeUnknownSync(
+            Schema.Array(Schema.Struct({ at: Schema.Int }))
+          )(
+            prepare(
+              `SELECT at FROM ${savedTimes} WHERE at > :now ORDER BY at`
+            ).all({ name, now })
+          );
+
+          const ahead = (later.at(-1)?.at ?? now) - now;
+
+          if (ahead === 0 || ahead > longestStep) {
+            return { ahead, rows: 0, tooFar: ahead > 0 };
+          }
+
+          const latestRight = Schema.decodeUnknownSync(
+            Schema.Struct({ at: Whole })
+          )(
+            prepare(
+              `SELECT MAX(at) AS at FROM ${savedTimes} WHERE at <= :now`
+            ).get({ name, now })
+          ).at;
+
+          let last = latestRight ?? Number.NEGATIVE_INFINITY;
+          let rows = 0;
+
+          for (const { at } of later) {
+            last = Math.max(last + 1, at - ahead);
+
+            for (const sql of moves) {
+              rows += Number(prepare(sql).run({ at, name, to: last }).changes);
+            }
+          }
+
+          return { ahead, rows, tooFar: false };
+        })
       ),
     noted: (name: string, key: string) =>
       local("Could not write T3 alarm journal", () => {

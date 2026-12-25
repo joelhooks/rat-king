@@ -1,9 +1,12 @@
 import { tid } from "@rat-king/mailbox-client";
-import { Clock, Effect, FileSystem, Path, Schema } from "effect";
+import { Clock, Effect, FileSystem, Path, Predicate, Schema } from "effect";
 
+import { Settings } from "./config.ts";
 import { writePrivateJson } from "./directory.ts";
 import { withLock } from "./lock.ts";
 import { provisionLabel } from "./name.ts";
+import { sentBy } from "./sent.ts";
+import type { Received } from "./threads.ts";
 
 const Resolution = Schema.Struct({
   id: Schema.String,
@@ -35,8 +38,16 @@ export const resolutions = Effect.fn("LocalAsks.resolutions")(
     const label = provisionLabel(me.name);
     const file = path.join(state, "dismissed", `${label}.json`);
 
-    const read = fs.readFileString(file).pipe(
-      Effect.flatMap(Schema.decodeEffect(Entries)),
+    const checked = fs.readFileString(file).pipe(
+      Effect.catchTag("PlatformError", (failure) =>
+        Predicate.isTagged(failure.reason, "NotFound")
+          ? Effect.succeed("[]")
+          : Effect.fail(failure)
+      ),
+      Effect.flatMap(Schema.decodeEffect(Entries))
+    );
+
+    const read = checked.pipe(
       Effect.orElseSucceed((): readonly ResolutionValue[] => [])
     );
 
@@ -72,8 +83,74 @@ export const resolutions = Effect.fn("LocalAsks.resolutions")(
         })
       );
 
-    return { read, write };
+    return { checked, read, write };
   }
+);
+
+export type AnswerPolicy = "open" | "unchanged" | "unknown";
+
+export const answerPolicy = Effect.fn("LocalAsks.answerPolicy")(
+  function* answerPolicy(
+    me: Owner,
+    parent: Received | undefined,
+    id: string,
+    sender: string,
+    quiet: boolean
+  ) {
+    if (parent === undefined || parent.did !== sender || parent.id !== id) {
+      return "unknown" as const;
+    }
+
+    if (!parent.ask || parent.answered) {
+      return "unchanged" as const;
+    }
+
+    if (parent.directAsk !== true || id < (yield* cutoff)) {
+      return "unknown" as const;
+    }
+
+    const { state } = yield* Settings;
+    const path = yield* Path.Path;
+    const fs = yield* FileSystem.FileSystem;
+    const directory = path.join(state, "locks");
+
+    const claim = path.join(
+      directory,
+      `answer-${provisionLabel(me.name)}-${id}`
+    );
+
+    yield* fs.makeDirectory(directory, { mode: 0o700, recursive: true });
+    yield* Effect.acquireRelease(fs.makeDirectory(claim, { mode: 0o700 }), () =>
+      fs.remove(claim, { recursive: true }).pipe(Effect.ignore)
+    );
+
+    if (!quiet) {
+      return "unchanged" as const;
+    }
+
+    const store = yield* resolutions(state, me);
+
+    const row = (yield* store.checked).find(
+      (entry) =>
+        entry.owner === me.did && entry.sender === sender && entry.id === id
+    );
+
+    if (row !== undefined) {
+      return row.state === "uncertain"
+        ? ("unknown" as const)
+        : ("unchanged" as const);
+    }
+
+    const prior = (yield* sentBy(me.name)).some(
+      (record) =>
+        record.from === me.name &&
+        record.replyTo === id &&
+        record.to === parent.from
+    );
+
+    return prior ? ("unchanged" as const) : ("open" as const);
+  },
+  Effect.orElseSucceed((): AnswerPolicy => "unknown")
 );
 
 export const replyAttempt = (

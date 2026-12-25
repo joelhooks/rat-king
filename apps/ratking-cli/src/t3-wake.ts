@@ -269,17 +269,20 @@ export const wakeCheck = ({
   projection,
   now,
   quietMs,
+  usedAt,
 }: {
   readonly thread: typeof ThreadView.Type;
   readonly projection: typeof Projection.Type;
   readonly now: number;
   readonly quietMs: number;
+  readonly usedAt?: string | null;
 }) => {
-  const quietSince = Date.parse(
+  const latestAt =
     projection.run_id === null
       ? projection.created_at
-      : (projection.completed_at ?? projection.updated_at)
-  );
+      : (projection.completed_at ?? projection.updated_at);
+
+  const quietSince = Date.parse(usedAt ?? latestAt);
 
   return !thread.archived &&
     projection.archived_at === null &&
@@ -403,6 +406,8 @@ const printedIds = (output: string) =>
         )
       : [];
   });
+
+const Ended = Schema.Struct({ endedAt: Schema.NullOr(Schema.String) });
 
 export const t3 = (binary: string, base: string) => {
   const file = projectionFile(base);
@@ -540,6 +545,43 @@ export const t3 = (binary: string, base: string) => {
       }
     }).pipe(Effect.orElseSucceed(() => true));
 
+  const lastUsed = (
+    thread: string,
+    { created_at, run_id, updated_at }: typeof Projection.Type
+  ) =>
+    local("Could not read which turns a watch started", () => {
+      const db = new DatabaseSync(file, { readOnly: true });
+
+      try {
+        const row = db
+          .prepare(`SELECT r.completed_at AS endedAt FROM orchestration_v2_projection_runs r
+            WHERE r.thread_id = ?
+              AND r.ordinal <= (SELECT ordinal FROM orchestration_v2_projection_runs WHERE run_id = ?)
+              AND NOT (
+                EXISTS (SELECT 1 FROM orchestration_v2_projection_messages prompt
+                  WHERE prompt.message_id = json_extract(r.payload_json, '$.userMessageId') AND prompt.thread_id = r.thread_id
+                    AND substr(prompt.message_id, 1, 15) = 'message:awakes:'
+                    AND json_extract(prompt.payload_json, '$.createdBy') = 'agent'
+                    AND json_extract(prompt.payload_json, '$.creationSource') = 'server'
+                    AND json_extract(prompt.payload_json, '$.notification.source.kind') = 'monitor')
+                AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages said
+                  WHERE said.run_id = r.run_id AND said.role = 'user'
+                    AND COALESCE(json_extract(said.payload_json, '$.createdBy'), 'user') = 'user')
+                AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests request
+                  WHERE request.thread_id = r.thread_id AND request.status = 'resolved'
+                    AND julianday(request.resolved_at) BETWEEN julianday(json_extract(r.payload_json, '$.startedAt')) AND julianday(r.completed_at))
+              )
+            ORDER BY r.completed_at IS NULL DESC, r.completed_at DESC LIMIT 1`)
+          .get(thread, run_id);
+
+        return row === undefined
+          ? created_at
+          : (Schema.decodeUnknownSync(Ended)(row).endedAt ?? updated_at);
+      } finally {
+        db.close();
+      }
+    }).pipe(Effect.orElseSucceed(() => null));
+
   const acceptedRun = (thread: string, marker: string) =>
     local("Could not reconcile T3 delivery against projection", () => {
       const db = new DatabaseSync(file, { readOnly: true });
@@ -661,7 +703,9 @@ export const t3 = (binary: string, base: string) => {
   const saves = Effect.gen(function* saves() {
     const now = yield* Clock.currentTimeMillis;
 
-    return support !== undefined && now - support.at < supportTtl
+    return support !== undefined &&
+      now >= support.at &&
+      now - support.at < supportTtl
       ? support.saves
       : yield* readSupport();
   });
@@ -776,6 +820,7 @@ export const t3 = (binary: string, base: string) => {
         projection: latest,
         quietMs,
         thread: settled,
+        usedAt: yield* lastUsed(thread.threadId, latest),
       });
 
       if (proof === undefined) {
@@ -900,6 +945,7 @@ export const t3 = (binary: string, base: string) => {
           status: row.status,
           threadId,
         },
+        usedAt: yield* lastUsed(threadId, row),
       });
 
       if (proof === undefined && gate !== undefined) {

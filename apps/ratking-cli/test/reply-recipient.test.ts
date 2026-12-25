@@ -53,9 +53,18 @@ it.live.prop(
         const inbox = yield* Inbox;
         const client = yield* RatKing;
         const me = yield* inbox.attach("tester");
-        expect(
-          (yield* client.reply(role, "answer", { encrypt, to: "on-call" })).did
-        ).toBe(who.peer.did);
+
+        const recalled = yield* client.reply(role, "answer", {
+          encrypt,
+          quiet: true,
+          to: "on-call",
+        });
+
+        expect(recalled).toMatchObject({
+          did: who.peer.did,
+          hint: "Sent quietly. If this answers their ask, it won't wake them; send again without quiet if they need it now.",
+          recipients: [{ level: "quiet" }],
+        });
         yield* client.send("peer", "answer", {
           encrypt,
           replyTo: { messageId: event, senderDid: who.peer.did },
@@ -64,11 +73,14 @@ it.live.prop(
           encrypt,
           replyTo: { messageId: unrelated, senderDid: who.peer.did },
         });
-        yield* client.send("peer", "which one?", {
+
+        const back = yield* client.send("peer", "which one?", {
           encrypt,
           kind: "ask",
           replyTo: { messageId: followup, senderDid: who.peer.did },
         });
+
+        expect(back.recipients).toEqual([{ level: "wake", name: "peer" }]);
         routes.set("peer", {
           body: { chain: ["peer", "other"], did: who.other.did, name: "other" },
           status: 200,

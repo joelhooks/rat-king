@@ -49,6 +49,7 @@ import {
 } from "../src/t3-relay.ts";
 import { RelayFault, t3 } from "../src/t3-wake.ts";
 import { fakeMailbox, people } from "./fixture.ts";
+import { t3Record } from "./t3-record.ts";
 
 const record = Schema.decodeUnknownSync(Enrollment)({
   desk: "project/pi-desk",
@@ -57,6 +58,15 @@ const record = Schema.decodeUnknownSync(Enrollment)({
   name: "project/t3-01234567",
   project: "project",
   row: "t3-01234567",
+});
+
+const otherRecord = Schema.decodeUnknownSync(Enrollment)({
+  desk: "project/pi-desk",
+  enrolledAt: "2026-01-01T00:00:00.000Z",
+  lane: "t3",
+  name: "project/t3-89abcdef",
+  project: "project",
+  row: "t3-89abcdef",
 });
 
 const thread = Schema.decodeUnknownSync(ThreadId)(
@@ -227,6 +237,7 @@ interface State {
   ignoresSaved?: boolean;
   printed?: Set<string>;
   printedFault?: boolean;
+  noticeTakes?: number;
   noticesFail?: boolean;
   loseSave?: "after T3 stored it" | "before T3 stored it";
   saveBlocked?: boolean;
@@ -646,7 +657,7 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
         }
 
         return state.noticesFail !== true;
-      }),
+      }).pipe(Effect.delay(state.noticeTakes ?? 0)),
     sentBySelf,
     serving: {
       clear: Effect.sync(() => {
@@ -3780,6 +3791,8 @@ it.effect("a failed count of urgent turns never fails the pass", () =>
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
+type BusyRig = Effect.Success<ReturnType<typeof busyRig>>;
+
 const savedIds = ({ actual }: Pick<LoopRig, "actual">) =>
   actual.saved.map(({ ids }) => ids);
 
@@ -4646,6 +4659,1105 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
+const wrongClock = Effect.fn("Test.wrongClock")(function* wrongClock() {
+  const real = yield* Clock.Clock;
+
+  const wrong = { by: 0 };
+
+  const millis = () => real.currentTimeMillisUnsafe() + wrong.by;
+
+  const nanos = () =>
+    real.currentTimeNanosUnsafe() + BigInt(wrong.by) * 1_000_000n;
+
+  const wrongly: Clock.Clock = {
+    currentTimeMillis: Effect.sync(millis),
+    currentTimeMillisUnsafe: millis,
+    currentTimeNanos: Effect.sync(nanos),
+    currentTimeNanosUnsafe: nanos,
+    monotonicTimeNanos: real.monotonicTimeNanos,
+    monotonicTimeNanosUnsafe: () => real.monotonicTimeNanosUnsafe(),
+    sleep: (duration) => real.sleep(duration),
+  };
+
+  return {
+    onIt: <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      Effect.provideService(effect, Clock.Clock, wrongly),
+    wrong,
+  };
+});
+
+type Arrival = Effect.Effect<
+  void,
+  Effect.Error<ReturnType<BusyRig["add"] | typeof spendWakes>>
+>;
+
+const wrongClockCases: readonly {
+  readonly arrives: (rig: BusyRig) => Arrival;
+  readonly name: string;
+  readonly reaches: (rig: BusyRig) => readonly (readonly number[])[];
+  readonly rightAgain?: (rig: BusyRig) => Arrival;
+  readonly within: number;
+}[] = [
+  {
+    arrives: (rig) => {
+      rig.joelSpeaks();
+
+      return rig.add(1);
+    },
+    name: "ordinary mail that arrived during a turn",
+    reaches: savedIds,
+    within: 31,
+  },
+  {
+    arrives: (rig) => {
+      rig.joelSpeaks();
+
+      return rig.add(1, "vip");
+    },
+    name: "urgent mail that arrived during a turn",
+    reaches: savedIds,
+    within: 3,
+  },
+  {
+    arrives: (rig) => {
+      rig.state.status = "backoff";
+
+      return rig.add(1);
+    },
+    name: "mail T3 refused",
+    reaches: ({ actual }) => actual.sent,
+    within: 61,
+  },
+  {
+    arrives: (rig) => {
+      rig.state.send = () => Effect.succeed("unavailable" as const);
+
+      return rig.add(1);
+    },
+    name: "mail that found T3 down",
+    reaches: ({ actual }) => actual.sent,
+    rightAgain: (rig) =>
+      Effect.sync(() => {
+        delete rig.state.send;
+      }),
+    within: 16,
+  },
+  {
+    arrives: (rig) => spendWakes(rig, 3),
+    name: "mail after the hour's turns were used up",
+    reaches: ({ actual }) => actual.sent,
+    rightAgain: (rig) => rig.add(1),
+    within: 61,
+  },
+  {
+    arrives: (rig) => rig.add(9, "vip"),
+    name: "urgent mail after another urgent turn",
+    reaches: ({ actual }) => actual.sent.slice(1),
+    rightAgain: (rig) => {
+      expect(rig.actual.sent).toEqual([[9]]);
+      rig.state.settle = "after";
+
+      return rig.add(1, "vip");
+    },
+    within: 2,
+  },
+];
+
+it.effect.each(wrongClockCases)(
+  "$name arrives on time and exactly once, whether the clock was right, 2 seconds ahead or 12 hours ahead",
+  ({ arrives, reaches, rightAgain, within }) =>
+    Effect.gen(function* clockRight() {
+      for (const seconds of [0, 2, 12 * 3600]) {
+        const rig = yield* busyRig();
+        const { onIt, wrong } = yield* wrongClock();
+        yield* Effect.forkScoped(onIt(rig.loop));
+        yield* tick;
+        wrong.by = seconds * 1000;
+        yield* onIt(arrives(rig));
+        yield* TestClock.adjust("45 seconds");
+        wrong.by = 0;
+
+        if (rig.state.status === "backoff") {
+          rig.state.status = "idle";
+        }
+
+        yield* rightAgain?.(rig) ?? Effect.void;
+        yield* TestClock.adjust(within * minute);
+        expect({ reached: reaches(rig), seconds }).toEqual({
+          reached: [[1]],
+          seconds,
+        });
+        yield* TestClock.adjust("13 hours");
+
+        const delivered = [...rig.actual.sent, ...savedIds(rig)].flat();
+
+        expect(delivered.filter((id) => id === 1)).toEqual([1]);
+        expect(rig.actual.acked.filter((id) => id === 1)).toEqual([1]);
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "the log says how far saved times moved and how many, once, and names no mail or sender",
+  () =>
+    Effect.gen(function* movedLog() {
+      const rig = yield* busyRig();
+      const { onIt, wrong } = yield* wrongClock();
+      const logs: string[] = [];
+      rig.state.check = asks;
+      rig.state.saveBlocked = true;
+      yield* Effect.forkScoped(
+        onIt(rig.loop).pipe(
+          Effect.provide(
+            Logger.layer([
+              Logger.make(({ message }) => {
+                logs.push(JSON.stringify(message));
+              }),
+            ])
+          )
+        )
+      );
+      yield* tick;
+      wrong.by = 60 * minute;
+      yield* rig.add(1, "vip");
+      yield* rig.add(2);
+      yield* tick;
+      wrong.by = 0;
+      yield* TestClock.adjust("5 minutes");
+
+      const lines = logs.filter((line) => line.includes("moved back"));
+
+      expect(lines).toHaveLength(1);
+      expect(JSON.parse(lines[0] ?? "")).toEqual([
+        "T3 relay moved back times saved by a clock that was ahead",
+        { name: record.name, rows: 2, seconds: 3570 },
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "after a clock was 30 minutes ahead for 100, a saved message still gets its own turn, not one that started before it",
+  () =>
+    Effect.gen(function* stacked() {
+      const rig = yield* busyRig();
+      const { onIt, wrong } = yield* wrongClock();
+      rig.state.maxHoldMinutes = 5;
+      wrong.by = 30 * minute;
+      yield* Effect.forkScoped(onIt(rig.loop));
+      yield* tick;
+      rig.joelSpeaks();
+      yield* TestClock.adjust("69 minutes");
+      yield* rig.add(50, "sender", "verified", { quiet: true });
+      yield* TestClock.adjust("1 minute");
+      yield* rig.add(1);
+      yield* TestClock.adjust("6 minutes");
+      yield* rig.turnEnds;
+      yield* TestClock.adjust("5 minutes");
+      expect(rig.actual.attempts).toBe(1);
+      rig.joelSpeaks();
+      yield* rig.add(2);
+      yield* TestClock.adjust("18 minutes");
+      yield* rig.add(51, "sender", "verified", { quiet: true });
+      yield* TestClock.adjust("1 minute");
+      wrong.by = 0;
+      yield* TestClock.adjust("1 minute");
+      expect(rig.actual.attempts).toBe(1);
+      yield* rig.turnEnds;
+      yield* TestClock.adjust("16 minutes");
+      expect(rig.actual.attempts).toBe(2);
+      expect(rig.loud()).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "a clock that jumps 12 hours ahead during one urgent send doesn't hold the next urgent mail",
+  () =>
+    Effect.gen(function* jumpInside() {
+      const rig = yield* busyRig();
+      const { onIt, wrong } = yield* wrongClock();
+      yield* Effect.forkScoped(onIt(rig.loop));
+      yield* tick;
+
+      rig.state.send = () =>
+        Effect.sync(() => {
+          wrong.by = 12 * 60 * minute;
+          delete rig.state.send;
+          rig.state.settle = "after";
+
+          return {
+            delivery: "queued" as const,
+            runId: "run-1",
+            threadId: thread,
+          };
+        });
+      yield* rig.add(1, "vip");
+      yield* TestClock.adjust("1 second");
+      wrong.by = 0;
+      yield* rig.add(2, "vip");
+      yield* TestClock.adjust("2 minutes");
+      expect(rig.actual.sent).toEqual([[2]]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([1, 60, 12 * 60, 30 * 60])(
+  "mail that waited while a clock was %d minutes behind for a while arrives exactly once when it is right",
+  (behind) =>
+    Effect.gen(function* clockBehind() {
+      const rig = yield* busyRig();
+      const { onIt, wrong } = yield* wrongClock();
+      yield* TestClock.adjust("40 hours");
+      yield* Effect.forkScoped(onIt(rig.loop));
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1);
+      yield* rig.add(2, "vip");
+      yield* TestClock.adjust("1 minute");
+      wrong.by = -behind * minute;
+      yield* TestClock.adjust("2 minutes");
+      yield* rig.add(3);
+      yield* TestClock.adjust("2 minutes");
+      wrong.by = 0;
+      yield* TestClock.adjust("31 minutes");
+      yield* rig.turnEnds;
+      yield* TestClock.adjust("13 hours");
+
+      const delivered = [...rig.actual.sent, ...savedIds(rig)].flat();
+
+      expect(delivered.toSorted((left, right) => left - right)).toEqual([
+        1, 2, 3,
+      ]);
+      expect(rig.actual.acked.toSorted((left, right) => left - right)).toEqual([
+        1, 2, 3,
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "when the clock moves back more than a day, saved times stay as they are and the whole relay sends one loud notice",
+  () =>
+    Effect.gen(function* overADay() {
+      const { onIt, wrong } = yield* wrongClock();
+      const first = yield* busyRig();
+
+      const second = yield* modelRig(otherRecord);
+
+      Object.assign(second.receipts, first.receipts);
+      Object.assign(second.state, first.state);
+      wrong.by = 30 * 60 * minute;
+
+      for (const rig of [first, second]) {
+        rig.state.check = asks;
+        rig.state.saveBlocked = true;
+        rig.state.noticeTakes = 1000;
+        yield* Effect.forkScoped(onIt(rig.loop));
+      }
+
+      yield* tick;
+      yield* first.add(1);
+      yield* second.add(2);
+      yield* tick;
+
+      const seen = yield* first.receipts.mail(record.name);
+
+      wrong.by = 0;
+      yield* TestClock.adjust("20 minutes");
+      expect(yield* first.receipts.mail(record.name)).toEqual(seen);
+      expect([...first.actual.notices, ...second.actual.notices]).toEqual([
+        expect.stringMatching(
+          /^T3 relay's clock moved back about 29 h.* may wait until about 1970-01-02T06:\d\d UTC\. Ask rats-nest/u
+        ),
+      ]);
+      expect(first.actual.quietly).toEqual([]);
+      expect(second.actual.quietly).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "the notice about a clock that moved back more than a day is tried again until it is sent, and then doesn't come back each day",
+  () =>
+    Effect.gen(function* clockNotice() {
+      const rig = yield* busyRig();
+      const { onIt, wrong } = yield* wrongClock();
+      wrong.by = 200 * 60 * minute;
+      yield* Effect.forkScoped(onIt(rig.loop));
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1);
+      yield* tick;
+      rig.state.noticesFail = true;
+      wrong.by = 0;
+      yield* TestClock.adjust("2 minutes");
+
+      const about = () =>
+        rig.loud().filter((notice) => notice.includes("clock moved back"));
+
+      expect(about().length).toBeGreaterThan(1);
+      rig.actual.notices.length = 0;
+      rig.state.noticesFail = false;
+      yield* TestClock.adjust("3 days");
+      expect(about()).toHaveLength(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "when the thread sending the clock notice stops halfway, another thread sends it",
+  () =>
+    Effect.gen(function* clockNoticeHandedOn() {
+      const { onIt, wrong } = yield* wrongClock();
+      const first = yield* busyRig();
+
+      const second = yield* modelRig(otherRecord);
+
+      Object.assign(second.receipts, first.receipts);
+      Object.assign(second.state, first.state);
+      wrong.by = 30 * 60 * minute;
+
+      const sender = yield* Effect.forkScoped(onIt(first.loop));
+      yield* Effect.forkScoped(onIt(second.loop));
+      yield* tick;
+
+      for (const rig of [first, second]) {
+        rig.state.check = asks;
+        rig.state.noticeTakes = 30_000;
+      }
+
+      yield* first.add(1);
+      yield* second.add(2);
+      yield* tick;
+      wrong.by = 0;
+      yield* TestClock.adjust("20 seconds");
+      yield* Fiber.interrupt(sender);
+      yield* TestClock.adjust("2 minutes");
+      expect(first.actual.notices).toEqual([]);
+      expect(second.actual.notices).toEqual([
+        expect.stringContaining("clock moved back"),
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "a clock notice that hangs in one thread doesn't hold up urgent mail in the others",
+  () =>
+    Effect.gen(function* hangingClockNotice() {
+      const { onIt, wrong } = yield* wrongClock();
+      const first = yield* busyRig();
+
+      const rigs: Pick<BusyRig, "actual" | "add" | "loop" | "state">[] = [
+        first,
+      ];
+
+      for (const digit of [1, 2, 3, 4, 5, 6, 7]) {
+        const enrolled = yield* Schema.decodeUnknownEffect(Enrollment)({
+          ...otherRecord,
+          name: `project/t3-${digit}9abcdef`,
+          row: `t3-${digit}9abcdef`,
+        });
+
+        const rig = yield* modelRig(enrolled);
+
+        Object.assign(rig.receipts, first.receipts);
+        Object.assign(rig.state, first.state);
+        rigs.push(rig);
+      }
+
+      yield* TestClock.adjust("60 hours");
+      wrong.by = 40 * 60 * minute;
+
+      for (const [index, rig] of rigs.entries()) {
+        rig.state.status = "running";
+        yield* Effect.forkScoped(onIt(rig.loop));
+        yield* tick;
+        yield* rig.add(index + 1);
+      }
+
+      yield* tick;
+
+      for (const { state } of rigs) {
+        state.noticesFail = true;
+        state.noticeTakes = 30_000;
+      }
+
+      wrong.by = 0;
+      yield* TestClock.adjust("2 minutes");
+
+      for (const [index, rig] of rigs.entries()) {
+        Object.assign(rig.state, { quietSince: -900_000, status: "idle" });
+        yield* rig.add(index + 101, "vip");
+      }
+
+      yield* TestClock.adjust("1 minute");
+
+      expect(
+        rigs.flatMap(({ actual }, index) =>
+          actual.sent.flat().includes(index + 101) ? [] : [index]
+        )
+      ).toEqual([]);
+
+      const about = () =>
+        rigs.flatMap(({ actual }) =>
+          actual.notices.filter((notice) => notice.includes("clock moved back"))
+        );
+
+      expect(about().length).toBeGreaterThan(1);
+
+      for (const { actual, state } of rigs) {
+        actual.notices.length = 0;
+        state.noticesFail = false;
+      }
+
+      yield* TestClock.adjust("3 days");
+      expect(about()).toHaveLength(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+const WrongClockStep = Schema.Struct({
+  by: Schema.Literals([-720, -90, -30, -1, 0, 0, 1, 30, 90, 720]),
+  kind: Schema.Literals([
+    "clock",
+    "clock",
+    "mail",
+    "mail",
+    "restart",
+    "right",
+    "turn ends",
+    "turn starts",
+    "urgent",
+  ]),
+  minutes: Schema.Int.check(Schema.isBetween({ maximum: 40, minimum: 1 })),
+});
+
+it.effect.prop(
+  "whatever the clock does, every message is delivered exactly once, and none is left waiting for a turn once the clock is right",
+  [
+    Arbitrary.schema(
+      Schema.Array(WrongClockStep).check(
+        Schema.isMinLength(10),
+        Schema.isMaxLength(40)
+      )
+    ),
+  ],
+  ([steps]) =>
+    Effect.gen(function* anyClock() {
+      const rig = yield* busyRig();
+      const { onIt, wrong } = yield* wrongClock();
+      rig.state.maxHoldMinutes = 5;
+      yield* TestClock.adjust("40 hours");
+      let relay = yield* Effect.forkScoped(onIt(rig.loop));
+      const senders: string[] = [];
+      yield* tick;
+
+      for (const { by, kind, minutes } of steps) {
+        if (kind === "clock") {
+          wrong.by = by * minute;
+        } else if (kind === "right") {
+          wrong.by = 0;
+        } else if (kind === "restart") {
+          yield* Fiber.interrupt(relay);
+          relay = yield* Effect.forkScoped(onIt(rig.loop));
+          yield* tick;
+
+          for (const [index, sender] of senders.entries()) {
+            if (!rig.actual.acked.includes(index + 1)) {
+              yield* rig.add(index + 1, sender);
+            }
+          }
+
+          yield* rig.drain();
+        } else if (kind === "turn starts") {
+          rig.joelSpeaks();
+        } else if (kind === "turn ends") {
+          yield* rig.turnEnds;
+        } else {
+          const sender = kind === "urgent" ? "vip" : "sender";
+          senders.push(sender);
+          yield* rig.add(senders.length, sender);
+        }
+
+        yield* TestClock.adjust(`${minutes} minutes`);
+      }
+
+      wrong.by = 0;
+      yield* rig.turnEnds;
+
+      for (let part = 0; part < 12; part += 1) {
+        rig.state.settle = `quiet-${part}`;
+        yield* TestClock.adjust("20 minutes");
+      }
+
+      const delivered = [...rig.actual.sent, ...savedIds(rig)].flat();
+
+      expect(delivered.toSorted((left, right) => left - right)).toEqual(
+        senders.map((_, index) => index + 1)
+      );
+      expect(yield* rig.receipts.unread(record.name)).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 60 } }
+);
+
+it.effect(
+  "a fault while moving saved times back is retried and never stops delivery",
+  () =>
+    Effect.gen(function* moveFails() {
+      const rig = yield* busyRig();
+      const { moveBack } = rig.receipts;
+      let tries = 0;
+      Object.assign(rig.receipts, {
+        moveBack: (name: string, now: number) => {
+          tries += 1;
+
+          return tries < 3
+            ? Effect.fail(new RelayFault({ reason: "fake journal failure" }))
+            : moveBack(name, now);
+        },
+      });
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* rig.add(1);
+      yield* TestClock.adjust(1);
+      expect(rig.actual.sent).toEqual([[1]]);
+      yield* TestClock.adjust("5 minutes");
+      expect(tries).toBe(3);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "mail that arrives while the clock is 12 hours ahead is reported on time once the clock is right",
+  () =>
+    Effect.gen(function* arrivedAhead() {
+      const rig = yield* busyRig();
+      const { onIt, wrong } = yield* wrongClock();
+      rig.state.check = asks;
+      rig.state.saveBlocked = true;
+      yield* Effect.forkScoped(onIt(rig.loop));
+      yield* tick;
+      wrong.by = 12 * 60 * minute;
+      yield* rig.add(1);
+      yield* rig.add(2, "vip");
+      yield* tick;
+      wrong.by = 0;
+      yield* TestClock.adjust("14 minutes");
+      expect(rig.loud()).toEqual([]);
+      yield* TestClock.adjust("2 minutes");
+      expect(rig.loud()).toEqual([
+        expect.stringContaining("T3 relay urgent mail stranded: 1 held"),
+      ]);
+      yield* TestClock.adjust("45 minutes");
+      expect(rig.loud().slice(1)).toEqual([
+        expect.stringContaining("T3 relay ordinary mail stranded: 1 held"),
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "a look for printed mail while the clock was ahead doesn't put off the next one",
+  () =>
+    Effect.gen(function* lookedAhead() {
+      const rig = yield* busyRig();
+      const { onIt, wrong } = yield* wrongClock();
+      rig.state.maxHoldMinutes = 5;
+      yield* Effect.forkScoped(onIt(rig.loop));
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1);
+      yield* TestClock.adjust("6 minutes");
+      wrong.by = 12 * 60 * minute;
+      yield* tick;
+      expect(rig.reads).toHaveLength(1);
+      expect(rig.loud()).toHaveLength(1);
+      wrong.by = 0;
+      yield* rig.add(2);
+      yield* TestClock.adjust("6 minutes");
+      expect(savedIds(rig)).toEqual([[1], [2]]);
+      yield* TestClock.adjust("7 hours");
+      expect(rig.loud().slice(1)).toEqual([
+        expect.stringContaining("saved mail stranded: 2 held, 1 not reported"),
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "printed mail is still reported 15 minutes after its turn, when the turn was last seen while the clock was ahead",
+  () =>
+    Effect.gen(function* turnSeenAhead() {
+      const rig = yield* busyRig();
+      const { onIt, wrong } = yield* wrongClock();
+      rig.state.maxHoldMinutes = 5;
+      yield* Effect.forkScoped(onIt(rig.loop));
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1);
+      yield* TestClock.adjust("6 minutes");
+      expect(savedIds(rig)).toEqual([[1]]);
+      rig.state.printed = new Set(["mail-1"]);
+      wrong.by = 12 * 60 * minute;
+      yield* tick;
+      wrong.by = 0;
+      rig.state.status = "idle";
+      rig.state.check = asks;
+      yield* TestClock.adjust("14 minutes");
+      expect(rig.loud()).toEqual([]);
+      yield* TestClock.adjust("2 minutes");
+      expect(rig.loud()).toEqual([
+        expect.stringContaining("saved mail stranded: 1 held"),
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "saved mail that a turn read while the clock was ahead doesn't make later saved mail start turn after turn",
+  () =>
+    Effect.gen(function* readAhead() {
+      const rig = yield* busyRig();
+      const { onIt, wrong } = yield* wrongClock();
+      rig.state.maxHoldMinutes = 5;
+      yield* Effect.forkScoped(onIt(rig.loop));
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1);
+      yield* TestClock.adjust("6 minutes");
+      wrong.by = 12 * 60 * minute;
+      rig.joelSpeaks();
+      yield* tick;
+      wrong.by = 0;
+      yield* rig.add(2);
+      yield* TestClock.adjust("6 minutes");
+      expect(savedIds(rig)).toEqual([[1], [2]]);
+      rig.state.ignoresSaved = true;
+      yield* rig.turnEnds;
+
+      for (let hour = 0; hour < 6; hour += 1) {
+        yield* TestClock.adjust("1 hour");
+        rig.state.settle = `later-${hour}`;
+      }
+
+      expect(rig.actual.attempts).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "a watch that wakes the thread every minute holds up neither saved nor new ordinary mail, and a person's turn still gets its quiet window",
+  () =>
+    Effect.gen(function* watchedThread() {
+      const rig = yield* busyRig();
+      const t3Rows = yield* t3Record(thread);
+      rig.state.check = t3("fake-t3", t3Rows.base).check;
+      rig.state.maxHoldMinutes = 5;
+
+      const minutes = Effect.fn("Test.minutes")(function* minutes(
+        length: number
+      ) {
+        for (let passed = 0; passed < length; passed += 1) {
+          const before = rig.actual.sent.length;
+          t3Rows.starts("a watch", yield* Clock.currentTimeMillis);
+          yield* TestClock.adjust("20 seconds");
+          t3Rows.ends(yield* Clock.currentTimeMillis);
+          yield* TestClock.adjust("40 seconds");
+
+          if (rig.actual.sent.length > before) {
+            const now = yield* Clock.currentTimeMillis;
+            t3Rows.starts("the relay", now);
+            t3Rows.ends(now);
+          }
+        }
+      });
+
+      t3Rows.starts("a person", 0);
+      yield* TestClock.adjust("1 minute");
+      t3Rows.ends(minute);
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* rig.add(1);
+      yield* minutes(14);
+      expect(savedIds(rig)).toEqual([[1]]);
+      expect(rig.actual.sent).toEqual([]);
+      yield* minutes(2);
+      expect(rig.actual.sent).toHaveLength(1);
+      expect(rig.actual.saved[0]?.readBy).toBe("run-1");
+
+      yield* minutes(20);
+      yield* rig.add(2);
+      yield* minutes(1);
+      expect(rig.actual.sent).toHaveLength(2);
+      expect(rig.actual.sent[1]).toEqual([2]);
+      expect(savedIds(rig)).toEqual([[1]]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "printed mail behind a question that opened while the clock was ahead is still reported on time",
+  () =>
+    Effect.gen(function* askedAhead() {
+      const rig = yield* busyRig();
+      const { onIt, wrong } = yield* wrongClock();
+      rig.state.maxHoldMinutes = 5;
+      yield* Effect.forkScoped(onIt(rig.loop));
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1);
+      yield* TestClock.adjust("6 minutes");
+      expect(savedIds(rig)).toEqual([[1]]);
+      rig.state.printed = new Set(["mail-1"]);
+      wrong.by = 12 * 60 * minute;
+      rig.state.check = asks;
+      yield* tick;
+      wrong.by = 0;
+      expect(rig.loud()).toEqual([]);
+      yield* TestClock.adjust("30 minutes");
+      expect(rig.loud()).toEqual([
+        expect.stringContaining("saved mail stranded: 1 held"),
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+const savedTime = Schema.Union([
+  Schema.Int.check(Schema.isBetween({ maximum: 9_000_000, minimum: 0 })),
+  Schema.Int.check(
+    Schema.isBetween({ maximum: 5_000_010, minimum: 4_999_995 })
+  ),
+]);
+
+const SavedTimes = Schema.Struct({
+  backoffs: Schema.Array(savedTime).check(Schema.isMaxLength(3)),
+  mail: Schema.Array(savedTime).check(Schema.isMaxLength(4)),
+  outage: Schema.Array(savedTime).check(Schema.isMaxLength(1)),
+  reads: Schema.Array(savedTime).check(Schema.isMaxLength(3)),
+  sends: Schema.Array(savedTime).check(Schema.isMaxLength(4)),
+  urgent: Schema.Array(savedTime).check(Schema.isMaxLength(1)),
+});
+
+const timesJournal = Effect.fn("Test.timesJournal")(function* timesJournal(
+  saved: typeof SavedTimes.Type
+) {
+  const db = yield* Effect.acquireRelease(
+    Effect.sync(() => new DatabaseSync(":memory:")),
+    (open) =>
+      Effect.sync(() => {
+        open.close();
+      })
+  );
+
+  const receipts = journal(db);
+  yield* receipts.init;
+
+  for (const name of [record.name, "project/other"]) {
+    for (const [index, at] of saved.mail.entries()) {
+      db.prepare(
+        "INSERT INTO t3_mail (name, mail_id, seen_at, verdict, reason, digest_due_at) VALUES (?, ?, ?, 'Later', '', ?)"
+      ).run(name, `mail-${index}`, at, at + 700);
+    }
+
+    for (const [index, at] of saved.sends.entries()) {
+      db.prepare(
+        "INSERT INTO deliveries VALUES (?, ?, ?, '[]', '{}', '{}')"
+      ).run(name, `send-${index}`, at);
+    }
+
+    for (const [index, at] of saved.reads.entries()) {
+      db.prepare("INSERT INTO deliveries VALUES (?, ?, 0, '[]', '{}', ?)").run(
+        name,
+        `read-${index}`,
+        JSON.stringify({ readAt: at })
+      );
+    }
+
+    for (const at of saved.backoffs) {
+      db.prepare("INSERT INTO t3_backoffs VALUES (?, ?, ?)").run(
+        name,
+        at,
+        at + 15_000
+      );
+    }
+
+    for (const at of saved.outage) {
+      db.prepare("INSERT INTO t3_outage VALUES (?, 9, ?)").run(
+        name,
+        at + 900_000
+      );
+    }
+
+    for (const at of saved.urgent) {
+      db.prepare("INSERT INTO t3_urgent VALUES (?, ?)").run(name, at);
+    }
+  }
+
+  const times = (name: string) =>
+    Schema.decodeUnknownSync(
+      Schema.Array(Schema.Struct({ at: Schema.Int, lasts: Schema.Int }))
+    )(
+      db
+        .prepare(
+          `SELECT * FROM (SELECT seen_at AS at, digest_due_at - seen_at AS lasts FROM t3_mail WHERE name = :name ORDER BY rowid)
+          UNION ALL SELECT * FROM (SELECT attempted, 0 FROM deliveries WHERE name = :name AND settle >= 'send' ORDER BY rowid)
+          UNION ALL SELECT * FROM (SELECT json_extract(receipt, '$.readAt'), attempted FROM deliveries WHERE name = :name AND settle < 'send' ORDER BY rowid)
+          UNION ALL SELECT * FROM (SELECT attempted, until_ms - attempted FROM t3_backoffs WHERE name = :name ORDER BY rowid)
+          UNION ALL SELECT until_ms - 900000, 0 FROM t3_outage WHERE name = :name
+          UNION ALL SELECT accepted_at, 0 FROM t3_urgent WHERE name = :name`
+        )
+        .all({ name })
+    );
+
+  return { db, receipts, times };
+});
+
+it.effect.prop(
+  "moving back times saved by a wrong clock keeps equal times equal, different times different and in order, and their waits; it touches no right time and no other thread, and does nothing the second time",
+  [Arbitrary.schema(SavedTimes)],
+  ([saved]) =>
+    Effect.gen(function* movesBack() {
+      const { receipts, times } = yield* timesJournal(saved);
+      const now = 5_000_000;
+      const before = times(record.name);
+      const latest = Math.max(now, ...before.map(({ at }) => at));
+      const result = yield* receipts.moveBack(record.name, now);
+      const after = times(record.name);
+
+      expect(result).toEqual({
+        ahead: latest - now,
+        rows: before.filter(({ at }) => at > now).length,
+        tooFar: false,
+      });
+      expect(after.map(({ lasts }) => lasts)).toEqual(
+        before.map(({ lasts }) => lasts)
+      );
+
+      const pairs = before.map(({ at }, index) => ({
+        at,
+        to: after[index]?.at ?? Number.NaN,
+      }));
+
+      const latestRight = Math.max(
+        Number.NEGATIVE_INFINITY,
+        ...before.flatMap(({ at }) => (at <= now ? [at] : []))
+      );
+
+      const crowded = now - latestRight < latest - now + pairs.length;
+
+      for (const { at, to } of pairs) {
+        expect(to).toBeLessThanOrEqual(crowded ? now + pairs.length : now);
+        expect(to).toBeGreaterThanOrEqual(at > now ? at - (latest - now) : at);
+        expect(at > now || to === at).toBe(true);
+
+        for (const other of pairs) {
+          expect(Math.sign(to - other.to)).toBe(Math.sign(at - other.at));
+        }
+      }
+
+      expect(times("project/other")).toEqual(before);
+
+      const later = Math.max(now, ...after.map(({ at }) => at));
+
+      expect(yield* receipts.moveBack(record.name, later)).toEqual({
+        ahead: 0,
+        rows: 0,
+        tooFar: false,
+      });
+      expect(times(record.name)).toEqual(after);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 200 } }
+);
+
+const nearTime = Schema.Union([
+  savedTime,
+  Schema.Int.check(
+    Schema.isBetween({ maximum: 6_000_000, minimum: 5_999_990 })
+  ),
+]);
+
+const SavedEvents = Schema.Array(
+  Schema.Union([
+    Schema.Struct({ at: nearTime, kind: Schema.Literal("turn") }),
+    Schema.Struct({
+      at: nearTime,
+      kind: Schema.Literal("saved"),
+      readAt: Schema.NullOr(nearTime),
+      seenBefore: Schema.Int.check(
+        Schema.isBetween({ maximum: 2, minimum: 0 })
+      ),
+    }),
+  ])
+).check(Schema.isMinLength(2), Schema.isMaxLength(10));
+
+it.effect.prop(
+  "moving back a wrong clock's times never changes which saved mail already had a turn started for it, or its order",
+  [Arbitrary.schema(SavedEvents)],
+  ([events]) =>
+    Effect.gen(function* sameMeaning() {
+      const { db, receipts } = yield* timesJournal({
+        backoffs: [],
+        mail: [],
+        outage: [],
+        reads: [],
+        sends: [],
+        urgent: [],
+      });
+
+      for (const [index, event] of events.entries()) {
+        const saved = event.kind === "saved";
+
+        db.prepare("INSERT INTO deliveries VALUES (?, ?, ?, ?, ?, ?)").run(
+          record.name,
+          saved ? `next:${index}` : `turn-${index}`,
+          event.at,
+          JSON.stringify(saved ? [`mail-${index}`] : []),
+          JSON.stringify(saved ? {} : { startsSaved: true }),
+          JSON.stringify(
+            saved
+              ? {
+                  delivery: "stored",
+                  messageId: `note-${index}`,
+                  readAt: event.readAt ?? undefined,
+                  runId: event.readAt === null ? undefined : "run",
+                }
+              : { delivery: "queued", runId: "run" }
+          )
+        );
+
+        if (saved) {
+          db.prepare(
+            "INSERT INTO t3_mail (name, mail_id, seq, seen_at, sender, role, verdict, reason) VALUES (?, ?, ?, ?, 'project/sender', 'to', 'Now', '')"
+          ).run(
+            record.name,
+            `mail-${index}`,
+            index,
+            Math.max(0, event.at - event.seenBefore)
+          );
+        }
+      }
+
+      const meaning = Effect.map(receipts.unread(record.name), (unread) =>
+        unread.map(({ mailId, wokenAt }) => ({
+          mailId,
+          started: wokenAt !== null,
+        }))
+      );
+
+      const before = yield* meaning;
+      yield* receipts.moveBack(record.name, 5_000_000);
+      expect(yield* meaning).toEqual(before);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 1000 } }
+);
+
+it.effect("a move that fails halfway changes nothing, and works later", () =>
+  Effect.gen(function* halfway() {
+    const { db, receipts, times } = yield* timesJournal({
+      backoffs: [6_000_000],
+      mail: [6_100_000, 1000],
+      outage: [6_200_000],
+      reads: [6_300_000],
+      sends: [6_400_000],
+      urgent: [6_500_000],
+    });
+
+    const before = times(record.name);
+    db.exec(
+      "CREATE TRIGGER halfway BEFORE UPDATE ON t3_urgent BEGIN SELECT RAISE(ABORT, 'halfway'); END"
+    );
+    expect(
+      Result.isFailure(
+        yield* Effect.result(receipts.moveBack(record.name, 5_000_000))
+      )
+    ).toBe(true);
+    expect(times(record.name)).toEqual(before);
+    db.exec("DROP TRIGGER halfway");
+    expect(yield* receipts.moveBack(record.name, 5_000_000)).toEqual({
+      ahead: 1_500_000,
+      rows: 6,
+      tooFar: false,
+    });
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect("a day ahead is moved back, and a moment more is left alone", () =>
+  Effect.gen(function* dayLimit() {
+    const now = 5_000_000;
+
+    for (const [extra, rows] of [
+      [0, 2],
+      [1, 0],
+    ] as const) {
+      const { receipts, times } = yield* timesJournal({
+        backoffs: [],
+        mail: [now - 1000, now + 86_400_000 + extra],
+        outage: [],
+        reads: [],
+        sends: [now + 1000],
+        urgent: [],
+      });
+
+      const before = times(record.name);
+
+      expect(yield* receipts.moveBack(record.name, now)).toEqual({
+        ahead: 86_400_000 + extra,
+        rows,
+        tooFar: rows === 0,
+      });
+      expect(
+        JSON.stringify(times(record.name)) === JSON.stringify(before)
+      ).toBe(rows === 0);
+    }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+const ClockStep = Schema.Struct({
+  ahead: Schema.Literals([0, 0, 1000, 2000, 60_000, 43_200_000]),
+  minutes: Schema.Int.check(Schema.isBetween({ maximum: 90, minimum: 2 })),
+});
+
+it.effect.prop(
+  "however often the clock flips, a saved time never drifts to before it happened, and one saved by a right clock never moves",
+  [
+    Arbitrary.schema(
+      Schema.Array(ClockStep).check(
+        Schema.isMinLength(4),
+        Schema.isMaxLength(30)
+      )
+    ),
+  ],
+  ([steps]) =>
+    Effect.gen(function* flips() {
+      const { db, receipts, times } = yield* timesJournal({
+        backoffs: [],
+        mail: [],
+        outage: [],
+        reads: [],
+        sends: [],
+        urgent: [],
+      });
+
+      const happened: { readonly ahead: number; readonly real: number }[] = [];
+      let real = 1_000_000;
+      let last = 0;
+
+      for (const { ahead, minutes } of [...steps, { ahead: 0, minutes: 1 }]) {
+        real += minutes * minute + 1;
+
+        const now = real + ahead;
+
+        if (now < last) {
+          yield* receipts.moveBack(record.name, now);
+        }
+
+        last = now;
+        db.prepare(
+          "INSERT INTO t3_mail (name, mail_id, seen_at, verdict, reason, digest_due_at) VALUES (?, ?, ?, 'Now', '', ?)"
+        ).run(record.name, `mail-${happened.length}`, now, now);
+        happened.push({ ahead, real });
+      }
+
+      yield* receipts.moveBack(record.name, real);
+
+      for (const [index, { at }] of times(record.name).entries()) {
+        const event = happened[index];
+
+        expect(at).toBeGreaterThanOrEqual(event?.real ?? Number.NaN);
+        expect(at).toBeLessThanOrEqual(real);
+        expect(event?.ahead !== 0 || at === event.real).toBe(true);
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 100 } }
+);
+
 it.effect(
   "an urgent notice between two looks for printed mail lists saved mail that was already late at the last look",
   () =>
@@ -5184,6 +6296,29 @@ it.effect("a second hint waits until 10 minutes after the first", () =>
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
+it.effect(
+  "a hint shown while the clock was ahead delays the next one by 10 minutes at most",
+  () =>
+    Effect.gen(function* hintAhead() {
+      const rig = yield* busyRig();
+      const { onIt, wrong } = yield* wrongClock();
+      rig.state.hintMinutes = 5;
+      yield* Effect.forkScoped(onIt(rig.loop));
+      rig.joelSpeaks();
+      yield* tick;
+      wrong.by = 12 * 60 * minute;
+      yield* rig.add(1, "vip");
+      yield* TestClock.adjust("6 minutes");
+      expect(rig.hints.size).toBe(1);
+      rig.takeHint(true);
+      yield* tick;
+      wrong.by = 0;
+      yield* rig.add(2, "vip");
+      yield* TestClock.adjust("10 minutes");
+      expect(rig.hints.get("session-1")).toMatchObject({ count: 1 });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
 const stopRelay = (reader: Fiber.Fiber<unknown, unknown>) =>
   Effect.forkScoped(Fiber.interrupt(reader), { startImmediately: true });
 
@@ -5704,6 +6839,22 @@ it.effect.each(Object.entries(sendHelp))(
             ]
           : []
       );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "asks T3 again whether it can save mail when the last answer came while the clock was ahead",
+  () =>
+    Effect.gen(function* askedAhead() {
+      const { onIt, wrong } = yield* wrongClock();
+      const adapter = t3("fake-t3", yield* sendFixture());
+      let help: string = sendHelp["upstream without --wake"];
+      const fake = fakeT3(() => help, storedReply);
+      wrong.by = 12 * 60 * minute;
+      expect(yield* onIt(adapter.saves.pipe(fake.provide))).toBe(false);
+      wrong.by = 0;
+      help = sendHelp["ratcode with --wake next"];
+      expect(yield* onIt(adapter.saves.pipe(fake.provide))).toBe(true);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 

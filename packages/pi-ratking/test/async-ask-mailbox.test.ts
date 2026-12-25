@@ -57,11 +57,20 @@ const facts = {
 };
 
 it.live.prop(
-  "restart lists an async ask, nudges once and shows the late reply even with a damaged or newer journal",
+  "after restart only a first direct answer from the expected signer upgrades quiet, even with a damaged or newer journal; ask-backs wake as asks",
   [Schema.String, Schema.Boolean, Schema.Boolean],
   ([summary, blocking, modern]) =>
     Effect.forEach(
-      ["acked", "expired", "delegated", "otherSender"] as const,
+      [
+        "acked",
+        "expired",
+        "delegated",
+        "otherSender",
+        "copied",
+        "askBack",
+        "answered",
+        "closed",
+      ] as const,
       (outcome) =>
         Effect.gen(function* mailboxProof() {
           const fs = yield* FileSystem.FileSystem;
@@ -309,6 +318,14 @@ it.live.prop(
             );
           }
 
+          const control = [
+            "copied",
+            "askBack",
+            "answered",
+            "closed",
+            "otherSender",
+          ].includes(outcome);
+
           const nudged = yield* Deferred.make<boolean>();
           let nudgeCount = 0;
           let waiting = false;
@@ -329,7 +346,15 @@ it.live.prop(
                   return;
                 }
 
-                if (outcome === "otherSender") {
+                if (waiting && outcome === "acked") {
+                  expect(inbound.kind).toBe("ask");
+                  expect(inbound.askSummary).toBeUndefined();
+                  yield* Deferred.succeed(secondDisplayed, true);
+
+                  return;
+                }
+
+                if (control) {
                   yield* Deferred.succeed(output, inbound);
 
                   return;
@@ -379,15 +404,21 @@ it.live.prop(
               const envelope = yield* client.seal(
                 receiverDocument.id,
                 () => {
+                  const question =
+                    outcome === "askBack" || (waiting && outcome === "acked");
+
                   const payload = {
                     body: "answer",
                     from: "peer",
-                    kind: "reply" as const,
-                    quiet: true as const,
+                    kind: question ? ("ask" as const) : ("reply" as const),
                     replyTo: modern ? "ignored-legacy-parent" : askId,
                     thread: askId,
-                    to: "tester",
+                    to: outcome === "copied" ? "third" : "tester",
                   };
+
+                  if (!question) {
+                    Object.assign(payload, { quiet: true });
+                  }
 
                   if (modern) {
                     Object.assign(payload, {
@@ -433,7 +464,13 @@ it.live.prop(
             yield* Deferred.await(nudged).pipe(Effect.timeout("5 seconds"));
             const saved = yield* fs.readFileString(file);
 
-            if (outcome === "acked" || outcome === "otherSender") {
+            if (outcome === "answered" || outcome === "closed") {
+              expect(saved).toContain('"state":"nudged"');
+              yield* fs.writeFileString(
+                file,
+                saved.replace('"state":"nudged"', `"state":"${outcome}"`)
+              );
+            } else if (outcome === "acked" || outcome === "otherSender") {
               yield* fs.writeFileString(file, "[");
             } else if (outcome === "expired") {
               const newer = saved.replace(
@@ -451,8 +488,19 @@ it.live.prop(
               Effect.timeout("5 seconds")
             );
 
-            if (outcome === "otherSender") {
-              expect(displayed.askSummary).toBeUndefined();
+            if (control) {
+              if (outcome !== "answered") {
+                expect(displayed.askSummary).toBeUndefined();
+              }
+
+              if (outcome === "askBack") {
+                expect(displayed.kind).toBe("ask");
+                expect(deliveryMode(displayed)).toBe("steer");
+                expect(yield* fs.readFileString(file)).toBe(saved);
+              } else {
+                expect(displayed.quiet).toBe(true);
+                expect(deliveryMode(displayed)).toBe("nextTurn");
+              }
 
               return;
             }
@@ -479,6 +527,17 @@ it.live.prop(
             const result = yield* Fiber.join(waiter);
             yield* Deferred.await(secondDisplayed);
             expect(result.reply?.body).toBe("answer");
+
+            if (outcome === "acked") {
+              expect(yield* king.pending).toEqual(
+                expect.arrayContaining([
+                  expect.objectContaining({ answered: false, id: askId }),
+                ])
+              );
+
+              return;
+            }
+
             expect(yield* king.pending).toHaveLength(1);
             yield* ack;
             expect(yield* king.pending).toHaveLength(0);

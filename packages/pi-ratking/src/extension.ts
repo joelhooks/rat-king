@@ -1072,6 +1072,10 @@ const forwardSend = (request: typeof SendRequest.Type) =>
       Object.assign(result, { presence: delivered.presence });
     }
 
+    if (delivered.hint !== undefined) {
+      Object.assign(result, { hint: delivered.hint });
+    }
+
     return result;
   }).pipe(
     Effect.catchTags({

@@ -22,6 +22,7 @@ export interface Received {
   readonly from: string;
   readonly did: string;
   readonly ask: boolean;
+  readonly directAsk?: boolean;
   readonly answered: boolean;
   readonly outbound?: PendingAskValue;
   readonly preview: string;
@@ -37,6 +38,7 @@ export const ThreadJournal = Schema.Array(
     ask: Schema.Boolean,
     ccNames: Schema.optionalKey(Schema.Array(Schema.String)),
     did: Schema.String,
+    directAsk: Schema.optionalKey(Schema.Boolean),
     from: Schema.String,
     id: Schema.String,
     originalId: Schema.optionalKey(Schema.String),
@@ -140,6 +142,17 @@ const makeThreads = Effect.sync((): ThreadsApi => {
           id: inbound.id,
           preview: inbound.body.replaceAll(/\s+/gu, " ").slice(0, 80),
         };
+
+        if (record.ask) {
+          Object.assign(record, {
+            directAsk:
+              !inbound.cc &&
+              inbound.copy !== true &&
+              inbound.via === undefined &&
+              inbound.relay === undefined &&
+              inbound.verified,
+          });
+        }
 
         if (inbound.via !== undefined) {
           Object.assign(record, { via: inbound.via });
