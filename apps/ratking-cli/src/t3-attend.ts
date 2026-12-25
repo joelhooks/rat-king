@@ -82,6 +82,16 @@ export const listedSender = (received: Received, senders: readonly string[]) =>
   direct(received) &&
   senders.includes(received.sender ?? received.from);
 
+const signsAsPerson = /(?:^|\/)(?:joel(?:-[^/]*)?|operator)$/u;
+
+export const isPerson = (sender: string, personSenders: readonly string[]) =>
+  personSenders.includes(sender) || signsAsPerson.test(sender);
+
+export const fromPerson = (
+  received: Received,
+  personSenders: readonly string[]
+) => isPerson(received.sender ?? received.from, personSenders);
+
 export const urgent = (
   received: Received,
   verdict: Verdict,

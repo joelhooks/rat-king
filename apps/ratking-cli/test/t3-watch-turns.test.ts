@@ -20,6 +20,8 @@ const Turn = Schema.Struct({
     "a person writes",
     "an agent writes",
     "a person answers",
+    "a person answers in another thread",
+    "someone presses Stop",
   ]),
   lasts: Minutes,
   starter: Schema.Literals([
@@ -107,10 +109,22 @@ it.effect.prop(
           record.answered(now + (lasts * minute) / 2);
         }
 
+        if (during === "a person answers in another thread") {
+          record.answered(now + (lasts * minute) / 2, "thread-2");
+        } else if (during === "someone presses Stop") {
+          record.stopped();
+        }
+
         now += lasts * minute;
         record.ends(now);
 
-        if (starter !== "a watch" || during.startsWith("a person")) {
+        const used = [
+          "a person writes",
+          "a person answers",
+          "someone presses Stop",
+        ].includes(during);
+
+        if (starter !== "a watch" || used) {
           active = now;
         }
       }
@@ -171,6 +185,20 @@ it.effect(
         settledRun: "run-3",
       });
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect("only the thread's own unanswered requests count as open", () =>
+  Effect.gen(function* openOnly() {
+    const record = yield* t3Record("thread-1");
+    const open = t3("fake-t3", record.base).openRequests("thread-1");
+    record.starts("a person", 0);
+    record.answered(minute);
+    record.asks("elsewhere", "thread-2");
+    expect(yield* open).toEqual([]);
+    record.asks("request-1");
+    record.asks("request-2");
+    expect(yield* open).toEqual(["request-1", "request-2"]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
 it.effect(

@@ -4,10 +4,19 @@ import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import type { HeldDelivery, Peeked } from "@rat-king/ratking-client/ratking";
 import { Enrollment, ThreadId } from "@rat-king/ratking-client/t3-enrollment";
-import { Arbitrary, Clock, Effect, Option, Schema } from "effect";
+import {
+  Arbitrary,
+  Clock,
+  Effect,
+  Fiber,
+  FileSystem,
+  Option,
+  Schema,
+} from "effect";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
+import { boundedStatus, checkAnswer, statusExit } from "../src/ask-status.ts";
 import { judge, listedSender } from "../src/t3-attend.ts";
 import { journal } from "../src/t3-journal.ts";
 import { relaySeat } from "../src/t3-relay.ts";
@@ -179,6 +188,7 @@ const rig = Effect.fn("Test.attendRig")(function* makeRig(
           )
         ),
       hookSession: () => Effect.succeed(null),
+      openRequests: () => Effect.succeed([]),
       printedBy: () => Effect.succeed(new Set<string>()),
       projection: () =>
         Effect.succeed({
@@ -235,6 +245,7 @@ const rig = Effect.fn("Test.attendRig")(function* makeRig(
     })),
     receipts,
     record,
+    replies: Effect.succeed([]),
     sendNotice: () => Effect.succeed(true),
     sentBySelf: (id) => Effect.succeed(id === OWN_ROOT),
     thread,
@@ -453,6 +464,217 @@ it.effect(
         (yield* receipts.mail(record.name)).map(({ verdict }) => verdict)
       ).toEqual(["Never"]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.prop(
+  "ask-status follows signed direct answers through the relay, not acknowledgments, provider startup or output before a steer",
+  [Arbitrary.schema(Schema.Boolean)],
+  ([dropped]) =>
+    Effect.gen(function* answerEvidence() {
+      const { addPeeked, receipts } = yield* rig(0);
+      const file = yield* (yield* FileSystem.FileSystem).makeTempFileScoped();
+
+      const projection = yield* Effect.acquireRelease(
+        Effect.sync(() => new DatabaseSync(file)),
+        (db) =>
+          Effect.sync(() => {
+            db.close();
+          })
+      );
+
+      projection.exec(`
+        CREATE TABLE orchestration_v2_projection_messages(thread_id, message_id, role, run_id, created_at);
+        CREATE TABLE orchestration_v2_projection_runs(thread_id, run_id, status);
+        CREATE TABLE orchestration_v2_projection_run_attempts(thread_id, run_id, attempt_id, attempt_ordinal, payload_json);
+        CREATE TABLE orchestration_v2_projection_provider_turns(thread_id, run_attempt_id, provider_turn_id, started_at, status, payload_json);
+        CREATE TABLE orchestration_v2_projection_turn_items(thread_id, provider_turn_id, type, payload_json);
+      `);
+
+      const ask = {
+        did: "did:example:peer",
+        id: OWN_ROOT,
+        sentAt: (yield* receipts.answers(
+          record.name,
+          OWN_ROOT,
+          "did:example:peer"
+        )).since,
+      };
+
+      const reply = (id: number) => {
+        const item = mail(id, { ...ordinary, kind: "reply", own: true });
+        Object.assign(item.received, { replyTo: Option.some(OWN_ROOT) });
+
+        return item;
+      };
+
+      const check = (messages: readonly Peeked[] = [], sentAt = ask.sentAt) =>
+        checkAnswer(
+          receipts,
+          { readPage: () => Effect.succeed({ messages, unreadable: [] }) },
+          thread,
+          record.name,
+          file,
+          { ...ask, sentAt }
+        );
+
+      expect(yield* check([], ask.sentAt - 1)).toBe("unknown");
+      expect(yield* check()).toBe("open");
+      const wrong = reply(1);
+      Object.assign(wrong.received, { did: "did:example:other", quiet: true });
+      yield* addPeeked(wrong);
+      yield* tick;
+      expect(yield* check([wrong])).toBe("open");
+
+      for (const flags of [{ cc: true }, { copy: true }, { kind: "ask" }]) {
+        const copy = reply(2);
+        Object.assign(copy.received, flags);
+        expect(yield* check([copy])).toBe("open");
+      }
+
+      const direct = reply(2);
+      expect(yield* check([direct])).toBe("arrived");
+      yield* addPeeked(direct);
+      yield* tick;
+      expect(yield* check()).toBe("arrived");
+
+      const [entry] = (yield* receipts.answers(record.name, ask.id, ask.did))
+        .replies;
+
+      expect(entry).toMatchObject({
+        mailId: "mail-2",
+        messageId: "message-1",
+        runId: "run-1",
+      });
+      const run = entry?.runId ?? "";
+      projection
+        .prepare(
+          "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, 'user', ?, ?)"
+        )
+        .run(thread, entry?.messageId ?? "", run, date);
+      projection
+        .prepare(
+          "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 'failed')"
+        )
+        .run(thread, run);
+      projection
+        .prepare(
+          "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?, ?, 'attempt', 1, '{}')"
+        )
+        .run(thread, run);
+      projection
+        .prepare(
+          "INSERT INTO orchestration_v2_projection_provider_turns VALUES (?, 'attempt', 'turn', ?, 'started', ?)"
+        )
+        .run(
+          thread,
+          date,
+          JSON.stringify({ nativeTurnRef: "turn", promptDropped: dropped })
+        );
+
+      const output = projection.prepare(
+        "INSERT INTO orchestration_v2_projection_turn_items VALUES (?, 'turn', 'assistant_message', ?)"
+      );
+
+      output.run(thread, JSON.stringify({ startedAt: "2025-12-31T23:59:59Z" }));
+      output.run(
+        "different-thread",
+        JSON.stringify({ startedAt: "2026-01-01T00:00:01Z" })
+      );
+      expect(yield* check()).toBe("arrived");
+      output.run(thread, JSON.stringify({ startedAt: "2026-01-01T00:00:01Z" }));
+      expect(yield* check()).toBe(dropped ? "arrived" : "delivered");
+      projection.exec(
+        "DELETE FROM orchestration_v2_projection_turn_items; UPDATE orchestration_v2_projection_runs SET status = 'completed'"
+      );
+      expect(yield* check()).toBe(dropped ? "arrived" : "delivered");
+
+      projection.exec(
+        "UPDATE orchestration_v2_projection_provider_turns SET payload_json = '{}'"
+      );
+      expect(yield* check([direct])).toBe("delivered");
+
+      const unavailable = (failure: Effect.Effect<never>) =>
+        boundedStatus((noteEarlier) =>
+          checkAnswer(
+            receipts,
+            { readPage: () => failure },
+            thread,
+            record.name,
+            file,
+            ask,
+            noteEarlier
+          )
+        );
+
+      const crash = Effect.die("mailbox failed");
+      expect(yield* boundedStatus(() => crash)).toMatchObject({
+        status: "unknown",
+      });
+      const after = yield* unavailable(crash);
+      expect(after).toEqual({
+        line: "An earlier answer reached this thread, but I couldn't check for a newer one. Read the mailbox before asking again.",
+        status: "unknown",
+      });
+      const stalled = yield* unavailable(Effect.never).pipe(Effect.forkScoped);
+      yield* TestClock.adjust("8 seconds");
+      expect(yield* Fiber.join(stalled)).toEqual(after);
+
+      const followup = reply(3);
+      Object.assign(followup.received, { quiet: true });
+      expect(yield* check([followup, direct])).toBe("arrived");
+      yield* addPeeked(followup);
+      yield* tick;
+      expect(yield* check()).toBe("arrived");
+      expect(yield* unavailable(crash)).toMatchObject({ status: "arrived" });
+
+      yield* receipts.begin(
+        record.name,
+        {
+          activeRunId: null,
+          checkedAt: ask.sentAt,
+          pendingRequestCount: 0,
+          projectionSchema: 120,
+          quietMs: 0,
+          quietSince: 0,
+          settledRun: "later",
+          status: "completed",
+        },
+        [followup.received.id],
+        "marker"
+      );
+      yield* receipts.finish(
+        record.name,
+        "later",
+        { delivery: "stored", messageId: "saved", threadId: thread },
+        ask.sentAt
+      );
+      projection
+        .prepare(
+          "INSERT INTO orchestration_v2_projection_messages VALUES (?, 'saved', 'user', NULL, ?)"
+        )
+        .run(thread, date);
+      expect(yield* check()).toBe("arrived");
+      projection
+        .prepare(
+          "UPDATE orchestration_v2_projection_run_attempts SET payload_json = ?"
+        )
+        .run(JSON.stringify({ contextMessageIds: ["saved"] }));
+      expect(yield* check([direct, followup])).toBe("delivered");
+
+      for (const [state, code] of [
+        ["open", 10],
+        ["arrived", 11],
+        ["unknown", 12],
+        ["delivered", 0],
+      ] as const) {
+        expect(statusExit(state, undefined, ask.sentAt)).toBe(code);
+        expect(statusExit(state, ask.sentAt + 1, ask.sentAt)).not.toBe(0);
+        expect(statusExit(state, ask.sentAt, ask.sentAt) === 0).toBe(
+          state !== "delivered"
+        );
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 4 } }
 );
 
 const RECORDED = [

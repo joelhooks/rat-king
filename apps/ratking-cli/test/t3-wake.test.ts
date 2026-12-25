@@ -141,6 +141,7 @@ const fixture = (state: typeof Fixture.Type, pendingCount: number, items = 0) =>
 
     try {
       db.exec(`
+        BEGIN;
         CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, archived_at TEXT, deleted_at TEXT, created_at TEXT, updated_at TEXT, payload_json TEXT);
         CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT, ordinal INTEGER, status TEXT, completed_at TEXT, payload_json TEXT);
         CREATE UNIQUE INDEX runs_ordinal ON orchestration_v2_projection_runs(thread_id, ordinal);
@@ -178,6 +179,7 @@ const fixture = (state: typeof Fixture.Type, pendingCount: number, items = 0) =>
         items,
         items
       );
+      db.exec("COMMIT");
     } finally {
       db.close();
     }

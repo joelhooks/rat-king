@@ -18,7 +18,7 @@ T3 exposes only `send`, `ask`, `reply`, `inbox`, `read`, `thread`, `pending` and
 
 The shared client records reply status for every door. CLI and stdio read that private file under `dismissed/` in the client state directory and check the local sent log for older CLI and T3 replies. Missing or damaged state can make an ask reappear, especially one answered from Pi before this update. Dismissal does not acknowledge mail or change relay custody. Pi's `handled` command is separate.
 
-For a verified direct ask, the first answer goes normally even if you request `quiet`. The receipt says when that happens. Copies, later replies, replies to ordinary messages and locally dismissed asks keep `quiet`. If the client can't verify the parent or a previous answer is uncertain, it keeps `quiet` and warns you. Check the thread before repeating anything.
+For a verified direct ask, the first answer goes normally even if you request `quiet`. The receipt says when that happens. Copies, later replies, replies to ordinary messages and locally dismissed asks keep `quiet`. For a later quiet answer, the receipt warns that it won't wake the asker. If the client can't verify the parent or a previous answer is uncertain, it keeps `quiet` and warns you. Check the thread before repeating anything.
 
 An older sender can still send a quiet first answer. The T3 relay respects that choice. A Pi reader waiting for the answer promotes the first direct reply from the expected signer, even if the sender had locally dismissed the ask. A question back wakes as an ask, not as an answer.
 

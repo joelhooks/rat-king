@@ -24,6 +24,7 @@ const Observed = Schema.Struct({
 const Flag = Schema.Literals([0, 1]);
 
 const Unread = Schema.Struct({
+  askExpiresAt: Schema.NullOr(Schema.String),
   mailId: Schema.String,
   messageId: Schema.String,
   prioritySender: Flag,
@@ -85,6 +86,7 @@ export const StoredMail = Schema.Struct({
 
 export interface MailRow {
   readonly mailId: string;
+  readonly answer?: { readonly parent: string; readonly signer: string };
   readonly seq: number;
   readonly sender: string;
   readonly senderLabel?: string;
@@ -164,7 +166,13 @@ export const journal = (db: DatabaseSync) => {
     return fresh;
   };
 
-  const writeMail = (name: string, row: MailRow, now: number) =>
+  const writeMail = (name: string, row: MailRow, now: number) => {
+    if (row.answer !== undefined) {
+      prepare(
+        "INSERT OR IGNORE INTO t3_answers(name, mail_id, parent, signer) VALUES (?, ?, ?, ?)"
+      ).run(name, row.mailId, row.answer.parent, row.answer.signer);
+    }
+
     prepare(upsertMail).run(
       name,
       row.mailId,
@@ -182,6 +190,7 @@ export const journal = (db: DatabaseSync) => {
       JSON.stringify(row.replyAll),
       row.senderLabel ?? null
     );
+  };
 
   const transaction = <A>(run: () => A) => {
     db.exec("BEGIN IMMEDIATE");
@@ -240,6 +249,13 @@ export const journal = (db: DatabaseSync) => {
       CREATE TABLE IF NOT EXISTS t3_seen (
         name TEXT NOT NULL, id TEXT NOT NULL, disposition TEXT NOT NULL, PRIMARY KEY(name, id)
       );
+      CREATE TABLE IF NOT EXISTS t3_answer_epoch (singleton INTEGER PRIMARY KEY, since INTEGER NOT NULL);
+      INSERT OR IGNORE INTO t3_answer_epoch VALUES (1, CAST(unixepoch('subsec') * 1000 AS INTEGER));
+      CREATE TABLE IF NOT EXISTS t3_answers (
+        name TEXT NOT NULL, mail_id TEXT NOT NULL, parent TEXT NOT NULL, signer TEXT NOT NULL,
+        PRIMARY KEY(name, mail_id)
+      );
+      CREATE INDEX IF NOT EXISTS t3_answers_parent ON t3_answers(name, parent, signer);
       CREATE TABLE IF NOT EXISTS t3_cursor (name TEXT PRIMARY KEY, seq INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS t3_notices (name TEXT NOT NULL, notice TEXT NOT NULL, PRIMARY KEY(name, notice));
       CREATE TRIGGER IF NOT EXISTS t3_acceptance_seen AFTER UPDATE OF receipt ON deliveries
@@ -276,6 +292,34 @@ export const journal = (db: DatabaseSync) => {
         prepare(
           "UPDATE deliveries SET checks = json_set(checks, '$.answered', 1) WHERE name = ? AND settle = ? AND receipt IS NULL"
         ).run(name, settle);
+      }),
+    answers: (name: string, parent: string, signer: string) =>
+      local("Could not verify T3 reply records", () => {
+        const { since } = Schema.decodeUnknownSync(
+          Schema.Struct({ since: Schema.Int })
+        )(
+          prepare("SELECT since FROM t3_answer_epoch WHERE singleton = 1").get()
+        );
+
+        const replies = Schema.decodeUnknownSync(
+          Schema.Array(
+            Schema.Struct({
+              mailId: Schema.NonEmptyString,
+              messageId: Text,
+              runId: Text,
+            })
+          )
+        )(
+          prepare(`SELECT a.mail_id AS mailId, m.run_id AS runId, m.message_id AS messageId
+            FROM t3_answers a JOIN t3_mail m ON m.name = a.name AND m.mail_id = a.mail_id
+            WHERE a.name = ? AND a.parent = ? AND a.signer = ?`).all(
+            name,
+            parent,
+            signer
+          )
+        );
+
+        return { replies, since };
       }),
     backoff: (name: string, settle: string, now: number) =>
       local("Could not record T3 send backoff", () => {
@@ -609,7 +653,7 @@ export const journal = (db: DatabaseSync) => {
             `SELECT saved.settle, saved.messageId, saved.prioritySender,
               CASE WHEN saved.urgentIds IS NULL THEN saved.urgent
                 ELSE t3_mail.mail_id IN (SELECT value FROM json_each(saved.urgentIds)) END AS urgent,
-              t3_mail.mail_id AS mailId, t3_mail.role AS role, t3_mail.seen_at AS seenAt, t3_mail.sender AS sender, t3_mail.seq AS seq,
+              t3_mail.mail_id AS mailId, t3_mail.role AS role, t3_mail.seen_at AS seenAt, t3_mail.sender AS sender, t3_mail.seq AS seq, t3_mail.ask_expires_at AS askExpiresAt,
               (SELECT MAX(turn.attempted) FROM deliveries turn
                 WHERE turn.name = saved.name AND turn.receipt IS NOT NULL AND turn.attempted >= saved.attempted
                 AND json_extract(turn.checks, '$.startsSaved') IS 1

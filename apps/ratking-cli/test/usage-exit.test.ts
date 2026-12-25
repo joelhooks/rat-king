@@ -18,6 +18,7 @@ const clientCommands = [
   ["sent", false],
   ["delivery", true],
   ["ask", true],
+  ["ask-status", true],
   ["reply", true],
   ["inbox", false],
   ["inbox export", true],

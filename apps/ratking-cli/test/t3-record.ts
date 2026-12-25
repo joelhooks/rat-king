@@ -80,9 +80,11 @@ export const t3Record = Effect.fn("Test.t3Record")(function* t3Record(
   );
 
   db.exec(`
+    PRAGMA journal_mode = MEMORY;
+    PRAGMA synchronous = OFF;
     CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, archived_at TEXT, deleted_at TEXT, created_at TEXT, updated_at TEXT, payload_json TEXT);
     CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT, ordinal INTEGER, status TEXT, completed_at TEXT, payload_json TEXT);
-    CREATE TABLE orchestration_v2_projection_runtime_requests (thread_id TEXT, status TEXT, resolved_at TEXT);
+    CREATE TABLE orchestration_v2_projection_runtime_requests (thread_id TEXT, status TEXT, resolved_at TEXT, runtime_request_id TEXT);
     CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, role TEXT, payload_json TEXT);
     CREATE TABLE orchestration_v2_projection_provider_threads (thread_id TEXT, payload_json TEXT);
     CREATE TABLE orchestration_v2_projection_subagents (thread_id TEXT, run_id TEXT, status TEXT, completion_delivery_state TEXT, origin TEXT);
@@ -101,10 +103,15 @@ export const t3Record = Effect.fn("Test.t3Record")(function* t3Record(
   };
 
   return {
-    answered: (at: number) => {
+    answered: (at: number, where = thread) => {
       db.prepare(
-        "INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, 'resolved', ?)"
-      ).run(thread, iso(at));
+        "INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, 'resolved', ?, 'request-0')"
+      ).run(where, iso(at));
+    },
+    asks: (id: string, where = thread) => {
+      db.prepare(
+        "INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, 'pending', NULL, ?)"
+      ).run(where, id);
     },
     backgroundWork: () => {
       db.prepare(
@@ -139,6 +146,11 @@ export const t3Record = Effect.fn("Test.t3Record")(function* t3Record(
       db.prepare(
         "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, 'user', ?)"
       ).run(userMessageId, thread, `run-${runs}`, JSON.stringify(message));
+    },
+    stopped: () => {
+      db.prepare(
+        "INSERT INTO orchestration_v2_projection_turn_items VALUES (?, 'run_interrupt_request', 'completed', '{}', ?)"
+      ).run(thread, `run-${runs}`);
     },
     withdrawn: (at: number) => {
       runs += 1;

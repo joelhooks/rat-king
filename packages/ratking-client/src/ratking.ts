@@ -698,7 +698,14 @@ const replyDelivery = (
     return { hint: "Sent normally: it answers their open ask.", quiet: false };
   }
 
-  if (policy === "unknown" || policy === "open") {
+  if (policy === "answered" && did === options.replyTo?.senderDid) {
+    return {
+      hint: "Their ask already had an answer, so this won't wake them. Send it without quiet if they need it now.",
+      quiet: true,
+    };
+  }
+
+  if (policy === "unknown" || policy === "open" || policy === "answered") {
     return {
       hint: "Sent quietly. If this answers their ask, it won't wake them; send again without quiet if they need it now.",
       quiet: true,

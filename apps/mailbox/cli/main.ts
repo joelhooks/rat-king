@@ -532,7 +532,7 @@ export const seedFromMailboxCommand = Command.make(
   )
 ).pipe(
   Command.withDescription(
-    "Operator: recover signers the backfill missed. Reads each --did's Mailbox document (one wake per DID) and caches it in the Issuer without overwriting a different one. Prints one JSON receipt."
+    "Operator: recover signers the backfill missed. Choose --dry-run to preview without writing or --no-dry-run to cache missing documents in the Issuer. One of these flags is required. Both modes wake each Mailbox once per distinct DID, preserve conflicting documents and print one JSON receipt."
   )
 );
 

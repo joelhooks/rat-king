@@ -7,6 +7,7 @@ import {
   readProbeProjection,
   readProjection,
   readWakeProjection,
+  t3Base,
 } from "@rat-king/ratking-client/t3-projection";
 import type { Projection } from "@rat-king/ratking-client/t3-projection";
 import { Clock, Effect, Option, Schema } from "effect";
@@ -409,6 +410,8 @@ const printedIds = (output: string) =>
 
 const Ended = Schema.Struct({ endedAt: Schema.NullOr(Schema.String) });
 
+export const t3Database = t3Base.pipe(Effect.map(projectionFile));
+
 export const t3 = (binary: string, base: string) => {
   const file = projectionFile(base);
 
@@ -434,6 +437,25 @@ export const t3 = (binary: string, base: string) => {
         db.close();
       }
     }).pipe(Effect.orElseSucceed(() => null));
+
+  const openRequests = (thread: string) =>
+    local("Could not read which T3 requests are open", () => {
+      const db = new DatabaseSync(file, { readOnly: true });
+
+      try {
+        const rows = db
+          .prepare(
+            "SELECT runtime_request_id AS id FROM orchestration_v2_projection_runtime_requests WHERE thread_id = ? AND status = 'pending'"
+          )
+          .all(thread);
+
+        return Schema.decodeUnknownSync(
+          Schema.Array(Schema.Struct({ id: Schema.NonEmptyString }))
+        )(rows).map(({ id }) => id);
+      } finally {
+        db.close();
+      }
+    }).pipe(Effect.orElseSucceed((): string[] => []));
 
   const hookSession = (thread: string) =>
     local("Could not read which agent session runs the T3 turn", () => {
@@ -570,6 +592,8 @@ export const t3 = (binary: string, base: string) => {
                 AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests request
                   WHERE request.thread_id = r.thread_id AND request.status = 'resolved'
                     AND julianday(request.resolved_at) BETWEEN julianday(json_extract(r.payload_json, '$.startedAt')) AND julianday(r.completed_at))
+                AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items stop
+                  WHERE stop.thread_id = r.thread_id AND stop.run_id = r.run_id AND stop.type = 'run_interrupt_request')
               )
             ORDER BY r.completed_at IS NULL DESC, r.completed_at DESC LIMIT 1`)
           .get(thread, run_id);
@@ -1141,6 +1165,7 @@ export const t3 = (binary: string, base: string) => {
     acceptedRun,
     check,
     hookSession,
+    openRequests,
     printedBy,
     projection,
     readBy,

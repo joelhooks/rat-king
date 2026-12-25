@@ -90,8 +90,8 @@ The cutover check is cached per isolate. A cut-over answer lasts for the isolate
 A signer the backfill never saw has no Issuer document, so after cutover its bearer tokens get 401 `NotRegistered`. The Worker logs `Directory unregistered signer` with the `did` annotation, once per DID per isolate (a DID evicted from the 10,000-entry memo can log again).
 
 1. Grep the Worker logs for `Directory unregistered signer` and collect the DIDs that should still authenticate.
-2. Run `node /tmp/mailbox.mjs seed-from-mailbox --did <did> [--did <did> ...] --dry-run`. The dry run writes nothing.
-3. Run the same command without `--dry-run`. It calls the operator-only `admin.seedFromMailbox`, at most 100 DIDs per call. For each DID it wakes that Mailbox once, reads its registered document and caches it through the same conflict-safe path as the backfill. The receipt lists `seeded`, `alreadyPresent`, `conflicts`, `retired`, `invalid` (the Mailbox document is unreadable or names another DID) and `noMailboxDocument`.
+2. Run `node /tmp/mailbox.mjs seed-from-mailbox --did <did> [--did <did> ...] --dry-run`. The dry run writes nothing. Both modes wake each distinct DID's Mailbox to read its registered document. You must choose a mode; omitting the flag is a usage error.
+3. Replace `--dry-run` with `--no-dry-run` to write: `node /tmp/mailbox.mjs seed-from-mailbox --did <did> [--did <did> ...] --no-dry-run`. The operator-only `admin.seedFromMailbox` caches the documents through the same conflict-safe path as the backfill, at most 100 DIDs per call. The receipt lists `seeded`, `alreadyPresent`, `conflicts`, `retired`, `invalid` (the Mailbox document is unreadable or names another DID) and `noMailboxDocument`.
 4. Rerun it. Every DID seeded in step 3 should now be in `alreadyPresent`, and the signer authenticates on its next request.
 
 A conflict is never overwritten; decide it by hand. Setting the views flag to `degraded` does not fix a 401. Degraded is still cutover for the signer path.

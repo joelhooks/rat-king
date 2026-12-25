@@ -519,7 +519,7 @@ it.live.prop(
         `did:web:sample.t3-${thread}.agents.example.invalid`
       );
 
-      const questions = yield* Effect.forEach([1, 2], (seq) =>
+      const questions = yield* Effect.forEach([1, 2, 3], (seq) =>
         mail(who, seq, "acked", {
           body: "question",
           cc: [],
@@ -528,7 +528,7 @@ it.live.prop(
         })
       );
 
-      const [first = "", second = ""] = questions.map(
+      const [first = "", second = "", third = ""] = questions.map(
         (item) => item.event.envelope.aad.messageId
       );
 
@@ -568,6 +568,15 @@ it.live.prop(
           delivered: { recipients: [{ level: "quiet" }] },
         });
         expect(later).not.toHaveProperty("hint");
+        const fs = yield* FileSystem.FileSystem;
+        yield* fs.writeFileString(
+          `${home}/dismissed/sample.t3-${thread}.json`,
+          "["
+        );
+        expect(yield* reply(third)).toMatchObject({
+          delivered: { recipients: [{ level: "quiet" }] },
+          hint: "Sent quietly. If this answers their ask, it won't wake them; send again without quiet if they need it now.",
+        });
       }).pipe(
         Effect.provide(
           harness(home, fake.http, [], { secrets }).pipe(
@@ -916,7 +925,10 @@ it.live.prop(
             replyTo: first,
             summary: "again",
           })
-        ).toMatchObject({ delivered: { recipients: [{ level: "quiet" }] } });
+        ).toMatchObject({
+          delivered: { recipients: [{ level: "quiet" }] },
+          hint: "Their ask already had an answer, so this won't wake them. Send it without quiet if they need it now.",
+        });
         yield* cli(["dismiss", second]);
         expect(
           yield* client.call("reply", {

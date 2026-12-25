@@ -1,13 +1,36 @@
-import { Effect } from "effect";
+import { Effect, FileSystem, Path, Schema } from "effect";
 
 import { cutoff, resolutions } from "./ask-resolutions.ts";
 import type { Owner } from "./ask-resolutions.ts";
+import { AskJournal } from "./asks.ts";
 import { Settings } from "./config.ts";
-import { didFor } from "./name.ts";
+import { didFor, provisionLabel } from "./name.ts";
 import { NotDelivered } from "./ratking.ts";
 import type { Inbox, RatKing } from "./ratking.ts";
 import { sentBy } from "./sent.ts";
 import type { Received } from "./threads.ts";
+
+export const recordedAsk = Effect.fn("LocalAsks.recordedAsk")(
+  function* recordedAsk(name: string, id: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+
+    const file = path.join(
+      (yield* Settings).state,
+      "asks",
+      `${provisionLabel(name)}.json`
+    );
+
+    const asks = yield* Schema.decodeEffect(Schema.fromJsonString(AskJournal))(
+      yield* fs.readFileString(file)
+    );
+
+    const matches = asks.filter((item) => item.id === id);
+    const [ask] = matches;
+
+    return matches.length === 1 ? ask : undefined;
+  }
+);
 
 export interface LocalAsk extends Received {
   readonly notice?: string;

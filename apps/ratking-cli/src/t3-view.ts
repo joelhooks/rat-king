@@ -42,6 +42,21 @@ export const replyAll = (received: Received, own: string) =>
 const copied = (received: Received) =>
   received.cc === true || (!("record" in received) && received.copy === true);
 
+export const answerRef = (received: Received): MailRow["answer"] => {
+  if (
+    "record" in received ||
+    copied(received) ||
+    !received.verified ||
+    received.kind === "ask" ||
+    received.kind === "data" ||
+    Option.isNone(received.replyTo)
+  ) {
+    return undefined;
+  }
+
+  return { parent: received.replyTo.value, signer: received.did };
+};
+
 export const mailRow = (
   received: Received,
   seq: number,
@@ -62,6 +77,12 @@ export const mailRow = (
     summary: safeSummary(received),
     verdict: verdict._tag,
   };
+
+  const answer = answerRef(received);
+
+  if (answer !== undefined) {
+    Object.assign(row, { answer });
+  }
 
   const label = senderLabel(received);
 

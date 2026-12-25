@@ -172,6 +172,7 @@ const argsFor = (command: typeof Command.Type, id: string) =>
 it("fences every registered operator command in T3", () => {
   const agentCommands = new Set([
     "ask",
+    "ask-status",
     "attention",
     "delivery",
     "dismiss",

@@ -87,7 +87,7 @@ export const resolutions = Effect.fn("LocalAsks.resolutions")(
   }
 );
 
-export type AnswerPolicy = "open" | "unchanged" | "unknown";
+export type AnswerPolicy = "answered" | "open" | "unchanged" | "unknown";
 
 export const answerPolicy = Effect.fn("LocalAsks.answerPolicy")(
   function* answerPolicy(
@@ -101,12 +101,16 @@ export const answerPolicy = Effect.fn("LocalAsks.answerPolicy")(
       return "unknown" as const;
     }
 
-    if (!parent.ask || parent.answered) {
+    if (!parent.ask) {
       return "unchanged" as const;
     }
 
     if (parent.directAsk !== true || id < (yield* cutoff)) {
       return "unknown" as const;
+    }
+
+    if (parent.answered) {
+      return "answered" as const;
     }
 
     const { state } = yield* Settings;
@@ -135,6 +139,10 @@ export const answerPolicy = Effect.fn("LocalAsks.answerPolicy")(
         entry.owner === me.did && entry.sender === sender && entry.id === id
     );
 
+    if (row?.state === "answered") {
+      return "answered" as const;
+    }
+
     if (row !== undefined) {
       return row.state === "uncertain"
         ? ("unknown" as const)
@@ -148,7 +156,7 @@ export const answerPolicy = Effect.fn("LocalAsks.answerPolicy")(
         record.to === parent.from
     );
 
-    return prior ? ("unchanged" as const) : ("open" as const);
+    return prior ? ("answered" as const) : ("open" as const);
   },
   Effect.orElseSucceed((): AnswerPolicy => "unknown")
 );

@@ -4,6 +4,7 @@ import { Effect, Option, References } from "effect";
 import { Command } from "effect/cli";
 
 import { isUsageError, refuseUsage } from "../../mailbox/cli/usage.ts";
+import { askStatusCommand } from "./ask-status.ts";
 import { attentionCommand } from "./attention.ts";
 import { deliveryCommand } from "./delivery.ts";
 import { deskWakeCommand } from "./desk-wake.ts";
@@ -43,6 +44,7 @@ export const command = Command.make("ratking").pipe(
     sentCommand,
     deliveryCommand,
     askCommand,
+    askStatusCommand,
     replyCommand,
     inboxCommand,
     readCommand,

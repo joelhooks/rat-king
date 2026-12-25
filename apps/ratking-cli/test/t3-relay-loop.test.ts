@@ -2,6 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
+import { settingsLayer } from "@rat-king/ratking-client/config";
 import { Directory } from "@rat-king/ratking-client/directory";
 import { didFor, secretName } from "@rat-king/ratking-client/name";
 import {
@@ -17,6 +18,7 @@ import {
   Arbitrary,
   Clock,
   ConfigProvider,
+  Console,
   DateTime,
   Effect,
   Fiber,
@@ -39,6 +41,8 @@ import { expect } from "vitest";
 import { identity } from "../../../packages/mailbox-client/test/identity.ts";
 import { harness } from "../../../packages/pi-ratking/test/harness.ts";
 import { t3Cards } from "../../../packages/ratking-client/test/t3-cards.ts";
+import { runRatking } from "../src/main.ts";
+import { Wiring } from "../src/session.ts";
 import { journal } from "../src/t3-journal.ts";
 import {
   configuration,
@@ -46,9 +50,16 @@ import {
   notifyDesk,
   readerWarning,
   relaySeat,
+  seatReplies,
 } from "../src/t3-relay.ts";
 import { RelayFault, t3 } from "../src/t3-wake.ts";
-import { fakeMailbox, people } from "./fixture.ts";
+import {
+  captured as capturedOutput,
+  fakeMailbox,
+  mail as mailboxMail,
+  people,
+  seeded,
+} from "./fixture.ts";
 import { t3Record } from "./t3-record.ts";
 
 const record = Schema.decodeUnknownSync(Enrollment)({
@@ -217,6 +228,7 @@ interface SavedNote {
 interface Model {
   readonly acked: number[];
   readonly notices: string[];
+  readonly printedSince: number[];
   readonly quietly: string[];
   readonly routed: { desk: string; summary: string }[];
   readonly saved: SavedNote[];
@@ -224,6 +236,7 @@ interface Model {
   readonly texts: string[];
   readonly sent: number[][];
   attempts: number;
+  replyReads: number;
 }
 
 const launchNever = () => Effect.never;
@@ -237,8 +250,11 @@ interface State {
   ignoresSaved?: boolean;
   printed?: Set<string>;
   printedFault?: boolean;
+  replies?: readonly { readonly replyTo: string; readonly to: string }[];
+  sentLog?: Parameters<typeof relaySeat>[0]["replies"];
   noticeTakes?: number;
   noticesFail?: boolean;
+  openRequests?: readonly string[];
   loseSave?: "after T3 stored it" | "before T3 stored it";
   saveBlocked?: boolean;
   save?: ReturnType<typeof t3>["save"];
@@ -280,7 +296,9 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
     attempts: 0,
     headers: [],
     notices: [],
+    printedSince: [],
     quietly: [],
+    replyReads: 0,
     routed: [],
     saved: [],
     sent: [],
@@ -347,11 +365,13 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
         return yield* new RelayFault({ reason: "Model reader not started" });
       }
 
+      const arriving = mail(id, from, trust, refs);
+
       yield* deliver(
-        mail(id, from, trust, refs),
+        arriving,
         Effect.gen(function* ackMail() {
           const disposition = yield* receipts
-            .seen(record.name, `mail-${id}`)
+            .seen(record.name, arriving.received.id)
             .pipe(Effect.orDie);
 
           expect(disposition).not.toBeNull();
@@ -427,9 +447,11 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
         }),
       hookSession: () =>
         Effect.sync(() => (state.status === "running" ? "session-1" : null)),
-      printedBy: () =>
+      openRequests: () => Effect.sync(() => [...(state.openRequests ?? [])]),
+      printedBy: (_thread, since) =>
         Effect.gen(function* printedBy() {
           reads.push(yield* Clock.currentTimeMillis);
+          actual.printedSince.push(since);
 
           if (state.printedFault === true) {
             return yield* thrown;
@@ -644,6 +666,11 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
     }),
     receipts,
     record: seat,
+    replies: Effect.suspend(() => {
+      actual.replyReads += 1;
+
+      return state.sentLog ?? Effect.succeed(state.replies ?? []);
+    }),
     sendNotice: (desk, summary, quiet = false) =>
       Effect.sync(() => {
         if (!summary.startsWith("T3 relay is holding")) {
@@ -1585,6 +1612,7 @@ const sendFixture = (seed: (db: DatabaseSync) => void = () => {}) =>
 
     try {
       db.exec(`
+          BEGIN;
           CREATE TABLE orchestration_v2_projection_threads (thread_id, archived_at, deleted_at, created_at, updated_at, payload_json);
           CREATE TABLE orchestration_v2_projection_runs (thread_id, run_id, ordinal, status, completed_at, payload_json);
           CREATE TABLE orchestration_v2_projection_runtime_requests (thread_id, status, kind, resolved_at);
@@ -1598,6 +1626,7 @@ const sendFixture = (seed: (db: DatabaseSync) => void = () => {}) =>
           INSERT INTO orchestration_v2_projection_runs VALUES ('${thread}', 'settled', 1, 'completed', '${date}', '{}');
         `);
       seed(db);
+      db.exec("COMMIT");
     } finally {
       db.close();
     }
@@ -2014,6 +2043,7 @@ const Held = Schema.Literals([
   "delegated tasks and a pull request watch",
   "three pull request watches",
   "a monitor with a lookalike watch id",
+  "a delegated task that needs a person",
   "delegated tasks on a stopped thread",
   "a resumed thread after a Stop",
   "a retried run whose Stop T3 cancelled",
@@ -2045,6 +2075,7 @@ const Held = Schema.Literals([
 ]);
 
 const released = new Set<typeof Held.Type>([
+  "a delegated task that needs a person",
   "a monitor with a lookalike watch id",
   "a pull request watch",
   "a pull request watch and an awaited command",
@@ -2108,6 +2139,7 @@ const heldTasks = new Map<typeof Held.Type, typeof none>([
   ],
   ["three pull request watches", [watchTask, watchTask, watchTask]],
   ["a monitor with a lookalike watch id", [lookalikeWatch]],
+  ["a delegated task that needs a person", [{ kind: "subagent" }]],
   ["delegated tasks on a stopped thread", [{ kind: "subagent" }]],
   ["an awaited command", background["awaited command"]],
   [
@@ -4443,6 +4475,275 @@ it.effect.prop(
   { arbitrary: { runs: 20 } }
 );
 
+const askDue = {
+  ask: true,
+  extra: { expiresAt: "2026-02-01T00:00:00.000Z" },
+};
+
+const Happening = Schema.Struct({
+  gap: Schema.Literals([1, 20, 60, 400]),
+  what: Schema.Literals([
+    "a person's urgent mail",
+    "an agent's urgent mail",
+    "an ask with a deadline",
+    "ordinary mail",
+    "ordinary mail",
+    "the question is answered and a new one asked",
+    "the relay restarts",
+  ]),
+});
+
+it.effect.prop(
+  "while the same question is open, a thread gets one loud notice a day, except for urgent mail from a person or an ask with a deadline, and every message is still reported",
+  [
+    Arbitrary.schema(
+      Schema.Array(Happening).check(
+        Schema.isMinLength(2),
+        Schema.isMaxLength(8)
+      )
+    ),
+  ],
+  ([happenings]) =>
+    Effect.gen(function* sameQuestion() {
+      const rig = yield* busyRig();
+      rig.state.urgentSenders = ["vip", "example/joel"];
+      rig.state.check = asks;
+      rig.state.saveBlocked = true;
+
+      const arrived: Parameters<BusyRig["add"]>[] = [];
+
+      const seen = {
+        asked: 1,
+        counted: 0,
+        now: 0,
+        pressing: Array.of<{ kind: string; lateAt: number }>(),
+        told: 0,
+        toldAt: Number.NEGATIVE_INFINITY,
+      };
+
+      rig.state.openRequests = ["request-1"];
+
+      const pass = (minutes: number) =>
+        Effect.gen(function* watch() {
+          for (let step = 0; step < minutes; step += 1) {
+            const before = rig.loud().length;
+            yield* TestClock.adjust("1 minute");
+            seen.now += 1;
+
+            for (const notice of rig.loud().slice(before)) {
+              const due = seen.pressing.some(
+                ({ lateAt }) => seen.now >= lateAt
+              );
+
+              if (seen.told === seen.asked && !due) {
+                expect(seen.now - seen.toldAt).toBeGreaterThanOrEqual(
+                  24 * 60 - 1
+                );
+              }
+
+              seen.pressing = seen.pressing.filter(
+                ({ kind }) => !notice.includes(`${kind} mail stranded`)
+              );
+              seen.told = seen.asked;
+              seen.toldAt = seen.now;
+              seen.counted += newlyReported(notice);
+            }
+
+            expect(
+              seen.pressing.filter(({ lateAt }) => seen.now >= lateAt + 47)
+            ).toEqual([]);
+          }
+        });
+
+      let reader = yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+
+      for (const { gap, what } of happenings) {
+        const id = arrived.length + 1;
+
+        if (what === "the relay restarts") {
+          yield* Fiber.interrupt(reader);
+          reader = yield* Effect.forkScoped(rig.loop);
+          yield* tick;
+
+          for (const mailed of arrived) {
+            yield* rig.add(...mailed);
+          }
+        } else if (what === "the question is answered and a new one asked") {
+          seen.asked += 1;
+          rig.state.openRequests = [`request-${seen.asked}`];
+        } else {
+          const kinds: Record<typeof what, Parameters<BusyRig["add"]>> = {
+            "a person's urgent mail": [id, "example/joel"],
+            "an agent's urgent mail": [id, "vip"],
+            "an ask with a deadline": [id, "sender", "verified", askDue],
+            "ordinary mail": [id],
+          };
+
+          const mailed = kinds[what];
+
+          arrived.push(mailed);
+          yield* rig.add(...mailed);
+
+          if (what === "a person's urgent mail") {
+            seen.pressing.push({ kind: "urgent", lateAt: seen.now + 15 });
+          } else if (what === "an ask with a deadline") {
+            seen.pressing.push({ kind: "ordinary", lateAt: seen.now + 45 });
+          }
+        }
+
+        yield* pass(gap);
+      }
+
+      yield* pass(26 * 60);
+      expect(seen.counted).toBe(arrived.length);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 5 } }
+);
+
+it.effect(
+  "with one question open, an agent's urgent mail waits for the next day's notice, even after a restart, and a person's doesn't",
+  () =>
+    Effect.gen(function* oneQuestion() {
+      const rig = yield* busyRig();
+      rig.state.urgentSenders = ["vip", "example/joel"];
+      rig.state.check = asks;
+      rig.state.openRequests = ["request-1"];
+      rig.state.saveBlocked = true;
+      const reader = yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* rig.add(1);
+      yield* TestClock.adjust("46 minutes");
+      expect(rig.loud()).toHaveLength(1);
+
+      yield* rig.add(2, "vip");
+      yield* TestClock.adjust("2 hours");
+      yield* Fiber.interrupt(reader);
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* rig.add(1);
+      yield* rig.add(2, "vip");
+      yield* TestClock.adjust("2 hours");
+      expect(rig.loud()).toHaveLength(1);
+
+      yield* rig.add(3, "example/joel");
+      yield* TestClock.adjust("16 minutes");
+      expect(rig.loud().slice(1)).toEqual([
+        expect.stringContaining("urgent mail stranded: 2 held"),
+      ]);
+
+      yield* rig.add(4, "vip");
+      yield* rig.add(5);
+      yield* TestClock.adjust("1438 minutes");
+      expect(rig.loud()).toHaveLength(2);
+      yield* TestClock.adjust("3 minutes");
+      expect(rig.loud().slice(2)).toEqual([
+        expect.stringMatching(
+          /urgent mail stranded: 3 held, 1 not reported before.*ordinary mail stranded: 2 held, 1 not reported before/u
+        ),
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
+  [
+    "a question is open but something else holds the mail",
+    (rig: BusyRig) => {
+      rig.state.check = (_thread, _quietMs, gate) =>
+        (gate?.hold("backoff") ?? Effect.void).pipe(Effect.as(null));
+    },
+  ],
+  [
+    "the relay can't read which question is open",
+    (rig: BusyRig) => {
+      rig.state.openRequests = [];
+    },
+  ],
+  [
+    "a second question joins the first",
+    (rig: BusyRig) => {
+      rig.state.openRequests = ["request-1", "request-2"];
+    },
+  ],
+] as const)("when %s, stuck mail follows the normal limits", ([, change]) =>
+  Effect.gen(function* normalLimits() {
+    const rig = yield* busyRig();
+    rig.state.check = asks;
+    rig.state.openRequests = ["request-1"];
+    rig.state.saveBlocked = true;
+    yield* Effect.forkScoped(rig.loop);
+    yield* tick;
+    yield* rig.add(1);
+    yield* TestClock.adjust("50 minutes");
+    expect(rig.loud()).toHaveLength(1);
+    yield* rig.add(2);
+    yield* TestClock.adjust("2 hours");
+    expect(rig.loud()).toHaveLength(1);
+    change(rig);
+    yield* TestClock.adjust("1 minute");
+    expect(rig.loud().slice(1)).toEqual([
+      expect.stringContaining("2 held, 1 not reported before"),
+    ]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
+  ["an ask with a deadline", "its own notice", "sender", askDue],
+  ["a person's urgent mail", "its own notice", "example/joel", {}],
+  ["an agent's urgent mail", "no new notice", "vip", {}],
+] as const)(
+  "with a question open and %s saved in T3, the thread gets %s",
+  ([, gets, from, refs]) =>
+    Effect.gen(function* savedPressing() {
+      const rig = yield* busyRig();
+      rig.state.urgentSenders = ["vip", "example/joel"];
+      rig.state.openRequests = ["request-1"];
+      rig.state.check = asks;
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* rig.add(1);
+      yield* TestClock.adjust("50 minutes");
+      expect(savedIds(rig)).toEqual([[1]]);
+      yield* rig.add(2);
+      yield* TestClock.adjust("2 hours");
+      expect(savedIds(rig)).toEqual([[1], [2]]);
+      expect(rig.loud()).toHaveLength(1);
+      yield* rig.add(3, from, "verified", refs);
+      yield* TestClock.adjust("50 minutes");
+      expect(savedIds(rig)).toEqual([[1], [2], [3]]);
+      expect(rig.loud()).toHaveLength(gets === "its own notice" ? 2 : 1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "a notice about mail that a turn left unread doesn't count as the notice about the open question",
+  () =>
+    Effect.gen(function* otherCause() {
+      const rig = yield* busyRig();
+      rig.state.ignoresSaved = true;
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1, "vip");
+      yield* TestClock.adjust("3 minutes");
+      yield* rig.turnEnds;
+      yield* tick;
+      expect(rig.actual.attempts).toBe(1);
+      expect(rig.loud()).toEqual([]);
+      rig.state.check = asks;
+      rig.state.openRequests = ["request-1"];
+      yield* TestClock.adjust("16 minutes");
+      expect(rig.loud()).toEqual([
+        expect.stringContaining("even after one was started for it"),
+      ]);
+      yield* rig.add(2);
+      yield* TestClock.adjust("50 minutes");
+      expect(rig.loud().slice(1)).toEqual([
+        expect.stringContaining("waiting on a question"),
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
 it.effect(
   "after an earlier notice and a restart, a question left open reports the newer mail no notice has counted, once",
   () =>
@@ -5260,9 +5561,10 @@ it.effect(
       rig.joelSpeaks();
       yield* rig.add(1);
       yield* TestClock.adjust("6 minutes");
+      const forTheSave = rig.reads.length;
       wrong.by = 12 * 60 * minute;
       yield* tick;
-      expect(rig.reads).toHaveLength(1);
+      expect(rig.reads).toHaveLength(forTheSave + 1);
       expect(rig.loud()).toHaveLength(1);
       wrong.by = 0;
       yield* rig.add(2);
@@ -5331,6 +5633,372 @@ it.effect(
       }
 
       expect(rig.actual.attempts).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+const HandledMail = Schema.Struct({
+  kind: Schema.Literals(["ask", "copy", "message", "reply"]),
+  printed: Schema.Boolean,
+  replied: Schema.Literals(["no", "no", "to its sender", "to someone else"]),
+  sender: Schema.Literals([
+    "sender",
+    "vip",
+    "example/joelle",
+    "example/joel",
+    "joel-phone",
+    "listed-person",
+    "operator",
+  ]),
+});
+
+const personNames = new Set([
+  "example/joel",
+  "joel-phone",
+  "listed-person",
+  "operator",
+]);
+
+it.effect.prop(
+  "every message goes to the thread in full, or on the short list if the thread printed it and it is neither an ask nor from a person, or is left out if the thread already replied to it",
+  [
+    Arbitrary.schema(
+      Schema.Struct({
+        busy: Schema.Boolean,
+        mail: Schema.Array(HandledMail).check(
+          Schema.isMinLength(1),
+          Schema.isMaxLength(8)
+        ),
+        printedFault: Schema.Boolean,
+      })
+    ),
+  ],
+  ([{ busy, mail: handled, printedFault }]) =>
+    Effect.gen(function* handledMail() {
+      const rig = yield* busyRig();
+      rig.state.maxHoldMinutes = 5;
+      rig.state.personSenders = ["listed-person"];
+      rig.state.wakesPerHour = 100;
+      rig.state.printedFault = printedFault;
+      rig.state.printed = new Set(
+        handled.flatMap(({ printed }, index) =>
+          printed ? [`mail-${index + 1}`] : []
+        )
+      );
+      rig.state.replies = handled.flatMap(({ replied, sender }, index) =>
+        replied === "no"
+          ? []
+          : [
+              {
+                replyTo: `mail-${index + 1}`,
+                to: replied === "to its sender" ? sender : "someone-else",
+              },
+            ]
+      );
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+
+      if (busy) {
+        rig.joelSpeaks();
+      }
+
+      for (const [index, { kind, sender }] of handled.entries()) {
+        yield* rig.add(index + 1, sender, "verified", {
+          ask: kind === "ask",
+          cc: kind === "copy",
+          extra: kind === "reply" ? { kind: "reply" } : {},
+        });
+      }
+
+      yield* TestClock.adjust("10 minutes");
+
+      if (busy) {
+        yield* rig.turnEnds;
+      }
+
+      yield* TestClock.adjust("2 hours");
+
+      const texts = [
+        ...rig.actual.texts,
+        ...rig.actual.saved.map(({ text }) => text),
+      ];
+
+      const found = handled.map((_, index) => {
+        const id = index + 1;
+        const quoted = texts.flatMap(mailIds).filter((each) => each === id);
+
+        const inFull = texts.filter((text) =>
+          text.split("\n").includes(`> body-${id}`)
+        );
+
+        if (quoted.length === 0) {
+          return rig.actual.acked.includes(id) ? "left out" : "waiting";
+        }
+
+        return `${inFull.length === 1 ? "in full" : "listed"} x${quoted.length}`;
+      });
+
+      const looks = handled.some(({ kind }) => kind !== "copy");
+
+      const startsTurn = handled.some(
+        ({ kind, replied }) => kind !== "copy" && replied !== "to its sender"
+      );
+
+      expect(found).toEqual(
+        handled.map(({ kind, printed, replied, sender }) => {
+          if (replied === "to its sender") {
+            return looks ? "left out" : "waiting";
+          }
+
+          if (!startsTurn) {
+            return "waiting";
+          }
+
+          return printed &&
+            !printedFault &&
+            kind !== "ask" &&
+            !personNames.has(sender)
+            ? "listed x1"
+            : "in full x1";
+        })
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 150 } }
+);
+
+it.effect(
+  "urgent mail the thread already answered starts no turn, and the next turn says it was left out",
+  () =>
+    Effect.gen(function* answeredUrgent() {
+      const rig = yield* busyRig();
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1, "vip");
+      yield* rig.add(2);
+      rig.state.replies = [{ replyTo: "mail-1", to: "vip" }];
+      yield* rig.turnEnds;
+      yield* TestClock.adjust("14 minutes");
+      expect(rig.actual.attempts).toBe(0);
+      expect(rig.actual.acked).toEqual([1]);
+      yield* TestClock.adjust("2 minutes");
+      expect(rig.actual.sent).toEqual([[2]]);
+      expect(rig.actual.texts[0]).toContain(
+        "Left out, because this thread already replied: mail-1."
+      );
+      rig.joelSpeaks();
+      yield* rig.turnEnds;
+      yield* rig.add(3, "vip");
+      yield* TestClock.adjust("2 minutes");
+      expect(rig.actual.sent).toEqual([[2], [3]]);
+      expect(rig.actual.texts[1]).not.toContain("Left out");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "a reply the thread sends with ratking is found in its sent log, and only the mail it answers is left out",
+  () =>
+    Effect.gen(function* realSentLog() {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      yield* fs.makeDirectory(`${home}/.config/rat-king`, { recursive: true });
+      yield* fs.writeFileString(
+        `${home}/.config/rat-king/pi.json`,
+        JSON.stringify({
+          didTemplate: "did:web:{agent}.agents.example.invalid",
+          endpoint: "https://mailbox.example.invalid",
+          serviceDid: "did:web:mailbox.example.invalid",
+        })
+      );
+
+      const who = yield* people;
+
+      const arrived = yield* Effect.forEach([1, 2], (seq) =>
+        mailboxMail(who, seq, "accepted", {
+          body: `body-${seq}`,
+          cc: [],
+          kind: "ask",
+        })
+      );
+
+      const [answered = "", open = ""] = arrived.map(
+        ({ event }) => event.envelope.aad.messageId
+      );
+
+      const wiring = harness(
+        `${home}/.local/state/rat-king/pi`,
+        fakeMailbox(arrived).http,
+        [],
+        { secrets: seeded(who) }
+      );
+
+      const output = capturedOutput();
+
+      yield* TestClock.withLive(
+        Directory.use((directory) =>
+          directory.record("peer", who.peerDocument)
+        ).pipe(
+          Effect.provide(wiring),
+          Effect.andThen(
+            runRatking([
+              "reply",
+              "--as",
+              "tester",
+              "--summary",
+              "private summary",
+              "--body",
+              "the answer",
+              answered,
+            ]).pipe(
+              Effect.provideService(Console.Console, output.console),
+              Effect.provideService(Wiring, wiring)
+            )
+          )
+        )
+      );
+
+      const rig = yield* busyRig();
+
+      const logs: string[] = [];
+
+      const sentLog = yield* seatReplies("tester").pipe(
+        Effect.provide(
+          settingsLayer.pipe(
+            Layer.provideMerge(
+              Layer.merge(
+                ConfigProvider.layer(
+                  ConfigProvider.fromUnknown({ HOME: home })
+                ),
+                Logger.layer([
+                  Logger.make(({ message }) =>
+                    logs.push(JSON.stringify(message))
+                  ),
+                ])
+              )
+            )
+          )
+        )
+      );
+
+      expect(yield* sentLog).toMatchObject([{ replyTo: answered, to: "peer" }]);
+      expect(logs).toEqual([
+        JSON.stringify([
+          "T3 relay read the thread's sent log",
+          { name: "tester", replies: 1 },
+        ]),
+      ]);
+      rig.state.sentLog = sentLog;
+
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1, "peer", "verified", { extra: { id: answered } });
+      yield* rig.add(2, "peer", "verified", { extra: { id: open } });
+      yield* rig.turnEnds;
+      yield* TestClock.adjust("16 minutes");
+      yield* TestClock.withLive(
+        Effect.sleep("10 millis").pipe(
+          Effect.repeat({
+            times: 500,
+            until: () => Effect.sync(() => rig.actual.texts.length > 0),
+          })
+        )
+      );
+      expect(rig.actual.texts).toHaveLength(1);
+      expect(rig.actual.texts[0]).toContain(
+        `this thread already replied: ${answered}.`
+      );
+      expect(rig.actual.texts[0]).not.toContain("> body-1");
+      expect(rig.actual.texts[0]).toContain("> body-2");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "answered mail that can't be acknowledged yet is still never sent",
+  () =>
+    Effect.gen(function* ackFails() {
+      const rig = yield* busyRig();
+      rig.state.replies = [{ replyTo: "mail-1", to: "sender" }];
+      rig.state.failAck = true;
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* rig.add(1);
+      yield* TestClock.adjust("1 minute");
+      rig.state.replies = [];
+      rig.state.failAck = false;
+      yield* TestClock.adjust("1 hour");
+      expect(rig.actual.sent).toEqual([]);
+      expect(savedIds(rig)).toEqual([]);
+      expect(rig.actual.acked).toEqual([1]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "a turn lists mail the thread printed a moment ago, looking back to when the oldest message arrived",
+  () =>
+    Effect.gen(function* freshLook() {
+      const rig = yield* busyRig();
+      rig.state.maxHoldMinutes = 5;
+      rig.state.saveBlocked = true;
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      rig.joelSpeaks();
+      const arrived = yield* Clock.currentTimeMillis;
+      yield* rig.add(1);
+      yield* TestClock.adjust("2 minutes");
+      yield* rig.add(2);
+      yield* TestClock.adjust("4 minutes");
+      expect(rig.reads).toHaveLength(1);
+      rig.state.printed = new Set(["mail-1", "mail-2"]);
+      yield* rig.turnEnds;
+      rig.state.quietMinutes = 1;
+      yield* TestClock.adjust("75 seconds");
+      expect(rig.actual.sent).toEqual([[1, 2]]);
+      expect(rig.actual.texts[0]).not.toContain("body-");
+      expect(rig.actual.printedSince).toEqual([arrived, arrived]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "after the clock was hours ahead, a save still lists mail the thread printed since",
+  () =>
+    Effect.gen(function* lookedAhead() {
+      const rig = yield* busyRig();
+      const { onIt, wrong } = yield* wrongClock();
+      rig.state.maxHoldMinutes = 5;
+      rig.state.saveBlocked = true;
+      yield* Effect.forkScoped(onIt(rig.loop));
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1);
+      yield* TestClock.adjust("6 minutes");
+      wrong.by = 12 * 60 * minute;
+      yield* tick;
+      wrong.by = 0;
+      yield* tick;
+      rig.state.printed = new Set(["mail-1"]);
+      yield* TestClock.adjust("6 minutes");
+      rig.state.saveBlocked = false;
+      yield* TestClock.adjust("2 minutes");
+      expect(savedIds(rig)).toEqual([[1]]);
+      expect(rig.actual.saved[0]?.text).not.toContain("body-");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "while a save is blocked, the relay doesn't read what the thread sent, and looks for printed mail at most every 5 minutes",
+  () =>
+    Effect.gen(function* blockedLooks() {
+      const rig = yield* busyRig();
+      rig.state.maxHoldMinutes = 5;
+      rig.state.saveBlocked = true;
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1);
+      yield* TestClock.adjust("1 hour");
+      expect(rig.actual.replyReads).toBe(0);
+      expect(rig.reads.length).toBeGreaterThan(0);
+      expect(rig.reads.length).toBeLessThanOrEqual(12);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
@@ -6067,7 +6735,8 @@ it.effect(
       expect(
         rig.actual.notices.filter((notice) => notice.includes("saved mail"))
           .length
-      ).toBe(rig.reads.length);
+      ).toBe(rig.reads.length - rig.actual.saved.length);
+      expect(rig.actual.saved).toHaveLength(1);
       rig.actual.notices.length = 0;
       rig.state.noticesFail = false;
       yield* TestClock.adjust("6 minutes");
@@ -7408,6 +8077,7 @@ it.effect(
           readConfig: Effect.succeed({ wakesPerHour: 12 }),
           receipts,
           record,
+          replies: Effect.succeed([]),
           sendNotice: (_desk, summary) =>
             Effect.sync(() => {
               notices.push(summary);
