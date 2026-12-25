@@ -243,6 +243,24 @@ it.live.prop(
   { arbitrary: { runs: 8 } }
 );
 
+it.live.prop(
+  "hearing again that the inbox is empty doesn't restart the window, so a regular check never keeps a Pi from exiting",
+  [Arbitrary.schema(Between)],
+  ([elapsed]) =>
+    Effect.gen(function* prove() {
+      const fixture = yield* stubReader("live");
+      const session = yield* desk(fixture.layer, enabled);
+      const reader = yield* fixture.reader;
+
+      reader.drained(true);
+      session.clock.increment(elapsed);
+      reader.drained(true);
+      session.clock.increment(WINDOW - elapsed);
+      expect(yield* session.closed).toBe("live");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 8 } }
+);
+
 it.live(
   "a Pi set to exit when its inbox is empty stays while an acknowledgement is waiting to be tried again, and exits once the retry works",
   () =>

@@ -59,6 +59,7 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox() {
   let fault = noFault;
   let listing: Effect.Effect<void> = Effect.void;
   let lists = 0;
+  let refusingLists = false;
   let outage = false;
   let releases = 0;
 
@@ -74,6 +75,16 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox() {
       if (nsid.endsWith(".list")) {
         lists += 1;
         yield* listing;
+
+        if (refusingLists) {
+          return HttpClientResponse.fromWeb(
+            request,
+            Response.json(
+              { error: "MailboxUnavailable", message: "Lists are refused" },
+              { status: 503 }
+            )
+          );
+        }
       }
 
       if (nsid.endsWith(".renewLease")) {
@@ -161,9 +172,11 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox() {
 
   const post = Effect.fn("Test.postAckMail")(function* post(
     envelope: Defs.EncryptedEnvelopeValue,
-    phase: "accepted" | "delivered"
+    phase: "accepted" | "delivered",
+    notice: "held" | "sent" = "sent"
   ) {
     const seq = server.events.length + 1;
+    const now = yield* Clock.currentTimeMillis;
 
     server.events.push(
       yield* Schema.decodeUnknownEffect(Schema.toType(Defs.MessageEvent))({
@@ -175,6 +188,7 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox() {
             senderDid: envelope.aad.senderDid,
           },
           recipientDid: own.did,
+          recordedAt: DateTime.formatIso(DateTime.makeUnsafe(now)),
           seq,
           state: phase,
         },
@@ -182,14 +196,15 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox() {
       })
     );
 
-    if (!outage) {
+    if (!outage && notice === "sent") {
       server.notify();
     }
   });
 
   const add = Effect.fn("Test.addAckMail")(function* add(
     from: keyof typeof people,
-    extra: Partial<PayloadValue> = {}
+    extra: Partial<PayloadValue> = {},
+    notice: "held" | "sent" = "sent"
   ) {
     const sender = yield* prepare({
       endpoint: "https://mailbox.example.invalid",
@@ -214,7 +229,7 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox() {
       .pipe(Effect.repeat({ until: ({ aad }) => !sealed.has(aad.messageId) }));
 
     sealed.set(envelope.aad.messageId, envelope);
-    yield* post(envelope, "accepted");
+    yield* post(envelope, "accepted", notice);
 
     return envelope.aad.messageId;
   });
@@ -223,11 +238,14 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox() {
     acked,
     add,
     attempts,
+    connected: server.connected,
     fail: (next: (id: string) => AckFault) => {
       fault = next;
     },
+    forget: server.forget,
     layer,
     lists: () => lists,
+    notify: server.notify,
     outage: (down: boolean) => {
       outage = down;
     },
@@ -238,10 +256,14 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox() {
         { discard: true }
       )
     ),
+    refuseLists: (refuse: boolean) => {
+      refusingLists = refuse;
+    },
     releases: () => releases,
     renewals,
     slowLists: (wait: Effect.Effect<void>) => {
       listing = wait;
     },
+    state,
   };
 });

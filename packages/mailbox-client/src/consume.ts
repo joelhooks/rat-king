@@ -80,6 +80,10 @@ const LEASE_TTL_MS = 300_000;
 
 const RECHECK_SPREAD_MS = 5000;
 
+const QUIET_CHECK_MS = { max: 360_000, min: 300_000 } as const;
+
+const QUIET_REFUSALS = 3;
+
 export const HELD_RETRY_JITTER_MS = 2000;
 
 export const heldRetryDelay = (remaining: number, jitter: number) =>
@@ -148,6 +152,7 @@ export interface ConsumeOptions {
     source: "acquire" | "intake" | "renew"
   ) => Effect.Effect<void, MailboxClientError, Scope.Scope>;
   readonly onRetry?: (error: MailboxClientError) => Effect.Effect<void>;
+  readonly onMissedCheck?: (error: MailboxClientError) => Effect.Effect<void>;
   readonly leaseName?: string;
   readonly failOnHeld?: boolean;
   readonly unopenable?: (
@@ -402,6 +407,8 @@ export const consume = <E, R>(
 
       const rechecks = yield* Queue.sliding<boolean>(1);
       let renewalFailed = false;
+      let askedQuietly = false;
+      let quietRefusals = 0;
       let intakeFailureSince: number | null = null;
       let intakeVerifiedAt: number | null = null;
       let checkpoint = options.afterSeq ?? 0;
@@ -424,7 +431,9 @@ export const consume = <E, R>(
         Effect.gen(function* recoverReader() {
           const progress =
             !renewed ||
-            (intakeFailureSince === null && intakeVerifiedAt !== null);
+            (intakeFailureSince === null &&
+              intakeVerifiedAt !== null &&
+              quietRefusals < QUIET_REFUSALS);
 
           if (!renewed) {
             intakeFailureSince = null;
@@ -584,13 +593,54 @@ export const consume = <E, R>(
           fence(),
           (error) => retrying(error, true),
           options.idlePollInterval,
-          Queue.take(rechecks).pipe(
-            Effect.andThen(Random.nextBetween(0, RECHECK_SPREAD_MS)),
-            Effect.flatMap(Effect.sleep)
-          )
+          {
+            ask: Effect.raceFirst(
+              Queue.take(rechecks).pipe(
+                Effect.andThen(Random.nextBetween(0, RECHECK_SPREAD_MS)),
+                Effect.flatMap(Effect.sleep),
+                Effect.as("renewal" as const)
+              ),
+              Random.nextBetween(QUIET_CHECK_MS.min, QUIET_CHECK_MS.max).pipe(
+                Effect.flatMap(Effect.sleep),
+                Effect.map(() => {
+                  askedQuietly = true;
+
+                  return "quiet" as const;
+                })
+              )
+            ),
+            missed: (error) =>
+              Effect.gen(function* missedCheck() {
+                askedQuietly = false;
+                quietRefusals += 1;
+
+                yield* Effect.logWarning(
+                  `quiet check failed name=${options.leaseName ?? did} error=${error.error ?? "unknown"}`
+                );
+
+                yield* options.onMissedCheck?.(error) ?? Effect.void;
+                yield* unavailable(error) ? Effect.void : Effect.fail(error);
+              }),
+            unannounced: ({ asked, connectedMs, waitedMs }) =>
+              Effect.logWarning(
+                `mail without notice name=${options.leaseName ?? did} waitedMs=${waitedMs} connectedMs=${connectedMs} asked=${asked}`
+              ),
+          }
         )
       ).pipe(
-        Stream.tap(() => recovered(false)),
+        Stream.tap(() =>
+          Effect.suspend(() => {
+            const routine =
+              askedQuietly &&
+              intakeFailureSince === null &&
+              quietRefusals < QUIET_REFUSALS;
+
+            askedQuietly = false;
+            quietRefusals = 0;
+
+            return routine ? Effect.void : recovered(false);
+          })
+        ),
         Stream.tapError((error) => retrying(error, true)),
         Stream.retry(
           Schedule.spaced("0 millis").pipe(

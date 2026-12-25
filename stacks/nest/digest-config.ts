@@ -11,6 +11,7 @@ export const FailedHealth = Schema.Struct({
 export const FleetDigest = Schema.Struct({
   alarmSources: Schema.optionalKey(AlarmSourcesOff),
   at: Schema.String,
+  backupRunOnly: Schema.optionalKey(Schema.Boolean),
   doctorUnavailableCount: Schema.optionalKey(
     Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))
   ),

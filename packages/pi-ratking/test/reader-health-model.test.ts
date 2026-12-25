@@ -401,6 +401,12 @@ it.effect.prop(
   { arbitrary: { runs: 4 }, timeout: 240_000 }
 );
 
+const LONGEST_RETRY_SECONDS = 5;
+
+const SECONDS_LOST_TO_LATE_SLEEPS = 5;
+
+const RETRY_STEPS = LONGEST_RETRY_SECONDS + SECONDS_LOST_TO_LATE_SLEEPS;
+
 interface IdentityModel {
   attempts: number;
   warned: Set<string>;
@@ -422,6 +428,7 @@ it.effect.prop(
       const fs = yield* FileSystem.FileSystem;
       const clock = yield* Clock.Clock;
       const state = yield* fs.makeTempDirectoryScoped();
+      const { files, idle } = countedFiles(fs);
 
       const requests =
         yield* Queue.unbounded<Deferred.Deferred<boolean, SecretError>>();
@@ -454,7 +461,7 @@ it.effect.prop(
       const mailbox = acceptingMailbox("accept");
 
       const layer = Layer.merge(
-        harness(state, mailbox.http, [], { secretStore }).pipe(
+        harness(state, mailbox.http, [], { secretStore }, files).pipe(
           Layer.provideMerge(quietSocket)
         ),
         Layer.succeed(Clock.Clock, clock)
@@ -552,13 +559,14 @@ it.effect.prop(
               );
 
               pending = yield* Effect.gen(function* advanceToRequest() {
-                yield* TestClock.adjust("5 seconds");
-                yield* realTick;
+                yield* idle;
+                yield* TestClock.adjust("1 second");
+                yield* idle;
 
                 return yield* Queue.poll(requests);
               }).pipe(
                 Effect.repeat({
-                  schedule: Schedule.recurs(20),
+                  schedule: Schedule.recurs(RETRY_STEPS),
                   until: Option.isSome,
                 }),
                 Effect.flatMap(Effect.fromOption)

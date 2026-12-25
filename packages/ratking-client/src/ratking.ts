@@ -1764,6 +1764,13 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     Effect.andThen(activity.mark)
   );
 
+  const recordFailure = (failure: MailboxClientError) =>
+    Ref.update(health, (current) => ({
+      ...current,
+      lastError: Option.some(errorTag(failure)),
+      lastReason: Option.some(reasonOf(failure)),
+    }));
+
   const quarantineDir = (name: string) =>
     path.join(settings.state, "quarantine", provisionLabel(name));
 
@@ -2460,16 +2467,22 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
                     leaseId: lease.leaseId,
                   })
                 ),
-                progress || source === "acquire"
-                  ? setState(
-                      ReaderState.Live({
-                        did: own.did,
-                        expiresAt: lease.expiresAt,
-                        generation: lease.generation,
-                        name: own.name,
-                      })
-                    )
-                  : Effect.void,
+                Ref.get(state).pipe(
+                  Effect.flatMap((reader) =>
+                    progress ||
+                    source === "acquire" ||
+                    ReaderState.$is("Live")(reader)
+                      ? setState(
+                          ReaderState.Live({
+                            did: own.did,
+                            expiresAt: lease.expiresAt,
+                            generation: lease.generation,
+                            name: own.name,
+                          })
+                        )
+                      : Effect.void
+                  )
+                ),
               ])
             ),
             Effect.andThen(
@@ -2481,6 +2494,8 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
             Effect.andThen(progress ? budget.verified : Effect.void),
             Effect.asVoid
           ),
+        onMissedCheck: (failure) =>
+          Effect.andThen(recordFailure(failure), publish),
         onRetry: (failure) =>
           Effect.gen(function* retryReader() {
             catchingUp();
@@ -2490,11 +2505,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
               (count) => count + 1
             );
 
-            yield* Ref.update(health, (current) => ({
-              ...current,
-              lastError: Option.some(errorTag(failure)),
-              lastReason: Option.some(reasonOf(failure)),
-            }));
+            yield* recordFailure(failure);
             yield* setState(
               ReaderState.Retrying({
                 attempt,

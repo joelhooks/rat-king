@@ -1,3 +1,4 @@
+import * as Defs from "@rat-king/lexicon/defs";
 import * as Subscribe from "@rat-king/lexicon/mailbox.subscribe";
 import {
   Clock,
@@ -6,6 +7,7 @@ import {
   Effect,
   Option,
   Predicate,
+  Result,
   Schedule,
   Schema,
   Stream,
@@ -54,6 +56,29 @@ const socketRetry =
       ? (observer?.(error) ?? Effect.void)
       : Effect.void;
 
+const NOTICE_GRACE_MS = 5000;
+
+type Asked = "quiet" | "renewal";
+
+export interface Unannounced {
+  readonly asked: Asked;
+  readonly connectedMs: number;
+  readonly waitedMs: number;
+}
+
+export interface Recheck {
+  readonly ask: Effect.Effect<Asked>;
+  readonly missed: (
+    error: MailboxClientError
+  ) => Effect.Effect<void, MailboxClientError>;
+  readonly unannounced: (found: Unannounced) => Effect.Effect<void>;
+}
+
+const recordedAt = (event: Batch["events"][number] | undefined) =>
+  Schema.is(Defs.MessageEvent)(event)
+    ? Date.parse(event.receipt.recordedAt ?? "")
+    : Number.NaN;
+
 export const watch = (
   config: ClientConfig,
   poll: (afterSeq: number) => Effect.Effect<Batch, MailboxClientError>,
@@ -61,7 +86,7 @@ export const watch = (
   fence: LeaseFence,
   onRetry?: (error: MailboxClientError) => Effect.Effect<void>,
   idlePollInterval?: Duration.Input,
-  recheck: Effect.Effect<void> = Effect.never
+  recheck?: Recheck
 ): Stream.Stream<Batch, MailboxClientError> =>
   Stream.suspend(() => {
     let checkpoint = afterSeq;
@@ -74,6 +99,7 @@ export const watch = (
         }
 
         connections += 1;
+        const connectedAt = yield* Clock.currentTimeMillis;
 
         if (fence.did !== config.identity.did) {
           return yield* new MailboxClientError({
@@ -172,21 +198,99 @@ export const watch = (
 
         yield* waitForNoticeOrReconcile;
 
-        let catchUp = true;
+        const noticed = waitForNoticeOrReconcile.pipe(
+          Effect.as(Option.none<Asked>())
+        );
 
-        return Stream.fromEffectRepeat(
-          Effect.suspend(() =>
-            catchUp
-              ? Effect.void
-              : Effect.raceFirst(waitForNoticeOrReconcile, recheck)
-          ).pipe(
-            Effect.flatMap(() => poll(checkpoint)),
-            Effect.tap((batch) =>
-              Effect.sync(() => {
-                catchUp = batch.hasMore === true;
+        const due =
+          recheck === undefined
+            ? noticed
+            : Effect.raceFirst(noticed, Effect.asSome(recheck.ask));
+
+        const confirm = (found: Unannounced) =>
+          receiveNotice.pipe(
+            Effect.timeoutOption(NOTICE_GRACE_MS),
+            Effect.flatMap(
+              Option.match({
+                onNone: () =>
+                  (recheck?.unannounced(found) ?? Effect.void).pipe(
+                    Effect.andThen(
+                      Effect.fail(
+                        new MailboxClientError({
+                          error: "SocketDisconnected",
+                          reason: "Mail arrived without a notice",
+                        })
+                      )
+                    )
+                  ),
+                onSome: () => Effect.succeedNone,
               })
             )
-          )
+          );
+
+        const quietly = Effect.fnUntraced(function* quietly(
+          asking: Effect.Effect<Batch, MailboxClientError>
+        ) {
+          const answer = yield* Effect.result(asking);
+
+          if (Result.isSuccess(answer)) {
+            return Option.some(answer.success);
+          }
+
+          yield* recheck?.missed(answer.failure) ?? Effect.void;
+
+          return Option.none<Batch>();
+        });
+
+        let catchUp = true;
+        let unannounced = Option.none<Unannounced>();
+        let polledAt = connectedAt;
+
+        return Stream.fromEffectRepeat(
+          Effect.gen(function* nextBatch() {
+            let asked = Option.none<Asked>();
+            let answer = Option.none<Batch>();
+            let askedAt = polledAt;
+
+            while (Option.isNone(answer)) {
+              if (!catchUp) {
+                asked = yield* Option.match(unannounced, {
+                  onNone: () => due,
+                  onSome: confirm,
+                });
+                unannounced = Option.none();
+              }
+
+              askedAt = yield* Clock.currentTimeMillis;
+
+              const asking = poll(checkpoint);
+
+              answer = yield* Option.contains(asked, "quiet")
+                ? quietly(asking)
+                : Effect.asSome(asking);
+            }
+
+            const batch = answer.value;
+
+            if (Option.isSome(asked) && batch.events.length > 0) {
+              const recorded = recordedAt(batch.events[0]);
+
+              unannounced = Option.some({
+                asked: asked.value,
+                connectedMs: askedAt - connectedAt,
+                waitedMs:
+                  askedAt -
+                  (recorded > polledAt && recorded <= askedAt
+                    ? recorded
+                    : polledAt),
+              });
+            }
+
+            polledAt = askedAt;
+            catchUp = batch.hasMore === true;
+
+            return batch;
+          })
         );
       })
     );

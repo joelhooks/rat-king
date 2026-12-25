@@ -16,6 +16,7 @@ export const HEALTH_UNAVAILABLE_SPAN_MS = 900_000;
 export const INSTANCE_DOWN_CHECKS = 2;
 
 const FixedAlarmKey = Schema.Literals([
+  "backup.run",
   "wake.unacked",
   "ship.failed",
   "ship.churn",
@@ -23,6 +24,7 @@ const FixedAlarmKey = Schema.Literals([
   "celld.restarted",
   "issuer.broken",
   "doctor.unavailable",
+  "readers.crowd",
   "readers.stuck",
   "filer.slots",
   "digest.fail",
@@ -302,6 +304,7 @@ export const AlarmReading = Schema.Union([
     status: Schema.Literal("unknown"),
   }),
   Schema.Struct({
+    attempt: Schema.optionalKey(Schema.String),
     evidence: Schema.String,
     recipients: Schema.optionalKey(Schema.Array(AgentName)),
     severity: Severity,
@@ -324,6 +327,7 @@ export const AlarmContext = Schema.Struct({
 });
 
 export const AlarmState = Schema.Struct({
+  attempt: Schema.optionalKey(Schema.String),
   context: AlarmContext,
   value: Schema.Literals(["ok", "firing", "recovered"]),
 });
@@ -331,6 +335,7 @@ export const AlarmState = Schema.Struct({
 export type AlarmStateValue = typeof AlarmState.Type;
 
 export const alarmKeys: readonly AlarmKeyValue[] = [
+  "backup.run",
   "wake.unacked",
   "ship.failed",
   "ship.churn",
@@ -338,6 +343,7 @@ export const alarmKeys: readonly AlarmKeyValue[] = [
   "celld.restarted",
   "issuer.broken",
   "doctor.unavailable",
+  "readers.crowd",
   "readers.stuck",
   "filer.slots",
   "digest.fail",

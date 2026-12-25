@@ -168,6 +168,7 @@ export const WindowReceipt = Schema.Struct({
 export const AlarmFacts = Schema.Struct({
   alarmSources: Schema.optionalKey(AlarmSourcesOff),
   backup: Schema.optionalKey(Schema.NullOr(BackupWindow)),
+  backupRun: Schema.optionalKey(AlarmReading),
   cacheBreaches: Schema.NullOr(Schema.Array(CacheBreach)),
   churnLimit: Schema.optionalKey(Schema.Int),
   clientVersions: Schema.optionalKey(
@@ -532,12 +533,30 @@ const duplicateReader = (
     );
   });
 
-const readerReading = (
+const READER_CROWD = 10;
+
+const CROWD_NAMES = 5;
+
+const crowdEvidence = (stuck: readonly ReaderSightingValue[]) => {
+  const longest = stuck
+    .toSorted((a, b) => b.idleSeconds - a.idleSeconds)
+    .slice(0, CROWD_NAMES);
+
+  return `${stuck.length} live Pi readers made no lease or consume progress for over 5 minutes, probably from one shared fault. Their owners don't get this message. Longest: ${longest
+    .map(
+      (reader) =>
+        `${reader.name} on ${reader.host} idle ${Math.floor(reader.idleSeconds / 60)}m`
+    )
+    .join("; ")}`;
+};
+
+const readerReadings = (
   facts: typeof AlarmFacts.Type,
+  raised: readonly string[],
   now: number
-): AlarmReadingValue => {
+): Record<"readers.crowd" | "readers.stuck", AlarmReadingValue> => {
   if (facts.readers === null) {
-    return unknown;
+    return { "readers.crowd": unknown, "readers.stuck": unknown };
   }
 
   const stuck = facts.readers.seen.filter(
@@ -551,12 +570,26 @@ const readerReading = (
       )
   );
 
-  if (stuck.length > 0) {
-    const owners = stuck.flatMap((reader) =>
-      reader.owner === null ? [] : [reader.owner]
-    );
+  const quiet = facts.readers.complete ? ok : unknown;
 
+  if (stuck.length === 0) {
+    return { "readers.crowd": quiet, "readers.stuck": quiet };
+  }
+
+  if (stuck.length >= READER_CROWD || raised.includes("readers.crowd")) {
     return {
+      "readers.crowd": firing("warn", crowdEvidence(stuck)),
+      "readers.stuck": unknown,
+    };
+  }
+
+  const owners = stuck.flatMap((reader) =>
+    reader.owner === null ? [] : [reader.owner]
+  );
+
+  return {
+    "readers.crowd": quiet,
+    "readers.stuck": {
       evidence: `${stuck.length} live Pi readers made no lease or consume progress for over 5 minutes: ${stuck
         .map(
           (reader) =>
@@ -566,10 +599,8 @@ const readerReading = (
       recipients: [...new Set(owners)],
       severity: "warn",
       status: "firing",
-    };
-  }
-
-  return facts.readers.complete ? ok : unknown;
+    },
+  };
 };
 
 const maintenance = (
@@ -995,6 +1026,7 @@ export const observeAlarms = (
 
   const observed: typeof Readings.Type = {
     "backup.restore-drill": restoreDrillReading(facts.restoreDrill, now),
+    "backup.run": facts.backupRun ?? unknown,
     "backup.sessions-index": sessionsBackupReading(facts.sessionsBackup, now),
     "cache.rewrites": cacheReading(facts, now),
     "celld.down": downReading(facts, sources, now),
@@ -1007,7 +1039,7 @@ export const observeAlarms = (
     "instance.down": instanceReading(facts, sources, now),
     "issuer.broken":
       disabled?.doctor === "off" ? off : doctorReading(facts, sources, now),
-    "readers.stuck": readerReading(facts, now),
+    ...readerReadings(facts, raised, now),
     "recall.flowing-canary": recallCanaryReading(facts.recallCanary),
     "relay.front-desk": relayReading(facts.frontDeskRelay, frontDeskRelay, now),
     "ship.churn":

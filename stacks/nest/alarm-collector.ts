@@ -34,6 +34,7 @@ import type {
   UplinkHoldSettingsValue,
 } from "./alarm-uplink.ts";
 import type { WakeSighting, WakeTarget } from "./alarm-wakes.ts";
+import { backupAlarmFacts } from "./backup-run.ts";
 import { configDoctor } from "./config-doctor.ts";
 import { decodeDigestHistoryLine } from "./digest-config.ts";
 import type { HealthDigest } from "./health.ts";
@@ -504,6 +505,7 @@ export const collectAlarmFacts = Effect.fn("Alarm.collect")(
     return yield* Schema.decodeUnknownEffect(AlarmFacts)({
       ...metadata,
       backup: backupWindowOf(healthy),
+      ...backupAlarmFacts(healthy, Option.getOrNull(observations.digest)),
       cacheBreaches: Option.getOrNull(observations.cache),
       ...(ship.restart.churnLimit === undefined
         ? undefined
@@ -511,7 +513,6 @@ export const collectAlarmFacts = Effect.fn("Alarm.collect")(
       clientVersions: observations.clientVersions,
       deploy: Option.getOrNull(observations.deploy),
       deployKnown: Option.isSome(observations.deploy),
-      digest: Option.getOrNull(observations.digest)?.status ?? null,
       doctor: Option.getOrNull(observations.doctor)?.status === "ok",
       doctorFinished:
         Option.isSome(observations.doctor) &&

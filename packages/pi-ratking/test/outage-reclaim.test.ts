@@ -15,6 +15,7 @@ import {
   Layer,
   Option,
   Predicate,
+  Random,
   Schema,
 } from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
@@ -29,10 +30,13 @@ import {
 import { runEffectModel } from "../../ratking-client/test/pass-launcher-model.ts";
 import { fakeMailbox, quietSocket } from "./fake-mailbox.ts";
 import { harness } from "./harness.ts";
+import { pinnedRandom, watchingSleeps, within } from "./watched-clock.ts";
 
 const TTL_MS = 300_000;
 
 const RETRY_BOUND_MS = 150_000;
+
+const QUIET_CHECK_MS = 324_000;
 
 const Case = Schema.Struct({
   holderIsSelf: Schema.Boolean,
@@ -531,121 +535,133 @@ for (const fault of Reconnect.literals) {
 }
 
 it.effect.prop(
-  "heartbeats outlive a stalled reader, stop claiming a lapsed lease, and the watchdog restarts consumption",
+  "heartbeats outlive a stalled reader, stop claiming a lapsed lease, and the watchdog restarts consumption even though the five-minute checks for missed mail still work",
   {
     leaseOffset: Schema.Int.check(
       Schema.isBetween({ maximum: 5000, minimum: 0 })
     ),
   },
   ({ leaseOffset }) =>
-    Effect.gen(function* watchdog() {
-      const state = yield* fixtureState;
-      const files = memoryFiles();
-      const start = yield* Clock.currentTimeMillis;
+    watchingSleeps((sleeping) =>
+      Effect.gen(function* watchdog() {
+        const state = yield* fixtureState;
+        const files = memoryFiles();
+        const clock = yield* Clock.Clock;
+        const start = yield* Clock.currentTimeMillis;
 
-      const server: Server = {
-        holder: "me",
-        listed: false,
-        outageFrom: 0,
-        outageUntil: 0,
-        serial: 0,
-        until: start,
-      };
+        const server: Server = {
+          holder: "me",
+          listed: false,
+          outageFrom: 0,
+          outageUntil: 0,
+          serial: 0,
+          until: start,
+        };
 
-      const watchdogReasons: string[] = [];
-      const ready = yield* Deferred.make<boolean>();
-      let stall = false;
-      let stalledAt: number | undefined;
-      let drained = false;
+        const watchdogReasons: string[] = [];
+        const ready = yield* Deferred.make<boolean>();
+        let stall = false;
+        let stalledAt: number | undefined;
+        let drained = false;
 
-      const fs = {
-        ...files,
-        writeFileString: (
-          path: string,
-          text: string,
-          options?: Parameters<typeof files.writeFileString>[2]
-        ) =>
-          Effect.suspend(() => {
-            if (stall && path.startsWith(`${state}/leases/.tester.json.`)) {
-              return Clock.currentTimeMillis.pipe(
-                Effect.tap((now) =>
-                  Effect.sync(() => {
-                    stalledAt ??= now;
-                  })
-                ),
-                Effect.andThen(Effect.never)
-              );
-            }
-
-            return files.writeFileString(path, text, options);
-          }),
-      };
-
-      const readBeat = fs
-        .readFileString(`${state}/readers/tester.json`)
-        .pipe(Effect.flatMap(Schema.decodeUnknownEffect(HeartbeatJson)));
-
-      yield* Effect.gen(function* proof() {
-        const ratking = yield* RatKing;
-
-        yield* ratking.run(
-          {
-            alive: () => true,
-            env: Option.some("tester"),
-            onState: (reader) => {
-              if (ReaderState.$is("Retrying")(reader)) {
-                stall = false;
-                watchdogReasons.push(reader.reason);
+        const fs = {
+          ...files,
+          writeFileString: (
+            path: string,
+            text: string,
+            options?: Parameters<typeof files.writeFileString>[2]
+          ) =>
+            Effect.suspend(() => {
+              if (stall && path.startsWith(`${state}/leases/.tester.json.`)) {
+                return Clock.currentTimeMillis.pipe(
+                  Effect.tap((now) =>
+                    Effect.sync(() => {
+                      stalledAt ??= now;
+                    })
+                  ),
+                  Effect.andThen(Effect.never)
+                );
               }
+
+              return files.writeFileString(path, text, options);
+            }),
+        };
+
+        const readBeat = fs
+          .readFileString(`${state}/readers/tester.json`)
+          .pipe(Effect.flatMap(Schema.decodeUnknownEffect(HeartbeatJson)));
+
+        yield* Effect.gen(function* proof() {
+          const ratking = yield* RatKing;
+
+          yield* ratking.run(
+            {
+              alive: () => true,
+              env: Option.some("tester"),
+              onState: (reader) => {
+                if (ReaderState.$is("Retrying")(reader)) {
+                  stall = false;
+                  watchdogReasons.push(reader.reason);
+                }
+              },
+              pane: Option.none(),
+              pid: 1,
+              session: "me",
             },
-            pane: Option.none(),
-            pid: 1,
-            session: "me",
-          },
-          () => Effect.void,
-          (caughtUp) => {
-            drained = caughtUp;
+            () => Effect.void,
+            (caughtUp) => {
+              drained = caughtUp;
 
-            if (caughtUp) {
-              Deferred.doneUnsafe(ready, Effect.succeed(true));
+              if (caughtUp) {
+                Deferred.doneUnsafe(ready, Effect.succeed(true));
+              }
             }
-          }
-        );
+          );
 
-        yield* Deferred.await(ready);
-        const first = yield* readBeat;
-        stall = true;
+          yield* within("the reader to be ready", Deferred.await(ready));
+          yield* sleeping(QUIET_CHECK_MS);
+          const first = yield* readBeat;
+          stall = true;
 
-        yield* TestClock.adjust(TTL_MS / 2 - 1000);
-        yield* advance(6000);
-        expect(stalledAt).toBeDefined();
+          yield* TestClock.adjust(TTL_MS / 2 - 1000);
+          yield* advance(6000);
+          expect(stalledAt).toBeDefined();
 
-        yield* TestClock.adjust(TTL_MS + 60_000 + leaseOffset);
-        const later = yield* readBeat;
-        expect(DateTime.toEpochMillis(later.updatedAt)).toBeGreaterThan(
-          DateTime.toEpochMillis(first.updatedAt)
-        );
-        expect(watchdogReasons).toEqual([]);
-        expect(server.serial).toBe(1);
+          yield* TestClock.setTime(start + QUIET_CHECK_MS);
+          yield* sleeping(QUIET_CHECK_MS);
+          yield* TestClock.setTime(
+            (stalledAt ?? start) + TTL_MS + 60_000 + leaseOffset
+          );
+          const later = yield* readBeat;
+          expect(DateTime.toEpochMillis(later.updatedAt)).toBeGreaterThan(
+            DateTime.toEpochMillis(first.updatedAt)
+          );
+          expect(watchdogReasons).toEqual([]);
+          expect(server.serial).toBe(1);
 
-        const now = yield* Clock.currentTimeMillis;
-        yield* TestClock.adjust(2 * TTL_MS - (now - (stalledAt ?? start)));
-        yield* advance(10_000);
-        expect(watchdogReasons).toEqual([
-          "Reader made no progress for two lease TTLs",
-        ]);
-        expect(later.state).not.toBe("Live");
-        expect(server.serial).toBe(2);
-        expect(drained).toBe(true);
-      }).pipe(
-        Effect.provide(
-          Layer.provideMerge(
-            harness(state, serve(server, "me", false), [], {}, fs),
-            quietSocket
+          yield* TestClock.setTime(start + 2 * QUIET_CHECK_MS);
+          yield* sleeping(QUIET_CHECK_MS);
+          yield* TestClock.setTime((stalledAt ?? start) + 2 * TTL_MS);
+          yield* advance(10_000);
+          expect(watchdogReasons).toEqual([
+            "Reader made no progress for two lease TTLs",
+          ]);
+          expect(later.state).not.toBe("Live");
+          expect(server.serial).toBe(2);
+          expect(drained).toBe(true);
+        }).pipe(
+          Effect.provide(
+            Layer.provideMerge(
+              harness(state, serve(server, "me", false), [], {}, fs),
+              quietSocket
+            ).pipe(
+              Layer.provideMerge(Layer.succeed(Clock.Clock, clock)),
+              Layer.provideMerge(Layer.succeed(Random.Random, pinnedRandom))
+            )
           )
-        )
-      );
-    }).pipe(Effect.scoped),
+        );
+      })
+    ).pipe(Effect.scoped),
   { arbitrary: { runs: 3 } }
 );
 

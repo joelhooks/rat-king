@@ -741,6 +741,50 @@ const okClient = HttpClient.make((request) =>
 );
 
 it.effect.prop(
+  "a refused preflight fails the digest on the existing probes even if its journal is unavailable",
+  [Schema.Boolean],
+  ([available]) =>
+    Effect.gen(function* refusal() {
+      yield* TestClock.setTime(Date.parse(observedAt));
+
+      const shell = {
+        exec: (argv: readonly string[]) => {
+          const command = argv.slice(4);
+
+          if (command[0] === "journalctl") {
+            return Effect.succeed({
+              code: available ? 0 : 126,
+              stdout:
+                "BACKUP_STEP_FAILED preflight Not enough local space for a staging snapshot: /private-path",
+            });
+          }
+
+          const response = reply(command);
+
+          return Effect.succeed({
+            code: 0,
+            stdout: command.includes("--property=InvocationID")
+              ? response.replace("Result=success", "Result=exit-code")
+              : response,
+          });
+        },
+      };
+
+      const facts = yield* collectHealth(shell, inputFor).pipe(
+        Effect.provideService(HttpClient.HttpClient, okClient)
+      );
+
+      const digest = assess(facts);
+
+      expect(digest.status).toBe("fail");
+      expect(digest.reasons.join(" ")).toContain(
+        available ? "before stopping mail" : "at an unknown stage"
+      );
+      expect(digest.reasons.join(" ")).not.toContain("private-path");
+    })
+);
+
+it.effect.prop(
   "the digest reads the data filesystem from df and never walks a directory; directory sizes come only from the once-a-day sizes file, shown with their age, and missing, malformed or stale sizes are said plainly",
   [Schema.Literals(["missing", "fresh", "stale", "malformed"])],
   ([sizes]) =>

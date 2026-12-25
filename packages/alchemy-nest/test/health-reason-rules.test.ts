@@ -1,9 +1,28 @@
+import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { DateTime, Schema } from "effect";
+import { DateTime, Effect, Schema } from "effect";
+import { FetchHttpClient } from "effect/http";
 import { expect } from "vitest";
 
+import { collectAlarmFacts } from "../../../stacks/nest/alarm-collector.ts";
+import {
+  SystemdAlarmSettings,
+  AlarmState,
+} from "../../../stacks/nest/alarm-config.ts";
+import { alarmCycle, emptyJournal } from "../../../stacks/nest/alarm.ts";
+import {
+  backupAlarmFacts,
+  backupFailurePhase,
+  backupRunReading,
+} from "../../../stacks/nest/backup-run.ts";
+import {
+  FleetDigest,
+  decodeDigestHistoryLine,
+} from "../../../stacks/nest/digest-config.ts";
+import { composeDigest } from "../../../stacks/nest/digest.ts";
 import {
   assess,
+  digestFrom,
   backupAgeHours,
   parseShow,
   retentionRefusedFrom,
@@ -13,6 +32,13 @@ import {
   unixInstant,
 } from "../../../stacks/nest/health.ts";
 import type { HealthFacts } from "../../../stacks/nest/health.ts";
+import { ShipSettings } from "../../../stacks/nest/ship-config.ts";
+import { StageConfig } from "../../../stacks/nest/stage-config.ts";
+import {
+  healthy as alarmFacts,
+  recorder,
+  settings,
+} from "./maintenance-fixtures.ts";
 import {
   day,
   epoch,
@@ -55,6 +81,389 @@ const healthy = (now: number): HealthFacts => ({
   },
   unavailable: {},
 });
+
+const due = Date.parse("2026-10-08T10:00:00Z");
+
+it.effect.prop(
+  "one failed backup mails its owner or broadcast, not the pager or a second digest notice, and only a completed retry clears it",
+  [
+    Schema.Boolean,
+    Schema.Literals(["exit-code", "timeout", "oom-kill", "signal"]),
+    Schema.Literals(["preflight", "copying", "publishing"]),
+  ],
+  ([owned, result, phase]) =>
+    Effect.gen(function* backupAlarm() {
+      const now = due + 30 * minute;
+      const base = healthy(now);
+
+      const marker =
+        phase === "preflight"
+          ? "BACKUP_STEP_FAILED preflight"
+          : `BACKUP_STATE ${phase}`;
+
+      const failed = {
+        ...base,
+        backup: {
+          ...base.backup,
+          lastRun: {
+            ...run,
+            endedAt: at(now),
+            failurePhase: backupFailurePhase(marker),
+            result,
+            startedAt: at(due),
+          },
+        },
+      };
+
+      const digest = digestFrom(failed);
+      const line = composeDigest(digest, DateTime.formatIso(at(now)));
+      expect(line.status).toBe("fail");
+
+      const saved = yield* decodeDigestHistoryLine(
+        yield* Schema.encodeEffect(Schema.fromJsonString(FleetDigest))(line)
+      );
+
+      const output = recorder();
+
+      const config = owned
+        ? { ...settings, owners: { "backup.run": "keeper" } }
+        : settings;
+
+      const cycle = (
+        journal: typeof emptyJournal,
+        facts: HealthFacts | null,
+        elapsed: number
+      ) =>
+        alarmCycle(
+          journal,
+          { ...alarmFacts, ...backupAlarmFacts(facts, saved) },
+          now + elapsed * minute,
+          config,
+          output.ports
+        );
+
+      const first = yield* cycle(emptyJournal, failed, 0);
+
+      const restored = yield* Schema.decodeUnknownEffect(AlarmState)(
+        first.alarms["backup.run"]
+      );
+
+      const repeated = yield* cycle(
+        { ...first, alarms: { ...first.alarms, "backup.run": restored } },
+        failed,
+        121
+      );
+
+      const missing = yield* cycle(repeated, null, 122);
+      const retry = { ...run, startedAt: at(now + 123 * minute) };
+
+      const running = yield* cycle(
+        missing,
+        { ...base, backup: { ...base.backup, lastRun: retry } },
+        124
+      );
+
+      const recipient = owned ? "keeper" : settings.broadcast;
+      expect(output.sent).toHaveLength(1);
+      expect(output.sent[0]).toMatchObject({
+        key: "backup.run",
+        recipients: [recipient],
+      });
+      expect(output.sent[0]?.text).toContain(
+        "Mail answering; newest archive unconfirmed; last good backup age unknown"
+      );
+      expect(output.sent[0]?.text).toContain(
+        {
+          copying: "during the mail stop",
+          preflight: "before stopping mail",
+          publishing: "after mail restarted",
+        }[phase]
+      );
+
+      const again = yield* cycle(
+        running,
+        {
+          ...failed,
+          backup: {
+            ...failed.backup,
+            lastRun: {
+              ...failed.backup.lastRun,
+              endedAt: at(now + 125 * minute),
+              startedAt: retry.startedAt,
+            },
+          },
+          observedAt: at(now + 125 * minute),
+        },
+        125
+      );
+
+      expect(output.sent).toHaveLength(2);
+      expect(output.sent[1]?.text).toContain("Backup failed");
+
+      yield* cycle(
+        again,
+        {
+          ...base,
+          backup: {
+            ...base.backup,
+            lastRun: {
+              ...retry,
+              endedAt: at(now + 129 * minute),
+              startedAt: at(now + 126 * minute),
+            },
+          },
+          observedAt: at(now + 130 * minute),
+        },
+        130
+      );
+      expect(output.sent.at(2)).toMatchObject({
+        key: "backup.run",
+        recipients: [recipient],
+      });
+      expect(output.sent.at(2)?.text).toContain("cleared");
+      expect(output.pages).toEqual([]);
+
+      const mixed = composeDigest(digest, line.at, {
+        reasons: ["doctor failed"],
+        status: "fail",
+      });
+
+      expect(backupAlarmFacts(failed, mixed).digest).toBe("fail");
+      expect(
+        backupAlarmFacts(
+          failed,
+          composeDigest(
+            digestFrom({
+              ...failed,
+              mirrorLagSeconds: 400,
+              observedAt: at(now + 10 * minute),
+            }),
+            line.at
+          )
+        ).digest
+      ).toBe("fail");
+    })
+);
+
+it.effect.prop(
+  "fresh failed unit evidence reaches the alarm collector even when mail health is down",
+  [StageConfig, ShipSettings, SystemdAlarmSettings],
+  ([base, ship, alarm]) =>
+    Effect.gen(function* backupCollector() {
+      const now = due + minute;
+      const input = healthy(now);
+
+      const digest = digestFrom({
+        ...input,
+        backup: {
+          ...input.backup,
+          lastRun: {
+            ...run,
+            endedAt: at(now),
+            result: "timeout",
+            startedAt: at(due),
+          },
+        },
+        health: { ...input.health, status: 503 },
+      });
+
+      const facts = yield* collectAlarmFacts(
+        {
+          ...base,
+          alarm: {
+            broadcast: alarm.broadcast,
+            enabled: true,
+            musterDesk: alarm.musterDesk,
+            notify: alarm.notify,
+            owners: {},
+            systemd: alarm.systemd,
+          },
+          ship,
+        },
+        Effect.succeed(digest),
+        Effect.succeed(null),
+        undefined,
+        undefined,
+        { doctor: () => Effect.succeed({ reasons: [], status: "ok" as const }) }
+      );
+
+      expect(facts.backupRun?.status).toBe("firing");
+
+      if (facts.backupRun?.status === "firing") {
+        expect(facts.backupRun.evidence).toContain("Mail health not confirmed");
+      }
+    }).pipe(Effect.provide([NodeServices.layer, FetchHttpClient.layer])),
+  { arbitrary: { runs: 3 } }
+);
+
+it.prop(
+  "a retry crossing the scheduled start holds stale alerts, then needs a new archive to clear",
+  [integer(46, 240)],
+  ([elapsed]) => {
+    const now = due + elapsed * minute;
+    const base = healthy(now);
+    const lastRun = { ...run, startedAt: at(due - 300 * minute) };
+
+    const newest = {
+      ageHours: 40,
+      archiveBytes: 1,
+      format: 4,
+      name: "previous",
+    };
+
+    const active = { ...base, backup: { ...base.backup, lastRun, newest } };
+
+    const done = {
+      ...base,
+      backup: { ...active.backup, lastRun: { ...lastRun, endedAt: at(now) } },
+    };
+
+    const digest = (facts: HealthFacts) =>
+      backupAlarmFacts(
+        facts,
+        composeDigest(digestFrom(facts), DateTime.formatIso(at(now)))
+      ).digest;
+
+    expect(backupRunReading(active).status).toBe("unknown");
+    expect(digest(active)).toBe("warn");
+    expect(digest(done)).toBe("fail");
+    expect(backupRunReading(done).status).toBe("unknown");
+    expect(
+      backupRunReading({
+        ...done,
+        backup: { ...done.backup, newest: { ...newest, ageHours: 1 } },
+      }).status
+    ).toBe("ok");
+  }
+);
+
+it.prop(
+  "empty unit history after a restart does not certify a success or clear a prior failure",
+  [Schema.Literals(["", "unknown", "success"])],
+  ([result]) => {
+    const base = healthy(due + 90 * minute);
+    const backup = { ...base.backup, lastRun: { ...run, result } };
+
+    expect(backupRunReading({ ...base, backup }).status).toBe("unknown");
+  }
+);
+
+it.prop(
+  "a missed start needs readable unit and share observations, even after ten hours",
+  [Schema.Boolean, integer(45, 720)],
+  ([share, elapsed]) => {
+    const base = healthy(due + elapsed * minute);
+
+    const facts = {
+      ...base,
+      backup: { ...base.backup, newest: null },
+      unavailable: share
+        ? { "backup.lastRun": "offline" }
+        : { "backup.newest": "offline" },
+    };
+
+    expect(backupRunReading(facts).status).toBe("unknown");
+  }
+);
+
+it.effect.prop(
+  "each missed night alerts once after failure or success, even with gaps in unit readings",
+  [Schema.Boolean, integer(601, 1200)],
+  ([failed, elapsed]) =>
+    Effect.gen(function* missedNights() {
+      const output = recorder();
+
+      const lastRun = {
+        ...run,
+        endedAt: at(due + minute),
+        result: failed ? "exit-code" : "success",
+        startedAt: at(due),
+      };
+
+      let journal = emptyJournal;
+
+      for (const night of [0, 1, 2]) {
+        const now = due + night * day + elapsed * minute;
+        const base = healthy(now);
+
+        const newest = {
+          ageHours: (now - due) / (60 * minute) + (failed ? 24 : 0),
+          archiveBytes: 1,
+          format: 4,
+          name: "example",
+        };
+
+        for (const [step, gap] of [false, true, false].entries()) {
+          const backup = {
+            ...base.backup,
+            lastRun: gap ? null : lastRun,
+            newest,
+          };
+
+          const unavailable = gap
+            ? { "backup.lastRun": "offline" }
+            : base.unavailable;
+
+          const facts = { ...base, backup, unavailable };
+
+          journal = yield* alarmCycle(
+            journal,
+            { ...alarmFacts, ...backupAlarmFacts(facts, null) },
+            now + step * minute,
+            settings,
+            output.ports
+          );
+        }
+
+        expect(output.sent).toHaveLength(night + Number(failed));
+
+        if (night > 0) {
+          expect(output.sent.at(-1)?.text).toContain(
+            "No evidence the scheduled backup started"
+          );
+        }
+      }
+    })
+);
+
+it.prop(
+  "a skipped timer fires after 45 minutes despite yesterday's success, but an active ten-hour run does not",
+  [integer(0, 599)],
+  ([elapsed]) => {
+    const base = healthy(due + elapsed * minute);
+
+    const latest = {
+      ageHours: 18 + elapsed / 60,
+      archiveBytes: 1,
+      format: 4,
+      name: "example",
+    };
+
+    const missed = {
+      ...base,
+      backup: {
+        ...base.backup,
+        lastRun: {
+          ...run,
+          endedAt: at(due - day + 360 * minute),
+          startedAt: at(due - day),
+        },
+        newest: latest,
+      },
+    };
+
+    expect(backupRunReading(missed).status).toBe(
+      elapsed < 45 ? "ok" : "firing"
+    );
+    expect(assess(missed).status).toBe(elapsed < 45 ? "ok" : "fail");
+    expect(
+      backupRunReading({
+        ...missed,
+        backup: { ...missed.backup, lastRun: { ...run, startedAt: at(due) } },
+      }).status
+    ).toBe("unknown");
+  }
+);
 
 it.prop(
   "mirror evidence older than five minutes or missing fails the fleet digest",

@@ -181,6 +181,7 @@ export interface ConsumeOptions {
     readonly afterSeq?: number;
     readonly onLease?: (lease: Lease.MainValue, progress: boolean, source: "acquire" | "intake" | "renew") => Effect.Effect<void, MailboxClientError, Scope.Scope>;
     readonly onRetry?: (error: MailboxClientError) => Effect.Effect<void>;
+    readonly onMissedCheck?: (error: MailboxClientError) => Effect.Effect<void>;
     readonly leaseName?: string;
     readonly failOnHeld?: boolean;
     readonly unopenable?: (event: Defs.MessageEventValue, error: MailboxClientError) => Effect.Effect<Option.Option<OpenedMessage>, MailboxClientError>;

@@ -5055,6 +5055,7 @@ import {
   Effect as Effect29,
   Option as Option3,
   Predicate as Predicate5,
+  Result as Result4,
   Schedule as Schedule2,
   Schema as Schema46,
   Stream
@@ -5083,7 +5084,9 @@ var socketError = (error) => {
   });
 };
 var socketRetry = (observer) => (error) => error.error === "SocketDisconnected" ? observer?.(error) ?? Effect29.void : Effect29.void;
-var watch = (config, poll, afterSeq, fence, onRetry, idlePollInterval, recheck = Effect29.never) => Stream.suspend(() => {
+var NOTICE_GRACE_MS = 5e3;
+var recordedAt = (event) => Schema46.is(MessageEvent)(event) ? Date.parse(event.receipt.recordedAt ?? "") : Number.NaN;
+var watch = (config, poll, afterSeq, fence, onRetry, idlePollInterval, recheck) => Stream.suspend(() => {
   let checkpoint = afterSeq;
   let connections = 0;
   const connection = Stream.unwrap(
@@ -5092,6 +5095,7 @@ var watch = (config, poll, afterSeq, fence, onRetry, idlePollInterval, recheck =
         yield* config.onRetryMetric?.("consumeReconnect") ?? Effect29.void;
       }
       connections += 1;
+      const connectedAt = yield* Clock4.currentTimeMillis;
       if (fence.did !== config.identity.did) {
         return yield* new MailboxClientError({
           reason: "Watch fence DID differs from recipient"
@@ -5163,18 +5167,69 @@ var watch = (config, poll, afterSeq, fence, onRetry, idlePollInterval, recheck =
         Effect29.asVoid
       );
       yield* waitForNoticeOrReconcile;
-      let catchUp = true;
-      return Stream.fromEffectRepeat(
-        Effect29.suspend(
-          () => catchUp ? Effect29.void : Effect29.raceFirst(waitForNoticeOrReconcile, recheck)
-        ).pipe(
-          Effect29.flatMap(() => poll(checkpoint)),
-          Effect29.tap(
-            (batch) => Effect29.sync(() => {
-              catchUp = batch.hasMore === true;
-            })
-          )
+      const noticed = waitForNoticeOrReconcile.pipe(
+        Effect29.as(Option3.none())
+      );
+      const due = recheck === void 0 ? noticed : Effect29.raceFirst(noticed, Effect29.asSome(recheck.ask));
+      const confirm = (found) => receiveNotice.pipe(
+        Effect29.timeoutOption(NOTICE_GRACE_MS),
+        Effect29.flatMap(
+          Option3.match({
+            onNone: () => (recheck?.unannounced(found) ?? Effect29.void).pipe(
+              Effect29.andThen(
+                Effect29.fail(
+                  new MailboxClientError({
+                    error: "SocketDisconnected",
+                    reason: "Mail arrived without a notice"
+                  })
+                )
+              )
+            ),
+            onSome: () => Effect29.succeedNone
+          })
         )
+      );
+      const quietly = Effect29.fnUntraced(function* quietly2(asking) {
+        const answer = yield* Effect29.result(asking);
+        if (Result4.isSuccess(answer)) {
+          return Option3.some(answer.success);
+        }
+        yield* recheck?.missed(answer.failure) ?? Effect29.void;
+        return Option3.none();
+      });
+      let catchUp = true;
+      let unannounced = Option3.none();
+      let polledAt = connectedAt;
+      return Stream.fromEffectRepeat(
+        Effect29.gen(function* nextBatch() {
+          let asked = Option3.none();
+          let answer = Option3.none();
+          let askedAt = polledAt;
+          while (Option3.isNone(answer)) {
+            if (!catchUp) {
+              asked = yield* Option3.match(unannounced, {
+                onNone: () => due,
+                onSome: confirm
+              });
+              unannounced = Option3.none();
+            }
+            askedAt = yield* Clock4.currentTimeMillis;
+            const asking = poll(checkpoint);
+            answer = yield* Option3.contains(asked, "quiet") ? quietly(asking) : Effect29.asSome(asking);
+          }
+          const batch = answer.value;
+          if (Option3.isSome(asked) && batch.events.length > 0) {
+            const recorded = recordedAt(batch.events[0]);
+            unannounced = Option3.some({
+              asked: asked.value,
+              connectedMs: askedAt - connectedAt,
+              waitedMs: askedAt - (recorded > polledAt && recorded <= askedAt ? recorded : polledAt)
+            });
+          }
+          polledAt = askedAt;
+          catchUp = batch.hasMore === true;
+          return batch;
+        })
       );
     })
   );
@@ -5258,7 +5313,7 @@ var openPass = Effect30.fn("RatKingMailbox.openPass")(function* openPass2(envelo
       crypto.subtle.exportKey.bind(crypto.subtle, "jwk", deskKey)
     )
   );
-  const recordedAt = Date.parse(receipt.recordedAt ?? "") / 1e3;
+  const recordedAt2 = Date.parse(receipt.recordedAt ?? "") / 1e3;
   const pass = yield* verifyPass(
     {
       grantable: /* @__PURE__ */ new Set(["rk.send.plain"]),
@@ -5266,12 +5321,12 @@ var openPass = Effect30.fn("RatKingMailbox.openPass")(function* openPass2(envelo
       knownDesk: { did: via.deskDid, key, name: via.desk }
     },
     via.pass,
-    recordedAt
+    recordedAt2
   ).pipe(
     Effect30.provide(signatures),
     Effect30.provideService(
       NonceBinding,
-      yield* makeMemoryNonceBinding(Effect30.succeed(recordedAt))
+      yield* makeMemoryNonceBinding(Effect30.succeed(recordedAt2))
     )
   );
   if (pass.record.worker !== via.worker || pass.record.run !== via.run || !pass.record.scope.includes("rk.send.plain")) {
@@ -5735,7 +5790,7 @@ import {
   Match as Match4,
   Option as Option7,
   Predicate as Predicate6,
-  Result as Result4,
+  Result as Result5,
   Schema as Schema64
 } from "effect";
 
@@ -5875,6 +5930,8 @@ var ATTEMPT_MS = LEASE_MS;
 var RENEW_FLOOR_MS = 250;
 var LEASE_TTL_MS = 3e5;
 var RECHECK_SPREAD_MS = 5e3;
+var QUIET_CHECK_MS = { max: 36e4, min: 3e5 };
+var QUIET_REFUSALS = 3;
 var HELD_RETRY_JITTER_MS = 2e3;
 var heldRetryDelay = (remaining3, jitter) => Math.max(1, Math.min(1e4 - HELD_RETRY_JITTER_MS, remaining3) + jitter);
 var INTAKE_RETRY_FIRST_MS = 250;
@@ -6059,6 +6116,8 @@ var consume = (mailbox, did, handler, options) => Effect32.scoped(
     });
     const rechecks = yield* Queue.sliding(1);
     let renewalFailed = false;
+    let askedQuietly = false;
+    let quietRefusals = 0;
     let intakeFailureSince = null;
     let intakeVerifiedAt = null;
     let checkpoint = options.afterSeq ?? 0;
@@ -6073,7 +6132,7 @@ var consume = (mailbox, did, handler, options) => Effect32.scoped(
       yield* options.onRetry?.(error) ?? Effect32.void;
     });
     const recovered = (renewed) => Effect32.gen(function* recoverReader() {
-      const progress = !renewed || intakeFailureSince === null && intakeVerifiedAt !== null;
+      const progress = !renewed || intakeFailureSince === null && intakeVerifiedAt !== null && quietRefusals < QUIET_REFUSALS;
       if (!renewed) {
         intakeFailureSince = null;
         intakeVerifiedAt = yield* Clock6.currentTimeMillis;
@@ -6201,13 +6260,44 @@ var consume = (mailbox, did, handler, options) => Effect32.scoped(
         fence(),
         (error) => retrying(error, true),
         options.idlePollInterval,
-        Queue.take(rechecks).pipe(
-          Effect32.andThen(Random.nextBetween(0, RECHECK_SPREAD_MS)),
-          Effect32.flatMap(Effect32.sleep)
-        )
+        {
+          ask: Effect32.raceFirst(
+            Queue.take(rechecks).pipe(
+              Effect32.andThen(Random.nextBetween(0, RECHECK_SPREAD_MS)),
+              Effect32.flatMap(Effect32.sleep),
+              Effect32.as("renewal")
+            ),
+            Random.nextBetween(QUIET_CHECK_MS.min, QUIET_CHECK_MS.max).pipe(
+              Effect32.flatMap(Effect32.sleep),
+              Effect32.map(() => {
+                askedQuietly = true;
+                return "quiet";
+              })
+            )
+          ),
+          missed: (error) => Effect32.gen(function* missedCheck() {
+            askedQuietly = false;
+            quietRefusals += 1;
+            yield* Effect32.logWarning(
+              `quiet check failed name=${options.leaseName ?? did} error=${error.error ?? "unknown"}`
+            );
+            yield* options.onMissedCheck?.(error) ?? Effect32.void;
+            yield* unavailable(error) ? Effect32.void : Effect32.fail(error);
+          }),
+          unannounced: ({ asked, connectedMs, waitedMs }) => Effect32.logWarning(
+            `mail without notice name=${options.leaseName ?? did} waitedMs=${waitedMs} connectedMs=${connectedMs} asked=${asked}`
+          )
+        }
       )
     ).pipe(
-      Stream2.tap(() => recovered(false)),
+      Stream2.tap(
+        () => Effect32.suspend(() => {
+          const routine = askedQuietly && intakeFailureSince === null && quietRefusals < QUIET_REFUSALS;
+          askedQuietly = false;
+          quietRefusals = 0;
+          return routine ? Effect32.void : recovered(false);
+        })
+      ),
       Stream2.tapError((error) => retrying(error, true)),
       Stream2.retry(
         Schedule3.spaced("0 millis").pipe(
@@ -7244,11 +7334,11 @@ var prepare = Effect41.fn("Mailbox.prepare")(function* prepare2(options) {
     const decoded = yield* Schema64.decodeUnknownEffect(
       Schema64.toType(Input9)
     )(raw).pipe(Effect41.mapError(clientError), Effect41.result);
-    if (Result4.isFailure(decoded)) {
+    if (Result5.isFailure(decoded)) {
       return SendOutcomes.NotAttempted({ reason: decoded.failure.reason });
     }
     const result2 = yield* client.send(decoded.success).pipe(Effect41.mapError(clientError), Effect41.result);
-    if (Result4.isSuccess(result2)) {
+    if (Result5.isSuccess(result2)) {
       return SendOutcomes.Accepted({ receipt: result2.success.receipt });
     }
     const error = result2.failure;

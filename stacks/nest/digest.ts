@@ -50,7 +50,14 @@ export const composeDigest = (
     status = "warn";
   }
 
-  return { at, rat_king: health, reasons, status };
+  const backupRunOnly =
+    "backupRunOnly" in health &&
+    health.backupRunOnly &&
+    doctor?.status !== "fail";
+
+  const line = { at, rat_king: health, reasons, status };
+
+  return backupRunOnly ? { ...line, backupRunOnly: true } : line;
 };
 
 export const digest = Effect.fn("Nest.digest")(function* digest<E, R = never>(

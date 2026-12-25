@@ -221,6 +221,7 @@ export const successorMailbox = () => {
 
   return {
     attempts,
+    connected: () => sockets.length,
     events,
     expire: () => {
       until = 0;
@@ -228,6 +229,9 @@ export const successorMailbox = () => {
     },
     failRelease: () => {
       releaseFails = true;
+    },
+    forget: () => {
+      sockets.length = 0;
     },
     http,
     log,
@@ -260,6 +264,8 @@ export const startReader = (
       {
         ...facts,
         onState: (state) => {
+          facts.onState?.(state);
+
           if (ReaderState.$is("Live")(state)) {
             Deferred.doneUnsafe(live, Exit.succeed(true));
           }

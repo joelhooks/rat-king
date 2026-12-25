@@ -47,6 +47,7 @@ import type { RetryObserver } from "./retry-metrics.ts";
 import { randomTid } from "./tid.ts";
 import { transportLayer } from "./transport.ts";
 import { watch } from "./watch.ts";
+import type { Recheck } from "./watch.ts";
 
 export {
   Identity,
@@ -385,7 +386,7 @@ export class RatKingMailbox extends Context.Service<
       fence: LeaseFence,
       onRetry?: (error: MailboxClientError) => Effect.Effect<void>,
       idlePollInterval?: Duration.Input,
-      recheck?: Effect.Effect<void>
+      recheck?: Recheck
     ) => Stream.Stream<Batch, MailboxClientError>;
     readonly open: (
       envelope: Defs.EncryptedEnvelopeValue,

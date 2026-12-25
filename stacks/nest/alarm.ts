@@ -130,6 +130,7 @@ export interface AlarmPorts<R> {
 
 const summaries: Partial<Record<AlarmKeyValue, string>> = {
   "backup.restore-drill": "Mailbox restore drill needs attention",
+  "backup.run": "Mailbox backup failed",
   "backup.sessions-index": "Session index backup failed or is stale",
   "cache.rewrites": "Claude sessions are rebuilding their prompt cache",
   "celld.down": "Mailbox health is unavailable",
@@ -141,6 +142,7 @@ const summaries: Partial<Record<AlarmKeyValue, string>> = {
   "filer.slots": "Storage free slots are low",
   "instance.down": "Named celld instance health is unavailable",
   "issuer.broken": "Identity configuration is broken",
+  "readers.crowd": "Many readers are stuck at once",
   "readers.stuck": "Desk readers are stuck",
   "recall.flowing-canary": "Flowing recall canary failed",
   "relay.front-desk": "Front-desk relay passes are failing",

@@ -11,6 +11,11 @@ import {
 } from "../../packages/alchemy-nest/src/listeners.ts";
 import { AlarmSourcesOff } from "./alarm-config.ts";
 import { BACKUP_OWNER, backupCover } from "./alarm-maintenance.ts";
+import {
+  backupFailurePhase,
+  backupRunning,
+  backupRunReading,
+} from "./backup-run.ts";
 import { nodeService, storeService } from "./backup.ts";
 import { healthScript } from "./health-script.ts";
 import { mirrorHealth } from "./mirror-health.ts";
@@ -123,6 +128,7 @@ export const Facts = Schema.Struct({
     lastRun: Schema.NullOr(
       Schema.Struct({
         ...Run.fields,
+        failurePhase: Schema.optionalKey(Schema.String),
         memoryPeak: Schema.NullOr(Count),
         precopyCapacity: Schema.optionalKey(Schema.Boolean),
         publishPauses: Schema.optionalKey(Count),
@@ -208,6 +214,7 @@ export const Status = Schema.Literals(["ok", "warn", "fail"]);
 
 export const Digest = Schema.Struct({
   ...Facts.fields,
+  backupRunOnly: Schema.optionalKey(Schema.Boolean),
   reasons: Schema.Array(Schema.String),
   status: Status,
 });
@@ -557,7 +564,7 @@ const storageFindings = (
 const backupFindings = (facts: HealthFacts): Findings => {
   const failures: string[] = [];
   const warnings: string[] = [];
-  const { newest, lastRun } = facts.backup;
+  const { lastRun } = facts.backup;
   const maintenance: string[] = [];
 
   const mirror = backupStopping(facts, Duration.toMillis(Duration.minutes(5)))
@@ -573,20 +580,8 @@ const backupFindings = (facts: HealthFacts): Findings => {
     mirror.push(`cells mirror cursor ${facts.mirrorLagSeconds}s behind`);
   }
 
-  if (newest === null && !("backup.newest" in facts.unavailable)) {
-    failures.push("no complete backup");
-  }
-
-  if (newest !== null && newest.ageHours > freshBackupHours) {
-    failures.push(`newest backup ${newest.ageHours.toFixed(1)} h old`);
-  }
-
   if (lastRun === null) {
     return { failures, maintenance, warnings };
-  }
-
-  if (lastRun.result !== "success") {
-    warnings.push(`last backup run ${lastRun.result}`);
   }
 
   if (lastRun.precopyCapacity === true) {
@@ -685,7 +680,27 @@ export const assess = (
     warnings: findings.flatMap((entry) => entry.warnings),
   };
 
-  return {
+  const run = backupRunReading(facts);
+  const { newest } = facts.backup;
+  const stale = newest !== null && newest.ageHours > freshBackupHours;
+
+  const backupRunOnly =
+    total.failures.length === 0 &&
+    (run.status === "firing" || (stale && backupRunning(facts)));
+
+  if (run.status === "firing") {
+    total.failures.push(run.evidence);
+  }
+
+  if (newest === null && !("backup.newest" in facts.unavailable)) {
+    total.failures.push("no complete backup");
+  }
+
+  if (stale) {
+    total.failures.push(`newest backup ${newest.ageHours.toFixed(1)} h old`);
+  }
+
+  const assessment = {
     reasons: [
       ...total.failures,
       ...total.warnings,
@@ -693,6 +708,8 @@ export const assess = (
     ],
     status: statusOf(total),
   };
+
+  return backupRunOnly ? { ...assessment, backupRunOnly: true } : assessment;
 };
 
 export const digestFrom = (
@@ -1155,18 +1172,30 @@ export const collectHealth = Effect.fn("Nest.health")(function* collectHealth(
 
     const invocation = props.get("InvocationID") ?? "";
 
+    const times = run(props);
+
+    const journalRead = stdout([
+      "journalctl",
+      "--user",
+      `--unit=${backupService}`,
+      `_SYSTEMD_INVOCATION_ID=${invocation}`,
+      "--output=cat",
+      "--no-pager",
+    ]);
+
     const journal = /^[0-9a-f]{32}$/u.test(invocation)
-      ? yield* stdout([
-          "journalctl",
-          "--user",
-          `--unit=${backupService}`,
-          `_SYSTEMD_INVOCATION_ID=${invocation}`,
-          "--output=cat",
-          "--no-pager",
-        ])
+      ? yield* times.result === "success"
+          ? journalRead
+          : journalRead.pipe(
+              Effect.timeout("15 seconds"),
+              Effect.orElseSucceed(() => "")
+            )
       : "";
 
-    const times = run(props);
+    const observed =
+      times.result === "success"
+        ? times
+        : { ...times, failurePhase: backupFailurePhase(journal) };
 
     return {
       memory:
@@ -1177,7 +1206,7 @@ export const collectHealth = Effect.fn("Nest.health")(function* collectHealth(
               DateTime.toEpochMillis(times.startedAt)
             ),
       run: {
-        ...times,
+        ...observed,
         memoryPeak: count(props.get("MemoryPeak")),
         precopyCapacity: /\bBACKUP_PRECOPY_CAPACITY\b/u.test(journal),
         ...publishReceiptFrom(journal),

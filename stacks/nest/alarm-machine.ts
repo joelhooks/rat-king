@@ -85,7 +85,19 @@ export const advanceAlarm = (
     return { notice: "none" as const, state: prior };
   }
 
-  const snapshot = alarmMachine.resolveState(prior);
+  const attempt = reading.status === "firing" ? reading.attempt : undefined;
+
+  if (
+    attempt !== undefined &&
+    prior.value === "firing" &&
+    prior.attempt === attempt
+  ) {
+    return { notice: "none" as const, state: prior };
+  }
+
+  const snapshot = alarmMachine.resolveState(
+    attempt === undefined ? prior : emptyAlarm
+  );
 
   const [next] = transition(
     alarmMachine,
@@ -95,7 +107,10 @@ export const advanceAlarm = (
       : { now, renotifyMs, severity: reading.severity, type: "firing" }
   );
 
-  const state: AlarmStateValue = { context: next.context, value: next.value };
+  const nextState = { context: next.context, value: next.value };
+
+  const state: AlarmStateValue =
+    attempt === undefined ? nextState : { ...nextState, attempt };
 
   if (prior.value === "firing" && state.value === "recovered") {
     return { notice: "clear" as const, state };
@@ -104,7 +119,8 @@ export const advanceAlarm = (
   return {
     notice:
       state.value === "firing" &&
-      (prior.value !== "firing" ||
+      (attempt !== undefined ||
+        prior.value !== "firing" ||
         state.context.lastSent !== prior.context.lastSent ||
         (prior.context.severity === "warn" &&
           state.context.severity === "critical"))
