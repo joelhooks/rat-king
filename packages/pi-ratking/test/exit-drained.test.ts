@@ -11,6 +11,7 @@ import {
   FileSystem,
   Layer,
   Option,
+  Queue,
   Schema,
 } from "effect";
 import { constVoid } from "effect/Function";
@@ -22,6 +23,7 @@ import { drainSetting } from "../src/drained.ts";
 import { ratkingExtension } from "../src/extension.ts";
 import type { ExtensionOptions, PiHost } from "../src/extension.ts";
 import { heldReason } from "../src/name.ts";
+import { ackMailbox } from "./failed-ack-fixture.ts";
 import { fakeMailbox, quietSocket } from "./fake-mailbox.ts";
 import { harness } from "./harness.ts";
 import { startSession } from "./start-session.ts";
@@ -59,7 +61,7 @@ const desk = Effect.fn("Test.drainDesk")(function* launch(
     onSessionStart: vi.fn<PiHost["onSessionStart"]>(),
     registerMessageRenderer: constVoid,
     registerTool: constVoid,
-    sendMessage: constVoid,
+    sendMessage: vi.fn<PiHost["sendMessage"]>(),
   } satisfies PiHost;
 
   const install = ratkingExtension({
@@ -109,6 +111,7 @@ const desk = Effect.fn("Test.drainDesk")(function* launch(
     begin,
     clock,
     closed: Deferred.await(closed).pipe(Effect.timeout("2 seconds")),
+    displayed: () => pi.sendMessage.mock.calls.length,
     exiting: Deferred.isDone(closed),
     setIdle: (value: boolean) => {
       idle = value;
@@ -129,6 +132,12 @@ const desk = Effect.fn("Test.drainDesk")(function* launch(
     warnings,
   };
 });
+
+const until = (check: () => boolean) =>
+  Effect.sleep("2 millis").pipe(
+    Effect.repeat({ until: () => Effect.sync(check) }),
+    Effect.timeout("5 seconds")
+  );
 
 const enabled = { RATKING_EXIT_WHEN_DRAINED: "1" };
 
@@ -227,6 +236,60 @@ it.live.prop(
       expect(yield* session.closed).toBe("live");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 8 } }
+);
+
+it.live(
+  "a Pi set to exit when its inbox is empty stays while an acknowledgement is waiting to be tried again, and exits once the retry works",
+  () =>
+    Effect.gen(function* prove() {
+      const box = yield* ackMailbox();
+      box.fail(() => "busy");
+      const caughtUp = yield* Queue.unbounded<boolean>();
+
+      const layer = Layer.effect(
+        RatKing,
+        RatKing.use((king) =>
+          Effect.succeed(
+            RatKing.of({
+              ...king,
+              run: (facts, deliver, observe) =>
+                king.run(facts, deliver, (drained) => {
+                  observe?.(drained);
+                  Queue.offerUnsafe(caughtUp, drained);
+                }),
+            })
+          )
+        )
+      ).pipe(Layer.provideMerge(box.layer));
+
+      const session = yield* desk(layer, enabled);
+
+      const empty = Queue.take(caughtUp).pipe(
+        Effect.repeat({ until: (drained) => drained }),
+        Effect.timeout("5 seconds")
+      );
+
+      yield* empty;
+      const id = yield* box.add("peer");
+
+      yield* until(() => session.displayed() === 1);
+      session.shown(id);
+      yield* until(() => box.attempts.length > 1);
+      session.clock.increment(3 * WINDOW);
+      expect(yield* session.exiting).toBe(false);
+      expect(box.releases()).toBe(0);
+
+      yield* Queue.clear(caughtUp);
+      box.fail(() => "none");
+      yield* empty;
+      expect(box.acked).toEqual([id]);
+      session.clock.increment(WINDOW - 1);
+      expect(yield* session.exiting).toBe(false);
+      session.clock.increment(1);
+      expect(yield* session.closed).toBe("live");
+      expect(session.displayed()).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  20_000
 );
 
 it.live.prop(

@@ -1,6 +1,7 @@
 /* oxlint-disable eslint/max-classes-per-file, promise/prefer-await-to-callbacks -- Effect service and Schema contracts share their owning port; Effect error mapping is not a Promise callback. */
 import * as ListNames from "@rat-king/lexicon/identity.listNames";
 import * as Register from "@rat-king/lexicon/identity.register";
+import * as Peer from "@rat-king/lexicon/mailbox.getPeerDocument";
 import * as Runtime from "@rat-king/lexicon/runtime";
 import { Transport } from "@rat-king/lexicon/transport";
 import type { Request as XrpcRequest } from "@rat-king/lexicon/transport";
@@ -45,6 +46,10 @@ export class Issuer extends Context.Service<
       parent?: typeof ForkParent.Type
     ) => Effect.Effect<string, IssuerError>;
     readonly names: Effect.Effect<readonly Resolved[], IssuerError>;
+    readonly retiredAt: (
+      name: string,
+      did: string
+    ) => Effect.Effect<Option.Option<string>>;
     readonly directory: (
       params: ListNames.ParamsValue
     ) => Effect.Effect<ListNames.OutputValue, IssuerError>;
@@ -356,6 +361,33 @@ export const issuerLayer = Layer.effect(
             ? Effect.succeed([])
             : remoteNames(setting),
       }),
+      retiredAt: Effect.fn("Issuer.retiredAt")(
+        function* retiredAt(name, did) {
+          const setting = yield* configured;
+
+          if (Schema.is(CommandIssuer)(setting)) {
+            return Option.none<string>();
+          }
+
+          const { document, retired } = yield* call(setting, {
+            input: undefined,
+            method: "GET",
+            nsid: Peer.Method.nsid,
+            params: { did },
+          }).pipe(Effect.flatMap(Schema.decodeUnknownEffect(Peer.Output)));
+
+          return document.id === did &&
+            retired?.did === did &&
+            retired.name === name
+            ? Option.some<string>(retired.retiredAt)
+            : Option.none<string>();
+        },
+        (lookup) =>
+          lookup.pipe(
+            Deadline.timeout(3000),
+            Effect.orElseSucceed(() => Option.none<string>())
+          )
+      ),
     });
   })
 );

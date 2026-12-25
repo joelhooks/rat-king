@@ -240,7 +240,8 @@ export const successorMailbox = () => {
 
 export const startReader = (
   layer: ReturnType<typeof harness>,
-  facts: SessionFacts
+  facts: SessionFacts,
+  onInboxDrained?: (drained: boolean) => void
 ) =>
   Effect.gen(function* bootReader() {
     const scope = yield* Scope.make();
@@ -271,7 +272,8 @@ export const startReader = (
       (inbound, _settled, ack) =>
         Queue.offer(deliveries, { ack: ack ?? Effect.void, inbound }).pipe(
           Effect.asVoid
-        )
+        ),
+      onInboxDrained
     );
 
     yield* run.pipe(

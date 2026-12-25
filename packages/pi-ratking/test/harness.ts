@@ -42,6 +42,7 @@ const issuer = Layer.effect(
           Effect.mapError((error) => new IssuerError({ reason: error.reason }))
         ),
       names: Effect.succeed([]),
+      retiredAt: () => Effect.succeed(Option.none()),
     });
   })
 );

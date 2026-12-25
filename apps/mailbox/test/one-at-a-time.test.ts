@@ -1,5 +1,7 @@
 // @effect-diagnostics asyncFunction:off -- The simulated provider and its callers use the runtime's Promise interface.
 /* oxlint-disable typescript/promise-function-async -- Provider callbacks return the Promise they are given. */
+import { once } from "node:events";
+
 import { it } from "@effect/vitest";
 import { MailboxHandlers } from "@rat-king/lexicon/mailbox-handlers";
 import { Arbitrary, Effect, Layer, Result, Schema } from "effect";
@@ -115,7 +117,7 @@ it.effect.prop(
 );
 
 it.live.prop(
-  "a transaction the provider drops, or never ends, refuses everyone already in line and nobody after",
+  "a transaction the provider drops, or never ends, refuses everyone already in line, and everyone after only while it still runs",
   [
     Arbitrary.schema(
       Schema.Literals(["drops it running", "drops it finished", "never ends"])
@@ -128,6 +130,8 @@ it.live.prop(
     Effect.gen(function* lost() {
       const takeTurn = oneAtATime("20 millis");
       const started: number[] = [];
+      const stuck = new EventTarget();
+      const running = end === "drops it running";
 
       const send = (index: number) =>
         takeTurn(
@@ -151,8 +155,13 @@ it.live.prop(
 
           return await Promise.race<never>([]);
         },
-        async () =>
-          await (end === "drops it finished" ? 0 : Promise.race<never>([]))
+        async () => {
+          if (end !== "drops it finished") {
+            await once(stuck, "ends");
+          }
+
+          return 0;
+        }
       );
 
       const inLine = yield* Effect.promise(async () => {
@@ -174,9 +183,32 @@ it.live.prop(
       expect(started).toEqual([]);
       expect(
         yield* Effect.promise(
-          async () => await Promise.all([send(10), send(11)])
+          async () => await Promise.allSettled([send(10), send(11)])
         )
-      ).toEqual([10, 11]);
+      ).toEqual(
+        [10, 11].map((value) =>
+          running ? refusal : { status: "fulfilled", value }
+        )
+      );
+      expect(started).toEqual(running ? [] : [10, 11]);
+      expect(
+        yield* Effect.promise(() =>
+          oneAtATime("20 millis")(
+            (commit: (tx: null) => Promise<number>) => commit(null),
+            () => Promise.resolve(12)
+          )
+        )
+      ).toBe(12);
+
+      stuck.dispatchEvent(new Event("ends"));
+
+      expect(
+        yield* Effect.promise(async () => {
+          await ticks(5);
+
+          return await Promise.all([send(12), send(13)]);
+        })
+      ).toEqual([12, 13]);
     }),
   { arbitrary: { runs: 20 } }
 );

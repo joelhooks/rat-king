@@ -340,10 +340,8 @@ const resolveLocalIdentity = Effect.fn("RatKing.ensureIdentity")(
           );
         }
 
-        if (known) {
-          return yield* fail(
-            `Name ${name} already has an identity elsewhere; not minting`
-          );
+        if (boundDid !== undefined) {
+          return { boundDid };
         }
 
         const identity = yield* Schema.decodeEffect(Identity)({
@@ -358,6 +356,23 @@ const resolveLocalIdentity = Effect.fn("RatKing.ensureIdentity")(
         return { identity, secret };
       })
     ).pipe(
+      Effect.flatMap((result) => {
+        if (result.boundDid === undefined) {
+          return Effect.succeed(result);
+        }
+
+        return issuer
+          .retiredAt(name, result.boundDid)
+          .pipe(
+            Effect.flatMap((date) =>
+              fail(
+                Option.isSome(date)
+                  ? `The directory records ${name} as retired on ${date.value}; choose another name`
+                  : `Name ${name} already has an identity elsewhere; not minting`
+              )
+            )
+          );
+      }),
       Effect.mapError((error) =>
         Schema.is(IdentityError)(error) ? error : fail(reasonOf(error))
       )

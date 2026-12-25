@@ -4,6 +4,8 @@ Local proof only. No deployment authority, Cloudflare deployment or real recipie
 
 `src/worker.ts` projects generated `@rat-king/lexicon` routes. Application Effect services own admission, idempotency, sequenced events, snapshots and leases. The SQL adapter groups authoritative changes in DO SQLite transactions. The XState v6 delivery machine keeps wake results out of delivery state.
 
+The mailbox runs its write transactions one at a time. celld resets a mailbox when a transaction runs past 30 seconds. Everyone waiting on that transaction gets a `503`, and so does any older request that reaches the abandoned object while the transaction still runs. Sending the same message again is safe: it ends as one message. A read that starts while another request's transaction is open also gets a `503` at once, because celld refuses a transaction inside a transaction.
+
 One Mailbox DO is named by recipient DID. A separate AuthTokens DO owns service-wide JWT replay rejection across all mailboxes and methods. DID documents in Worker configuration contain only public P-256 JWKs and explicit authentication/keyAgreement membership. The pilot admits configured or operator-registered did:web accounts. Static documents win over registration. Unknown-DID lookups touch the Mailbox DO for that name; that is acceptable for the pilot. Network resolution and key-history verification remain later adapters.
 
 Bindings and build metadata live in `src/bindings.ts`. Bundles require build-supplied version and commit; `/.well-known/rat-king/version` reports those literals. No runtime Git access. No tracked Wrangler configuration.

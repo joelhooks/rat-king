@@ -248,7 +248,9 @@ const flushTraffic = Effect.fn("Traffic.flush")(function* flush(
   });
 });
 
-const transactionLimit = "35 seconds";
+const celldBlockLimit = Duration.seconds(30);
+
+const transactionLimit = Duration.sum(celldBlockLimit, Duration.seconds(5));
 
 export class Mailbox extends DurableObject<Bindings> {
   protected readonly store;

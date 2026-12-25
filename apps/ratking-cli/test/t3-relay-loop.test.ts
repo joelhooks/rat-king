@@ -263,6 +263,7 @@ interface State {
   check?: ReturnType<typeof t3>["check"];
   send?: ReturnType<typeof t3>["send"];
   failAck: boolean;
+  failAckOnce?: Set<number>;
   gone: boolean;
   quietSince: number;
   allowlist?: readonly string[];
@@ -376,7 +377,7 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
 
           expect(disposition).not.toBeNull();
 
-          if (state.failAck) {
+          if (state.failAck || state.failAckOnce?.delete(id) === true) {
             return yield* new NotDelivered({
               code: "NotAttempted",
               reason: "model crash",
@@ -6017,6 +6018,46 @@ it.effect(
       expect(savedIds(rig)).toEqual([]);
       expect(rig.actual.acked).toEqual([1]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.prop(
+  "one failed acknowledgement is sent again on the next pass, even while the turn it started is running: nothing is shown twice, and later mail goes out no later than without the failure",
+  {
+    failing: Schema.Int.check(Schema.isBetween({ maximum: 3, minimum: 0 })),
+    running: Schema.Boolean,
+  },
+  ({ failing, running }) =>
+    Effect.gen(function* oneFailedAck() {
+      const rig = yield* busyRig();
+      rig.state.saves = false;
+      rig.state.failAckOnce = new Set([failing]);
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* rig.add(1, "vip");
+      yield* rig.add(2, "vip");
+      yield* rig.add(3, "vip");
+      yield* TestClock.adjust("1 second");
+      expect(rig.actual.sent).toEqual([[1, 2, 3]]);
+      expect(rig.actual.acked).toHaveLength(failing === 0 ? 3 : failing - 1);
+
+      if (running) {
+        rig.joelSpeaks();
+      }
+
+      yield* tick;
+      expect(rig.actual.sent).toEqual([[1, 2, 3]]);
+      expect(rig.actual.acked).toEqual([1, 2, 3]);
+      expect(yield* rig.receipts.cursor(record.name)).toBe(3);
+
+      yield* rig.turnEnds;
+      yield* rig.add(4, "vip");
+      yield* TestClock.adjust("90 seconds");
+      expect(rig.actual.sent).toEqual([[1, 2, 3], [4]]);
+      expect(rig.sentAt).toEqual([15_000, 76_000]);
+      expect(rig.actual.acked).toEqual([1, 2, 3, 4]);
+      expect(rig.actual.notices).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 8 }, timeout: 30_000 }
 );
 
 it.effect(

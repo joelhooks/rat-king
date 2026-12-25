@@ -13,6 +13,7 @@ interface Turn {
 
 export const oneAtATime = (limit: Duration.Input) => {
   let current: Turn | undefined;
+  let abandoned = false;
 
   return async <Tx, A>(
     transact: (operation: (tx: Tx) => Promise<A>) => Promise<A>,
@@ -51,18 +52,36 @@ export const oneAtATime = (limit: Duration.Input) => {
       }
     }
 
+    if (abandoned) {
+      throw failure("MailboxUnavailable", 503);
+    }
+
     let unanswered = false;
+    let running = false;
 
-    const done = transact(async (tx) => {
-      unanswered = true;
-
+    const attempt = async () => {
       try {
-        return await operation(tx);
+        return await transact(async (tx) => {
+          unanswered = true;
+          running = true;
+
+          try {
+            return await operation(tx);
+          } catch (error) {
+            unanswered = false;
+            throw error;
+          } finally {
+            running = false;
+            abandoned = false;
+          }
+        });
       } catch (error) {
-        unanswered = false;
+        abandoned = running;
         throw error;
       }
-    });
+    };
+
+    const done = attempt();
 
     current = { done, unanswered: () => unanswered };
 

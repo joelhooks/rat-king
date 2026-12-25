@@ -1,0 +1,214 @@
+import * as Defs from "@rat-king/lexicon/defs";
+import * as Renew from "@rat-king/lexicon/runtime.renewLease";
+import { ownIdentity, prepare } from "@rat-king/mailbox-client";
+import { Directory } from "@rat-king/ratking-client/directory";
+import { secretName } from "@rat-king/ratking-client/name";
+import { PayloadJson } from "@rat-king/ratking-client/payload";
+import type { PayloadValue } from "@rat-king/ratking-client/payload";
+import {
+  Clock,
+  DateTime,
+  Effect,
+  FileSystem,
+  Layer,
+  Predicate,
+  Schema,
+} from "effect";
+import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
+
+import { document, identity } from "../../mailbox-client/test/identity.ts";
+import { harness } from "./harness.ts";
+import { successorMailbox } from "./successor-fixture.ts";
+
+const Settled = Schema.fromJsonString(
+  Schema.Struct({ message: Defs.MessageRef })
+);
+
+type AckFault = "busy" | "drop" | "hang" | "limit" | "none" | "refuse";
+
+const refusals = {
+  busy: ["MailboxUnavailable", 503],
+  limit: ["RateLimited", 429],
+  refuse: ["Forbidden", 403],
+} as const;
+
+const noFault = (_id: string): AckFault => "none";
+
+export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox() {
+  const fs = yield* FileSystem.FileSystem;
+  const state = yield* fs.makeTempDirectoryScoped();
+  const own = yield* identity("did:web:tester.agents.example.invalid");
+  const ownDocument = yield* document(own);
+
+  const people = {
+    other: yield* identity("did:web:other.agents.example.invalid"),
+    peer: yield* identity("did:web:peer.agents.example.invalid"),
+  };
+
+  const documents = {
+    other: yield* document(people.other),
+    peer: yield* document(people.peer),
+    tester: ownDocument,
+  };
+
+  const server = successorMailbox();
+  const attempts: { readonly at: number; readonly id: string }[] = [];
+  const acked: string[] = [];
+  const sealed = new Map<string, Defs.EncryptedEnvelopeValue>();
+  let fault = noFault;
+  let releases = 0;
+
+  const http = HttpClient.make((request) =>
+    Effect.gen(function* serve() {
+      const nsid = new URL(request.url).pathname;
+      const now = yield* Clock.currentTimeMillis;
+
+      const body = Predicate.isTagged(request.body, "Uint8Array")
+        ? new TextDecoder().decode(request.body.body)
+        : "{}";
+
+      if (nsid.endsWith(".renewLease")) {
+        const input = yield* Schema.decodeUnknownEffect(
+          Schema.fromJsonString(Renew.Input)
+        )(body);
+
+        return HttpClientResponse.fromWeb(
+          request,
+          Response.json({
+            lease: {
+              ...server.attempts.at(-1),
+              ...input,
+              expiresAt: DateTime.formatIso(DateTime.makeUnsafe(now + 300_000)),
+            },
+          })
+        );
+      }
+
+      if (nsid.endsWith(".releaseLease")) {
+        releases += 1;
+      }
+
+      if (nsid.endsWith(".ack")) {
+        const { message } = yield* Schema.decodeUnknownEffect(Settled)(body);
+        attempts.push({ at: now, id: message.messageId });
+        const failing = fault(message.messageId);
+
+        if (failing === "hang") {
+          return yield* Effect.never;
+        }
+
+        if (failing === "drop") {
+          return yield* new HttpClientError.HttpClientError({
+            reason: new HttpClientError.TransportError({ request }),
+          });
+        }
+
+        if (failing !== "none") {
+          const [error, status] = refusals[failing];
+
+          return HttpClientResponse.fromWeb(
+            request,
+            Response.json({ error }, { status })
+          );
+        }
+
+        acked.push(message.messageId);
+      }
+
+      return yield* server.http.execute(request);
+    }).pipe(
+      Effect.catchIf(
+        (error) => !HttpClientError.isHttpClientError(error),
+        Effect.die
+      )
+    )
+  );
+
+  const layer = Layer.effectDiscard(
+    Directory.use((directory) =>
+      Effect.forEach(Object.entries(documents), ([name, value]) =>
+        directory.record(name, value)
+      )
+    ).pipe(Effect.orDie)
+  ).pipe(
+    Layer.provideMerge(
+      harness(state, http, [], {
+        secrets: new Map([[secretName("tester"), JSON.stringify(own)]]),
+      })
+    ),
+    Layer.provideMerge(server.socket)
+  );
+
+  const post = Effect.fn("Test.postAckMail")(function* post(
+    envelope: Defs.EncryptedEnvelopeValue,
+    phase: "accepted" | "delivered"
+  ) {
+    const seq = server.events.length + 1;
+
+    server.events.push(
+      yield* Schema.decodeUnknownEffect(Schema.toType(Defs.MessageEvent))({
+        $type: "sh.mschf.ratking.defs#messageEvent",
+        envelope,
+        receipt: {
+          message: {
+            messageId: envelope.aad.messageId,
+            senderDid: envelope.aad.senderDid,
+          },
+          recipientDid: own.did,
+          seq,
+          state: phase,
+        },
+        seq,
+      })
+    );
+    server.notify();
+  });
+
+  const add = Effect.fn("Test.addAckMail")(function* add(
+    from: keyof typeof people,
+    extra: Partial<PayloadValue> = {}
+  ) {
+    const sender = yield* prepare({
+      endpoint: "https://mailbox.example.invalid",
+      own: yield* ownIdentity(people[from]),
+      peers: [ownDocument],
+      serviceDid: "did:web:mailbox.example.invalid",
+    }).pipe(Effect.provideService(HttpClient.HttpClient, http));
+
+    const envelope = yield* sender.seal(
+      own.did,
+      (id) =>
+        Schema.encodeSync(PayloadJson)({
+          body: "mail",
+          from,
+          thread: id,
+          to: "tester",
+          ...extra,
+        }),
+      { encrypt: false }
+    );
+
+    sealed.set(envelope.aad.messageId, envelope);
+    yield* post(envelope, "accepted");
+
+    return envelope.aad.messageId;
+  });
+
+  return {
+    acked,
+    add,
+    attempts,
+    fail: (next: (id: string) => AckFault) => {
+      fault = next;
+    },
+    layer,
+    redeliver: Effect.suspend(() =>
+      Effect.forEach(
+        [...sealed].filter(([id]) => !acked.includes(id)),
+        ([, envelope]) => post(envelope, "delivered"),
+        { discard: true }
+      )
+    ),
+    releases: () => releases,
+  };
+});

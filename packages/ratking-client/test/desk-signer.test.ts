@@ -305,6 +305,7 @@ it.effect(
           directory: unset,
           ensure: unset,
           names: unset(),
+          retiredAt: unset,
         }),
         Effect.provide(
           Layer.merge(

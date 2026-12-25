@@ -57,6 +57,7 @@ import type { Scope } from "effect";
 import { HttpClient, HttpClientError } from "effect/http";
 
 import type { RetryEvent } from "../../mailbox-client/src/retry-metrics.ts";
+import { ackRetry } from "./ack-retry.ts";
 import { answerPolicy, replyAttempt } from "./ask-resolutions.ts";
 import type { AnswerPolicy } from "./ask-resolutions.ts";
 import { AskJournal, askAge, openAsks } from "./asks.ts";
@@ -1152,6 +1153,11 @@ const threadIdentity = (
     Effect.map((minted) => minted.identity)
   );
 
+const passing = (failure: MailboxClientError) =>
+  failure.status === undefined ||
+  failure.status >= 500 ||
+  failure.status === 429;
+
 const notRegistered = (failure: MailboxClientError) =>
   failure.status === 404 && failure.error === "NotRegistered";
 
@@ -1368,6 +1374,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
   const front = yield* Ref.make(Option.none<FrontLoops>());
   const seen = recentMap<string, true>(4096);
   const acknowledgments = new Map<string, MessageMeta["ackOutcome"]>();
+  const ackRetries = ackRetry(lifetime);
   let observeDrain: ((drained: boolean) => void) | undefined;
   let caughtUp = false;
 
@@ -1467,20 +1474,51 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     onOutcome?: (
       outcome: NonNullable<ReceivedMail["ackOutcome"]>
     ) => Effect.Effect<void>
-  ) =>
-    acknowledgments.get(id)?.pipe(
+  ): Effect.Effect<void> | undefined => {
+    const ack = acknowledgments.get(id);
+
+    if (ack === undefined) {
+      return undefined;
+    }
+
+    const forget = Effect.sync(() => {
+      if (acknowledgments.get(id) === ack) {
+        acknowledgments.delete(id);
+        reportDrain();
+      }
+    });
+
+    const leave = Effect.logWarning(
+      "Rat King acknowledgment left to the next lease"
+    ).pipe(Effect.andThen(forget));
+
+    const attempt = ack.pipe(
       Effect.tap((outcome) => onOutcome?.(outcome) ?? Effect.void),
-      Effect.asVoid,
-      Effect.tap(() =>
-        Effect.sync(() => {
-          acknowledgments.delete(id);
-          reportDrain();
-        })
-      ),
+      Effect.andThen(forget)
+    );
+
+    const again = attempt.pipe(
+      Effect.as(true),
       Effect.catchTag("MailboxClientError", (failure) =>
-        Effect.logWarning("Rat King display acknowledgment failed", failure)
+        passing(failure) ? Effect.succeed(false) : leave.pipe(Effect.as(true))
       )
     );
+
+    return attempt.pipe(
+      Effect.catchTag("MailboxClientError", (failure) =>
+        Effect.gen(function* keepTrying() {
+          yield* Effect.logWarning(
+            "Rat King display acknowledgment failed",
+            failure
+          );
+
+          if (!passing(failure) || !(yield* ackRetries.add(id, again))) {
+            yield* leave;
+          }
+        })
+      )
+    );
+  };
 
   const acknowledgeShown = (
     name: string,
@@ -1894,6 +1932,48 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       return { inbound, payload };
     });
 
+  const answeredAsk = Effect.fn("RatKing.answeredAsk")(function* answeredAsk(
+    inbound: Inbound
+  ) {
+    if (
+      inbound.cc ||
+      inbound.copy === true ||
+      inbound.kind === "ask" ||
+      inbound.kind === "data"
+    ) {
+      return Option.none<PendingAskValue>();
+    }
+
+    const journal = yield* Deferred.await(asks);
+
+    return yield* journal.match(inbound).pipe(
+      Effect.catchTag("NotDelivered", () =>
+        Effect.gen(function* cachedAsk() {
+          yield* Effect.logWarning(
+            "Rat King could not reconcile the ask journal; showing mail using cached asks."
+          );
+          const pending = yield* journal.pending;
+
+          return Option.fromNullishOr(
+            pending.find(
+              (ask) =>
+                ask.did === inbound.did &&
+                Option.contains(inbound.replyTo, ask.id)
+            )
+          );
+        })
+      )
+    );
+  });
+
+  const closeAsk = (id: string) =>
+    Deferred.await(asks).pipe(
+      Effect.flatMap((journal) => journal.ack(id)),
+      Effect.catchTag("NotDelivered", (failure) =>
+        Effect.logWarning("Rat King ask acknowledgment not saved", failure)
+      )
+    );
+
   const intake =
     (own: Self, route: RelayRoute) =>
     (message: OpenedMessage, meta: MessageMeta) =>
@@ -1917,9 +1997,15 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           const { inbound, payload } = yield* inboundOf(own, message);
           const displayKey = JSON.stringify([message.senderDid, message.tid]);
 
-          const turn = (yield* decodeRecord(message.body)).pipe(
-            Option.flatMap((record) =>
-              signedTurn(record, inbound.from, inbound.verified, {
+          const decoded = yield* decodeRecord(message.body);
+
+          const record = Option.isNone(payload)
+            ? decoded
+            : Option.none<LexiconRecordValue>();
+
+          const turn = decoded.pipe(
+            Option.flatMap((value) =>
+              signedTurn(value, inbound.from, inbound.verified, {
                 alarmDid: settings.alarmCrashDid,
                 senderDid: inbound.did,
               })
@@ -1947,16 +2033,21 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
           if (displayed.skips(displayKey, turn)) {
             yield* meta.ackOutcome;
+
+            if (Option.isNone(record)) {
+              const original = yield* answeredAsk(inbound);
+
+              if (Option.isSome(original)) {
+                yield* closeAsk(original.value.id);
+              }
+            }
+
             yield* writeCursor(own.name, meta.seq);
             yield* Deferred.succeed(checkpoint, true);
             acknowledgments.delete(message.tid);
 
             return;
           }
-
-          const record = Option.isNone(payload)
-            ? yield* decodeRecord(message.body)
-            : Option.none<LexiconRecordValue>();
 
           if (Option.isSome(record)) {
             yield* threads.remember(inbound);
@@ -1983,34 +2074,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
             yield* route.record(direct);
           } else {
-            const journal = yield* Deferred.await(asks);
-
-            const candidate =
-              !inbound.cc &&
-              inbound.copy !== true &&
-              inbound.kind !== "ask" &&
-              inbound.kind !== "data";
-
-            const original = candidate
-              ? yield* journal.match(inbound).pipe(
-                  Effect.catchTag("NotDelivered", () =>
-                    Effect.gen(function* cachedAsk() {
-                      yield* Effect.logWarning(
-                        "Rat King could not reconcile the ask journal; showing mail using cached asks."
-                      );
-                      const pending = yield* journal.pending;
-
-                      return Option.fromNullishOr(
-                        pending.find(
-                          (ask) =>
-                            ask.did === inbound.did &&
-                            Option.contains(inbound.replyTo, ask.id)
-                        )
-                      );
-                    })
-                  )
-                )
-              : Option.none<PendingAskValue>();
+            const original = yield* answeredAsk(inbound);
 
             if (Option.isSome(original)) {
               if (original.value.state !== "answered") {
@@ -2027,18 +2091,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
                 acknowledgments.set(
                   inbound.id,
                   acknowledgment.pipe(
-                    Effect.tap(() =>
-                      journal
-                        .ack(original.value.id)
-                        .pipe(
-                          Effect.catchTag("NotDelivered", (failure) =>
-                            Effect.logWarning(
-                              "Rat King ask acknowledgment not saved",
-                              failure
-                            )
-                          )
-                        )
-                    )
+                    Effect.tap(() => closeAsk(original.value.id))
                   )
                 );
               }
@@ -2338,6 +2391,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
                 Effect.ignore
               )
             );
+            yield* Effect.addFinalizer(() => ackRetries.lastTry);
             freshStartReason = Option.none();
           }).pipe(
             Effect.tapError((failure) =>
@@ -2365,6 +2419,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
                 ) {
                   seen.clear();
                   acknowledgments.clear();
+                  ackRetries.clear();
                   relayed.clear();
                 }
               })

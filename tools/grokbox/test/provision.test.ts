@@ -62,6 +62,7 @@ it.live.prop(
               return document.id;
             }),
           names: Effect.succeed([]),
+          retiredAt: () => Effect.succeed(Option.none()),
         }),
         directoryLayer.pipe(Layer.provide(settings)),
         settings

@@ -4,8 +4,10 @@ import * as ListNames from "@rat-king/lexicon/identity.listNames";
 import { Identity } from "@rat-king/mailbox-client";
 import {
   ConfigProvider,
+  Deferred,
   Effect,
   Fiber,
+  FileSystem,
   Layer,
   Logger,
   Option,
@@ -24,7 +26,10 @@ import { expect } from "vitest";
 import { document, identity } from "../../mailbox-client/test/identity.ts";
 import { Settings } from "../src/config.ts";
 import { Directory } from "../src/directory.ts";
+import { attachIdentity, ensureIdentity } from "../src/identity.ts";
 import { Issuer, issuerLayer } from "../src/issuer.ts";
+import { withLock } from "../src/lock.ts";
+import { secretName } from "../src/name.ts";
 import { runCommand } from "../src/process.ts";
 import {
   locateIdentitySecret,
@@ -500,6 +505,159 @@ const issuerWith = (respond: (url: URL) => Response) =>
       )
     );
   });
+
+it.effect.prop(
+  "a bound name with no local key reports only its own directory retirement record and never mints",
+  [
+    Schema.Literals([
+      "retired",
+      "active",
+      "offline",
+      "other-name",
+      "other-did",
+    ]),
+  ],
+  ([status]) =>
+    Effect.gen(function* missingLocalKey() {
+      const fs = yield* FileSystem.FileSystem;
+      const state = yield* fs.makeTempDirectoryScoped();
+      const directory = `${state}/directory.json`;
+      const name = "fixture/worker";
+      const did = "did:web:fixture.worker.fixture.invalid";
+      const peer = yield* document(yield* identity(did));
+      const retiredAt = "2026-10-26T02:01:39.334Z";
+
+      yield* fs.writeFileString(
+        directory,
+        JSON.stringify({ [name]: { did, document: peer } })
+      );
+
+      const layers = yield* issuerWith((url) => {
+        expect(url.pathname).toBe(
+          "/xrpc/sh.mschf.ratking.mailbox.getPeerDocument"
+        );
+        expect(url.searchParams.get("did")).toBe(did);
+
+        if (status === "offline") {
+          return Response.json(
+            { error: "MailboxUnavailable" },
+            { status: 503 }
+          );
+        }
+
+        return Response.json({
+          document: peer,
+          retired:
+            status === "active"
+              ? undefined
+              : {
+                  by: did,
+                  did: status === "other-did" ? "did:web:other.invalid" : did,
+                  name: status === "other-name" ? "fixture/other" : name,
+                  retiredAt,
+                },
+        });
+      });
+
+      const refusal = yield* ensureIdentity(name).pipe(
+        Effect.provide(layers),
+        Effect.provideService(Settings, {
+          ...settings,
+          directory,
+          issuer: Option.some(service),
+          state,
+        }),
+        Effect.provide(
+          Layer.mock(SecretStore, { exists: () => Effect.succeed(false) })
+        ),
+        Effect.flip
+      );
+
+      expect(refusal.reason).toBe(
+        status === "retired"
+          ? `The directory records ${name} as retired on ${retiredAt}; choose another name`
+          : `Name ${name} already has an identity elsewhere; not minting`
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.prop(
+  "a stalled retirement lookup frees the provision lock and ends in three seconds; successor and attach never look",
+  [Schema.Literals(["provision", "successor", "attach"])],
+  ([mode]) =>
+    Effect.gen(function* stalledLookup() {
+      const fs = yield* FileSystem.FileSystem;
+      const state = yield* fs.makeTempDirectoryScoped();
+      const directory = `${state}/directory.json`;
+      const name = "fixture/worker";
+      const did = "did:web:fixture.worker.fixture.invalid";
+      const peer = yield* document(yield* identity(did));
+      const host = yield* identity("did:web:issuer.fixture.invalid");
+      const encoded = yield* Schema.encodeEffect(Identity)(host);
+      const asked = yield* Deferred.make<string>();
+
+      yield* fs.writeFileString(
+        directory,
+        JSON.stringify({ [name]: { did, document: peer } })
+      );
+
+      const context = Layer.mergeAll(
+        NodeServices.layer,
+        Layer.mock(Directory, {}),
+        Layer.mock(SecretStore, {
+          exists: () => Effect.succeed(false),
+          lease: (secret) =>
+            Effect.sync(() => {
+              expect(secret).toBe(service.host);
+
+              return Redacted.make(JSON.stringify(encoded));
+            }),
+        }),
+        Layer.succeed(
+          HttpClient.HttpClient,
+          HttpClient.make((request) =>
+            Deferred.succeed(asked, request.url).pipe(
+              Effect.andThen(Effect.never)
+            )
+          )
+        ),
+        Layer.succeed(
+          Settings,
+          Settings.of({
+            ...settings,
+            directory,
+            issuer: Option.some(service),
+            state,
+          })
+        )
+      );
+
+      const refusal = yield* (
+        mode === "attach"
+          ? Effect.asVoid(attachIdentity(name))
+          : Effect.asVoid(ensureIdentity(name, undefined, mode === "successor"))
+      ).pipe(
+        Effect.flip,
+        Effect.provide(issuerLayer.pipe(Layer.provideMerge(context))),
+        Effect.forkChild
+      );
+
+      if (mode === "provision") {
+        yield* Deferred.await(asked);
+        yield* withLock(`${state}/locks`, "provision", Effect.void);
+        yield* TestClock.adjust(3000);
+      }
+
+      expect((yield* Fiber.join(refusal)).reason).toBe(
+        {
+          attach: `This machine holds no key for ${name} (secret ${secretName(name)})`,
+          provision: `Name ${name} already has an identity elsewhere; not minting`,
+          successor: "Successor identity is unavailable; no key was minted",
+        }[mode]
+      );
+      expect(yield* Deferred.isDone(asked)).toBe(mode === "provision");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
 
 it.effect.prop(
   "issuer resumes directory pagination with the opaque cursor and stops when it disappears",
