@@ -78,7 +78,9 @@ export type PeerDocument = typeof Document.Type;
 export type SendOutcome =
   | { readonly _tag: "NotAttempted"; readonly reason: string }
   | { readonly _tag: "Rejected"; readonly error: MailboxClientError }
-  | { readonly _tag: "Accepted"; readonly receipt: Send.OutputValue["receipt"] }
+  | (Pick<Send.OutputValue, "lastAckAt" | "quietWaiting" | "receipt"> & {
+      readonly _tag: "Accepted";
+    })
   | { readonly _tag: "Uncertain"; readonly error: MailboxClientError };
 
 export const SendOutcomes = Data.taggedEnum<SendOutcome>();
@@ -364,7 +366,7 @@ export const prepare = Effect.fn("Mailbox.prepare")(function* prepare(
       .pipe(Effect.mapError(clientError), Effect.result);
 
     if (Result.isSuccess(result)) {
-      return SendOutcomes.Accepted({ receipt: result.success.receipt });
+      return SendOutcomes.Accepted(result.success);
     }
 
     const error = result.failure;

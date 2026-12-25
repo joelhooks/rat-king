@@ -1,9 +1,11 @@
+import type * as Send from "@rat-king/lexicon/mailbox.send";
 import type { KindValue } from "@rat-king/mailbox-client/payload";
 import { Match, Option, Schema } from "effect";
 
 import { decodeAgentGraphBody } from "./agentgraph.ts";
 import { attend, Reasons } from "./attend.ts";
 import type { Arrival, Reason } from "./attend.ts";
+import { age } from "./presence.ts";
 
 export interface AttentionTarget {
   readonly body?: string;
@@ -23,6 +25,7 @@ export type WakeLevelValue = typeof WakeLevel.Type;
 export const RecipientLevel = Schema.Struct({
   level: WakeLevel,
   name: Schema.String,
+  unread: Schema.optionalKey(Schema.String),
 });
 
 export type RecipientLevelValue = typeof RecipientLevel.Type;
@@ -99,5 +102,29 @@ const levelText = (recipient: RecipientLevelValue, index: number) => {
 
 export const recipientLines = (recipients: readonly RecipientLevelValue[]) =>
   recipients.map(
-    (recipient, index) => `${recipient.name}: ${levelText(recipient, index)}.`
+    (recipient, index) =>
+      `${recipient.name}: ${levelText(recipient, index)}.${recipient.unread === undefined ? "" : ` ${recipient.unread}`}`
   );
+
+export const unreadLine = (
+  {
+    lastAckAt,
+    quietWaiting,
+  }: Pick<Send.OutputValue, "lastAckAt" | "quietWaiting">,
+  now: number
+) => {
+  if (lastAckAt === undefined || quietWaiting === undefined) {
+    return Option.none<string>();
+  }
+
+  const count = quietWaiting >= 1000 ? "1000 or more" : `${quietWaiting}`;
+
+  const waiting =
+    quietWaiting === 1
+      ? "1 quiet message has arrived since"
+      : `${count} quiet messages have arrived since`;
+
+  return Option.some(
+    `This name last read mail ${age(now - Date.parse(lastAckAt))} ago; ${waiting}. If it must act today, wake it: send with to: and without quiet.`
+  );
+};

@@ -21,6 +21,7 @@ const worker :Workerd.Worker = (
     (name = "ISSUER", durableObjectNamespace = (className = "Issuer")),
     (name = "MAILBOX", durableObjectNamespace = (className = "Mailbox")),
     (name = "DID_DOCUMENTS", text = "[]"),
+    (name = "ISSUER_DID_TEMPLATE", text = "did:web:{agent}.example.invalid"),
     (name = "SERVICE_DID", text = "did:web:mail.example.invalid"),
   ],
   durableObjectNamespaces = [
@@ -70,7 +71,7 @@ const fixture = (entry: string) => {
 };
 
 it.effect(
-  "authenticated HTTP preserves opaque admission across send, deliver, ack and resend without a second hosted wake",
+  "authenticated HTTP preserves opaque admission across send, deliver, ack and resend without a second hosted wake, and tells only our own names how far behind a reader is",
   fixture("admission-read-worker")
 );
 

@@ -79,7 +79,7 @@ import {
 } from "./cc-lint.ts";
 import { CommandIssuer, ServiceIssuer, Settings } from "./config.ts";
 import type { ThreadRoutingValue } from "./config.ts";
-import { injects, recipientLevels } from "./delivery.ts";
+import { injects, recipientLevels, unreadLine } from "./delivery.ts";
 import type { RecipientLevelValue } from "./delivery.ts";
 import { digestFor } from "./digest.ts";
 import { projectLocalNames } from "./directory-list.ts";
@@ -603,6 +603,7 @@ interface Admitted {
   readonly to: string;
   readonly did: string;
   readonly resolvedTo?: string;
+  readonly unread?: string;
 }
 
 type Target = Omit<Resolved, "document"> & {
@@ -4184,9 +4185,15 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         const outcome = admitted.value;
 
         const delivered = yield* SendOutcomes.$match(outcome, {
-          Accepted: ({ receipt }) =>
-            Effect.succeed(
-              admissionOf(target, envelope.aad.messageId, receipt)
+          Accepted: (answer) =>
+            Clock.currentTimeMillis.pipe(
+              Effect.map((now) => ({
+                ...admissionOf(target, envelope.aad.messageId, answer.receipt),
+                ...Option.match(unreadLine(answer, now), {
+                  onNone: () => null,
+                  onSome: (unread) => ({ unread }),
+                }),
+              }))
             ),
           NotAttempted: ({ reason }) =>
             Effect.fail(refused("NotAttempted")(reason)),
@@ -4247,7 +4254,13 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         accepted.slice(1).map((target) => target.to),
         options.kind ?? "message",
         quiet
-      );
+      ).map((recipient) => {
+        const unread = accepted.find(
+          (admission) => admission.to === recipient.name
+        )?.unread;
+
+        return unread === undefined ? recipient : { ...recipient, unread };
+      });
 
       const warnings = warningsOf();
 

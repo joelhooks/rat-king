@@ -803,12 +803,16 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     }
   });
 
+  let unreadIds: ReadonlySet<string> = new Set();
+
   const checkpoint = Effect.gen(function* checkpoint() {
     if (drained) {
       let through = highSeq;
 
-      for (const { mail } of held.values()) {
-        through = Math.min(through, (mail.seq ?? 1) - 1);
+      for (const [id, { mail }] of held) {
+        if (!unreadIds.has(id)) {
+          through = Math.min(through, (mail.seq ?? 1) - 1);
+        }
       }
 
       yield* receipts.checkpoint(name, through);
@@ -825,7 +829,9 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
   const leftOut = new Set<string>();
 
-  let unreadQuiet: ReadonlySet<string> = new Set();
+  let quietUnread = false;
+
+  const isHeld = (id: string) => held.has(id) && !unreadIds.has(id);
 
   const unanswered = Effect.fn("T3Relay.unanswered")(function* unanswered(
     plan: ReturnType<typeof wakePlan<HeldMail>>,
@@ -1009,6 +1015,15 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       }
     );
 
+    if (receipt.delivery === "stored") {
+      unreadIds = new Set([
+        ...unreadIds,
+        ...batch.map(({ mail }) => mail.received.id),
+      ]);
+
+      return;
+    }
+
     for (const entry of batch) {
       yield* ackEntry(entry.mail.received.id, entry);
     }
@@ -1071,8 +1086,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     plan: ReturnType<typeof wakePlan<HeldMail>>,
     prioritySent: boolean,
     version: number,
-    personSenders: readonly string[],
-    quietUnread: boolean
+    personSenders: readonly string[]
   ) {
     const marker = yield* newMarker;
 
@@ -1122,7 +1136,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     maxHoldMs: number,
     now: number
   ) =>
-    unreadQuiet.size === 0 &&
+    !quietUnread &&
     now >= quietRetryAt &&
     seenAt.some((at) => now - at >= maxHoldMs);
 
@@ -1264,7 +1278,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
         notice +
         leftOutLine(leftOut) +
         (startsSaved ? earlierHeader : ""),
-      startsSaved || unreadQuiet.size > 0 ? turnBesideSaved : turnText,
+      startsSaved || quietUnread ? turnBesideSaved : turnText,
       personSenders
     );
 
@@ -1399,15 +1413,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
           })
         );
       } else if (canSave === true) {
-        yield* handOver(
-          saveBatch(
-            plan,
-            prioritySent,
-            version,
-            personSenders,
-            unreadQuiet.size > 0
-          )
-        );
+        yield* handOver(saveBatch(plan, prioritySent, version, personSenders));
       }
     }
   );
@@ -1433,41 +1439,30 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     return true;
   });
 
-  const readQuiet = Effect.fn("T3Relay.readQuiet")(function* readQuiet(
+  const readSaved = Effect.fn("T3Relay.readSaved")(function* readSaved(
     now: number
   ) {
-    const look = now - quietLookedAt >= quietLookGap;
+    const lookForQuiet = now - quietLookedAt >= quietLookGap;
 
     const waiting = new Set<string>();
 
-    for (const { ids, messageId, settle } of yield* receipts.quietSaved(name)) {
-      if (!(look && (yield* noteRead(settle, messageId)))) {
-        for (const id of ids) {
+    let quietWaits = false;
+
+    for (const batch of yield* receipts.unreadBatches(name)) {
+      const look = batch.quiet === 0 || lookForQuiet;
+
+      if (!(look && (yield* noteRead(batch.settle, batch.messageId)))) {
+        quietWaits ||= batch.quiet === 1;
+
+        for (const id of batch.ids) {
           waiting.add(id);
         }
       }
     }
 
-    quietLookedAt = look ? now : quietLookedAt;
-    unreadQuiet = waiting;
-  });
-
-  const readSaved = Effect.fn("T3Relay.readSaved")(function* readSaved() {
-    const before = yield* receipts.unread(name);
-
-    if (before.length === 0) {
-      return before;
-    }
-
-    const notes = new Map(
-      before.map(({ messageId, settle }) => [settle, messageId])
-    );
-
-    for (const [settle, messageId] of notes) {
-      yield* noteRead(settle, messageId);
-    }
-
-    return yield* receipts.unread(name);
+    quietLookedAt = lookForQuiet ? now : quietLookedAt;
+    quietUnread = quietWaits;
+    unreadIds = waiting;
   });
 
   const collect = Effect.fn("T3Relay.collect")(function* collect(
@@ -1486,7 +1481,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       const disposition = yield* receipts.seen(name, id);
 
       if (disposition === "accepted" || disposition === "dismissed") {
-        if (!unreadQuiet.has(id)) {
+        if (!unreadIds.has(id)) {
           yield* ackEntry(id, entry);
         }
       } else if (
@@ -1955,7 +1950,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     now: number
   ) {
     const urgentHeld = batch.flatMap(({ judged, mail }) =>
-      judged.urgent && held.has(mail.received.id)
+      judged.urgent && isHeld(mail.received.id)
         ? [
             {
               id: mail.received.id,
@@ -2008,7 +2003,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
     const urgentSenders = [...personSenders, ...(policy?.urgentSenders ?? [])];
 
-    yield* readQuiet(now);
+    yield* readSaved(now);
 
     const { batch, heldCount } = yield* collect(
       policy?.block ?? [],
@@ -2043,7 +2038,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       }))
       .toSorted(oldestFirst);
 
-    const unwoken = (yield* readSaved()).filter(
+    const unwoken = (yield* receipts.unread(name)).filter(
       ({ wokenAt }) => wokenAt === null
     );
 
@@ -2160,7 +2155,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
     clockAt = Math.max(clockAt, yield* Clock.currentTimeMillis);
 
-    const stillHeld = waiting.filter(({ id }) => held.has(id));
+    const stillHeld = waiting.filter(({ id }) => isHeld(id));
 
     if (plan.trigger && wakeEnabled(config, name)) {
       if (looked) {

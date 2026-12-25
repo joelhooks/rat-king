@@ -5,7 +5,14 @@ import { layer, RatKingMailbox } from "@rat-king/mailbox-client";
 import { Directory } from "@rat-king/ratking-client/directory";
 import { PayloadJson } from "@rat-king/ratking-client/payload";
 import { RatKing } from "@rat-king/ratking-client/ratking";
-import { Effect, FileSystem, Option, Predicate, Schema } from "effect";
+import {
+  DateTime,
+  Effect,
+  FileSystem,
+  Option,
+  Predicate,
+  Schema,
+} from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import { expect } from "vitest";
 
@@ -64,9 +71,19 @@ it.live.prop(
             );
           }
 
+          const behind = input.envelope.aad.recipientDid.includes("bob")
+            ? {
+                lastAckAt: DateTime.formatIso(
+                  DateTime.subtract(yield* DateTime.now, { minutes: 545 })
+                ),
+                quietWaiting: 76,
+              }
+            : null;
+
           return HttpClientResponse.fromWeb(
             request,
             Response.json({
+              ...behind,
               receipt: {
                 message: {
                   messageId: input.envelope.aad.messageId,
@@ -145,6 +162,10 @@ it.live.prop(
         expect(tool.text).toContain(
           quiet ? "alice: quiet copy, no wake" : "alice: woken (to)"
         );
+        expect(tool.text.split("\n")).toContain(
+          "bob: quiet copy, no wake (cc: shows next turn or at its digest). This name last read mail 9 h ago; 76 quiet messages have arrived since. If it must act today, wake it: send with to: and without quiet."
+        );
+        expect(tool.text.match(/last read mail/gu)).toHaveLength(1);
         const [firstEnvelope] = envelopes;
 
         if (firstEnvelope === undefined) {

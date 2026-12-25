@@ -63,6 +63,16 @@ export const issuerInstance = "issuer";
 export const nameDid = (template: string, name: string) =>
   template.replace("{agent}", name.replace("/", "."));
 
+export const isNameDid = (template: string, did: string) => {
+  const [before = "", after = ""] = template.split("{agent}");
+  const label = did.slice(before.length, did.length - after.length);
+
+  return (
+    isName(label.replace(".", "/")) &&
+    template.replace("{agent}", label) === did
+  );
+};
+
 export const fingerprint = (document: PublicDocument) =>
   base64url(canonical(document));
 

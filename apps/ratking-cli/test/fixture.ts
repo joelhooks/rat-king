@@ -175,6 +175,10 @@ export interface FakeIssuer {
     did: string
   ) => Effect.Effect<{ readonly body: Schema.Json; readonly status: number }>;
   readonly unregisteredAtAdmission?: ReadonlySet<string>;
+  readonly behind?: ReadonlyMap<
+    string,
+    { readonly lastAckAt: string; readonly quietWaiting: number }
+  >;
   readonly liveNames?: readonly Schema.Json[];
   readonly roles?: readonly Schema.Json[];
   readonly routes?: ReadonlyMap<
@@ -402,6 +406,7 @@ export const fakeMailbox = (
 
       return {
         body: {
+          ...issuer.behind?.get(sent.envelope.aad.recipientDid),
           receipt: {
             message: {
               messageId: sent.envelope.aad.messageId,

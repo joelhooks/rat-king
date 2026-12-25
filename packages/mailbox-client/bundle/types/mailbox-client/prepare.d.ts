@@ -19,10 +19,9 @@ export type SendOutcome = {
 } | {
     readonly _tag: "Rejected";
     readonly error: MailboxClientError;
-} | {
+} | (Pick<Send.OutputValue, "lastAckAt" | "quietWaiting" | "receipt"> & {
     readonly _tag: "Accepted";
-    readonly receipt: Send.OutputValue["receipt"];
-} | {
+}) | {
     readonly _tag: "Uncertain";
     readonly error: MailboxClientError;
 };
@@ -289,12 +288,58 @@ export declare const prepare: (options: PrepareOptions) => Effect.Effect<{
         readonly _tag: "Rejected";
         readonly error: MailboxClientError;
     } | {
-        readonly _tag: "Accepted";
-        readonly receipt: Send.OutputValue["receipt"];
-    } | {
         readonly _tag: "Uncertain";
         readonly error: MailboxClientError;
-    }, never, never>;
+    } | (Pick<{
+        readonly lastAckAt?: string & import("effect/Brand").Brand<"Lexicon:datetime">;
+        readonly quietWaiting?: number;
+        readonly receipt: {
+            readonly delegated?: {
+                readonly to: string;
+                readonly until?: string & import("effect/Brand").Brand<"Lexicon:datetime">;
+            } & import("../lexicon/runtime.js").LexMap;
+            readonly delegatedFor?: string;
+            readonly delegatedTo?: string;
+            readonly detail?: string;
+            readonly message: {
+                readonly cid?: string & import("effect/Brand").Brand<"Lexicon:cid">;
+                readonly messageId: string & import("effect/Brand").Brand<"Lexicon:tid">;
+                readonly senderDid: string & import("effect/Brand").Brand<"Lexicon:did">;
+                readonly uri?: string & import("effect/Brand").Brand<"Lexicon:at-uri">;
+            } & import("../lexicon/runtime.js").LexMap;
+            readonly originalId?: string & import("effect/Brand").Brand<"Lexicon:tid">;
+            readonly recipientDid: string & import("effect/Brand").Brand<"Lexicon:did">;
+            readonly recordedAt?: string & import("effect/Brand").Brand<"Lexicon:datetime">;
+            readonly resolvedFrom?: string;
+            readonly seq: number;
+            readonly state: string;
+            readonly via?: {
+                readonly desk: string;
+                readonly deskDid: string & import("effect/Brand").Brand<"Lexicon:did">;
+                readonly pass: {
+                    readonly record: {
+                        readonly $type: "sh.ratking.pass";
+                        readonly desk: string;
+                        readonly deskDid: string & import("effect/Brand").Brand<"Lexicon:did">;
+                        readonly exp: number;
+                        readonly iat: number;
+                        readonly nonce: string;
+                        readonly run: string;
+                        readonly scope: readonly string[];
+                        readonly v: 1;
+                        readonly worker: string & import("effect/Brand").Brand<"Lexicon:did">;
+                    } & import("../lexicon/runtime.js").LexMap;
+                    readonly signature: string;
+                } & import("../lexicon/runtime.js").LexMap;
+                readonly run: string;
+                readonly worker: string & import("effect/Brand").Brand<"Lexicon:did">;
+            } & import("../lexicon/runtime.js").LexMap;
+            readonly wakeReason?: string;
+            readonly woke?: boolean;
+        } & import("../lexicon/runtime.js").LexMap;
+    } & import("../lexicon/runtime.js").LexMap, "lastAckAt" | "quietWaiting" | "receipt"> & {
+        readonly _tag: "Accepted";
+    }), never, never>;
     turnHealth: (did: string, name: string, session: string, startsOnly?: boolean) => Effect.Effect<{
         readonly at: string;
         readonly state: string;

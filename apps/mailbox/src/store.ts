@@ -59,6 +59,11 @@ export type RetirementValue = typeof Retirement.Type;
 
 export type Event = List.OutputValue["events"][number];
 
+export interface QuietBacklog {
+  readonly count: number;
+  readonly oldestAt: string;
+}
+
 export interface ReadTransaction {
   readonly admissionsThrough: (
     through: number,
@@ -81,7 +86,12 @@ export interface ReadTransaction {
     through: number,
     limit: number
   ) => readonly Message[];
+  readonly lastAckAt: () => string | undefined;
   readonly lease: () => LeaseValue | undefined;
+  readonly quietBacklog: (
+    since: string,
+    except: Defs.MessageRefValue
+  ) => QuietBacklog | undefined;
   readonly document: () => Defs.DidDocumentValue | undefined;
   readonly retirement: () => RetirementValue | undefined;
 }

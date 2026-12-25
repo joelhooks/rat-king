@@ -140,6 +140,9 @@ const queuedReport = (verb: string) => (queued: Queued) =>
 const deliveryNotes = (delivered: Delivered) => [
   ...recipientWarningLines(delivered),
   ...(delivered.presence === undefined ? [] : [delivered.presence]),
+  ...recipientsOf(delivered).flatMap(({ name, unread }) =>
+    unread === undefined ? [] : [`${name}: ${unread}`]
+  ),
 ];
 
 const messageText = Effect.fn("RatkingCli.messageText")(function* messageText(

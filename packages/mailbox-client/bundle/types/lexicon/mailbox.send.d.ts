@@ -49,6 +49,8 @@ export declare const Input: Runtime.LexObject<Schema.Struct<{
 }>>;
 export type InputValue = typeof Input.Type;
 export declare const Output: Runtime.LexObject<Schema.Struct<{
+    readonly lastAckAt: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:datetime">>;
+    readonly quietWaiting: Schema.optionalKey<Schema.Int>;
     readonly receipt: Runtime.LexObject<Schema.Struct<{
         readonly delegated: Schema.optionalKey<Runtime.LexObject<Schema.Struct<{
             readonly to: Schema.String;
@@ -158,6 +160,8 @@ export declare const Method: {
     readonly method: "POST";
     readonly nsid: "sh.mschf.ratking.mailbox.send";
     readonly output: Runtime.LexObject<Schema.Struct<{
+        readonly lastAckAt: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:datetime">>;
+        readonly quietWaiting: Schema.optionalKey<Schema.Int>;
         readonly receipt: Runtime.LexObject<Schema.Struct<{
             readonly delegated: Schema.optionalKey<Runtime.LexObject<Schema.Struct<{
                 readonly to: Schema.String;

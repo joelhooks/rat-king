@@ -10,7 +10,15 @@ import {
 } from "@rat-king/mailbox-client";
 import { Directory } from "@rat-king/ratking-client/directory";
 import { Inbox } from "@rat-king/ratking-client/ratking";
-import { Console, Effect, FileSystem, Layer, Match, Schema } from "effect";
+import {
+  Console,
+  DateTime,
+  Effect,
+  FileSystem,
+  Layer,
+  Match,
+  Schema,
+} from "effect";
 import { FetchHttpClient } from "effect/http";
 import { expect } from "vitest";
 
@@ -46,14 +54,28 @@ const Wake = Schema.Struct({
 const Receipt = Schema.Struct({
   droppedCc: Schema.optionalKey(Schema.Array(Schema.String)),
   recipients: Schema.Array(
-    Schema.Struct({ level: Schema.String, name: Schema.String })
+    Schema.Struct({
+      level: Schema.String,
+      name: Schema.String,
+      unread: Schema.optionalKey(Schema.String),
+    })
   ),
 });
 
 const Delivered = Schema.Struct({ delivered: Receipt });
 
+const NINE_HOURS =
+  "This name last read mail 9 h ago; 76 quiet messages have arrived since. If it must act today, wake it: send with to: and without quiet.";
+
+const nineHoursBehind = DateTime.now.pipe(
+  Effect.map((now) => ({
+    lastAckAt: DateTime.formatIso(DateTime.subtract(now, { minutes: 545 })),
+    quietWaiting: 76,
+  }))
+);
+
 it.live.prop(
-  "a reply from any surface reaches its thread participants plus every named cc once, wakes only the sender, reports each recipient, and may address a cc by name when ccOnPurpose is set",
+  "a reply from any surface reaches its thread participants plus every named cc once, wakes only the sender, reports each recipient and how far behind a quiet one is, and may address a cc by name when ccOnPurpose is set",
   [
     Surface,
     Schema.Literals(["peer", "old-peer", "previous"]),
@@ -116,7 +138,10 @@ it.live.prop(
         [{ event, state: "accepted" }],
         undefined,
         undefined,
-        { unregisteredAtAdmission: new Set([didOf("gone")]) }
+        {
+          behind: new Map([[didOf("extra"), yield* nineHoursBehind]]),
+          unregisteredAtAdmission: new Set([didOf("gone")]),
+        }
       );
 
       const wiring = harness(
@@ -306,7 +331,13 @@ it.live.prop(
         new Set(receipt.recipients.slice(1).map((each) => JSON.stringify(each)))
       ).toEqual(
         new Set(
-          [...wanted].map((name) => JSON.stringify({ level: "quiet", name }))
+          [...wanted].map((name) =>
+            JSON.stringify({
+              level: "quiet",
+              name,
+              ...(name === "extra" ? { unread: NINE_HOURS } : undefined),
+            })
+          )
         )
       );
 
@@ -342,4 +373,50 @@ it.live.prop(
       }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 30 }, timeout: 120_000 }
+);
+
+it.live(
+  "a quiet send from the command line prints how far behind its reader is",
+  () =>
+    Effect.gen(function* quietSend() {
+      const fs = yield* FileSystem.FileSystem;
+      const who = yield* people;
+
+      const mailbox = fakeMailbox([], undefined, undefined, {
+        behind: new Map([[who.peer.did, yield* nineHoursBehind]]),
+      });
+
+      const out = captured();
+
+      const wiring = harness(
+        yield* fs.makeTempDirectoryScoped(),
+        mailbox.http,
+        [],
+        { secrets: seeded(who) }
+      );
+
+      yield* Directory.use((directory) =>
+        directory.record("peer", who.peerDocument)
+      ).pipe(Effect.provide(wiring));
+
+      yield* runRatking([
+        "send",
+        "--as",
+        "tester",
+        "--to",
+        "peer",
+        "--quiet",
+        "--summary",
+        "hello",
+        "--body",
+        "hello",
+      ]).pipe(
+        Effect.provideService(Console.Console, out.console),
+        Effect.provideService(Wiring, wiring)
+      );
+
+      expect(out.stdout.join("\n").split("\n")).toContain(
+        `peer: ${NINE_HOURS}`
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );

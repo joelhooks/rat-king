@@ -47,7 +47,23 @@ export const Input = Runtime.lexObject(
 export type InputValue = typeof Input.Type;
 
 export const Output = Runtime.lexObject(
-  Schema.Struct({ receipt: Defs.Receipt })
+  Schema.Struct({
+    lastAckAt: Schema.optionalKey(
+      Runtime.lexString({
+        description:
+          "When the recipient last acknowledged mail. Present only with quietWaiting, on a new admission that wakes nobody, for a sender named by the mailbox's own issuer, when the oldest such mail has waited over two hours.",
+        format: "datetime",
+        type: "string",
+      }).pipe(Schema.brand("Lexicon:datetime"))
+    ),
+    quietWaiting: Schema.optionalKey(
+      Schema.Int.check(
+        Schema.isGreaterThanOrEqualTo(1),
+        Schema.isLessThanOrEqualTo(1000)
+      )
+    ),
+    receipt: Defs.Receipt,
+  })
 );
 
 export type OutputValue = typeof Output.Type;

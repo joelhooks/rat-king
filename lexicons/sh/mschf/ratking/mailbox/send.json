@@ -39,7 +39,9 @@
             "receipt": {
               "type": "ref",
               "ref": "sh.mschf.ratking.defs#receipt"
-            }
+            },
+            "lastAckAt": { "type": "string", "format": "datetime", "description": "When the recipient last acknowledged mail. Present only with quietWaiting, on a new admission that wakes nobody, for a sender named by the mailbox's own issuer, when the oldest such mail has waited over two hours." },
+            "quietWaiting": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Unacknowledged quiet mail that arrived after lastAckAt and before this message, counted up to 1000." }
           }
         }
       },

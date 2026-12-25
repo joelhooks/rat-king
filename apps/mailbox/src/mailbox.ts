@@ -16,6 +16,7 @@ import { LeaseAuthority, leaseLayer, validLease } from "./lease.ts";
 import type { MailboxPolicy } from "./lease.ts";
 import { advance } from "./lifecycle.ts";
 import type { DeliveryCommand } from "./lifecycle.ts";
+import { readerBehind } from "./reader-behind.ts";
 import { refuseRetired } from "./retirement.ts";
 import { SenderFence } from "./sender-fence.ts";
 import { MailboxStore } from "./store.ts";
@@ -494,7 +495,7 @@ export const mailboxHandlers = (policy: MailboxPolicy, onReplay?: () => void) =>
 
           const now = yield* Clock.currentTimeMillis;
 
-          return yield* store.transaction((tx) => {
+          const sent = yield* store.transaction((tx) => {
             const existing = priorAdmission(tx, envelope.aad, bytes);
 
             if (existing) {
@@ -586,6 +587,16 @@ export const mailboxHandlers = (policy: MailboxPolicy, onReplay?: () => void) =>
 
             return { receipt };
           });
+
+          return {
+            ...(yield* readerBehind(
+              store,
+              policy.didTemplate,
+              sent.receipt,
+              now
+            )),
+            ...sent,
+          };
         }),
       });
     })

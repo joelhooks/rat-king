@@ -56,6 +56,17 @@ export class Mailbox extends ProductionMailbox {
       .length;
   }
 
+  leaveUnread(lastAckAt: string, recordedAt: string) {
+    this.ctx.storage.sql.exec(
+      "UPDATE messages SET value=json_set(value,'$.admission.recordedAt',?)",
+      recordedAt
+    );
+    this.ctx.storage.sql.exec(
+      "UPDATE metadata SET value=? WHERE key='lastAckAt'",
+      lastAckAt
+    );
+  }
+
   seedDelegatedCopy(senderDid: string, messageId: string, row: string) {
     this.ctx.storage.sql.exec(
       "INSERT INTO messages (sender,tid,value) VALUES (?,?,?)",
@@ -140,6 +151,72 @@ const calls = (env: Bindings) =>
     };
   });
 
+const readerBehind = Effect.fn("Test.readerBehind")(function* readerBehind({
+  call,
+  guest,
+  hosted,
+  now,
+  recipientDoc,
+  sender,
+  serviceDid,
+}: {
+  readonly call: ReturnType<typeof calls>;
+  readonly guest: TestIdentity;
+  readonly hosted: DurableObjectStub<Mailbox>;
+  readonly now: number;
+  readonly recipientDoc: Effect.Success<ReturnType<typeof document>>;
+  readonly sender: TestIdentity;
+  readonly serviceDid: string;
+}) {
+  const quietly = Effect.fn("Test.quietSend")(function* quietly(
+    caller: TestIdentity
+  ) {
+    const client = yield* prepare({
+      endpoint: "https://mail.example.invalid",
+      own: yield* ownIdentity(caller),
+      peers: [recipientDoc],
+      serviceDid,
+    }).pipe(
+      Effect.provideService(
+        HttpClient.HttpClient,
+        HttpClient.make(() => Effect.die("fixture must never dial HTTP"))
+      )
+    );
+
+    const response = yield* call(caller, Send.Method.nsid, {
+      input: yield* Schema.encodeUnknownEffect(Send.Input)({
+        envelope: yield* client.seal(recipientDoc.id, "a copy", {
+          encrypt: true,
+        }),
+        wakeReason: "cc",
+        woke: false,
+      }),
+    });
+
+    return yield* Schema.decodeUnknownEffect(Send.Output)(response.body);
+  });
+
+  const prompt = yield* quietly(sender);
+
+  const hoursAgo = (hours: number) =>
+    DateTime.formatIso(DateTime.makeUnsafe(now - hours * 3_600_000));
+
+  const behindSince = hoursAgo(9);
+
+  yield* Effect.promise(() => hosted.leaveUnread(behindSince, hoursAgo(8)));
+  const outside = yield* quietly(guest);
+  const ours = yield* quietly(sender);
+
+  yield* assert(
+    prompt.quietWaiting === undefined &&
+      outside.quietWaiting === undefined &&
+      outside.lastAckAt === undefined &&
+      ours.quietWaiting === 2 &&
+      ours.lastAckAt === behindSince,
+    "Only our own names may learn how far behind a reader is"
+  );
+});
+
 export default {
   test: flow(
     Effect.fn("Test.admissionReadHttp")(function* admissionReadHttp(
@@ -149,6 +226,7 @@ export default {
       const recipient = yield* identity("did:web:recipient.example.invalid");
       const operator = yield* identity("did:web:operator.example.invalid");
       const delegate = yield* identity("did:web:delegate.example.invalid");
+      const guest = yield* identity("did:web:guest.partner.invalid");
       const recipientDoc = yield* document(recipient);
 
       yield* Effect.promise(() =>
@@ -168,6 +246,7 @@ export default {
           recipientDoc,
           yield* document(operator),
           yield* document(delegate),
+          yield* document(guest),
         ]),
         HOSTED_AGENTS: JSON.stringify([recipient.did]),
         OPERATOR_DIDS: JSON.stringify([operator.did]),
@@ -429,6 +508,16 @@ export default {
       );
       yield* checkRead(sender);
       yield* checkRead(recipient);
+
+      yield* readerBehind({
+        call,
+        guest,
+        hosted,
+        now,
+        recipientDoc,
+        sender,
+        serviceDid: env.SERVICE_DID,
+      });
     }),
     Effect.scoped,
     Effect.runPromise

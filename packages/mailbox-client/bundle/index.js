@@ -2677,7 +2677,22 @@ var Input9 = lexObject(
   })
 );
 var Output9 = lexObject(
-  Schema19.Struct({ receipt: Receipt })
+  Schema19.Struct({
+    lastAckAt: Schema19.optionalKey(
+      lexString({
+        description: "When the recipient last acknowledged mail. Present only with quietWaiting, on a new admission that wakes nobody, for a sender named by the mailbox's own issuer, when the oldest such mail has waited over two hours.",
+        format: "datetime",
+        type: "string"
+      }).pipe(Schema19.brand("Lexicon:datetime"))
+    ),
+    quietWaiting: Schema19.optionalKey(
+      Schema19.Int.check(
+        Schema19.isGreaterThanOrEqualTo(1),
+        Schema19.isLessThanOrEqualTo(1e3)
+      )
+    ),
+    receipt: Receipt
+  })
 );
 var ErrorBody9 = XrpcErrorBody;
 var Method9 = {
@@ -7390,7 +7405,7 @@ var prepare = Effect41.fn("Mailbox.prepare")(function* prepare2(options) {
     }
     const result2 = yield* client.send(decoded.success).pipe(Effect41.mapError(clientError), Effect41.result);
     if (Result5.isSuccess(result2)) {
-      return SendOutcomes.Accepted({ receipt: result2.success.receipt });
+      return SendOutcomes.Accepted(result2.success);
     }
     const error = result2.failure;
     return error.status !== void 0 && error.status >= 400 && error.status < 500 ? SendOutcomes.Rejected({ error }) : SendOutcomes.Uncertain({ error });

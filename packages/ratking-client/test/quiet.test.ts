@@ -1,4 +1,5 @@
 import { it } from "@effect/vitest";
+import * as Send from "@rat-king/lexicon/mailbox.send";
 import {
   attend,
   formatReason,
@@ -14,6 +15,7 @@ import {
 import {
   recipientLevels,
   recipientLines,
+  unreadLine,
   storedReason,
 } from "@rat-king/ratking-client/delivery";
 import { Effect, Option, Predicate, Schema } from "effect";
@@ -276,3 +278,29 @@ it.effect.prop(
       ).toBe("Now");
     })
 );
+
+it.each([
+  { figures: {}, says: undefined },
+  { figures: { quietWaiting: 3 }, says: undefined },
+  {
+    figures: { lastAckAt: "2026-12-25T09:59:00.000Z", quietWaiting: 1 },
+    says: "This name last read mail 2 h ago; 1 quiet message has arrived since. If it must act today, wake it: send with to: and without quiet.",
+  },
+  {
+    figures: { lastAckAt: "2026-12-22T12:00:00.000Z", quietWaiting: 1000 },
+    says: "This name last read mail 3 d ago; 1000 or more quiet messages have arrived since. If it must act today, wake it: send with to: and without quiet.",
+  },
+])("a quiet receipt says how far behind the reader is: $says", (sample) => {
+  const answer = Schema.decodeUnknownSync(
+    Schema.Struct({
+      lastAckAt: Send.Output.schema.fields.lastAckAt,
+      quietWaiting: Send.Output.schema.fields.quietWaiting,
+    })
+  )(sample.figures);
+
+  expect(
+    Option.getOrUndefined(
+      unreadLine(answer, Date.parse("2026-12-25T12:00:00.000Z"))
+    )
+  ).toBe(sample.says);
+});

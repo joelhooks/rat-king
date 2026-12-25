@@ -125,6 +125,26 @@ it.effect.prop(
         tx.setAttentionStatus(status);
       });
 
+      const waiting = {
+        message: { messageId: "3mxcx45mn7sfa", senderDid },
+        recipientDid,
+        recordedAt: "1969-12-31T21:00:00.000Z",
+        seq: 1,
+        state: "delivered",
+        wakeReason: "cc",
+        woke: false,
+      };
+
+      storage.sql.exec(
+        "INSERT INTO messages (sender,tid,value) VALUES (?,?,?)",
+        senderDid,
+        waiting.message.messageId,
+        JSON.stringify({ admission: waiting, current: waiting })
+      );
+      storage.sql.exec(
+        "INSERT OR REPLACE INTO metadata (key,value) VALUES ('lastAckAt','1969-12-31T20:00:00.000Z')"
+      );
+
       const directory = Layer.succeed(AttentionDirectory, {
         resolve: (name) =>
           kind === "unavailable"
@@ -178,6 +198,7 @@ it.effect.prop(
 
       const service = (enabled: boolean | undefined, layer = storage.layer) => {
         const policy: MailboxPolicy = {
+          didTemplate: "did:web:{agent}.example",
           operators: kind === "operator" ? [senderDid] : [],
           resolvers: [],
           staticDocuments: publicDocs,
@@ -267,6 +288,7 @@ it.effect.prop(
 
       if (kind === "delegate") {
         expect(receipt.receipt.delegated?.to).toBe("alpha/ea");
+        expect(Object.keys(receipt)).toEqual(["receipt"]);
         expect(copied).toHaveLength(1);
         expect(original?.current.delegatedTo).toBe("alpha/ea");
 

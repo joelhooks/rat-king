@@ -659,6 +659,7 @@ export class Mailbox extends DurableObject<Bindings> {
     const layer = mailboxHandlers(
       {
         delegation: env.DELEGATION === "true",
+        didTemplate: env.ISSUER_DID_TEMPLATE,
         operators: didAllowlist(this.env.OPERATOR_DIDS),
         resolvers: didAllowlist(this.env.LEASE_RESOLVERS),
         staticDocuments: Schema.decodeSync(

@@ -32,6 +32,11 @@ const SHARED_ID_ROWS = 100;
 
 const Row = Schema.Struct({ value: Schema.String });
 
+const BacklogRow = Schema.Struct({
+  count: Schema.Int,
+  oldestAt: Schema.NullOr(Schema.String),
+});
+
 const NumberRow = Schema.Struct({
   value: Schema.Int.check(
     Schema.isGreaterThanOrEqualTo(0),
@@ -244,6 +249,14 @@ export const sqliteStore = (
         ? undefined
         : Schema.decodeUnknownSync(Persisted)(JSON.parse(value));
     },
+    lastAckAt: () => {
+      const value = firstValue(
+        sql,
+        "SELECT value FROM metadata WHERE key='lastAckAt'"
+      );
+
+      return value === "" ? undefined : value;
+    },
     lease: () => {
       const value = firstValue(
         sql,
@@ -264,6 +277,27 @@ export const sqliteStore = (
             JSON.parse(Schema.decodeUnknownSync(Row)(row).value)
           )
       ),
+    quietBacklog: (since, { messageId, senderDid }) => {
+      const [row] = [
+        ...sql.exec(
+          `SELECT count(*) AS count, min(at) AS oldestAt FROM (
+            SELECT json_extract(value,'$.admission.recordedAt') AS at FROM messages
+            WHERE json_extract(value,'$.current.state') IN ('accepted','queued','delivered')
+              AND json_extract(value,'$.current.woke') = 0
+              AND json_extract(value,'$.current.wakeReason') IS NOT 'data'
+              AND json_extract(value,'$.current.delegatedTo') IS NULL
+              AND at > ?
+              AND NOT (sender = ? AND tid = ?) LIMIT 1000)`,
+          since,
+          senderDid,
+          messageId
+        ),
+      ];
+
+      const { count, oldestAt } = Schema.decodeUnknownSync(BacklogRow)(row);
+
+      return oldestAt === null ? undefined : { count, oldestAt };
+    },
     recipient: () =>
       firstValue(sql, "SELECT value FROM metadata WHERE key='recipient'") ?? "",
     retirement: () => {

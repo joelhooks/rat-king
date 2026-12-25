@@ -41,9 +41,10 @@ const Unread = Schema.Struct({
 
 export type UnreadMail = typeof Unread.Type;
 
-const QuietSaved = Schema.Struct({
+const UnreadBatch = Schema.Struct({
   ids: Schema.fromJsonString(Schema.Array(Schema.String)),
   messageId: Schema.String,
+  quiet: Flag,
   settle: Schema.String,
 });
 
@@ -599,15 +600,6 @@ export const journal = (db: DatabaseSync) => {
           "INSERT OR IGNORE INTO t3_seen VALUES (?, ?, 'quarantined')"
         ).run(name, id);
       }),
-    quietSaved: (name: string) =>
-      local("Could not read quiet mail saved in T3", () =>
-        Schema.decodeUnknownSync(Schema.Array(QuietSaved))(
-          prepare(
-            `SELECT settle, ids, json_extract(receipt, '$.messageId') AS messageId FROM deliveries
-              WHERE name = ? AND ${isUnread} AND json_extract(checks, '$.quiet') IS 1`
-          ).all(name)
-        )
-      ),
     read: (name: string, settle: string, runId: string, now: number) =>
       local("Could not record the T3 turn that read saved mail", () => {
         prepare(
@@ -716,6 +708,15 @@ export const journal = (db: DatabaseSync) => {
           ).all(name)
         );
       }),
+    unreadBatches: (name: string) =>
+      local("Could not read what is saved in T3", () =>
+        Schema.decodeUnknownSync(Schema.Array(UnreadBatch))(
+          prepare(
+            `SELECT settle, ids, json_extract(receipt, '$.messageId') AS messageId,
+              json_extract(checks, '$.quiet') IS 1 AS quiet FROM deliveries WHERE name = ? AND ${isUnread}`
+          ).all(name)
+        )
+      ),
     urgentHour: (name: string, now: number) =>
       local("Could not count urgent T3 turns", () => {
         const turns = `FROM deliveries WHERE name = ? AND attempted > ? AND receipt IS NOT NULL
