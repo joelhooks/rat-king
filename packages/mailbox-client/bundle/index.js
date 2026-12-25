@@ -1382,6 +1382,12 @@ var Receipt = lexObject(
 var MessageEvent = lexObject(
   Schema3.Struct({
     envelope: EncryptedEnvelope,
+    previousSeq: Schema3.optionalKey(
+      Schema3.Int.check(
+        Schema3.isGreaterThanOrEqualTo(0),
+        Schema3.isLessThanOrEqualTo(9007199254740991)
+      )
+    ),
     receipt: Receipt,
     seq: Schema3.Int.check(
       Schema3.isGreaterThanOrEqualTo(1),
@@ -1430,6 +1436,12 @@ var PassRequest = lexObject(
 );
 var ReceiptEvent = lexObject(
   Schema3.Struct({
+    previousSeq: Schema3.optionalKey(
+      Schema3.Int.check(
+        Schema3.isGreaterThanOrEqualTo(0),
+        Schema3.isLessThanOrEqualTo(9007199254740991)
+      )
+    ),
     receipt: Receipt,
     seq: Schema3.Int.check(
       Schema3.isGreaterThanOrEqualTo(1),
@@ -2520,6 +2532,12 @@ var Output8 = lexObject(
           Schema18.Struct({
             $type: Schema18.Literal("sh.mschf.ratking.defs#messageEvent"),
             envelope: EncryptedEnvelope,
+            previousSeq: Schema18.optionalKey(
+              Schema18.Int.check(
+                Schema18.isGreaterThanOrEqualTo(0),
+                Schema18.isLessThanOrEqualTo(9007199254740991)
+              )
+            ),
             receipt: Receipt,
             seq: Schema18.Int.check(
               Schema18.isGreaterThanOrEqualTo(1),
@@ -2530,6 +2548,12 @@ var Output8 = lexObject(
         lexObject(
           Schema18.Struct({
             $type: Schema18.Literal("sh.mschf.ratking.defs#receiptEvent"),
+            previousSeq: Schema18.optionalKey(
+              Schema18.Int.check(
+                Schema18.isGreaterThanOrEqualTo(0),
+                Schema18.isLessThanOrEqualTo(9007199254740991)
+              )
+            ),
             receipt: Receipt,
             seq: Schema18.Int.check(
               Schema18.isGreaterThanOrEqualTo(1),
@@ -2545,6 +2569,12 @@ var Output8 = lexObject(
               type: "string"
             }).pipe(
               Schema18.decodeTo(Schema18.Literals(["putPreferences", "putStatus"]))
+            ),
+            previousSeq: Schema18.optionalKey(
+              Schema18.Int.check(
+                Schema18.isGreaterThanOrEqualTo(0),
+                Schema18.isLessThanOrEqualTo(9007199254740991)
+              )
             ),
             seq: Schema18.Int.check(
               Schema18.isGreaterThanOrEqualTo(1),
@@ -5803,6 +5833,12 @@ var Main9 = lexObject(
       enum: ["putPreferences", "putStatus"],
       type: "string"
     }).pipe(Schema50.decodeTo(Schema50.Literals(["putPreferences", "putStatus"]))),
+    previousSeq: Schema50.optionalKey(
+      Schema50.Int.check(
+        Schema50.isGreaterThanOrEqualTo(0),
+        Schema50.isLessThanOrEqualTo(9007199254740991)
+      )
+    ),
     seq: Schema50.Int.check(
       Schema50.isGreaterThanOrEqualTo(1),
       Schema50.isLessThanOrEqualTo(9007199254740991)
@@ -7637,6 +7673,12 @@ var Output21 = lexObject(
           Schema65.Struct({
             $type: Schema65.Literal("sh.mschf.ratking.defs#messageEvent"),
             envelope: EncryptedEnvelope,
+            previousSeq: Schema65.optionalKey(
+              Schema65.Int.check(
+                Schema65.isGreaterThanOrEqualTo(0),
+                Schema65.isLessThanOrEqualTo(9007199254740991)
+              )
+            ),
             receipt: Receipt,
             seq: Schema65.Int.check(
               Schema65.isGreaterThanOrEqualTo(1),
@@ -7647,6 +7689,12 @@ var Output21 = lexObject(
         lexObject(
           Schema65.Struct({
             $type: Schema65.Literal("sh.mschf.ratking.defs#receiptEvent"),
+            previousSeq: Schema65.optionalKey(
+              Schema65.Int.check(
+                Schema65.isGreaterThanOrEqualTo(0),
+                Schema65.isLessThanOrEqualTo(9007199254740991)
+              )
+            ),
             receipt: Receipt,
             seq: Schema65.Int.check(
               Schema65.isGreaterThanOrEqualTo(1),
@@ -7662,6 +7710,12 @@ var Output21 = lexObject(
               type: "string"
             }).pipe(
               Schema65.decodeTo(Schema65.Literals(["putPreferences", "putStatus"]))
+            ),
+            previousSeq: Schema65.optionalKey(
+              Schema65.Int.check(
+                Schema65.isGreaterThanOrEqualTo(0),
+                Schema65.isLessThanOrEqualTo(9007199254740991)
+              )
             ),
             seq: Schema65.Int.check(
               Schema65.isGreaterThanOrEqualTo(1),

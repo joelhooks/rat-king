@@ -60,7 +60,7 @@ export const sessionsBackupReading = (
   now: number
 ): AlarmReadingValue => {
   if (fact === undefined || fact === "off") {
-    return { status: "ok" };
+    return { status: "off" };
   }
 
   if (fact === null) {

@@ -47,9 +47,10 @@ import type {
 } from "./alarm-sources.ts";
 import { observeAlarms } from "./alarm-sources.ts";
 import {
+  checkWakeHealth,
   collectDeskWakeHealth,
-  collectWakeHealth,
 } from "./alarm-wake-collector.ts";
+import { watchSources } from "./alarm-watched.ts";
 import {
   AlarmJournal,
   deskWakeReadings,
@@ -224,7 +225,7 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
               health,
               deploy,
               (readers) =>
-                collectWakeHealth(config, readers, prior.sources.wakeTargets),
+                checkWakeHealth(config, readers, prior.sources.wakeTargets),
               windows,
               withLiveness(liveness)
             ),
@@ -497,24 +498,26 @@ export const alarmReadings = Effect.fn("Alarm.readings")(
       config,
       health,
       deploy,
-      (readers) =>
-        collectWakeHealth(config, readers, prior.sources.wakeTargets),
+      (readers) => checkWakeHealth(config, readers, prior.sources.wakeTargets),
       windows,
       withLiveness(liveness)
     );
 
+    const now = yield* Clock.currentTimeMillis;
+
     const { readings } = observeAlarms(
       prior.sources,
       { ...facts, ...(yield* hosted) },
-      yield* Clock.currentTimeMillis,
+      now,
       firingKeys(prior)
     );
 
-    const settings = config.alarm;
-
-    return settings === undefined
-      ? readings
-      : { ...readings, ...deskWakeReadings(prior) };
+    return watchSources(
+      facts,
+      { ...readings, ...deskWakeReadings(prior) },
+      prior.sources.watch,
+      now
+    ).readings;
   },
   (effect) =>
     effect.pipe(Effect.provide([FetchHttpClient.layer, secretStoreLayer({})]))

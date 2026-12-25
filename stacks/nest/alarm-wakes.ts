@@ -55,6 +55,13 @@ export const WakeSighting = Schema.Struct({
   retired: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
 });
 
+export interface MailCheck {
+  readonly cut?: { readonly answered: number; readonly total: number };
+  readonly failed?: true;
+  readonly unlisted?: number;
+  readonly wakes: readonly (typeof WakeSighting.Type)[] | null;
+}
+
 export const DEFAULT_WAKE_UNACKED_MINUTES = 15;
 
 export const WAKE_CRITICAL_MS = 30 * 60_000;

@@ -13,14 +13,12 @@ import {
 import { LaunchdAlarmSettings } from "../../../stacks/nest/alarm-config.ts";
 import type { AlarmSettingsValue } from "../../../stacks/nest/alarm-config.ts";
 import { collectDeskWake } from "../../../stacks/nest/alarm-desk-wake.ts";
-import {
-  collectDeskWakeHealth,
-  collectWakeHealth,
-} from "../../../stacks/nest/alarm-wake-collector.ts";
+import { collectDeskWakeHealth } from "../../../stacks/nest/alarm-wake-collector.ts";
 import { ShipSettings } from "../../../stacks/nest/ship-config.ts";
 import { StageConfig } from "../../../stacks/nest/stage-config.ts";
 import type { StageConfigValue } from "../../../stacks/nest/stage-config.ts";
 import { SecretStore } from "../cli/secrets.ts";
+import { collectWakeHealth } from "./wake-health.ts";
 
 const health = { complete: true, quietUnacked: 0, retired: false };
 

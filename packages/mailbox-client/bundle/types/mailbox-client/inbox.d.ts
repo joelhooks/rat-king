@@ -31,6 +31,7 @@ export declare const listPage: (transport: {
             } & import("../lexicon/runtime.js").LexMap;
             readonly version: number;
         } & import("../lexicon/runtime.js").LexMap;
+        readonly previousSeq?: number;
         readonly receipt: {
             readonly delegated?: {
                 readonly to: string;
@@ -78,6 +79,7 @@ export declare const listPage: (transport: {
         readonly seq: number;
     } & import("../lexicon/runtime.js").LexMap) | ({
         readonly $type: "sh.mschf.ratking.defs#receiptEvent";
+        readonly previousSeq?: number;
         readonly receipt: {
             readonly delegated?: {
                 readonly to: string;
@@ -126,6 +128,7 @@ export declare const listPage: (transport: {
     } & import("../lexicon/runtime.js").LexMap) | ({
         readonly $type: "sh.mschf.ratking.attention.receipt";
         readonly operation: "putPreferences" | "putStatus";
+        readonly previousSeq?: number;
         readonly seq: number;
     } & import("../lexicon/runtime.js").LexMap))[];
     readonly latestSeq: number;

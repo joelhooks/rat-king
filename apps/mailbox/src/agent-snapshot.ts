@@ -111,6 +111,27 @@ const consume = Effect.fnUntraced(function* consume(
   return observe(messages, did, event);
 });
 
+const nextPosition = (
+  event: Event,
+  seen: number,
+  through: number,
+  overlap: SnapshotCache["prefix"]
+) => {
+  const { seq, previousSeq } = event;
+
+  if (!Schema.is(Schema.Int)(seq) || seq <= seen || seq > through) {
+    return null;
+  }
+
+  if (overlap) {
+    return seq === overlap.through ? seq : null;
+  }
+
+  const previous = previousSeq === undefined ? seq - 1 : previousSeq;
+
+  return previous === seen ? seq : null;
+};
+
 const snapshotStart = (did: string, cache?: SnapshotCache) => {
   const prefix = cache?.prefix?.did === did ? cache.prefix : undefined;
 
@@ -158,9 +179,14 @@ export const pendingSnapshot = Effect.fn("AgentMailbox.pending")(
       }
 
       for (const raw of page.events) {
-        seen += 1;
+        const position = nextPosition(
+          raw,
+          seen,
+          through,
+          last === undefined ? prefix : undefined
+        );
 
-        if (raw.seq !== seen || seen > through) {
+        if (position === null) {
           return yield* incomplete;
         }
 
@@ -168,6 +194,7 @@ export const pendingSnapshot = Effect.fn("AgentMailbox.pending")(
           return yield* incomplete;
         }
 
+        seen = position;
         last = raw;
       }
 

@@ -5,6 +5,12 @@
       "record": {
         "properties": {
           "operation": { "enum": ["putPreferences", "putStatus"], "type": "string" },
+          "previousSeq": {
+          "type": "integer",
+          "description": "Sequence of the preceding event in this mailbox, or zero for the first. If absent, the preceding sequence is seq minus one.",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
           "seq": { "maximum": 9007199254740991, "minimum": 1, "type": "integer" }
         },
         "required": ["operation", "seq"],

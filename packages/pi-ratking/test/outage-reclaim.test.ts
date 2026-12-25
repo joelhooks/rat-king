@@ -245,8 +245,7 @@ it.effect.prop(
   [Arbitrary.schema(Case)],
   ([scenario]) =>
     Effect.gen(function* outage() {
-      const fs = yield* FileSystem.FileSystem;
-      const state = yield* fs.makeTempDirectoryScoped();
+      const state = yield* fixtureState;
       const session = "me";
       const begin = yield* Clock.currentTimeMillis;
 
@@ -298,12 +297,18 @@ it.effect.prop(
       }).pipe(
         Effect.provide(
           Layer.provideMerge(
-            harness(state, serve(server, session, scenario.slow)),
+            harness(
+              state,
+              serve(server, session, scenario.slow),
+              [],
+              {},
+              memoryFiles()
+            ),
             quietSocket
           )
         )
       );
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    }).pipe(Effect.scoped),
   { arbitrary: { runs: 12 }, timeout: 600_000 }
 );
 

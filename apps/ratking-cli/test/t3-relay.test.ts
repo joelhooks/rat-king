@@ -20,6 +20,7 @@ import {
   Schema,
 } from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
+import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
 import { harness } from "../../../packages/pi-ratking/test/harness.ts";
@@ -637,16 +638,16 @@ it.live.prop(
 const State = Schema.Literals(["accepted", "delivered", "acked", "expired"]);
 
 it.effect.prop(
-  "plain inbox alongside a T3 relay lease prints exactly its unsettled count on stderr, or pending: unavailable when the count lookup fails, acks nothing, including under --json",
+  "plain inbox alongside a T3 relay lease prints exactly its unsettled count on stderr, or that the count timed out or failed and which command to run, acks nothing, including under --json",
   [
     Arbitrary.schema(Hex),
     Arbitrary.schema(Tail),
     Arbitrary.schema(Slug),
     Arbitrary.schema(Schema.Array(State).check(Schema.isMaxLength(5))),
     Arbitrary.schema(Schema.Boolean),
-    Arbitrary.schema(Schema.Boolean),
+    Arbitrary.schema(Schema.Literals(["answers", "failed", "timed out"])),
   ],
-  ([hex, tail, slug, states, json, outage]) =>
+  ([hex, tail, slug, states, json, count]) =>
     Effect.gen(function* pending() {
       const fs = yield* FileSystem.FileSystem;
       const who = yield* people;
@@ -683,7 +684,13 @@ it.effect.prop(
           lists += 1;
         }
 
-        return outage && lists > 1
+        if (count === "timed out" && lists > 1) {
+          return Effect.forkDetach(TestClock.adjust("1 second")).pipe(
+            Effect.andThen(Effect.never)
+          );
+        }
+
+        return count === "failed" && lists > 1
           ? Effect.succeed(
               HttpClientResponse.fromWeb(
                 request,
@@ -714,9 +721,10 @@ it.effect.prop(
         (state) => state === "accepted" || state === "delivered"
       ).length;
 
-      const line = outage
-        ? `🐀 T3 ${own} · pending: unavailable · read with: ratking inbox`
-        : pendingText(own, unsettled);
+      const line =
+        count === "answers"
+          ? pendingText(own, unsettled)
+          : `🐀 T3 ${own} · unread count ${count} · to see your mail, run: ratking inbox`;
 
       expect(out.stderr).toEqual([line]);
 

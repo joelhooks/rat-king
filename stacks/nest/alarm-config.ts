@@ -16,6 +16,7 @@ export const HEALTH_UNAVAILABLE_SPAN_MS = 900_000;
 export const INSTANCE_DOWN_CHECKS = 2;
 
 const FixedAlarmKey = Schema.Literals([
+  "alarm.unwatched",
   "backup.run",
   "wake.unacked",
   "ship.failed",
@@ -148,6 +149,28 @@ const AlarmSourceSwitches = Schema.Struct({
   receipts: Schema.optionalKey(Schema.Boolean),
 });
 
+const OffReason = Schema.optionalKey(
+  Schema.String.check(Schema.isPattern(/\S/u), Schema.isMaxLength(500))
+);
+
+const SourcesOff = Schema.Struct({
+  cacheHealth: OffReason,
+  clientVersions: OffReason,
+  frontDeskRelay: OffReason,
+  hostedTarget: OffReason,
+  instances: OffReason,
+  readerHeartbeats: OffReason,
+  recallCanary: OffReason,
+  restarts: OffReason,
+  restoreDrillReceipt: OffReason,
+  sessionsBackup: OffReason,
+  wakeOnMail: OffReason,
+  wakeTargets: OffReason,
+}).annotate({
+  description:
+    "Alarm sources this host does without, each with the reason. A source that is neither set up nor listed here raises alarm.unwatched.",
+});
+
 export const AlarmSourcesOff = Schema.Struct({
   doctor: Schema.optionalKey(Schema.Literal("off")),
   receipts: Schema.optionalKey(Schema.Literal("off")),
@@ -211,6 +234,7 @@ const AlarmCommon = Schema.Struct({
     secret: Schema.NonEmptyString,
     sender: Schema.optionalKey(AgentName),
   }),
+  off: Schema.optionalKey(SourcesOff),
   owners: Schema.Record(Schema.NonEmptyString, AgentName).annotate({
     description:
       "Alarm key or prefix to owning desk, e.g. digest for digest.fail or mail.wake for every mail.wake/<name>.",
@@ -335,6 +359,7 @@ export const AlarmState = Schema.Struct({
 export type AlarmStateValue = typeof AlarmState.Type;
 
 export const alarmKeys: readonly AlarmKeyValue[] = [
+  "alarm.unwatched",
   "backup.run",
   "wake.unacked",
   "ship.failed",

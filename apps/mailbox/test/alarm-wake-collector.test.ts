@@ -10,10 +10,7 @@ import {
   identity,
 } from "../../../packages/mailbox-client/test/identity.ts";
 import { AlarmSettings } from "../../../stacks/nest/alarm-config.ts";
-import {
-  collectDeskWakeHealth,
-  collectWakeHealth,
-} from "../../../stacks/nest/alarm-wake-collector.ts";
+import { collectDeskWakeHealth } from "../../../stacks/nest/alarm-wake-collector.ts";
 import {
   DEFAULT_WAKE_UNACKED_MINUTES,
   wakeReading,
@@ -22,6 +19,7 @@ import { ShipSettings } from "../../../stacks/nest/ship-config.ts";
 import { prepareShipNotification } from "../../../stacks/nest/ship-notify.ts";
 import { StageConfig } from "../../../stacks/nest/stage-config.ts";
 import { SecretStore } from "../cli/secrets.ts";
+import { collectWakeHealth } from "./wake-health.ts";
 
 it.effect.prop(
   "an unknown heartbeat costs only that name; configured backlog still fires and unresolved configured targets stay unknown",

@@ -337,6 +337,12 @@ export type ReceiptValue = typeof Receipt.Type;
 export const MessageEvent = Runtime.lexObject(
   Schema.Struct({
     envelope: EncryptedEnvelope,
+    previousSeq: Schema.optionalKey(
+      Schema.Int.check(
+        Schema.isGreaterThanOrEqualTo(0),
+        Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
+      )
+    ),
     receipt: Receipt,
     seq: Schema.Int.check(
       Schema.isGreaterThanOrEqualTo(1),
@@ -395,6 +401,12 @@ export type PassRequestValue = typeof PassRequest.Type;
 
 export const ReceiptEvent = Runtime.lexObject(
   Schema.Struct({
+    previousSeq: Schema.optionalKey(
+      Schema.Int.check(
+        Schema.isGreaterThanOrEqualTo(0),
+        Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
+      )
+    ),
     receipt: Receipt,
     seq: Schema.Int.check(
       Schema.isGreaterThanOrEqualTo(1),

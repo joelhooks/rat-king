@@ -2,7 +2,14 @@
 import { createServer } from "node:http";
 import type { RequestListener } from "node:http";
 
-import { ConfigProvider, Effect, FileSystem, Schema } from "effect";
+import {
+  Clock,
+  ConfigProvider,
+  DateTime,
+  Effect,
+  FileSystem,
+  Schema,
+} from "effect";
 
 import { settings } from "../../../packages/alchemy-nest/test/maintenance-fixtures.ts";
 import {
@@ -13,6 +20,16 @@ import type { ShipSettings } from "../../../stacks/nest/ship-config.ts";
 import type { StageConfig } from "../../../stacks/nest/stage-config.ts";
 
 const Bound = Schema.Struct({ port: Schema.Int });
+
+export const digestLine = (at: number) =>
+  JSON.stringify({
+    at: DateTime.formatIso(DateTime.makeUnsafe(at)),
+    rat_king: { reasons: [], status: "fail" },
+    reasons: [],
+    status: "ok",
+  });
+
+const elsewhere = "not on this fixture host";
 
 export const localServer = (onRequest: RequestListener) =>
   Effect.acquireRelease(
@@ -75,6 +92,10 @@ export const alarmStage = Effect.fn("Test.alarmStage")(function* alarmStage(
       JSON.stringify(Object.fromEntries(entries))
     ),
     fs.writeFileString(`${root}/config.json`, JSON.stringify(service)),
+    fs.writeFileString(
+      `${state}/health.jsonl`,
+      `${digestLine(yield* Clock.currentTimeMillis)}\n`
+    ),
     fs.writeFileString(`${credentials}/operator-key`, JSON.stringify(operator)),
   ]);
 
@@ -96,6 +117,20 @@ export const alarmStage = Effect.fn("Test.alarmStage")(function* alarmStage(
           config: `${root}/config.json`,
           directory: `${root}/directory.json`,
           secret: "operator-key",
+        },
+        off: {
+          cacheHealth: elsewhere,
+          clientVersions: elsewhere,
+          frontDeskRelay: elsewhere,
+          hostedTarget: elsewhere,
+          instances: elsewhere,
+          readerHeartbeats: elsewhere,
+          recallCanary: elsewhere,
+          restarts: elsewhere,
+          restoreDrillReceipt: elsewhere,
+          sessionsBackup: elsewhere,
+          wakeOnMail: elsewhere,
+          wakeTargets: elsewhere,
         },
         owners: settings.owners,
         sources: { doctor: false, receipts: false },

@@ -136,6 +136,7 @@ export declare const Output: Runtime.LexObject<Schema.Struct<{
             }>>;
             readonly version: Schema.Int;
         }>>;
+        readonly previousSeq: Schema.optionalKey<Schema.Int>;
         readonly receipt: Runtime.LexObject<Schema.Struct<{
             readonly delegated: Schema.optionalKey<Runtime.LexObject<Schema.Struct<{
                 readonly to: Schema.String;
@@ -183,6 +184,7 @@ export declare const Output: Runtime.LexObject<Schema.Struct<{
         readonly seq: Schema.Int;
     }>>, Runtime.LexObject<Schema.Struct<{
         readonly $type: Schema.Literal<"sh.mschf.ratking.defs#receiptEvent">;
+        readonly previousSeq: Schema.optionalKey<Schema.Int>;
         readonly receipt: Runtime.LexObject<Schema.Struct<{
             readonly delegated: Schema.optionalKey<Runtime.LexObject<Schema.Struct<{
                 readonly to: Schema.String;
@@ -231,6 +233,7 @@ export declare const Output: Runtime.LexObject<Schema.Struct<{
     }>>, Runtime.LexObject<Schema.Struct<{
         readonly $type: Schema.Literal<"sh.mschf.ratking.attention.receipt">;
         readonly operation: Schema.compose<Schema.Literals<readonly ["putPreferences", "putStatus"]>, Schema.String>;
+        readonly previousSeq: Schema.optionalKey<Schema.Int>;
         readonly seq: Schema.Int;
     }>>, Runtime.LexObject<Schema.Struct<{
         readonly $type: Schema.String;
@@ -412,6 +415,7 @@ export declare const Method: {
                 }>>;
                 readonly version: Schema.Int;
             }>>;
+            readonly previousSeq: Schema.optionalKey<Schema.Int>;
             readonly receipt: Runtime.LexObject<Schema.Struct<{
                 readonly delegated: Schema.optionalKey<Runtime.LexObject<Schema.Struct<{
                     readonly to: Schema.String;
@@ -459,6 +463,7 @@ export declare const Method: {
             readonly seq: Schema.Int;
         }>>, Runtime.LexObject<Schema.Struct<{
             readonly $type: Schema.Literal<"sh.mschf.ratking.defs#receiptEvent">;
+            readonly previousSeq: Schema.optionalKey<Schema.Int>;
             readonly receipt: Runtime.LexObject<Schema.Struct<{
                 readonly delegated: Schema.optionalKey<Runtime.LexObject<Schema.Struct<{
                     readonly to: Schema.String;
@@ -507,6 +512,7 @@ export declare const Method: {
         }>>, Runtime.LexObject<Schema.Struct<{
             readonly $type: Schema.Literal<"sh.mschf.ratking.attention.receipt">;
             readonly operation: Schema.compose<Schema.Literals<readonly ["putPreferences", "putStatus"]>, Schema.String>;
+            readonly previousSeq: Schema.optionalKey<Schema.Int>;
             readonly seq: Schema.Int;
         }>>, Runtime.LexObject<Schema.Struct<{
             readonly $type: Schema.String;

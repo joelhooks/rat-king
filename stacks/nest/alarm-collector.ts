@@ -33,7 +33,8 @@ import type {
   UplinkFactValue,
   UplinkHoldSettingsValue,
 } from "./alarm-uplink.ts";
-import type { WakeSighting, WakeTarget } from "./alarm-wakes.ts";
+import type { MailCheck, WakeTarget } from "./alarm-wakes.ts";
+import { sourceStatuses } from "./alarm-watched.ts";
 import { backupAlarmFacts } from "./backup-run.ts";
 import { configDoctor } from "./config-doctor.ts";
 import { decodeDigestHistoryLine } from "./digest-config.ts";
@@ -305,6 +306,24 @@ const collectConfiguredUplink = (
 const uplinkFacts = (uplink: UplinkFactValue | null) =>
   uplink === null ? {} : { uplink };
 
+export const DIGEST_MAX_AGE_MS = 5 * 3_600_000;
+
+const DIGEST_CLOCK_SKEW_MS = 300_000;
+
+const readDigest = Effect.fn("Alarm.readDigest")(
+  function* readDigest(fs: FileSystem.FileSystem, file: string) {
+    const last = (yield* fs.readFileString(file)).trim().split("\n").at(-1);
+
+    const line = yield* decodeDigestHistoryLine(last ?? "");
+    const age = (yield* Clock.currentTimeMillis) - Date.parse(line.at);
+
+    return age >= -DIGEST_CLOCK_SKEW_MS && age <= DIGEST_MAX_AGE_MS
+      ? line
+      : yield* new FleetError({ reason: "Digest history is stale" });
+  },
+  (effect) => effect.pipe(Effect.timeout("30 seconds"), Effect.option)
+);
+
 const collectorPorts = { doctor: configDoctor };
 
 export const withLiveness = (liveness?: Effect.Effect<number, FleetError>) =>
@@ -376,11 +395,8 @@ export const collectAlarmFacts = Effect.fn("Alarm.collect")(
     deploy: Effect.Effect<typeof DeployMarker.Type | null, E2, R2>,
     wakeHealth: (
       readers: readonly (typeof WakeTarget.Type)[] | undefined
-    ) => Effect.Effect<
-      readonly (typeof WakeSighting.Type)[] | null,
-      never,
-      R3
-    > = () => Effect.succeed(null),
+    ) => Effect.Effect<Pick<MailCheck, "cut" | "wakes">, never, R3> = () =>
+      Effect.succeed({ wakes: null }),
     windows: Effect.Effect<
       readonly WindowReceiptValue[],
       E4,
@@ -432,26 +448,10 @@ export const collectAlarmFacts = Effect.fn("Alarm.collect")(
         }),
         clientVersions: readClientVersions(config.alarm.clientVersions),
         deploy: probe("deploy", deploy),
-        digest: fs
-          .exists(`${config.runtime.RAT_KING_STATE_DIR}/health.jsonl`)
-          .pipe(
-            Effect.flatMap((exists) =>
-              exists
-                ? fs.readFileString(
-                    `${config.runtime.RAT_KING_STATE_DIR}/health.jsonl`
-                  )
-                : Effect.succeed("")
-            ),
-            Effect.flatMap((text) => {
-              const last = text.trim().split("\n").at(-1);
-
-              return last === undefined || last === ""
-                ? Effect.succeed(null)
-                : decodeDigestHistoryLine(last);
-            }),
-            Effect.timeout("30 seconds"),
-            Effect.option
-          ),
+        digest: readDigest(
+          fs,
+          `${config.runtime.RAT_KING_STATE_DIR}/health.jsonl`
+        ),
         doctor: optionalMeasurement(sources.doctor, () =>
           probe("doctor", ports.doctor(config))
         ),
@@ -485,7 +485,7 @@ export const collectAlarmFacts = Effect.fn("Alarm.collect")(
       { concurrency: "unbounded" }
     );
 
-    const sightings = yield* wakeHealth(observations.readers.targets);
+    const mail = yield* wakeHealth(observations.readers.targets);
 
     const healthy = Option.getOrNull(observations.health);
 
@@ -536,9 +536,11 @@ export const collectAlarmFacts = Effect.fn("Alarm.collect")(
       restoreDrill: observations.restoreDrill,
       sessionsBackup: observations.sessionsBackup,
       slots: healthy?.storage.slots ?? null,
+      sources: sourceStatuses(config.alarm),
       stopMemory: stopMemoryOf(healthy),
       ...uplinkFacts(observations.uplink),
-      wakes: sightings,
+      wakes: mail.wakes,
+      ...(mail.cut === undefined ? undefined : { wakesCut: mail.cut }),
       windows: Option.getOrElse(observations.windows, () => []),
     }).pipe(
       Effect.mapError(

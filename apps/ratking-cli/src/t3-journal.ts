@@ -12,7 +12,9 @@ const Integer = (key: string) =>
 
 const Attempt = Schema.Struct({
   answered: Schema.Literals([0, 1]),
+  attempted: Schema.Int,
   marker: Schema.NullOr(Schema.String),
+  quiet: Schema.Literals([0, 1]),
   settle: Schema.String,
 });
 
@@ -38,6 +40,12 @@ const Unread = Schema.Struct({
 });
 
 export type UnreadMail = typeof Unread.Type;
+
+const QuietSaved = Schema.Struct({
+  ids: Schema.fromJsonString(Schema.Array(Schema.String)),
+  messageId: Schema.String,
+  settle: Schema.String,
+});
 
 const savedPrefix = "next:";
 
@@ -366,11 +374,13 @@ export const journal = (db: DatabaseSync) => {
       marker: string,
       {
         prioritySender = false,
+        quiet = false,
         startsSaved = false,
         urgent = false,
         urgentIds,
       }: {
         readonly prioritySender?: boolean;
+        readonly quiet?: boolean;
         readonly startsSaved?: boolean;
         readonly urgent?: boolean;
         readonly urgentIds?: readonly string[];
@@ -390,6 +400,7 @@ export const journal = (db: DatabaseSync) => {
               ...checks,
               marker,
               prioritySender,
+              quiet,
               startsSaved,
               urgent,
               urgentIds,
@@ -588,6 +599,15 @@ export const journal = (db: DatabaseSync) => {
           "INSERT OR IGNORE INTO t3_seen VALUES (?, ?, 'quarantined')"
         ).run(name, id);
       }),
+    quietSaved: (name: string) =>
+      local("Could not read quiet mail saved in T3", () =>
+        Schema.decodeUnknownSync(Schema.Array(QuietSaved))(
+          prepare(
+            `SELECT settle, ids, json_extract(receipt, '$.messageId') AS messageId FROM deliveries
+              WHERE name = ? AND ${isUnread} AND json_extract(checks, '$.quiet') IS 1`
+          ).all(name)
+        )
+      ),
     read: (name: string, settle: string, runId: string, now: number) =>
       local("Could not record the T3 turn that read saved mail", () => {
         prepare(
@@ -658,7 +678,7 @@ export const journal = (db: DatabaseSync) => {
     uncertain: (name: string) =>
       local("Could not read unresolved T3 attempt", () => {
         const row = prepare(
-          "SELECT settle, json_extract(checks, '$.marker') AS marker, json_extract(checks, '$.answered') IS 1 AS answered FROM deliveries WHERE name = ? AND receipt IS NULL LIMIT 1"
+          "SELECT settle, attempted, json_extract(checks, '$.marker') AS marker, json_extract(checks, '$.answered') IS 1 AS answered, json_extract(checks, '$.quiet') IS 1 AS quiet FROM deliveries WHERE name = ? AND receipt IS NULL LIMIT 1"
         ).get(name);
 
         return row === undefined

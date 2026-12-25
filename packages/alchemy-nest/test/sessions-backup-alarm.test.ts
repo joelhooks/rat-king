@@ -42,9 +42,9 @@ const receipt = (completedAt: string) =>
   });
 
 describe("backup.sessions-index reading", () => {
-  it("is ok when not configured", () => {
-    expect(sessionsBackupReading(undefined, now)).toEqual({ status: "ok" });
-    expect(sessionsBackupReading("off", now)).toEqual({ status: "ok" });
+  it("is off, never ok, when not configured", () => {
+    expect(sessionsBackupReading(undefined, now)).toEqual({ status: "off" });
+    expect(sessionsBackupReading("off", now)).toEqual({ status: "off" });
   });
 
   it("is unknown when the files could not be read", () => {

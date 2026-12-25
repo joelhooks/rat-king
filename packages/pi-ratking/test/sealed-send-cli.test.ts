@@ -223,7 +223,7 @@ it.live.prop(
       expect(admitted.size).toBe(1);
       expect(posted).toEqual([bytes, bytes]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  { arbitrary: { runs: 3 }, timeout: 45_000 }
+  { arbitrary: { concurrency: 2, runs: 3 }, timeout: 45_000 }
 );
 
 it.live(

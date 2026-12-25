@@ -5,7 +5,10 @@ import { FetchHttpClient } from "effect/http";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
-import { collectAlarmFacts } from "../../../stacks/nest/alarm-collector.ts";
+import {
+  collectAlarmFacts,
+  DIGEST_MAX_AGE_MS,
+} from "../../../stacks/nest/alarm-collector.ts";
 import {
   alarmKeys,
   LaunchdAlarmSettings,
@@ -19,11 +22,13 @@ import {
   emptySources,
   observeAlarms,
 } from "../../../stacks/nest/alarm-sources.ts";
+import { sourceStatuses } from "../../../stacks/nest/alarm-watched.ts";
 import { alarmRecipients, pageDue } from "../../../stacks/nest/alarm.ts";
 import { Digest } from "../../../stacks/nest/health.ts";
 import { RestoreDrillFailure } from "../../../stacks/nest/restore-drill-receipts.ts";
 import { ShipSettings } from "../../../stacks/nest/ship-config.ts";
 import { FleetError, StageConfig } from "../../../stacks/nest/stage-config.ts";
+import { digestLine } from "./alarm-stage.ts";
 
 it.effect.prop(
   "configured restore drill receipts reach alarm facts and warn the backup owner",
@@ -283,7 +288,7 @@ it.effect.prop(
           stalls &&
           (path === cacheHealth || path === receipts || path === digest)
             ? Effect.never
-            : Effect.succeed(""),
+            : Effect.succeed(path === digest ? digestLine(0) : ""),
       });
 
       const config = {
@@ -399,6 +404,10 @@ it.effect.prop(
 
                 return false;
               }),
+            readFileString: (path) =>
+              path.endsWith("/health.jsonl")
+                ? Effect.succeed(digestLine(0))
+                : FileSystem.makeNoop({}).readFileString(path),
           })
         )
       );
@@ -496,4 +505,77 @@ it.effect.prop(
       Effect.provide([NodeServices.layer, FetchHttpClient.layer])
     ),
   { arbitrary: { runs: 10 } }
+);
+
+const History = Schema.Struct({
+  age: Schema.Int.check(
+    Schema.isBetween({ maximum: 12 * 3_600_000, minimum: -3_600_000 })
+  ),
+  damage: Schema.Literals(["none", "none", "empty", "cut short", "missing"]),
+  older: Schema.Boolean,
+});
+
+it.effect.prop(
+  "a digest history that is missing, damaged, over five hours old or from the future counts as an unavailable measurement",
+  [StageConfig, ShipSettings, LaunchdAlarmSettings, History, Schema.Boolean],
+  ([base, ship, alarm, { age, damage, older }, short]) =>
+    Effect.gen(function* digestAge() {
+      const now = 1_800_000_000_000;
+      const cut = { answered: 0, total: 7 };
+      const state = "/fixture/state";
+
+      yield* TestClock.setTime(now);
+
+      const line = digestLine(now - age);
+
+      const text = {
+        "cut short": line.slice(0, 40),
+        empty: "",
+        missing: line,
+        none: older ? `${digestLine(now - 86_400_000)}\n${line}\n` : line,
+      }[damage];
+
+      const config = {
+        ...base,
+        alarm: {
+          broadcast: alarm.broadcast,
+          enabled: true,
+          launchd: alarm.launchd,
+          musterDesk: alarm.musterDesk,
+          notify: alarm.notify,
+          ...(alarm.off === undefined ? undefined : { off: alarm.off }),
+          owners: alarm.owners,
+          sources: { doctor: false, receipts: false },
+        },
+        runtime: { ...base.runtime, RAT_KING_STATE_DIR: state },
+        ship,
+      };
+
+      const facts = yield* collectAlarmFacts(
+        config,
+        Effect.fail("no health"),
+        Effect.succeed(null),
+        () => Effect.succeed({ ...(short ? { cut } : undefined), wakes: null }),
+        undefined,
+        { doctor: () => Effect.die("doctor is disabled") }
+      ).pipe(
+        Effect.provide(
+          FileSystem.layerNoop({
+            exists: () => Effect.succeed(false),
+            ...(damage === "missing"
+              ? undefined
+              : { readFileString: () => Effect.succeed(text) }),
+          })
+        )
+      );
+
+      const fresh =
+        damage === "none" && age <= DIGEST_MAX_AGE_MS && age >= -300_000;
+
+      expect(facts.failed?.includes("digest")).toBe(!fresh);
+      expect(facts.digest).toBe(fresh ? "ok" : null);
+      expect(facts.wakesCut).toEqual(short ? cut : undefined);
+      expect(facts.sources).toEqual(sourceStatuses(config.alarm));
+    }).pipe(Effect.provide([NodeServices.layer, FetchHttpClient.layer])),
+  { arbitrary: { runs: 40 } }
 );

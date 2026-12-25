@@ -249,6 +249,7 @@ export declare const MessageEvent: Runtime.LexObject<Schema.Struct<{
         }>>;
         readonly version: Schema.Int;
     }>>;
+    readonly previousSeq: Schema.optionalKey<Schema.Int>;
     readonly receipt: Runtime.LexObject<Schema.Struct<{
         readonly delegated: Schema.optionalKey<Runtime.LexObject<Schema.Struct<{
             readonly to: Schema.String;
@@ -316,6 +317,7 @@ export declare const PassRequest: Runtime.LexObject<Schema.Struct<{
 }>>;
 export type PassRequestValue = typeof PassRequest.Type;
 export declare const ReceiptEvent: Runtime.LexObject<Schema.Struct<{
+    readonly previousSeq: Schema.optionalKey<Schema.Int>;
     readonly receipt: Runtime.LexObject<Schema.Struct<{
         readonly delegated: Schema.optionalKey<Runtime.LexObject<Schema.Struct<{
             readonly to: Schema.String;

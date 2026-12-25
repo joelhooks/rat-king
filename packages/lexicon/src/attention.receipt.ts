@@ -9,6 +9,12 @@ export const Main = Runtime.lexObject(
       enum: ["putPreferences", "putStatus"],
       type: "string",
     }).pipe(Schema.decodeTo(Schema.Literals(["putPreferences", "putStatus"]))),
+    previousSeq: Schema.optionalKey(
+      Schema.Int.check(
+        Schema.isGreaterThanOrEqualTo(0),
+        Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
+      )
+    ),
     seq: Schema.Int.check(
       Schema.isGreaterThanOrEqualTo(1),
       Schema.isLessThanOrEqualTo(9_007_199_254_740_991)

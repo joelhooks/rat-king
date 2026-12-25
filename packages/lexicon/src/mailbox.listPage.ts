@@ -66,6 +66,12 @@ export const Output = Runtime.lexObject(
           Schema.Struct({
             $type: Schema.Literal("sh.mschf.ratking.defs#messageEvent"),
             envelope: Defs.EncryptedEnvelope,
+            previousSeq: Schema.optionalKey(
+              Schema.Int.check(
+                Schema.isGreaterThanOrEqualTo(0),
+                Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
+              )
+            ),
             receipt: Defs.Receipt,
             seq: Schema.Int.check(
               Schema.isGreaterThanOrEqualTo(1),
@@ -76,6 +82,12 @@ export const Output = Runtime.lexObject(
         Runtime.lexObject(
           Schema.Struct({
             $type: Schema.Literal("sh.mschf.ratking.defs#receiptEvent"),
+            previousSeq: Schema.optionalKey(
+              Schema.Int.check(
+                Schema.isGreaterThanOrEqualTo(0),
+                Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
+              )
+            ),
             receipt: Defs.Receipt,
             seq: Schema.Int.check(
               Schema.isGreaterThanOrEqualTo(1),
@@ -91,6 +103,12 @@ export const Output = Runtime.lexObject(
               type: "string",
             }).pipe(
               Schema.decodeTo(Schema.Literals(["putPreferences", "putStatus"]))
+            ),
+            previousSeq: Schema.optionalKey(
+              Schema.Int.check(
+                Schema.isGreaterThanOrEqualTo(0),
+                Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
+              )
             ),
             seq: Schema.Int.check(
               Schema.isGreaterThanOrEqualTo(1),

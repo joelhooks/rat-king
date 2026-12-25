@@ -6,7 +6,16 @@ import {
   standingOf,
 } from "@rat-king/ratking-client/t3-enrollment";
 import { t3Thread, threadIdentity } from "@rat-king/ratking-client/t3-signer";
-import { Config, Console, Context, Effect, Option, Predicate } from "effect";
+import {
+  Cause,
+  Config,
+  Console,
+  Context,
+  Effect,
+  Option,
+  Predicate,
+  Result,
+} from "effect";
 
 import { Usage } from "./faults.ts";
 
@@ -193,13 +202,13 @@ export const pendingLine = (name: string) =>
 
     const peeked = yield* (yield* Inbox)
       .peek()
-      .pipe(Effect.timeout("1 second"), Effect.option);
+      .pipe(Effect.timeout("1 second"), Effect.result);
 
     yield* Console.error(
-      Option.match(peeked, {
-        onNone: () =>
-          `🐀 T3 ${name} · pending: unavailable · read with: ${PEEK_COMMAND}`,
-        onSome: (found) =>
+      Result.match(peeked, {
+        onFailure: (error) =>
+          `🐀 T3 ${name} · unread count ${Cause.isTimeoutError(error) ? "timed out" : "failed"} · to see your mail, run: ${PEEK_COMMAND}`,
+        onSuccess: (found) =>
           pendingText(
             name,
             `${found.messages.length}${found.hasMore === true ? "+" : ""}`

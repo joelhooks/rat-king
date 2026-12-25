@@ -43,13 +43,13 @@ const receipt = (status: string) =>
   });
 
 describe("recall.flowing-canary reading", () => {
-  it("is ok when not configured and unknown when collection failed", () => {
+  it("is off, never ok, when not configured and unknown when collection failed", () => {
     expect(
       observeAlarms(emptySources, healthy, now).readings[
         "recall.flowing-canary"
       ]
-    ).toEqual({ status: "ok" });
-    expect(recallCanaryReading("off")).toEqual({ status: "ok" });
+    ).toEqual({ status: "off" });
+    expect(recallCanaryReading("off")).toEqual({ status: "off" });
     expect(recallCanaryReading(null)).toEqual({ status: "unknown" });
   });
 

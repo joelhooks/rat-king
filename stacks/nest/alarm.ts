@@ -49,6 +49,7 @@ import {
   READER_EXISTENCE_MS,
   unseenButDrained,
 } from "./alarm-stranded.ts";
+import { UNWATCHED_RENOTIFY_MS, watchSources } from "./alarm-watched.ts";
 import type { FleetError } from "./stage-config.ts";
 
 export const Delivery = Schema.Struct({
@@ -129,6 +130,7 @@ export interface AlarmPorts<R> {
 }
 
 const summaries: Partial<Record<AlarmKeyValue, string>> = {
+  "alarm.unwatched": "Some alarms have nothing to read",
   "backup.restore-drill": "Mailbox restore drill needs attention",
   "backup.run": "Mailbox backup failed",
   "backup.sessions-index": "Session index backup failed or is stale",
@@ -852,6 +854,36 @@ const alarmPage = (
   return null;
 };
 
+const renotifyMs = (
+  settings: AlarmSettingsValue,
+  key: AlarmKeyValue,
+  untold: readonly string[]
+) => {
+  if (key === "alarm.unwatched") {
+    return untold.length > 0 ? 0 : UNWATCHED_RENOTIFY_MS;
+  }
+
+  return (settings.renotifyMinutes ?? 120) * 60_000;
+};
+
+const rememberTold = (
+  journal: AlarmJournalValue,
+  { key, kind }: typeof Notice.Type,
+  untold: readonly string[]
+): AlarmJournalValue => {
+  const { watch } = journal.sources;
+
+  return key !== "alarm.unwatched" || kind !== "fire" || watch === undefined
+    ? journal
+    : {
+        ...journal,
+        sources: {
+          ...journal.sources,
+          watch: { ...watch, told: [...watch.told, ...untold] },
+        },
+      };
+};
+
 export const alarmCycle = Effect.fn("Alarm.cycle")(function* alarmCycle<R>(
   start: AlarmJournalValue,
   facts: typeof AlarmFacts.Type,
@@ -892,10 +924,16 @@ export const alarmCycle = Effect.fn("Alarm.cycle")(function* alarmCycle<R>(
     sources: observation.sources,
   };
 
-  const readings: Partial<Record<AlarmKeyValue, AlarmReadingValue>> = {
-    ...observation.readings,
-    ...deskWakeReadings(current),
-  };
+  const { history, readings, untold } = watchSources(
+    facts,
+    { ...observation.readings, ...deskWakeReadings(current) },
+    prior.sources.watch,
+    now
+  );
+
+  if (history !== undefined) {
+    current = { ...current, sources: { ...current.sources, watch: history } };
+  }
 
   yield* ports.save(current);
 
@@ -925,7 +963,7 @@ export const alarmCycle = Effect.fn("Alarm.cycle")(function* alarmCycle<R>(
       before,
       reading,
       now,
-      (settings.renotifyMinutes ?? 120) * 60_000
+      renotifyMs(settings, key, untold)
     );
 
     if (sendPage !== undefined) {
@@ -971,6 +1009,7 @@ export const alarmCycle = Effect.fn("Alarm.cycle")(function* alarmCycle<R>(
       text,
     };
 
+    current = rememberTold(current, notice, untold);
     current = countHostedNotice(current, key, next.notice);
     current = rememberMailRecipients(supersedeMail(current, notice), notice);
 

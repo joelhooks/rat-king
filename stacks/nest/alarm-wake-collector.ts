@@ -4,7 +4,7 @@ import type { DeskWakeSighting } from "./alarm-desk-wake.ts";
 import { prepareAlarmMail } from "./alarm-mail.ts";
 import { needsTurnHealth } from "./alarm-stranded.ts";
 import { mergeWakeTargets } from "./alarm-wakes.ts";
-import type { WakeSighting, WakeTarget } from "./alarm-wakes.ts";
+import type { MailCheck, WakeSighting, WakeTarget } from "./alarm-wakes.ts";
 import type { StageConfigValue } from "./stage-config.ts";
 
 const observeWakes = Effect.fn("Alarm.observeWakes")(function* observeWakes(
@@ -103,13 +103,6 @@ const observeWakes = Effect.fn("Alarm.observeWakes")(function* observeWakes(
   return finished;
 }, Effect.scoped);
 
-export interface MailCheck {
-  readonly cut?: { readonly answered: number; readonly total: number };
-  readonly failed?: true;
-  readonly unlisted?: number;
-  readonly wakes: readonly (typeof WakeSighting.Type)[] | null;
-}
-
 export const checkWakeHealth = Effect.fn("Alarm.checkWakeHealth")(
   function* checkWakeHealth(
     config: StageConfigValue,
@@ -149,10 +142,6 @@ export const checkWakeHealth = Effect.fn("Alarm.checkWakeHealth")(
   },
   Effect.orElseSucceed((): MailCheck => ({ failed: true, wakes: null }))
 );
-
-export const collectWakeHealth = (
-  ...args: Parameters<typeof checkWakeHealth>
-) => checkWakeHealth(...args).pipe(Effect.map(({ wakes }) => wakes));
 
 export const collectDeskWakeHealth = Effect.fn("Alarm.collectDeskWakeHealth")(
   function* collectDeskWakeHealth(

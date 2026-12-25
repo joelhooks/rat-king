@@ -11,8 +11,7 @@ import {
   strandedMailLines,
 } from "./alarm-stranded.ts";
 import { checkWakeHealth } from "./alarm-wake-collector.ts";
-import type { MailCheck } from "./alarm-wake-collector.ts";
-import type { WakeSighting } from "./alarm-wakes.ts";
+import type { MailCheck, WakeSighting } from "./alarm-wakes.ts";
 import type { StageConfigValue } from "./stage-config.ts";
 
 export const digestRetirementObservations = Effect.fn(

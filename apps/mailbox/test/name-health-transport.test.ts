@@ -13,7 +13,6 @@ import {
   identity,
 } from "../../../packages/mailbox-client/test/identity.ts";
 import { AlarmSettings } from "../../../stacks/nest/alarm-config.ts";
-import { collectWakeHealth } from "../../../stacks/nest/alarm-wake-collector.ts";
 import { ShipSettings } from "../../../stacks/nest/ship-config.ts";
 import { StageConfig } from "../../../stacks/nest/stage-config.ts";
 import { SecretStore } from "../cli/secrets.ts";
@@ -21,6 +20,7 @@ import { authenticate, ReplayAuthority, staticResolver } from "../src/auth.ts";
 import { nameHealth } from "../src/name-health.ts";
 import { MailboxStore } from "../src/store.ts";
 import { testStoreFor } from "./helpers.ts";
+import { collectWakeHealth } from "./wake-health.ts";
 
 const loopback = NodeHttpServer.layer(createServer, {
   host: "127.0.0.1",

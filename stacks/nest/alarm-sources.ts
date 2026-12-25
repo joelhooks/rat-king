@@ -55,6 +55,7 @@ import {
   uplinkHolds,
 } from "./alarm-uplink.ts";
 import { WakeSighting, WakeTarget } from "./alarm-wakes.ts";
+import { CutCheck, SourceStatuses, WatchHistory } from "./alarm-watched.ts";
 import { Sha, ShipReceipt } from "./ship-config.ts";
 import { sanitizeCandidateStderr } from "./ship-diagnostics.ts";
 import {
@@ -206,9 +207,11 @@ export const AlarmFacts = Schema.Struct({
     Schema.Union([Schema.Literal("off"), Schema.NullOr(SessionsBackupFact)])
   ),
   slots: Schema.NullOr(Schema.Struct({ free: Count, max: Count })),
+  sources: Schema.optionalKey(SourceStatuses),
   stopMemory: Schema.optionalKey(Schema.NullOr(StopMemory)),
   uplink: Schema.optionalKey(UplinkFact),
   wakes: Schema.optionalKey(Schema.NullOr(Schema.Array(WakeSighting))),
+  wakesCut: Schema.optionalKey(CutCheck),
   windows: Schema.optionalKey(Schema.Array(WindowReceipt)),
 });
 
@@ -240,6 +243,7 @@ export const SourceState = Schema.Struct({
   unexplained: Schema.Array(Schema.Finite),
   uplinkLoss: Schema.optionalKey(UplinkLoss),
   wakeTargets: Schema.optionalKey(Schema.Array(WakeTarget)),
+  watch: Schema.optionalKey(WatchHistory),
 });
 
 export const emptySources: typeof SourceState.Type = {
@@ -799,7 +803,13 @@ const digestEvidence = (
 
   const listed =
     failed.length > 0
-      ? `Measurements unavailable: ${failed.join(", ")}`
+      ? `Measurements unavailable: ${failed
+          .map((name) =>
+            name === "digest"
+              ? "digest (no readable result from the last 5 hours)"
+              : name
+          )
+          .join(", ")}`
       : "An alarm measurement was unavailable";
 
   const named = healthOverdue(sources, now)
@@ -1025,6 +1035,7 @@ export const observeAlarms = (
   const disabled = facts.alarmSources;
 
   const observed: typeof Readings.Type = {
+    "alarm.unwatched": unknown,
     "backup.restore-drill": restoreDrillReading(facts.restoreDrill, now),
     "backup.run": facts.backupRun ?? unknown,
     "backup.sessions-index": sessionsBackupReading(facts.sessionsBackup, now),

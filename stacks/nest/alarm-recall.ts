@@ -71,7 +71,7 @@ export const recallCanaryReading = (
   fact: RecallCanaryFactValue | "off" | null | undefined
 ): AlarmReadingValue => {
   if (fact === undefined || fact === "off") {
-    return { status: "ok" };
+    return { status: "off" };
   }
 
   if (fact === null) {

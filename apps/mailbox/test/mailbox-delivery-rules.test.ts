@@ -477,6 +477,60 @@ const deliveryLog = Effect.fnUntraced(function* deliveryLog(
 });
 
 it.effect.prop(
+  "a snapshot verifies linked gaps across pages, cached overlap and a return to contiguous numbering",
+  [epoch, integer(2, 500)],
+  ([at, gap]) =>
+    Effect.gen(function* linked() {
+      const attention = {
+        $type: "sh.mschf.ratking.attention.receipt",
+        operation: "putStatus",
+      };
+
+      const first = { ...attention, seq: 1 };
+      const anchor = { ...attention, previousSeq: first.seq, seq: at };
+      const next = { ...attention, previousSeq: at, seq: at + gap };
+      const last = { ...attention, seq: next.seq + 1 };
+      const cache = {};
+
+      const read = (events: readonly unknown[], throughSeq: number) =>
+        pendingSnapshot(
+          recipient,
+          () => Effect.succeed({ events, throughSeq }),
+          cache
+        );
+
+      expect(yield* read([first, anchor], at)).toEqual([]);
+      expect(yield* read([next, last], last.seq).pipe(Effect.isFailure)).toBe(
+        true
+      );
+      expect(yield* read([anchor, last], last.seq).pipe(Effect.isFailure)).toBe(
+        true
+      );
+      expect(
+        yield* read(
+          [anchor, { ...next, previousSeq: first.seq }, last],
+          last.seq
+        ).pipe(Effect.isFailure)
+      ).toBe(true);
+      expect(
+        yield* pendingSnapshot(
+          recipient,
+          (cursor, after) => {
+            expect(after).toBe(at - 1);
+
+            return Effect.succeed(
+              cursor === undefined
+                ? { cursor: "next", events: [anchor], throughSeq: last.seq }
+                : { events: [next, last], throughSeq: last.seq }
+            );
+          },
+          cache
+        )
+      ).toEqual([]);
+    })
+);
+
+it.effect.prop(
   "a complete paged SQLite log folds repeated deliveries once at the original admission time",
   [epoch, integer(1, 8), serial],
   ([at, repeats, split]) =>
