@@ -55,7 +55,11 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox() {
   const attempts: { readonly at: number; readonly id: string }[] = [];
   const acked: string[] = [];
   const sealed = new Map<string, Defs.EncryptedEnvelopeValue>();
+  const renewals = { failed: 0, worked: 0 };
   let fault = noFault;
+  let listing: Effect.Effect<void> = Effect.void;
+  let lists = 0;
+  let outage = false;
   let releases = 0;
 
   const http = HttpClient.make((request) =>
@@ -67,7 +71,23 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox() {
         ? new TextDecoder().decode(request.body.body)
         : "{}";
 
+      if (nsid.endsWith(".list")) {
+        lists += 1;
+        yield* listing;
+      }
+
       if (nsid.endsWith(".renewLease")) {
+        if (outage) {
+          renewals.failed += 1;
+
+          return HttpClientResponse.fromWeb(
+            request,
+            Response.json({ error: "MailboxUnavailable" }, { status: 503 })
+          );
+        }
+
+        renewals.worked += 1;
+
         const input = yield* Schema.decodeUnknownEffect(
           Schema.fromJsonString(Renew.Input)
         )(body);
@@ -161,7 +181,10 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox() {
         seq,
       })
     );
-    server.notify();
+
+    if (!outage) {
+      server.notify();
+    }
   });
 
   const add = Effect.fn("Test.addAckMail")(function* add(
@@ -175,18 +198,20 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox() {
       serviceDid: "did:web:mailbox.example.invalid",
     }).pipe(Effect.provideService(HttpClient.HttpClient, http));
 
-    const envelope = yield* sender.seal(
-      own.did,
-      (id) =>
-        Schema.encodeSync(PayloadJson)({
-          body: "mail",
-          from,
-          thread: id,
-          to: "tester",
-          ...extra,
-        }),
-      { encrypt: false }
-    );
+    const envelope = yield* sender
+      .seal(
+        own.did,
+        (id) =>
+          Schema.encodeSync(PayloadJson)({
+            body: "mail",
+            from,
+            thread: id,
+            to: "tester",
+            ...extra,
+          }),
+        { encrypt: false }
+      )
+      .pipe(Effect.repeat({ until: ({ aad }) => !sealed.has(aad.messageId) }));
 
     sealed.set(envelope.aad.messageId, envelope);
     yield* post(envelope, "accepted");
@@ -202,6 +227,10 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox() {
       fault = next;
     },
     layer,
+    lists: () => lists,
+    outage: (down: boolean) => {
+      outage = down;
+    },
     redeliver: Effect.suspend(() =>
       Effect.forEach(
         [...sealed].filter(([id]) => !acked.includes(id)),
@@ -210,5 +239,9 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox() {
       )
     ),
     releases: () => releases,
+    renewals,
+    slowLists: (wait: Effect.Effect<void>) => {
+      listing = wait;
+    },
   };
 });

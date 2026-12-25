@@ -10,6 +10,7 @@ import {
   Effect,
   Match,
   Option,
+  Queue,
   Random,
   Schedule,
   Schema,
@@ -76,6 +77,8 @@ const ATTEMPT_MS = Deadline.LEASE_MS;
 const RENEW_FLOOR_MS = 250;
 
 const LEASE_TTL_MS = 300_000;
+
+const RECHECK_SPREAD_MS = 5000;
 
 export const HELD_RETRY_JITTER_MS = 2000;
 
@@ -397,6 +400,8 @@ export const consume = <E, R>(
           );
         });
 
+      const rechecks = yield* Queue.sliding<boolean>(1);
+      let renewalFailed = false;
       let intakeFailureSince: number | null = null;
       let intakeVerifiedAt: number | null = null;
       let checkpoint = options.afterSeq ?? 0;
@@ -503,7 +508,12 @@ export const consume = <E, R>(
           ),
           Effect.tapError((error) =>
             logLease("renew-failed", current, error.reason).pipe(
-              Effect.andThen(retrying(error))
+              Effect.andThen(retrying(error)),
+              Effect.andThen(
+                Effect.sync(() => {
+                  renewalFailed = true;
+                })
+              )
             )
           ),
           Effect.retry(
@@ -558,6 +568,11 @@ export const consume = <E, R>(
 
         yield* recovered(true);
 
+        if (renewalFailed) {
+          renewalFailed = false;
+          yield* Queue.offer(rechecks, true);
+        }
+
         return yield* Effect.void;
       }).pipe(Effect.repeat(Schedule.spaced("0 millis")), Effect.catch(lost));
 
@@ -568,7 +583,11 @@ export const consume = <E, R>(
           checkpoint,
           fence(),
           (error) => retrying(error, true),
-          options.idlePollInterval
+          options.idlePollInterval,
+          Queue.take(rechecks).pipe(
+            Effect.andThen(Random.nextBetween(0, RECHECK_SPREAD_MS)),
+            Effect.flatMap(Effect.sleep)
+          )
         )
       ).pipe(
         Stream.tap(() => recovered(false)),

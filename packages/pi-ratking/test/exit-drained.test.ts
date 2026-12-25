@@ -5,6 +5,7 @@ import { RatKing, ReaderState } from "@rat-king/ratking-client/ratking";
 import type { Deliver } from "@rat-king/ratking-client/ratking";
 import {
   Arbitrary,
+  Clock,
   ConfigProvider,
   Deferred,
   Effect,
@@ -12,10 +13,12 @@ import {
   Layer,
   Option,
   Queue,
+  Random,
   Schema,
 } from "effect";
 import { constVoid } from "effect/Function";
 import { HttpClient } from "effect/http";
+import { TestClock } from "effect/testing";
 import { expect, vi } from "vitest";
 import { SimulatedClock } from "xstate";
 
@@ -28,6 +31,12 @@ import { fakeMailbox, quietSocket } from "./fake-mailbox.ts";
 import { harness } from "./harness.ts";
 import { startSession } from "./start-session.ts";
 import { didOf } from "./thread-fixture.ts";
+import {
+  eventually,
+  pinnedRandom,
+  watchingSleeps,
+  within,
+} from "./watched-clock.ts";
 
 const WINDOW = 60_000;
 
@@ -133,11 +142,7 @@ const desk = Effect.fn("Test.drainDesk")(function* launch(
   };
 });
 
-const until = (check: () => boolean) =>
-  Effect.sleep("2 millis").pipe(
-    Effect.repeat({ until: () => Effect.sync(check) }),
-    Effect.timeout("5 seconds")
-  );
+const HALF_LEASE = 150_000;
 
 const enabled = { RATKING_EXIT_WHEN_DRAINED: "1" };
 
@@ -264,17 +269,25 @@ it.live(
 
       const session = yield* desk(layer, enabled);
 
-      const empty = Queue.take(caughtUp).pipe(
-        Effect.repeat({ until: (drained) => drained }),
-        Effect.timeout("5 seconds")
+      const empty = within(
+        "the inbox to count as empty",
+        Queue.take(caughtUp).pipe(
+          Effect.repeat({ until: (drained) => drained })
+        )
       );
 
       yield* empty;
       const id = yield* box.add("peer");
 
-      yield* until(() => session.displayed() === 1);
+      yield* eventually(
+        "the message to be shown",
+        () => session.displayed() === 1
+      );
       session.shown(id);
-      yield* until(() => box.attempts.length > 1);
+      yield* eventually(
+        "a second acknowledgement",
+        () => box.attempts.length > 1
+      );
       session.clock.increment(3 * WINDOW);
       expect(yield* session.exiting).toBe(false);
       expect(box.releases()).toBe(0);
@@ -289,7 +302,101 @@ it.live(
       expect(yield* session.closed).toBe("live");
       expect(session.displayed()).toBe(1);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  20_000
+  60_000
+);
+
+it.effect.prop(
+  "after a failed lease renewal, Pi asks the server once what it missed: it shows mail whose notice was lost before it exits, and with nothing missed it exits as usual",
+  { missed: Schema.Boolean },
+  ({ missed }) =>
+    watchingSleeps((sleeping) =>
+      Effect.gen(function* prove() {
+        const box = yield* ackMailbox();
+        const clock = yield* Clock.Clock;
+        let drained = false;
+
+        const layer = Layer.effect(
+          RatKing,
+          RatKing.use((king) =>
+            Effect.succeed(
+              RatKing.of({
+                ...king,
+                run: (facts, deliver, observe) =>
+                  king.run(facts, deliver, (value) => {
+                    drained = value;
+                    observe?.(value);
+                  }),
+              })
+            )
+          )
+        ).pipe(
+          Layer.provideMerge(box.layer),
+          Layer.provideMerge(Layer.succeed(Clock.Clock, clock)),
+          Layer.provideMerge(Layer.succeed(Random.Random, pinnedRandom))
+        );
+
+        const session = yield* desk(layer, enabled);
+
+        yield* eventually("the inbox to count as empty", () => drained);
+        const quiet = box.lists();
+        yield* sleeping(HALF_LEASE);
+        yield* TestClock.adjust(HALF_LEASE);
+        yield* eventually("the first renewal", () => box.renewals.worked === 1);
+        yield* sleeping(HALF_LEASE);
+        expect(box.lists()).toBe(quiet);
+        expect(drained).toBe(true);
+
+        box.outage(true);
+        yield* TestClock.adjust(HALF_LEASE);
+        yield* eventually(
+          "the failed renewal",
+          () => box.renewals.failed === 1
+        );
+        yield* eventually(
+          "the inbox to stop counting as empty",
+          () => !drained
+        );
+        const id = missed ? yield* box.add("peer") : undefined;
+        const answered = yield* Deferred.make<boolean>();
+        box.slowLists(Deferred.await(answered).pipe(Effect.asVoid));
+        box.outage(false);
+        yield* TestClock.adjust(yield* sleeping(400));
+        yield* eventually(
+          "the renewal after the outage",
+          () => box.renewals.worked === 2
+        );
+        yield* TestClock.adjust(yield* sleeping(2000));
+        yield* eventually(
+          "the question about missed mail",
+          () => box.lists() === quiet + 1
+        );
+        session.clock.increment(3 * WINDOW);
+        expect(drained).toBe(false);
+        expect(yield* session.exiting).toBe(false);
+
+        yield* Deferred.succeed(answered, true);
+
+        if (id !== undefined) {
+          yield* eventually(
+            "the missed message to be shown",
+            () => session.displayed() === 1
+          );
+          session.clock.increment(3 * WINDOW);
+          expect(yield* session.exiting).toBe(false);
+          session.shown(id);
+          yield* eventually("the missed message to be acknowledged", () =>
+            box.acked.includes(id)
+          );
+        }
+
+        yield* eventually("the inbox to count as empty", () => drained);
+        expect(box.lists()).toBe(quiet + 1);
+        session.clock.increment(WINDOW);
+        expect(yield* TestClock.withLive(session.closed)).toBe("live");
+        expect(session.displayed()).toBe(missed ? 1 : 0);
+      })
+    ).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 4 }, timeout: 60_000 }
 );
 
 it.live.prop(

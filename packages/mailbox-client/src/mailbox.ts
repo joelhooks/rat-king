@@ -384,7 +384,8 @@ export class RatKingMailbox extends Context.Service<
       afterSeq: number,
       fence: LeaseFence,
       onRetry?: (error: MailboxClientError) => Effect.Effect<void>,
-      idlePollInterval?: Duration.Input
+      idlePollInterval?: Duration.Input,
+      recheck?: Effect.Effect<void>
     ) => Stream.Stream<Batch, MailboxClientError>;
     readonly open: (
       envelope: Defs.EncryptedEnvelopeValue,
@@ -763,8 +764,16 @@ export const layer = (
               Effect.mapError(clientError)
             )
         ),
-        watch: (afterSeq, fence, onRetry, idlePollInterval) =>
-          watch(config, poll, afterSeq, fence, onRetry, idlePollInterval),
+        watch: (afterSeq, fence, onRetry, idlePollInterval, recheck) =>
+          watch(
+            config,
+            poll,
+            afterSeq,
+            fence,
+            onRetry,
+            idlePollInterval,
+            recheck
+          ),
       });
     })
   ).pipe(

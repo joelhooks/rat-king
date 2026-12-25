@@ -1,22 +1,18 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import { ACK_RETRY_LIMIT } from "@rat-king/ratking-client/ack-retry";
-import {
-  Clock,
-  Duration,
-  Effect,
-  Fiber,
-  Option,
-  Queue,
-  Random,
-  Schedule,
-  Schema,
-} from "effect";
+import { Clock, Effect, Fiber, Option, Queue, Random, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
 import { ackMailbox } from "./failed-ack-fixture.ts";
 import { startReader } from "./successor-fixture.ts";
+import {
+  eventually,
+  pinnedRandom,
+  watchingSleeps,
+  within,
+} from "./watched-clock.ts";
 
 const facts = {
   alive: () => false,
@@ -26,54 +22,7 @@ const facts = {
   session: "first",
 };
 
-const eventually = (check: () => boolean) =>
-  TestClock.withLive(
-    Effect.suspend(() => (check() ? Effect.void : Effect.fail("waiting"))).pipe(
-      Effect.retry(Schedule.spaced("2 millis")),
-      Effect.timeout("5 seconds")
-    )
-  );
-
-const pinned: Random.Random = {
-  nextDoubleUnsafe: () => 0.4,
-  nextIntUnsafe: () => 1,
-};
-
 const WAITS = [900, 1800, 3600, 7200, 14_400, 28_800];
-
-const watchingWaits = <A, E, R>(
-  proof: (nextWait: Effect.Effect<number>) => Effect.Effect<A, E, R>
-) =>
-  Effect.gen(function* watchClock() {
-    const clock = yield* TestClock.testClockWith(Effect.succeed);
-    const waits = yield* Queue.unbounded<number>();
-
-    const watched: TestClock.TestClock = {
-      adjust: (duration) => clock.adjust(duration),
-      currentTimeMillis: clock.currentTimeMillis,
-      currentTimeMillisUnsafe: () => clock.currentTimeMillisUnsafe(),
-      currentTimeNanos: clock.currentTimeNanos,
-      currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
-      monotonicTimeNanos: clock.monotonicTimeNanos,
-      monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
-      setTime: (timestamp) => clock.setTime(timestamp),
-      sleep: (duration) =>
-        Effect.suspend(() => {
-          const millis = Math.round(Duration.toMillis(duration));
-
-          if (WAITS.includes(millis)) {
-            Queue.offerUnsafe(waits, millis);
-          }
-
-          return clock.sleep(duration);
-        }),
-      withLive: (effect) => clock.withLive(effect),
-    };
-
-    return yield* proof(Queue.take(waits)).pipe(
-      Effect.provideService(Clock.Clock, watched)
-    );
-  });
 
 const settle = TestClock.withLive(Effect.sleep("20 millis"));
 
@@ -91,7 +40,7 @@ const open = Effect.fn("Test.openAckReader")(function* open(
     }
   );
 
-  yield* TestClock.withLive(reader.live.pipe(Effect.timeout("5 seconds")));
+  yield* within(`the ${session} reader to go live`, reader.live);
 
   return {
     ...reader,
@@ -103,11 +52,12 @@ const open = Effect.fn("Test.openAckReader")(function* open(
         )
       )
     ),
-    show: TestClock.withLive(
-      Queue.take(reader.deliveries).pipe(Effect.timeout("5 seconds"))
+    show: within(
+      "the next message to be shown",
+      Queue.take(reader.deliveries)
     ).pipe(
       Effect.tap(({ ack }) =>
-        ack.pipe(Effect.provideService(Random.Random, pinned))
+        ack.pipe(Effect.provideService(Random.Random, pinnedRandom))
       ),
       Effect.map(({ inbound }) => inbound.id)
     ),
@@ -121,7 +71,7 @@ it.effect.prop(
     fault: Schema.Literals(["busy", "drop", "limit"]),
   },
   ({ failures, fault }) =>
-    watchingWaits((nextWait) =>
+    watchingSleeps((sleeping) =>
       Effect.gen(function* retries() {
         const box = yield* ackMailbox();
         const pi = yield* open(box, "first");
@@ -151,16 +101,14 @@ it.effect.prop(
         const waited: number[] = [];
 
         while (waited.length < failures) {
-          const wait = yield* TestClock.withLive(
-            nextWait.pipe(Effect.timeout("5 seconds"))
-          );
+          const wait = yield* sleeping(...WAITS);
 
           expect(tries()).toHaveLength(waited.length + 1);
           waited.push(wait);
           yield* TestClock.adjust(`${wait + 1} millis`);
         }
 
-        yield* eventually(pi.drained);
+        yield* eventually("the inbox to count as empty", pi.drained);
 
         expect(box.acked).toEqual([later, answer]);
         expect(yield* pi.openAsks).toEqual([]);
@@ -202,7 +150,10 @@ it.effect.prop(
       box.fail(() => "none");
       yield* box.redeliver;
       const second = yield* open(box, "second");
-      yield* eventually(second.drained);
+      yield* eventually(
+        "the second reader's inbox to count as empty",
+        second.drained
+      );
 
       expect(box.acked).toEqual([answer]);
       expect(yield* Queue.size(second.deliveries)).toBe(0);
@@ -222,7 +173,7 @@ it.effect(
       box.fail(() => "refuse");
       const id = yield* box.add("peer");
       expect(yield* pi.show).toBe(id);
-      yield* eventually(pi.drained);
+      yield* eventually("the inbox to count as empty", pi.drained);
       yield* TestClock.adjust("10 minutes");
       yield* settle;
       expect(box.attempts).toHaveLength(1);
@@ -232,7 +183,7 @@ it.effect(
 it.effect(
   "past the retry list's limit, an acknowledgement waits for the next lease: Pi still counts its inbox as empty, and the message isn't shown again",
   () =>
-    watchingWaits((nextWait) =>
+    watchingSleeps((sleeping) =>
       Effect.gen(function* overflow() {
         const box = yield* ackMailbox();
         const pi = yield* open(box, "first");
@@ -247,9 +198,9 @@ it.effect(
 
         expect(pi.drained()).toBe(false);
         box.fail(() => "none");
-        yield* nextWait;
+        yield* sleeping(...WAITS);
         yield* TestClock.adjust("1 second");
-        yield* eventually(pi.drained);
+        yield* eventually("the inbox to count as empty", pi.drained);
         expect(box.acked.toSorted()).toEqual(
           shown.slice(0, ACK_RETRY_LIMIT).toSorted()
         );
@@ -257,7 +208,10 @@ it.effect(
 
         yield* box.redeliver;
         const second = yield* open(box, "second");
-        yield* eventually(second.drained);
+        yield* eventually(
+          "the second reader's inbox to count as empty",
+          second.drained
+        );
         expect(box.acked.toSorted()).toEqual(shown.toSorted());
         expect(yield* Queue.size(second.deliveries)).toBe(0);
       })
@@ -280,15 +234,16 @@ it.effect.prop(
 
       const started = yield* Clock.currentTimeMillis;
       const stopping = yield* Effect.forkScoped(pi.stop);
-      yield* eventually(() => box.attempts.length > 1);
+      yield* eventually(
+        "the last try on quitting",
+        () => box.attempts.length > 1
+      );
 
       if (!back) {
         yield* TestClock.adjust("500 millis");
       }
 
-      yield* TestClock.withLive(
-        Fiber.join(stopping).pipe(Effect.timeout("5 seconds"))
-      );
+      yield* within("the reader to stop", Fiber.join(stopping));
       expect((yield* Clock.currentTimeMillis) - started).toBe(back ? 0 : 500);
       expect(box.attempts).toHaveLength(2);
       expect(box.acked).toEqual(back ? [id] : []);

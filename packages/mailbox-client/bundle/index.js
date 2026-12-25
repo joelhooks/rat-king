@@ -5083,7 +5083,7 @@ var socketError = (error) => {
   });
 };
 var socketRetry = (observer) => (error) => error.error === "SocketDisconnected" ? observer?.(error) ?? Effect29.void : Effect29.void;
-var watch = (config, poll, afterSeq, fence, onRetry, idlePollInterval) => Stream.suspend(() => {
+var watch = (config, poll, afterSeq, fence, onRetry, idlePollInterval, recheck = Effect29.never) => Stream.suspend(() => {
   let checkpoint = afterSeq;
   let connections = 0;
   const connection = Stream.unwrap(
@@ -5166,7 +5166,7 @@ var watch = (config, poll, afterSeq, fence, onRetry, idlePollInterval) => Stream
       let catchUp = true;
       return Stream.fromEffectRepeat(
         Effect29.suspend(
-          () => catchUp ? Effect29.void : waitForNoticeOrReconcile
+          () => catchUp ? Effect29.void : Effect29.raceFirst(waitForNoticeOrReconcile, recheck)
         ).pipe(
           Effect29.flatMap(() => poll(checkpoint)),
           Effect29.tap(
@@ -5599,7 +5599,15 @@ var layer = (config, resolverLayer = staticResolver(config.documents)) => Layer5
           Effect30.mapError(clientError)
         )
       ),
-      watch: (afterSeq, fence, onRetry, idlePollInterval) => watch(config, poll, afterSeq, fence, onRetry, idlePollInterval)
+      watch: (afterSeq, fence, onRetry, idlePollInterval, recheck) => watch(
+        config,
+        poll,
+        afterSeq,
+        fence,
+        onRetry,
+        idlePollInterval,
+        recheck
+      )
     });
   })
 ).pipe(
@@ -5755,6 +5763,7 @@ import {
   Effect as Effect32,
   Match as Match3,
   Option as Option5,
+  Queue,
   Random,
   Schedule as Schedule3,
   Schema as Schema52,
@@ -5865,6 +5874,7 @@ var consumerMachine = createMachine({
 var ATTEMPT_MS = LEASE_MS;
 var RENEW_FLOOR_MS = 250;
 var LEASE_TTL_MS = 3e5;
+var RECHECK_SPREAD_MS = 5e3;
 var HELD_RETRY_JITTER_MS = 2e3;
 var heldRetryDelay = (remaining3, jitter) => Math.max(1, Math.min(1e4 - HELD_RETRY_JITTER_MS, remaining3) + jitter);
 var INTAKE_RETRY_FIRST_MS = 250;
@@ -6047,6 +6057,8 @@ var consume = (mailbox, did, handler, options) => Effect32.scoped(
         new MailboxClientError({ error: reason, reason: error.reason })
       );
     });
+    const rechecks = yield* Queue.sliding(1);
+    let renewalFailed = false;
     let intakeFailureSince = null;
     let intakeVerifiedAt = null;
     let checkpoint = options.afterSeq ?? 0;
@@ -6127,7 +6139,12 @@ var consume = (mailbox, did, handler, options) => Effect32.scoped(
         ),
         Effect32.tapError(
           (error) => logLease("renew-failed", current, error.reason).pipe(
-            Effect32.andThen(retrying(error))
+            Effect32.andThen(retrying(error)),
+            Effect32.andThen(
+              Effect32.sync(() => {
+                renewalFailed = true;
+              })
+            )
           )
         ),
         Effect32.retry(
@@ -6171,6 +6188,10 @@ var consume = (mailbox, did, handler, options) => Effect32.scoped(
       );
       yield* logLease("renew", current, "renewed");
       yield* recovered(true);
+      if (renewalFailed) {
+        renewalFailed = false;
+        yield* Queue.offer(rechecks, true);
+      }
       return yield* Effect32.void;
     }).pipe(Effect32.repeat(Schedule3.spaced("0 millis")), Effect32.catch(lost));
     const handed = handoffHistory();
@@ -6179,7 +6200,11 @@ var consume = (mailbox, did, handler, options) => Effect32.scoped(
         checkpoint,
         fence(),
         (error) => retrying(error, true),
-        options.idlePollInterval
+        options.idlePollInterval,
+        Queue.take(rechecks).pipe(
+          Effect32.andThen(Random.nextBetween(0, RECHECK_SPREAD_MS)),
+          Effect32.flatMap(Effect32.sleep)
+        )
       )
     ).pipe(
       Stream2.tap(() => recovered(false)),

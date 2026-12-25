@@ -60,7 +60,8 @@ export const watch = (
   afterSeq: number,
   fence: LeaseFence,
   onRetry?: (error: MailboxClientError) => Effect.Effect<void>,
-  idlePollInterval?: Duration.Input
+  idlePollInterval?: Duration.Input,
+  recheck: Effect.Effect<void> = Effect.never
 ): Stream.Stream<Batch, MailboxClientError> =>
   Stream.suspend(() => {
     let checkpoint = afterSeq;
@@ -175,7 +176,9 @@ export const watch = (
 
         return Stream.fromEffectRepeat(
           Effect.suspend(() =>
-            catchUp ? Effect.void : waitForNoticeOrReconcile
+            catchUp
+              ? Effect.void
+              : Effect.raceFirst(waitForNoticeOrReconcile, recheck)
           ).pipe(
             Effect.flatMap(() => poll(checkpoint)),
             Effect.tap((batch) =>
