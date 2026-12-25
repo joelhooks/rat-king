@@ -8,7 +8,9 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Predicate from "effect/Predicate";
 import * as Record from "effect/Record";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import { Settings } from "./config.ts";
@@ -122,31 +124,73 @@ export const writePrivateJson = Effect.fn("RatKing.writePrivateJson")(
   }
 );
 
-const emptyEntries: EntriesValue = {};
+const emptyEntries: EntriesValue = Object.freeze({});
 
-const readWithCache = Effect.fn("Directory.readEntries")(
-  function* readEntries(
-    file: string,
-    cache?: { current?: { raw: string; entries: EntriesValue } }
-  ) {
+interface CachedFile {
+  readonly entries: EntriesValue;
+  readonly raw: string;
+}
+
+const DirectoryCache = Context.Reference<Map<string, CachedFile>>(
+  "pi-ratking/DirectoryCache",
+  { defaultValue: () => new Map() }
+);
+
+const decodeEntries = Schema.decodeResult(Schema.fromJsonString(Entries), {
+  onExcessProperty: "error",
+});
+
+const deepFreeze = <A>(value: A): A => {
+  if (Predicate.isObjectOrArray(value)) {
+    for (const part of Object.values(value)) {
+      deepFreeze(part);
+    }
+
+    Object.freeze(value);
+  }
+
+  return value;
+};
+
+const sameEntry = Schema.toEquivalence(Entry);
+
+const keepKnown = (known: EntriesValue, decoded: EntriesValue): EntriesValue =>
+  Object.freeze(
+    Object.fromEntries(
+      Object.entries(decoded).map(([name, entry]) => {
+        const before = Object.hasOwn(known, name) ? known[name] : undefined;
+
+        return [
+          name,
+          before !== undefined && sameEntry(before, entry)
+            ? before
+            : deepFreeze(entry),
+        ];
+      })
+    )
+  );
+
+export const readDirectoryEntries = Effect.fn("Directory.readEntries")(
+  function* readEntries(file: string) {
     const fs = yield* FileSystem.FileSystem;
+    const files = yield* DirectoryCache;
 
     return yield* fs.readFileString(file).pipe(
       Effect.flatMap((raw) => {
-        if (cache?.current?.raw === raw) {
-          return Effect.succeed(cache.current.entries);
+        const cached = files.get(file);
+
+        if (cached?.raw === raw) {
+          return Effect.succeed(cached.entries);
         }
 
-        return Schema.decodeEffect(Schema.fromJsonString(Entries))(raw, {
-          onExcessProperty: "error",
-        }).pipe(
-          Effect.tap((decoded) =>
-            Effect.sync(() => {
-              if (cache !== undefined) {
-                cache.current = { entries: decoded, raw };
-              }
-            })
-          )
+        return Effect.fromResult(
+          Result.map(decodeEntries(raw), (decoded) => {
+            const entries = keepKnown(cached?.entries ?? emptyEntries, decoded);
+
+            files.set(file, { entries, raw });
+
+            return entries;
+          })
         );
       }),
       Effect.catchReason("PlatformError", "NotFound", () =>
@@ -161,8 +205,6 @@ const readWithCache = Effect.fn("Directory.readEntries")(
       })
   )
 );
-
-export const readDirectoryEntries = (file: string) => readWithCache(file);
 
 export const configuredDocuments = Effect.fn("Directory.configuredDocuments")(
   function* configuredDocuments(files: readonly string[]) {
@@ -244,7 +286,7 @@ export const directoryLayer = Layer.effect(
         Effect.provideService(Path.Path, path)
       );
 
-    const readEntries = readWithCache(settings.directory, {}).pipe(
+    const readEntries = readDirectoryEntries(settings.directory).pipe(
       Effect.provideService(FileSystem.FileSystem, fs)
     );
 

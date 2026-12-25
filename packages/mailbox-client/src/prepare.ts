@@ -153,6 +153,32 @@ const directIntent = { wakeReason: "to", woke: true } as const;
 const sameDocument = (a: PeerDocument, b: PeerDocument) =>
   base64url(canonical(a)) === base64url(canonical(b));
 
+const neverChanges = (document: PeerDocument) =>
+  [
+    document,
+    document.authentication,
+    document.keyAgreement,
+    document.verificationMethod,
+    ...document.verificationMethod.flatMap((method) => [
+      method,
+      method.publicKeyJwk,
+    ]),
+  ].every((part) => Object.isFrozen(part));
+
+const checkedForever = new WeakMap<PeerDocument, PeerDocument>();
+
+const checkPeer = Effect.fnUntraced(function* checkPeer(value: PeerDocument) {
+  const peer = yield* Schema.decodeUnknownEffect(Document)(value);
+
+  yield* Schema.decodeUnknownEffect(Schema.toType(Defs.DidDocument))(value);
+
+  if (neverChanges(value)) {
+    checkedForever.set(value, peer);
+  }
+
+  return peer;
+}, Effect.mapError(clientError));
+
 export const prepare = Effect.fn("Mailbox.prepare")(function* prepare(
   options: PrepareOptions
 ) {
@@ -165,9 +191,7 @@ export const prepare = Effect.fn("Mailbox.prepare")(function* prepare(
   const peers = new Map<string, PeerDocument>();
 
   for (const value of options.peers) {
-    const peer = yield* Schema.decodeUnknownEffect(Document)(value).pipe(
-      Effect.mapError(clientError)
-    );
+    const peer = checkedForever.get(value) ?? (yield* checkPeer(value));
 
     const existing = peers.get(peer.id);
 
@@ -183,9 +207,7 @@ export const prepare = Effect.fn("Mailbox.prepare")(function* prepare(
   );
 
   const config = {
-    documents: yield* Schema.decodeUnknownEffect(
-      Schema.Array(Schema.toType(Defs.DidDocument))
-    )(options.peers).pipe(Effect.mapError(clientError)),
+    documents: [],
     endpoint: options.endpoint,
     identity,
     serviceDid: options.serviceDid,

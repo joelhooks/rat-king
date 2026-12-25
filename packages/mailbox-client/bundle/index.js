@@ -7215,6 +7215,25 @@ var failure2 = (reason) => new MailboxClientError({ reason });
 var invalidPeer = (reason) => new MailboxClientError({ error: "InvalidPeerDocument", reason });
 var directIntent = { wakeReason: "to", woke: true };
 var sameDocument = (a, b) => base64url2(canonical(a)) === base64url2(canonical(b));
+var neverChanges = (document) => [
+  document,
+  document.authentication,
+  document.keyAgreement,
+  document.verificationMethod,
+  ...document.verificationMethod.flatMap((method) => [
+    method,
+    method.publicKeyJwk
+  ])
+].every((part) => Object.isFrozen(part));
+var checkedForever = /* @__PURE__ */ new WeakMap();
+var checkPeer = Effect41.fnUntraced(function* checkPeer2(value) {
+  const peer = yield* Schema64.decodeUnknownEffect(Document)(value);
+  yield* Schema64.decodeUnknownEffect(Schema64.toType(DidDocument))(value);
+  if (neverChanges(value)) {
+    checkedForever.set(value, peer);
+  }
+  return peer;
+}, Effect41.mapError(clientError));
 var prepare = Effect41.fn("Mailbox.prepare")(function* prepare2(options) {
   const identity = identities.get(options.own);
   if (identity === void 0) {
@@ -7222,9 +7241,7 @@ var prepare = Effect41.fn("Mailbox.prepare")(function* prepare2(options) {
   }
   const peers = /* @__PURE__ */ new Map();
   for (const value of options.peers) {
-    const peer = yield* Schema64.decodeUnknownEffect(Document)(value).pipe(
-      Effect41.mapError(clientError)
-    );
+    const peer = checkedForever.get(value) ?? (yield* checkPeer(value));
     const existing = peers.get(peer.id);
     if (existing !== void 0 && !sameDocument(existing, peer)) {
       return yield* failure2("Conflicting peer documents");
@@ -7235,9 +7252,7 @@ var prepare = Effect41.fn("Mailbox.prepare")(function* prepare2(options) {
     (did) => Effect41.sync(() => peers.get(did))
   );
   const config = {
-    documents: yield* Schema64.decodeUnknownEffect(
-      Schema64.Array(Schema64.toType(DidDocument))
-    )(options.peers).pipe(Effect41.mapError(clientError)),
+    documents: [],
     endpoint: options.endpoint,
     identity,
     serviceDid: options.serviceDid
