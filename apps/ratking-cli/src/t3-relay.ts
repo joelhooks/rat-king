@@ -851,16 +851,20 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
     let bytes = 0;
 
-    for (const entry of [
-      ...entries.filter((candidate) => !short.has(candidate)),
-      ...short,
-    ]) {
+    const inOrder = [plan.urgent, [...plan.wake, ...plan.ride]].flatMap(
+      (group) => [
+        ...group.filter((entry) => !short.has(entry)),
+        ...group.filter((entry) => short.has(entry)),
+      ]
+    );
+
+    for (const entry of inOrder) {
       const quote = short.has(entry)
         ? `${listing ? "" : `${listHeader}\n`}${listMail(entry.mail)}`
         : quoteMail(entry.mail);
 
       const size = Buffer.byteLength(quote);
-      const gap = listing ? "\n" : "\n\n";
+      const gap = listing && short.has(entry) ? "\n" : "\n\n";
       const next = `${text}${batch.length === 0 ? "" : gap}${quote}`;
       const tooLong = limit.size(next) > limit.most;
 

@@ -47,7 +47,7 @@ const providerProof = `SELECT 1 FROM orchestration_v2_projection_messages m
   WHERE m.thread_id = ? AND m.message_id = ? AND m.role = 'user'
     AND CASE WHEN ? IS NULL THEN EXISTS (
       SELECT 1 FROM json_each(a.payload_json, '$.contextMessageIds') WHERE value = m.message_id
-    ) ELSE m.run_id = ? AND a.run_id = m.run_id END
+    ) ELSE a.run_id = m.run_id END
     AND t.started_at IS NOT NULL AND t.status <> 'pending'
     AND json_extract(t.payload_json, '$.promptDropped') IS NOT 1
     AND (
@@ -77,7 +77,7 @@ const delivered = (file: string, thread: string, replies: readonly Reply[]) =>
       return replies.every(
         ({ messageId, runId }) =>
           messageId !== null &&
-          query.get(thread, messageId, runId, runId) !== undefined
+          query.get(thread, messageId, runId) !== undefined
       );
     } finally {
       db.close();

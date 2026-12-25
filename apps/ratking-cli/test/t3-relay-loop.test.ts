@@ -5637,7 +5637,7 @@ it.effect(
 );
 
 const HandledMail = Schema.Struct({
-  kind: Schema.Literals(["ask", "copy", "message", "reply"]),
+  kind: Schema.Literals(["ask", "copy", "forwarded", "message", "reply"]),
   printed: Schema.Boolean,
   replied: Schema.Literals(["no", "no", "to its sender", "to someone else"]),
   sender: Schema.Literals([
@@ -5651,6 +5651,20 @@ const HandledMail = Schema.Struct({
   ]),
 });
 
+const handledExtra = {
+  ask: {},
+  copy: {},
+  forwarded: {
+    relay: {
+      did: "did:web:router.agents.example.invalid",
+      encrypted: false,
+      name: "router",
+    },
+  },
+  message: {},
+  reply: { kind: "reply" },
+};
+
 const personNames = new Set([
   "example/joel",
   "joel-phone",
@@ -5659,7 +5673,7 @@ const personNames = new Set([
 ]);
 
 it.effect.prop(
-  "every message goes to the thread in full, or on the short list if the thread printed it and it is neither an ask nor from a person, or is left out if the thread already replied to it",
+  "every message goes to the thread in full, or on the short list if the thread printed it and it is neither an ask, forwarded, nor from a person, or is left out if the thread already replied to it",
   [
     Arbitrary.schema(
       Schema.Struct({
@@ -5705,7 +5719,7 @@ it.effect.prop(
         yield* rig.add(index + 1, sender, "verified", {
           ask: kind === "ask",
           cc: kind === "copy",
-          extra: kind === "reply" ? { kind: "reply" } : {},
+          extra: handledExtra[kind],
         });
       }
 
@@ -5756,6 +5770,7 @@ it.effect.prop(
           return printed &&
             !printedFault &&
             kind !== "ask" &&
+            kind !== "forwarded" &&
             !personNames.has(sender)
             ? "listed x1"
             : "in full x1";
@@ -5791,6 +5806,78 @@ it.effect(
       yield* TestClock.adjust("2 minutes");
       expect(rig.actual.sent).toEqual([[2], [3]]);
       expect(rig.actual.texts[1]).not.toContain("Left out");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
+  ["33 short messages", 33, 10],
+  ["6 long messages", 6, 30_000],
+] as const)(
+  "urgent mail the thread already printed is in the turn it starts, with %s waiting too",
+  ([, waiting, size]) =>
+    Effect.gen(function* urgentFirst() {
+      const rig = yield* busyRig();
+      rig.state.saves = false;
+      rig.state.printed = new Set(["mail-1", "mail-500"]);
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      rig.joelSpeaks();
+
+      for (let id = 1; id <= waiting; id += 1) {
+        yield* rig.add(id, "sender", "verified", { bulk: "x".repeat(size) });
+      }
+
+      yield* rig.add(500, "vip");
+      yield* rig.turnEnds;
+      yield* TestClock.adjust("1 minute");
+      expect(rig.actual.sent[0]?.[0]).toBe(500);
+      expect(rig.actual.sent[0]).toContain(2);
+      expect(rig.actual.sent[0]).not.toContain(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "urgent mail the thread already printed is in the first save, ahead of longer mail",
+  () =>
+    Effect.gen(function* urgentSavedFirst() {
+      const rig = yield* busyRig();
+      rig.state.printed = new Set(["mail-500"]);
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      rig.joelSpeaks();
+
+      for (let id = 1; id <= 8; id += 1) {
+        yield* rig.add(id, "sender", "verified", { bulk: "x".repeat(9000) });
+      }
+
+      yield* rig.add(500, "vip");
+      yield* TestClock.adjust("150 seconds");
+      expect(savedIds(rig)[0]?.[0]).toBe(500);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "printed mail comes last among the urgent mail and last among the rest, and only it is shortened",
+  () =>
+    Effect.gen(function* groupOrder() {
+      const rig = yield* busyRig();
+      rig.state.saves = false;
+      rig.state.printed = new Set(["mail-1", "mail-3"]);
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      rig.joelSpeaks();
+      yield* rig.add(1);
+      yield* rig.add(2);
+      yield* rig.add(3, "vip");
+      yield* rig.add(4, "vip");
+      yield* rig.turnEnds;
+      yield* TestClock.adjust("1 minute");
+      expect(rig.actual.sent).toEqual([[4, 3, 2, 1]]);
+
+      const [text = ""] = rig.actual.texts;
+      expect(text.match(/only a line of each is here/gu)).toHaveLength(2);
+      expect(text.match(/body-\d/gu)).toEqual(["body-4", "body-2"]);
+      expect(text).toMatch(/"id":"mail-3".*\n\n/u);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 

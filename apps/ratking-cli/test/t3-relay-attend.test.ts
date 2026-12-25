@@ -588,8 +588,20 @@ it.effect.prop(
       );
       expect(yield* check()).toBe(dropped ? "arrived" : "delivered");
 
+      projection.exec(`
+        UPDATE orchestration_v2_projection_provider_turns SET payload_json = '{"promptDropped":true}';
+        INSERT INTO orchestration_v2_projection_runs
+          SELECT thread_id, 'retry', 'completed' FROM orchestration_v2_projection_runs;
+        INSERT INTO orchestration_v2_projection_run_attempts
+          SELECT thread_id, 'retry', 'retry-attempt', 1, '{}'
+          FROM orchestration_v2_projection_run_attempts;
+        INSERT INTO orchestration_v2_projection_provider_turns
+          SELECT thread_id, 'retry-attempt', 'retry-turn', started_at, 'completed', '{}'
+          FROM orchestration_v2_projection_provider_turns;
+      `);
+      expect(yield* check([direct])).toBe("arrived");
       projection.exec(
-        "UPDATE orchestration_v2_projection_provider_turns SET payload_json = '{}'"
+        "UPDATE orchestration_v2_projection_messages SET run_id = 'retry'"
       );
       expect(yield* check([direct])).toBe("delivered");
 

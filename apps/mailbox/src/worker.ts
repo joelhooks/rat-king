@@ -100,6 +100,7 @@ import { nameHealth } from "./name-health.ts";
 import { seedNameStateNsid } from "./name-state-seed.ts";
 import { NameState, Ticket, TicketReply } from "./name-state.ts";
 import { mailboxCall } from "./name-tickets.ts";
+import { oneAtATime } from "./one-at-a-time.ts";
 import {
   observeIssuerRead,
   lookupReach,
@@ -247,6 +248,8 @@ const flushTraffic = Effect.fn("Traffic.flush")(function* flush(
   });
 });
 
+const transactionLimit = "35 seconds";
+
 export class Mailbox extends DurableObject<Bindings> {
   protected readonly store;
   protected readonly extraDeadline:
@@ -311,6 +314,7 @@ export class Mailbox extends DurableObject<Bindings> {
         ),
       () => trafficWatermark(this.sql)
     );
+    const takeTurn = oneAtATime(transactionLimit);
     this.store = sqliteStore(
       this.sql,
       recipient,
@@ -330,33 +334,35 @@ export class Mailbox extends DurableObject<Bindings> {
         transaction: (operation, shouldArm) => {
           const deadlineFor = this.extraDeadline;
 
-          return ctx.storage.transaction((tx) =>
-            Effect.runPromise(
-              Effect.gen(function* mailboxCommit() {
-                const result = operation();
+          return takeTurn(
+            (commit) => ctx.storage.transaction(commit),
+            (tx: DurableObjectTransaction) =>
+              Effect.runPromise(
+                Effect.gen(function* mailboxCommit() {
+                  const result = operation();
 
-                const outbox = shouldArm();
+                  const outbox = shouldArm();
 
-                if (outbox || deadlineFor) {
-                  const alarm = yield* Effect.promise(() => tx.getAlarm());
-                  const now = yield* Clock.currentTimeMillis;
+                  if (outbox || deadlineFor) {
+                    const alarm = yield* Effect.promise(() => tx.getAlarm());
+                    const now = yield* Clock.currentTimeMillis;
 
-                  const deadline = Math.min(
-                    outbox ? now + 1000 : Number.POSITIVE_INFINITY,
-                    deadlineFor?.(now, false) ?? Number.POSITIVE_INFINITY
-                  );
+                    const deadline = Math.min(
+                      outbox ? now + 1000 : Number.POSITIVE_INFINITY,
+                      deadlineFor?.(now, false) ?? Number.POSITIVE_INFINITY
+                    );
 
-                  if (
-                    Number.isFinite(deadline) &&
-                    (alarm === null || alarm > deadline)
-                  ) {
-                    yield* Effect.promise(() => tx.setAlarm(deadline));
+                    if (
+                      Number.isFinite(deadline) &&
+                      (alarm === null || alarm > deadline)
+                    ) {
+                      yield* Effect.promise(() => tx.setAlarm(deadline));
+                    }
                   }
-                }
 
-                return result;
-              })
-            )
+                  return result;
+                })
+              )
           );
         },
       }
