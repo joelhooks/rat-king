@@ -113,6 +113,36 @@ A tick while the store is stopped is skipped and doesn't mark the unit as failed
 
 Run it by hand, whether or not it is due, with `/usr/bin/python3 ~/.local/share/rat-king/bin/chunk-check.py --now`. Passes and volume errors are recorded in `~/.local/state/storage-maintenance/<store unit>.chunk-check.json`.
 
+## Capacity-file check
+
+celld keeps one small file in the store, `fleet/capacity-v1.json`, and rewrites it about every ten seconds. While celld can't use that file, paging and balancing are off. Mail doesn't need the file, so nothing else fails. `capacity-check.py` turns that into a failed unit. Only the dedicated cells stack declares it; the mail store has no part of it.
+
+`rat-king-capacity-check.timer` fires every five minutes, at minutes ending in 3 and 8, from 6:03 AM to 12:58 AM Pacific. Nothing runs between 1:00 and 6:00 AM, and a missed look is not caught up. Each look reads the file once through the filer, and once more two seconds later if the first read was bad:
+
+- **A sample five minutes old or less** passes. While celld is refreshing the file, the sample it is replacing counts, as it does for celld.
+- **A sample over five minutes old** fails at once.
+- **Anything else** is noted, and fails if the next look is bad too: the file is missing, damaged or unreadable, has no sample in it, or holds a server record without the name and expiry celld requires, its sample is dated in the future, or the store doesn't send it within about ten seconds.
+
+Two bad looks count as in a row only when they are at most eight minutes apart. A bad look before the quiet hours therefore never counts as the first of the two after them. If the check was failing at 12:58 AM and the fault is still there, 6:03 AM clears the unit and 6:08 AM fails it again.
+
+A look does nothing for ten minutes after celld or the store starts, and says so with `"looked": false`. A look while either is stopped is skipped and doesn't mark the unit as failed. Stopping either during a look ends the look without a failure.
+
+celld writes the file only once a Worker has been deployed, so a brand-new instance fails this check until its first deploy.
+
+The journal names the fault and the sample's age, never what is in the file. When it alarms, read the journal first:
+
+- **The store gave no answer, or too slowly:** find out why the store has stalled. The file may be fine.
+- **Damaged, or the store answered 500:** celld can't replace a file it can't read. Move it into a top-level `quarantine-<date>` folder in the bucket and celld writes a new one within seconds. Don't delete it.
+- **Not refreshed:** the file is readable, so look at celld's own log.
+
+It doesn't check the rest of a server record, such as the load figures inside it. celld refuses the whole file when those are malformed, and this check would still call it good. celld drops a server's record once it hasn't been rewritten for 90 seconds, so that lasts only while something keeps writing bad ones.
+
+**A frozen store won't raise this alarm, and can clear one that is already up.** celld keeps restarting while it waits for the store, so systemd never marks it failed and every look is skipped. A skipped look also clears a failed unit, so a cleared alarm isn't proof of a fix: look for a line with `"good": true` in the journal. Watch the store and celld from outside for a freeze.
+
+If you remove the check while it is failed, systemd keeps listing it. Clear that with `systemctl --user reset-failed <instance>-capacity-check.service`.
+
+It reads through the filer, so it doesn't see a fault in the S3 port alone unless the sample goes stale. It keeps its last look in `~/.local/state/storage-maintenance/<celld unit>.capacity-check.json`, and fails if it can't write that.
+
 ## Qualification and rollback
 
 The property test runs the real Python functions against fake HTTP responses. It covers generated retention ages, pagination, path confinement, boundary-day preservation, malformed-listing refusal, read-only diagnostics, the alarm edges (free 15, 16, 64, 65), the grow edges (writable 3 and 4, free 64 and 65), grow errors and non-`count` responses, and that `diagnose` never POSTs. `storage-fresh-start.test.ts` runs the default and named scripts on a fake clock with fake systemd answers. It covers a fresh start that becomes ready, one that never does, a crash-restarted store, a filer that never answers, sequences of clean restarts, a store restarted during the wait, a crash while the record is written, a record that cannot be deleted, missing counters long after start, unprovable start times and other malformed counters. It also validates the unit declarations and celld's exit diagnostic hook.

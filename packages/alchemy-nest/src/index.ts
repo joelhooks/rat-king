@@ -37,6 +37,12 @@ export type { BucketOutput } from "./object-store.ts";
 export { Celld } from "./celld.ts";
 
 export {
+  capacityCheckScript,
+  capacityCheckTimer,
+  capacityCheckUnit,
+} from "./capacity-check.ts";
+
+export {
   chunkCheckScript,
   chunkCheckTimer,
   chunkCheckUnit,
