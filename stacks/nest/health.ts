@@ -131,6 +131,7 @@ export const Facts = Schema.Struct({
         retentionRefused: Schema.optionalKey(Schema.Boolean),
         snapshotCapacity: Schema.optionalKey(Schema.Boolean),
         stopMs: Schema.NullOr(Count),
+        syncFallback: Schema.optionalKey(Schema.Boolean),
       })
     ),
     newest: Schema.NullOr(
@@ -580,29 +581,35 @@ const backupFindings = (facts: HealthFacts): Findings => {
     failures.push(`newest backup ${newest.ageHours.toFixed(1)} h old`);
   }
 
-  if (lastRun !== null && lastRun.result !== "success") {
+  if (lastRun === null) {
+    return { failures, maintenance, warnings };
+  }
+
+  if (lastRun.result !== "success") {
     warnings.push(`last backup run ${lastRun.result}`);
   }
 
-  if (lastRun?.precopyCapacity === true) {
+  if (lastRun.precopyCapacity === true) {
     warnings.push(
       "backup precopy capacity exceeded; inspect storage throughput"
     );
   }
 
-  if (lastRun?.snapshotCapacity === true) {
+  if (lastRun.syncFallback === true) {
+    warnings.push(
+      "backup used a host-wide sync; inspect BACKUP_SYNC_FALLBACK in the backup journal"
+    );
+  }
+
+  if (lastRun.snapshotCapacity === true) {
     warnings.push("backup snapshot used >75% of its stop budget");
   }
 
-  if (lastRun?.retentionRefused === true) {
+  if (lastRun.retentionRefused === true) {
     warnings.push("backup retention refused");
   }
 
-  if (
-    lastRun !== null &&
-    lastRun.stopMs !== null &&
-    lastRun.stopMs > stopMsLimit
-  ) {
+  if (lastRun.stopMs !== null && lastRun.stopMs > stopMsLimit) {
     warnings.push(`backup stop ${lastRun.stopMs} ms`);
   }
 
@@ -1177,6 +1184,7 @@ export const collectHealth = Effect.fn("Nest.health")(function* collectHealth(
         retentionRefused: retentionRefusedFrom(journal),
         snapshotCapacity: /\bBACKUP_SNAPSHOT_CAPACITY\b/u.test(journal),
         stopMs: stopMsFrom(journal),
+        syncFallback: /\bBACKUP_SYNC_FALLBACK\b/u.test(journal),
       },
     };
   });

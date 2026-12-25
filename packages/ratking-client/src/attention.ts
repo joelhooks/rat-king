@@ -9,6 +9,7 @@ import {
   Schema,
   Semaphore,
 } from "effect";
+import { Digest } from "effect/crypto";
 
 import {
   fromBasisPoints,
@@ -20,6 +21,7 @@ import type { Levers, Verdict } from "./attend.ts";
 import { Settings } from "./config.ts";
 import { withPrefsLock } from "./prefs-lock.ts";
 import type { PrefsEditReentered } from "./prefs-lock.ts";
+import { replacePrivateFile } from "./private-file.ts";
 import type { NotDelivered } from "./ratking.ts";
 
 export interface AttentionChange {
@@ -183,7 +185,32 @@ export const filterHits = Effect.gen(function* filterHits() {
       )
     );
 
-  return yield* Schema.decodeUnknownEffect(Schema.fromJsonString(Hits))(text);
+  return yield* Schema.decodeUnknownEffect(Schema.fromJsonString(Hits))(
+    text
+  ).pipe(
+    Effect.catchTag("SchemaError", () =>
+      Effect.gen(function* resetDamagedHits() {
+        const path = yield* Path.Path;
+
+        const mark = yield* Digest.Digest.use((digest) =>
+          digest.digestHex(Digest.sha256, new TextEncoder().encode(text))
+        ).pipe(Effect.provide(Digest.layerWebCrypto));
+
+        yield* replacePrivateFile(
+          fs,
+          path,
+          `${file}.damaged-${mark.slice(0, 16)}`,
+          text
+        );
+        yield* replacePrivateFile(fs, path, file, "{}");
+        yield* Effect.logWarning(
+          "Damaged filter counts saved beside hits.json. Counts restarted at zero."
+        );
+
+        return {};
+      })
+    )
+  );
 });
 
 export const countFilterHit = Effect.fn("Attention.countFilterHit")(
@@ -205,17 +232,15 @@ export const countFilterHit = Effect.fn("Attention.countFilterHit")(
         const file = yield* hitFile;
         const directory = path.dirname(file);
         const hits = yield* filterHits;
-        const temp = `${file}.tmp`;
 
         yield* fs.makeDirectory(directory, { mode: 0o700, recursive: true });
         yield* fs.chmod(directory, 0o700);
-        yield* fs.writeFileString(
-          temp,
-          JSON.stringify(nextFilterHits(hits, id)),
-          { mode: 0o600 }
+        yield* replacePrivateFile(
+          fs,
+          path,
+          file,
+          JSON.stringify(nextFilterHits(hits, id))
         );
-        yield* fs.chmod(temp, 0o600);
-        yield* fs.rename(temp, file);
       })
     );
   }

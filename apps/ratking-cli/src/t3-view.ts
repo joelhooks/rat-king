@@ -1,5 +1,6 @@
 import { Verdicts } from "@rat-king/ratking-client/attend";
 import type { Verdict } from "@rat-king/ratking-client/attend";
+import { answerRef, copied } from "@rat-king/ratking-client/local-asks";
 import { senderLabel } from "@rat-king/ratking-client/quoted-mail";
 import { DateTime, Effect, Option, Schema } from "effect";
 
@@ -38,24 +39,6 @@ export const replyAll = (received: Received, own: string) =>
         : [received.from, received.to, ...(received.ccNames ?? [])]
     ),
   ].filter((name): name is string => name !== undefined && name !== own);
-
-const copied = (received: Received) =>
-  received.cc === true || (!("record" in received) && received.copy === true);
-
-export const answerRef = (received: Received): MailRow["answer"] => {
-  if (
-    "record" in received ||
-    copied(received) ||
-    !received.verified ||
-    received.kind === "ask" ||
-    received.kind === "data" ||
-    Option.isNone(received.replyTo)
-  ) {
-    return undefined;
-  }
-
-  return { parent: received.replyTo.value, signer: received.did };
-};
 
 export const mailRow = (
   received: Received,

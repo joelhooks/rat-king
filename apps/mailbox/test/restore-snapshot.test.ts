@@ -2,7 +2,7 @@ import { fileURLToPath, URL } from "node:url";
 
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { Effect, Exit, Schema } from "effect";
+import { Effect, Exit, Logger, Schema } from "effect";
 import { expect } from "vitest";
 
 import { HostError } from "../../../packages/alchemy-nest/src/host-shell.ts";
@@ -36,7 +36,14 @@ const source = `20260101T000000.000000Z-${"a".repeat(32)}`;
 
 it.effect.each([
   ["4", "success"],
+  ["4", "checksum"],
   ["5", "success"],
+  ["5", "sync-fallback"],
+  ["5", "sync-io"],
+  ["5", "sync-io-space"],
+  ["5", "sync-io-quota"],
+  ["5", "sync-io-readonly"],
+  ["5", "sync-io-damaged"],
   ["4", "extra-line"],
   ["5", "extra-blank-line"],
   ["4", "cleanup-failure"],
@@ -48,6 +55,7 @@ it.effect.each([
   Effect.gen(function* lockedRestore() {
     const local = yield* localExec;
 
+    const journal: string[] = [];
     const commands: string[][] = [];
 
     const shell: Pick<Interface, "exec"> = {
@@ -111,9 +119,52 @@ it.effect.each([
       "/fixture/backup",
       home,
       source
-    ).pipe(Effect.exit);
+    ).pipe(
+      Effect.exit,
+      Effect.provide(
+        Logger.layer([
+          Logger.make(({ message }) => {
+            journal.push(
+              (Array.isArray(message) ? message : [message]).join(" ")
+            );
+          }),
+        ])
+      )
+    );
 
-    if (fault === "success" || fault === "cleanup-failure") {
+    expect(journal.join("\n")).not.toContain("/private/restore-fixture/");
+
+    if (fault === "checksum") {
+      expect(result).toHaveProperty(
+        "cause.reasons.0.error.reason",
+        expect.stringContaining("fetch-failed")
+      );
+      expect(journal.join("\n")).not.toContain("io-error");
+    }
+
+    if (fault.startsWith("sync-io")) {
+      expect(journal).toContain(
+        "BACKUP_SYNC_FAILED reason=io-error action=restore-stopped"
+      );
+      expect(result).toHaveProperty(
+        "cause.reasons.0.error.reason",
+        expect.stringMatching(
+          /It did not stop mail or change any live mail data\. Check whether mail is running.*old disk error.*safe to run the same restore command again.*treat the disk as faulty/u
+        )
+      );
+    }
+
+    if (fault === "sync-fallback") {
+      expect(journal).toContain(
+        "BACKUP_SYNC_FALLBACK reason=exit:1 action=global-sync"
+      );
+    }
+
+    if (
+      fault === "success" ||
+      fault === "cleanup-failure" ||
+      fault === "sync-fallback"
+    ) {
       expect(Exit.isSuccess(result)).toBe(true);
       expect(commands).toEqual(restartCommands);
     } else {

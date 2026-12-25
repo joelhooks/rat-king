@@ -1,7 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 
 import * as Deadline from "@rat-king/mailbox-client/deadline";
-import { recordedAsk } from "@rat-king/ratking-client/local-asks";
+import { answerRef, recordedAsk } from "@rat-king/ratking-client/local-asks";
 import { Inbox, isMessageId } from "@rat-king/ratking-client/ratking";
 import { Clock, Config, Effect, Option, Path } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
@@ -11,7 +11,6 @@ import { emit, refuse } from "./output.ts";
 import { toggle, Wiring } from "./session.ts";
 import { openJournalReadOnly } from "./t3-journal.ts";
 import type { journal } from "./t3-journal.ts";
-import { answerRef } from "./t3-view.ts";
 import { local, t3Database } from "./t3-wake.ts";
 import { t3Thread, threadSigner } from "./t3.ts";
 

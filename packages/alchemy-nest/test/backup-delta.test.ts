@@ -25,8 +25,6 @@ with tempfile.TemporaryDirectory() as tmp:
     for name in ['celld', 'seaweedfs']:
         (data/name).mkdir()
     subprocess.run = lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, 'ActiveState=inactive\nResult=success\n', '')
-    os.sync = lambda: None
-    os.syncfs = lambda fd: None
     def put(key, value):
         target = data/key
         target.parent.mkdir(parents=True, exist_ok=True)

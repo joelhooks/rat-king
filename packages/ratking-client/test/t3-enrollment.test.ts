@@ -5,6 +5,7 @@ import { it } from "@effect/vitest";
 import {
   Arbitrary,
   ConfigProvider,
+  Deferred,
   Effect,
   FileSystem,
   Layer,
@@ -1061,9 +1062,20 @@ it.live.prop(
       const where = yield* project("git", base, base);
       const secrets = new Map<string, string>();
 
+      const bothAdding = yield* Deferred.make<null>();
+      const adding = new Set<string>();
+
       const store = SecretStore.of({
         add: (key, value) =>
-          Effect.sleep("1500 millis").pipe(
+          Effect.gen(function* overlap() {
+            adding.add(key);
+
+            if (adding.size === 2) {
+              yield* Deferred.succeed(bothAdding, null);
+            }
+
+            yield* Deferred.await(bothAdding);
+          }).pipe(
             Effect.andThen(
               Effect.sync(() => {
                 secrets.set(key, Redacted.value(value));
@@ -1093,8 +1105,9 @@ it.live.prop(
 
       const minted = yield* Effect.all([mint("aaaaaaaa"), mint("bbbbbbbb")], {
         concurrency: "unbounded",
-      }).pipe(Effect.timeout("2500 millis"));
+      });
 
+      expect(adding.size).toBe(2);
       expect(minted.map((each) => each.record.row)).toEqual([
         "t3-aaaaaaaa",
         "t3-bbbbbbbb",

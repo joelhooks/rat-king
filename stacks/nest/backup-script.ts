@@ -77,14 +77,22 @@ def sync_directory(path):
     finally:
         os.close(fd)
 def sync_staged(staging):
-    fd = os.open(staging, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        if hasattr(os, 'syncfs'):
-            os.syncfs(fd)
-        else:
-            os.sync()
-    finally:
-        os.close(fd)
+        result = subprocess.run(['sync', '-f', '--', str(staging)], capture_output=True, env={**os.environ, 'LC_ALL': 'C'})
+        reason = None if result.returncode == 0 else f'exit:{result.returncode}'
+        if result.returncode and (result.stderr or b'').rstrip().endswith((
+            b'Input/output error', b'No space left on device', b'Disk quota exceeded', b'Read-only file system',
+            b'Structure needs cleaning'
+        )):
+            reason = 'io-error'
+    except OSError as error:
+        reason = 'io-error' if error.errno in (errno.EIO, errno.ENOSPC, errno.EDQUOT, errno.EROFS, getattr(errno, 'EUCLEAN', -1)) else errno.errorcode.get(error.errno, 'unavailable')
+    if reason == 'io-error' and operation == 'snapshot-fetch':
+        print('BACKUP_SYNC_FAILED reason=io-error action=restore-stopped', file=sys.stderr, flush=True)
+        fail('Restore staging write failed; inspect storage before retrying')
+    if reason is not None:
+        print(f'BACKUP_SYNC_FALLBACK reason={reason} action=global-sync', file=sys.stderr, flush=True)
+        os.sync()
     sync_directory(staging)
 def write_synced(path, value):
     with path.open('x') as stream:

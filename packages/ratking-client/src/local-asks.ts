@@ -1,4 +1,4 @@
-import { Effect, FileSystem, Path, Schema } from "effect";
+import { Effect, FileSystem, Option, Path, Schema } from "effect";
 
 import { cutoff, resolutions } from "./ask-resolutions.ts";
 import type { Owner } from "./ask-resolutions.ts";
@@ -6,9 +6,29 @@ import { AskJournal } from "./asks.ts";
 import { Settings } from "./config.ts";
 import { didFor, provisionLabel } from "./name.ts";
 import { NotDelivered } from "./ratking.ts";
-import type { Inbox, RatKing } from "./ratking.ts";
+import type { Inbox, Peeked, RatKing } from "./ratking.ts";
 import { sentBy } from "./sent.ts";
 import type { Received } from "./threads.ts";
+
+export const copied = (received: Peeked["received"]) =>
+  received.cc === true || (!("record" in received) && received.copy === true);
+
+export const answerRef = (
+  received: Peeked["received"]
+): { readonly parent: string; readonly signer: string } | undefined => {
+  if (
+    "record" in received ||
+    copied(received) ||
+    !received.verified ||
+    received.kind === "ask" ||
+    received.kind === "data" ||
+    Option.isNone(received.replyTo)
+  ) {
+    return undefined;
+  }
+
+  return { parent: received.replyTo.value, signer: received.did };
+};
 
 export const recordedAsk = Effect.fn("LocalAsks.recordedAsk")(
   function* recordedAsk(name: string, id: string) {
@@ -45,6 +65,7 @@ const history = Effect.fn("LocalAsks.history")(function* history(
   inbox: History,
   since: string
 ) {
+  const answers = new Set<string>();
   const incoming = new Map<string, LocalAsk>();
   let beforeSeq: number | undefined;
   let unreadable = 0;
@@ -63,7 +84,7 @@ const history = Effect.fn("LocalAsks.history")(function* history(
       older = true;
     }
 
-    for (const { received: item, invalidSignature } of page.messages) {
+    for (const { received: item, invalidSignature, state } of page.messages) {
       if (invalidSignature === true) {
         unreadable += 1;
         continue;
@@ -72,6 +93,12 @@ const history = Effect.fn("LocalAsks.history")(function* history(
       if (item.id < since) {
         older = true;
         continue;
+      }
+
+      const answer = answerRef(item);
+
+      if (answer !== undefined && state === "acked") {
+        answers.add(`${answer.signer}/${answer.parent}`);
       }
 
       if ("record" in item || item.kind !== "ask" || item.cc) {
@@ -109,13 +136,18 @@ const history = Effect.fn("LocalAsks.history")(function* history(
     beforeSeq = page.nextBeforeSeq;
   }
 
-  return { incoming, older, unreadable };
+  return { answers, incoming, older, unreadable };
 });
 
 export const localPending = Effect.fn("LocalAsks.pending")(
   function* localPending(me: Owner, inbox: History, client: Client) {
     const since = yield* cutoff;
-    const { incoming, older, unreadable } = yield* history(inbox, since);
+
+    const { answers, incoming, older, unreadable } = yield* history(
+      inbox,
+      since
+    );
+
     const settings = yield* Settings;
     const rows = yield* (yield* resolutions(settings.state, me)).read;
 
@@ -161,7 +193,8 @@ export const localPending = Effect.fn("LocalAsks.pending")(
     }
 
     const outbound = (yield* client.pending).filter(
-      (item) => item.outbound !== undefined
+      (item) =>
+        item.outbound !== undefined && !answers.has(`${item.did}/${item.id}`)
     );
 
     const recent = outbound.filter((item) => item.id >= since);
@@ -181,7 +214,7 @@ export const localPending = Effect.fn("LocalAsks.pending")(
 
     if (unreadable > 0) {
       notices.push(
-        `${unreadable} messages could not be read or authenticated and may contain asks.`
+        `${unreadable} messages could not be read or authenticated and may contain questions or answers.`
       );
     }
 

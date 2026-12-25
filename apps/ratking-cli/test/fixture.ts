@@ -72,7 +72,7 @@ export const mail = Effect.fn("Fixture.mail")(
     who: People,
     seq: number,
     state: string,
-    payload: Omit<PayloadValue, "from">
+    payload: Omit<PayloadValue, "from"> & { readonly from?: string }
   ) {
     const client = yield* prepare({
       endpoint: ENDPOINT,
@@ -82,9 +82,9 @@ export const mail = Effect.fn("Fixture.mail")(
     });
 
     const text = yield* Schema.encodeEffect(PayloadJson)({
+      from: "peer",
       to: "tester",
       ...payload,
-      from: "peer",
     });
 
     const envelope = yield* client.seal(who.tester.did, text, {

@@ -139,6 +139,7 @@ import type {
 import type { PrefsEditReentered } from "./prefs-lock.ts";
 import { PRESENCE_TTL_MS, PresenceTimeout, presenceLine } from "./presence.ts";
 import type { PresenceValue } from "./presence.ts";
+import { reapPrivateFiles, replacePrivateFile } from "./private-file.ts";
 import { ProcessProbe } from "./process-probe.ts";
 import { quarantined, recover } from "./quarantine.ts";
 import type { Quarantined } from "./quarantine.ts";
@@ -1695,17 +1696,11 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           heartbeatFile(beat.value.name),
           retryHeartbeatFile(facts.value.pid),
         ]) {
-          const temp = path.join(
-            path.dirname(file),
-            `.${path.basename(file)}.${facts.value.pid}.tmp`
-          );
-
           yield* fs.makeDirectory(path.dirname(file), {
             mode: 0o700,
             recursive: true,
           });
-          yield* fs.writeFileString(temp, json, { mode: 0o600 });
-          yield* fs.rename(temp, file);
+          yield* replacePrivateFile(fs, path, file, json);
         }
       })
     )
@@ -5262,6 +5257,17 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       if (facts.nameless === true) {
         yield* Ref.set(nameBar, Option.some(NAMELESS_REASON));
       }
+
+      const readers = path.join(settings.state, "readers");
+      const probe = yield* ProcessProbe;
+      yield* Effect.forEach(
+        [
+          readers,
+          path.join(readers, "retries"),
+          path.join(settings.state, "filters"),
+        ],
+        (folder) => reapPrivateFiles(fs, path, folder, probe)
+      ).pipe(Effect.forkScoped);
 
       yield* loop(facts, deliver, startedAt).pipe(Effect.forkScoped);
       yield* publish.pipe(

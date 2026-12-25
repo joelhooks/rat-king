@@ -83,11 +83,31 @@ it.effect.prop(
           0
         );
 
+        const file = `${state}/filters/hits.json`;
+        const damaged = count % 2 === 0 ? "{" : '{"bad":-1}';
+
+        yield* fs.makeDirectory(`${state}/filters`, { mode: 0o700 });
+        yield* fs.writeFileString(file, damaged);
+        expect(
+          yield* Effect.all([filterHits, filterHits, filterHits], {
+            concurrency: "unbounded",
+          })
+        ).toEqual([{}, {}, {}]);
+        expect(yield* filterHits).toEqual({});
+
+        const backups = (yield* fs.readDirectory(`${state}/filters`)).filter(
+          (name) => name.startsWith("hits.json.damaged-")
+        );
+
+        expect(backups).toHaveLength(1);
+        expect(yield* fs.readFileString(`${state}/filters/${backups[0]}`)).toBe(
+          damaged
+        );
+
         yield* Effect.forEach(Array.from({ length: count }), () =>
           countFilterHit(verdict)
         );
         expect(yield* filterHits).toEqual({ "quiet-fleet": count });
-        const file = `${state}/filters/hits.json`;
         expect((yield* fs.stat(`${state}/filters`)).mode % 0o1000).toBe(0o700);
         expect((yield* fs.stat(file)).mode % 0o1000).toBe(0o600);
         const context = yield* Effect.context<Layer.Success<typeof layer>>();

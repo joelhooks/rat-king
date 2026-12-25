@@ -50,6 +50,7 @@ import {
   peopleFor,
   SERVICE,
 } from "../../ratking-cli/test/fixture.ts";
+import type { Mail } from "../../ratking-cli/test/fixture.ts";
 import { stdio } from "./stdio.ts";
 
 const hex = Arbitrary.schema(
@@ -1030,6 +1031,106 @@ it.live.prop(
           fake.sends.map((item) => item.aad.messageId).toSorted()
         );
       }).pipe(Effect.provide(wiring()));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  runs
+);
+
+it.live.prop(
+  "pending reconciles the relay's acknowledged answer without closing an ask-back, a copy or an unread answer",
+  [hex],
+  ([tail]) =>
+    Effect.gen(function* pendingAfterRelay() {
+      const { cwd, home } = yield* checkout;
+      const thread = `e${tail}`;
+      const name = `sample/t3-${thread}`;
+
+      const who = yield* peopleFor(
+        `did:web:sample.t3-${thread}.agents.example.invalid`
+      );
+
+      const mails: Mail[] = [];
+      const fake = fakeMailbox(mails);
+      const secrets = new Map([[secretName(name), JSON.stringify(who.tester)]]);
+
+      const wiring = harness(home, fake.http, [], { secrets }).pipe(
+        Layer.provideMerge(environment(home, thread))
+      );
+
+      yield* Effect.gen(function* exercise() {
+        yield* enrolThread(thread, cwd);
+        yield* (yield* Directory).record("peer", who.peerDocument);
+        const client = yield* stdio({ cwd, thread });
+
+        for (const message of ["colour", "other"]) {
+          expect(
+            yield* client.call("ask", { message, summary: message, to: "peer" })
+          ).toHaveProperty("delivered");
+        }
+
+        const [first, second] = yield* Schema.decodeUnknownEffect(
+          Schema.Tuple([Schema.String, Schema.String])
+        )(fake.sends.map((item) => item.aad.messageId));
+
+        yield* (yield* Directory).record("other", who.otherDocument);
+        mails.push(
+          yield* mail(who, 1, "acked", {
+            body: "which?",
+            cc: [],
+            kind: "ask",
+            replyTo: second,
+            to: name,
+          }),
+          yield* mail(who, 2, "acked", {
+            body: "copy",
+            cc: [name],
+            kind: "message",
+            replyTo: second,
+            to: "other",
+          }),
+          yield* mail({ ...who, peer: who.other }, 3, "acked", {
+            body: "someone else",
+            cc: [],
+            from: "other",
+            kind: "reply",
+            replyTo: second,
+            to: name,
+          }),
+          yield* mail(who, 4, "delivered", {
+            body: "not read yet",
+            cc: [],
+            kind: "reply",
+            replyTo: second,
+            to: name,
+          }),
+          yield* mail(who, 5, "acked", {
+            body: "wrong name",
+            cc: [],
+            from: "other",
+            kind: "reply",
+            replyTo: second,
+            to: name,
+          }),
+          yield* mail(who, 6, "acked", {
+            body: "blue",
+            cc: [],
+            kind: "message",
+            replyTo: first,
+            to: name,
+          })
+        );
+
+        const id = mails.at(-1)?.event.envelope.aad.messageId ?? "";
+
+        expect(yield* client.call("read", { id })).toMatchObject({
+          message: { replyTo: first, verified: true },
+        });
+        expect(yield* client.call("pending")).toMatchObject({
+          pending: [
+            { id: mails[0]?.event.envelope.aad.messageId },
+            { id: second },
+          ],
+        });
+      }).pipe(Effect.provide(wiring));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   runs
 );

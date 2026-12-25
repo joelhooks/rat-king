@@ -590,9 +590,13 @@ it.effect.prop(
 );
 
 it.effect.prop(
-  "precopy and snapshot capacity alarms independently reach the health digest even when the backup succeeds",
-  { precopy: Schema.Boolean, snapshot: Schema.Boolean },
-  ({ precopy, snapshot }) =>
+  "capacity and global sync warnings independently reach the digest even when backup succeeds",
+  {
+    fallback: Schema.Boolean,
+    precopy: Schema.Boolean,
+    snapshot: Schema.Boolean,
+  },
+  ({ fallback, precopy, snapshot }) =>
     Effect.gen(function* capacityWarnings() {
       yield* TestClock.setTime(DateTime.toEpochMillis(at(observedAt)));
 
@@ -605,6 +609,11 @@ it.effect.prop(
             stdout:
               command[0] === "journalctl"
                 ? [
+                    ...(fallback
+                      ? [
+                          "BACKUP_SYNC_FALLBACK reason=io-error action=global-sync",
+                        ]
+                      : []),
                     ...(precopy
                       ? ["BACKUP_PRECOPY_CAPACITY bytes=322122547200"]
                       : []),
@@ -635,11 +644,15 @@ it.effect.prop(
       }).pipe(Effect.provideService(HttpClient.HttpClient, client));
 
       expect(facts.backup.lastRun?.result).toBe("success");
+      expect(facts.backup.lastRun?.syncFallback).toBe(fallback);
       expect(facts.backup.lastRun?.precopyCapacity).toBe(precopy);
       expect(facts.backup.lastRun?.snapshotCapacity).toBe(snapshot);
 
       const digest = assess(facts);
 
+      expect(
+        digest.reasons.some((reason) => reason.includes("BACKUP_SYNC_FALLBACK"))
+      ).toBe(fallback);
       expect(
         digest.reasons.includes(
           "backup precopy capacity exceeded; inspect storage throughput"

@@ -67,10 +67,17 @@ const fixtureState = FileSystem.FileSystem.use((fs) =>
 const memoryFiles = () => {
   const files = new Map<string, string>();
   const absent = FileSystem.makeNoop({});
+  let folders = 0;
 
   return FileSystem.makeNoop({
     exists: (file) => Effect.sync(() => files.has(file)),
     makeDirectory: () => Effect.void,
+    makeTempDirectory: ({ directory = "", prefix = "" } = {}) =>
+      Effect.sync(() => {
+        folders += 1;
+
+        return `${directory}/${prefix}${String(folders).padStart(6, "0")}`;
+      }),
     readFileString: (file) =>
       Effect.suspend(() => {
         const value = files.get(file);

@@ -21,38 +21,50 @@ export const captureCommand = Effect.fn("Nest.backup.captureCommand")(
 const publishPause =
   /^BACKUP_PUBLISH_PAUSE step=(?:pack|local-gzip-test|share-copy|share-verify|share-gzip-test) reason=(?:celld|seaweedfs|slice|connections|unavailable) sleepMs=\d+$/u;
 
-const withPublishWarnings = (handle: ChildProcessSpawner.ChildProcessHandle) =>
-  ChildProcessSpawner.makeHandle({
-    ...handle,
-    stderr: handle.stderr.pipe(
-      Stream.decodeText(),
-      Stream.splitLines,
-      Stream.filter(
-        (line) =>
-          publishPause.test(line) ||
-          line === "BACKUP_PUBLISH_OOM_BIAS_UNAVAILABLE"
-      ),
-      Stream.tap((line) => Effect.logWarning(line)),
-      Stream.drain
-    ),
-  });
+export const syncFallback =
+  /^BACKUP_SYNC_FALLBACK reason=(?:exit:-?\d+|[A-Z0-9]+|io-error|unavailable) action=global-sync$/u;
 
-const publishExec = localExec.pipe(
-  Effect.updateService(ChildProcessSpawner.ChildProcessSpawner, (spawner) =>
-    ChildProcessSpawner.make((command) =>
-      spawner.spawn(command).pipe(Effect.map(withPublishWarnings))
+const withWarnings =
+  (accept: (line: string) => boolean) =>
+  (handle: ChildProcessSpawner.ChildProcessHandle) =>
+    ChildProcessSpawner.makeHandle({
+      ...handle,
+      stderr: handle.stderr.pipe(
+        Stream.decodeText(),
+        Stream.splitLines,
+        Stream.filter(accept),
+        Stream.tap((line) => Effect.logWarning(line)),
+        Stream.drain
+      ),
+    });
+
+const warningExec = (accept: (line: string) => boolean) =>
+  localExec.pipe(
+    Effect.updateService(ChildProcessSpawner.ChildProcessSpawner, (spawner) =>
+      ChildProcessSpawner.make((command) =>
+        spawner.spawn(command).pipe(Effect.map(withWarnings(accept)))
+      )
     )
-  )
-);
+  );
 
 export const backupExec = Effect.gen(function* backupExec() {
   const shell = yield* localExec;
-  const publish = yield* publishExec;
+
+  const publish = yield* warningExec(
+    (line) =>
+      publishPause.test(line) || line === "BACKUP_PUBLISH_OOM_BIAS_UNAVAILABLE"
+  );
+
+  const precopy = yield* warningExec((line) => syncFallback.test(line));
 
   return {
     exec: Effect.fn("Nest.backup.exec")((argv: readonly string[]) => {
       if (argv[0] === "systemctl") {
         return captureCommand(shell, argv);
+      }
+
+      if (argv[0] === "python3" && argv[3] === "precopy") {
+        return precopy.exec(argv);
       }
 
       return argv[0] === "python3" && argv.at(-1) === "--guard-publish"

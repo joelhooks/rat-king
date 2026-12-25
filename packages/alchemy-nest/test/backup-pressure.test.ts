@@ -194,39 +194,55 @@ it.effect.prop(
 );
 
 it.effect.prop(
-  "only guarded publish children forward pause markers from stderr",
-  { guarded: Arbitrary.schema(Schema.Boolean) },
-  ({ guarded }) =>
+  "publish and precopy forward only their own warning markers from stderr",
+  {
+    reason: Schema.Literals([
+      "exit:1",
+      "ENOENT",
+      "exit:-9",
+      "E2BIG",
+      "io-error",
+    ]),
+  },
+  ({ reason }) =>
     Effect.gen(function* stderrScope() {
       const shell = yield* backupExec;
-
-      const journal: string[] = [];
 
       const marker =
         "BACKUP_PUBLISH_PAUSE step=pack reason=celld sleepMs=10000";
 
-      const result = yield* shell
-        .exec([
-          "python3",
-          "-c",
-          "import sys; print(sys.argv[1], file=sys.stderr); print('archive diagnostic', file=sys.stderr); print('4096')",
-          marker,
-          ...(guarded ? ["--guard-publish"] : []),
-        ])
-        .pipe(
-          Effect.provide(
-            Logger.layer([
-              Logger.make(({ message }) => {
-                journal.push(
-                  (Array.isArray(message) ? message : [message]).join(" ")
-                );
-              }),
-            ])
-          )
-        );
+      const fallback = `BACKUP_SYNC_FALLBACK reason=${reason} action=global-sync`;
 
-      expect(result.stdout.trim()).toBe("4096");
-      expect(journal).toEqual(guarded ? [marker] : []);
+      for (const action of ["pack", "precopy", "other"] as const) {
+        const journal: string[] = [];
+
+        const result = yield* shell
+          .exec([
+            "python3",
+            "-c",
+            "import sys; print(sys.argv[2], file=sys.stderr); print(sys.argv[3], file=sys.stderr); print(sys.argv[3] + ' extra', file=sys.stderr); print('archive diagnostic', file=sys.stderr); print('4096')",
+            action,
+            marker,
+            fallback,
+            ...(action === "pack" ? ["--guard-publish"] : []),
+          ])
+          .pipe(
+            Effect.provide(
+              Logger.layer([
+                Logger.make(({ message }) => {
+                  journal.push(
+                    (Array.isArray(message) ? message : [message]).join(" ")
+                  );
+                }),
+              ])
+            )
+          );
+
+        expect(result.stdout.trim()).toBe("4096");
+        expect(journal).toEqual(
+          { other: [], pack: [marker], precopy: [fallback] }[action]
+        );
+      }
     }).pipe(Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 8 } }
 );

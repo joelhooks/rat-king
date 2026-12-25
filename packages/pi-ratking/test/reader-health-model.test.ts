@@ -93,6 +93,7 @@ const countedFiles = (fs: FileSystem.FileSystem) => {
     files: {
       ...fs,
       makeDirectory: (...args) => counted(fs.makeDirectory(...args)),
+      makeTempDirectory: (...args) => counted(fs.makeTempDirectory(...args)),
       readFileString: (...args) => counted(fs.readFileString(...args)),
       remove: (...args) => counted(fs.remove(...args)),
       rename: (...args) => counted(fs.rename(...args)),
@@ -217,6 +218,16 @@ it.effect.prop(
         .readFileString(file)
         .pipe(Effect.flatMap(Schema.decodeUnknownEffect(HeartbeatJson)));
 
+      const abandoned = [
+        `${state}/readers/.publish-999999999-abcdef`,
+        `${state}/readers/retries/.publish-999999999-abcdef`,
+        `${state}/filters/.publish-999999999-abcdef`,
+      ];
+
+      for (const folder of abandoned) {
+        yield* fs.makeDirectory(folder, { recursive: true });
+      }
+
       yield* Effect.gen(function* proof() {
         const ratking = yield* RatKing;
 
@@ -254,6 +265,7 @@ it.effect.prop(
           .pipe(Effect.flatMap(Schema.decodeUnknownEffect(HeartbeatJson)));
 
         expect(processBeat.pid).toBe(process.pid);
+        expect((yield* fs.stat(file)).mode % 0o1000).toBe(0o600);
         expect(processBeat.retries?.windowMs).toBe(60_000);
 
         if (Option.isSome(live)) {
@@ -359,6 +371,14 @@ it.effect.prop(
           { kind: "run", seconds: 120 },
           { kind: "run", seconds: 90 },
         ];
+
+        for (const folder of abandoned) {
+          yield* realTick.pipe(
+            Effect.andThen(fs.exists(folder)),
+            Effect.repeat({ times: 2000, while: (left) => left })
+          );
+          expect(yield* fs.exists(folder)).toBe(false);
+        }
 
         yield* Effect.promise(() =>
           asyncModelRun(

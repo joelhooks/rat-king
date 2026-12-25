@@ -19,6 +19,8 @@ The adapter completes a bounded, paginated JSON listing of the exact log root be
 
 This deletes logical log entries, not raw volume files. Physical reclamation uses SeaweedFS's existing automatic vacuum (server default: 840 seconds, garbage threshold 0.3). No new vacuum job or raw-volume deletion is added. Vacuum must remain enabled and healthy; retention alone cannot prove recovered capacity. Slot exhaustion remains an alarm.
 
+**Deleted is not erased.** After a delete, the content stays on disk until the store compacts that volume, which it does by itself only once 30% of the volume is garbage, and never while the volume is read-only. On a read-only volume the filer reports success, but the volume refuses the delete and still serves the content by chunk id until the volume is repaired and `volume.fsck` has removed it.
+
 ## Read-only hawk proposal
 
 Keep `/.well-known/celld/health` and its `200 {"ok":true}` contract unchanged. Do not add a listener. The hawk owner can approve a separate host-side check:

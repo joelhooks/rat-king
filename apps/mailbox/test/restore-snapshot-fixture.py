@@ -58,6 +58,9 @@ with tempfile.TemporaryDirectory() as directory:
         'sha256': {payload.name: hashlib.sha256(payload.read_bytes()).hexdigest()},
     }))
 
+    if fault == 'checksum':
+        payload.write_bytes(b'x' * payload.stat().st_size)
+
     executable = tools / 'fake-boundary'
     executable.write_text('#!' + sys.executable + '\n' + '''
 import fcntl, os, pathlib, sys
@@ -71,19 +74,36 @@ with open(os.environ['FIXTURE_LOCK'], 'rb') as lock:
         raise AssertionError('backup lock was not held during ' + name)
 with open(os.environ['FIXTURE_TRACE'], 'a') as trace:
     trace.write((sys.argv[2] if name == 'systemctl' else name) + '\\n')
-if name == 'findmnt':
+if name == 'sync':
+    assert sys.argv[1:3] == ['-f', '--']
+    assert pathlib.Path(sys.argv[3]).name.startswith('.mailbox-restore-')
+    errors = {
+        'sync-io': 'Input/output error',
+        'sync-io-space': 'No space left on device',
+        'sync-io-quota': 'Disk quota exceeded',
+        'sync-io-readonly': 'Read-only file system',
+        'sync-io-damaged': 'Structure needs cleaning',
+        'sync-fallback': 'unknown option',
+    }
+    if os.environ['FIXTURE_FAULT'] in errors:
+        print('sync: private fixture path/Input/output error: ' + errors[os.environ['FIXTURE_FAULT']], file=sys.stderr)
+        sys.exit(1)
+elif name == 'findmnt':
     print(os.environ['FIXTURE_BACKUP'])
 elif name == 'systemctl' and sys.argv[2] == 'show':
     print('ActiveState=inactive\\nResult=success')
 ''')
     executable.chmod(0o700)
 
-    for name in ('findmnt', 'systemctl', 'ionice'):
+    for name in ('findmnt', 'systemctl', 'ionice', 'sync'):
         (tools / name).symlink_to(executable)
 
     (root / 'sitecustomize.py').write_text('''
 import errno, os, pathlib, sys, tarfile
-os.sync = lambda: None
+def global_sync():
+    with open(os.environ['FIXTURE_TRACE'], 'a') as trace:
+        trace.write('global\\n')
+os.sync = global_sync
 fault = os.environ['FIXTURE_FAULT']
 if sys.argv[1:2] == ['snapshot-restore']:
     def assert_lock():
@@ -148,7 +168,14 @@ if sys.argv[1:2] == ['snapshot-restore']:
     if fault == 'lock-busy':
         assert not trace.exists() and not list(data.glob('.mailbox-restore-*'))
     else:
-        assert trace.read_text().splitlines() == ['ionice', 'findmnt', 'ionice', 'stop', 'stop', 'show', 'show']
+        steps = ['ionice', 'findmnt']
+        if fmt == '5':
+            steps.append('sync')
+        if fault == 'sync-fallback':
+            steps.append('global')
+        if not fault.startswith('sync-io') and fault != 'checksum':
+            steps += ['ionice', 'stop', 'stop', 'show', 'show']
+        assert trace.read_text().splitlines() == steps, trace.read_text()
 
     if fault == 'first-rename':
         stage, = data.glob('.mailbox-restore-*')
@@ -157,7 +184,13 @@ if sys.argv[1:2] == ['snapshot-restore']:
     elif fault == 'rollback-failure':
         aside, = data.glob('.mailbox-restore-aside-*')
         assert all((aside / name / 'old').is_file() for name in roots)
+    elif fault.startswith('sync-io') or fault == 'checksum':
+        if fault == 'checksum':
+            assert 'Restore checksum mismatch' in result.stderr, result.stderr
+        assert not list(data.glob('.mailbox-restore-*'))
+        assert all((data / name / 'old').is_file() for name in roots)
     elif fault != 'lock-busy':
         assert all((data / name / 'new').read_bytes() == contents for name in roots), result.stderr
 
-    print(json.dumps({'code': result.returncode, 'stdout': result.stdout, 'stderr': result.stderr}))
+    assert 'private fixture path' not in result.stderr
+    print(json.dumps({'code': result.returncode, 'stdout': result.stdout, 'stderr': result.stderr + '\n/private/restore-fixture/diagnostic\n'}))

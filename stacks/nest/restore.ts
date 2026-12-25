@@ -3,6 +3,7 @@ import { Effect, Schema } from "effect";
 import { refuse } from "../../packages/alchemy-nest/src/files.ts";
 import { must } from "../../packages/alchemy-nest/src/host-shell.ts";
 import type { Interface } from "../../packages/alchemy-nest/src/host-shell.ts";
+import { syncFallback } from "./backup-exec.ts";
 import { backupScript, portableBackupScript } from "./backup-script.ts";
 import { backupLockPath } from "./backup-units.ts";
 import { startMailbox } from "./backup.ts";
@@ -54,6 +55,21 @@ const reportedStage = (stderr: string, dataRoot: string) =>
     stderr
   )?.groups?.path ?? dataRoot;
 
+const restoreWarnings = Effect.fn("MailboxRestore.warnings")(
+  function* restoreWarnings(diagnostics: string) {
+    const lines = diagnostics.split(/\r?\n/u);
+    const stopped = "BACKUP_SYNC_FAILED reason=io-error action=restore-stopped";
+
+    for (const line of lines) {
+      if (syncFallback.test(line) || line === stopped) {
+        yield* Effect.logWarning(line);
+      }
+    }
+
+    return lines.includes(stopped);
+  }
+);
+
 export const restoreSnapshot = Effect.fn("MailboxRestore.snapshot")(
   function* restoreSnapshot(
     shell: Pick<Interface, "exec">,
@@ -85,19 +101,28 @@ export const restoreSnapshot = Effect.fn("MailboxRestore.snapshot")(
       )
       .pipe(Effect.mapError(unknown));
 
+    const diagnostics = swap.stderr ?? "";
+
+    const writeFailed = yield* restoreWarnings(diagnostics);
+
     const outcome = singleStatusLine(swap.stdout);
 
     if (outcome === undefined) {
       return yield* unknown();
     }
 
-    const diagnostics = swap.stderr ?? "";
     const local = reportedStage(diagnostics, dataRoot);
 
     if (swap.code !== 0) {
       const blocked = /^BACKUP_SNAPSHOT_NOT_RUN (?<reason>[a-z-]+)$/u.exec(
         outcome
       )?.groups?.reason;
+
+      if (blocked === "fetch-failed" && writeFailed) {
+        return yield* refuse(
+          "The disk reported a write error, so the restore stopped early. It did not stop mail or change any live mail data. Check whether mail is running, and check the disk. One old disk error can cause this, so it is safe to run the same restore command again. If it fails the same way twice, treat the disk as faulty."
+        );
+      }
 
       if (blocked !== undefined) {
         return yield* refuse(
