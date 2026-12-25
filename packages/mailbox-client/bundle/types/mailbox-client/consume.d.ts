@@ -184,7 +184,7 @@ export interface ConsumeOptions {
     readonly onMissedCheck?: (error: MailboxClientError) => Effect.Effect<void>;
     readonly leaseName?: string;
     readonly failOnHeld?: boolean;
-    readonly unopenable?: (event: Defs.MessageEventValue, error: MailboxClientError) => Effect.Effect<Option.Option<OpenedMessage>, MailboxClientError>;
+    readonly unopenable?: (event: Defs.MessageEventValue, error: MailboxClientError, offerAgain: Effect.Effect<void, MailboxClientError>) => Effect.Effect<Option.Option<OpenedMessage>, MailboxClientError>;
     readonly onSkip?: (skipped: Skipped) => Effect.Effect<void>;
     readonly onInvalidSignature?: (event: Defs.MessageEventValue, meta: MessageMeta) => Effect.Effect<void, MailboxClientError>;
     readonly onUnverified?: ConsumeOptions["onInvalidSignature"];

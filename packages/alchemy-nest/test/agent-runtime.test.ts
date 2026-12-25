@@ -228,6 +228,37 @@ it("renders the approved unit and configurable slice cap, with unquoted Environm
   expect(slice).toContain("CPUQuota=300%");
 });
 
+const started = (nodePath?: string) =>
+  renderUnit(
+    sidecarUnit("/home/example", "ready", {
+      credentialId: "example-model",
+      nodePath,
+    })
+  )
+    .split("\n")
+    .filter((line) => line.startsWith("ExecStart="));
+
+it.prop(
+  "a sealed sidecar runs exactly the named Node, and any path that could change the command is refused",
+  {
+    odd: Schema.Literals([" ", "%", '"', "'", "\n", "$", ";", "\\"]),
+    parts: Schema.Array(
+      Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9.-]{0,12}$/u))
+    ).check(Schema.isMinLength(1), Schema.isMaxLength(5)),
+  },
+  ({ odd, parts }) => {
+    const nodePath = `/${parts.join("/")}`;
+
+    const rest =
+      "/home/example/.local/share/rat-king/claude-sidecar/sidecar.mjs --sealed";
+
+    expect(started(nodePath)).toEqual([`ExecStart=${nodePath} ${rest}`]);
+    expect(started()).toEqual([`ExecStart=/usr/local/bin/node ${rest}`]);
+    expect(() => started(`${nodePath}${odd}x`)).toThrow();
+    expect(() => started(nodePath.slice(1))).toThrow();
+  }
+);
+
 it.effect("faux runtime declarations refuse a gateway endpoint", () =>
   Effect.gen(function* refuseFauxOrigin() {
     const props = {

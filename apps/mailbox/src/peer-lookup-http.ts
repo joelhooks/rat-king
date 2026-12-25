@@ -8,6 +8,7 @@ import { bundle } from "./bundle.ts";
 import { didAllowlist, documentsLayer } from "./documents.ts";
 import { failure } from "./failure.ts";
 import { issuerInstance } from "./issuer-policy.ts";
+import { jsonBody } from "./json-body.ts";
 import { mailboxCall } from "./name-tickets.ts";
 import {
   armPeerLookupNsid,
@@ -42,12 +43,6 @@ export const peerLookupOperatorDocuments = (env: Bindings) =>
       });
     })
   ).pipe(Layer.provide(documentsLayer(env, true)));
-
-const jsonBody = (request: Request) =>
-  Effect.tryPromise({
-    catch: () => failure("InvalidRequest"),
-    try: () => request.json(),
-  });
 
 const privateJson = (
   value: typeof SignedPeerLookupArm.Type | PeerLookupWindow

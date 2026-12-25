@@ -6,6 +6,7 @@ import type { Bindings } from "./bindings.ts";
 import { pendingPush, registerDevice } from "./device.ts";
 import { didAllowlist } from "./documents.ts";
 import { failure } from "./failure.ts";
+import { jsonBody } from "./json-body.ts";
 import type { Sql } from "./sqlite.ts";
 import { trafficDid } from "./traffic-store.ts";
 
@@ -24,10 +25,7 @@ const parseRegistration = Effect.fn("Device.parseRegistration")(
       return yield* failure("InvalidRequest");
     }
 
-    const input = yield* Effect.tryPromise({
-      catch: () => failure("InvalidRequest"),
-      try: request.json.bind(request),
-    });
+    const input = yield* jsonBody(request);
 
     return yield* Schema.decodeUnknownEffect(Register.Input)(input).pipe(
       Effect.mapError(() => failure("InvalidRequest"))

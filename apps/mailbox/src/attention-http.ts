@@ -9,6 +9,7 @@ import { Effect, Schema } from "effect";
 import type { Bindings } from "./bindings.ts";
 import type { FailureScope } from "./failure-log.ts";
 import { failure } from "./failure.ts";
+import { jsonBody } from "./json-body.ts";
 import { jsonResponse } from "./json-response.ts";
 import { trafficDid } from "./traffic-store.ts";
 
@@ -50,10 +51,7 @@ const attentionTransport = Effect.fn("Attention.transport")(
       return yield* Effect.fail(failure("InvalidRequest"));
     }
 
-    const json = yield* Effect.tryPromise({
-      catch: () => failure("InvalidRequest"),
-      try: request.json.bind(request),
-    });
+    const json = yield* jsonBody(request);
 
     const input = yield* nsid === PutPreferences.Method.nsid
       ? Schema.decodeUnknownEffect(PutPreferences.Input)(json)

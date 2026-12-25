@@ -39,7 +39,13 @@ const keyOf = (message: {
   readonly senderDid: string;
 }) => `${message.senderDid} ${message.messageId}`;
 
+type LookupAnswer = "down" | "forbidden" | "found" | "missing";
+
 const noFault = (_id: string): AckFault => "none";
+
+const noRefusal = (_id: string) => false;
+
+const alwaysFound = (): LookupAnswer => "found";
 
 export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox(
   overrides: Parameters<typeof harness>[3] = {}
@@ -50,6 +56,7 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox(
   const ownDocument = yield* document(own);
 
   const people = {
+    newcomer: yield* identity("did:web:newcomer.agents.example.invalid"),
     other: yield* identity("did:web:other.agents.example.invalid"),
     peer: yield* identity("did:web:peer.agents.example.invalid"),
     stranger: yield* identity("did:web:stranger.agents.example.invalid"),
@@ -61,17 +68,34 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox(
     tester: ownDocument,
   };
 
+  const lookupAnswers = {
+    down: { body: { error: "MailboxUnavailable" }, status: 503 },
+    forbidden: { body: { error: "Forbidden" }, status: 403 },
+    found: {
+      body: {
+        document: yield* Schema.encodeEffect(Defs.DidDocument)(
+          yield* document(people.newcomer)
+        ),
+      },
+      status: 200,
+    },
+    missing: undefined,
+  };
+
   const server = successorMailbox();
   const attempts: { readonly at: number; readonly id: string }[] = [];
   const acked: string[] = [];
   const ackedKeys: string[] = [];
+  const deliveredKeys = new Set<string>();
   const sealed = new Map<string, Defs.EncryptedEnvelopeValue>();
   const renewals = { failed: 0, worked: 0 };
   let fault = noFault;
+  let lookup = alwaysFound;
   let listing: Effect.Effect<void> = Effect.void;
   let lists = 0;
   let refusingLists = false;
   let outage = false;
+  let refusesDelivery = noRefusal;
   let releases = 0;
 
   const http = HttpClient.make((request) =>
@@ -83,7 +107,15 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox(
         ? new TextDecoder().decode(request.body.body)
         : "{}";
 
-      const missing = missingPeerResponse(request, people.stranger.did);
+      const missing =
+        missingPeerResponse(request, people.stranger.did) ??
+        (missingPeerResponse(request, people.newcomer.did) === undefined
+          ? undefined
+          : missingPeerResponse(
+              request,
+              people.newcomer.did,
+              lookupAnswers[lookup()]
+            ));
 
       if (missing !== undefined) {
         return HttpClientResponse.fromWeb(request, missing);
@@ -141,6 +173,19 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox(
 
       if (nsid.endsWith(".releaseLease")) {
         releases += 1;
+      }
+
+      if (nsid.endsWith(".deliver")) {
+        const { message } = yield* Schema.decodeUnknownEffect(Settled)(body);
+
+        if (outage || refusesDelivery(message.messageId)) {
+          return HttpClientResponse.fromWeb(
+            request,
+            Response.json({ error: "MailboxUnavailable" }, { status: 503 })
+          );
+        }
+
+        deliveredKeys.add(keyOf(message));
       }
 
       if (nsid.endsWith(".ack")) {
@@ -232,7 +277,8 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox(
     extra: Partial<PayloadValue> = {},
     notice: "held" | "sent" = "sent",
     id?: string,
-    text?: string
+    text?: string,
+    encrypt?: boolean
   ) {
     const sender = yield* prepare({
       endpoint: "https://mailbox.example.invalid",
@@ -252,7 +298,7 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox(
           to: "tester",
           ...extra,
         }),
-      { encrypt: false }
+      { encrypt: encrypt === true }
     );
 
     const envelope = yield* id === undefined
@@ -278,6 +324,7 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox(
     add,
     attempts,
     connected: server.connected,
+    delivered: () => [...deliveredKeys],
     documents,
     fail: (next: (id: string) => AckFault) => {
       fault = next;
@@ -285,6 +332,9 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox(
     forget: server.forget,
     layer,
     lists: () => lists,
+    lookup: (next: () => LookupAnswer) => {
+      lookup = next;
+    },
     notify: server.notify,
     outage: (down: boolean) => {
       outage = down;
@@ -292,11 +342,16 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox(
     people,
     redeliver: Effect.suspend(() =>
       Effect.forEach(
-        [...sealed].filter(([key]) => !ackedKeys.includes(key)),
+        [...sealed].filter(
+          ([key]) => deliveredKeys.has(key) && !ackedKeys.includes(key)
+        ),
         ([, envelope]) => post(envelope, "delivered"),
         { discard: true }
       )
     ),
+    refuseDeliveries: (next: (id: string) => boolean) => {
+      refusesDelivery = next;
+    },
     refuseLists: (refuse: boolean) => {
       refusingLists = refuse;
     },

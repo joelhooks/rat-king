@@ -33,6 +33,7 @@ export const cellsStack = Effect.fn("Cells.stack")(function* cellsStack(input: {
   readonly celldBinary?: ReturnType<typeof fleetCelldBinary>;
   readonly sealedSidecar?: {
     readonly credentialId: string;
+    readonly nodePath?: string;
     readonly revision: string;
   };
 }) {

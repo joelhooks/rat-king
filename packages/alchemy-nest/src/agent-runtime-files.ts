@@ -86,12 +86,22 @@ export const validateRuntimeFiles = Effect.fn("AgentRuntimeFiles.validate")(
   }
 );
 
+export interface SealedSidecar {
+  readonly credentialId: string;
+  readonly nodePath?: string | undefined;
+}
+
 const launch = (
   home: string,
-  sealed: { readonly credentialId: string } | undefined
+  sealed: SealedSidecar | undefined
 ): [string, string][] => {
   const app = `${home}/.local/share/rat-king/claude-sidecar`;
-  const exec = `/usr/local/bin/node ${app}/sidecar.mjs`;
+
+  const node = Schema.decodeUnknownSync(
+    Schema.String.check(Schema.isPattern(/^(?:\/[a-zA-Z0-9_.-]+)+$/u))
+  )(sealed?.nodePath ?? "/usr/local/bin/node");
+
+  const exec = `${node} ${app}/sidecar.mjs`;
 
   if (!sealed) {
     return [
@@ -135,7 +145,7 @@ const launch = (
 export const sidecarUnit = (
   home: string,
   ready: string,
-  sealed?: { readonly credentialId: string }
+  sealed?: SealedSidecar
 ): UnitProps => ({
   home,
   name: sidecarListener.unit,

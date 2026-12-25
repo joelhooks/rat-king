@@ -282,6 +282,22 @@ export default {
       });
 
       const input = yield* Schema.encodeUnknownEffect(Send.Input)({ envelope });
+
+      const unsafe = yield* call(sender, Send.Method.nsid, {
+        input: {
+          ...input,
+          envelope: {
+            ...input.envelope,
+            aad: { ...input.envelope.aad, "a\\b": 1 },
+          },
+        },
+      });
+
+      yield* assert(
+        unsafe.status === 400 && !JSON.stringify(unsafe.body).includes("\\"),
+        "A field name that JSON must escape was accepted or repeated"
+      );
+
       const send = yield* call(sender, Send.Method.nsid, { input });
 
       yield* assert(send.status === 200, `Fixture send failed: ${send.status}`);

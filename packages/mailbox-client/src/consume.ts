@@ -157,7 +157,8 @@ export interface ConsumeOptions {
   readonly failOnHeld?: boolean;
   readonly unopenable?: (
     event: Defs.MessageEventValue,
-    error: MailboxClientError
+    error: MailboxClientError,
+    offerAgain: Effect.Effect<void, MailboxClientError>
   ) => Effect.Effect<Option.Option<OpenedMessage>, MailboxClientError>;
   readonly onSkip?: (skipped: Skipped) => Effect.Effect<void>;
   readonly onInvalidSignature?: (
@@ -716,6 +717,31 @@ export const consume = <E, R>(
                     Match.orElse(() => null)
                   ) ?? null;
 
+                const markDelivered = Effect.suspend(() =>
+                  mailbox.deliver({
+                    ...fence(),
+                    message: event.receipt.message,
+                  })
+                ).pipe(
+                  Effect.map(({ receipt }) =>
+                    Match.value(receipt.state).pipe(
+                      Match.when("expired", () =>
+                        Option.some("expired" as const)
+                      ),
+                      Match.when("acked", () =>
+                        Option.some("settled" as const)
+                      ),
+                      Match.orElse(() => Option.none())
+                    )
+                  ),
+                  Effect.catchIf(expiredRefusal, () =>
+                    Effect.succeed(Option.some("expired" as const))
+                  ),
+                  Effect.catchIf(settledRefusal, () =>
+                    Effect.succeed(Option.some("settled" as const))
+                  )
+                );
+
                 type OpenResult =
                   | { readonly kind: "opened"; readonly message: OpenedMessage }
                   | {
@@ -732,7 +758,7 @@ export const consume = <E, R>(
                     Effect.catch((error) =>
                       unopenable !== undefined &&
                       rejectionHandler(error) === null
-                        ? unopenable(event, error)
+                        ? unopenable(event, error, Effect.asVoid(markDelivered))
                         : Effect.fail(error)
                     ),
                     Effect.map(
@@ -760,26 +786,7 @@ export const consume = <E, R>(
                 }
 
                 const input = { ...fence(), message: event.receipt.message };
-
-                const delivered = yield* mailbox.deliver(input).pipe(
-                  Effect.map(({ receipt }) =>
-                    Match.value(receipt.state).pipe(
-                      Match.when("expired", () =>
-                        Option.some("expired" as const)
-                      ),
-                      Match.when("acked", () =>
-                        Option.some("settled" as const)
-                      ),
-                      Match.orElse(() => Option.none())
-                    )
-                  ),
-                  Effect.catchIf(expiredRefusal, () =>
-                    Effect.succeed(Option.some("expired" as const))
-                  ),
-                  Effect.catchIf(settledRefusal, () =>
-                    Effect.succeed(Option.some("settled" as const))
-                  )
-                );
+                const delivered = yield* markDelivered;
 
                 if (Option.isSome(delivered)) {
                   yield* skip(delivered.value);

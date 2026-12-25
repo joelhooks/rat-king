@@ -228,6 +228,7 @@ import {
   threadsLayer,
 } from "./threads.ts";
 import type { Received, Reply } from "./threads.ts";
+import { setUnopenedAside } from "./unopened.ts";
 
 export const NotDeliveredCode = Schema.Literals([
   "NotConfigured",
@@ -6124,45 +6125,29 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           );
         });
 
-      const relayRecovery: Pick<ConsumeOptions, "onUnverified" | "unopenable"> =
-        {};
+      const rejection: Pick<
+        ConsumeOptions,
+        "onInvalidSignature" | "onUnverified"
+      > = {};
 
       if (relay) {
-        Object.assign(relayRecovery, {
-          onUnverified: (event: Defs.MessageEventValue, meta: MessageMeta) =>
-            unverifiedDelivery(event, meta, false),
-          unopenable: (
-            event: Defs.MessageEventValue,
-            error: MailboxClientError
-          ) =>
-            error.error === "UnknownSigningKey"
-              ? client
-                  .refresh(
-                    event.receipt.via?.deskDid ?? event.envelope.aad.senderDid
-                  )
-                  .pipe(
-                    Effect.catchIf(
-                      absent,
-                      () =>
-                        new MailboxClientError({
-                          error: "UnknownSender",
-                          reason: "Sender is not in the mailbox directory",
-                        })
-                    ),
-                    Effect.andThen(client.open(event.envelope, event.receipt)),
-                    Effect.catchIf(
-                      (failure) => failure.error === "UnknownSigningKey",
-                      () =>
-                        new MailboxClientError({
-                          error: "InvalidSignature",
-                          reason: "Unauthorized sender signing key",
-                        })
-                    ),
-                    Effect.map(Option.some)
-                  )
-              : Effect.fail(error),
-        } satisfies typeof relayRecovery);
+        Object.assign(rejection, {
+          onInvalidSignature: (event, meta) =>
+            unverifiedDelivery(event, meta, true),
+          onUnverified: (event, meta) => unverifiedDelivery(event, meta, false),
+        } satisfies typeof rejection);
       }
+
+      const setAside = setUnopenedAside({
+        dir: quarantineDir(own.name),
+        name: own.name,
+        recovery: client,
+        rejects: ({ error }) =>
+          relay &&
+          (error === "InvalidSignature" ||
+            error === "UnknownSender" ||
+            error === "UnsignedMessage"),
+      });
 
       return yield* client.consume(
         (message, meta) =>
@@ -6219,18 +6204,14 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           idlePollInterval: "30 seconds",
           leaseName: own.name,
           onDrained: () => options.ready,
-          onInvalidSignature: (event, meta) =>
-            relay
-              ? unverifiedDelivery(event, meta, true)
-              : Effect.fail(
-                  new MailboxClientError({
-                    error: "InvalidSignature",
-                    reason: "Invalid application signature",
-                  })
-                ),
-          ...relayRecovery,
           onRetry: () => options.retrying,
           renders: relay ? [...RENDERS, T3_RELAY_RENDER] : RENDERS,
+          unopenable: (event, error, offerAgain) =>
+            setAside(event, error, offerAgain).pipe(
+              Effect.provideService(FileSystem.FileSystem, fs),
+              Effect.provideService(Path.Path, path)
+            ),
+          ...rejection,
         }
       );
     },

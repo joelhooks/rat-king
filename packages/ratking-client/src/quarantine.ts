@@ -39,6 +39,8 @@ export interface Recovery {
   ) => Effect.Effect<OpenedMessage, MailboxClientError>;
 }
 
+export const QUARANTINE_LIMIT = 200;
+
 const Entry = Schema.String.check(Schema.isPattern(/^\d+\.json$/u));
 
 const recordJson = Schema.fromJsonString(QuarantineRecord);
@@ -72,16 +74,54 @@ export const quarantined = Effect.fn("RatKing.quarantined")(
   }
 );
 
+const trim = Effect.fn("RatKing.trimQuarantine")(function* trim(
+  dir: string,
+  written: number
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+
+  const older = (yield* fs.readDirectory(dir))
+    .filter(Schema.is(Entry))
+    .filter((entry) => seqOf(entry) !== written)
+    .toSorted((left, right) => seqOf(right) - seqOf(left))
+    .slice(QUARANTINE_LIMIT - 1);
+
+  yield* Effect.forEach(older, (entry) => fs.remove(path.join(dir, entry)), {
+    discard: true,
+  });
+});
+
+export const quarantine = (dir: string) =>
+  Effect.fn("RatKing.quarantine")(
+    function* quarantineMessage(event: Defs.MessageEventValue, reason: string) {
+      const path = yield* Path.Path;
+      const now = yield* Clock.currentTimeMillis;
+
+      const json = yield* Schema.encodeEffect(recordJson)({
+        at: DateTime.formatIso(DateTime.makeUnsafe(now)),
+        messageId: event.receipt.message.messageId,
+        reason,
+        senderDid: event.envelope.aad.senderDid,
+        seq: event.seq,
+      });
+
+      yield* writePrivateJson(path.join(dir, `${event.seq}.json`), json);
+      yield* trim(dir, event.seq);
+    },
+    Effect.tapError(() =>
+      Effect.logWarning("Rat King quarantine record not written")
+    ),
+    (written) => Effect.ignore(written)
+  );
+
 export const recover = (dir: string, recovery: Recovery) =>
   Effect.fn("RatKing.recover")(function* recoverOrQuarantine(
     event: Defs.MessageEventValue,
     error: MailboxClientError
   ) {
-    const path = yield* Path.Path;
-    const { senderDid } = event.envelope.aad;
-
     const retried = yield* recovery
-      .refresh(senderDid)
+      .refresh(event.envelope.aad.senderDid)
       .pipe(
         Effect.andThen(recovery.open(event.envelope, event.receipt)),
         Effect.result
@@ -91,24 +131,9 @@ export const recover = (dir: string, recovery: Recovery) =>
       return Option.some(retried.success);
     }
 
-    const now = yield* Clock.currentTimeMillis;
-
-    const record: QuarantineRecordValue = {
-      at: DateTime.formatIso(DateTime.makeUnsafe(now)),
-      messageId: event.receipt.message.messageId,
-      reason: `${error.reason}; sender document lookup: ${retried.failure.reason}`,
-      senderDid,
-      seq: event.seq,
-    };
-
-    yield* Schema.encodeEffect(recordJson)(record).pipe(
-      Effect.flatMap((json) =>
-        writePrivateJson(path.join(dir, `${event.seq}.json`), json)
-      ),
-      Effect.tapError(() =>
-        Effect.logWarning("Rat King quarantine record not written")
-      ),
-      Effect.ignore
+    yield* quarantine(dir)(
+      event,
+      `${error.reason}; sender document lookup: ${retried.failure.reason}`
     );
 
     return Option.none<OpenedMessage>();

@@ -35,6 +35,7 @@ test.provider(
           host,
           sealedSidecar: {
             credentialId: "example-model",
+            nodePath: "/opt/node-example/bin/node",
             revision: "fixture-release",
           },
           version: "example",
@@ -55,7 +56,9 @@ test.provider(
       expect(sidecar).toContain(
         '["LoadCredentialEncrypted","example-model:/home/example/.config/rat-king/credentials/example-model.cred"]'
       );
-      expect(sidecar).toContain("sidecar.mjs --sealed");
+      expect(sidecar).toContain(
+        '["ExecStart","/opt/node-example/bin/node /home/example/.local/share/rat-king/claude-sidecar/sidecar.mjs --sealed"]'
+      );
       expect(sidecar).toContain('["LimitCORE","0"]');
       expect(sidecar).not.toMatch(
         /EnvironmentFile|MODEL_GATEWAY_(?:CREDENTIAL|KEY_FILE)/u

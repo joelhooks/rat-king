@@ -80,6 +80,7 @@ import { wakeHosted } from "./hosted-wake.ts";
 import { inboxMethods, inboxRequest, runInbox } from "./inbox-http.ts";
 import { issuerInstance } from "./issuer-object.ts";
 import { issuerMethods } from "./issuer.ts";
+import { jsonBody } from "./json-body.ts";
 import { jsonResponse } from "./json-response.ts";
 import { validLease } from "./lease.ts";
 import {
@@ -1640,10 +1641,7 @@ const issuerRequest = Effect.fn("Issuer.request")(function* issuerRequest(
       return yield* Effect.fail(failure("InvalidRequest"));
     }
 
-    const input = yield* Effect.tryPromise({
-      catch: () => failure("InvalidRequest"),
-      try: () => request.json(),
-    });
+    const input = yield* jsonBody(request);
 
     transport = {
       input: yield* Schema.decodeUnknownEffect(Schema.toEncoded(Runtime.Data))(
@@ -1747,10 +1745,7 @@ const deskRequest = Effect.fn("Desk.request")(function* deskRequest(
       return yield* Effect.fail(failure("InvalidRequest"));
     }
 
-    const input = yield* Effect.tryPromise({
-      catch: () => failure("InvalidRequest"),
-      try: () => request.json(),
-    });
+    const input = yield* jsonBody(request);
 
     ({ desk } = yield* Schema.decodeUnknownEffect(
       Schema.Struct({ desk: Schema.String })
@@ -1943,10 +1938,7 @@ const seedFromMailboxRequest = Effect.fn("Issuer.seedFromMailbox")(
       return yield* failure("MailboxUnavailable", 503);
     }
 
-    const input = yield* Effect.tryPromise({
-      catch: () => failure("InvalidRequest"),
-      try: () => request.json(),
-    }).pipe(
+    const input = yield* jsonBody(request).pipe(
       Effect.flatMap(Schema.decodeUnknownEffect(SeedFromMailbox.Input)),
       Effect.mapError(() => failure("InvalidRequest"))
     );
@@ -2373,10 +2365,7 @@ const handleRequest = (
         return yield* Effect.fail(failure("InvalidRequest"));
       }
 
-      const input = yield* Effect.tryPromise({
-        catch: () => failure("InvalidRequest"),
-        try: () => request.json(),
-      });
+      const input = yield* jsonBody(request);
 
       let resolvedFrom: string | undefined;
 

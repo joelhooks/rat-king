@@ -6404,31 +6404,12 @@ var consume = (mailbox, did, handler, options) => Effect32.scoped(
               ),
               Match3.orElse(() => null)
             ) ?? null;
-            const candidate = yield* mailbox.open(event.envelope, event.receipt).pipe(
-              Effect32.map(Option5.some),
-              Effect32.catch(
-                (error) => unopenable !== void 0 && rejectionHandler(error) === null ? unopenable(event, error) : Effect32.fail(error)
-              ),
-              Effect32.map(
-                Option5.map((message) => ({
-                  kind: "opened",
-                  message
-                }))
-              ),
-              Effect32.catch((error) => {
-                const reject = rejectionHandler(error);
-                return reject === null ? Effect32.fail(error) : Effect32.succeedSome({
-                  kind: "rejected",
-                  reject
-                });
+            const markDelivered = Effect32.suspend(
+              () => mailbox.deliver({
+                ...fence(),
+                message: event.receipt.message
               })
-            );
-            if (Option5.isNone(candidate)) {
-              yield* skip("unopenable");
-              return;
-            }
-            const input = { ...fence(), message: event.receipt.message };
-            const delivered = yield* mailbox.deliver(input).pipe(
+            ).pipe(
               Effect32.map(
                 ({ receipt }) => Match3.value(receipt.state).pipe(
                   Match3.when(
@@ -6451,6 +6432,31 @@ var consume = (mailbox, did, handler, options) => Effect32.scoped(
                 () => Effect32.succeed(Option5.some("settled"))
               )
             );
+            const candidate = yield* mailbox.open(event.envelope, event.receipt).pipe(
+              Effect32.map(Option5.some),
+              Effect32.catch(
+                (error) => unopenable !== void 0 && rejectionHandler(error) === null ? unopenable(event, error, Effect32.asVoid(markDelivered)) : Effect32.fail(error)
+              ),
+              Effect32.map(
+                Option5.map((message) => ({
+                  kind: "opened",
+                  message
+                }))
+              ),
+              Effect32.catch((error) => {
+                const reject = rejectionHandler(error);
+                return reject === null ? Effect32.fail(error) : Effect32.succeedSome({
+                  kind: "rejected",
+                  reject
+                });
+              })
+            );
+            if (Option5.isNone(candidate)) {
+              yield* skip("unopenable");
+              return;
+            }
+            const input = { ...fence(), message: event.receipt.message };
+            const delivered = yield* markDelivered;
             if (Option5.isSome(delivered)) {
               yield* skip(delivered.value);
               return;
