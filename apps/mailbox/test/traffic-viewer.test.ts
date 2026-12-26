@@ -6,6 +6,7 @@ import * as Tail from "@rat-king/lexicon/mailbox.subscribeTraffic";
 import { Claims, unbase64url } from "@rat-king/mailbox-client/auth";
 import { Arbitrary, Deferred, Effect, Schema, Stream } from "effect";
 import type { Socket } from "effect/socket";
+import { TestClock } from "effect/testing";
 import * as fc from "fast-check";
 import { expect } from "vitest";
 
@@ -17,7 +18,13 @@ import {
   TrafficEntry,
 } from "../src/traffic-store.ts";
 import { trafficSource } from "../viewer/client.ts";
-import { emptySnapshot, Feed, feedLayer, WINDOW } from "../viewer/feed.ts";
+import {
+  emptySnapshot,
+  Feed,
+  feedLayer,
+  READ_INTERVAL,
+  WINDOW,
+} from "../viewer/feed.ts";
 import { route } from "../viewer/http.ts";
 import { content } from "../viewer/page.ts";
 import { projectTraffic } from "../viewer/view.ts";
@@ -101,7 +108,6 @@ it.effect.prop(
   ([initial]) =>
     Effect.gen(function* historyThenTail() {
       const { sql } = yield* testStore;
-      const ready = yield* Deferred.make<boolean>();
       trafficTables(sql);
       const through = initial + 3;
 
@@ -122,27 +128,33 @@ it.effect.prop(
 
       appendTraffic(sql, rows);
       const cursors: number[] = [];
+      const drawn = yield* Deferred.make<boolean>();
 
       const source = {
         list: (cursor: number) =>
-          Effect.sync(() => {
+          Effect.gen(function* list() {
             cursors.push(cursor);
+
+            if (cursor === initial - 100) {
+              yield* Deferred.succeed(drawn, true);
+            }
 
             return listTraffic(sql, { cursor: String(cursor), limit: 100 });
           }),
-        notices: Stream.make(initial, through).pipe(
+        notices: Stream.make(initial).pipe(
           Stream.concat(
-            Stream.fromEffect(
-              Deferred.succeed(ready, true).pipe(Effect.andThen(Effect.never))
-            )
-          )
+            Stream.fromEffect(Deferred.await(drawn).pipe(Effect.as(through)))
+          ),
+          Stream.concat(Stream.never)
         ),
       };
 
       yield* Effect.gen(function* observe() {
         const feed = yield* Feed;
         yield* Effect.forkScoped(feed.run);
-        yield* Deferred.await(ready);
+        yield* Deferred.await(drawn);
+        yield* TestClock.adjust(READ_INTERVAL);
+        yield* TestClock.adjust(READ_INTERVAL);
         const snapshot = yield* feed.read;
         expect(snapshot.status).toBe("live");
         expect(snapshot.watermark).toBe(through);

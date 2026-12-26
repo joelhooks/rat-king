@@ -10,6 +10,8 @@ const PAGE_SIZE = 100;
 
 export const WINDOW = 500;
 
+export const READ_INTERVAL = "5 seconds";
+
 export interface Snapshot {
   readonly revision: number;
   readonly watermark: number | null;
@@ -94,7 +96,10 @@ const makeFeed = Effect.fn("TrafficViewer.makeFeed")(function* makeFeed(
   );
 
   const run = source.notices.pipe(
-    Stream.runForEach(catchUp),
+    Stream.buffer({ capacity: 1, strategy: "sliding" }),
+    Stream.runForEach((through) =>
+      catchUp(through).pipe(Effect.andThen(Effect.sleep(READ_INTERVAL)))
+    ),
     Effect.ignore,
     Effect.andThen(disconnected),
     Effect.repeat(Schedule.spaced("2 seconds")),

@@ -1,7 +1,7 @@
 import { Effect, Option, Semaphore } from "effect";
 
 import type { Inbound } from "./payload.ts";
-import type { ThreadJournal, ThreadsApi } from "./threads.ts";
+import type { Seen, ThreadJournal, ThreadsApi } from "./threads.ts";
 
 export interface ThreadPorts<E> {
   readonly forwards: (name: string) => boolean;
@@ -45,7 +45,7 @@ export const durableThreads = <E>(memory: ThreadsApi, ports: ThreadPorts<E>) =>
             name = own;
           })
         ),
-      remember: (inbound: Inbound) =>
-        mutate(memory.remember(inbound)).pipe(Effect.orDie),
+      remember: (inbound: Inbound, how?: Seen) =>
+        mutate(memory.remember(inbound, how)).pipe(Effect.orDie),
     };
   });

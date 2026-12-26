@@ -52,7 +52,8 @@ const fenceBlocked = (
 
 const pageOf = (
   events: readonly Defs.MessageEventValue[],
-  params: URLSearchParams
+  params: URLSearchParams,
+  most: number
 ) => {
   const [after = 0, throughSeq = events.length] = (
     params.get("cursor") ??
@@ -63,7 +64,7 @@ const pageOf = (
     .map(Number);
 
   const waiting = events.filter(({ seq }) => seq > after && seq <= throughSeq);
-  const limit = Number(params.get("limit") ?? PAGE);
+  const limit = Math.min(most, Number(params.get("limit") ?? PAGE));
   const page = { events: waiting.slice(0, limit), throughSeq };
 
   if (waiting.length > limit) {
@@ -100,7 +101,7 @@ const lookup = (
   );
 };
 
-export const successorMailbox = () => {
+export const successorMailbox = (most = PAGE) => {
   const mailbox = fakeMailbox("accept");
   const sockets: EventTarget[] = [];
   const events: Defs.MessageEventValue[] = [];
@@ -211,7 +212,7 @@ export const successorMailbox = () => {
       }
 
       if (nsid.endsWith(".list")) {
-        const page = pageOf(events, url.searchParams);
+        const page = pageOf(events, url.searchParams, most);
 
         const json = yield* Schema.encodeEffect(
           Schema.fromJsonString(List.Output)
@@ -343,6 +344,7 @@ export const startReader = (
     );
 
     return {
+      context,
       deliveries,
       held: Deferred.await(held),
       king,

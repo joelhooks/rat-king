@@ -230,7 +230,7 @@ import {
   Threads,
   threadsLayer,
 } from "./threads.ts";
-import type { Received, Reply } from "./threads.ts";
+import type { Received, Reply, Seen } from "./threads.ts";
 import { unopenedNotice } from "./unopened-notice.ts";
 import type { UnopenedNotice } from "./unopened-notice.ts";
 import { setUnopenedAside } from "./unopened.ts";
@@ -5542,7 +5542,8 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
   const classify = Effect.fn("RatKing.classify")(function* classify(
     own: Self,
-    message: OpenedMessage
+    message: OpenedMessage,
+    how: Seen = "arrived"
   ) {
     const { inbound, payload } = yield* inboundOf(own, message);
 
@@ -5550,7 +5551,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       ? yield* decodeRecord(message.body)
       : Option.none<LexiconRecordValue>();
 
-    yield* threads.remember(inbound);
+    yield* threads.remember(inbound, how);
 
     if (Option.isNone(record)) {
       return inbound;
@@ -5641,7 +5642,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
     return Result.succeed({
       encrypted: message.encrypted ?? true,
-      received: yield* classify(own, message),
+      received: yield* classify(own, message, "looked"),
       redelivered: receipt.state === "delivered",
       seq,
       state: receipt.state,
@@ -5872,6 +5873,51 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       : yield* unclear(ref, found, senders);
   });
 
+  const lookedUp = Effect.fn("RatKing.lookedUp")(function* lookedUp(
+    ref: string
+  ) {
+    const wanted: string = ref;
+
+    if (!isMessageId(ref)) {
+      return yield* new AskFailed({
+        code: "NoSuchMessage",
+        reason: `${wanted} is not a full message id; reply needs the full id. Nothing was sent`,
+      });
+    }
+
+    const asked = yield* askMailbox(ref);
+
+    if (Option.isNone(asked)) {
+      return yield* refused("NotAttempted")(
+        `Could not ask the mailbox for message ${ref}. Nothing was sent. Try again, or pass to with the asker's name`
+      );
+    }
+
+    const senders = asked.value;
+    const found = yield* threads.matching(ref);
+    const [only, ...others] = found;
+
+    if (senders.size === 0) {
+      return { id: ref, stored: Option.none<Received>() };
+    }
+
+    if (only === undefined) {
+      return yield* refused("NotAttempted")(
+        `Message ${ref} is in this mailbox but could not be verified. Nothing was sent`
+      );
+    }
+
+    const { forwarded } = yield* threads.dropped(ref);
+
+    return others.length === 0 &&
+      only.sharedId === undefined &&
+      [...senders].every((did) => did === only.did) &&
+      !forwarded &&
+      !(yield* askedByUs(ref))
+      ? asRecord(only)
+      : yield* unclear(ref, found, senders);
+  });
+
   const meant = Effect.fn("RatKing.meantMessage")(function* meant(
     ref: string,
     to?: string
@@ -5886,7 +5932,11 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     const [first, ...others] = records;
 
     if (first === undefined) {
-      return { id: ref, stored: yield* threads.lookup(ref) };
+      const stored = yield* threads.lookup(ref);
+
+      return Option.isSome(stored) || to !== undefined
+        ? { id: ref, stored }
+        : yield* lookedUp(ref);
     }
 
     const dropped = yield* threads.dropped(ref);
@@ -5950,7 +6000,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     return Option.isNone(record)
       ? yield* new AskFailed({
           code: "NoSuchMessage",
-          reason: `No message ${id} reached this Pi since its reader started; pass to with the asker's name to answer it as a thread, or use send`,
+          reason: `Message ${id} is not in this mailbox. Check the id, pass to with the asker's name to answer it as a thread, or use send`,
         })
       : { id, record, stored };
   });

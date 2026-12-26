@@ -94,7 +94,7 @@ it.live.prop(
           .reply(original, body, { encrypt })
           .pipe(Effect.flip);
 
-        expect(unnamed.code).toBe("NoSuchMessage");
+        expect(unnamed.code).toBe("NotAttempted");
         expect(envelopes).toHaveLength(0);
 
         const unknown = yield* ratking

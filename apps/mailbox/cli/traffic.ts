@@ -4,6 +4,8 @@ import { Console, Effect, Schema, Schedule } from "effect";
 
 import { CliError } from "./identity.ts";
 
+export const FOLLOW_INTERVAL = "5 seconds";
+
 export const traffic = Effect.fn("MailboxCli.traffic")(
   function* traffic(input: {
     readonly cursor: string;
@@ -52,7 +54,7 @@ export const traffic = Effect.fn("MailboxCli.traffic")(
     });
 
     if (input.follow) {
-      return yield* pass.pipe(Effect.repeat(Schedule.spaced("1 second")));
+      return yield* pass.pipe(Effect.repeat(Schedule.spaced(FOLLOW_INTERVAL)));
     }
 
     return yield* pass;

@@ -81,7 +81,8 @@ const alwaysFound = (): LookupAnswer => "found";
 
 export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox(
   overrides: Parameters<typeof harness>[3] = {},
-  project?: string
+  project?: string,
+  most?: number
 ) {
   const named = (name: string) =>
     project === undefined ? name : `${project}/${name}`;
@@ -119,7 +120,7 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox(
     missing: undefined,
   };
 
-  const server = successorMailbox();
+  const server = successorMailbox(most);
   const attempts: { readonly at: number; readonly id: string }[] = [];
   const acked: string[] = [];
   const ackedKeys: string[] = [];

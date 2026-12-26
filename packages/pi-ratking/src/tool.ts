@@ -59,7 +59,11 @@ import {
   findSecret,
   secretRefusalPrompt,
 } from "@rat-king/ratking-client/secret-guard";
-import { oneEach, sharedReason } from "@rat-king/ratking-client/shared-id";
+import {
+  oneEach,
+  refParts,
+  sharedReason,
+} from "@rat-king/ratking-client/shared-id";
 import { withSummaryLead } from "@rat-king/ratking-client/summary";
 import { ThreadControl } from "@rat-king/ratking-client/thread-routing";
 import {
@@ -482,7 +486,7 @@ Usage:
   ${tool}({ action: "record", to: "name", type: "sh.mschf.agentgraph.checkin", record: { ... } }) → Validate then send typed data
   ${tool}({ action: "ask", to: "name", summary: "...", message: "..." }) → Ask and get the reply as a message; your turn is not blocked
   ${tool}({ action: "reply", replyTo: "<id>", summary: "...", message: "..." }) → Answer a message by its id
-  ${tool}({ action: "read", id: "<id>" })                             → Full body of a recently delivered message on this machine
+  ${tool}({ action: "read", id: "<id>" })                             → Full text of one message in your mailbox, by its full id
   ${tool}({ action: "pending" })                                     → Unanswered inbound asks and open outbound asks
   ${tool}({ action: "list" })                                       → Directory names and roles, each with its role line
   ${tool}({ action: "list", match: "muster/" })                     → Matching directory names and roles
@@ -748,10 +752,10 @@ const readMail = Effect.fn("RatKing.readMail")(function* readMail(
     );
   }
 
-  return yield* inbox.value.peek({ all: true }).pipe(
+  return yield* inbox.value.readPage({ id, scope: "history" }).pipe(
     Effect.match({
       onFailure: (error) => loud(error.reason),
-      onSuccess: ({ messages }) => {
+      onSuccess: ({ messages, unreadable }) => {
         const [found, ...others] = oneEach(
           messages,
           id,
@@ -770,11 +774,15 @@ const readMail = Effect.fn("RatKing.readMail")(function* readMail(
         }
 
         if (found === undefined) {
+          if (unreadable.some((entry) => entry.id === refParts(id).id)) {
+            return loud(
+              `Message ${id} is in this mailbox but could not be verified.`
+            );
+          }
+
           return Result.isFailure(local)
             ? loud(local.failure.reason)
-            : loud(
-                `No message ${id} found. If shown earlier, it may have expired from the local journal.`
-              );
+            : loud(`No message ${id} in this mailbox. read needs the full id.`);
         }
 
         const { received } = found;

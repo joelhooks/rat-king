@@ -35,6 +35,7 @@ export interface Received {
   readonly ask: boolean;
   readonly directAsk?: boolean;
   readonly answered: boolean;
+  readonly looked?: boolean;
   readonly outbound?: PendingAskValue;
   readonly preview: string;
   readonly reply?: ReplyRefValue;
@@ -54,6 +55,7 @@ export const ThreadJournal = Schema.Array(
     forwardedThrough: Schema.optionalKey(Schema.String),
     from: Schema.String,
     id: Schema.String,
+    looked: Schema.optionalKey(Schema.Boolean),
     originalId: Schema.optionalKey(Schema.String),
     preview: Schema.String,
     relay: Schema.optionalKey(RelaySource),
@@ -76,6 +78,8 @@ export interface Dropped {
   readonly forwarded: boolean;
 }
 
+export type Seen = "arrived" | "looked";
+
 export interface ThreadsApi {
   readonly snapshot: Effect.Effect<typeof ThreadJournal.Type>;
   readonly restore: (
@@ -88,7 +92,7 @@ export interface ThreadsApi {
   ) => Effect.Effect<Deferred.Deferred<Reply>>;
   readonly forget: (id: string) => Effect.Effect<void>;
   readonly settle: (inbound: Inbound) => Effect.Effect<boolean>;
-  readonly remember: (inbound: Inbound) => Effect.Effect<void>;
+  readonly remember: (inbound: Inbound, how?: Seen) => Effect.Effect<void>;
   readonly lookup: (
     id: string,
     did?: string
@@ -147,7 +151,12 @@ const passedOn = (record: Received) =>
   record.relay !== undefined || record.threadRouter !== undefined;
 
 const closedIn = (received: ReadonlyMap<string, Received>) =>
-  [...received.values()].filter((entry) => !entry.ask || entry.answered);
+  [...received.values()].filter(
+    (entry) => entry.looked !== true && (!entry.ask || entry.answered)
+  );
+
+const lookedIn = (received: ReadonlyMap<string, Received>) =>
+  [...received.values()].filter((entry) => entry.looked === true);
 
 export class Threads extends Context.Service<Threads, ThreadsApi>()(
   "pi-ratking/Threads"
@@ -165,16 +174,23 @@ const makeThreads = Effect.sync((): ThreadsApi => {
   let forwardedThrough = "";
 
   const store = (record: Received, now: number) => {
-    const answered = received.get(record.id)?.answered ?? false;
+    const before = received.get(record.id);
+
+    if (record.looked === true && before !== undefined) {
+      return;
+    }
 
     received.delete(record.id);
-    received.set(record.id, { ...record, answered });
+    received.set(record.id, { ...record, answered: before?.answered ?? false });
 
     if (reserved.get(record.id) === record.did) {
       reserved.delete(record.id);
     }
 
-    for (const entry of closedIn(received).slice(0, -keep)) {
+    for (const entry of [
+      ...closedIn(received).slice(0, -keep),
+      ...lookedIn(received).slice(0, -keep),
+    ]) {
       const used = realId(entry);
 
       received.delete(entry.id);
@@ -252,9 +268,11 @@ const makeThreads = Effect.sync((): ThreadsApi => {
     matching: (ref) =>
       Effect.sync(() => oneEach([...received.values()], ref, identity)),
     pending: Effect.sync(() =>
-      [...received.values()].filter((record) => record.ask && !record.answered)
+      [...received.values()].filter(
+        (record) => record.looked !== true && record.ask && !record.answered
+      )
     ),
-    remember: (inbound) =>
+    remember: (inbound, how) =>
       Effect.gen(function* rememberMail() {
         const now = yield* Clock.currentTimeMillis;
 
@@ -266,6 +284,10 @@ const makeThreads = Effect.sync((): ThreadsApi => {
           id: inbound.id,
           preview: inbound.body.replaceAll(/\s+/gu, " ").slice(0, 80),
         };
+
+        if (how === "looked") {
+          Object.assign(record, { looked: true });
+        }
 
         if (record.ask) {
           Object.assign(record, {
