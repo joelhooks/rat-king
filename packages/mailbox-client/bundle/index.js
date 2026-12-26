@@ -5446,12 +5446,19 @@ var layer = (config, resolverLayer = staticResolver(config.documents)) => Layer5
       (params) => Schema47.decodeUnknownEffect(Schema47.toType(Params9))({
         ...params,
         recipientDid: identity.did
-      }).pipe(Effect30.flatMap(client.list), Effect30.mapError(clientError))
+      }).pipe(
+        Effect30.flatMap(client.list),
+        Effect30.map((page) => ({
+          ...page,
+          events: page.events.map(forOpening)
+        })),
+        Effect30.mapError(clientError)
+      )
     );
     const poll = Effect30.fn("RatKingMailbox.poll")(
       function* poll2(afterSeq) {
         const first = yield* list({ afterSeq, limit: 100 });
-        const events = first.events.map(forOpening);
+        const events = [...first.events];
         let { cursor } = first;
         let pages = 1;
         const cursors = /* @__PURE__ */ new Set();
@@ -5469,7 +5476,7 @@ var layer = (config, resolverLayer = staticResolver(config.documents)) => Layer5
               reason: "Snapshot watermark changed during pagination"
             });
           }
-          events.push(...page.events.map(forOpening));
+          events.push(...page.events);
           ({ cursor } = page);
         }
         if (cursor !== void 0) {
@@ -5888,6 +5895,7 @@ import {
   Random,
   Schedule as Schedule3,
   Schema as Schema52,
+  Semaphore,
   Stream as Stream2
 } from "effect";
 import { createMachine, initialTransition, transition } from "xstate";
@@ -6320,6 +6328,123 @@ var consume = (mailbox, did, handler, options) => Effect32.scoped(
       return yield* Effect32.void;
     }).pipe(Effect32.repeat(Schedule3.spaced("0 millis")), Effect32.catch(lost));
     const handed = handoffHistory();
+    const acceptance = yield* Semaphore.make(1);
+    const context = yield* Effect32.context();
+    const lostOnMismatch = (error) => Schema52.is(MailboxClientError)(error) && error.error === "LeaseMismatch" ? lost(error) : Effect32.fail(error);
+    const accept = (event, late) => Effect32.gen(function* acceptEvent() {
+      const key = JSON.stringify([
+        event.receipt.message.senderDid,
+        event.receipt.message.messageId
+      ]);
+      if (options.ackOnReturn === false && handed.has(key)) {
+        return "handled";
+      }
+      const { onSkip, unopenable } = options;
+      const skip = (reason) => late || onSkip === void 0 ? Effect32.void : onSkip({
+        messageId: event.receipt.message.messageId,
+        reason,
+        senderDid: event.receipt.message.senderDid,
+        seq: event.seq
+      });
+      const rejectionHandler = (error) => Match3.value(error.error).pipe(
+        Match3.when("InvalidSignature", () => options.onInvalidSignature),
+        Match3.whenOr(
+          "UnknownSender",
+          "UnsignedMessage",
+          () => options.onUnverified
+        ),
+        Match3.orElse(() => null)
+      ) ?? null;
+      const markDelivered = Effect32.suspend(
+        () => mailbox.deliver({
+          ...fence(),
+          message: event.receipt.message
+        })
+      ).pipe(
+        Effect32.map(
+          ({ receipt }) => Match3.value(receipt.state).pipe(
+            Match3.when("expired", () => Option5.some("expired")),
+            Match3.when("acked", () => Option5.some("settled")),
+            Match3.orElse(() => Option5.none())
+          )
+        ),
+        Effect32.catchIf(
+          expiredRefusal,
+          () => Effect32.succeed(Option5.some("expired"))
+        ),
+        Effect32.catchIf(
+          settledRefusal,
+          () => Effect32.succeed(Option5.some("settled"))
+        )
+      );
+      const candidate = yield* mailbox.open(event.envelope, event.receipt).pipe(
+        Effect32.map(Option5.some),
+        Effect32.catch(
+          (error) => unopenable !== void 0 && rejectionHandler(error) === null ? unopenable(event, error, Effect32.asVoid(markDelivered)) : Effect32.fail(error)
+        ),
+        Effect32.map(
+          Option5.map((message) => ({
+            kind: "opened",
+            message
+          }))
+        ),
+        Effect32.catch((error) => {
+          const reject = rejectionHandler(error);
+          return reject === null ? Effect32.fail(error) : Effect32.succeedSome({
+            kind: "rejected",
+            reject
+          });
+        })
+      );
+      if (Option5.isNone(candidate)) {
+        yield* skip("unopenable");
+        return "unopenable";
+      }
+      const input = { ...fence(), message: event.receipt.message };
+      const delivered = yield* markDelivered;
+      if (Option5.isSome(delivered)) {
+        yield* skip(delivered.value);
+        return delivered.value;
+      }
+      const attemptAck = event.receipt.delegatedTo === void 0 ? mailbox.ack(input).pipe(
+        Effect32.map(
+          ({ receipt }) => Match3.value(receipt.state).pipe(
+            Match3.when("acked", () => "acked"),
+            Match3.when("expired", () => "expired"),
+            Match3.orElse(() => "settled")
+          )
+        ),
+        Effect32.catchIf(
+          (error) => settledRefusal(error) && !expiredRefusal(error),
+          () => Effect32.succeed("settled")
+        )
+      ) : Effect32.succeed("delegated");
+      const ack = Effect32.asVoid(attemptAck);
+      const ackOutcome = attemptAck.pipe(
+        Effect32.catchIf(
+          expiredRefusal,
+          () => Effect32.succeed("expired")
+        )
+      );
+      const meta = {
+        ack,
+        ackOutcome,
+        redelivered: event.receipt.state === "delivered",
+        seq: event.seq
+      };
+      if (late) {
+        Object.assign(meta, { late });
+      }
+      const handled = candidate.value.kind === "opened" ? handler(candidate.value.message, meta) : candidate.value.reject(event, meta);
+      handed.add(key);
+      yield* handled.pipe(
+        Effect32.onError(() => Effect32.sync(() => handed.delete(key)))
+      );
+      if (options.ackOnReturn !== false) {
+        yield* ack;
+      }
+      return "handled";
+    });
     const intake = Stream2.suspend(
       () => options.heldBatch === void 0 ? mailbox.watch(
         checkpoint,
@@ -6389,129 +6514,12 @@ var consume = (mailbox, did, handler, options) => Effect32.scoped(
       Stream2.runForEach(
         (batch) => Effect32.forEach(
           batch.events,
-          (event) => Effect32.gen(function* accept() {
+          (event) => Effect32.gen(function* takeIn() {
             if (Schema52.is(Main9)(event) && options.onAttentionReceipt !== void 0) {
               yield* options.onAttentionReceipt(event);
             }
-            if (!Schema52.is(MessageEvent)(event)) {
-              return;
-            }
-            const key = JSON.stringify([
-              event.receipt.message.senderDid,
-              event.receipt.message.messageId
-            ]);
-            if (options.ackOnReturn === false && handed.has(key)) {
-              return;
-            }
-            const { onSkip, unopenable } = options;
-            const skip = (reason) => onSkip === void 0 ? Effect32.void : onSkip({
-              messageId: event.receipt.message.messageId,
-              reason,
-              senderDid: event.receipt.message.senderDid,
-              seq: event.seq
-            });
-            const rejectionHandler = (error) => Match3.value(error.error).pipe(
-              Match3.when(
-                "InvalidSignature",
-                () => options.onInvalidSignature
-              ),
-              Match3.whenOr(
-                "UnknownSender",
-                "UnsignedMessage",
-                () => options.onUnverified
-              ),
-              Match3.orElse(() => null)
-            ) ?? null;
-            const markDelivered = Effect32.suspend(
-              () => mailbox.deliver({
-                ...fence(),
-                message: event.receipt.message
-              })
-            ).pipe(
-              Effect32.map(
-                ({ receipt }) => Match3.value(receipt.state).pipe(
-                  Match3.when(
-                    "expired",
-                    () => Option5.some("expired")
-                  ),
-                  Match3.when(
-                    "acked",
-                    () => Option5.some("settled")
-                  ),
-                  Match3.orElse(() => Option5.none())
-                )
-              ),
-              Effect32.catchIf(
-                expiredRefusal,
-                () => Effect32.succeed(Option5.some("expired"))
-              ),
-              Effect32.catchIf(
-                settledRefusal,
-                () => Effect32.succeed(Option5.some("settled"))
-              )
-            );
-            const candidate = yield* mailbox.open(event.envelope, event.receipt).pipe(
-              Effect32.map(Option5.some),
-              Effect32.catch(
-                (error) => unopenable !== void 0 && rejectionHandler(error) === null ? unopenable(event, error, Effect32.asVoid(markDelivered)) : Effect32.fail(error)
-              ),
-              Effect32.map(
-                Option5.map((message) => ({
-                  kind: "opened",
-                  message
-                }))
-              ),
-              Effect32.catch((error) => {
-                const reject = rejectionHandler(error);
-                return reject === null ? Effect32.fail(error) : Effect32.succeedSome({
-                  kind: "rejected",
-                  reject
-                });
-              })
-            );
-            if (Option5.isNone(candidate)) {
-              yield* skip("unopenable");
-              return;
-            }
-            const input = { ...fence(), message: event.receipt.message };
-            const delivered = yield* markDelivered;
-            if (Option5.isSome(delivered)) {
-              yield* skip(delivered.value);
-              return;
-            }
-            const attemptAck = event.receipt.delegatedTo === void 0 ? mailbox.ack(input).pipe(
-              Effect32.map(
-                ({ receipt }) => Match3.value(receipt.state).pipe(
-                  Match3.when("acked", () => "acked"),
-                  Match3.when("expired", () => "expired"),
-                  Match3.orElse(() => "settled")
-                )
-              ),
-              Effect32.catchIf(
-                (error) => settledRefusal(error) && !expiredRefusal(error),
-                () => Effect32.succeed("settled")
-              )
-            ) : Effect32.succeed("delegated");
-            const ack = Effect32.asVoid(attemptAck);
-            const ackOutcome = attemptAck.pipe(
-              Effect32.catchIf(
-                expiredRefusal,
-                () => Effect32.succeed("expired")
-              )
-            );
-            const meta = {
-              ack,
-              ackOutcome,
-              redelivered: event.receipt.state === "delivered",
-              seq: event.seq
-            };
-            const handled = candidate.value.kind === "opened" ? handler(candidate.value.message, meta) : candidate.value.reject(event, meta);
-            handed.add(key);
-            yield* handled.pipe(
-              Effect32.onError(() => Effect32.sync(() => handed.delete(key)))
-            );
-            if (options.ackOnReturn !== false) {
-              yield* ack;
+            if (Schema52.is(MessageEvent)(event)) {
+              yield* acceptance.withPermit(accept(event, false));
             }
           }),
           { discard: true }
@@ -6526,14 +6534,19 @@ var consume = (mailbox, did, handler, options) => Effect32.scoped(
           )
         )
       ),
-      Effect32.catch((error) => {
-        if (Schema52.is(MailboxClientError)(error) && error.error === "LeaseMismatch") {
-          return lost(error);
-        }
-        return Effect32.fail(error);
-      })
+      Effect32.catch(lostOnMismatch)
     );
-    yield* options.leaseOnly === true ? renew : Effect32.raceFirst(intake, renew);
+    const beside = options.beside === void 0 ? Effect32.never : options.beside(
+      (event) => acceptance.withPermit(accept(event, true)).pipe(
+        Effect32.provideContext(context),
+        Effect32.mapError(
+          (failure3) => Schema52.is(MailboxClientError)(failure3) ? failure3 : new MailboxClientError({
+            reason: "Late message handler failed"
+          })
+        )
+      )
+    ).pipe(Effect32.catch(lostOnMismatch));
+    yield* options.leaseOnly === true ? renew : Effect32.raceFirst(Effect32.raceFirst(intake, beside), renew);
   })
 );
 

@@ -63,9 +63,10 @@ const pageOf = (
     .map(Number);
 
   const waiting = events.filter(({ seq }) => seq > after && seq <= throughSeq);
-  const page = { events: waiting.slice(0, PAGE), throughSeq };
+  const limit = Number(params.get("limit") ?? PAGE);
+  const page = { events: waiting.slice(0, limit), throughSeq };
 
-  if (waiting.length > PAGE) {
+  if (waiting.length > limit) {
     Object.assign(page, {
       cursor: `${page.events.at(-1)?.seq}:${throughSeq}`,
     });

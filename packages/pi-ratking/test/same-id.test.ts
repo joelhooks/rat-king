@@ -546,7 +546,7 @@ it.live.each(["opened", "closed", "alone"] as const)(
       }
 
       if (theirs === "closed") {
-        box.spoil("peer", old);
+        yield* box.spoil("peer", old);
       }
 
       const unnamed = pi.king.reply(old, "to whom?");

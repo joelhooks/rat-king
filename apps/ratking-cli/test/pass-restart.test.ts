@@ -41,7 +41,7 @@ import { testStoreFor } from "../../mailbox/test/helpers.ts";
 const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
 it.effect.prop(
-  "a worker letter survives an unavailable desk lookup and reopens by ID and on restart after its ten-minute pass expires",
+  "a worker letter survives an unavailable desk lookup and reopens by ID, on restart and when the reader reads it back later, after its ten-minute pass expires",
   [
     Schema.Struct({
       body: Schema.String,
@@ -271,10 +271,19 @@ it.effect.prop(
           Schema.toType(Defs.MessageEvent)
         )(polled.events[0]);
 
-        return { reader, replay };
+        const page = yield* reader.mailbox.list({
+          afterSeq: (delivered?.seq ?? 1) - 1,
+          limit: 1,
+        });
+
+        const listed = yield* Schema.decodeUnknownEffect(
+          Schema.toType(Defs.MessageEvent)
+        )(page.events[0]);
+
+        return { listed, reader, replay };
       });
 
-      const { reader, replay } = yield* readReplay(latest.events);
+      const { listed, reader, replay } = yield* readReplay(latest.events);
 
       const byId = yield* listPage(
         { ...query, id: admission.message.messageId },
@@ -286,9 +295,14 @@ it.effect.prop(
         recipient.did
       ).pipe(Effect.provide(storage.layer));
 
-      const rows = [replay, ...(byId.messages ?? []), ...waiting.messages];
+      const rows = [
+        listed,
+        replay,
+        ...(byId.messages ?? []),
+        ...waiting.messages,
+      ];
 
-      expect(rows).toHaveLength(3);
+      expect(rows).toHaveLength(4);
       expect(latest.events[0]).toMatchObject({
         admittedAt: admission.recordedAt,
         receipt: delivered,

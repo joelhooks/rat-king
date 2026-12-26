@@ -28,7 +28,7 @@ import { harness } from "./harness.ts";
 import { plainTheme } from "./view-arbitraries.ts";
 
 it.live.prop(
-  "a verified pass displays its desk and run in both readers and relays, while replies route to the desk but reference the worker",
+  "a verified pass displays its desk and run in both readers and relays, while replies route to the desk but reference the worker; one offered again after its pass ran out still opens in the inbox and by its ID",
   [Defs.PassRun, Schema.Boolean],
   ([run, delegated]) =>
     Effect.gen(function* proof() {
@@ -234,6 +234,32 @@ it.live.prop(
           to: desk.did,
         });
         const [reply] = envelopes;
+
+        events[0] = yield* Schema.decodeUnknownEffect(
+          Schema.toType(Defs.MessageEvent)
+        )({
+          $type: "sh.mschf.ratking.defs#messageEvent",
+          admittedAt: receipt.recordedAt,
+          envelope,
+          receipt: {
+            ...receipt,
+            recordedAt: DateTime.formatIso(
+              DateTime.makeUnsafe((now + 3600) * 1000)
+            ),
+            state: "delivered",
+          },
+          seq: 1,
+        });
+
+        for (const again of [
+          yield* inbox.peek({ all: true }),
+          yield* inbox.readPage({ id: originalId, scope: "unread" }),
+        ]) {
+          expect(again.unreadable).toEqual([]);
+          expect(
+            again.messages.map(({ received: { id: opened } }) => opened)
+          ).toEqual([received.id]);
+        }
 
         if (reply === undefined) {
           throw new Error("Missing reply envelope");

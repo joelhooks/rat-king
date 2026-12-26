@@ -450,13 +450,20 @@ export const layer = (
           Schema.decodeUnknownEffect(Schema.toType(List.Params))({
             ...params,
             recipientDid: identity.did,
-          }).pipe(Effect.flatMap(client.list), Effect.mapError(clientError))
+          }).pipe(
+            Effect.flatMap(client.list),
+            Effect.map((page) => ({
+              ...page,
+              events: page.events.map(forOpening),
+            })),
+            Effect.mapError(clientError)
+          )
       );
 
       const poll = Effect.fn("RatKingMailbox.poll")(
         function* poll(afterSeq: number) {
           const first = yield* list({ afterSeq, limit: 100 });
-          const events = first.events.map(forOpening);
+          const events = [...first.events];
           let { cursor } = first;
           let pages = 1;
           const cursors = new Set<string>();
@@ -478,7 +485,7 @@ export const layer = (
               });
             }
 
-            events.push(...page.events.map(forOpening));
+            events.push(...page.events);
             ({ cursor } = page);
           }
 

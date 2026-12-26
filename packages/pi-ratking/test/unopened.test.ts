@@ -2,10 +2,7 @@ import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import * as Defs from "@rat-king/lexicon/defs";
 import { MailboxClientError } from "@rat-king/mailbox-client";
-import {
-  QUARANTINE_LIMIT,
-  QuarantineRecord,
-} from "@rat-king/ratking-client/quarantine";
+import { QUARANTINE_LIMIT } from "@rat-king/ratking-client/quarantine";
 import { Inbox, RatKing } from "@rat-king/ratking-client/ratking";
 import {
   LOOKUP_RETRIES,
@@ -27,6 +24,7 @@ import { expect } from "vitest";
 
 import { sealed } from "../../envelope/test/helpers.ts";
 import { ackMailbox } from "./failed-ack-fixture.ts";
+import { passFrom, records } from "./unopened-fixture.ts";
 import { eventually } from "./watched-clock.ts";
 
 const Reader = Schema.Literals(["mcp", "t3-relay"]);
@@ -63,7 +61,7 @@ const post = (box: Box, letter: typeof Letter.Type) =>
       letter === "damaged"
     );
 
-    box.spoil(from, id);
+    yield* box.spoil(from, id);
 
     return id;
   });
@@ -136,57 +134,6 @@ const following = Effect.fn("Test.following")(function* following(
     starts: () => starts,
   };
 });
-
-const records = Effect.fn("Test.records")(function* records(state: string) {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const dir = path.join(state, "quarantine", "tester");
-
-  const files = yield* fs
-    .readDirectory(dir)
-    .pipe(Effect.orElseSucceed((): string[] => []));
-
-  const found = yield* Effect.forEach(
-    files,
-    (file) =>
-      fs
-        .readFileString(path.join(dir, file))
-        .pipe(
-          Effect.flatMap(
-            Schema.decodeUnknownEffect(Schema.fromJsonString(QuarantineRecord))
-          )
-        ),
-    { concurrency: 1 }
-  );
-
-  return found.toSorted((left, right) => left.seq - right.seq);
-});
-
-const passFrom = (deskDid: string, worker: string) => {
-  const run = `worker:${"a".repeat(32)}`;
-
-  return {
-    desk: "desk",
-    deskDid,
-    pass: {
-      record: {
-        $type: "sh.ratking.pass",
-        desk: "desk",
-        deskDid,
-        exp: 600,
-        iat: 0,
-        nonce: "invented",
-        run,
-        scope: ["rk.send.plain"],
-        v: 1,
-        worker,
-      },
-      signature: "A".repeat(86),
-    },
-    run,
-    worker,
-  };
-};
 
 const settle = TestClock.withLive(Effect.sleep("5 millis"));
 

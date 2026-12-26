@@ -3,7 +3,7 @@ import { MailboxClientError } from "@rat-king/mailbox-client";
 import type { OpenedMessage } from "@rat-king/mailbox-client";
 import { Duration, Effect, Option, Result, Schedule } from "effect";
 
-import { quarantine } from "./quarantine.ts";
+import { lookupDid, quarantine } from "./quarantine.ts";
 import type { Recovery } from "./quarantine.ts";
 
 const LOOKUP_DELAY_CAP_MS = 30_000;
@@ -19,7 +19,7 @@ const lookupRetry = Schedule.exponential("1 second").pipe(
   Schedule.upTo({ times: LOOKUP_RETRIES })
 );
 
-const answered = (failure: MailboxClientError) =>
+export const answered = (failure: MailboxClientError) =>
   failure.status === 404 || failure.error === "InvalidPeerDocument";
 
 export const setUnopenedAside = (options: {
@@ -85,7 +85,7 @@ export const setUnopenedAside = (options: {
 
   const lookUpAndOpen = Effect.fn("RatKing.lookUpAndOpen")(
     function* lookUpAndOpen(event: Defs.MessageEventValue) {
-      yield* lookUp(event.receipt.via?.deskDid ?? event.envelope.aad.senderDid);
+      yield* lookUp(lookupDid(event));
 
       return yield* recovery.open(event.envelope, event.receipt).pipe(
         Effect.catchIf(

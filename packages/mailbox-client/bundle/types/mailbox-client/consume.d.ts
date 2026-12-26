@@ -152,6 +152,7 @@ export declare const consumerMachine: import("xstate").StateMachine<{}, {
 export interface MessageMeta {
     readonly ack: Effect.Effect<void, MailboxClientError>;
     readonly ackOutcome: Effect.Effect<"acked" | "settled" | "delegated" | "expired", MailboxClientError>;
+    readonly late?: true;
     readonly redelivered: boolean;
     readonly seq: number;
 }
@@ -166,6 +167,7 @@ export interface Skipped {
     readonly senderDid: string;
     readonly seq: number;
 }
+export type Offered = "handled" | Skipped["reason"];
 export interface ConsumeOptions {
     readonly heldBatch?: Batch;
     readonly onDrained?: () => Effect.Effect<void, MailboxClientError>;
@@ -180,6 +182,7 @@ export interface ConsumeOptions {
     readonly acquireAttempt?: string;
     readonly onAcquired?: (lease: Lease.MainValue) => Effect.Effect<void, MailboxClientError>;
     readonly afterSeq?: number;
+    readonly beside?: (offer: (event: Defs.MessageEventValue) => Effect.Effect<Offered, MailboxClientError>) => Effect.Effect<never, MailboxClientError>;
     readonly onLease?: (lease: Lease.MainValue, progress: boolean, source: "acquire" | "intake" | "renew") => Effect.Effect<void, MailboxClientError, Scope.Scope>;
     readonly onRetry?: (error: MailboxClientError) => Effect.Effect<void>;
     readonly onMissedCheck?: (error: MailboxClientError) => Effect.Effect<void>;

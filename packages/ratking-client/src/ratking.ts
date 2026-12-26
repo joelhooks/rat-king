@@ -232,6 +232,7 @@ import {
 } from "./threads.ts";
 import type { Received, Reply } from "./threads.ts";
 import { setUnopenedAside } from "./unopened.ts";
+import { waitingLetters } from "./waiting-letters.ts";
 
 export const NotDeliveredCode = Schema.Literals([
   "NotConfigured",
@@ -2075,13 +2076,24 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       )
     );
 
+  const startIntake = (name: string, meta: MessageMeta) => {
+    if (meta.late === true) {
+      return Effect.void;
+    }
+
+    catchingUp();
+
+    return writeCursor(name, meta.seq);
+  };
+
   const intake =
     (own: Self, route: RelayRoute) =>
     (message: OpenedMessage, meta: MessageMeta) =>
       Effect.flatMap(claimId(message.tid, message.senderDid), ({ id }) =>
         Effect.gen(function* takeIn() {
           const displayKey = mailKey(message.senderDid, message.tid);
-          catchingUp();
+
+          const moveCursor = startIntake(own.name, meta);
 
           const checkpoint = yield* Deferred.make<boolean>();
 
@@ -2143,7 +2155,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
                 }
               }
 
-              yield* writeCursor(own.name, meta.seq);
+              yield* moveCursor;
               yield* Deferred.succeed(checkpoint, true);
               acknowledgments.delete(id);
 
@@ -2222,11 +2234,12 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
             seen.set(displayKey, true);
           }
 
-          yield* writeCursor(own.name, meta.seq);
+          yield* moveCursor;
           yield* consumed;
           yield* Deferred.succeed(checkpoint, true);
         }).pipe(
-          Effect.onError(() => Effect.sync(() => acknowledgments.delete(id)))
+          Effect.onError(() => Effect.sync(() => acknowledgments.delete(id))),
+          Effect.ensuring(Effect.sync(reportDrain))
         )
       );
 
@@ -2328,10 +2341,24 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           session: facts.session,
         });
 
+      const waiting = waitingLetters({
+        dir: quarantineDir(own.name),
+        list: client.mailbox.list,
+        name: own.name,
+        recovery: client,
+      });
+
       const options: ConsumeOptions = {
         ackOnReturn: false,
         acquireAttempt: pending.attempt,
         afterSeq,
+        beside: (offer) =>
+          waiting
+            .beside(offer)
+            .pipe(
+              Effect.provideService(FileSystem.FileSystem, fs),
+              Effect.provideService(Path.Path, path)
+            ),
         failOnHeld: true,
         harness: {
           $type: "sh.mschf.ratking.runtime.lease#pi",
@@ -2635,11 +2662,13 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           facts.t3Thread === undefined
             ? RENDERS
             : [...RENDERS, T3_RELAY_RENDER],
-        unopenable: (event, error) =>
-          recover(quarantineDir(own.name), client)(event, error).pipe(
-            Effect.provideService(FileSystem.FileSystem, fs),
-            Effect.provideService(Path.Path, path)
-          ),
+        unopenable: (event, error, offerAgain) =>
+          waiting
+            .unopenable(event, error, offerAgain)
+            .pipe(
+              Effect.provideService(FileSystem.FileSystem, fs),
+              Effect.provideService(Path.Path, path)
+            ),
       };
 
       if (pending.resume !== undefined) {

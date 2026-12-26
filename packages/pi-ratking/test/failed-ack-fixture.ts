@@ -1,3 +1,8 @@
+import {
+  canonical,
+  canonicalDecode,
+  plaintext,
+} from "@rat-king/envelope/canonical";
 import * as Defs from "@rat-king/lexicon/defs";
 import * as Renew from "@rat-king/lexicon/runtime.renewLease";
 import { ownIdentity, prepare } from "@rat-king/mailbox-client";
@@ -38,6 +43,33 @@ const keyOf = (message: {
   readonly messageId: string;
   readonly senderDid: string;
 }) => `${message.senderDid} ${message.messageId}`;
+
+const flipped = (bytes: Uint8Array) => bytes.map((byte) => 255 - byte);
+
+const spoiled = Effect.fn("Test.spoiled")(function* spoiled(
+  envelope: Defs.EncryptedEnvelopeValue
+) {
+  if (!plaintext(envelope)) {
+    return flipped(envelope.ciphertext);
+  }
+
+  const signed = yield* canonicalDecode(envelope.ciphertext).pipe(
+    Effect.flatMap(
+      Schema.decodeUnknownEffect(Schema.toType(Defs.SignedMessage))
+    )
+  );
+
+  return canonical({
+    ...signed,
+    appSignature: {
+      ...signed.appSignature,
+      signature: signed.appSignature.signature.with(
+        0,
+        255 - (signed.appSignature.signature[0] ?? 0)
+      ),
+    },
+  });
+});
 
 type LookupAnswer = "down" | "forbidden" | "found" | "missing";
 
@@ -368,7 +400,10 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox(
     slowLists: (wait: Effect.Effect<void>) => {
       listing = wait;
     },
-    spoil: (from: keyof typeof people, id: string) => {
+    spoil: Effect.fn("Test.spoil")(function* spoil(
+      from: keyof typeof people,
+      id: string
+    ) {
       const key = keyOf({ messageId: id, senderDid: people[from].did });
 
       for (const [index, event] of server.events.entries()) {
@@ -377,12 +412,12 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox(
             ...event,
             envelope: {
               ...event.envelope,
-              ciphertext: event.envelope.ciphertext.map((byte) => 255 - byte),
+              ciphertext: yield* spoiled(event.envelope),
             },
           };
         }
       }
-    },
+    }),
     state,
   };
 });
