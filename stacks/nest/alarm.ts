@@ -23,6 +23,7 @@ import type {
   DeskWakeSighting,
   DeskWakeStateValue,
 } from "./alarm-desk-wake.ts";
+import { rememberToldLetters } from "./alarm-held-mail.ts";
 import {
   HostedCursor,
   countHostedNotice,
@@ -861,8 +862,13 @@ const alarmPage = (
 const renotifyMs = (
   settings: AlarmSettingsValue,
   key: AlarmKeyValue,
+  reading: AlarmReadingValue,
   untold: readonly string[]
 ) => {
+  if (reading.status === "firing" && reading.remind === false) {
+    return Number.POSITIVE_INFINITY;
+  }
+
   if (key === "alarm.unwatched") {
     return untold.length > 0 ? 0 : UNWATCHED_RENOTIFY_MS;
   }
@@ -888,6 +894,25 @@ const rememberTold = (
         sources: {
           ...journal.sources,
           watch: { ...watch, told: [...watch.told, ...untold] },
+        },
+      };
+};
+
+const rememberHeld = (
+  journal: AlarmJournalValue,
+  { key, kind }: typeof Notice.Type,
+  facts: typeof AlarmFacts.Type,
+  now: number
+): AlarmJournalValue => {
+  const { heldReaders } = journal.sources;
+
+  return key !== "readers.stuck" || kind !== "fire" || heldReaders === undefined
+    ? journal
+    : {
+        ...journal,
+        sources: {
+          ...journal.sources,
+          heldReaders: rememberToldLetters(heldReaders, facts, now),
         },
       };
 };
@@ -979,7 +1004,7 @@ export const alarmCycle = Effect.fn("Alarm.cycle")(function* alarmCycle<R>(
       before,
       reading,
       now,
-      renotifyMs(settings, key, untold)
+      renotifyMs(settings, key, reading, untold)
     );
 
     if (sendPage !== undefined) {
@@ -1026,6 +1051,7 @@ export const alarmCycle = Effect.fn("Alarm.cycle")(function* alarmCycle<R>(
     };
 
     current = rememberTold(current, notice, untold);
+    current = rememberHeld(current, notice, facts, now);
     current = countHostedNotice(current, key, next.notice);
     current = rememberMailRecipients(supersedeMail(current, notice), notice);
 

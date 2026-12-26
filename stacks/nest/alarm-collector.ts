@@ -412,6 +412,17 @@ const collectConfiguredRestoreDrill = (
   collect = collectLiveRestoreDrill
 ) => (path === undefined ? Effect.succeed("off" as const) : collect(path));
 
+const readerSwitches = ({
+  readersHeldMail,
+  readersLeasedOnly,
+}: NonNullable<StageConfigValue["alarm"]>): Pick<
+  typeof AlarmFacts.Type,
+  "readersHeldMail" | "readersLeasedOnly"
+> => ({
+  ...(readersHeldMail === undefined ? undefined : { readersHeldMail }),
+  ...(readersLeasedOnly === true ? { readersLeasedOnly } : undefined),
+});
+
 export const collectAlarmFacts = Effect.fn("Alarm.collect")(
   function* collectAlarmFacts<E, R, E2, R2, R3 = never, E4 = never, R4 = never>(
     config: StageConfigValue,
@@ -563,9 +574,7 @@ export const collectAlarmFacts = Effect.fn("Alarm.collect")(
       maintenance: Option.getOrElse(observations.maintenance, () => []),
       measurementFailed: failed.length > 0,
       readers: observations.readers.facts,
-      ...(config.alarm.readersLeasedOnly === true
-        ? { readersLeasedOnly: true }
-        : undefined),
+      ...readerSwitches(config.alarm),
       recallCanary: observations.recallCanary,
       receipts: Option.getOrElse(observations.receipts, () => []),
       receiptsKnown: Option.isSome(observations.receipts),

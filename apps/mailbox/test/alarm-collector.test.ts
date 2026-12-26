@@ -313,8 +313,9 @@ it.effect.prop(
       Schema.Literals(["good", "old", "garbled", "missing"])
     ),
     Schema.UndefinedOr(Schema.Boolean),
+    Schema.UndefinedOr(Schema.Literals(["print", "warn"])),
   ],
-  ([base, ship, alarm, files, leasedOnly]) =>
+  ([base, ship, alarm, files, leasedOnly, heldMail]) =>
     Effect.gen(function* readerFiles() {
       const cacheHealth = "/fixture/cache.jsonl";
       const state = "/fixture/state";
@@ -401,6 +402,9 @@ it.effect.prop(
             ...(leasedOnly === undefined
               ? undefined
               : { readersLeasedOnly: leasedOnly }),
+            ...(heldMail === undefined
+              ? undefined
+              : { readersHeldMail: heldMail }),
             sources: { doctor: false, receipts: false },
           },
           runtime: { ...base.runtime, RAT_KING_STATE_DIR: state },
@@ -435,6 +439,7 @@ it.effect.prop(
       expect(facts.readersLeasedOnly).toBe(
         leasedOnly === true ? true : undefined
       );
+      expect(facts.readersHeldMail).toBe(heldMail);
     }).pipe(Effect.provide([NodeServices.layer, FetchHttpClient.layer])),
   { arbitrary: { runs: 30 } }
 );

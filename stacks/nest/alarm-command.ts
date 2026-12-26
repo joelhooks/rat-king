@@ -16,6 +16,8 @@ import {
   readAlarmHeartbeat,
   writeAlarmHeartbeat,
 } from "./alarm-heartbeat.ts";
+import { askHeldMail } from "./alarm-held-mail-collector.ts";
+import { reportHeldMail } from "./alarm-held-mail.ts";
 import { hostedProbe } from "./alarm-hosted-collector.ts";
 import { readAlarmJournal, saveAlarmJournal } from "./alarm-journal.ts";
 import { checkMailboxFeed, lastMailboxFeed } from "./alarm-letter-collector.ts";
@@ -249,6 +251,11 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
             ...extra,
             ...feed,
           })),
+          Effect.flatMap((collected) =>
+            askHeldMail(config, prior.sources.heldReaders, collected).pipe(
+              Effect.map((held) => ({ ...collected, ...held }))
+            )
+          ),
           (effect) => alarmStep("facts.collect", effect),
           Effect.tap((observed) =>
             Effect.gen(function* reportFacts() {
@@ -259,6 +266,7 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
               );
 
               yield* reportMissing(observed);
+              yield* reportHeldMail(observed, observedAt);
 
               if (observed.hosted?.status === null) {
                 yield* Console.log(
@@ -519,11 +527,19 @@ export const alarmReadings = Effect.fn("Alarm.readings")(
       withLiveness(liveness)
     );
 
+    const checked = {
+      ...facts,
+      ...(yield* hosted),
+      ...(yield* lastMailboxFeed(config)),
+    };
+
+    const held = yield* askHeldMail(config, prior.sources.heldReaders, checked);
+
     const now = yield* Clock.currentTimeMillis;
 
     const { readings, sources } = observeAlarms(
       prior.sources,
-      { ...facts, ...(yield* hosted), ...(yield* lastMailboxFeed(config)) },
+      { ...checked, ...held },
       now,
       firingKeys(prior)
     );

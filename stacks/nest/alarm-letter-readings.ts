@@ -4,6 +4,8 @@ import type { AlarmReadingValue } from "./alarm-config.ts";
 import { DAY_MS, Letter, Loss, Verdict } from "./alarm-letters.ts";
 import type { FeedNotesValue } from "./alarm-letters.ts";
 
+export const HELD_MAIL_MS = 600_000;
+
 const NAMED_LETTERS = 5;
 
 const NAMED_MAILBOXES = 5;
@@ -22,6 +24,15 @@ const OpenLetter = Schema.Struct({
 
 type OpenLetterValue = typeof OpenLetter.Type;
 
+const WaitingLetter = Schema.Struct({
+  at: Schema.Finite,
+  id: Schema.String,
+  recipient: Schema.String,
+  sender: Schema.String,
+});
+
+export type WaitingLetterValue = typeof WaitingLetter.Type;
+
 export const FeedFact = Schema.Struct({
   behind: Schema.Boolean,
   doubt: Schema.Boolean,
@@ -29,14 +40,50 @@ export const FeedFact = Schema.Struct({
   letters: Schema.Array(OpenLetter),
   loss: Schema.optionalKey(Loss),
   raised: Schema.optionalKey(Schema.Finite),
+  waiting: Schema.optionalKey(
+    Schema.Record(
+      Schema.String,
+      Schema.Struct({ newest: WaitingLetter, oldest: WaitingLetter })
+    )
+  ),
 });
 
 export type FeedFactValue = typeof FeedFact.Type;
 
+const waitingLetters = (
+  { checked, letters }: Pick<FeedNotesValue, "checked" | "letters">,
+  nameOf: (did: string) => string
+): NonNullable<FeedFactValue["waiting"]> => {
+  const boxes = new Map<
+    string,
+    { newest: WaitingLetterValue; oldest: WaitingLetterValue }
+  >();
+
+  const due = letters
+    .filter(
+      ({ at, overtaken }) =>
+        overtaken === undefined && checked - at >= HELD_MAIL_MS
+    )
+    .toSorted((left, right) => left.number - right.number);
+
+  for (const { at, id, recipient, sender } of due) {
+    const letter = { at, id, recipient, sender };
+    const name = nameOf(recipient);
+
+    boxes.set(name, {
+      newest: letter,
+      oldest: boxes.get(name)?.oldest ?? letter,
+    });
+  }
+
+  return Object.fromEntries(boxes);
+};
+
 export const feedFact = (
-  { behind, doubt, full, letters, loss, raised }: FeedNotesValue,
+  notes: FeedNotesValue,
   names: ReadonlyMap<string, string>
 ): FeedFactValue => {
+  const { behind, doubt, full, letters, loss, raised } = notes;
   const nameOf = (did: string) => names.get(did) ?? did;
 
   return {
@@ -62,6 +109,7 @@ export const feedFact = (
       .toSorted((left, right) => right.judged - left.judged),
     ...(loss === undefined ? undefined : { loss }),
     ...(raised === undefined ? undefined : { raised }),
+    waiting: waitingLetters(notes, nameOf),
   };
 };
 

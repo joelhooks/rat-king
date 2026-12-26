@@ -1,0 +1,248 @@
+import { Console, Effect, Schema, Struct } from "effect";
+
+import { HELD_MAIL_MS } from "./alarm-letter-readings.ts";
+import { readerRecovering } from "./alarm-reader-windows.ts";
+import type { ReaderWindowFacts } from "./alarm-reader-windows.ts";
+import type { AlarmFacts, ReaderSightingValue } from "./alarm-sources.ts";
+
+const UNNAMED_SESSION = /^pi-[0-9a-f-]+$/u;
+
+const HeldLetters = Schema.Struct({
+  newest: Schema.Finite,
+  oldest: Schema.Finite,
+});
+
+export type HeldLettersValue = typeof HeldLetters.Type;
+
+export const HeldReaders = Schema.Array(
+  Schema.Struct({
+    due: Schema.optionalKey(Schema.Finite),
+    letters: Schema.optionalKey(Schema.NullOr(HeldLetters)),
+    name: Schema.String,
+    seen: Schema.Finite,
+    session: Schema.String,
+    since: Schema.Finite,
+    told: Schema.optionalKey(Schema.Finite),
+  })
+);
+
+export type HeldReadersValue = typeof HeldReaders.Type;
+
+export type HeldMailFacts = Pick<
+  typeof AlarmFacts.Type,
+  "heldReaders" | "mailboxFeed" | "readers" | "readersHeldMail" | "wakes"
+> &
+  ReaderWindowFacts;
+
+export const isNamedReader = ({
+  name,
+  owner,
+}: Pick<ReaderSightingValue, "name" | "owner">) =>
+  owner !== null || !UNNAMED_SESSION.test(name);
+
+export const leasedHealth = (
+  { name, session }: Pick<ReaderSightingValue, "name" | "session">,
+  { wakes }: Pick<HeldMailFacts, "wakes">,
+  now: number
+) =>
+  (wakes ?? []).find(
+    ({ health, name: mailbox }) =>
+      mailbox === name &&
+      session !== undefined &&
+      health?.lease?.holder === session &&
+      health.lease.expiresAt > now
+  )?.health;
+
+const holderOf = (facts: HeldMailFacts, name: string, now: number) =>
+  (facts.readers?.seen ?? []).find(
+    (reader) =>
+      reader.name === name &&
+      isNamedReader(reader) &&
+      leasedHealth(reader, facts, now) !== undefined
+  );
+
+const rememberedAs = (
+  known: HeldReadersValue[number] | undefined,
+  lease: { readonly holder: string } | null,
+  now: number
+) => {
+  const taken = lease !== null && lease.holder !== known?.session;
+
+  return known === undefined || taken || now - known.seen >= HELD_MAIL_MS
+    ? undefined
+    : known;
+};
+
+const sightHolder = (
+  reader: ReaderSightingValue | undefined,
+  known: HeldReadersValue[number] | undefined,
+  now: number
+) => {
+  if (reader?.session === undefined) {
+    return known;
+  }
+
+  return {
+    ...known,
+    name: reader.name,
+    seen: now,
+    session: reader.session,
+    since: Math.min(known?.since ?? now, reader.heldSince ?? now),
+  };
+};
+
+const trackHeldReader = (
+  known: HeldReadersValue[number] | undefined,
+  name: string,
+  facts: HeldMailFacts,
+  now: number
+): HeldReadersValue => {
+  const health = (facts.wakes ?? []).find((item) => item.name === name)?.health;
+  const oldest = health?.oldestUndeliveredAt;
+
+  const sighted = sightHolder(
+    holderOf(facts, name, now),
+    rememberedAs(known, health?.lease ?? null, now),
+    now
+  );
+
+  if (sighted === undefined || (health && oldest === undefined)) {
+    return [];
+  }
+
+  const waited = now - Math.max(oldest ?? sighted.since, sighted.since);
+  const due = sighted.letters?.newest ?? sighted.due;
+
+  return [
+    {
+      ...Struct.omit(sighted, ["due", "letters"]),
+      ...(due === undefined ? undefined : { due }),
+      ...(waited >= HELD_MAIL_MS ? { letters: null } : undefined),
+    },
+  ];
+};
+
+export const trackHeldReaders = (
+  prior: HeldReadersValue,
+  facts: HeldMailFacts,
+  now: number
+): HeldReadersValue => {
+  const names = new Set([
+    ...prior.map(({ name }) => name),
+    ...(facts.readers?.seen ?? []).map(({ name }) => name),
+  ]);
+
+  return [...names].flatMap((name) =>
+    trackHeldReader(
+      prior.find((item) => item.name === name),
+      name,
+      facts,
+      now
+    )
+  );
+};
+
+export const answerHeldReaders = (
+  held: HeldReadersValue,
+  answers: ReadonlyMap<string, HeldLettersValue | null | undefined>
+): HeldReadersValue =>
+  held.map((item) => {
+    if (!answers.has(item.name)) {
+      return item;
+    }
+
+    const letters = answers.get(item.name);
+
+    return letters === undefined
+      ? Struct.omit(item, ["letters"])
+      : { ...item, letters };
+  });
+
+export const heldReaders = (facts: HeldMailFacts, now: number) =>
+  (facts.heldReaders ?? []).flatMap(
+    ({ due, letters, name, session, since: held, told }) => {
+      const reader = facts.readers?.seen.find(
+        (item) => item.name === name && item.session === session
+      );
+
+      if (
+        reader === undefined ||
+        letters === undefined ||
+        letters === null ||
+        due === undefined ||
+        letters.oldest > due
+      ) {
+        return [];
+      }
+
+      const since = Math.max(letters.oldest, held);
+      const newest = Math.min(letters.newest, due);
+
+      return now - since < HELD_MAIL_MS ||
+        readerRecovering(since + HELD_MAIL_MS, facts, now)
+        ? []
+        : [
+            {
+              minutes: Math.floor((now - since) / 60_000),
+              newest,
+              reader,
+              told: told !== undefined && newest <= told,
+            },
+          ];
+    }
+  );
+
+export const heldUnknown = (
+  { heldReaders: held }: Pick<HeldMailFacts, "heldReaders">,
+  name: string
+) =>
+  (held ?? []).some(
+    ({ due, letters, name: mailbox }) =>
+      mailbox === name &&
+      (letters === null ||
+        (letters !== undefined && (due === undefined || letters.oldest > due)))
+  );
+
+export const rememberToldLetters = (
+  held: HeldReadersValue,
+  facts: HeldMailFacts,
+  now: number
+): HeldReadersValue => {
+  const named = new Map(
+    heldReaders(facts, now).map(({ newest, reader }) => [reader.name, newest])
+  );
+
+  return held.map((item) => {
+    const told = named.get(item.name);
+
+    return told === undefined ? item : { ...item, told };
+  });
+};
+
+export const reportHeldMail = Effect.fn("Alarm.reportHeldMail")(
+  function* reportHeldMail(facts: HeldMailFacts, now: number) {
+    if (facts.readersHeldMail !== "print") {
+      return;
+    }
+
+    const held = heldReaders(facts, now);
+
+    const unasked = (facts.heldReaders ?? [])
+      .filter(({ letters }) => letters === null)
+      .map(({ name }) => name);
+
+    if (held.length > 0 || unasked.length > 0) {
+      yield* Console.log(
+        JSON.stringify({
+          alarm: "readers-held-mail",
+          held: held.map(({ minutes, reader }) => ({
+            host: reader.host,
+            minutes,
+            name: reader.name,
+          })),
+          unasked,
+        })
+      );
+    }
+  }
+);

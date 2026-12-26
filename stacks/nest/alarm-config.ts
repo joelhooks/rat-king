@@ -274,6 +274,7 @@ const AlarmCommon = Schema.Struct({
   ),
   readerHeartbeats: Schema.optionalKey(Schema.NonEmptyArray(ReaderSource)),
   readers: Schema.optionalKey(Schema.Array(IgnoredAliveProbe)),
+  readersHeldMail: Schema.optionalKey(Schema.Literals(["print", "warn"])),
   readersLeasedOnly: Schema.optionalKey(Schema.Boolean),
   recallCanary: Schema.optionalKey(
     Schema.Struct({
@@ -312,18 +313,25 @@ const operatorPush = Schema.makeFilter<typeof AlarmCommon.Type>(
     "alarm.push requires the default operator sender; omit alarm.notify.sender or remove alarm.push"
 );
 
+const heldMailNeedsLease = Schema.makeFilter<typeof AlarmCommon.Type>(
+  ({ mailboxFeed, readersHeldMail, readersLeasedOnly }) =>
+    readersHeldMail === undefined ||
+    (mailboxFeed === true && readersLeasedOnly === true) ||
+    "alarm.readersHeldMail needs alarm.readersLeasedOnly: true and alarm.mailboxFeed: true"
+);
+
 export const LaunchdAlarmSettings = Schema.Struct({
   ...AlarmCommon.fields,
   frontDeskRelay: Schema.optionalKey(Schema.Never),
   launchd: LaunchdAlarm,
   systemd: Schema.optionalKey(Schema.Never),
-}).check(operatorPush);
+}).check(operatorPush, heldMailNeedsLease);
 
 export const SystemdAlarmSettings = Schema.Struct({
   ...AlarmCommon.fields,
   launchd: Schema.optionalKey(Schema.Never),
   systemd: SystemdAlarm,
-}).check(operatorPush);
+}).check(operatorPush, heldMailNeedsLease);
 
 export const AlarmSettings = Schema.Union([
   LaunchdAlarmSettings,
@@ -345,6 +353,7 @@ export const AlarmReading = Schema.Union([
     attempt: Schema.optionalKey(Schema.String),
     evidence: Schema.String,
     recipients: Schema.optionalKey(Schema.Array(AgentName)),
+    remind: Schema.optionalKey(Schema.Literal(false)),
     severity: Severity,
     status: Schema.Literal("firing"),
   }),

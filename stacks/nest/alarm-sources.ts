@@ -24,6 +24,13 @@ import {
   LiveAlarmKey,
 } from "./alarm-config.ts";
 import type { AlarmReadingValue } from "./alarm-config.ts";
+import {
+  HeldReaders,
+  heldReaders,
+  heldUnknown,
+  isNamedReader,
+  leasedHealth,
+} from "./alarm-held-mail.ts";
 import { HostedFact, hostedReadings } from "./alarm-hosted.ts";
 import { FeedFact, feedReadings } from "./alarm-letter-readings.ts";
 import {
@@ -86,6 +93,7 @@ export const DeployMarker = Schema.Struct({
 });
 
 export const ReaderSighting = Schema.Struct({
+  heldSince: Schema.optionalKey(Schema.Finite),
   host: Schema.String,
   idleSeconds: Count,
   lastError: Schema.NullOr(Schema.String),
@@ -120,6 +128,9 @@ export const sightReaders = (
 
     return [
       {
+        ...(beat.leaseHeldSince === null
+          ? undefined
+          : { heldSince: DateTime.toEpochMillis(beat.leaseHeldSince) }),
         host,
         idleSeconds: Math.max(0, Math.floor((now - progress) / 1000)),
         lastError: beat.lastError,
@@ -191,6 +202,7 @@ export const AlarmFacts = Schema.Struct({
     Schema.Union([Schema.Literal("off"), RelayFact])
   ),
   health: Schema.NullOr(Schema.Int),
+  heldReaders: Schema.optionalKey(HeldReaders),
   hosted: Schema.optionalKey(HostedFact),
   instances: Schema.optionalKey(Schema.Array(InstanceHealth)),
   mailboxFeed: Schema.optionalKey(Schema.NullOr(FeedFact)),
@@ -203,6 +215,7 @@ export const AlarmFacts = Schema.Struct({
       seen: Schema.Array(ReaderSighting),
     })
   ),
+  readersHeldMail: Schema.optionalKey(Schema.Literals(["print", "warn"])),
   readersLeasedOnly: Schema.optionalKey(Schema.Literal(true)),
   recallCanary: Schema.optionalKey(
     Schema.Union([Schema.Literal("off"), Schema.NullOr(RecallCanaryFact)])
@@ -234,6 +247,7 @@ export const SourceState = Schema.Struct({
   frontDeskRelay: Schema.optionalKey(RelayHistory),
   healthUnavailableCount: Schema.optionalKey(Count),
   healthUnavailableSince: Schema.optionalKey(Schema.Finite),
+  heldReaders: Schema.optionalKey(HeldReaders),
   instanceDownChecks: Schema.optionalKey(Schema.Record(Schema.String, Count)),
   lastUp: Schema.optionalKey(Schema.Record(Schema.String, Schema.Finite)),
   measurementMaintenance: Schema.optionalKey(
@@ -549,41 +563,52 @@ const leasedAndWaiting = (
   reader: ReaderSightingValue,
   facts: typeof AlarmFacts.Type,
   now: number
-) =>
-  (facts.wakes ?? []).some(({ health, name }) => {
-    const waitingSince = health?.oldestUndeliveredAt ?? health?.oldestWake?.at;
+) => {
+  const health = leasedHealth(reader, facts, now);
+  const waitingSince = health?.oldestUndeliveredAt ?? health?.oldestWake?.at;
 
-    return (
-      name === reader.name &&
-      reader.session !== undefined &&
-      health?.lease?.holder === reader.session &&
-      health.lease.expiresAt > now &&
-      waitingSince !== undefined &&
-      now - waitingSince > READER_STUCK_MS
-    );
-  });
+  return waitingSince !== undefined && now - waitingSince > READER_STUCK_MS;
+};
 
 const READER_CROWD = 10;
 
 const CROWD_NAMES = 5;
 
-const crowdEvidence = (stuck: readonly ReaderSightingValue[]) => {
+const quietFor = (
+  reader: ReaderSightingValue,
+  waited: ReadonlyMap<ReaderSightingValue, number>
+) => Math.max(reader.idleSeconds, (waited.get(reader) ?? 0) * 60);
+
+const describeQuiet = (
+  reader: ReaderSightingValue,
+  waited: ReadonlyMap<ReaderSightingValue, number>
+) => {
+  const minutes = waited.get(reader);
+
+  return `idle ${Math.floor(reader.idleSeconds / 60)}m${minutes === undefined ? "" : `, a letter waiting ${minutes}m`}`;
+};
+
+const crowdEvidence = (
+  stuck: readonly ReaderSightingValue[],
+  fault: string,
+  waited: ReadonlyMap<ReaderSightingValue, number>
+) => {
   const longest = stuck
-    .toSorted((a, b) => b.idleSeconds - a.idleSeconds)
+    .toSorted((a, b) => quietFor(b, waited) - quietFor(a, waited))
     .slice(0, CROWD_NAMES);
 
-  return `${stuck.length} live Pi readers made no lease or consume progress for over 5 minutes, probably from one shared fault. Their owners don't get this message. Longest: ${longest
+  return `${stuck.length} live Pi readers ${fault}, probably from one shared fault. Their owners don't get this message. Longest: ${longest
     .map(
       (reader) =>
-        `${reader.name} on ${reader.host} idle ${Math.floor(reader.idleSeconds / 60)}m`
+        `${reader.name} on ${reader.host} ${describeQuiet(reader, waited)}`
     )
     .join("; ")}`;
 };
 
-const UNNAMED_SESSION = /^pi-[0-9a-f-]+$/u;
-
 const checkReaders = (facts: typeof AlarmFacts.Type, now: number) => {
-  const suspects = (facts.readers?.seen ?? []).filter(
+  const seen = facts.readers?.seen ?? [];
+
+  const suspects = seen.filter(
     (reader) =>
       reader.verdict === "stuck" &&
       !duplicateReader(reader, facts, now) &&
@@ -595,21 +620,31 @@ const checkReaders = (facts: typeof AlarmFacts.Type, now: number) => {
   );
 
   if (facts.readersLeasedOnly !== true) {
-    return { stuck: suspects, unsure: [] };
+    return { held: [], idle: suspects, stuck: suspects, unsure: [] };
   }
 
-  const named = suspects.filter(
-    ({ name, owner }) => owner !== null || !UNNAMED_SESSION.test(name)
+  const warnsHeld = facts.readersHeldMail === "warn";
+  const held = warnsHeld ? heldReaders(facts, now) : [];
+
+  const idle = suspects.filter(
+    (reader) => isNamedReader(reader) && leasedAndWaiting(reader, facts, now)
   );
 
+  const stuck = new Set([...idle, ...held.map(({ reader }) => reader)]);
+
   return {
-    stuck: named.filter((reader) => leasedAndWaiting(reader, facts, now)),
-    unsure: named.filter(
-      ({ name }) =>
-        !(facts.wakes ?? []).some(
-          (item) => item.name === name && item.health !== null
-        )
-    ),
+    held,
+    idle,
+    stuck: seen.filter((reader) => stuck.has(reader)),
+    unsure: (warnsHeld ? seen : suspects)
+      .filter(isNamedReader)
+      .filter(
+        ({ name }) =>
+          (warnsHeld && heldUnknown(facts, name)) ||
+          !(facts.wakes ?? []).some(
+            (item) => item.name === name && item.health !== null
+          )
+      ),
   };
 };
 
@@ -641,7 +676,7 @@ const toldOwners = (
   );
 };
 
-const rememberReaderHosts = (
+const rememberReaders = (
   prior: typeof SourceState.Type,
   facts: typeof AlarmFacts.Type,
   now: number
@@ -653,7 +688,12 @@ const rememberReaderHosts = (
     now
   );
 
-  return readerHosts === undefined ? undefined : { readerHosts };
+  return {
+    ...(facts.heldReaders === undefined
+      ? undefined
+      : { heldReaders: facts.heldReaders }),
+    ...(readerHosts === undefined ? undefined : { readerHosts }),
+  };
 };
 
 const readerReadings = (
@@ -667,7 +707,9 @@ const readerReadings = (
   }
 
   const check = checkReaders(facts, now);
-  const { stuck } = check;
+  const { held, idle, stuck } = check;
+
+  const waited = new Map(held.map(({ minutes, reader }) => [reader, minutes]));
 
   const quiet = readersSettled(prior.readerHosts, facts.readers, check)
     ? ok
@@ -677,17 +719,22 @@ const readerReadings = (
     return { "readers.crowd": quiet, "readers.stuck": quiet };
   }
 
-  if (stuck.length >= READER_CROWD || raised.includes("readers.crowd")) {
-    return {
-      "readers.crowd": firing("warn", crowdEvidence(stuck)),
-      "readers.stuck": unknown,
-    };
-  }
+  const leasedFault =
+    held.length === 0
+      ? "hold their mailbox but took no mail for over 5 minutes while mail waits"
+      : "hold their mailbox and leave mail waiting there";
 
   const fault =
     facts.readersLeasedOnly === true
-      ? "hold their mailbox but took no mail for over 5 minutes while mail waits"
+      ? leasedFault
       : "made no lease or consume progress for over 5 minutes";
+
+  if (stuck.length >= READER_CROWD || raised.includes("readers.crowd")) {
+    return {
+      "readers.crowd": firing("warn", crowdEvidence(stuck, fault, waited)),
+      "readers.stuck": unknown,
+    };
+  }
 
   return {
     "readers.crowd": quiet,
@@ -695,10 +742,13 @@ const readerReadings = (
       evidence: `${stuck.length} live Pi readers ${fault}: ${stuck
         .map(
           (reader) =>
-            `${reader.name} on ${reader.host} ${reader.state}${reader.lastError === null ? "" : ` (${reader.lastError})`}${reader.lastReason === undefined ? "" : `: ${reader.lastReason}`} idle ${Math.floor(reader.idleSeconds / 60)}m`
+            `${reader.name} on ${reader.host} ${reader.state}${reader.lastError === null ? "" : ` (${reader.lastError})`}${reader.lastReason === undefined ? "" : `: ${reader.lastReason}`} ${describeQuiet(reader, waited)}`
         )
         .join("; ")}`,
       recipients: toldOwners(stuck, facts, now),
+      ...(idle.length === 0 && held.every(({ told }) => told)
+        ? { remind: false as const }
+        : undefined),
       severity: "warn",
       status: "firing",
     },
@@ -1084,7 +1134,7 @@ export const observeAlarms = (
     ...trackStopMemory(prior, facts, now),
     ...(clientHolds === undefined ? undefined : { clientHolds }),
     ...(frontDeskRelay === undefined ? undefined : { frontDeskRelay }),
-    ...rememberReaderHosts(prior, facts, now),
+    ...rememberReaders(prior, facts, now),
     wakeTargets: forgetGoneTargets(
       rememberMailTargets(prior.wakeTargets ?? [], facts.wakes),
       facts
