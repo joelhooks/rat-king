@@ -93,6 +93,7 @@ export const Node = (id: string, props: CelldProps) =>
           });
 
     const declaration = instanceNodeUnit(host, layout, {
+      coreLimit: props.coreLimit,
       cpuQuota: props.cpuQuota,
       memoryHigh: props.memoryHigh,
       memoryMax: props.memoryMax,

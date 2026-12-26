@@ -15,6 +15,7 @@ import {
   saveRecord,
 } from "./quarantine.ts";
 import type { QuarantineRecordValue, Recovery } from "./quarantine.ts";
+import type { Trouble, UnopenedNotice } from "./unopened-notice.ts";
 import { answered } from "./unopened.ts";
 
 export const SWEEP_MS = 30_000;
@@ -39,6 +40,9 @@ interface Sender {
 const leaseGone = (failure: MailboxClientError) =>
   failure.error === "LeaseMismatch" || failure.error === "LeaseExpired";
 
+const troubleOf = (failure: MailboxClientError): Trouble =>
+  failure.error === "UnknownSigningKey" ? "unknown" : "damaged";
+
 const lookedUp = (failure: MailboxClientError) =>
   `Unauthorized sender signing key; sender document lookup: ${failure.reason}`;
 
@@ -46,9 +50,10 @@ export const waitingLetters = (options: {
   readonly dir: string;
   readonly list: (typeof RatKingMailbox.Service)["list"];
   readonly name: string;
+  readonly notice: Pick<UnopenedNotice, "forget" | "tell">;
   readonly recovery: Recovery;
 }) => {
-  const { dir, list, name, recovery } = options;
+  const { dir, list, name, notice, recovery } = options;
   const senders = new Map<string, Sender>();
   let directoryAnswers = true;
 
@@ -84,7 +89,8 @@ export const waitingLetters = (options: {
 
   const setAside = Effect.fn("RatKing.setAside")(function* setAside(
     event: Defs.MessageEventValue,
-    reason: string
+    reason: string,
+    trouble: Trouble
   ) {
     const record = yield* recordOf(event, reason);
 
@@ -93,7 +99,10 @@ export const waitingLetters = (options: {
       { name, reason, seq: event.seq }
     );
 
-    return { record, saved: yield* save(record) };
+    const saved = yield* save(record);
+    yield* notice.tell(record, trouble);
+
+    return { record, saved };
   });
 
   const keepForLater = Effect.fn("RatKing.keepForLater")(function* keepForLater(
@@ -111,7 +120,7 @@ export const waitingLetters = (options: {
       return;
     }
 
-    const { record, saved } = yield* setAside(event, reason);
+    const { record, saved } = yield* setAside(event, reason, "silent");
 
     if (!saved) {
       yield* offerAgain;
@@ -126,7 +135,7 @@ export const waitingLetters = (options: {
     offerAgain: Effect.Effect<void, MailboxClientError>
   ) {
     if (error.error !== "UnknownSigningKey") {
-      yield* setAside(event, error.reason);
+      yield* setAside(event, error.reason, "damaged");
 
       return Option.none<OpenedMessage>();
     }
@@ -149,7 +158,7 @@ export const waitingLetters = (options: {
       const reason = lookedUp(looked.failure);
 
       yield* answered(looked.failure)
-        ? setAside(event, reason)
+        ? setAside(event, reason, "unknown")
         : keepForLater(event, reason, offerAgain);
 
       return Option.none<OpenedMessage>();
@@ -160,7 +169,7 @@ export const waitingLetters = (options: {
       .pipe(Effect.result);
 
     if (Result.isFailure(opened)) {
-      yield* setAside(event, opened.failure.reason);
+      yield* setAside(event, opened.failure.reason, troubleOf(opened.failure));
 
       return Option.none<OpenedMessage>();
     }
@@ -195,6 +204,8 @@ export const waitingLetters = (options: {
     const event = yield* fetch(record);
 
     if (Option.isNone(event)) {
+      yield* notice.tell(record, "gone");
+
       return;
     }
 
@@ -204,6 +215,7 @@ export const waitingLetters = (options: {
 
     if (Result.isFailure(opened)) {
       yield* save({ ...record, reason: opened.failure.reason });
+      yield* notice.tell(record, troubleOf(opened.failure));
 
       return;
     }
@@ -211,6 +223,7 @@ export const waitingLetters = (options: {
     const outcome = yield* offer(event.value);
 
     if (outcome !== "unopenable") {
+      notice.forget(record);
       yield* forgetRecord(dir, record.seq);
       yield* Effect.logInfo(
         "Rat King reader opened a message it had set aside",
@@ -237,7 +250,9 @@ export const waitingLetters = (options: {
       )) {
         const retried = yield* (
           Result.isFailure(looked)
-            ? save({ ...record, reason: lookedUp(looked.failure) })
+            ? save({ ...record, reason: lookedUp(looked.failure) }).pipe(
+                Effect.andThen(notice.tell(record, "unknown"))
+              )
             : retryLetter(offer, record)
         ).pipe(Effect.result);
 
@@ -257,6 +272,14 @@ export const waitingLetters = (options: {
     if (sender.letters.size === 0) {
       senders.delete(did);
     } else {
+      if (silent) {
+        yield* Effect.forEach(
+          sender.letters.values(),
+          (record) => notice.tell(record, "silent"),
+          { discard: true }
+        );
+      }
+
       sender.failures = silent ? sender.failures + 1 : 0;
       sender.due =
         (yield* Clock.currentTimeMillis) +

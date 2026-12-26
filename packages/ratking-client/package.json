@@ -7,6 +7,7 @@
     ".": "./src/public.ts",
     "./config": "./src/config.ts",
     "./failure-detail": "./src/failure-detail.ts",
+    "./late-line": "./src/late-line.ts",
     "./name": "./src/name.ts",
     "./operations": "./src/operations.ts",
     "./outbox": "./src/outbox.ts",
@@ -21,6 +22,7 @@
     "./local-asks": "./src/local-asks.ts",
     "./t3-serving": "./src/t3-serving.ts",
     "./t3-signer": "./src/t3-signer.ts",
+    "./unopened-notice": "./src/unopened-notice.ts",
     "./*": "./src/*.ts"
   },
   "dependencies": {

@@ -291,12 +291,17 @@ it.live.prop(
 );
 
 const touchedMailbox = (calls: readonly string[]) =>
-  calls.some((nsid) => nsid.includes(".lease.") || nsid.endsWith(".list"));
+  calls.some(
+    (nsid) =>
+      nsid.endsWith("Lease") ||
+      nsid.endsWith(".list") ||
+      nsid.endsWith(".listPage") ||
+      nsid.endsWith(".listWaiting")
+  );
 
-it.live.prop(
-  "a send-only Pi (pi -p from a desk pane) never calls the mailbox lease or list; a reading Pi does",
-  [Arbitrary.schema(Schema.Boolean)],
-  ([reads]) =>
+it.live.each([true, false])(
+  "a send-only Pi (pi -p from a desk pane) never calls the mailbox lease or list; a reading Pi does (reads: %s)",
+  (reads) =>
     Effect.gen(function* sendOnlyProof() {
       const fs = yield* FileSystem.FileSystem;
       const state = yield* fs.makeTempDirectoryScoped();
@@ -329,7 +334,7 @@ it.live.prop(
         expect(touchedMailbox(mailbox.calls)).toBe(reads);
       }).pipe(Effect.provide(harness(state, mailbox.http)));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  { arbitrary: { runs: 4 }, timeout: 60_000 }
+  60_000
 );
 
 it.live.prop(

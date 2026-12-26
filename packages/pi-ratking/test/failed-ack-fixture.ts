@@ -80,8 +80,13 @@ const noRefusal = (_id: string) => false;
 const alwaysFound = (): LookupAnswer => "found";
 
 export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox(
-  overrides: Parameters<typeof harness>[3] = {}
+  overrides: Parameters<typeof harness>[3] = {},
+  project?: string
 ) {
+  const named = (name: string) =>
+    project === undefined ? name : `${project}/${name}`;
+
+  const reader = named("tester");
   const fs = yield* FileSystem.FileSystem;
   const state = yield* fs.makeTempDirectoryScoped();
   const own = yield* identity("did:web:tester.agents.example.invalid");
@@ -267,14 +272,14 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox(
   const layer = Layer.effectDiscard(
     Directory.use((directory) =>
       Effect.forEach(Object.entries(documents), ([name, value]) =>
-        directory.record(name, value)
+        directory.record(named(name), value)
       )
     ).pipe(Effect.orDie)
   ).pipe(
     Layer.provideMerge(
       harness(state, http, [], {
         ...overrides,
-        secrets: new Map([[secretName("tester"), JSON.stringify(own)]]),
+        secrets: new Map([[secretName(reader), JSON.stringify(own)]]),
       })
     ),
     Layer.provideMerge(server.socket)
@@ -332,9 +337,9 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox(
         text ??
         Schema.encodeSync(PayloadJson)({
           body: "mail",
-          from,
+          from: named(from),
           thread,
-          to: "tester",
+          to: reader,
           ...extra,
         }),
       { encrypt: encrypt === true }
@@ -379,6 +384,7 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox(
       outage = down;
     },
     people,
+    reader,
     redeliver: Effect.suspend(() =>
       Effect.forEach(
         [...sealed].filter(

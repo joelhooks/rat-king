@@ -231,6 +231,8 @@ import {
   threadsLayer,
 } from "./threads.ts";
 import type { Received, Reply } from "./threads.ts";
+import { unopenedNotice } from "./unopened-notice.ts";
+import type { UnopenedNotice } from "./unopened-notice.ts";
 import { setUnopenedAside } from "./unopened.ts";
 import { waitingLetters } from "./waiting-letters.ts";
 
@@ -903,7 +905,8 @@ export class RatKing extends Context.Service<
     readonly run: (
       facts: SessionFacts,
       deliver: Deliver,
-      onInboxDrained?: (drained: boolean) => void
+      onInboxDrained?: (drained: boolean) => void,
+      onUnopened?: (notice: UnopenedNotice) => void
     ) => Effect.Effect<void, never, Scope.Scope>;
     readonly send: (
       to: string,
@@ -1810,6 +1813,34 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
   const quarantineDir = (name: string) =>
     path.join(settings.state, "quarantine", provisionLabel(name));
 
+  const notices = new Map<string, UnopenedNotice>();
+
+  let observeUnopened: ((notice: UnopenedNotice) => void) | undefined;
+
+  const noticeFor = Effect.fn("RatKing.noticeFor")(function* noticeFor(
+    name: string
+  ) {
+    const notice =
+      notices.get(name) ??
+      (yield* unopenedNotice({
+        dir: quarantineDir(name),
+        file: path.join(
+          settings.state,
+          "unopened-told",
+          `${provisionLabel(name)}.json`
+        ),
+        nameOf: directory.nameOf,
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(Path.Path, path)
+      ));
+
+    notices.set(name, notice);
+    observeUnopened?.(notice);
+
+    return notice;
+  });
+
   const writeCursor = (name: string, afterSeq: number) =>
     Schema.encodeEffect(Schema.fromJsonString(Cursor))({ afterSeq }).pipe(
       Effect.flatMap((json) => writePrivateJson(cursorFile(name), json)),
@@ -2345,6 +2376,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         dir: quarantineDir(own.name),
         list: client.mailbox.list,
         name: own.name,
+        notice: yield* noticeFor(own.name),
         recovery: client,
       });
 
@@ -5462,10 +5494,12 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
   const run = (
     facts: SessionFacts,
     deliver: Deliver,
-    onInboxDrained?: (drained: boolean) => void
+    onInboxDrained?: (drained: boolean) => void,
+    onUnopened?: (notice: UnopenedNotice) => void
   ) =>
     Effect.gen(function* start() {
       observeDrain = onInboxDrained;
+      observeUnopened = onUnopened;
       ({ shownBy } = facts);
       catchingUp();
 

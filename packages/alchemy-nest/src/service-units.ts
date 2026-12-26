@@ -8,6 +8,7 @@ const quote = (value: string): string =>
   `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("%", "%%").replaceAll("$", "$$")}"`;
 
 export interface ServiceLimits {
+  readonly coreLimit?: 1 | undefined;
   readonly cpuQuota?: string | undefined;
   readonly memoryHigh?: string | undefined;
   readonly memoryMax?: string | undefined;
@@ -24,6 +25,11 @@ const gateArguments = (layout: InstanceLayout | undefined) =>
     ? ""
     : ` ${quote(layout.instance)} ${layout.portBase} ${quote(layout.dataRoot)}`;
 
+export const coreLimitLines = (
+  coreLimit: ServiceLimits["coreLimit"]
+): readonly (readonly [string, string])[] =>
+  coreLimit === undefined ? [] : [["LimitCORE", String(coreLimit)]];
+
 const limitLines = (
   input: ServiceLimits,
   memoryMax: string,
@@ -38,6 +44,7 @@ const limitLines = (
   ...(input.oomPolicy === undefined
     ? []
     : [["OOMPolicy", input.oomPolicy] satisfies readonly [string, string]]),
+  ...coreLimitLines(input.coreLimit),
 ];
 
 const listenerGateEscapesPrivateCgroupView = (host: Node): "+" | "" =>

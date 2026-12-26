@@ -152,6 +152,7 @@ export const Bucket = (id: string, props: StoreProps) =>
     const credentials = yield* storeCredentials(props);
 
     const declaration = instanceStoreUnit(host, layout, {
+      coreLimit: props.coreLimit,
       cpuQuota: props.cpuQuota,
       memoryHigh: props.memoryHigh,
       memoryMax: props.memoryMax,
@@ -203,7 +204,8 @@ export const Bucket = (id: string, props: StoreProps) =>
             host.home,
             path,
             [scriptHash, unitHash, sliceHash],
-            layout
+            layout,
+            props.coreLimit
           )
         )
       )
@@ -229,7 +231,8 @@ export const Bucket = (id: string, props: StoreProps) =>
             host.home,
             path,
             [scriptHash, unitHash, sliceHash],
-            layout
+            layout,
+            props.coreLimit
           )
         )
       )

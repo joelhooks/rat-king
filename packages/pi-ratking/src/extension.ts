@@ -39,6 +39,7 @@ import { directoryLayer } from "@rat-king/ratking-client/directory";
 import { claimName, ensureIdentity } from "@rat-king/ratking-client/identity";
 import type { SessionFacts } from "@rat-king/ratking-client/identity";
 import { issuerLayer } from "@rat-king/ratking-client/issuer";
+import { lateLine } from "@rat-king/ratking-client/late-line";
 import { appendLog } from "@rat-king/ratking-client/log";
 import { canonicalName, isReserved } from "@rat-king/ratking-client/name";
 import type { ReservedValue } from "@rat-king/ratking-client/name";
@@ -82,6 +83,10 @@ import {
   recordRuleVerdict,
 } from "@rat-king/ratking-client/record-visibility";
 import { secretStoreLayer } from "@rat-king/ratking-client/secrets";
+import type {
+  UnopenedLine,
+  UnopenedNotice,
+} from "@rat-king/ratking-client/unopened-notice";
 import {
   Cause,
   Clock,
@@ -236,6 +241,24 @@ const RELEASE_WAIT_MS = 2000;
 const DIGEST_LINE_MAX = 160;
 
 const DIGEST_TICK = Duration.minutes(1);
+
+const underHeader = (content: string, notes: readonly string[]) => {
+  const lines = content.split("\n");
+
+  const end = lines.findIndex(
+    (line, index) => index > 0 && (line === "" || line.startsWith("- "))
+  );
+
+  const header = end === -1 ? lines : lines.slice(0, end);
+  const rest = end === -1 ? [] : lines.slice(end);
+
+  return [
+    ...header,
+    ...notes,
+    ...(rest[0]?.startsWith("- ") === true ? [""] : []),
+    ...rest,
+  ].join("\n");
+};
 
 export const digestLine = (inbound: Inbound) => {
   const gist = Option.getOrElse(inbound.summary, () =>
@@ -1403,6 +1426,9 @@ export const ratkingExtension = (options: ExtensionOptions) =>
     });
     const acknowledgments = new Map<string, Effect.Effect<void>>();
     const controlRecords = new Map<string, string>();
+    const carrying = new Map<string, UnopenedLine["told"]>();
+    let unopened: UnopenedNotice | undefined;
+    let clock: Clock.Clock | undefined;
     let isIdle = idle;
     let digestTick = DIGEST_TICK;
     const sweeps: (() => void)[] = [];
@@ -1471,6 +1497,43 @@ export const ratkingExtension = (options: ExtensionOptions) =>
       );
     };
 
+    const withNotes = (
+      message: Parameters<MailDispatch["send"]>[0]
+    ): Parameters<MailDispatch["send"]>[0] => {
+      const { content, customType } = message;
+
+      if (
+        !Schema.is(Schema.String)(content) ||
+        (customType !== MAIL_MESSAGE && customType !== DIGEST_MESSAGE)
+      ) {
+        return message;
+      }
+
+      const ids = shownIds({ ...message, role: "custom" });
+
+      const late = Option.fromNullishOr(clock).pipe(
+        Option.flatMap((at) => lateLine(ids, at.currentTimeMillisUnsafe()))
+      );
+
+      const line = Option.fromNullishOr(unopened).pipe(
+        Option.flatMap((notice) => notice.take())
+      );
+
+      const [first] = ids;
+
+      if (first !== undefined && Option.isSome(line)) {
+        carrying.set(first, line.value.told);
+      }
+
+      const notes = [late, line.pipe(Option.map(({ text }) => text))].flatMap(
+        (note) => Option.toArray(note)
+      );
+
+      return notes.length === 0
+        ? message
+        : { ...message, content: underHeader(content, notes) };
+    };
+
     const dispatch: MailDispatch = {
       mail: inbox({
         digest: (mails, variant, delivery = DISPLAY_ONLY) => {
@@ -1530,7 +1593,7 @@ export const ratkingExtension = (options: ExtensionOptions) =>
           resetDrain();
         }
 
-        pi.sendMessage(message, delivery);
+        pi.sendMessage(withNotes(message), delivery);
         drain?.check();
 
         for (const run of sweeps) {
@@ -1605,6 +1668,13 @@ export const ratkingExtension = (options: ExtensionOptions) =>
       wakes.shown(id);
       turnMail.shown(id);
       consume(id);
+
+      const told = carrying.get(id);
+
+      if (told !== undefined && Option.isSome(runtime)) {
+        carrying.delete(id);
+        void runtime.value.runPromiseExit(told);
+      }
     };
 
     const inSession = () => pi.shownInSession?.() ?? new Set<string>();
@@ -1614,6 +1684,7 @@ export const ratkingExtension = (options: ExtensionOptions) =>
 
       for (const id of shownPending(shown, [
         acknowledgments.keys(),
+        carrying.keys(),
         controlRecords.keys(),
         mail.ids(),
         wakes.ids(),
@@ -2780,6 +2851,7 @@ export const ratkingExtension = (options: ExtensionOptions) =>
               }
 
               const context = yield* Effect.context<Services>();
+              clock = yield* Clock.Clock;
               const built = yield* Clock.currentTimeMillis;
 
               yield* Effect.logInfo("Rat King startup timings").pipe(
@@ -2819,7 +2891,10 @@ export const ratkingExtension = (options: ExtensionOptions) =>
                 ratking.run(
                   facts,
                   deliver,
-                  drain === undefined ? undefined : onInboxDrained
+                  drain === undefined ? undefined : onInboxDrained,
+                  (notice) => {
+                    unopened = notice;
+                  }
                 )
               );
             })
@@ -2884,6 +2959,8 @@ export const ratkingExtension = (options: ExtensionOptions) =>
       mail.clear();
       wakes.clear();
       acknowledgments.clear();
+      carrying.clear();
+      unopened = undefined;
       controlRecords.clear();
       knownLabels.clear();
       turnMail.restore(start.shownTurns ?? [], start.rememberShownTurn);

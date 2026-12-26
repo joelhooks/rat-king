@@ -1,5 +1,7 @@
 import type { InstanceLayout } from "./instance.ts";
 import { maintenanceArguments } from "./maintenance-targets.ts";
+import { coreLimitLines } from "./service-units.ts";
+import type { ServiceLimits } from "./service-units.ts";
 import type { UnitProps } from "./systemd.ts";
 
 const quote = (value: string): string =>
@@ -9,7 +11,8 @@ export const storageRetentionUnit = (
   home: string,
   script: string,
   ready: readonly string[],
-  layout?: InstanceLayout
+  layout?: InstanceLayout,
+  coreLimit?: ServiceLimits["coreLimit"]
 ): UnitProps => ({
   enabled: false,
   home,
@@ -45,6 +48,7 @@ export const storageRetentionUnit = (
         ["MemorySwapMax", "0"],
         ["CPUQuota", "10%"],
         ["TasksMax", "32"],
+        ...coreLimitLines(coreLimit),
         ["Nice", "10"],
         ["UMask", "0077"],
         ["TimeoutStartSec", "10min"],
@@ -101,7 +105,8 @@ export const storageGrowUnit = (
   home: string,
   script: string,
   ready: readonly string[],
-  layout?: InstanceLayout
+  layout?: InstanceLayout,
+  coreLimit?: ServiceLimits["coreLimit"]
 ): UnitProps => ({
   enabled: false,
   home,
@@ -134,6 +139,7 @@ export const storageGrowUnit = (
         ["MemorySwapMax", "0"],
         ["CPUQuota", "10%"],
         ["TasksMax", "32"],
+        ...coreLimitLines(coreLimit),
         ["Nice", "10"],
         ["UMask", "0077"],
         ["TimeoutStartSec", "2min"],

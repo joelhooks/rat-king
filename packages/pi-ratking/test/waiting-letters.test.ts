@@ -166,7 +166,13 @@ const openReader = Effect.fn("Test.openWaitingReader")(function* openReader(
 
 const Step = Schema.Union([
   Schema.Struct({
-    letter: Schema.Literals(["damaged", "good", "newcomer", "stranger"]),
+    letter: Schema.Literals([
+      "damaged",
+      "damagedNewcomer",
+      "good",
+      "newcomer",
+      "stranger",
+    ]),
     type: Schema.Literal("post"),
   }),
   Schema.Struct({
@@ -183,6 +189,7 @@ const Step = Schema.Union([
 const overtaken: readonly (typeof Step.Type)[] = [
   { answer: "down", type: "directory" },
   { letter: "newcomer", type: "post" },
+  { letter: "damagedNewcomer", type: "post" },
   { letter: "good", type: "post" },
 ];
 
@@ -273,18 +280,28 @@ it.effect.prop(
               Match.when("damaged", () =>
                 box.add("other", {}, "held", undefined, undefined, true)
               ),
+              Match.when("damagedNewcomer", () =>
+                box.add("newcomer", {}, "held", undefined, undefined, true)
+              ),
               Match.when("good", () => box.add("peer")),
               Match.orElse((letter) => box.add(letter))
             );
 
-            if (step.letter === "damaged") {
-              yield* box.spoil("other", id);
+            if (
+              step.letter === "damaged" ||
+              step.letter === "damagedNewcomer"
+            ) {
+              yield* box.spoil(
+                step.letter === "damaged" ? "other" : "newcomer",
+                id
+              );
               box.notify();
             }
 
             state.posted += 1;
             ({
               damaged: state.hopeless,
+              damagedNewcomer: state.hopeless,
               good: state.good,
               newcomer: state.newcomers,
               stranger: state.hopeless,
@@ -335,7 +352,7 @@ it.effect.prop(
 type Offer = Parameters<NonNullable<ConsumeOptions["beside"]>>[0];
 
 it.effect.prop(
-  "however many senders can't be looked up, the reader asks for at most eight of them every half minute and about each one ever more rarely, holds at most 150 letters itself, asks the mailbox to bring back the rest and any it couldn't write down, never lets a damaged letter push a waiting one out, offers every letter it held once the directory is back, and from then on opens a new sender's letter straight away",
+  "however many senders can't be looked up, the reader asks for at most eight of them every half minute and about each one ever more rarely but never more than ten minutes apart beyond its turn in the queue, holds at most 150 letters itself, asks the mailbox to bring back the rest and any it couldn't write down, never lets a damaged letter push a waiting one out, offers every letter it held once the directory is back, and from then on opens a new sender's letter straight away",
   {
     arrivingFor: Schema.Int.check(
       Schema.isBetween({ maximum: 12, minimum: 1 })
@@ -343,7 +360,7 @@ it.effect.prop(
     damaged: Schema.Int.check(Schema.isBetween({ maximum: 230, minimum: 0 })),
     letters: Schema.Int.check(Schema.isBetween({ maximum: 180, minimum: 1 })),
     outageSweeps: Schema.Int.check(
-      Schema.isBetween({ maximum: 60, minimum: 1 })
+      Schema.isBetween({ maximum: 110, minimum: 1 })
     ),
     refused: Schema.Boolean,
     restarts: Schema.Boolean,
@@ -451,7 +468,13 @@ it.effect.prop(
           });
 
         const start = () =>
-          waitingLetters({ dir, list, name: "tester", recovery });
+          waitingLetters({
+            dir,
+            list,
+            name: "tester",
+            notice: { forget: () => {}, tell: () => Effect.void },
+            recovery,
+          });
 
         const event = Effect.fn("Test.event")(function* event(seq: number) {
           const from = `did:web:s${seq % senders}.example.invalid`;
@@ -542,21 +565,37 @@ it.effect.prop(
           sweeping = yield* waiting.beside(offer).pipe(Effect.forkScoped);
           yield* swept;
         } else {
+          const ended = yield* Clock.currentTimeMillis;
+          const queue = Math.ceil(senders / LOOKUPS_PER_SWEEP) * SWEEP_MS;
+
           const gaps = [...new Set(asked.map(({ did }) => did))].flatMap(
             (sender) => {
-              const lookups = asked.filter(({ did }) => did === sender);
+              const lookups = [
+                ...asked.filter(({ did }) => did === sender),
+                { at: ended },
+              ];
 
               return lookups.slice(1).map(({ at }, index) => ({
                 gap: at - (lookups[index]?.at ?? 0),
                 index,
+                last: index === lookups.length - 2,
               }));
             }
           );
 
-          for (const { gap, index } of gaps) {
-            expect(gap).toBeGreaterThanOrEqual(
-              Math.min(LONGEST_WAIT_MS, SWEEP_MS * 2 ** Math.max(0, index - 1))
+          for (const { gap, index, last } of gaps) {
+            expect(gap).toBeLessThanOrEqual(
+              Math.min(LONGEST_WAIT_MS, SWEEP_MS * 2 ** index) + queue
             );
+
+            if (!last) {
+              expect(gap).toBeGreaterThanOrEqual(
+                Math.min(
+                  LONGEST_WAIT_MS,
+                  SWEEP_MS * 2 ** Math.max(0, index - 1)
+                )
+              );
+            }
           }
         }
 

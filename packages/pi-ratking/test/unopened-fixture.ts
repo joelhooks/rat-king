@@ -2,11 +2,12 @@ import { QuarantineRecord } from "@rat-king/ratking-client/quarantine";
 import { Effect, FileSystem, Option, Path, Schema } from "effect";
 
 export const records = Effect.fn("Test.records")(function* records(
-  state: string
+  state: string,
+  label?: string
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const dir = path.join(state, "quarantine", "tester");
+  const dir = path.join(state, "quarantine", label ?? "tester");
 
   const files = yield* fs
     .readDirectory(dir)

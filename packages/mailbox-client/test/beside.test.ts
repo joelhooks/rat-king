@@ -24,7 +24,7 @@ const Answer = Schema.Literals(["expired", "handled", "settled", "unopenable"]);
 const Count = Schema.Int.check(Schema.isBetween({ maximum: 5, minimum: 1 }));
 
 it.effect.prop(
-  "letters offered beside the stream are taken in one at a time with the stream's, never twice, are told apart by their mark, answer what became of them, and a lease lost on one ends the reader the same way as on a letter from the stream",
+  "letters offered beside the stream are taken in one at a time with the stream's, never twice, are told apart by their mark, answer what became of them, come again after their handling failed, and a lease lost on one ends the reader the same way as on a letter from the stream",
   {
     answers: Schema.Array(Answer).check(
       Schema.isMinLength(1),
@@ -94,6 +94,7 @@ it.effect.prop(
 
       const outcomes: string[] = [];
       const handled: (readonly [number, boolean])[] = [];
+      const failed = new Set<number>();
       let busy = 0;
       let losing = false;
 
@@ -156,7 +157,16 @@ it.effect.prop(
             yield* Effect.yieldNow;
             yield* Effect.yieldNow;
             busy -= 1;
+
+            if (meta.late === true && !failed.has(meta.seq)) {
+              failed.add(meta.seq);
+
+              return yield* new MailboxClientError({ reason: "busy" });
+            }
+
             handled.push([meta.seq, meta.late === true]);
+
+            return yield* Effect.void;
           }),
         {
           ackOnReturn: false,
@@ -165,7 +175,13 @@ it.effect.prop(
               outcomes.push(
                 ...(yield* Effect.forEach(
                   [...late, ...both],
-                  (event) => offer(event),
+                  (event) =>
+                    offer(event).pipe(
+                      Effect.retry({
+                        times: 1,
+                        while: ({ reason }) => reason === "busy",
+                      })
+                    ),
                   { concurrency: "unbounded" }
                 ))
               );
@@ -193,6 +209,9 @@ it.effect.prop(
         ...answers,
         ...both.map(() => "handled" as const),
       ]);
+      expect(
+        [...failed].every((seq) => handled.some(([at]) => at === seq))
+      ).toBe(true);
       expect(handled.map(([seq]) => seq).toSorted((a, b) => a - b)).toEqual([
         ...late.flatMap(({ seq }, index) =>
           answers[index] === "handled" ? [seq] : []

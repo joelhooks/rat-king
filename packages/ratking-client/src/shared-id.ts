@@ -1,3 +1,4 @@
+import { Option } from "effect";
 import type { Effect } from "effect";
 
 const ALPHABET = "234567abcdefghijklmnopqrstuvwxyz";
@@ -30,6 +31,11 @@ const millisOf = (id: string) => {
 
   return Number(number / BigInt(VARIANTS));
 };
+
+const TID = /^[2-7a-j][2-7a-z]{12}$/u;
+
+export const sentAt = (id: string) =>
+  TID.test(id) ? Option.some(millisOf(id)) : Option.none<number>();
 
 export const fromTheFuture = (id: string, now: number) =>
   millisOf(id) > now + AHEAD_MS;

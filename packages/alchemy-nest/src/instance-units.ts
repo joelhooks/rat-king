@@ -43,6 +43,7 @@ export const instanceNodeUnit = (
 
   return nodeUnit({
     binary: `${layout.bin}/celld`,
+    coreLimit: limits.coreLimit,
     cpuQuota: limits.cpuQuota,
     data: `${layout.dataRoot}/celld`,
     environment: `${layout.configuration}/celld.env`,
@@ -73,6 +74,7 @@ export const instanceStoreUnit = (
   storeUnit({
     binary: `${layout.bin}/weed`,
     config: `${layout.configuration}/s3.json`,
+    coreLimit: limits.coreLimit,
     cpuQuota: limits.cpuQuota,
     data: `${layout.dataRoot}/seaweedfs`,
     home: host.home,
@@ -108,14 +110,16 @@ export const renderUnits = (
       host.home,
       `${layout.bin}/storage-maintenance.py`,
       [],
-      layout
+      layout,
+      limits.seaweed?.coreLimit
     ),
     storageRetentionTimer(host.home, [], layout),
     storageGrowUnit(
       host.home,
       `${layout.bin}/storage-maintenance.py`,
       [],
-      layout
+      layout,
+      limits.seaweed?.coreLimit
     ),
     storageGrowTimer(host.home, [], layout),
   ];
