@@ -9,6 +9,9 @@ import tempfile
 import threading
 import unittest
 
+from unittest import mock
+
+import launch
 from launch import receive, relay
 
 NODE = shutil.which('node')
@@ -42,6 +45,20 @@ const stopped = await Effect.runPromise(Effect.result(identity.sign(bytes)));
 if (!Result.isFailure(stopped)) process.exit(5);
 process.stdout.write('closed\\n');
 '''
+
+
+class CrashTests(unittest.TestCase):
+    def test_core_limit_is_exactly_one_before_any_key_is_near_because_zero_still_calls_the_crash_handler(self):
+        class Stop(Exception):
+            pass
+
+        with mock.patch.object(launch.os, 'geteuid', return_value=0), \
+                mock.patch.object(launch.os, 'umask'), \
+                mock.patch.object(launch.resource, 'setrlimit') as limit, \
+                mock.patch.object(launch, 'settings', side_effect=Stop):
+            with self.assertRaises(Stop):
+                launch.launch('example')
+        limit.assert_called_once_with(launch.resource.RLIMIT_CORE, (1, 1))
 
 
 @unittest.skipUnless(sys.platform == 'linux' and hasattr(os, 'pidfd_open'), 'Linux grant transport')

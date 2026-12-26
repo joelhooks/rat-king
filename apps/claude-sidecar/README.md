@@ -86,14 +86,14 @@ RestartSec=5
 TimeoutStopSec=10
 KillMode=control-group
 NoNewPrivileges=true
-LimitCORE=0
+LimitCORE=1
 UMask=0077
 
 [Install]
 WantedBy=default.target
 ```
 
-The environment file selects port 18789, the dedicated executable, binding paths and a temp parent under the owned sidecar directory. No `trash` CLI is required. Every invocation still passes the exact SDK line `tools: [],` in `src/sdk-adapter.ts`; the hosted agent has no declared MCP tools either. The sidecar's 1536 MiB and 100% limits require an owner-approved budget alongside the other services. The nest stack accepts a separately approved parent slice cap; it does not raise the default 4 GiB cap silently. Linux cgroup kill semantics cover children too. No slice exists on macOS; the proof owns and stops exact PIDs instead.
+The environment file selects port 18789, the dedicated executable, binding paths and a temp parent under the owned sidecar directory. No `trash` CLI is required. Every invocation still passes the exact SDK line `tools: [],` in `src/sdk-adapter.ts`; the hosted agent has no declared MCP tools either. The sidecar's 1536 MiB and 100% limits require an owner-approved budget alongside the other services. The nest stack accepts a separately approved parent slice cap; it does not raise the default 4 GiB cap silently. Linux cgroup kill semantics cover children too. Keep `LimitCORE` at exactly 1: a limit of 1 keeps the crash handler from being called, and 0 does not. No slice exists on macOS; the proof owns and stops exact PIDs instead.
 
 Destroy must stop and disable the owned unit, remove its unit file, dedicated installation, private config, generated binding and bearer, and trash any owned temporary config directories. It must not touch the user's ordinary Claude installation or config. These install, deploy and destroy operations require the owning infrastructure lane's authorization. Code readiness does not establish live Linux behavior.
 
@@ -101,7 +101,7 @@ Destroy must stop and disable the owned unit, remove its unit file, dedicated in
 
 The cells stack omits the unit unless given a `sealedSidecar` with a credential ID and revision. Its optional `nodePath` names the Node binary the unit runs. Without it the unit runs `/usr/local/bin/node`, so a host with its own Node folder needs `nodePath` on every deploy. The path must exist on the host first; a wrong one leaves port 18789 silent and the deploy stops at the listener check. Stage the reviewed bundle, pinned Claude binary, HTTPS endpoint file, separate loopback bearer and private temp directory before enabling it. The service account owns `~/.config/rat-king/credentials/example-model.cred` (0600 in a 0700 directory). Provision it separately as a user-encrypted systemd credential named `example-model`. Change the revision to restart after rotation. Never run the legacy proof installer to populate these files: that path leases a direct gateway key and builds Worker bindings.
 
-For the example ID `example-model`, the sealed unit uses `LoadCredentialEncrypted=example-model:…` and `--sealed`, no environment file, zero core limit and an empty core memory filter. Its only gateway key file is `$CREDENTIALS_DIRECTORY/example-model`. Missing or invalid credentials prevent startup. Only the sidecar reads the service-lifetime file. Astra uses it inside the sidecar, posts to `/v1/responses` with storage off, rejects redirects, disables HTTP tracing and accepts only a completed SSE response for the requested model. Failures never return the upstream body.
+For the example ID `example-model`, the sealed unit uses `LoadCredentialEncrypted=example-model:…` and `--sealed`, no environment file, a core limit of 1 and an empty core memory filter. Its only gateway key file is `$CREDENTIALS_DIRECTORY/example-model`. Missing or invalid credentials prevent startup. Only the sidecar reads the service-lifetime file. Astra uses it inside the sidecar, posts to `/v1/responses` with storage off, rejects redirects, disables HTTP tracing and accepts only a completed SSE response for the requested model. Failures never return the upstream body.
 
 For sealed Opus and Haiku, the sidecar opens an ephemeral IPv4 loopback listener. Each Claude child gets that URL and a new session token in `RAT_KING_SESSION_BEARER`, not a gateway credential or Worker bearer. Its helper runs `/usr/bin/printenv RAT_KING_SESSION_BEARER` to supply this disposable token only to the local listener. Closing the session revokes its token. The listener accepts only streaming POST requests for the session model at `/v1/messages` (optionally `?beta=true`). It rebuilds the headers, attaches the gateway bearer and sends only to the configured HTTPS origin. HTTP tracing and redirects are disabled. Only successful Messages SSE frames pass back; upstream errors and response headers do not. The legacy helper does not provide this redirect guarantee.
 
@@ -119,4 +119,4 @@ Earlier, the first live fixture failed because it used the wrong pi-durable tool
 
 ## Not tested
 
-Linux deployment, cgroup limits, host crash-collector behavior (including whether `LimitCORE=0` prevents credential persistence for Node and its children), fixed-port deployment, remote hosts, arbitrary conversation import, images, concurrent clients, cancellation at every instruction boundary, crashes during a sidecar handoff, durable sidecar-session recovery, sustained load, credential rotation, or gateway failure recovery. The live proof covers an uninterrupted local turn and one durable tool round trip, not exactly-once external model calls.
+Linux deployment, cgroup limits, host crash-collector behavior (including whether `LimitCORE=1` prevents credential persistence for Node and its children), fixed-port deployment, remote hosts, arbitrary conversation import, images, concurrent clients, cancellation at every instruction boundary, crashes during a sidecar handoff, durable sidecar-session recovery, sustained load, credential rotation, or gateway failure recovery. The live proof covers an uninterrupted local turn and one durable tool round trip, not exactly-once external model calls.

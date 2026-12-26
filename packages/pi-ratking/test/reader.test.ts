@@ -315,7 +315,13 @@ it.live.prop(
                   : Effect.fail("reader has not reached the mailbox")
               )
             )
-          : Effect.sleep(Duration.millis(300));
+          : eventually(
+              ratking.status.pipe(
+                Effect.filterOrFail(({ reader }) =>
+                  ReaderState.$is("SendOnly")(reader)
+                )
+              )
+            ).pipe(Effect.andThen(Effect.sleep(Duration.millis(300))));
 
         const status = yield* ratking.status;
 

@@ -163,7 +163,7 @@ export const sidecarUnit = (
         ...launch(home, sealed),
         ["MemoryMax", "1536M"],
         ["MemorySwapMax", "0"],
-        ["LimitCORE", "0"],
+        ["LimitCORE", "1"],
         ["CPUQuota", "100%"],
         ["Restart", "on-failure"],
         ["RestartSec", "5"],

@@ -205,7 +205,7 @@ it("private config generation merges bindings on target without returning them",
   ).toBe(1);
 });
 
-it("renders the approved unit and configurable slice cap, with unquoted EnvironmentFile", () => {
+it("renders the approved unit and configurable slice cap, with unquoted EnvironmentFile and a core limit of 1 so the crash handler is never called", () => {
   const unit = renderUnit(sidecarUnit("/home/example", "ready"));
   expect(unit).toContain(
     "EnvironmentFile=/home/example/.local/share/rat-king/claude-sidecar/service.env\n"
@@ -217,7 +217,7 @@ it("renders the approved unit and configurable slice cap, with unquoted Environm
     "CPUQuota=100%",
     "KillMode=control-group",
     "NoNewPrivileges=true",
-    "LimitCORE=0",
+    "LimitCORE=1",
     "UMask=0077",
   ]) {
     expect(unit).toContain(line);

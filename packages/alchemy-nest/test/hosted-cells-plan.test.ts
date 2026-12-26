@@ -59,7 +59,7 @@ test.provider(
       expect(sidecar).toContain(
         '["ExecStart","/opt/node-example/bin/node /home/example/.local/share/rat-king/claude-sidecar/sidecar.mjs --sealed"]'
       );
-      expect(sidecar).toContain('["LimitCORE","0"]');
+      expect(sidecar).toContain('["LimitCORE","1"]');
       expect(sidecar).not.toMatch(
         /EnvironmentFile|MODEL_GATEWAY_(?:CREDENTIAL|KEY_FILE)/u
       );

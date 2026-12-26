@@ -115,7 +115,7 @@ def launch(profile):
     if os.geteuid() != 0:
         raise PermissionError('only a privileged operator can launch a grant')
     os.umask(0o077)
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    resource.setrlimit(resource.RLIMIT_CORE, (1, 1))
     name, target, argv, cwd = settings(profile)
     signer_uid = pwd.getpwnam('ratking-signer')
     if target.pw_uid == signer_uid.pw_uid:
