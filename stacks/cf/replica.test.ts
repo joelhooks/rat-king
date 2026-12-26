@@ -60,7 +60,7 @@ it.live.prop(
       if (bin === "") {
         const db = new DatabaseSync(file);
         db.exec(
-          "CREATE TABLE tokens (issuer TEXT NOT NULL,jti TEXT NOT NULL,exp INTEGER NOT NULL,PRIMARY KEY(issuer,jti)); INSERT INTO tokens VALUES('fixture','original',100)"
+          "CREATE TABLE tokens (issuer TEXT NOT NULL,jti TEXT NOT NULL,exp INTEGER NOT NULL,PRIMARY KEY(issuer,jti)); CREATE TABLE tokens_by_expiry (place INTEGER PRIMARY KEY,issuer TEXT NOT NULL,jti TEXT NOT NULL); INSERT INTO tokens VALUES('fixture','original',4000000000)"
         );
         db.close();
       } else {
@@ -233,7 +233,7 @@ it.live.prop(
         yield* fs.copyFile(file, updated);
         const db2 = new DatabaseSync(updated);
         db2.exec(
-          "DELETE FROM tokens; INSERT INTO tokens VALUES('fixture','after',100)"
+          "DELETE FROM tokens; INSERT INTO tokens VALUES('fixture','after',4000000000)"
         );
         db2.close();
       } else {

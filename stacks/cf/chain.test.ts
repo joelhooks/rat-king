@@ -133,6 +133,7 @@ it.live.prop(
       yield* run("cell", [
         dir,
         `CREATE TABLE tokens (issuer TEXT NOT NULL,jti TEXT NOT NULL,exp INTEGER NOT NULL,PRIMARY KEY(issuer,jti));
+         CREATE TABLE tokens_by_expiry (place INTEGER PRIMARY KEY,issuer TEXT NOT NULL,jti TEXT NOT NULL);
          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2000)
          INSERT INTO tokens SELECT 'fixture',printf('t%05d',i),100 FROM n`,
         `UPDATE tokens SET exp=666 WHERE jti='${id(fenced)}'`,

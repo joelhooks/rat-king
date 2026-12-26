@@ -42,7 +42,10 @@ export { AuthTokens } from "./sign-in-check.ts";
 const NEVER_READ = "{";
 
 export class Mailbox extends KnownMailbox {
-  private readonly tokens = turningAway(this.env.AUTH_TOKENS);
+  private readonly tokens = turningAway(
+    this.env.AUTH_TOKENS,
+    this.env.SERVICE_DID
+  );
 
   override know(documents: string) {
     super.know(documents);
@@ -63,7 +66,9 @@ const expected: Record<Outcome, number | undefined> = {
   "check never answers": 4503,
   garbage: 4401,
   "lease moves meanwhile": 4409,
+  "new table breaks": 4503,
   "nothing said": 4408,
+  "old table breaks": 4503,
   "someone else": 4401,
   "stored key unreadable": 4503,
   "token used before": 4401,
@@ -73,6 +78,8 @@ const causes: Partial<Record<Outcome, string>> = {
   "check answers late": "the check took longer than 5 seconds",
   "check breaks": "overloaded",
   "check never answers": "the check took longer than 5 seconds",
+  "new table breaks": "overloaded",
+  "old table breaks": "overloaded",
   "stored key unreadable": "stored document",
 };
 

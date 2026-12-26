@@ -69,6 +69,11 @@ const deliver = Effect.fn("Model.deliver")(function* deliver(
     binding: "AUTH_TOKENS",
     data: {
       tokens: { columns: ["rowid", "issuer", "jti", "exp"], removed, rows },
+      tokens_by_expiry: {
+        columns: ["rowid", "place", "issuer", "jti"],
+        removed: [],
+        rows: [],
+      },
     },
     name,
     previous,

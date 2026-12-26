@@ -17,7 +17,7 @@ const tokens = (
 
   try {
     db.exec(
-      "CREATE TABLE tokens (issuer TEXT NOT NULL,jti TEXT NOT NULL,exp INTEGER NOT NULL,PRIMARY KEY(issuer,jti))"
+      "CREATE TABLE tokens (issuer TEXT NOT NULL,jti TEXT NOT NULL,exp INTEGER NOT NULL,PRIMARY KEY(issuer,jti)); CREATE TABLE tokens_by_expiry (place INTEGER PRIMARY KEY,issuer TEXT NOT NULL,jti TEXT NOT NULL)"
     );
 
     const insert = db.prepare(
@@ -148,7 +148,14 @@ it.live.prop(
   ({ extra, prefix }) =>
     Effect.gen(function* controls() {
       const name = `${prefix}${extra}`;
-      const known = new Set(["_litestream_seq", "_litestream_lock", "tokens"]);
+
+      const known = new Set([
+        "_litestream_seq",
+        "_litestream_lock",
+        "tokens",
+        "tokens_by_expiry",
+      ]);
+
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const dir = yield* fs.makeTempDirectoryScoped();
@@ -158,6 +165,7 @@ it.live.prop(
 
       const rows = [
         "CREATE TABLE tokens (issuer TEXT NOT NULL,jti TEXT NOT NULL,exp INTEGER NOT NULL,PRIMARY KEY(issuer,jti))",
+        "CREATE TABLE tokens_by_expiry (place INTEGER PRIMARY KEY,issuer TEXT NOT NULL,jti TEXT NOT NULL)",
         "INSERT INTO tokens VALUES('fixture','same',100)",
       ];
 

@@ -1,4 +1,7 @@
-export const loginTables: readonly [string, ...string[]] = ["tokens"];
+export const loginTables: readonly [string, ...string[]] = [
+  "tokens",
+  "tokens_by_expiry",
+];
 
 export const issuerMigration = { new_sqlite_classes: ["Issuer"], tag: "v2" };
 

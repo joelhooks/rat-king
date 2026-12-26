@@ -64,7 +64,17 @@ const probeCuts = (nonce: string, sampled: number) =>
             rows: [[step, "fixture", String(step), 100]],
           };
 
-    const body = JSON.stringify({ ...cut, data: { tokens } });
+    const body = JSON.stringify({
+      ...cut,
+      data: {
+        tokens,
+        tokens_by_expiry: {
+          columns: ["rowid", "place", "issuer", "jti"],
+          removed: [],
+          rows: [],
+        },
+      },
+    });
 
     return {
       key: pendingKey(cut),

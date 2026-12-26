@@ -18,7 +18,7 @@ export const tables = {
     "document_revisions",
     "durable_schema",
   ],
-  AUTH_TOKENS: ["tokens"],
+  AUTH_TOKENS: ["tokens", "tokens_by_expiry"],
   DESK: ["desk_items", "desk_delivered", "desk_metadata", "desk_replies"],
   ISSUER: [
     "hosts",
@@ -200,5 +200,18 @@ export const maxBytes = 4_000_000;
 export const fauxDid = (did: string) =>
   /^did:web:cfpreview-[a-z0-9-]+\.test\.invalid$/u.test(did);
 
-export const fauxCell = (cell: typeof Cell.Type) =>
-  cell.binding === "ISSUER" ? cell.name === "issuer" : fauxDid(cell.name);
+export const byExpiryName = (service: string) => `${service}#by-expiry`;
+
+export const fauxCell = ({ binding, name }: typeof Cell.Type) => {
+  if (binding === "ISSUER") {
+    return name === "issuer";
+  }
+
+  const service = name.replace(/#by-expiry$/u, "");
+
+  return (
+    fauxDid(service) &&
+    (service === name ||
+      (binding === "AUTH_TOKENS" && name === byExpiryName(service)))
+  );
+};

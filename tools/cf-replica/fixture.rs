@@ -9,7 +9,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fs::copy(path, &file)?;
     } else {
         let db = rusqlite::Connection::open(&file)?;
-        db.execute_batch("PRAGMA page_size=4096; CREATE TABLE tokens (issuer TEXT NOT NULL,jti TEXT NOT NULL,exp INTEGER NOT NULL,PRIMARY KEY(issuer,jti)); INSERT INTO tokens VALUES('fixture','original',100);")?;
+        db.execute_batch("PRAGMA page_size=4096; CREATE TABLE tokens (issuer TEXT NOT NULL,jti TEXT NOT NULL,exp INTEGER NOT NULL,PRIMARY KEY(issuer,jti)); CREATE TABLE tokens_by_expiry (place INTEGER PRIMARY KEY,issuer TEXT NOT NULL,jti TEXT NOT NULL); INSERT INTO tokens VALUES('fixture','original',4000000000);")?;
         drop(db);
     }
     let bytes = fs::read(&file)?;
@@ -45,7 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let db = rusqlite::Connection::open(&file)?;
-    db.execute_batch("DELETE FROM tokens; INSERT INTO tokens VALUES('fixture','after',100)")?;
+    db.execute_batch("DELETE FROM tokens; INSERT INTO tokens VALUES('fixture','after',4000000000)")?;
     drop(db);
     let updated = fs::read(file)?;
     let changes: Vec<_> = updated

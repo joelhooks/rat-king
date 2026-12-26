@@ -6,7 +6,7 @@ Local proof only. No deployment authority, Cloudflare deployment or real recipie
 
 The mailbox runs its write transactions one at a time. celld resets a mailbox when a transaction runs past 30 seconds. Everyone waiting on that transaction gets a `503`, and so does any older request that reaches the abandoned object while the transaction still runs. Sending the same message again is safe: it ends as one message. A read that starts while another request's transaction is open also gets a `503` at once, because celld refuses a transaction inside a transaction.
 
-One Mailbox DO is named by recipient DID. A separate AuthTokens DO owns service-wide JWT replay rejection across all mailboxes and methods. DID documents in Worker configuration contain only public P-256 JWKs and explicit authentication/keyAgreement membership. The pilot admits configured or operator-registered did:web accounts. Static documents win over registration. Unknown-DID lookups touch the Mailbox DO for that name; that is acceptable for the pilot. Network resolution and key-history verification remain later adapters.
+One Mailbox DO is named by recipient DID. Two AuthTokens DOs own service-wide JWT replay rejection across all mailboxes and methods. See [One-time tokens](#one-time-tokens). DID documents in Worker configuration contain only public P-256 JWKs and explicit authentication/keyAgreement membership. The pilot admits configured or operator-registered did:web accounts. Static documents win over registration. Unknown-DID lookups touch the Mailbox DO for that name; that is acceptable for the pilot. Network resolution and key-history verification remain later adapters.
 
 Bindings and build metadata live in `src/bindings.ts`. Bundles require build-supplied version and commit; `/.well-known/rat-king/version` reports those literals and `loginTables`, the tables this build records used logins in (`src/mailbox-declaration.ts`). Change `loginTables` together with the tables; deploys read it to refuse an unsafe order (see `stacks/nest/FLEET-OPS.md`). No runtime Git access. No tracked Wrangler configuration.
 
@@ -17,6 +17,25 @@ For a new admission, a sender with a live lease must supply its exact `leaseId` 
 An authenticated sender retrying the exact same envelope at the same mailbox gets the original admission receipt, even after lease turnover or a key change. The mailbox checks for that receipt before checking the current lease and keys. Different envelope bytes for the same sender and TID return `Conflict`.
 
 Canonical envelope bytes identify a sender-DID/TID admission forever in this proof: records and terminal receipts are not pruned. There are therefore no retention gaps or CursorExpired cases yet. SenderReservation is a typed seam only. A recipient DO cannot reserve the same sender/TID across different recipients; the sender outbox/handoff belongs to later work.
+
+## One-time tokens
+
+Every service-auth token works once. An AuthTokens DO records each accepted token until the token expires.
+
+The old DO, named by the service DID, keeps them in `tokens`. The new DO, `<service DID>#by-expiry`, keeps them in `tokens_by_expiry`, ordered by expiry second. The new table writes less than half as much per check. **This release records every token in both and accepts it only if both do.** If one accepts a token and the other doesn't answer, the token is spent and the caller gets a `503`; it must sign a new one. Two simultaneous uses of one token can both be refused.
+
+The change takes two releases:
+
+1. This one asks both. The previous release asks only the old DO, so going from one to the other is safe in either direction.
+2. A later one asks only the new DO. It may ship 2 minutes after the last copy of the release before this one has stopped, including mailbox objects still running. By then every token that is still valid is in both.
+
+Going back from the second release must go through this one, and wait 2 minutes here before going further back. Going straight back would let a token be used twice for up to 65 seconds.
+
+Each build states the tables it writes in `loginTables`. `rat-king ship` reads them and refuses or delays a release that could let a token through twice.
+
+A token is refused if its expiry isn't after the caller's time and the DO's own clock. If only the DO's clock says so, the answer is `Service token expired by the token store's clock`, not `Reused service token`. The two clocks may differ, or the token expired on the way. Records are deleted by the DO's own clock only, so a caller whose clock runs fast can't clear a record that others still need. If the DO's own clock steps backwards, a token whose record is already gone could be accepted again until it expires by that clock.
+
+The release before this one deletes by the caller's clock. Until its last copy has stopped, a caller whose clock runs fast can still clear a record there, as before.
 
 ## Read one admission
 

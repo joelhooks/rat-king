@@ -228,7 +228,7 @@ export default {
                   env.AUTH_TOKENS.getByName(target).consume(
                     "fixture",
                     "original",
-                    100,
+                    4_000_000_000,
                     0
                   )
                 )
@@ -271,7 +271,7 @@ export default {
         const auth = env.AUTH_TOKENS.getByName(name);
 
         const accepted = yield* Effect.promise(
-          constant(auth.consume("fixture", probe, 100, 0))
+          constant(auth.consume("fixture", probe, 4_000_000_000, 0))
         );
 
         return Response.json({ ...synced, accepted, cold });

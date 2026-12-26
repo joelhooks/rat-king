@@ -36,7 +36,7 @@ if(path.basename(process.argv[1])==='rclone'){
  db.exec(table==='traffic'?'CREATE TABLE traffic(seq INTEGER PRIMARY KEY AUTOINCREMENT)':'CREATE TABLE '+table+'(key TEXT PRIMARY KEY,value TEXT)');}
  db.prepare("INSERT INTO metadata VALUES('recipient',?)").run(process.env.MAILBOX);db.close();
  }else{
- db.exec('CREATE TABLE tokens (issuer TEXT NOT NULL,jti TEXT NOT NULL,exp INTEGER NOT NULL,PRIMARY KEY(issuer,jti))');
+ db.exec('CREATE TABLE tokens (issuer TEXT NOT NULL,jti TEXT NOT NULL,exp INTEGER NOT NULL,PRIMARY KEY(issuer,jti)); CREATE TABLE tokens_by_expiry (place INTEGER PRIMARY KEY,issuer TEXT NOT NULL,jti TEXT NOT NULL)');
  db.prepare('INSERT INTO tokens VALUES(?,?,?)').run('sample',state.value||String(n),100);db.close();}
  console.log(String(base?opened:state.epoch||1).padStart(16,'0')+':'+String(n).padStart(16,'0'));
 }`;

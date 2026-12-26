@@ -243,7 +243,7 @@ it.effect.prop(
         args: readonly string[],
         secretSource = "systemd",
         guest = "34359738368",
-        tables: readonly [string] = ["tokens"]
+        tables: readonly [string, ...string[]] = mailboxManifest.loginTables
       ) =>
         preparedApply(args, {
           beforeDeploy: () => Effect.void,
@@ -339,7 +339,9 @@ it.effect.prop(
         Result.isFailure(outOfOrder) &&
           Schema.is(FleetError)(outOfOrder.failure) &&
           outOfOrder.failure.reason
-      ).toContain("Login order: 222222222222 (tokens) refused");
+      ).toContain(
+        `Login order: 222222222222 (${mailboxManifest.loginTables.join(" and ")}) refused`
+      );
       expect(applied).toHaveLength(0);
       yield* fs.remove(`${root}/login-order.json`);
       yield* run([bundleFile, sha, digest(bytes)]);
@@ -352,17 +354,23 @@ it.effect.prop(
               Schema.Struct({
                 commit: Schema.String,
                 confirmedAt: Schema.Finite,
-                tables: Schema.Tuple([Schema.Literal("tokens")]),
+                tables: Schema.Array(Schema.String),
               })
             ),
           })
         )
       )(yield* fs.readFileString(`${root}/login-order.json`));
 
-      expect(recorded.builds.map(({ commit }) => commit)).toEqual([
-        "4".repeat(40),
-        sha,
-      ]);
+      expect(
+        recorded.builds
+          .slice(-2)
+          .map(({ commit, tables }) => ({ commit, tables }))
+      ).toEqual(
+        ["4".repeat(40), sha].map((commit) => ({
+          commit,
+          tables: mailboxManifest.loginTables,
+        }))
+      );
       expect(applied[0]?.config).toContain(`"compatibility_date":"${date}"`);
       expect(applied[0]?.config).toContain('"NAME_STATE_VIEWS":"projected"');
       expect(applied[0]?.projection).toBe("systemd:fixture-credential");

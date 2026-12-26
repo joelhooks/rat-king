@@ -40,6 +40,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             &file,
             "PRAGMA page_size=4096;
              CREATE TABLE tokens (issuer TEXT NOT NULL,jti TEXT NOT NULL,exp INTEGER NOT NULL,PRIMARY KEY(issuer,jti));
+             CREATE TABLE tokens_by_expiry (place INTEGER PRIMARY KEY,issuer TEXT NOT NULL,jti TEXT NOT NULL);
              INSERT INTO tokens VALUES('fixture','original',100);",
         )?;
     }
