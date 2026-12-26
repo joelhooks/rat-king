@@ -29,6 +29,7 @@ import type { MailboxPolicy } from "../src/lease.ts";
 import { Caller, mailboxHandlers } from "../src/mailbox.ts";
 import { sqliteStore } from "../src/sqlite.ts";
 import { MailboxStore } from "../src/store.ts";
+import { waitingState } from "../src/waiting.ts";
 import {
   documents,
   testStore,
@@ -313,6 +314,25 @@ it.effect.prop(
           Schema.toType(Defs.MessageEvent)
         )(copy);
 
+        const stateOf = (
+          messageId: typeof copyEvent.receipt.message.messageId
+        ) =>
+          waitingState(
+            {
+              ...copyEvent.receipt.message,
+              messageId,
+              recipientDid: copyEvent.receipt.recipientDid,
+            },
+            senderDid,
+            [senderDid]
+          ).pipe(Effect.provide(delegateStorage.layer));
+
+        expect(yield* stateOf(copyEvent.receipt.message.messageId)).toEqual({
+          state: "waiting",
+        });
+        expect(yield* stateOf(envelope.aad.messageId)).toEqual({
+          state: "notHere",
+        });
         expect(attempts).toBe(2);
         expect(wakeReceipts).toEqual([copyEvent.receipt]);
 

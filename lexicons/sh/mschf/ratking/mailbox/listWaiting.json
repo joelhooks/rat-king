@@ -1,0 +1,101 @@
+{
+  "lexicon": 1,
+  "id": "sh.mschf.ratking.mailbox.listWaiting",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "Recipient only. Scan unsettled admissions newest first. Supply both lease fields for a fenced read. Keep throughSeq fixed across pages and follow nextBeforeSeq even on an empty page. Listed positions are informational, not acknowledgements.",
+      "parameters": {
+        "type": "params",
+        "required": [
+          "recipientDid"
+        ],
+        "properties": {
+          "recipientDid": {
+            "type": "string",
+            "format": "did"
+          },
+          "leaseId": {
+            "type": "string",
+            "format": "tid"
+          },
+          "generation": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "throughSeq": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "beforeSeq": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 100
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "throughSeq",
+            "messages",
+            "listed"
+          ],
+          "properties": {
+            "throughSeq": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "messages": {
+              "type": "array",
+              "maxLength": 100,
+              "items": {
+                "type": "ref",
+                "ref": "sh.mschf.ratking.mailbox.listPage#message"
+              }
+            },
+            "listed": {
+              "type": "array",
+              "maxLength": 100,
+              "items": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "nextBeforeSeq": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "InvalidRequest"
+        },
+        {
+          "name": "AuthRequired"
+        },
+        {
+          "name": "Forbidden"
+        },
+        {
+          "name": "MailboxUnavailable"
+        },
+        {
+          "name": "InvalidCursor"
+        },
+        {
+          "name": "LeaseMismatch"
+        }
+      ]
+    }
+  }
+}

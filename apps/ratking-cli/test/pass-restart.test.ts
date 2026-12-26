@@ -35,6 +35,7 @@ import { listPage } from "../../mailbox/src/inbox-page.ts";
 import { LeaseAuthority, leaseLayer } from "../../mailbox/src/lease.ts";
 import { deliverMessage } from "../../mailbox/src/mailbox.ts";
 import { MailboxStore } from "../../mailbox/src/store.ts";
+import { listWaiting } from "../../mailbox/src/waiting.ts";
 import { testStoreFor } from "../../mailbox/test/helpers.ts";
 
 const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
@@ -280,9 +281,14 @@ it.effect.prop(
         recipient.did
       ).pipe(Effect.provide(storage.layer));
 
-      const rows = [replay, ...(byId.messages ?? [])];
+      const waiting = yield* listWaiting(
+        { recipientDid: query.recipientDid },
+        recipient.did
+      ).pipe(Effect.provide(storage.layer));
 
-      expect(rows).toHaveLength(2);
+      const rows = [replay, ...(byId.messages ?? []), ...waiting.messages];
+
+      expect(rows).toHaveLength(3);
       expect(latest.events[0]).toMatchObject({
         admittedAt: admission.recordedAt,
         receipt: delivered,

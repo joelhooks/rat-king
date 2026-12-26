@@ -1,0 +1,66 @@
+{
+  "lexicon": 1,
+  "id": "sh.mschf.ratking.mailbox.waitingState",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "Operator only. Check one stored letter, using the copy ID for a delegation. A listed letter is still waiting for delivery. Settled means delivered, closed or expired, not necessarily acknowledged. No message content is returned.",
+      "parameters": {
+        "type": "params",
+        "required": [
+          "recipientDid",
+          "senderDid",
+          "messageId"
+        ],
+        "properties": {
+          "recipientDid": {
+            "type": "string",
+            "format": "did"
+          },
+          "senderDid": {
+            "type": "string",
+            "format": "did"
+          },
+          "messageId": {
+            "type": "string",
+            "format": "tid"
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "state"
+          ],
+          "properties": {
+            "state": {
+              "type": "string",
+              "enum": [
+                "waiting",
+                "listed",
+                "settled",
+                "notHere"
+              ]
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "InvalidRequest"
+        },
+        {
+          "name": "AuthRequired"
+        },
+        {
+          "name": "Forbidden"
+        },
+        {
+          "name": "MailboxUnavailable"
+        }
+      ]
+    }
+  }
+}

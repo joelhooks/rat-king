@@ -1,6 +1,9 @@
+import * as Confirm from "@rat-king/lexicon/mailbox.confirmListing";
 import * as Admission from "@rat-king/lexicon/mailbox.getAdmission";
 import * as Page from "@rat-king/lexicon/mailbox.listPage";
+import * as Waiting from "@rat-king/lexicon/mailbox.listWaiting";
 import * as Mark from "@rat-king/lexicon/mailbox.markRead";
+import * as State from "@rat-king/lexicon/mailbox.waitingState";
 import { Effect, Schema } from "effect";
 
 import { getAdmission, mayReadAdmission } from "./admission-read.ts";
@@ -10,13 +13,21 @@ import { failure } from "./failure.ts";
 import { listPage, markRead } from "./inbox-page.ts";
 import type { MailboxStore } from "./store.ts";
 import { trafficDid } from "./traffic-store.ts";
+import { confirmListing, listWaiting, waitingState } from "./waiting.ts";
 
 interface InboxReply {
   readonly body: string;
   readonly status: number;
 }
 
-export const inboxMethods = [Admission.Method, Page.Method, Mark.Method];
+export const inboxMethods = [
+  Admission.Method,
+  Page.Method,
+  Mark.Method,
+  Confirm.Method,
+  Waiting.Method,
+  State.Method,
+];
 
 const relayInbox = Effect.fn("Mailbox.relayInbox")(function* relayInbox(
   env: Bindings,
@@ -67,9 +78,9 @@ const admissionRequest = Effect.fn("Mailbox.admissionRequest")(
   }
 );
 
-const parseMark = Effect.fn("Mailbox.parseMarkRead")(function* parseMark(
-  request: Request
-) {
+const parseInput = Effect.fn("Mailbox.parseInboxInput")(function* parseInput<
+  S extends Schema.Top,
+>(request: Request, schema: S) {
   if (
     request.headers.get("content-type")?.split(";")[0] !== "application/json"
   ) {
@@ -80,7 +91,7 @@ const parseMark = Effect.fn("Mailbox.parseMarkRead")(function* parseMark(
     catch: () => failure("InvalidRequest"),
     try: request.text.bind(request),
   }).pipe(
-    Effect.flatMap(Schema.decodeEffect(Schema.fromJsonString(Mark.Input))),
+    Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(schema))),
     Effect.mapError(() => failure("InvalidRequest"))
   );
 });
@@ -102,6 +113,39 @@ export const inboxRequest = Effect.fn("Mailbox.inboxRequest")(
       return yield* admissionRequest(new URL(request.url), env, issuer);
     }
 
+    if (method.nsid === State.Method.nsid) {
+      if (!didAllowlist(env.OPERATOR_DIDS).includes(issuer)) {
+        return yield* failure("Forbidden", 403);
+      }
+
+      const ref = yield* State.decodeParams([
+        ...new URL(request.url).searchParams.entries(),
+      ]).pipe(Effect.mapError(() => failure("InvalidRequest")));
+
+      if (ref.recipientDid === trafficDid) {
+        return yield* failure("Forbidden", 403);
+      }
+
+      return yield* relayInbox(env, nsid, ref, issuer);
+    }
+
+    if (
+      method.nsid === Waiting.Method.nsid ||
+      method.nsid === Confirm.Method.nsid
+    ) {
+      const query = yield* method.nsid === Waiting.Method.nsid
+        ? Waiting.decodeParams([
+            ...new URL(request.url).searchParams.entries(),
+          ]).pipe(Effect.mapError(() => failure("InvalidRequest")))
+        : parseInput(request, Confirm.Input);
+
+      if (query.recipientDid !== issuer || issuer === trafficDid) {
+        return yield* failure("Forbidden", 403);
+      }
+
+      return yield* relayInbox(env, nsid, query, issuer);
+    }
+
     const authorized =
       method.nsid === Mark.Method.nsid
         ? didAllowlist(env.OPERATOR_DIDS).includes(issuer)
@@ -112,7 +156,7 @@ export const inboxRequest = Effect.fn("Mailbox.inboxRequest")(
     }
 
     const input = yield* method.nsid === Mark.Method.nsid
-      ? parseMark(request)
+      ? parseInput(request, Mark.Input)
       : Page.decodeParams([
           ...new URL(request.url).searchParams.entries(),
         ]).pipe(Effect.mapError(() => failure("InvalidRequest")));
@@ -137,6 +181,40 @@ export const runInbox = Effect.fn("Mailbox.runInbox")(
     issuer: string,
     operators: readonly string[]
   ) {
+    if (nsid === State.Method.nsid) {
+      const params = yield* Schema.decodeEffect(
+        Schema.fromJsonString(State.Params)
+      )(input).pipe(Effect.mapError(() => failure("InvalidRequest")));
+
+      return yield* waitingState(params, issuer, operators).pipe(
+        Effect.flatMap(Schema.encodeEffect(Schema.fromJsonString(State.Output)))
+      );
+    }
+
+    if (nsid === Waiting.Method.nsid) {
+      const params = yield* Schema.decodeEffect(
+        Schema.fromJsonString(Waiting.Params)
+      )(input).pipe(Effect.mapError(() => failure("InvalidRequest")));
+
+      return yield* listWaiting(params, issuer).pipe(
+        Effect.flatMap(
+          Schema.encodeEffect(Schema.fromJsonString(Waiting.Output))
+        )
+      );
+    }
+
+    if (nsid === Confirm.Method.nsid) {
+      const params = yield* Schema.decodeEffect(
+        Schema.fromJsonString(Confirm.Input)
+      )(input).pipe(Effect.mapError(() => failure("InvalidRequest")));
+
+      return yield* confirmListing(params, issuer).pipe(
+        Effect.flatMap(
+          Schema.encodeEffect(Schema.fromJsonString(Confirm.Output))
+        )
+      );
+    }
+
     if (nsid === Mark.Method.nsid) {
       const params = yield* Schema.decodeEffect(
         Schema.fromJsonString(Mark.Input)

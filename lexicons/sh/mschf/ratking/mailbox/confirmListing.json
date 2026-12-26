@@ -1,0 +1,84 @@
+{
+  "lexicon": 1,
+  "id": "sh.mschf.ratking.mailbox.confirmListing",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Current recipient lease only. Confirm the host accepted the waiting list through the returned position. Exclude the admission positions of letters the reader could not open or classify. Does not deliver or acknowledge mail.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "recipientDid",
+            "leaseId",
+            "generation",
+            "throughSeq",
+            "exceptions"
+          ],
+          "properties": {
+            "recipientDid": {
+              "type": "string",
+              "format": "did"
+            },
+            "leaseId": {
+              "type": "string",
+              "format": "tid"
+            },
+            "generation": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "throughSeq": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "exceptions": {
+              "type": "array",
+              "maxLength": 10000,
+              "items": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "throughSeq"
+          ],
+          "properties": {
+            "throughSeq": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "InvalidRequest"
+        },
+        {
+          "name": "AuthRequired"
+        },
+        {
+          "name": "Forbidden"
+        },
+        {
+          "name": "MailboxUnavailable"
+        },
+        {
+          "name": "InvalidCursor"
+        },
+        {
+          "name": "LeaseMismatch"
+        }
+      ]
+    }
+  }
+}

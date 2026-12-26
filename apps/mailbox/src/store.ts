@@ -64,7 +64,18 @@ export interface QuietBacklog {
   readonly oldestAt: string;
 }
 
+export const Listing = Schema.Struct({
+  exceptions: Schema.Array(Schema.Int),
+  listedAt: Schema.Int,
+  throughSeq: Schema.Int,
+});
+
 export interface ReadTransaction {
+  readonly listing: () => typeof Listing.Type | undefined;
+  readonly waitingThrough: (
+    through: number,
+    limit: number
+  ) => readonly Message[];
   readonly admissionsThrough: (
     through: number,
     limit: number
@@ -97,6 +108,7 @@ export interface ReadTransaction {
 }
 
 export interface Transaction extends ReadTransaction {
+  readonly setListing: (listing: typeof Listing.Type) => void;
   readonly nextPosition: (now: number) => { previousSeq: number; seq: number };
   readonly setAttentionPreferences: (prefs: Prefs.MainValue) => void;
   readonly setAttentionStatus: (status: Status.MainValue) => void;

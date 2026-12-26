@@ -4,9 +4,12 @@ import * as GetStatus from "@rat-king/lexicon/attention.getStatus";
 import * as PutStatus from "@rat-king/lexicon/attention.putStatus";
 import * as Pending from "@rat-king/lexicon/device.pendingPush";
 import * as Register from "@rat-king/lexicon/device.register";
+import * as Confirm from "@rat-king/lexicon/mailbox.confirmListing";
 import * as Admission from "@rat-king/lexicon/mailbox.getAdmission";
 import * as Page from "@rat-king/lexicon/mailbox.listPage";
+import * as Waiting from "@rat-king/lexicon/mailbox.listWaiting";
 import * as Mark from "@rat-king/lexicon/mailbox.markRead";
+import * as State from "@rat-king/lexicon/mailbox.waitingState";
 import { Effect, Schema } from "effect";
 import { expect } from "vitest";
 
@@ -108,6 +111,73 @@ it.effect.prop(
           did(i)
         ).pipe(Effect.flip)
       ).toMatchObject({ error: "InvalidRequest" });
+    })
+);
+
+it.effect.prop(
+  "only operators may check a waiting letter, and a failed check never means absent",
+  [n],
+  ([i]) =>
+    Effect.gen(function* statePolicy() {
+      const recipientDid = did(i);
+      const operator = did(i + 1);
+      const health = did(i + 2);
+      const seen: string[] = [];
+
+      const bindings = {
+        ...env(operator, {
+          ...namespace,
+          getByName: (name) => {
+            seen.push(name);
+
+            return stop();
+          },
+        }),
+        HEALTH_READER_DIDS: JSON.stringify([health]),
+      };
+
+      const check = (issuer: string) =>
+        inboxRequest(
+          get({
+            messageId: "3mxcx45mn7sey",
+            recipientDid,
+            senderDid: did(i + 3),
+          }),
+          bindings,
+          State.Method.nsid,
+          issuer
+        ).pipe(Effect.flip);
+
+      for (const issuer of [operator, health]) {
+        for (const [method, request] of [
+          [Waiting.Method.nsid, get({ recipientDid })],
+          [
+            Confirm.Method.nsid,
+            post(
+              JSON.stringify({
+                exceptions: [],
+                generation: 1,
+                leaseId: "3mxcx45mn7sey",
+                recipientDid,
+                throughSeq: 0,
+              })
+            ),
+          ],
+        ] as const) {
+          expect(
+            yield* Effect.flip(inboxRequest(request, bindings, method, issuer))
+          ).toMatchObject({ error: "Forbidden" });
+        }
+      }
+
+      expect(yield* check(health)).toMatchObject({ error: "Forbidden" });
+      expect(yield* check(recipientDid)).toMatchObject({ error: "Forbidden" });
+      expect(seen).toEqual([]);
+      expect(yield* check(operator)).toMatchObject({
+        error: "MailboxUnavailable",
+        status: 503,
+      });
+      expect(seen).toEqual([recipientDid]);
     })
 );
 

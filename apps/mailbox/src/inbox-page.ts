@@ -7,7 +7,7 @@ import { transitionMessage } from "./mailbox.ts";
 import { MailboxStore } from "./store.ts";
 import type { Message, ReadTransaction } from "./store.ts";
 
-const wireMessage = ({ admission, current, envelope }: Message) => ({
+export const wireMessage = ({ admission, current, envelope }: Message) => ({
   admissionSeq: admission.seq,
   envelope,
   receipt:

@@ -11,7 +11,13 @@ import { cellNameTables, writeNameState } from "./cell-name-state.ts";
 import { eventPositions } from "./event-position.ts";
 import { failure } from "./failure.ts";
 import type { NameStateValue } from "./name-state.ts";
-import { Lease, MailboxStore, Retirement, storageOperation } from "./store.ts";
+import {
+  Lease,
+  Listing,
+  MailboxStore,
+  Retirement,
+  storageOperation,
+} from "./store.ts";
 import type {
   Event,
   LeaseValue,
@@ -268,6 +274,16 @@ export const sqliteStore = (
         ? undefined
         : Schema.decodeUnknownSync(Lease)(JSON.parse(value));
     },
+    listing: () => {
+      const value = firstValue(
+        sql,
+        "SELECT value FROM metadata WHERE key='waitingListing'"
+      );
+
+      return value === undefined
+        ? undefined
+        : Schema.decodeUnknownSync(Schema.fromJsonString(Listing))(value);
+    },
     pendingDelegations: () =>
       Array.from(
         sql.exec(
@@ -315,6 +331,13 @@ export const sqliteStore = (
       readMessages(
         sql,
         "SELECT value FROM messages WHERE json_extract(value,'$.current.state') IN ('accepted','queued','delivered') AND json_extract(value,'$.admission.seq') <= ? ORDER BY json_extract(value,'$.admission.seq') ASC LIMIT ?",
+        through,
+        limit
+      ),
+    waitingThrough: (through, limit) =>
+      readMessages(
+        sql,
+        "SELECT value FROM messages WHERE json_extract(value,'$.current.state') IN ('accepted','queued','delivered') AND json_extract(value,'$.admission.seq') <= ? ORDER BY json_extract(value,'$.admission.seq') DESC LIMIT ?",
         through,
         limit
       ),
@@ -370,6 +393,12 @@ export const sqliteStore = (
       sql.exec(
         "INSERT INTO lease (singleton,value) VALUES (1,?) ON CONFLICT(singleton) DO UPDATE SET value=excluded.value",
         JSON.stringify(lease)
+      );
+    },
+    setListing: (listing) => {
+      sql.exec(
+        "INSERT INTO metadata (key,value) VALUES ('waitingListing',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        Schema.encodeSync(Schema.fromJsonString(Listing))(listing)
       );
     },
     setRetirement: (retirement) => {
