@@ -54,6 +54,7 @@ import {
 } from "effect";
 
 import { clientLayer } from "./session.ts";
+import { reportStandstill } from "./standstill.ts";
 import {
   direct,
   fromPerson,
@@ -2713,6 +2714,8 @@ export const relay = Effect.gen(function* relay() {
     Effect.tapError(({ reason }) => Effect.logWarning(reason)),
     Effect.ignore
   );
+
+  yield* Effect.forkScoped(reportStandstill);
 
   const fibers = yield* FiberMap.make<string>();
 

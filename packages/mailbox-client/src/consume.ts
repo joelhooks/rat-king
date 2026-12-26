@@ -105,6 +105,16 @@ export const intakeRetryDelay = (attempt: number) =>
     )
   ).pipe(Effect.map((delay) => Duration.millis(Math.max(1, delay))));
 
+const RELEASE_FOR_MS = 10_000;
+
+const RELEASE_RETRY = { cap: 4000, first: 1000 } as const;
+
+const releasePause = (retry: number) =>
+  Random.nextBetween(
+    0,
+    Math.min(RELEASE_RETRY.cap, RELEASE_RETRY.first * 2 ** retry)
+  );
+
 const attemptTimedOut = (reason: string) =>
   new MailboxClientError({ error: "MailboxUnavailable", reason });
 
@@ -166,6 +176,7 @@ export interface ConsumeOptions {
   readonly onMissedCheck?: (error: MailboxClientError) => Effect.Effect<void>;
   readonly leaseName?: string;
   readonly failOnHeld?: boolean;
+  readonly retryRelease?: boolean;
   readonly unopenable?: (
     event: Defs.MessageEventValue,
     error: MailboxClientError,
@@ -322,6 +333,44 @@ export const consume = <E, R>(
           `lease ${event} name=${options.leaseName ?? did} generation=${lease.generation} expiresAt=${lease.expiresAt} reason=${JSON.stringify(reason)}`
         );
 
+      const giveBack = (
+        lease: Lease.MainValue,
+        retry = 0
+      ): Effect.Effect<void, MailboxClientError> =>
+        mailbox.lease
+          .release({
+            did,
+            generation: lease.generation,
+            leaseId: lease.leaseId,
+          })
+          .pipe(
+            Deadline.timeoutOrElse({
+              duration: ATTEMPT_MS,
+              orElse: () =>
+                Effect.fail(attemptTimedOut("Release attempt timed out")),
+            }),
+            Effect.catchIf(
+              (error) => options.retryRelease === true && unavailable(error),
+              (error) =>
+                Effect.gen(function* again() {
+                  const pause = yield* releasePause(retry);
+
+                  if (!(yield* Deadline.canAttempt(ATTEMPT_MS, pause))) {
+                    return yield* Effect.fail(error);
+                  }
+
+                  yield* logLease(
+                    "release-refused",
+                    lease,
+                    error.error ?? error.reason
+                  );
+                  yield* Effect.sleep(pause);
+
+                  return yield* giveBack(lease, retry + 1);
+                })
+            )
+          );
+
       let current: Lease.MainValue = yield* Effect.acquireRelease(
         acquire.pipe(
           Effect.tap((lease) => logLease("acquire", lease, "acquired"))
@@ -329,34 +378,31 @@ export const consume = <E, R>(
         () =>
           Effect.gen(function* release() {
             yield* step("STOP");
-            yield* mailbox.lease
-              .release({
-                did,
-                generation: current.generation,
-                leaseId: current.leaseId,
-              })
-              .pipe(
-                Deadline.timeoutOrElse({
-                  duration: ATTEMPT_MS,
-                  orElse: () =>
-                    Effect.fail(attemptTimedOut("Release attempt timed out")),
-                }),
-                Effect.tap(() => logLease("release", current, "scope closed")),
-                Effect.catchIf(releasedRefusal, () =>
-                  logLease("loss", current, "release fence mismatch")
-                ),
-                Effect.tapError((error) =>
-                  logLease("release-failed", current, error.reason).pipe(
-                    Effect.andThen(
-                      Effect.logWarning(
-                        "Mailbox lease release not confirmed",
-                        error
-                      )
+            yield* giveBack(current).pipe(
+              Deadline.timeoutOrElse({
+                duration: RELEASE_FOR_MS,
+                orElse: () => Effect.fail(attemptTimedOut("Release timed out")),
+              }),
+              Effect.tap(() => logLease("release", current, "scope closed")),
+              Effect.catchIf(releasedRefusal, () =>
+                logLease("loss", current, "release fence mismatch")
+              ),
+              Effect.tapError((error) =>
+                logLease(
+                  "release-failed",
+                  current,
+                  error.error ?? error.reason
+                ).pipe(
+                  Effect.andThen(
+                    Effect.logWarning(
+                      "Mailbox lease release not confirmed",
+                      error
                     )
                   )
-                ),
-                Effect.ignore
-              );
+                )
+              ),
+              Effect.ignore
+            );
             yield* step("RELEASED");
           })
       );
@@ -808,6 +854,10 @@ export const consume = <E, R>(
                       ? Effect.void
                       : Effect.fail(error);
                   }),
+                silent: (connectedMs) =>
+                  Effect.logWarning(
+                    `mailbox line silent name=${options.leaseName ?? did} connectedMs=${connectedMs}`
+                  ),
                 unannounced: ({ asked, connectedMs, waitedMs }) =>
                   Effect.logWarning(
                     `mail without notice name=${options.leaseName ?? did} waitedMs=${waitedMs} connectedMs=${connectedMs} asked=${asked}`

@@ -122,6 +122,21 @@ The hourly cap defaults to six attempts for ordinary mail. `wakesPerHour` sets i
 
 A missing or unreadable projection is a failed pass, not proof of retirement. The relay retires a seat only after three consecutive passes with an archived or deleted row and a successful desk alarm. A later send from that exact thread can restore the same seat and key when its local T3 projection shows it live again. Older retirement records and explicit operator retirements are not automatically restored.
 
+### When a line goes quiet
+
+The mailbox tells each seat's reader about new mail over a line that stays open. A line can die, or the mailbox can lose track of it, without the reader noticing. So a reader that has heard nothing for 30 seconds pings the mailbox, and the answer holds the number of the newest event. If that is higher than what the reader has seen, it fetches the mail at once. Two pings without an answer make it reconnect, about 90 seconds after the line went quiet.
+
+A ping is much cheaper than fetching mail, because it isn't signed and stores nothing. The reader only pings if the mailbox offers it when the line opens. Otherwise it asks for new mail every 30 seconds. Either way it also asks once after five to six quiet minutes.
+
+Two log lines show that this was needed:
+
+- `mail without notice name=<seat> waitedMs=<ms> connectedMs=<ms> asked=ping`: a ping found mail the line never announced. `asked` is `quiet` or `renewal` if one of the reader's own checks found it. The reader reconnects.
+- `mailbox line silent name=<seat> connectedMs=<ms>`: two pings went unanswered, and the reader reconnects.
+
+When a reader stops, for example because the relay restarts, it gives its lease back. If the mailbox is too busy to take it, the reader logs `lease release-refused` and tries again for up to ten seconds, at random moments. `lease release-failed` means the reader gave up; the seat may stay locked until the old lease runs out, at most five minutes.
+
+`T3 relay stood still ms=<ms>` means the whole relay process stopped, for example while it waited for a slow disk. Every stop of five seconds or more is logged, and `ms` is at most a second too low. Mail for every seat waits that long, and lines that go quiet at the same moment are a result, not the cause.
+
 ## Turn-free probe
 
 Leave this off unless the host already has an enrolled, archived canary thread with its original signing identity. Set both keys in the relay config and restart **only the relay** to enable it:

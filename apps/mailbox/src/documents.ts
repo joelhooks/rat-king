@@ -6,7 +6,7 @@ import { Clock, Duration, Effect, Option, Schema } from "effect";
 import { base64url, Document, Documents, documentResolver } from "./auth.ts";
 import type { Bindings } from "./bindings.ts";
 import { bundledDocuments } from "./bundled-documents.ts";
-import { failure } from "./failure.ts";
+import { failure, unavailable } from "./failure.ts";
 import { issuerInstance } from "./issuer-policy.ts";
 import { directoryMode } from "./list-names.ts";
 import { observeIssuerRead } from "./peer-lookup-dispatch.ts";
@@ -189,12 +189,12 @@ export const signerMemoEntries = (namespace: IssuerNamespace) => {
 
 const issuerCall = <A>(call: () => Promise<A>) =>
   Effect.tryPromise({
-    catch: () => failure("MailboxUnavailable", 503),
+    catch: (cause) => unavailable(`directory: ${String(cause)}`),
     try: call,
   }).pipe(
     Effect.timeoutOrElse({
       duration: Duration.millis(ISSUER_CALL_TIMEOUT_MILLIS),
-      orElse: () => Effect.fail(failure("MailboxUnavailable", 503)),
+      orElse: () => Effect.fail(unavailable("directory: no answer in time")),
     })
   );
 
@@ -573,7 +573,7 @@ export const documentsLayer = (
       const gate = directoryOnly ? undefined : yield* signerGate(env, did);
 
       const registered = yield* Effect.tryPromise({
-        catch: () => failure("MailboxUnavailable", 503),
+        catch: (cause) => unavailable(`document lookup: ${String(cause)}`),
         try: () =>
           directoryOnly
             ? Promise.resolve(
@@ -588,7 +588,9 @@ export const documentsLayer = (
 
       const document = yield* Schema.decodeEffect(
         Schema.fromJsonString(Document)
-      )(registered).pipe(Effect.mapError(() => failure("AuthRequired", 401)));
+      )(registered).pipe(
+        Effect.mapError(() => unavailable("the stored document is unreadable"))
+      );
 
       if (gate === "backfill") {
         yield* backfillSigner(env, registered, did);

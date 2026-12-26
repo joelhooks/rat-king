@@ -109,7 +109,9 @@ On success it prints `senderDid`, `keyId`, `recipientDid`, `messageId`, `expires
 
 - `send`, `ask` and `reply` sign with the name's key and never take the lease, so a live Pi holding that name is undisturbed.
 - `inbox`, `read`, `thread` and `pending` peek. They list and open, and never deliver, ack or take the lease.
-- `inbox --hold` alone consumes: it acquires the lease, delivers each unsettled message, acks it after it is shown, and releases. If a live holder exists it refuses `LeaseHeld`, names the holder's session, and takes nothing.
+- `inbox` asks what is still waiting, even behind the reader's saved position. `--after` checks the events on that page against what is waiting now. Follow `throughSeq` while `hasMore` is true, even on an empty page. `--all` shows history instead.
+- `inbox --hold` takes the lease and shows up to 20 waiting letters, oldest first. If a live reader holds the lease it refuses `LeaseHeld`, names the session and takes nothing. It waits for each output write before acknowledging that letter. A late letter carries its age. Letters assigned to a delegate or impossible to open do not use up the 20 places. `skipped` counts them by reason. Repeat the command when `remaining` is positive. With `--after`, that count covers only the selected page.
+- With `--hold --json`, read one complete line. `held` lists letters written, `acknowledged` counts confirmed acknowledgements and `ok` comes last. A broken pipe can leave incomplete output. Check the inbox again rather than assuming an interrupted run succeeded.
 
 ## Health
 

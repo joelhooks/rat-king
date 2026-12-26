@@ -5,7 +5,13 @@ import { Clock, Effect, Schema } from "effect";
 import { transition } from "xstate";
 
 import type { ClaimsValue } from "./auth.ts";
-import { failure } from "./failure.ts";
+import { failure, unavailable } from "./failure.ts";
+import {
+  refuseSignIn,
+  signInRefusal,
+  SLOW_CHECK,
+  uncheckedSignIn,
+} from "./sign-in-refusal.ts";
 import { sendIfOpen, socketMachine, socketCodes } from "./socket.ts";
 
 const Attachment = Schema.Struct({
@@ -19,10 +25,11 @@ const Attachment = Schema.Struct({
   ]),
 });
 
+const attachmentOf = (socket: WebSocket) =>
+  Schema.decodeUnknownSync(Attachment)(socket.deserializeAttachment());
+
 const step = (socket: WebSocket, type: "authenticate" | "accept" | "close") => {
-  const attachment = Schema.decodeUnknownSync(Attachment)(
-    socket.deserializeAttachment()
-  );
+  const attachment = attachmentOf(socket);
 
   const [next] = transition(
     socketMachine,
@@ -60,9 +67,7 @@ export const trafficSockets = (
     let deadline = Number.POSITIVE_INFINITY;
 
     for (const socket of ctx.getWebSockets()) {
-      const attachment = Schema.decodeUnknownSync(Attachment)(
-        socket.deserializeAttachment()
-      );
+      const attachment = attachmentOf(socket);
 
       if (attachment.state === "closed") {
         continue;
@@ -74,7 +79,13 @@ export const trafficSockets = (
           : attachment.deadline;
 
       if (now >= until) {
-        close(socket, socketCodes.timeout);
+        close(
+          socket,
+          attachment.state === "authenticating"
+            ? Effect.runSync(uncheckedSignIn(Subscribe.Method.nsid, SLOW_CHECK))
+                .code
+            : socketCodes.timeout
+        );
       } else {
         deadline = Math.min(deadline, until);
       }
@@ -88,9 +99,7 @@ export const trafficSockets = (
     const now = Effect.runSync(Clock.currentTimeMillis);
 
     for (const socket of ctx.getWebSockets()) {
-      const attachment = Schema.decodeUnknownSync(Attachment)(
-        socket.deserializeAttachment()
-      );
+      const attachment = attachmentOf(socket);
 
       if (attachment.state === "authenticated") {
         if (now >= attachment.expiresAt) {
@@ -152,9 +161,7 @@ export const trafficSockets = (
   message: (socket: WebSocket, message: string | ArrayBuffer) =>
     Effect.runPromise(
       Effect.gen(function* authorize() {
-        const attachment = yield* Schema.decodeUnknownEffect(Attachment)(
-          socket.deserializeAttachment()
-        );
+        const attachment = attachmentOf(socket);
 
         if (
           attachment.state !== "awaitingAuth" ||
@@ -174,19 +181,17 @@ export const trafficSockets = (
               token: Subscribe.Auth.schema.fields.token,
             })
           )
-        )(message);
+        )(message).pipe(Effect.mapError(() => failure("AuthRequired", 401)));
 
         const claims = yield* authenticate(auth.token);
+        const now = yield* Clock.currentTimeMillis;
+        const current = attachmentOf(socket);
 
-        const current = yield* Schema.decodeUnknownEffect(Attachment)(
-          socket.deserializeAttachment()
-        );
+        if (now >= current.deadline) {
+          return yield* Effect.fail(unavailable(SLOW_CHECK));
+        }
 
-        if (
-          current.state !== "authenticating" ||
-          (yield* Clock.currentTimeMillis) >=
-            Math.min(current.deadline, claims.exp * 1000)
-        ) {
+        if (current.state !== "authenticating" || now >= claims.exp * 1000) {
           return yield* Effect.fail(failure("AuthRequired", 401));
         }
 
@@ -199,15 +204,14 @@ export const trafficSockets = (
 
         return yield* Effect.void;
       }).pipe(
-        Effect.catchTag("SchemaError", () =>
-          Effect.sync(() => {
-            close(socket, socketCodes.auth);
-          })
-        ),
-        Effect.catchTag("XrpcFailure", () =>
-          Effect.sync(() => {
-            close(socket, socketCodes.auth);
-          })
+        Effect.catchCause((cause) =>
+          refuseSignIn(
+            attachmentOf(socket).state,
+            signInRefusal(Subscribe.Method.nsid, cause),
+            ({ code }) => {
+              close(socket, code);
+            }
+          )
         )
       )
     ),

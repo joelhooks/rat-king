@@ -101,15 +101,45 @@ const lookup = (
   );
 };
 
+const PING = '{"$type":"sh.mschf.ratking.mailbox.subscribe#ping"}';
+
+const say = (
+  target: EventTarget,
+  frame: {
+    readonly $type: string;
+    readonly answersPing?: boolean;
+    readonly seq: number;
+  }
+) => {
+  target.dispatchEvent(
+    new MessageEvent("message", { data: JSON.stringify(frame) })
+  );
+};
+
+const hangUp = (target: EventTarget, code: number) => {
+  target.dispatchEvent(Object.assign(new Event("close"), { code }));
+};
+
 export const successorMailbox = (most = PAGE) => {
   const mailbox = fakeMailbox("accept");
   const sockets: EventTarget[] = [];
+  const dead = new WeakSet<EventTarget>();
+  const late: (() => void)[] = [];
+
+  const line = {
+    answersPing: false,
+    leaseMoved: false,
+    pings: 0,
+    pongsLate: false,
+    refusesPing: false,
+  };
+
   const events: Defs.MessageEventValue[] = [];
   const attempts: Acquire.InputValue[] = [];
   let lease: Acquire.InputValue | undefined;
   let generation = 0;
   let until = 0;
-  let releaseFails = false;
+  let failingReleases = 0;
   let maximum = 0;
   const leases = new Set<string>();
   const log: string[] = [];
@@ -193,7 +223,9 @@ export const successorMailbox = (most = PAGE) => {
       }
 
       if (nsid.endsWith(".releaseLease")) {
-        if (releaseFails) {
+        if (failingReleases > 0) {
+          failingReleases -= 1;
+
           return response({ error: "MailboxUnavailable" }, 503);
         }
 
@@ -255,6 +287,44 @@ export const successorMailbox = (most = PAGE) => {
     })
   );
 
+  const hear = (target: EventTarget, frame: string | Uint8Array) => {
+    if (frame === PING) {
+      line.pings += 1;
+
+      if (dead.has(target)) {
+        return;
+      }
+
+      if (!line.answersPing || line.refusesPing || line.leaseMoved) {
+        sockets.splice(sockets.indexOf(target), 1);
+        hangUp(target, line.leaseMoved ? 4409 : 4401);
+
+        return;
+      }
+
+      const answer = () => {
+        say(target, {
+          $type: "sh.mschf.ratking.mailbox.subscribe#pong",
+          seq: events.length,
+        });
+      };
+
+      if (line.pongsLate) {
+        late.push(answer);
+      } else {
+        answer();
+      }
+    } else if (line.answersPing) {
+      say(target, {
+        $type: "sh.mschf.ratking.mailbox.subscribe#notice",
+        answersPing: true,
+        seq: events.length,
+      });
+    } else {
+      notify();
+    }
+  };
+
   const socket = Layer.succeed(WebSocketPort, {
     connect: () => {
       const target = new EventTarget();
@@ -271,7 +341,9 @@ export const successorMailbox = (most = PAGE) => {
         },
         readyState: 1,
         removeEventListener: target.removeEventListener.bind(target),
-        send: notify,
+        send: (frame) => {
+          hear(target, frame);
+        },
       };
     },
   });
@@ -279,18 +351,29 @@ export const successorMailbox = (most = PAGE) => {
   return {
     attempts,
     connected: () => sockets.length,
+    cut: () => {
+      for (const target of sockets.splice(0)) {
+        dead.add(target);
+      }
+    },
     events,
     expire: () => {
       until = 0;
       leases.clear();
     },
-    failRelease: () => {
-      releaseFails = true;
+    failRelease: (times = Number.POSITIVE_INFINITY) => {
+      failingReleases = times;
     },
     forget: () => {
       sockets.length = 0;
     },
     http,
+    latePongs: () => {
+      for (const answer of late.splice(0)) {
+        answer();
+      }
+    },
+    line,
     log,
     maximum: () => maximum,
     notify,

@@ -2,7 +2,7 @@ import { ReplayAuthority } from "@rat-king/mailbox-client";
 import { Effect, Layer } from "effect";
 
 import type { Bindings } from "./bindings.ts";
-import { failure } from "./failure.ts";
+import { failure, unavailable } from "./failure.ts";
 
 export { ReplayAuthority } from "@rat-king/mailbox-client";
 
@@ -14,7 +14,7 @@ export const replayLayer = (env: Bindings) =>
     ReplayAuthority.of({
       consume: Effect.fn("AuthTokens.consume")(function* consume(claims, now) {
         const accepted = yield* Effect.tryPromise({
-          catch: () => failure("MailboxUnavailable", 503),
+          catch: (cause) => unavailable(`login check: ${String(cause)}`),
           // oxlint-disable-next-line typescript/promise-function-async -- Effect adapters require lazy Promise thunks.
           try: () =>
             env.AUTH_TOKENS.getByName(env.SERVICE_DID).consume(

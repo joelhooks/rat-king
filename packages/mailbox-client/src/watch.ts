@@ -58,7 +58,20 @@ const socketRetry =
 
 const NOTICE_GRACE_MS = 5000;
 
-type Asked = "quiet" | "renewal";
+const PINGS_UNANSWERED = 2;
+
+const PING_FRAME = JSON.stringify({
+  $type: "sh.mschf.ratking.mailbox.subscribe#ping",
+});
+
+const Pong = Schema.Struct({
+  $type: Schema.Literal("sh.mschf.ratking.mailbox.subscribe#pong"),
+  seq: Schema.Int,
+});
+
+const Frame = Schema.fromJsonString(Schema.Union([Pong, Subscribe.Notice]));
+
+type Asked = "ping" | "quiet" | "renewal";
 
 export interface Unannounced {
   readonly asked: Asked;
@@ -71,6 +84,7 @@ export interface Recheck {
   readonly missed: (
     error: MailboxClientError
   ) => Effect.Effect<void, MailboxClientError>;
+  readonly silent: (connectedMs: number) => Effect.Effect<void>;
   readonly unannounced: (found: Unannounced) => Effect.Effect<void>;
 }
 
@@ -174,33 +188,95 @@ export const watch = (
           .write(JSON.stringify(auth))
           .pipe(Effect.mapError(socketError));
 
-        const receiveNotice = Effect.gen(function* receiveNotice() {
-          const frames = yield* reader.pull.pipe(Effect.mapError(socketError));
+        let answersPing = false;
+        let pinged = false;
+        let unanswered = 0;
+
+        const lineError = (error: Socket.SocketError) => {
+          const failure = socketError(error);
+
+          return pinged && failure.error === "AuthRequired"
+            ? new MailboxClientError({
+                error: "SocketDisconnected",
+                reason: "Mailbox closed the line after a ping",
+              })
+            : failure;
+        };
+
+        const hear = Effect.gen(function* hear() {
+          const frames = yield* reader.pull.pipe(Effect.mapError(lineError));
+          let noticed = false;
+          let newest = 0;
 
           for (const frame of frames) {
-            yield* Schema.decodeUnknownEffect(
-              Schema.fromJsonString(Subscribe.Notice)
-            )(
+            const heard = yield* Schema.decodeUnknownEffect(Frame)(
               Schema.is(Schema.String)(frame)
                 ? frame
                 : new TextDecoder().decode(frame)
             ).pipe(Effect.mapError(clientError));
+
+            if (Schema.is(Pong)(heard)) {
+              newest = Math.max(newest, heard.seq);
+            } else {
+              noticed = true;
+              answersPing ||= heard.answersPing === true;
+            }
           }
+
+          unanswered = 0;
+
+          return { newest, noticed };
         });
 
-        const waitForNoticeOrReconcile =
-          idlePollInterval === undefined
-            ? receiveNotice
-            : receiveNotice.pipe(
-                Effect.timeoutOption(idlePollInterval),
-                Effect.asVoid
-              );
-
-        yield* waitForNoticeOrReconcile;
-
-        const noticed = waitForNoticeOrReconcile.pipe(
-          Effect.as(Option.none<Asked>())
+        const receiveNotice = hear.pipe(
+          Effect.repeat({ until: ({ noticed }) => noticed }),
+          Effect.asVoid
         );
+
+        const ping = Effect.gen(function* ping() {
+          if (unanswered === PINGS_UNANSWERED) {
+            const givenUpAt = yield* Clock.currentTimeMillis;
+            yield* recheck?.silent(givenUpAt - connectedAt) ?? Effect.void;
+
+            return yield* new MailboxClientError({
+              error: "SocketDisconnected",
+              reason: "Mailbox left the last pings unanswered",
+            });
+          }
+
+          unanswered += 1;
+          pinged = true;
+
+          return yield* writer
+            .write(PING_FRAME)
+            .pipe(Effect.mapError(lineError));
+        });
+
+        const hearOrPing = (interval: Duration.Input) =>
+          Effect.gen(function* listen() {
+            while (true) {
+              const heard = yield* hear.pipe(Effect.timeoutOption(interval));
+
+              if (Option.isNone(heard)) {
+                if (!answersPing || recheck === undefined) {
+                  return Option.none<Asked>();
+                }
+
+                yield* ping;
+              } else if (heard.value.noticed) {
+                return Option.none<Asked>();
+              } else if (heard.value.newest > checkpoint) {
+                return Option.some<Asked>("ping");
+              }
+            }
+          });
+
+        const noticed =
+          idlePollInterval === undefined
+            ? receiveNotice.pipe(Effect.as(Option.none<Asked>()))
+            : hearOrPing(idlePollInterval);
+
+        yield* noticed;
 
         const due =
           recheck === undefined

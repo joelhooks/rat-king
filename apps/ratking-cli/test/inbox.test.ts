@@ -1,9 +1,16 @@
+import { createConnection, createServer } from "node:net";
+
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import * as List from "@rat-king/lexicon/mailbox.list";
 import * as Page from "@rat-king/lexicon/mailbox.listPage";
 import { Directory } from "@rat-king/ratking-client/directory";
-import { AskFailed, Inbox, RatKing } from "@rat-king/ratking-client/ratking";
+import {
+  AskFailed,
+  Inbox,
+  NotDelivered,
+  RatKing,
+} from "@rat-king/ratking-client/ratking";
 import type { Peeked } from "@rat-king/ratking-client/ratking";
 import {
   Clock,
@@ -28,11 +35,13 @@ import { runAction } from "../../../packages/pi-ratking/src/tool.ts";
 import { harness } from "../../../packages/pi-ratking/test/harness.ts";
 import { attentionMessage } from "../src/attention.ts";
 import { faulted } from "../src/faults.ts";
+import { HoldWriter, writeHeld } from "../src/held-output.ts";
 import { locateRead, locateReply } from "../src/inbox.ts";
 import { runRatking } from "../src/main.ts";
 import { Wiring } from "../src/session.ts";
 import {
   captured,
+  captureHeld,
   fakeMailbox,
   LEASE_ID,
   mail,
@@ -329,9 +338,358 @@ const exitCode = Effect.sync(() => {
   return code;
 });
 
-const mailboxSize = 40_000;
-
 const fillerId = (seq: number) => tid(1_600_000_000_000 + seq, 0);
+
+it.effect(
+  "a stalled first hold write releases the lease at the caller deadline",
+  () =>
+    Effect.gen(function* stalledHold() {
+      yield* TestClock.setTime(Date.UTC(2026, 11, 24));
+      const fs = yield* FileSystem.FileSystem;
+      const state = yield* fs.makeTempDirectoryScoped();
+      const who = yield* people;
+      const letter = yield* mail(who, 1, "accepted", { body: "still waiting" });
+      const fake = fakeMailbox([letter]);
+
+      const wiring = harness(state, fake.http, [], {
+        secrets: seeded(who),
+      }).pipe(Layer.provideMerge(socketLayer));
+
+      yield* Directory.use((directory) =>
+        directory.record("peer", who.peerDocument)
+      ).pipe(Effect.provide(wiring));
+      const stalled = yield* Deferred.make<null>();
+      const out = captured();
+      let output = "";
+
+      const run = yield* runRatking([
+        "inbox",
+        "--as",
+        "tester",
+        "--hold",
+        "--json",
+      ]).pipe(
+        Effect.provideService(HoldWriter, (text) =>
+          Effect.suspend(() => {
+            const first = output === "";
+            output += text;
+
+            return first
+              ? Deferred.succeed(stalled, null).pipe(
+                  Effect.andThen(Effect.never)
+                )
+              : Effect.void;
+          })
+        ),
+        Effect.provideService(Console.Console, out.console),
+        Effect.provideService(Wiring, wiring),
+        Effect.forkChild
+      );
+
+      yield* Deferred.await(stalled);
+      expect(fake.lease()).toBeDefined();
+      yield* TestClock.adjust("90 seconds");
+      yield* Fiber.join(run);
+      expect(Number(yield* exitCode)).toBeGreaterThan(0);
+      expect(letter.state).toBe("delivered");
+      expect(fake.lease()).toBeUndefined();
+      expect(
+        yield* Schema.decodeEffect(
+          Schema.fromJsonString(
+            Schema.Struct({ acknowledged: Schema.Number, ok: Schema.Boolean })
+          )
+        )(output)
+      ).toEqual({ acknowledged: 0, ok: false });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  30_000
+);
+
+const closingPipe = (path: string, second: string) =>
+  Effect.gen(function* connectPipe() {
+    let read = "";
+    yield* Effect.acquireRelease(
+      Effect.callback<ReturnType<typeof createServer>>((resume) => {
+        const listener = createServer((peer) => {
+          peer.setEncoding("utf-8");
+          peer.on("data", (chunk: string) => {
+            read += chunk;
+
+            if (read.includes(second)) {
+              peer.end();
+            }
+          });
+        });
+
+        listener.listen(path, () => {
+          resume(Effect.succeed(listener));
+        });
+      }),
+      (listener) =>
+        Effect.sync(() => {
+          listener.close();
+        })
+    );
+
+    const pipe = yield* Effect.acquireRelease(
+      Effect.callback<ReturnType<typeof createConnection>>((resume) => {
+        const socket = createConnection(path);
+        socket.once("connect", () => {
+          resume(Effect.succeed(socket));
+        });
+      }),
+      (socket) =>
+        Effect.sync(() => {
+          socket.destroy();
+        })
+    );
+
+    const closed = Effect.callback<null>((resume) => {
+      if (pipe.closed) {
+        resume(Effect.succeed(null));
+      } else {
+        pipe.once("close", () => {
+          resume(Effect.succeed(null));
+        });
+      }
+    });
+
+    return { closed, pipe, read: () => read };
+  });
+
+it.live.each([
+  "closed pipe",
+  "failed ack",
+  "first write timeout",
+  "overflow",
+] as const)(
+  "a JSON hold writes each late letter before its ack, including on %s",
+  (mode) =>
+    Effect.gen(function* jsonHold() {
+      const fs = yield* FileSystem.FileSystem;
+      const state = yield* fs.makeTempDirectoryScoped();
+      const who = yield* people;
+      const count = mode === "overflow" ? 23 : 4;
+      const ids = Array.from({ length: count }, (_, n) => fillerId(n + 1));
+
+      const letters = yield* Effect.forEach(ids.entries(), ([n, id]) =>
+        mail(who, n + 1, "accepted", { body: `letter ${n}` }, { id })
+      );
+
+      const fake = fakeMailbox(letters);
+      const out = captured();
+
+      const pipe =
+        mode === "closed pipe"
+          ? yield* closingPipe(`${state}/out`, fillerId(2))
+          : undefined;
+
+      let output = "";
+      let attempts = 0;
+
+      const http = HttpClient.make((request) => {
+        if (new URL(request.url).pathname.endsWith(".ack")) {
+          attempts += 1;
+          expect(output).toContain(fillerId(attempts));
+          expect(output).toContain("⏳ Late:");
+          expect(output).not.toContain('"ok":');
+
+          if (attempts === 2) {
+            if (mode === "failed ack") {
+              return Effect.succeed(
+                HttpClientResponse.fromWeb(
+                  request,
+                  Response.json({ error: "LeaseMismatch" }, { status: 409 })
+                )
+              );
+            }
+
+            if (pipe !== undefined) {
+              return pipe.closed.pipe(
+                Effect.andThen(fake.http.execute(request))
+              );
+            }
+          }
+        }
+
+        return fake.http.execute(request);
+      });
+
+      const wiring = harness(state, http, [], { secrets: seeded(who) }).pipe(
+        Layer.provideMerge(socketLayer)
+      );
+
+      yield* Directory.use((directory) =>
+        directory.record("peer", who.peerDocument)
+      ).pipe(Effect.provide(wiring));
+      yield* fs.makeDirectory(`${state}/cursors`, { recursive: true });
+      yield* fs.writeFileString(
+        `${state}/cursors/tester.json`,
+        JSON.stringify({ afterSeq: count })
+      );
+      yield* runRatking(["inbox", "--as", "tester", "--hold", "--json"]).pipe(
+        Effect.provideService(HoldWriter, (text) =>
+          Effect.gen(function* write() {
+            if (pipe !== undefined) {
+              yield* writeHeld(pipe.pipe, text);
+            }
+
+            output += text;
+
+            if (
+              mode === "first write timeout" &&
+              text.startsWith('{"held":[')
+            ) {
+              yield* Effect.sleep("1 second").pipe(
+                Effect.timeout("1 millis"),
+                Effect.mapError(
+                  () =>
+                    new NotDelivered({
+                      code: "Uncertain",
+                      reason: "Caller deadline exceeded",
+                    })
+                )
+              );
+            }
+          })
+        ),
+        Effect.provideService(Console.Console, out.console),
+        Effect.provideService(Wiring, wiring)
+      );
+      const code = yield* exitCode;
+      expect(fake.lease()).toBeUndefined();
+      expect(
+        letters
+          .filter((entry) => entry.state === "acked")
+          .map((entry) => entry.event.receipt.message.messageId)
+      ).toEqual(
+        ids.slice(
+          0,
+          mode === "overflow" ? 20 : attempts - Number(mode === "failed ack")
+        )
+      );
+
+      if (pipe === undefined) {
+        const success = mode === "overflow";
+        expect(output.split("\n")).toHaveLength(2);
+        expect(output.endsWith(`"ok":${success}}\n`)).toBe(true);
+
+        const doc = yield* Schema.decodeUnknownEffect(
+          Schema.fromJsonString(
+            Schema.Struct({
+              acknowledged: Schema.Number,
+              held: Schema.Array(
+                Schema.Struct({ id: Schema.String, late: Schema.String })
+              ),
+              ok: Schema.Boolean,
+              remaining: Schema.optionalKey(Schema.Number),
+            })
+          )
+        )(output);
+
+        const timedOut = mode === "first write timeout";
+        expect(doc.acknowledged).toBe(success ? 20 : Number(!timedOut));
+        expect(doc.held.map((item) => item.id)).toEqual(
+          ids.slice(0, success ? 20 : 2 - Number(timedOut))
+        );
+
+        if (success) {
+          expect(doc.remaining).toBe(3);
+          expect(code ?? 0).toBe(0);
+          expect(letters.slice(20).map((entry) => entry.state)).toEqual([
+            "accepted",
+            "accepted",
+            "accepted",
+          ]);
+        } else {
+          expect(Number(code)).toBeGreaterThan(0);
+        }
+      } else {
+        expect(attempts).toBe(2);
+        expect(pipe.read()).toContain(fillerId(2));
+        expect(pipe.read()).not.toContain('"ok":');
+        expect(Number(code)).toBeGreaterThan(0);
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  60_000
+);
+
+it.live.each(["delegated", "unopenable"] as const)(
+  "twenty %s letters cannot starve the next hold",
+  (reason) =>
+    Effect.gen(function* passOver() {
+      const fs = yield* FileSystem.FileSystem;
+      const state = yield* fs.makeTempDirectoryScoped();
+      const who = yield* people;
+
+      const letters = yield* Effect.forEach(
+        Array.from({ length: 23 }, (_, i) => i + 1),
+        (n) => mail(who, n, "accepted", { body: String(n) })
+      );
+
+      const rows = letters.map(({ event, state: status }, n) => ({
+        event:
+          n >= 20
+            ? event
+            : {
+                ...event,
+                ...(reason === "delegated"
+                  ? { receipt: { ...event.receipt, delegatedTo: who.peer.did } }
+                  : {
+                      envelope: {
+                        ...event.envelope,
+                        ciphertext: Uint8Array.of(1),
+                      },
+                    }),
+              },
+        state: status,
+      }));
+
+      const fake = fakeMailbox(rows);
+
+      const wiring = harness(state, fake.http, [], {
+        secrets: seeded(who),
+      }).pipe(Layer.provideMerge(socketLayer));
+
+      yield* Directory.use((directory) =>
+        directory.record("peer", who.peerDocument)
+      ).pipe(Effect.provide(wiring));
+      const out = captured();
+      yield* runRatking(["inbox", "--as", "tester", "--hold", "--json"]).pipe(
+        Effect.provideService(HoldWriter, captureHeld(out)),
+        Effect.provideService(Console.Console, out.console),
+        Effect.provideService(Wiring, wiring)
+      );
+      expect(fake.lease()).toBeUndefined();
+      expect(rows.map((row) => row.state)).toEqual(
+        letters.map((_, n) => (n < 20 ? "accepted" : "acked"))
+      );
+
+      const doc = yield* Schema.decodeUnknownEffect(
+        Schema.fromJsonString(
+          Schema.Struct({
+            acknowledged: Schema.Number,
+            held: Schema.Array(Schema.Unknown),
+            ok: Schema.Boolean,
+            remaining: Schema.Number,
+            skipped: Schema.Struct({
+              delegated: Schema.Number,
+              unopenable: Schema.Number,
+            }),
+          })
+        )
+      )(out.stdout.join(""));
+
+      expect(doc.ok).toBe(true);
+      expect(doc.skipped[reason]).toBe(20);
+      expect(doc.held).toHaveLength(3);
+      expect(doc.acknowledged).toBe(3);
+      expect(doc.remaining).toBe(0);
+      expect((yield* exitCode) ?? 0).toBe(0);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  60_000
+);
+
+const mailboxSize = 40_000;
 
 it.live.prop(
   "an exact ID finds either end of a 40,000-message mailbox in one read-only request, including IDs out of admission order",
@@ -887,6 +1245,7 @@ it.live(
       ).pipe(Effect.provide(wiring));
 
       yield* runRatking(["inbox", "--as", "tester", "--hold", "--json"]).pipe(
+        Effect.provideService(HoldWriter, captureHeld(out)),
         Effect.provideService(Console.Console, out.console),
         Effect.provideService(Wiring, wiring),
         Effect.timeout("5 seconds")
@@ -938,6 +1297,7 @@ it.live.prop(
         "moving",
         "stuck",
         "interrupt",
+        "incomplete",
         "old",
       ] as const) {
         const state = yield* fs.makeTempDirectoryScoped();
@@ -961,6 +1321,22 @@ it.live.prop(
 
         const http = HttpClient.make((request) => {
           const url = new URL(request.url);
+
+          if (mode === "incomplete" && url.pathname.endsWith(".list")) {
+            return Schema.encodeEffect(List.Output)({
+              cursor: String(Number(url.searchParams.get("cursor") ?? 0) + 1),
+              events: letters.map(({ event }) => ({
+                ...event,
+                $type: "sh.mschf.ratking.defs#messageEvent" as const,
+              })),
+              throughSeq: gap * 3,
+            }).pipe(
+              Effect.map((body) =>
+                HttpClientResponse.fromWeb(request, Response.json(body))
+              ),
+              Effect.orDie
+            );
+          }
 
           if (pauseList && url.pathname.endsWith(".list")) {
             return Deferred.succeed(paused, true).pipe(
@@ -1014,6 +1390,7 @@ it.live.prop(
             badParams: [400, "InvalidRequest"],
             down: [503, "MailboxUnavailable"],
             forbidden: [403, "Forbidden"],
+            incomplete: [404, "InvalidRequest"],
             later: [404, "InvalidRequest"],
             lostLease: [409, "LeaseMismatch"],
             old: [404, "InvalidRequest"],
@@ -1069,28 +1446,37 @@ it.live.prop(
               ).toBe(3);
             } else {
               expect(Result.isFailure(preview)).toBe(true);
+
+              if (mode === "incomplete" && Result.isFailure(preview)) {
+                expect(preview.failure.reason).toContain(
+                  "cannot check later receipts"
+                );
+              }
             }
 
             expect(yield* Effect.isSuccess(hold)).toBe(mode === "old");
           }
 
           if (mode === "down") {
-            expect((yield* inbox.peek({ afterSeq: 0 })).messages).toHaveLength(
-              3
+            expect(yield* Effect.isFailure(inbox.peek({ afterSeq: 0 }))).toBe(
+              true
             );
             yield* fs.makeDirectory(`${state}/cursors`, { recursive: true });
             yield* fs.writeFileString(
               `${state}/cursors/tester.json`,
               JSON.stringify({ afterSeq: 0 })
             );
-            expect((yield* inbox.peek()).messages).toHaveLength(3);
+            expect(yield* Effect.isFailure(inbox.peek())).toBe(true);
+            expect((yield* inbox.peek({ all: true })).messages).toHaveLength(3);
           }
 
           const multi =
             mode === "moving" || mode === "stuck" || mode === "later";
 
-          expect(warnings).toHaveLength(mode === "old" ? 3 : 0);
-          const attempts = mode === "old" ? 3 : 2;
+          expect(warnings).toHaveLength(
+            mode === "old" ? 3 : Number(mode === "incomplete") * 2
+          );
+          const attempts = mode === "old" ? 3 : 2 + Number(mode === "down") * 2;
           expect(pages).toHaveLength(multi ? 4 : attempts);
           expect(shown.length).toBe(mode === "old" ? 3 : 0);
           expect(fake.calls.some(({ nsid }) => nsid === List.Method.nsid)).toBe(
@@ -1106,10 +1492,143 @@ it.live.prop(
               afterSeq: 0,
               session: "explicit",
             });
-            expect(pages).toHaveLength(3);
+            expect(pages).toHaveLength(4);
           }
         }).pipe(Effect.provide(Layer.merge(wiring, capture)));
       }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 3 }, timeout: 60_000 }
+);
+
+it.live.prop(
+  "inbox --after checks current custody when ordered acknowledgements come more than 1000 events later",
+  [Schema.Int.check(Schema.isBetween({ maximum: 5, minimum: 2 }))],
+  ([count]) =>
+    Effect.gen(function* delayedReceipts() {
+      const fs = yield* FileSystem.FileSystem;
+      const state = yield* fs.makeTempDirectoryScoped();
+      const who = yield* people;
+
+      const letters = yield* Effect.forEach(
+        Array.from({ length: count }, (_, n) => n + 1),
+        (seq) => mail(who, seq, "accepted", { body: String(seq) })
+      );
+
+      const first = yield* Effect.fromOption(
+        Option.fromUndefinedOr(letters.at(0))
+      );
+
+      const fake = fakeMailbox(
+        letters.map((entry, index) => ({
+          ...entry,
+          state: index === count - 1 ? "delivered" : "acked",
+        }))
+      );
+
+      const events = [
+        ...letters.map(({ event }) => event),
+        ...Array.from({ length: 1000 }, (_, n) => ({
+          $type: "sh.mschf.ratking.defs#receiptEvent",
+          receipt: {
+            ...first.event.receipt,
+            message: { ...first.event.receipt.message, messageId: fillerId(n) },
+            seq: count + n + 1,
+            state: "acked",
+          },
+          seq: count + n + 1,
+        })),
+        ...letters.slice(0, -1).map(({ event }, index) => ({
+          $type: "sh.mschf.ratking.defs#receiptEvent",
+          receipt: {
+            ...event.receipt,
+            seq: 1001 + count + index,
+            state: "acked",
+          },
+          seq: 1001 + count + index,
+        })),
+      ];
+
+      const http = HttpClient.make((request) => {
+        const url = new URL(request.url);
+
+        if (url.pathname.endsWith(".listWaiting")) {
+          return fake.http.execute(request).pipe(
+            Effect.flatMap((response) => response.json),
+            Effect.map((body) =>
+              HttpClientResponse.fromWeb(
+                request,
+                Response.json({
+                  ...Schema.decodeUnknownSync(Schema.JsonObject)(body),
+                  throughSeq: events.length,
+                })
+              )
+            ),
+            Effect.orDie
+          );
+        }
+
+        if (!url.pathname.endsWith(".list")) {
+          return fake.http.execute(request);
+        }
+
+        const start = Number(url.searchParams.get("cursor") ?? 0);
+
+        return Schema.decodeUnknownEffect(Schema.toType(List.Output))({
+          events: events.slice(start, start + 100),
+          throughSeq: events.length,
+          ...(start + 100 < events.length
+            ? { cursor: String(start + 100) }
+            : undefined),
+        }).pipe(
+          Effect.flatMap(Schema.encodeEffect(List.Output)),
+          Effect.map((body) =>
+            HttpClientResponse.fromWeb(request, Response.json(body))
+          ),
+          Effect.orDie
+        );
+      });
+
+      const wiring = harness(state, http, [], { secrets: seeded(who) }).pipe(
+        Layer.provideMerge(socketLayer)
+      );
+
+      yield* Directory.use((directory) =>
+        directory.record("peer", who.peerDocument)
+      ).pipe(Effect.provide(wiring));
+      const out = captured();
+      yield* runRatking([
+        "inbox",
+        "--as",
+        "tester",
+        "--after",
+        "0",
+        "--json",
+      ]).pipe(
+        Effect.provideService(Console.Console, out.console),
+        Effect.provideService(Wiring, wiring)
+      );
+
+      const page = yield* Schema.decodeUnknownEffect(
+        Schema.fromJsonString(
+          Schema.Struct({
+            hasMore: Schema.Boolean,
+            messages: Schema.Array(
+              Schema.Struct({ id: Schema.String, state: Schema.String })
+            ),
+            throughSeq: Schema.Number,
+          })
+        )
+      )(out.stdout.join("\n"));
+
+      expect(page.throughSeq).toBe(1000);
+      expect(page.hasMore).toBe(true);
+      expect(page.messages).toEqual([
+        {
+          id: letters.at(-1)?.event.receipt.message.messageId,
+          state: "delivered",
+        },
+      ]);
+      expect(writes(fake.calls)).toEqual([]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 3 }, timeout: 60_000 }
 );
@@ -1144,7 +1663,24 @@ it.live.prop(
         event: { ...previous.event, seq: index + 1 },
       }));
 
+      yield* fs.makeDirectory(`${state}/cursors`, { recursive: true });
+      yield* fs.writeFileString(
+        `${state}/cursors/tester.json`,
+        JSON.stringify({ afterSeq: 1100 + count })
+      );
       const fake = fakeMailbox([...history, ...mails]);
+      const leases: (string | null)[] = [];
+
+      const http = HttpClient.make((request) => {
+        const url = new URL(request.url);
+
+        if (url.pathname.endsWith(".listWaiting")) {
+          leases.push(url.searchParams.get("leaseId"));
+        }
+
+        return fake.http.execute(request);
+      });
+
       const shown: string[] = [];
 
       const out = captured((line) => {
@@ -1153,7 +1689,7 @@ it.live.prop(
         );
       });
 
-      const wiring = harness(state, fake.http, [], {
+      const wiring = harness(state, http, [], {
         secrets: seeded(who),
       }).pipe(Layer.provideMerge(socketLayer));
 
@@ -1176,13 +1712,18 @@ it.live.prop(
         mails.map(({ event }) => event.receipt.message.messageId)
       );
       expect(writes(fake.calls)).toEqual([]);
+      const previewPages = leases.length;
 
       yield* runRatking(["inbox", "--as", "tester", "--hold"]).pipe(
+        Effect.provideService(HoldWriter, captureHeld(out)),
         Effect.provideService(Console.Console, out.console),
         Effect.provideService(Wiring, wiring),
         Effect.timeout("20 seconds")
       );
 
+      const heldPages = leases.slice(previewPages);
+      expect(heldPages.length).toBeGreaterThan(1);
+      expect(heldPages).toEqual(heldPages.map(() => LEASE_ID));
       const nsids = fake.calls.map((call) => call.nsid.split(".").at(-1));
 
       expect(mails.map((entry) => entry.state)).toEqual(
@@ -1444,6 +1985,7 @@ it.live.prop(
             "--json",
             ...args,
           ]).pipe(
+            Effect.provideService(HoldWriter, captureHeld(out)),
             Effect.provideService(Console.Console, out.console),
             Effect.provideService(Wiring, wiring),
             Effect.timeout("20 seconds")

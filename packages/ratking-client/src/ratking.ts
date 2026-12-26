@@ -478,6 +478,13 @@ export interface AttentionSnapshot {
 }
 
 export interface HoldOptions {
+  readonly manual?: {
+    readonly acknowledged: () => void;
+    readonly remaining: (count: number) => void;
+    readonly skipped: (
+      reason: "delegated" | "unopenable" | "settled" | "expired"
+    ) => void;
+  };
   readonly afterSeq?: number;
   readonly session: string;
 }
@@ -5610,24 +5617,6 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     return direct;
   });
 
-  const inboxPosition = (
-    own: Self,
-    options:
-      | {
-          readonly afterSeq?: number | undefined;
-          readonly all?: boolean | undefined;
-        }
-      | undefined
-  ) => {
-    if (options?.afterSeq !== undefined) {
-      return Effect.succeed(options.afterSeq);
-    }
-
-    return options?.all === true
-      ? Effect.succeed(0)
-      : readCursor(own.name).pipe(Effect.map(Option.getOrUndefined));
-  };
-
   const openPeeked = Effect.fn("RatKing.openPeeked")(function* openPeeked(
     own: Self,
     client: Prepared,
@@ -5701,7 +5690,10 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           });
 
           if (options.scope === "unread") {
-            const afterSeq = (yield* inboxPosition(own, {})) ?? 0;
+            const afterSeq = Option.getOrElse(
+              yield* readCursor(own.name),
+              () => 0
+            );
 
             const page = yield* client.mailbox.list({ afterSeq, limit: 100 });
 
@@ -6166,9 +6158,80 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     return { events: events.toReversed(), throughSeq } satisfies Batch;
   });
 
+  const unsettledPage = Effect.fn("RatKing.unsettledPage")(
+    function* unsettledPage(
+      own: Self,
+      client: Prepared,
+      afterSeq?: number,
+      held?: LeaseFence
+    ): Effect.fn.Return<Batch, MailboxClientError> {
+      const log =
+        afterSeq === undefined
+          ? undefined
+          : yield* client.mailbox.poll(afterSeq);
+
+      const waiting = yield* waitingBatch(own, held);
+
+      if (waiting === null) {
+        const fallback = log ?? (yield* client.mailbox.poll(0));
+
+        if (fallback.hasMore === true) {
+          return yield* new MailboxClientError({
+            reason:
+              "This mailbox cannot check later receipts. Waiting mail is unknown; try again after the mailbox is updated.",
+          });
+        }
+
+        return {
+          ...fallback,
+          events: currentMail(fallback.events)
+            .filter(unsettled)
+            .map((event) => ({
+              ...event,
+              $type: "sh.mschf.ratking.defs#messageEvent" as const,
+            })),
+        };
+      }
+
+      if (log === undefined) {
+        return waiting;
+      }
+
+      if (waiting.throughSeq < log.throughSeq) {
+        return yield* new MailboxClientError({
+          reason:
+            "The mailbox moved backwards while checking waiting mail. Try again.",
+        });
+      }
+
+      const open = new Map(
+        currentMail(waiting.events).map((event) => [
+          receiptKey(event.receipt),
+          event,
+        ])
+      );
+
+      return {
+        ...log,
+        events: currentMail(log.events).flatMap((event) => {
+          const current = open.get(receiptKey(event.receipt));
+
+          return current === undefined
+            ? []
+            : [
+                {
+                  ...current,
+                  $type: "sh.mschf.ratking.defs#messageEvent" as const,
+                  seq: event.seq,
+                },
+              ];
+        }),
+      };
+    }
+  );
+
   const peek = Effect.fn("RatKing.peek")(function* peek(options?: PeekOptions) {
     const own = yield* awaitSelf;
-    const afterSeq = yield* inboxPosition(own, options);
 
     if (options?.refreshAsks === true) {
       yield* (yield* Deferred.await(asks)).reload;
@@ -6179,11 +6242,10 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       peersOf(yield* directory.documents),
       (client) =>
         Effect.gen(function* listInbox() {
-          const waiting =
-            afterSeq === undefined ? yield* waitingBatch(own) : undefined;
-
-          const batch: Batch =
-            waiting ?? (yield* client.mailbox.poll(afterSeq ?? 0));
+          const batch =
+            options?.all === true
+              ? yield* client.mailbox.poll(options.afterSeq ?? 0)
+              : yield* unsettledPage(own, client, options?.afterSeq);
 
           const messages: Peeked[] = [];
           const unreadable: Unreadable[] = [];
@@ -6430,6 +6492,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           onDrained: () => options.ready,
           onRetry: () => options.retrying,
           renders: relay ? [...RENDERS, T3_RELAY_RENDER] : RENDERS,
+          retryRelease: true,
           unopenable: (event, error, offerAgain) =>
             setAside(event, error, offerAgain).pipe(
               Effect.provideService(FileSystem.FileSystem, fs),
@@ -6580,8 +6643,6 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       );
     }
 
-    const afterSeq = yield* inboxPosition(own, { afterSeq: options.afterSeq });
-
     return yield* withClient(
       own,
       peersOf(yield* directory.documents),
@@ -6639,20 +6700,44 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
           const release = client.mailbox.lease
             .release(held)
-            .pipe(Effect.ignore);
+            .pipe(
+              Effect.interruptible,
+              Deadline.timeout(Deadline.LEASE_MS),
+              Effect.provideService(
+                Deadline.Deadline,
+                Number.POSITIVE_INFINITY
+              ),
+              Effect.ignore
+            );
 
-          const waiting =
-            afterSeq === undefined
-              ? yield* waitingBatch(own, held).pipe(
-                  Effect.onError(() => release)
-                )
-              : undefined;
+          const page = yield* unsettledPage(
+            own,
+            client,
+            options.afterSeq,
+            held
+          ).pipe(Effect.onError(() => release));
+
+          const { manual } = options;
+          let shown = 0;
 
           const batch =
-            waiting ??
-            (yield* client.mailbox
-              .poll(afterSeq ?? 0)
-              .pipe(Effect.onError(() => release)));
+            manual === undefined
+              ? page
+              : {
+                  ...page,
+                  events: page.events.filter((event) => {
+                    if (
+                      Schema.is(Defs.MessageEvent)(event) &&
+                      event.receipt.delegatedTo !== undefined
+                    ) {
+                      manual.skipped("delegated");
+
+                      return false;
+                    }
+
+                    return true;
+                  }),
+                };
 
           const backlog = new Set<string>(
             currentMail(batch.events)
@@ -6671,6 +6756,14 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           const settle = (did: string, id: string) =>
             Effect.suspend(() => {
               backlog.delete(mailKey(did, id));
+
+              if (manual !== undefined && shown === 20) {
+                manual.remaining(backlog.size);
+
+                return Deferred.succeed(done, true).pipe(
+                  Effect.andThen(Effect.never)
+                );
+              }
 
               return backlog.size === 0
                 ? Deferred.succeed(done, true)
@@ -6694,14 +6787,16 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
                     Effect.mapError(unreachable),
                     Effect.flatMap((outcome) =>
                       Match.value(outcome).pipe(
-                        Match.when("acked", () =>
-                          cacheDelivery(own.name, {
+                        Match.when("acked", () => {
+                          options.manual?.acknowledged();
+
+                          return cacheDelivery(own.name, {
                             encrypted: message.encrypted ?? true,
                             received: entry.received,
                             redelivered: meta.redelivered,
                             seq: meta.seq,
-                          })
-                        ),
+                          });
+                        }),
                         Match.when("expired", () =>
                           Effect.fail(
                             refused("NotAttempted")(
@@ -6714,16 +6809,18 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
                     )
                   )
                 );
+                shown += 1;
                 yield* settle(message.senderDid, message.tid);
               }),
             {
               ackOnReturn: false,
-              ...(waiting === undefined || waiting === null
-                ? { afterSeq: afterSeq ?? 0 }
-                : { heldBatch: waiting }),
               harness,
-              onSkip: ({ messageId, senderDid }) =>
-                settle(senderDid, messageId),
+              heldBatch: batch,
+              onSkip: ({ messageId, senderDid, reason }) => {
+                manual?.skipped(reason);
+
+                return settle(senderDid, messageId);
+              },
               renders: RENDERS,
               resume: held,
               unopenable: (event, error) =>

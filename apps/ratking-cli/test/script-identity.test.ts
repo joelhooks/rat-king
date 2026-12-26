@@ -51,6 +51,7 @@ const Doctor = Schema.fromJsonString(
         ok: Schema.Boolean,
       })
     ),
+    ok: Schema.Boolean,
   })
 );
 
@@ -139,9 +140,9 @@ it.effect.prop(
       const result = doctor.stdout.join("\n");
 
       expect(result).not.toContain("nightly backup");
-      expect(
-        (yield* Schema.decodeEffect(Doctor)(result)).checks
-      ).toContainEqual({
+      const report = yield* Schema.decodeEffect(Doctor)(result);
+      expect(report.ok).toBe(false);
+      expect(report.checks).toContainEqual({
         check: "mailbox",
         detail: "Mailbox unreachable: Mailbox connection failed",
         ok: false,

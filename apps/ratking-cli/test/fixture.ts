@@ -635,6 +635,20 @@ export const captured = (
   };
 };
 
+export const captureHeld = (out: ReturnType<typeof captured>) => {
+  let buffer = "";
+
+  return (text: string) =>
+    Effect.sync(() => {
+      buffer += text;
+
+      if (buffer.endsWith("\n")) {
+        out.console.log(buffer.trimEnd());
+        buffer = "";
+      }
+    });
+};
+
 export const mailboxSocket = (announce = () => true) => {
   let active: EventTarget | undefined;
 

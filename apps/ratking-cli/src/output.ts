@@ -1,5 +1,6 @@
 import * as Clock from "effect/Clock";
 import * as Console from "effect/Console";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Predicate from "effect/Predicate";
 
@@ -26,12 +27,28 @@ export const withField = <B extends object, K extends string, V>(
   return out;
 };
 
+export interface ResultFields {
+  readonly command: string;
+  readonly error?: unknown;
+}
+
+export const JsonResult = Context.Reference<
+  (fields: ResultFields, ok: boolean) => Effect.Effect<void>
+>("ratking-cli/JsonResult", {
+  defaultValue:
+    () =>
+    ({ command, ...fields }, ok) =>
+      Console.log(
+        JSON.stringify(
+          ok ? { command, ok, ...fields } : { command, ...fields, ok }
+        )
+      ),
+});
+
 export const emit = (json: boolean, command: string, report: Report) =>
-  Console.log(
-    json
-      ? JSON.stringify({ command, ok: true, ...report.document })
-      : report.lines.join("\n")
-  );
+  json
+    ? JsonResult.use((write) => write({ command, ...report.document }, true))
+    : Console.log(report.lines.join("\n"));
 
 export const refuse = Effect.fn("RatkingCli.refuse")(function* refuse(
   json: boolean,
@@ -55,12 +72,8 @@ export const refuse = Effect.fn("RatkingCli.refuse")(function* refuse(
     : undefined;
 
   if (json) {
-    yield* Console.log(
-      JSON.stringify({
-        command,
-        error: withField(prompt, "desk", desk),
-        ok: false,
-      })
+    yield* JsonResult.use((write) =>
+      write({ command, error: withField(prompt, "desk", desk) }, false)
     );
   }
 

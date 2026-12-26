@@ -51,7 +51,12 @@ export const socketStep = (
   });
 };
 
-export const socketCodes = { auth: 4401, stale: 4409, timeout: 4408 } as const;
+export const socketCodes = {
+  auth: 4401,
+  stale: 4409,
+  timeout: 4408,
+  unavailable: 4503,
+} as const;
 
 export const pingFrame = JSON.stringify({
   $type: "sh.mschf.ratking.mailbox.subscribe#ping",

@@ -10,10 +10,12 @@ import {
   prepare,
 } from "../../../packages/mailbox-client/src/index.ts";
 import { harness } from "../../../packages/pi-ratking/test/harness.ts";
+import { HoldWriter } from "../../ratking-cli/src/held-output.ts";
 import { runRatking } from "../../ratking-cli/src/main.ts";
 import { Wiring } from "../../ratking-cli/src/session.ts";
 import {
   captured,
+  captureHeld,
   ENDPOINT,
   fakeMailbox,
   mail,
@@ -72,6 +74,7 @@ const world = Effect.fn("Test.world")(function* world(
 
     yield* runRatking([...args, "--as", "tester", "--json"]).pipe(
       Effect.provideService(Console.Console, out.console),
+      Effect.provideService(HoldWriter, captureHeld(out)),
       Effect.provideService(Wiring, wiring),
       Effect.ensuring(
         Effect.sync(() => {

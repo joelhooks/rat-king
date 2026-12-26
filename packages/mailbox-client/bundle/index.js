@@ -5167,6 +5167,15 @@ var socketError = (error) => {
 };
 var socketRetry = (observer) => (error) => error.error === "SocketDisconnected" ? observer?.(error) ?? Effect29.void : Effect29.void;
 var NOTICE_GRACE_MS = 5e3;
+var PINGS_UNANSWERED = 2;
+var PING_FRAME = JSON.stringify({
+  $type: "sh.mschf.ratking.mailbox.subscribe#ping"
+});
+var Pong2 = Schema46.Struct({
+  $type: Schema46.Literal("sh.mschf.ratking.mailbox.subscribe#pong"),
+  seq: Schema46.Int
+});
+var Frame = Schema46.fromJsonString(Schema46.Union([Pong2, Notice]));
 var recordedAt = (event) => Schema46.is(MessageEvent)(event) ? Date.parse(event.receipt.recordedAt ?? "") : Number.NaN;
 var watch = (config, poll, afterSeq, fence, onRetry, idlePollInterval, recheck) => Stream.suspend(() => {
   let checkpoint = afterSeq;
@@ -5234,24 +5243,68 @@ var watch = (config, poll, afterSeq, fence, onRetry, idlePollInterval, recheck) 
         token
       }).pipe(Effect29.mapError(clientError));
       yield* writer.write(JSON.stringify(auth)).pipe(Effect29.mapError(socketError));
-      const receiveNotice = Effect29.gen(function* receiveNotice2() {
-        const frames = yield* reader.pull.pipe(Effect29.mapError(socketError));
+      let answersPing = false;
+      let pinged = false;
+      let unanswered = 0;
+      const lineError = (error) => {
+        const failure3 = socketError(error);
+        return pinged && failure3.error === "AuthRequired" ? new MailboxClientError({
+          error: "SocketDisconnected",
+          reason: "Mailbox closed the line after a ping"
+        }) : failure3;
+      };
+      const hear = Effect29.gen(function* hear2() {
+        const frames = yield* reader.pull.pipe(Effect29.mapError(lineError));
+        let noticed2 = false;
+        let newest = 0;
         for (const frame of frames) {
-          yield* Schema46.decodeUnknownEffect(
-            Schema46.fromJsonString(Notice)
-          )(
+          const heard = yield* Schema46.decodeUnknownEffect(Frame)(
             Schema46.is(Schema46.String)(frame) ? frame : new TextDecoder().decode(frame)
           ).pipe(Effect29.mapError(clientError));
+          if (Schema46.is(Pong2)(heard)) {
+            newest = Math.max(newest, heard.seq);
+          } else {
+            noticed2 = true;
+            answersPing ||= heard.answersPing === true;
+          }
         }
+        unanswered = 0;
+        return { newest, noticed: noticed2 };
       });
-      const waitForNoticeOrReconcile = idlePollInterval === void 0 ? receiveNotice : receiveNotice.pipe(
-        Effect29.timeoutOption(idlePollInterval),
+      const receiveNotice = hear.pipe(
+        Effect29.repeat({ until: ({ noticed: noticed2 }) => noticed2 }),
         Effect29.asVoid
       );
-      yield* waitForNoticeOrReconcile;
-      const noticed = waitForNoticeOrReconcile.pipe(
-        Effect29.as(Option3.none())
-      );
+      const ping = Effect29.gen(function* ping2() {
+        if (unanswered === PINGS_UNANSWERED) {
+          const givenUpAt = yield* Clock4.currentTimeMillis;
+          yield* recheck?.silent(givenUpAt - connectedAt) ?? Effect29.void;
+          return yield* new MailboxClientError({
+            error: "SocketDisconnected",
+            reason: "Mailbox left the last pings unanswered"
+          });
+        }
+        unanswered += 1;
+        pinged = true;
+        return yield* writer.write(PING_FRAME).pipe(Effect29.mapError(lineError));
+      });
+      const hearOrPing = (interval) => Effect29.gen(function* listen() {
+        while (true) {
+          const heard = yield* hear.pipe(Effect29.timeoutOption(interval));
+          if (Option3.isNone(heard)) {
+            if (!answersPing || recheck === void 0) {
+              return Option3.none();
+            }
+            yield* ping;
+          } else if (heard.value.noticed) {
+            return Option3.none();
+          } else if (heard.value.newest > checkpoint) {
+            return Option3.some("ping");
+          }
+        }
+      });
+      const noticed = idlePollInterval === void 0 ? receiveNotice.pipe(Effect29.as(Option3.none())) : hearOrPing(idlePollInterval);
+      yield* noticed;
       const due = recheck === void 0 ? noticed : Effect29.raceFirst(noticed, Effect29.asSome(recheck.ask));
       const confirm = (found) => receiveNotice.pipe(
         Effect29.timeoutOption(NOTICE_GRACE_MS),
@@ -6040,6 +6093,12 @@ var intakeRetryDelay = (attempt) => Random.nextBetween(
     INTAKE_RETRY_FIRST_MS * 2 ** Math.min(Math.max(attempt, 0), 10)
   )
 ).pipe(Effect32.map((delay) => Duration3.millis(Math.max(1, delay))));
+var RELEASE_FOR_MS = 1e4;
+var RELEASE_RETRY = { cap: 4e3, first: 1e3 };
+var releasePause = (retry) => Random.nextBetween(
+  0,
+  Math.min(RELEASE_RETRY.cap, RELEASE_RETRY.first * 2 ** retry)
+);
 var attemptTimedOut = (reason) => new MailboxClientError({ error: "MailboxUnavailable", reason });
 var TIMED_OUT = "Renewal attempt timed out";
 var unavailable = (error) => error.status === void 0 ? error.error === "MailboxUnavailable" || error.error === "SocketDisconnected" : error.status >= 500 && error.status < 600 || error.status === 429;
@@ -6143,20 +6202,42 @@ var consume = (mailbox, did, handler, options) => Effect32.scoped(
     const logLease = (event, lease, reason) => Effect32.logInfo(
       `lease ${event} name=${options.leaseName ?? did} generation=${lease.generation} expiresAt=${lease.expiresAt} reason=${JSON.stringify(reason)}`
     );
+    const giveBack = (lease, retry = 0) => mailbox.lease.release({
+      did,
+      generation: lease.generation,
+      leaseId: lease.leaseId
+    }).pipe(
+      timeoutOrElse2({
+        duration: ATTEMPT_MS,
+        orElse: () => Effect32.fail(attemptTimedOut("Release attempt timed out"))
+      }),
+      Effect32.catchIf(
+        (error) => options.retryRelease === true && unavailable(error),
+        (error) => Effect32.gen(function* again() {
+          const pause = yield* releasePause(retry);
+          if (!(yield* canAttempt(ATTEMPT_MS, pause))) {
+            return yield* Effect32.fail(error);
+          }
+          yield* logLease(
+            "release-refused",
+            lease,
+            error.error ?? error.reason
+          );
+          yield* Effect32.sleep(pause);
+          return yield* giveBack(lease, retry + 1);
+        })
+      )
+    );
     let current = yield* Effect32.acquireRelease(
       acquire.pipe(
         Effect32.tap((lease) => logLease("acquire", lease, "acquired"))
       ),
       () => Effect32.gen(function* release() {
         yield* step("STOP");
-        yield* mailbox.lease.release({
-          did,
-          generation: current.generation,
-          leaseId: current.leaseId
-        }).pipe(
+        yield* giveBack(current).pipe(
           timeoutOrElse2({
-            duration: ATTEMPT_MS,
-            orElse: () => Effect32.fail(attemptTimedOut("Release attempt timed out"))
+            duration: RELEASE_FOR_MS,
+            orElse: () => Effect32.fail(attemptTimedOut("Release timed out"))
           }),
           Effect32.tap(() => logLease("release", current, "scope closed")),
           Effect32.catchIf(
@@ -6164,7 +6245,11 @@ var consume = (mailbox, did, handler, options) => Effect32.scoped(
             () => logLease("loss", current, "release fence mismatch")
           ),
           Effect32.tapError(
-            (error) => logLease("release-failed", current, error.reason).pipe(
+            (error) => logLease(
+              "release-failed",
+              current,
+              error.error ?? error.reason
+            ).pipe(
               Effect32.andThen(
                 Effect32.logWarning(
                   "Mailbox lease release not confirmed",
@@ -6501,6 +6586,9 @@ var consume = (mailbox, did, handler, options) => Effect32.scoped(
             yield* options.onMissedCheck?.(error) ?? Effect32.void;
             yield* unavailable(error) ? Effect32.void : Effect32.fail(error);
           }),
+          silent: (connectedMs) => Effect32.logWarning(
+            `mailbox line silent name=${options.leaseName ?? did} connectedMs=${connectedMs}`
+          ),
           unannounced: ({ asked, connectedMs, waitedMs }) => Effect32.logWarning(
             `mail without notice name=${options.leaseName ?? did} waitedMs=${waitedMs} connectedMs=${connectedMs} asked=${asked}`
           )

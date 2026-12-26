@@ -11,3 +11,11 @@ it.effect(
       expect(yield* runWorkerd("subscribe-ping-worker.ts")).toBe(0);
     })
 );
+
+it.effect(
+  "the real reader pings the real mailbox: it asks nothing while it is up to date and finds a letter it was never told about at its next ping",
+  () =>
+    Effect.gen(function* exerciseReader() {
+      expect(yield* runWorkerd("subscribe-reader-worker.ts")).toBe(0);
+    })
+);

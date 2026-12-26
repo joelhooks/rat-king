@@ -4,6 +4,7 @@ import { asyncModelRun } from "fast-check";
 import type { AsyncCommand } from "fast-check";
 import { expect } from "vitest";
 
+import { failure } from "../src/failure.ts";
 import { socketCodes } from "../src/socket.ts";
 import { trafficSockets } from "../src/traffic-socket.ts";
 
@@ -23,7 +24,19 @@ const Attachment = Schema.Struct({
   state: Schema.String,
 });
 
-const fixture = (expired = false) => {
+const accepts = Effect.succeed({
+  aud: "observer",
+  exp: 8_000_000_000,
+  iat: 0,
+  iss: "observer",
+  jti: "0123456789abcdef",
+  lxm: "traffic",
+});
+
+const fixture = (
+  expired = false,
+  check: Parameters<typeof trafficSockets>[1] = () => accepts
+) => {
   let attachment = {
     deadline: expired ? 0 : Number.MAX_SAFE_INTEGER,
     expiresAt: Number.MAX_SAFE_INTEGER,
@@ -88,19 +101,11 @@ const fixture = (expired = false) => {
 
   const api = trafficSockets(
     ctx,
-    () =>
-      Effect.sync(() => {
-        authCalls += 1;
+    (token) => {
+      authCalls += 1;
 
-        return {
-          aud: "observer",
-          exp: 8_000_000_000,
-          iat: 0,
-          iss: "observer",
-          jti: "0123456789abcdef",
-          lxm: "traffic",
-        };
-      }),
+      return check(token);
+    },
     () => 42
   );
 
@@ -233,4 +238,65 @@ it.effect.prop(
       )
     );
   }
+);
+
+const SIGN_IN = JSON.stringify({
+  $type: "sh.mschf.ratking.mailbox.subscribeTraffic#auth",
+  token: "test-token",
+});
+
+const Status = Schema.Int.check(
+  Schema.isBetween({ maximum: 599, minimum: 400 })
+);
+
+it.effect.prop(
+  "a traffic sign-in is closed with 4503 when its check broke or came too late, and with 4401 when it was refused",
+  {
+    check: Schema.Union([
+      Status,
+      Schema.Literals(["breaks", "comes too late", "never comes"]),
+    ]),
+  },
+  ({ check }) =>
+    Effect.gen(function* prove() {
+      const real = fixture(false, () => {
+        if (check === "breaks") {
+          return Effect.die("broken");
+        }
+
+        if (check === "comes too late") {
+          real.socket.serializeAttachment({
+            deadline: 0,
+            expiresAt: Number.MAX_SAFE_INTEGER,
+            state: "authenticating",
+          });
+
+          return accepts;
+        }
+
+        if (check === "never comes") {
+          real.socket.serializeAttachment({
+            deadline: 0,
+            expiresAt: Number.MAX_SAFE_INTEGER,
+            state: "authenticating",
+          });
+
+          return Effect.promise(real.api.alarm).pipe(
+            Effect.andThen(Effect.die("gone"))
+          );
+        }
+
+        return Effect.fail(failure("Refused", check));
+      });
+
+      yield* Effect.promise(
+        real.api.message.bind(undefined, real.socket, SIGN_IN)
+      );
+
+      expect(real.closed).toEqual([
+        Schema.is(Schema.Int)(check) && check < 500 ? 4401 : 4503,
+      ]);
+      expect(real.state()).toBe("closed");
+      expect(real.sent).toEqual([]);
+    })
 );

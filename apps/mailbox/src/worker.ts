@@ -75,7 +75,7 @@ import {
   respondToFailure,
 } from "./failure-log.ts";
 import type { FailureScope } from "./failure-log.ts";
-import { errorResponse, failure } from "./failure.ts";
+import { errorResponse, failure, unavailable } from "./failure.ts";
 import { wakeHosted } from "./hosted-wake.ts";
 import { inboxMethods, inboxRequest, runInbox } from "./inbox-http.ts";
 import { issuerInstance } from "./issuer-object.ts";
@@ -137,6 +137,12 @@ import {
 } from "./retirement.ts";
 import { SenderFence } from "./sender-fence.ts";
 import {
+  refuseSignIn,
+  signInRefusal,
+  SLOW_CHECK,
+  uncheckedSignIn,
+} from "./sign-in-refusal.ts";
+import {
   PING_INTERVAL_MS,
   SocketAttachment,
   pingFrame,
@@ -144,6 +150,7 @@ import {
   socketStep,
   socketCodes,
 } from "./socket.ts";
+import type { SocketAttachmentValue } from "./socket.ts";
 import { sqliteStore } from "./sqlite.ts";
 import type { Sql } from "./sqlite.ts";
 import { MailboxStore, Retirement, storageOperation } from "./store.ts";
@@ -1172,6 +1179,37 @@ export class Mailbox extends DurableObject<Bindings> {
     }
   }
 
+  private static refuseSignIn(
+    socket: WebSocket,
+    refusal: ReturnType<typeof signInRefusal>
+  ) {
+    const { state } = Schema.decodeUnknownSync(SocketAttachment)(
+      socket.deserializeAttachment()
+    );
+
+    return refuseSignIn(state, refusal, ({ code, reason }) => {
+      Mailbox.closeSocket(socket, code, reason);
+    });
+  }
+
+  private static expireSignIn(
+    socket: WebSocket,
+    { state }: SocketAttachmentValue
+  ) {
+    if (state === "authenticating") {
+      Effect.runSync(
+        Mailbox.refuseSignIn(
+          socket,
+          uncheckedSignIn(Subscribe.Method.nsid, SLOW_CHECK)
+        )
+      );
+
+      return;
+    }
+
+    Mailbox.closeSocket(socket, socketCodes.timeout, "Authentication timeout");
+  }
+
   private static closeSocket(socket: WebSocket, code: number, reason: string) {
     const attachment = Schema.decodeUnknownSync(SocketAttachment)(
       socket.deserializeAttachment()
@@ -1303,7 +1341,7 @@ export class Mailbox extends DurableObject<Bindings> {
                 token: Subscribe.Auth.schema.fields.token,
               })
             )
-          )(message);
+          )(message).pipe(Effect.mapError(() => failure("AuthRequired", 401)));
 
           const issuer = yield* authenticate({
             audience: `${this.env.SERVICE_DID}#mailbox`,
@@ -1338,13 +1376,7 @@ export class Mailbox extends DurableObject<Bindings> {
             }
 
             if (now >= current.deadline) {
-              Mailbox.closeSocket(
-                socket,
-                socketCodes.timeout,
-                "Authentication timeout"
-              );
-
-              return;
+              throw unavailable(SLOW_CHECK);
             }
 
             socket.serializeAttachment(socketStep(current, "accept"));
@@ -1362,25 +1394,11 @@ export class Mailbox extends DurableObject<Bindings> {
         }.bind(this)
       ).pipe(
         Effect.provide(this.store),
-        Effect.catchTag("SchemaError", () =>
-          Effect.sync(() => {
-            Mailbox.closeSocket(
-              socket,
-              socketCodes.auth,
-              "Authentication refused"
-            );
-          })
-        ),
-        Effect.catchTag("XrpcFailure", (error) =>
-          Effect.sync(() => {
-            const code = Schema.is(
-              Schema.Struct({ error: Schema.Literal("LeaseMismatch") })
-            )(error)
-              ? socketCodes.stale
-              : socketCodes.auth;
-
-            Mailbox.closeSocket(socket, code, "Authentication refused");
-          })
+        Effect.catchCause((cause) =>
+          Mailbox.refuseSignIn(
+            socket,
+            signInRefusal(Subscribe.Method.nsid, cause)
+          )
         )
       )
     );
@@ -1522,11 +1540,7 @@ export class Mailbox extends DurableObject<Bindings> {
         attachment.state === "authenticating"
       ) {
         if (Effect.runSync(Clock.currentTimeMillis) >= attachment.deadline) {
-          Mailbox.closeSocket(
-            socket,
-            socketCodes.timeout,
-            "Authentication timeout"
-          );
+          Mailbox.expireSignIn(socket, attachment);
         } else {
           deadline = Math.min(deadline, attachment.deadline);
         }

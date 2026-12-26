@@ -374,13 +374,17 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox(
     add,
     attempts,
     connected: server.connected,
+    cut: server.cut,
     delivered: () => [...deliveredKeys],
     documents,
     fail: (next: (id: string) => AckFault) => {
       fault = next;
     },
+    failRelease: server.failRelease,
     forget: server.forget,
+    latePongs: server.latePongs,
     layer,
+    line: server.line,
     lists: () => lists,
     lookup: (next: () => LookupAnswer) => {
       lookup = next;

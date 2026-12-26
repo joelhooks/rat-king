@@ -94,6 +94,7 @@ const relay = Effect.gen(function* relayFixture() {
   const install = (binary: string) =>
     fs.writeFileString(path.join(dir, binary), standin, { mode: 0o700 });
 
+  yield* fs.symlink(process.execPath, path.join(dir, "node"));
   yield* install("rclone");
   yield* install("replica-restore");
 
@@ -144,7 +145,7 @@ const relay = Effect.gen(function* relayFixture() {
         {
           cwd: import.meta.dirname,
           env: {
-            PATH: `${dir}:${process.env.PATH}`,
+            PATH: dir,
             REPLICA_FEED_APPROVED: "true",
             REPLICA_INVENTORY: inventory,
             REPLICA_SCRATCH: root,
