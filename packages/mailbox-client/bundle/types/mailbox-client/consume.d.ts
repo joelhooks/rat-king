@@ -154,6 +154,7 @@ export interface MessageMeta {
     readonly ackOutcome: Effect.Effect<"acked" | "settled" | "delegated" | "expired", MailboxClientError>;
     readonly late?: true;
     readonly redelivered: boolean;
+    readonly receiptSeq?: number;
     readonly seq: number;
 }
 export declare const HELD_RETRY_JITTER_MS = 2000;

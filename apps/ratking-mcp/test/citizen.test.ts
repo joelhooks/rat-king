@@ -176,6 +176,11 @@ it.live.prop(
           )
         );
       });
+      expect(
+        fake.calls.some(({ nsid }) =>
+          /\.(?:listWaiting|confirmListing)$/u.test(nsid)
+        )
+      ).toBe(false);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 3 }, timeout: 45_000 }
 );

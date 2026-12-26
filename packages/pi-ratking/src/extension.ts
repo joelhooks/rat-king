@@ -203,6 +203,7 @@ import { turnEndings } from "./turn-outcome.ts";
 import { turnReporter } from "./turn-record.ts";
 import type { TurnReporter } from "./turn-record.ts";
 import { recovering } from "./turn-recovery.ts";
+import { waitingDisplay } from "./waiting-display.ts";
 import {
   flushWake,
   receiveWake,
@@ -779,6 +780,7 @@ export interface SessionStart {
 }
 
 export interface PiHost {
+  readonly showWaiting?: NonNullable<SessionFacts["showWaiting"]>;
   readonly noteSettledRecord?: (id: string, type: string) => void;
   readonly onBeforeAgentStart?: (handler: () => void) => void;
   readonly onAgentStart?: (handler: () => Promise<void>) => void;
@@ -974,6 +976,12 @@ export const piHost = (pi: ExtensionAPI): PiHost => {
     sendMessage: (message, delivery) => {
       pi.sendMessage(message, delivery);
     },
+    showWaiting: waitingDisplay(
+      () => history,
+      (message, options) => {
+        pi.sendMessage(message, options);
+      }
+    ),
     shownInSession: () => shown(history()),
     toolRegistered: (name) => {
       try {
@@ -2830,6 +2838,10 @@ export const ratkingExtension = (options: ExtensionOptions) =>
             },
             shownBy: (id) => Effect.sync(() => shownAs(inSession(), id)),
           };
+
+          if (pi.showWaiting !== undefined && current()) {
+            Object.assign(facts, { showWaiting: pi.showWaiting });
+          }
 
           if (current()) {
             start.status?.(IDENTITY_FOOTER);

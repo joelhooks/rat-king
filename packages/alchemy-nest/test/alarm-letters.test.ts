@@ -18,6 +18,7 @@ import {
   MAILBOX_LETTERS,
   OVERTAKEN_MS,
   readEvents,
+  waitingMailboxes,
 } from "../../../stacks/nest/alarm-letters.ts";
 import type {
   Answer,
@@ -72,8 +73,8 @@ interface World {
   notes: FeedNotesValue;
   now: number;
   saved: Store;
-  readonly settled: Set<string>;
   store: Store;
+  readonly told: Set<string>;
   readonly unmarked: Set<string>;
 }
 
@@ -106,8 +107,8 @@ const newWorld = (): World => {
     notes: { ...startNotes([eventAt(1)]), listed: true },
     now: START,
     saved: store,
-    settled: new Set(),
     store,
+    told: new Set(),
     unmarked: new Set(),
   };
 };
@@ -235,11 +236,11 @@ const answerFor = (world: World, letter: LetterValue): Answer => {
     return "missing";
   }
 
-  return found.state === "accepted" &&
-    found.listed !== true &&
-    !world.expired.has(letter.id)
-    ? "waiting"
-    : "settled";
+  if (found.state !== "accepted" || world.expired.has(letter.id)) {
+    return "settled";
+  }
+
+  return found.listed === true ? "listed" : "waiting";
 };
 
 const portOf = (world: World): FeedPort<never, never> => ({
@@ -250,8 +251,13 @@ const portOf = (world: World): FeedPort<never, never> => ({
       if (answer === "settled") {
         expect(world.asked).not.toContain(letter.id);
         world.asked.push(letter.id);
-        world.settled.add(letter.id);
       }
+
+      if (answer === "listed") {
+        world.told.add(letter.id);
+      }
+
+      world.unmarked.delete(letter.id);
 
       return answer;
     }),
@@ -406,13 +412,14 @@ const lose = (world: World) => {
   const after = listedIn(world.saved);
 
   for (const id of listedIn(world.store)) {
-    if (world.settled.has(id) && !after.has(id)) {
+    if (world.told.has(id) && !after.has(id)) {
       world.unmarked.add(id);
     }
   }
 
   world.store = world.saved;
   world.asked = [];
+  world.told.clear();
   world.lost = true;
 };
 
@@ -506,6 +513,11 @@ const settle = Array.from({ length: 6 }, () => [
   check,
 ]).flat();
 
+const inTurn = Array.from({ length: 16 }, () => [
+  command(Step.cases.Wait.make({ minutes: 1 })),
+  check,
+]).flat();
+
 const drive = (world: World, commands: readonly AsyncCommand<Model, World>[]) =>
   Effect.promise(
     asyncModelRun.bind(
@@ -516,17 +528,22 @@ const drive = (world: World, commands: readonly AsyncCommand<Model, World>[]) =>
   );
 
 it.effect.prop(
-  "The alarm names the letters that a later one overtook and no others, through late events, listed letters, clock numbers and a store that goes back",
+  "The alarm names the letters that a later one overtook and no others, through late events, listed letters, clock numbers and a store that goes back, even one that loses only the mark of a listed letter",
   { steps: Arbitrary.schema(Steps) },
   ({ steps }) =>
     Effect.gen(function* overtaken() {
       const world = newWorld();
-      yield* drive(world, [...steps.map(command), ...settle]);
+      yield* drive(world, [...steps.map(command), ...settle, ...inTurn]);
       expect(world.notes).toMatchObject({ behind: false, doubt: false });
+      expect([...world.unmarked].filter((id) => !world.closed.has(id))).toEqual(
+        []
+      );
       requireComplete(world);
 
       for (const letter of verdictsOf(world.notes).values()) {
-        expect(["accepted", undefined]).toContain(stored(world, letter)?.state);
+        const found = stored(world, letter);
+        expect(["accepted", undefined]).toContain(found?.state);
+        expect(found?.listed).toBeUndefined();
       }
     }),
   { arbitrary: { runs: 1500 } }
@@ -578,11 +595,13 @@ it.effect(
     })
 );
 
-it.effect(
-  "Known gap: when the store loses only the mark that a reader saw a letter listed, the alarm reports neither the letter nor the loss",
-  () =>
+it.effect.prop(
+  "When the store loses only the mark that a reader saw a letter listed, the alarm names the letter, and drops it once a reader lists it again",
+  { back: Arbitrary.schema(Schema.Boolean) },
+  ({ back }) =>
     Effect.gen(function* markLost() {
       const world = newWorld();
+      const list = Step.cases.List.make({ box: "box-b" });
       yield* drive(
         world,
         [
@@ -590,21 +609,29 @@ it.effect(
           Step.cases.Send.make({ box: "box-b" }),
           Step.cases.Take.make({ box: "box-b", index: 1 }),
           Step.cases.Save.make({}),
-          Step.cases.List.make({ box: "box-b" }),
+          list,
           wait(10),
           checked,
-          Step.cases.Lose.make({}),
-          wait(6),
         ].map(command)
       );
-      expect(world.asked).toEqual([]);
-      expect([...world.settled]).toEqual(["letter-1"]);
-      yield* drive(world, settle);
-      expect(stored(world, arrival("box-b", 1, START))).not.toHaveProperty(
-        "listed"
+      expect([...world.told]).toEqual(["letter-1"]);
+      expect(verdictsOf(world.notes).size).toBe(0);
+      expect(waitingMailboxes(world.notes, world.now)).toEqual([]);
+      yield* drive(
+        world,
+        [Step.cases.Lose.make({}), wait(6), checked].map(command)
       );
       expect(world.notes.loss).toBeUndefined();
-      expect(verdictsOf(world.notes).size).toBe(0);
+      expect([...verdictsOf(world.notes).values()]).toMatchObject([
+        { id: "letter-1", judged: world.now, verdict: "skipped" },
+      ]);
+      const { raised } = world.notes;
+      yield* drive(
+        world,
+        [...(back ? [list] : []), wait(1), checked].map(command)
+      );
+      expect(verdictsOf(world.notes).size).toBe(back ? 0 : 1);
+      expect(world.notes.raised).toBe(raised);
     })
 );
 
@@ -628,7 +655,7 @@ it.effect.prop(
           checked,
         ].map(command)
       );
-      expect(world.asked).toEqual(["letter-1"]);
+      expect([...world.told]).toEqual(["letter-1"]);
       yield* drive(
         world,
         [
@@ -640,7 +667,7 @@ it.effect.prop(
       );
       yield* drive(world, settle);
       expect(world.notes.loss?.blind).toBe(false);
-      expect(world.asked).toEqual(kept ? ["letter-1"] : []);
+      expect([...world.told]).toEqual(kept ? ["letter-1"] : []);
       expect(
         [...verdictsOf(world.notes).values()].map(({ id, verdict }) => [
           id,
@@ -920,13 +947,28 @@ it.effect.prop(
     })
 );
 
+const verdictFor = {
+  listed: undefined,
+  missing: "missing",
+  settled: undefined,
+  unknown: "unchecked",
+  waiting: "skipped",
+} as const;
+
 it.effect.prop(
-  "A letter whose mailbox could not be asked is asked about again, behind new finds, and warned about only once",
+  "A letter that is not settled is asked about again, behind new finds; the last answer counts, silence changes nothing, and it warns once",
   {
-    answer: Schema.Literals(["missing", "settled", "unknown", "waiting"]),
+    answer: Schema.Literals([
+      "listed",
+      "missing",
+      "settled",
+      "unknown",
+      "waiting",
+    ]),
+    before: Schema.Literals(["listed", "missing", "unknown", "waiting"]),
     others: integer(0, 25),
   },
-  ({ answer, others }) =>
+  ({ answer, before, others }) =>
     Effect.gen(function* proof() {
       const event = (recipient: string, number: number, state: string) => ({
         ...arrival(recipient, number, START),
@@ -939,7 +981,7 @@ it.effect.prop(
         { ...event("box-a", 2, "delivered"), seq: 3 },
       ];
 
-      let reply: Answer = "unknown";
+      let reply: Answer = before;
       const asked: string[] = [];
 
       const port: FeedPort<never, never> = {
@@ -957,9 +999,10 @@ it.effect.prop(
 
       const first = START + OVERTAKEN_MS;
       yield* TestClock.setTime(first);
+      const silent = before === "listed";
       const warned = yield* checkFeed(port, startNotes([]));
-      expect(warned.raised).toBe(first);
-      expect(warned.letters).toMatchObject([{ verdict: "unchecked" }]);
+      expect(warned.raised).toBe(silent ? undefined : first);
+      expect(warned.letters[0]?.verdict).toBe(verdictFor[before]);
 
       for (let index = 0; index < others; index += 1) {
         const number = 4 + index * 3;
@@ -976,33 +1019,223 @@ it.effect.prop(
       reply = answer;
       yield* TestClock.setTime(first + minute);
       let notes = yield* checkFeed(port, warned);
-      expect(notes.raised).toBe(others === 0 ? first : first + minute);
+      const named = silent && (answer === "missing" || answer === "waiting");
+      expect(notes.raised).toBe(
+        others > 0 || named ? first + minute : warned.raised
+      );
       expect(asked.indexOf("box-a")).toBe(others < 20 ? others : -1);
 
-      yield* TestClock.setTime(first + 2 * minute);
-      notes = yield* checkFeed(port, notes);
-      yield* TestClock.setTime(first + 3 * minute);
-      notes = yield* checkFeed(port, notes);
+      for (let count = 2; count < others + 4; count += 1) {
+        yield* TestClock.setTime(first + count * minute);
+        notes = yield* checkFeed(port, notes);
+      }
 
       const letter = notes.letters.find(({ id }) => id === "letter-1");
+      const last = answer === "unknown" ? before : answer;
 
-      expect(letter?.verdict).toBe(
-        {
-          missing: "missing",
-          settled: undefined,
-          unknown: "unchecked",
-          waiting: "skipped",
-        }[answer]
-      );
-      expect(letter?.judged).toBe(answer === "settled" ? undefined : first);
+      expect(letter === undefined).toBe(answer === "settled");
+      expect(letter?.verdict).toBe(verdictFor[last]);
+
+      if (named) {
+        expect(letter?.judged).toBeGreaterThan(first);
+      } else {
+        expect(letter?.judged).toBe(
+          last === "listed" || last === "settled" ? undefined : first
+        );
+      }
     }),
   { arbitrary: { runs: 60 } }
 );
 
 it.effect.prop(
-  "Letters whose mailbox stays silent cost at most a few questions per check, and every one of them gets its turn",
-  { count: integer(1, 40), late: integer(0, 200) },
-  ({ count, late }) =>
+  "When one listed letter of a mailbox turns out unlisted, the others there are asked next, twenty per check; silence keeps them quiet and in turn",
+  { count: integer(5, 60), silent: Arbitrary.schema(Schema.Boolean) },
+  ({ count, silent }) =>
+    Effect.gen(function* proof() {
+      const feed = Array.from({ length: count + 1 }, (_, index) =>
+        arrival("box-a", index + 1, START)
+      );
+
+      feed.push(
+        {
+          ...arrival("box-a", count + 2, START, `letter-${count + 1}`),
+          state: "delivered",
+        },
+        arrival("box-b", count + 3, START),
+        arrival("box-b", count + 4, START),
+        {
+          ...arrival("box-b", count + 5, START, `letter-${count + 4}`),
+          state: "delivered",
+        }
+      );
+
+      const answers = new Map<string, Answer>();
+      const asked: string[] = [];
+
+      const port: FeedPort<never, never> = {
+        ask: ({ recipient }) =>
+          Effect.sync(() => {
+            asked.push(recipient);
+
+            return answers.get(recipient) ?? "listed";
+          }),
+        page: (after, limit) =>
+          Effect.sync(() =>
+            feed.filter(({ seq }) => seq > after).slice(0, limit)
+          ),
+      };
+
+      let now = START + OVERTAKEN_MS;
+      let notes = startNotes([]);
+
+      const look = Effect.fn(function* look() {
+        asked.length = 0;
+        yield* TestClock.setTime(now);
+        notes = yield* checkFeed(port, notes);
+        now += minute;
+
+        return verdictsOf(notes).size;
+      });
+
+      for (let left = count + 1; left > 0; left -= 20) {
+        expect(yield* look()).toBe(0);
+      }
+
+      answers.set("box-a", "waiting");
+      const first = yield* look();
+      expect(first).toBeGreaterThanOrEqual(3);
+
+      if (silent) {
+        answers.set("box-a", "unknown").set("box-b", "unknown");
+
+        for (let left = count - first; left > 0; left -= 20) {
+          expect(yield* look()).toBe(first);
+        }
+
+        yield* look();
+        expect(asked).toHaveLength(ASKED_AGAIN);
+        expect(verdictsOf(notes).size).toBe(first);
+      } else {
+        for (let left = count - first; left > 0; left -= 20) {
+          yield* look();
+        }
+
+        expect(verdictsOf(notes).size).toBe(count);
+        answers.clear();
+
+        for (let left = count + 1; left > 0; left -= ASKED_AGAIN) {
+          yield* look();
+        }
+
+        expect(verdictsOf(notes).size).toBe(0);
+        answers.set("box-a", "missing");
+        const lost = yield* look();
+        answers.clear();
+        yield* look();
+        expect(asked).toHaveLength(Math.min(count - lost + ASKED_AGAIN, 20));
+        answers.set("box-a", "missing");
+
+        for (let left = count + 1; left > 0; left -= ASKED_AGAIN) {
+          yield* look();
+        }
+
+        yield* look();
+        expect(verdictsOf(notes).size).toBe(count);
+        expect(asked).toHaveLength(ASKED_AGAIN);
+      }
+
+      expect(
+        [...verdictsOf(notes).values()].filter(
+          ({ recipient }) => recipient === "box-b"
+        )
+      ).toEqual([]);
+    }),
+  { arbitrary: { runs: 60 } }
+);
+
+it.effect.prop(
+  "A mailbox with both listed and unlisted letters costs no more than a few questions per check once each letter has its answer",
+  { count: integer(21, 60) },
+  ({ count }) =>
+    Effect.gen(function* proof() {
+      const feed = [
+        ...Array.from({ length: count + 1 }, (_, index) =>
+          arrival("box-a", index + 1, START)
+        ),
+        {
+          ...arrival("box-a", count + 2, START, `letter-${count + 1}`),
+          state: "delivered",
+        },
+      ];
+
+      const unlisted = new Set<string>();
+      let asked = 0;
+
+      const port: FeedPort<never, never> = {
+        ask: ({ id }) =>
+          Effect.sync(() => {
+            asked += 1;
+
+            return unlisted.has(id) ? "waiting" : "listed";
+          }),
+        page: (after, limit) =>
+          Effect.sync(() =>
+            feed.filter(({ seq }) => seq > after).slice(0, limit)
+          ),
+      };
+
+      let now = START + OVERTAKEN_MS;
+      let notes = startNotes([]);
+
+      const look = Effect.fn(function* look(times: number) {
+        for (let left = times; left > 0; left -= 1) {
+          asked = 0;
+          yield* TestClock.setTime(now);
+          notes = yield* checkFeed(port, notes);
+          now += minute;
+        }
+
+        return asked;
+      });
+
+      const half = feed.flatMap(({ id }, index) =>
+        index % 2 === 0 ? [id] : []
+      );
+
+      for (const id of half) {
+        unlisted.add(id);
+      }
+
+      expect(yield* look(Math.ceil(count / 20) + 1)).toBe(ASKED_AGAIN);
+      unlisted.clear();
+      yield* look(count);
+      expect(verdictsOf(notes).size).toBe(0);
+
+      for (const id of half) {
+        unlisted.add(id);
+      }
+
+      yield* look(count);
+      const named = verdictsOf(notes).size;
+      expect(named).toBeGreaterThan(count / 2 - 1);
+
+      for (let left = count; left > 0; left -= ASKED_AGAIN) {
+        expect(yield* look(1)).toBe(ASKED_AGAIN);
+      }
+
+      expect(verdictsOf(notes).size).toBe(named);
+    }),
+  { arbitrary: { runs: 40 } }
+);
+
+it.effect.prop(
+  "Letters that stay open or listed cost at most a few questions per check, whatever the answer, and every one of them gets its turn",
+  {
+    answer: Schema.Literals(["listed", "missing", "unknown", "waiting"]),
+    count: integer(1, 40),
+    late: integer(0, 200),
+  },
+  ({ answer, count, late }) =>
     Effect.gen(function* proof() {
       const feed = Array.from({ length: count }, (_, index) => {
         const number = index * 3 + 1;
@@ -1026,7 +1259,7 @@ it.effect.prop(
           Effect.sync(() => {
             asked.push(recipient);
 
-            return "unknown";
+            return answer;
           }),
         page: (after, limit) =>
           Effect.sync(() =>
@@ -1046,11 +1279,12 @@ it.effect.prop(
         return [...asked];
       });
 
-      while (
-        notes.letters.length === 0 ||
-        notes.letters.some(({ verdict }) => verdict === undefined)
-      ) {
-        yield* look();
+      expect(yield* look()).toHaveLength(Math.min(count, 20));
+
+      if (count > 20) {
+        expect(yield* look()).toHaveLength(
+          Math.min(count - 20 + ASKED_AGAIN, 20)
+        );
       }
 
       const seen = new Set<string>();

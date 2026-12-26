@@ -72,6 +72,7 @@ export interface MessageMeta {
   >;
   readonly late?: true;
   readonly redelivered: boolean;
+  readonly receiptSeq?: number;
   readonly seq: number;
 }
 
@@ -789,6 +790,7 @@ export const consume = <E, R>(
           const meta = {
             ack,
             ackOutcome,
+            receiptSeq: event.receipt.seq,
             redelivered: event.receipt.state === "delivered",
             seq: event.seq,
           };

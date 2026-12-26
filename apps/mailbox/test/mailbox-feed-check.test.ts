@@ -223,7 +223,7 @@ it.effect.prop(
       );
 
       const again =
-        answer === "refused" ? Math.min(passed.length, ASKED_AGAIN) : 0;
+        answer === "settled" ? 0 : Math.min(passed.length, ASKED_AGAIN);
 
       expect(asked).toHaveLength(passed.length + again);
       expect([...new Set(asked)].toSorted()).toEqual(

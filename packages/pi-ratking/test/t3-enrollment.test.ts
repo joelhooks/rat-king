@@ -127,7 +127,7 @@ const quietMailbox = HttpClient.make((request) =>
     HttpClientResponse.fromWeb(
       request,
       request.url.includes("mailbox.list")
-        ? Response.json({ events: [], throughSeq: 0 })
+        ? Response.json({ events: [], throughSeq: 1 })
         : Response.json({ error: "MailboxUnavailable" }, { status: 503 })
     )
   )
@@ -173,10 +173,14 @@ it.live.prop(
 
       const secrets = new Map<string, string>();
 
+      const stateDir = yield* fs.makeTempDirectoryScoped();
       yield* Effect.gen(function* reader() {
         const ratking = yield* RatKing;
 
-        yield* ratking.run(facts, () => Effect.void);
+        yield* ratking.run(
+          { ...facts, showWaiting: () => Effect.succeed(true) },
+          () => Effect.void
+        );
 
         const claimed = yield* ratking.status.pipe(
           Effect.map((status) => status.reader),
@@ -195,10 +199,21 @@ it.live.prop(
         );
 
         expect(JSON.stringify(claimed)).toContain(name);
+        const label = name.replace("/", ".");
+        yield* fs.exists(`${stateDir}/cursors/${label}.json`).pipe(
+          Effect.repeat({
+            schedule: Schedule.spaced("10 millis"),
+            until: (found) => found,
+          }),
+          Effect.timeout("5 seconds")
+        );
+        expect(yield* fs.exists(`${stateDir}/earlier/${label}.json`)).toBe(
+          false
+        );
       }).pipe(
         Effect.provide(
           Layer.merge(
-            harness(yield* fs.makeTempDirectoryScoped(), quietMailbox, [], {
+            harness(stateDir, quietMailbox, [], {
               secrets,
             }),
             config

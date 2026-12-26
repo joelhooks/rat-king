@@ -1,3 +1,4 @@
+import * as Confirm from "@rat-king/lexicon/mailbox.confirmListing";
 import * as Page from "@rat-king/lexicon/mailbox.listPage";
 import * as Waiting from "@rat-king/lexicon/mailbox.listWaiting";
 import * as Mark from "@rat-king/lexicon/mailbox.markRead";
@@ -58,6 +59,25 @@ export const listWaiting = Effect.fn("Mailbox.listWaiting")(
         params: yield* Schema.encodeEffect(Waiting.Params)(params),
       },
       Waiting.Output
+    );
+  },
+  Effect.mapError(clientError)
+);
+
+export const confirmListing = Effect.fn("Mailbox.confirmListing")(
+  function* confirmListing(
+    transport: Transport["Service"],
+    input: Confirm.InputValue
+  ) {
+    return yield* phoneCall(
+      transport,
+      {
+        input: yield* Schema.encodeEffect(Confirm.Input)(input),
+        method: "POST",
+        nsid: Confirm.Method.nsid,
+        params: undefined,
+      },
+      Confirm.Output
     );
   },
   Effect.mapError(clientError)

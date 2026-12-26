@@ -279,6 +279,17 @@ export declare const listWaiting: (transport: {
     readonly nextBeforeSeq?: number;
     readonly throughSeq: number;
 } & import("../lexicon/runtime.js").LexMap, MailboxClientError, never>;
+export declare const confirmListing: (transport: {
+    readonly request: (request: Request) => Effect.Effect<import("../lexicon/transport.js").Response, import("../lexicon/transport-failure.js").TransportFailure>;
+}, input: {
+    readonly exceptions: readonly number[];
+    readonly generation: number;
+    readonly leaseId: string & import("effect/Brand").Brand<"Lexicon:tid">;
+    readonly recipientDid: string & import("effect/Brand").Brand<"Lexicon:did">;
+    readonly throughSeq: number;
+} & import("../lexicon/runtime.js").LexMap) => Effect.Effect<{
+    readonly throughSeq: number;
+} & import("../lexicon/runtime.js").LexMap, MailboxClientError, never>;
 export declare const markRead: (transport: {
     readonly request: (request: Request) => Effect.Effect<import("../lexicon/transport.js").Response, import("../lexicon/transport-failure.js").TransportFailure>;
 }, input: {

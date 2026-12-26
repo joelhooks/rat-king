@@ -78,7 +78,14 @@ export const mail = Effect.fn("Fixture.mail")(
     {
       id,
       sender = "peer",
-    }: { readonly id?: string; readonly sender?: "other" | "peer" } = {}
+      urgent,
+      record,
+    }: {
+      readonly id?: string;
+      readonly sender?: "other" | "peer";
+      readonly urgent?: true;
+      readonly record?: string | undefined;
+    } = {}
   ) {
     const client = yield* prepare({
       endpoint: ENDPOINT,
@@ -93,7 +100,11 @@ export const mail = Effect.fn("Fixture.mail")(
       ...payload,
     });
 
-    const seal = client.seal(who.tester.did, text, { encrypt: false });
+    const seal = client.seal(
+      who.tester.did,
+      record ?? text,
+      urgent === true ? { encrypt: false, urgent } : { encrypt: false }
+    );
 
     const envelope = yield* id === undefined ? seal : withId(id, seal);
 

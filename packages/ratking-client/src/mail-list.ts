@@ -1,6 +1,4 @@
-import { SUMMARY_MAX } from "@rat-king/mailbox-client/payload";
-
-import { clampSummary, normalizeSummary } from "./summary.ts";
+import { formatMailField as field } from "./mail-field.ts";
 
 interface MailListEntry {
   readonly from: string;
@@ -15,14 +13,6 @@ interface MailList {
   readonly more?: string;
   readonly total: number;
 }
-
-const field = (value: string) => {
-  const plain = normalizeSummary(
-    value.replaceAll(/\p{Bidi_Control}/gu, "").replaceAll(/\p{Cc}/gu, " ")
-  );
-
-  return JSON.stringify(clampSummary(plain, SUMMARY_MAX)?.summary ?? plain);
-};
 
 const line = ({ from, id, note, summary }: MailListEntry) =>
   `- ${note === undefined ? "" : `${note}: `}from ${field(from)} · id ${field(id)}${summary === undefined ? "" : ` · summary ${field(summary)}`}`;

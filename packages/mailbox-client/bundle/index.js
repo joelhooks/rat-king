@@ -6537,6 +6537,7 @@ var consume = (mailbox, did, handler, options) => Effect32.scoped(
       const meta = {
         ack,
         ackOutcome,
+        receiptSeq: event.receipt.seq,
         redelivered: event.receipt.state === "delivered",
         seq: event.seq
       };
@@ -7928,220 +7929,88 @@ var prepare = Effect43.fn("Mailbox.prepare")(function* prepare2(options) {
   };
 });
 
-// packages/lexicon/src/mailbox.listPage.ts
-import * as Effect44 from "effect/Effect";
+// packages/lexicon/src/mailbox.confirmListing.ts
 import * as Schema67 from "effect/Schema";
-var Message2 = lexObject(
+var Params24 = Schema67.Undefined;
+var Input23 = lexObject(
   Schema67.Struct({
-    admissionSeq: Schema67.Int.check(
+    exceptions: Schema67.Array(
+      Schema67.Int.check(
+        Schema67.isGreaterThanOrEqualTo(1),
+        Schema67.isLessThanOrEqualTo(9007199254740991)
+      )
+    ).check(Schema67.isMinLength(0), Schema67.isMaxLength(1e4)),
+    generation: Schema67.Int.check(
       Schema67.isGreaterThanOrEqualTo(1),
       Schema67.isLessThanOrEqualTo(9007199254740991)
+    ),
+    leaseId: lexString({ format: "tid", type: "string" }).pipe(
+      Schema67.brand("Lexicon:tid")
+    ),
+    recipientDid: lexString({ format: "did", type: "string" }).pipe(
+      Schema67.brand("Lexicon:did")
+    ),
+    throughSeq: Schema67.Int.check(
+      Schema67.isGreaterThanOrEqualTo(0),
+      Schema67.isLessThanOrEqualTo(9007199254740991)
+    )
+  })
+);
+var Output22 = lexObject(
+  Schema67.Struct({
+    throughSeq: Schema67.Int.check(
+      Schema67.isGreaterThanOrEqualTo(0),
+      Schema67.isLessThanOrEqualTo(9007199254740991)
+    )
+  })
+);
+var ErrorBody22 = XrpcErrorBody;
+var Method23 = {
+  defaults: {},
+  error: ErrorBody22,
+  input: Input23,
+  inputEncoding: "application/json",
+  method: "POST",
+  nsid: "sh.mschf.ratking.mailbox.confirmListing",
+  output: Output22,
+  outputEncoding: "application/json",
+  params: Params24,
+  path: "/xrpc/sh.mschf.ratking.mailbox.confirmListing"
+};
+
+// packages/lexicon/src/mailbox.listPage.ts
+import * as Effect44 from "effect/Effect";
+import * as Schema68 from "effect/Schema";
+var Message2 = lexObject(
+  Schema68.Struct({
+    admissionSeq: Schema68.Int.check(
+      Schema68.isGreaterThanOrEqualTo(1),
+      Schema68.isLessThanOrEqualTo(9007199254740991)
     ),
     envelope: EncryptedEnvelope,
     receipt: Receipt
   })
 );
-var Params24 = lexObject(
-  Schema67.Struct({
-    afterSeq: Schema67.optionalKey(
-      Schema67.Int.check(
-        Schema67.isGreaterThanOrEqualTo(0),
-        Schema67.isLessThanOrEqualTo(9007199254740991)
-      )
-    ),
-    beforeSeq: Schema67.optionalKey(
-      Schema67.Int.check(
-        Schema67.isGreaterThanOrEqualTo(1),
-        Schema67.isLessThanOrEqualTo(9007199254740991)
-      )
-    ),
-    id: Schema67.optionalKey(
-      lexString({
-        description: "Exact admission ID lookup. Do not combine with a sequence cursor.",
-        format: "tid",
-        type: "string"
-      }).pipe(Schema67.brand("Lexicon:tid"))
-    ),
-    limit: Schema67.optionalKey(
-      Schema67.Int.check(
-        Schema67.isGreaterThanOrEqualTo(1),
-        Schema67.isLessThanOrEqualTo(100)
-      )
-    ),
-    recipientDid: lexString({ format: "did", type: "string" }).pipe(
-      Schema67.brand("Lexicon:did")
-    )
-  })
-);
-var Input23 = Schema67.Undefined;
-var Output22 = lexObject(
-  Schema67.Struct({
-    events: Schema67.Array(
-      Schema67.Union([
-        lexObject(
-          Schema67.Struct({
-            $type: Schema67.Literal("sh.mschf.ratking.defs#messageEvent"),
-            admittedAt: Schema67.optionalKey(
-              lexString({
-                description: "On pass redelivery, the mailbox's original admission time for checking the pass, not the time of delivery.",
-                format: "datetime",
-                type: "string"
-              }).pipe(Schema67.brand("Lexicon:datetime"))
-            ),
-            envelope: EncryptedEnvelope,
-            previousSeq: Schema67.optionalKey(
-              Schema67.Int.check(
-                Schema67.isGreaterThanOrEqualTo(0),
-                Schema67.isLessThanOrEqualTo(9007199254740991)
-              )
-            ),
-            receipt: Receipt,
-            seq: Schema67.Int.check(
-              Schema67.isGreaterThanOrEqualTo(1),
-              Schema67.isLessThanOrEqualTo(9007199254740991)
-            )
-          })
-        ),
-        lexObject(
-          Schema67.Struct({
-            $type: Schema67.Literal("sh.mschf.ratking.defs#receiptEvent"),
-            previousSeq: Schema67.optionalKey(
-              Schema67.Int.check(
-                Schema67.isGreaterThanOrEqualTo(0),
-                Schema67.isLessThanOrEqualTo(9007199254740991)
-              )
-            ),
-            receipt: Receipt,
-            seq: Schema67.Int.check(
-              Schema67.isGreaterThanOrEqualTo(1),
-              Schema67.isLessThanOrEqualTo(9007199254740991)
-            )
-          })
-        ),
-        lexObject(
-          Schema67.Struct({
-            $type: Schema67.Literal("sh.mschf.ratking.attention.receipt"),
-            operation: lexString({
-              enum: ["putPreferences", "putStatus"],
-              type: "string"
-            }).pipe(
-              Schema67.decodeTo(Schema67.Literals(["putPreferences", "putStatus"]))
-            ),
-            previousSeq: Schema67.optionalKey(
-              Schema67.Int.check(
-                Schema67.isGreaterThanOrEqualTo(0),
-                Schema67.isLessThanOrEqualTo(9007199254740991)
-              )
-            ),
-            seq: Schema67.Int.check(
-              Schema67.isGreaterThanOrEqualTo(1),
-              Schema67.isLessThanOrEqualTo(9007199254740991)
-            )
-          })
-        ),
-        TaggedMap.check(
-          Schema67.makeFilter(
-            (value) => ![
-              "sh.mschf.ratking.defs#messageEvent",
-              "sh.mschf.ratking.defs#receiptEvent",
-              "sh.mschf.ratking.attention.receipt"
-            ].includes(value.$type),
-            { expected: "unknown union tag only" }
-          )
-        )
-      ])
-    ).check(Schema67.isMinLength(0), Schema67.isMaxLength(100)),
-    latestSeq: Schema67.Int.check(
-      Schema67.isGreaterThanOrEqualTo(0),
-      Schema67.isLessThanOrEqualTo(9007199254740991)
-    ),
-    matchedId: Schema67.optionalKey(
-      lexString({
-        description: "Present when the exact ID lookup ran, even with no matches. The messages array holds one row for each sender who used the ID, in admission order, up to 100.",
-        format: "tid",
-        type: "string"
-      }).pipe(Schema67.brand("Lexicon:tid"))
-    ),
-    messages: Schema67.optionalKey(
-      Schema67.Array(Message2).check(
-        Schema67.isMinLength(0),
-        Schema67.isMaxLength(100)
-      )
-    ),
-    nextAfterSeq: Schema67.optionalKey(
-      Schema67.Int.check(
-        Schema67.isGreaterThanOrEqualTo(1),
-        Schema67.isLessThanOrEqualTo(9007199254740991)
-      )
-    ),
-    nextBeforeSeq: Schema67.optionalKey(
-      Schema67.Int.check(
-        Schema67.isGreaterThanOrEqualTo(1),
-        Schema67.isLessThanOrEqualTo(9007199254740991)
-      )
-    )
-  })
-);
-var ParamsFromQuery13 = lexObject(
-  Schema67.Struct({
-    afterSeq: Schema67.optionalKey(Schema67.FiniteFromString),
-    beforeSeq: Schema67.optionalKey(Schema67.FiniteFromString),
-    id: Schema67.optionalKey(Schema67.String),
-    limit: Schema67.optionalKey(Schema67.FiniteFromString),
-    recipientDid: Schema67.String
-  })
-).pipe(Schema67.decodeTo(Params24));
-var encodeParams25 = Effect44.fn("lexicon.encodeParams")(
-  function* encodeParams26(params) {
-    return entries(
-      yield* Schema67.decodeUnknownEffect(Params2)(
-        yield* Schema67.encodeEffect(ParamsFromQuery13)(params)
-      )
-    );
-  }
-);
-var decodeParams25 = Effect44.fn("lexicon.decodeParams")(
-  function* decodeParams26(entries2) {
-    return yield* Schema67.decodeUnknownEffect(ParamsFromQuery13)(
-      parameters(entries2)
-    );
-  }
-);
-var ErrorBody22 = XrpcErrorBody;
-var Method23 = {
-  defaults: { limit: 50 },
-  error: ErrorBody22,
-  input: Input23,
-  inputEncoding: "",
-  method: "GET",
-  nsid: "sh.mschf.ratking.mailbox.listPage",
-  output: Output22,
-  outputEncoding: "application/json",
-  params: Params24,
-  path: "/xrpc/sh.mschf.ratking.mailbox.listPage"
-};
-
-// packages/lexicon/src/mailbox.listWaiting.ts
-import * as Effect45 from "effect/Effect";
-import * as Schema68 from "effect/Schema";
 var Params25 = lexObject(
   Schema68.Struct({
+    afterSeq: Schema68.optionalKey(
+      Schema68.Int.check(
+        Schema68.isGreaterThanOrEqualTo(0),
+        Schema68.isLessThanOrEqualTo(9007199254740991)
+      )
+    ),
     beforeSeq: Schema68.optionalKey(
       Schema68.Int.check(
         Schema68.isGreaterThanOrEqualTo(1),
         Schema68.isLessThanOrEqualTo(9007199254740991)
       )
     ),
-    generation: Schema68.optionalKey(
-      Schema68.Int.check(
-        Schema68.isGreaterThanOrEqualTo(1),
-        Schema68.isLessThanOrEqualTo(9007199254740991)
-      )
-    ),
-    leaseId: Schema68.optionalKey(
-      lexString({ format: "tid", type: "string" }).pipe(
-        Schema68.brand("Lexicon:tid")
-      )
+    id: Schema68.optionalKey(
+      lexString({
+        description: "Exact admission ID lookup. Do not combine with a sequence cursor.",
+        format: "tid",
+        type: "string"
+      }).pipe(Schema68.brand("Lexicon:tid"))
     ),
     limit: Schema68.optionalKey(
       Schema68.Int.check(
@@ -8151,125 +8020,306 @@ var Params25 = lexObject(
     ),
     recipientDid: lexString({ format: "did", type: "string" }).pipe(
       Schema68.brand("Lexicon:did")
-    ),
-    throughSeq: Schema68.optionalKey(
-      Schema68.Int.check(
-        Schema68.isGreaterThanOrEqualTo(0),
-        Schema68.isLessThanOrEqualTo(9007199254740991)
-      )
     )
   })
 );
 var Input24 = Schema68.Undefined;
 var Output23 = lexObject(
   Schema68.Struct({
-    listed: Schema68.Array(
+    events: Schema68.Array(
+      Schema68.Union([
+        lexObject(
+          Schema68.Struct({
+            $type: Schema68.Literal("sh.mschf.ratking.defs#messageEvent"),
+            admittedAt: Schema68.optionalKey(
+              lexString({
+                description: "On pass redelivery, the mailbox's original admission time for checking the pass, not the time of delivery.",
+                format: "datetime",
+                type: "string"
+              }).pipe(Schema68.brand("Lexicon:datetime"))
+            ),
+            envelope: EncryptedEnvelope,
+            previousSeq: Schema68.optionalKey(
+              Schema68.Int.check(
+                Schema68.isGreaterThanOrEqualTo(0),
+                Schema68.isLessThanOrEqualTo(9007199254740991)
+              )
+            ),
+            receipt: Receipt,
+            seq: Schema68.Int.check(
+              Schema68.isGreaterThanOrEqualTo(1),
+              Schema68.isLessThanOrEqualTo(9007199254740991)
+            )
+          })
+        ),
+        lexObject(
+          Schema68.Struct({
+            $type: Schema68.Literal("sh.mschf.ratking.defs#receiptEvent"),
+            previousSeq: Schema68.optionalKey(
+              Schema68.Int.check(
+                Schema68.isGreaterThanOrEqualTo(0),
+                Schema68.isLessThanOrEqualTo(9007199254740991)
+              )
+            ),
+            receipt: Receipt,
+            seq: Schema68.Int.check(
+              Schema68.isGreaterThanOrEqualTo(1),
+              Schema68.isLessThanOrEqualTo(9007199254740991)
+            )
+          })
+        ),
+        lexObject(
+          Schema68.Struct({
+            $type: Schema68.Literal("sh.mschf.ratking.attention.receipt"),
+            operation: lexString({
+              enum: ["putPreferences", "putStatus"],
+              type: "string"
+            }).pipe(
+              Schema68.decodeTo(Schema68.Literals(["putPreferences", "putStatus"]))
+            ),
+            previousSeq: Schema68.optionalKey(
+              Schema68.Int.check(
+                Schema68.isGreaterThanOrEqualTo(0),
+                Schema68.isLessThanOrEqualTo(9007199254740991)
+              )
+            ),
+            seq: Schema68.Int.check(
+              Schema68.isGreaterThanOrEqualTo(1),
+              Schema68.isLessThanOrEqualTo(9007199254740991)
+            )
+          })
+        ),
+        TaggedMap.check(
+          Schema68.makeFilter(
+            (value) => ![
+              "sh.mschf.ratking.defs#messageEvent",
+              "sh.mschf.ratking.defs#receiptEvent",
+              "sh.mschf.ratking.attention.receipt"
+            ].includes(value.$type),
+            { expected: "unknown union tag only" }
+          )
+        )
+      ])
+    ).check(Schema68.isMinLength(0), Schema68.isMaxLength(100)),
+    latestSeq: Schema68.Int.check(
+      Schema68.isGreaterThanOrEqualTo(0),
+      Schema68.isLessThanOrEqualTo(9007199254740991)
+    ),
+    matchedId: Schema68.optionalKey(
+      lexString({
+        description: "Present when the exact ID lookup ran, even with no matches. The messages array holds one row for each sender who used the ID, in admission order, up to 100.",
+        format: "tid",
+        type: "string"
+      }).pipe(Schema68.brand("Lexicon:tid"))
+    ),
+    messages: Schema68.optionalKey(
+      Schema68.Array(Message2).check(
+        Schema68.isMinLength(0),
+        Schema68.isMaxLength(100)
+      )
+    ),
+    nextAfterSeq: Schema68.optionalKey(
       Schema68.Int.check(
         Schema68.isGreaterThanOrEqualTo(1),
         Schema68.isLessThanOrEqualTo(9007199254740991)
       )
-    ).check(Schema68.isMinLength(0), Schema68.isMaxLength(100)),
-    messages: Schema68.Array(Message2).check(
-      Schema68.isMinLength(0),
-      Schema68.isMaxLength(100)
     ),
     nextBeforeSeq: Schema68.optionalKey(
       Schema68.Int.check(
         Schema68.isGreaterThanOrEqualTo(1),
         Schema68.isLessThanOrEqualTo(9007199254740991)
       )
-    ),
-    throughSeq: Schema68.Int.check(
-      Schema68.isGreaterThanOrEqualTo(0),
-      Schema68.isLessThanOrEqualTo(9007199254740991)
     )
   })
 );
-var ParamsFromQuery14 = lexObject(
+var ParamsFromQuery13 = lexObject(
   Schema68.Struct({
+    afterSeq: Schema68.optionalKey(Schema68.FiniteFromString),
     beforeSeq: Schema68.optionalKey(Schema68.FiniteFromString),
-    generation: Schema68.optionalKey(Schema68.FiniteFromString),
-    leaseId: Schema68.optionalKey(Schema68.String),
+    id: Schema68.optionalKey(Schema68.String),
     limit: Schema68.optionalKey(Schema68.FiniteFromString),
-    recipientDid: Schema68.String,
-    throughSeq: Schema68.optionalKey(Schema68.FiniteFromString)
+    recipientDid: Schema68.String
   })
 ).pipe(Schema68.decodeTo(Params25));
-var encodeParams27 = Effect45.fn("lexicon.encodeParams")(
-  function* encodeParams28(params) {
+var encodeParams25 = Effect44.fn("lexicon.encodeParams")(
+  function* encodeParams26(params) {
     return entries(
       yield* Schema68.decodeUnknownEffect(Params2)(
-        yield* Schema68.encodeEffect(ParamsFromQuery14)(params)
+        yield* Schema68.encodeEffect(ParamsFromQuery13)(params)
       )
     );
   }
 );
-var decodeParams27 = Effect45.fn("lexicon.decodeParams")(
-  function* decodeParams28(entries2) {
-    return yield* Schema68.decodeUnknownEffect(ParamsFromQuery14)(
+var decodeParams25 = Effect44.fn("lexicon.decodeParams")(
+  function* decodeParams26(entries2) {
+    return yield* Schema68.decodeUnknownEffect(ParamsFromQuery13)(
       parameters(entries2)
     );
   }
 );
 var ErrorBody23 = XrpcErrorBody;
 var Method24 = {
-  defaults: { limit: 100 },
+  defaults: { limit: 50 },
   error: ErrorBody23,
   input: Input24,
   inputEncoding: "",
   method: "GET",
-  nsid: "sh.mschf.ratking.mailbox.listWaiting",
+  nsid: "sh.mschf.ratking.mailbox.listPage",
   output: Output23,
   outputEncoding: "application/json",
   params: Params25,
-  path: "/xrpc/sh.mschf.ratking.mailbox.listWaiting"
+  path: "/xrpc/sh.mschf.ratking.mailbox.listPage"
 };
 
-// packages/lexicon/src/mailbox.markRead.ts
+// packages/lexicon/src/mailbox.listWaiting.ts
+import * as Effect45 from "effect/Effect";
 import * as Schema69 from "effect/Schema";
-var Params26 = Schema69.Undefined;
-var Input25 = lexObject(
+var Params26 = lexObject(
   Schema69.Struct({
+    beforeSeq: Schema69.optionalKey(
+      Schema69.Int.check(
+        Schema69.isGreaterThanOrEqualTo(1),
+        Schema69.isLessThanOrEqualTo(9007199254740991)
+      )
+    ),
+    generation: Schema69.optionalKey(
+      Schema69.Int.check(
+        Schema69.isGreaterThanOrEqualTo(1),
+        Schema69.isLessThanOrEqualTo(9007199254740991)
+      )
+    ),
+    leaseId: Schema69.optionalKey(
+      lexString({ format: "tid", type: "string" }).pipe(
+        Schema69.brand("Lexicon:tid")
+      )
+    ),
+    limit: Schema69.optionalKey(
+      Schema69.Int.check(
+        Schema69.isGreaterThanOrEqualTo(1),
+        Schema69.isLessThanOrEqualTo(100)
+      )
+    ),
     recipientDid: lexString({ format: "did", type: "string" }).pipe(
       Schema69.brand("Lexicon:did")
     ),
-    upToSeq: Schema69.Int.check(
+    throughSeq: Schema69.optionalKey(
+      Schema69.Int.check(
+        Schema69.isGreaterThanOrEqualTo(0),
+        Schema69.isLessThanOrEqualTo(9007199254740991)
+      )
+    )
+  })
+);
+var Input25 = Schema69.Undefined;
+var Output24 = lexObject(
+  Schema69.Struct({
+    listed: Schema69.Array(
+      Schema69.Int.check(
+        Schema69.isGreaterThanOrEqualTo(1),
+        Schema69.isLessThanOrEqualTo(9007199254740991)
+      )
+    ).check(Schema69.isMinLength(0), Schema69.isMaxLength(100)),
+    messages: Schema69.Array(Message2).check(
+      Schema69.isMinLength(0),
+      Schema69.isMaxLength(100)
+    ),
+    nextBeforeSeq: Schema69.optionalKey(
+      Schema69.Int.check(
+        Schema69.isGreaterThanOrEqualTo(1),
+        Schema69.isLessThanOrEqualTo(9007199254740991)
+      )
+    ),
+    throughSeq: Schema69.Int.check(
       Schema69.isGreaterThanOrEqualTo(0),
       Schema69.isLessThanOrEqualTo(9007199254740991)
     )
   })
 );
-var Output24 = lexObject(
+var ParamsFromQuery14 = lexObject(
   Schema69.Struct({
-    marked: Schema69.Int.check(
-      Schema69.isGreaterThanOrEqualTo(0),
-      Schema69.isLessThanOrEqualTo(9007199254740991)
-    ),
-    more: Schema69.Boolean
+    beforeSeq: Schema69.optionalKey(Schema69.FiniteFromString),
+    generation: Schema69.optionalKey(Schema69.FiniteFromString),
+    leaseId: Schema69.optionalKey(Schema69.String),
+    limit: Schema69.optionalKey(Schema69.FiniteFromString),
+    recipientDid: Schema69.String,
+    throughSeq: Schema69.optionalKey(Schema69.FiniteFromString)
   })
+).pipe(Schema69.decodeTo(Params26));
+var encodeParams27 = Effect45.fn("lexicon.encodeParams")(
+  function* encodeParams28(params) {
+    return entries(
+      yield* Schema69.decodeUnknownEffect(Params2)(
+        yield* Schema69.encodeEffect(ParamsFromQuery14)(params)
+      )
+    );
+  }
+);
+var decodeParams27 = Effect45.fn("lexicon.decodeParams")(
+  function* decodeParams28(entries2) {
+    return yield* Schema69.decodeUnknownEffect(ParamsFromQuery14)(
+      parameters(entries2)
+    );
+  }
 );
 var ErrorBody24 = XrpcErrorBody;
 var Method25 = {
-  defaults: {},
+  defaults: { limit: 100 },
   error: ErrorBody24,
   input: Input25,
-  inputEncoding: "application/json",
-  method: "POST",
-  nsid: "sh.mschf.ratking.mailbox.markRead",
+  inputEncoding: "",
+  method: "GET",
+  nsid: "sh.mschf.ratking.mailbox.listWaiting",
   output: Output24,
   outputEncoding: "application/json",
   params: Params26,
+  path: "/xrpc/sh.mschf.ratking.mailbox.listWaiting"
+};
+
+// packages/lexicon/src/mailbox.markRead.ts
+import * as Schema70 from "effect/Schema";
+var Params27 = Schema70.Undefined;
+var Input26 = lexObject(
+  Schema70.Struct({
+    recipientDid: lexString({ format: "did", type: "string" }).pipe(
+      Schema70.brand("Lexicon:did")
+    ),
+    upToSeq: Schema70.Int.check(
+      Schema70.isGreaterThanOrEqualTo(0),
+      Schema70.isLessThanOrEqualTo(9007199254740991)
+    )
+  })
+);
+var Output25 = lexObject(
+  Schema70.Struct({
+    marked: Schema70.Int.check(
+      Schema70.isGreaterThanOrEqualTo(0),
+      Schema70.isLessThanOrEqualTo(9007199254740991)
+    ),
+    more: Schema70.Boolean
+  })
+);
+var ErrorBody25 = XrpcErrorBody;
+var Method26 = {
+  defaults: {},
+  error: ErrorBody25,
+  input: Input26,
+  inputEncoding: "application/json",
+  method: "POST",
+  nsid: "sh.mschf.ratking.mailbox.markRead",
+  output: Output25,
+  outputEncoding: "application/json",
+  params: Params27,
   path: "/xrpc/sh.mschf.ratking.mailbox.markRead"
 };
 
 // packages/mailbox-client/src/inbox.ts
-import { Effect as Effect46, Option as Option8, Schema as Schema70 } from "effect";
-var ErrorBody25 = Schema70.Struct({ error: Schema70.String });
+import { Effect as Effect46, Option as Option8, Schema as Schema71 } from "effect";
+var ErrorBody26 = Schema71.Struct({ error: Schema71.String });
 var phoneCall = Effect46.fn("Mailbox.phoneCall")(function* phoneCall2(transport, request, schema) {
   const response = yield* transport.request(request);
   if (response.kind !== "json" || response.status !== 200) {
     const error = Option8.getOrUndefined(
-      Schema70.decodeUnknownOption(ErrorBody25)(response.body)
+      Schema71.decodeUnknownOption(ErrorBody26)(response.body)
     )?.error;
     return yield* new MailboxClientError({
       ...error === void 0 ? void 0 : { error },
@@ -8277,7 +8327,7 @@ var phoneCall = Effect46.fn("Mailbox.phoneCall")(function* phoneCall2(transport,
       status: response.status
     });
   }
-  return yield* Schema70.decodeUnknownEffect(schema)(response.body);
+  return yield* Schema71.decodeUnknownEffect(schema)(response.body);
 }, Effect46.mapError(clientError));
 var listPage = Effect46.fn("Mailbox.listPage")(function* listPage2(transport, params) {
   return yield* phoneCall(
@@ -8285,10 +8335,10 @@ var listPage = Effect46.fn("Mailbox.listPage")(function* listPage2(transport, pa
     {
       input: void 0,
       method: "GET",
-      nsid: Method23.nsid,
-      params: yield* Schema70.encodeEffect(Params24)(params)
+      nsid: Method24.nsid,
+      params: yield* Schema71.encodeEffect(Params25)(params)
     },
-    Output22
+    Output23
   );
 }, Effect46.mapError(clientError));
 var listWaiting = Effect46.fn("Mailbox.listWaiting")(
@@ -8298,10 +8348,25 @@ var listWaiting = Effect46.fn("Mailbox.listWaiting")(
       {
         input: void 0,
         method: "GET",
-        nsid: Method24.nsid,
-        params: yield* Schema70.encodeEffect(Params25)(params)
+        nsid: Method25.nsid,
+        params: yield* Schema71.encodeEffect(Params26)(params)
       },
-      Output23
+      Output24
+    );
+  },
+  Effect46.mapError(clientError)
+);
+var confirmListing = Effect46.fn("Mailbox.confirmListing")(
+  function* confirmListing2(transport, input) {
+    return yield* phoneCall(
+      transport,
+      {
+        input: yield* Schema71.encodeEffect(Input23)(input),
+        method: "POST",
+        nsid: Method23.nsid,
+        params: void 0
+      },
+      Output22
     );
   },
   Effect46.mapError(clientError)
@@ -8310,12 +8375,12 @@ var markRead = Effect46.fn("Mailbox.markRead")(function* markRead2(transport, in
   return yield* phoneCall(
     transport,
     {
-      input: yield* Schema70.encodeEffect(Input25)(input),
+      input: yield* Schema71.encodeEffect(Input26)(input),
       method: "POST",
-      nsid: Method25.nsid,
+      nsid: Method26.nsid,
       params: void 0
     },
-    Output24
+    Output25
   );
 }, Effect46.mapError(clientError));
 export {
@@ -8344,6 +8409,7 @@ export {
   attentionBytes,
   authenticateClaims,
   base64url2 as base64url,
+  confirmListing,
   consumerMachine,
   defaultPreferences,
   defaultStatus,

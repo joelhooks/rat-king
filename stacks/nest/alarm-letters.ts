@@ -46,6 +46,7 @@ export const Letter = Schema.Struct({
   number: Schema.Int,
   overtaken: Schema.optionalKey(Schema.Finite),
   recipient: Schema.String,
+  seen: Schema.optionalKey(Schema.Boolean),
   sender: Schema.String,
   verdict: Schema.optionalKey(Verdict),
 });
@@ -72,7 +73,7 @@ export const FeedNotes = Schema.Struct({
 
 export type FeedNotesValue = typeof FeedNotes.Type;
 
-export type Answer = "missing" | "settled" | "unknown" | "waiting";
+export type Answer = "listed" | "missing" | "settled" | "unknown" | "waiting";
 
 export const letterKey = ({
   id,
@@ -263,6 +264,9 @@ export const startOver = (
   recent: end,
 });
 
+const isNew = ({ seen, verdict }: LetterValue) =>
+  verdict === undefined && seen !== true;
+
 export const overdueLetters = (
   { behind, doubt, letters }: FeedNotesValue,
   now: number
@@ -272,14 +276,14 @@ export const overdueLetters = (
       overtaken !== undefined && now - overtaken >= OVERTAKEN_MS
   );
 
-  const open = due.filter(({ verdict }) => verdict === "unchecked");
+  const open = due.filter((letter) => !isNew(letter));
   const turn = Math.floor(now / MINUTE_MS) * ASKED_AGAIN;
   const from = turn % Math.max(open.length, 1);
 
   return behind || doubt
     ? []
     : [
-        ...due.filter(({ verdict }) => verdict === undefined),
+        ...due.filter(isNew),
         ...[...open.slice(from), ...open.slice(0, from)].slice(0, ASKED_AGAIN),
       ];
 };
@@ -291,6 +295,19 @@ const verdictOf = (
 ): readonly LetterValue[] => {
   if (answer === "settled") {
     return [];
+  }
+
+  if (
+    answer === "unknown" &&
+    (letter.seen !== undefined || letter.verdict !== undefined)
+  ) {
+    return [letter.seen === false ? { ...letter, seen: true } : letter];
+  }
+
+  if (answer === "listed") {
+    const { judged: _judged, verdict: _verdict, ...silent } = letter;
+
+    return [{ ...silent, seen: true }];
   }
 
   const verdicts = {
@@ -309,10 +326,28 @@ export const judgeLetters = (
   answers: ReadonlyMap<string, Answer>,
   now: number
 ): FeedNotesValue => {
+  const unlisted = new Set(
+    notes.letters.flatMap((letter) => {
+      const answer = answers.get(letterKey(letter));
+
+      return letter.seen === true &&
+        letter.verdict === undefined &&
+        (answer === "waiting" || answer === "missing")
+        ? [letter.recipient]
+        : [];
+    })
+  );
+
   const letters = notes.letters.flatMap((letter) => {
     const answer = answers.get(letterKey(letter));
 
-    return answer === undefined ? [letter] : verdictOf(letter, answer, now);
+    if (answer !== undefined) {
+      return verdictOf(letter, answer, now);
+    }
+
+    return letter.seen === true && unlisted.has(letter.recipient)
+      ? [{ ...letter, seen: false }]
+      : [letter];
   });
 
   return {
@@ -333,10 +368,10 @@ export const waitingMailboxes = (
     ...new Set(
       letters
         .filter(
-          ({ at, verdict }) =>
-            verdict === undefined &&
-            now - at >= OVERTAKEN_MS &&
-            now - at < DAY_MS
+          (letter) =>
+            isNew(letter) &&
+            now - letter.at >= OVERTAKEN_MS &&
+            now - letter.at < DAY_MS
         )
         .map(({ recipient }) => recipient)
     ),

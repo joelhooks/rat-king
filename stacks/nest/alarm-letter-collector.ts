@@ -42,7 +42,7 @@ const factOf = (config: StageConfigValue, notes: FeedNotesValue) =>
   );
 
 const answers = {
-  listed: "settled",
+  listed: "listed",
   notHere: "missing",
   settled: "settled",
   waiting: "waiting",

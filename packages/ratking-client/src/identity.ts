@@ -36,6 +36,7 @@ import type { FlushReport } from "./outbox.ts";
 import type { ReaderState } from "./ratking.ts";
 import { locateIdentitySecret, SecretStore } from "./secrets.ts";
 import type { ShownBy } from "./shared-id.ts";
+import type { WaitingList } from "./waiting-list.ts";
 
 export class IdentityError extends Schema.TaggedError<IdentityError>()(
   "IdentityError",
@@ -43,6 +44,7 @@ export class IdentityError extends Schema.TaggedError<IdentityError>()(
 ) {}
 
 export interface SessionFacts {
+  readonly showWaiting?: (list: WaitingList) => Effect.Effect<boolean>;
   readonly session: string;
   readonly disabled?: boolean;
   readonly fork?: ForkIdentity | undefined;

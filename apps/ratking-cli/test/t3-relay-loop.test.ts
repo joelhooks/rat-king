@@ -6079,6 +6079,11 @@ it.effect(
         yield* tick;
         expect(states()).toEqual(["expired", "acked"]);
         expect(
+          mailbox.calls.some(({ nsid }) =>
+            /\.(?:listWaiting|confirmListing)$/u.test(nsid)
+          )
+        ).toBe(false);
+        expect(
           mailbox.calls.filter(({ nsid }) => nsid.endsWith(".ack"))
         ).toHaveLength(2);
         expect(failures).toEqual([]);

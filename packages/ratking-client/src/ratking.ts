@@ -5,6 +5,7 @@ import type * as AttentionStatus from "@rat-king/lexicon/attention.status";
 import * as Defs from "@rat-king/lexicon/defs";
 import * as ListNames from "@rat-king/lexicon/identity.listNames";
 import * as Retire from "@rat-king/lexicon/identity.retireName";
+import * as Confirm from "@rat-king/lexicon/mailbox.confirmListing";
 import * as InboxPage from "@rat-king/lexicon/mailbox.listPage";
 import * as Waiting from "@rat-king/lexicon/mailbox.listWaiting";
 import * as Runtime from "@rat-king/lexicon/runtime";
@@ -13,6 +14,7 @@ import { Transport } from "@rat-king/lexicon/transport";
 import type { Request as XrpcRequest } from "@rat-king/lexicon/transport";
 import { signedTurn } from "@rat-king/lexicon/turns";
 import {
+  confirmListing,
   listPage,
   listWaiting,
   MailboxClientError,
@@ -162,6 +164,7 @@ import {
   sameReaderIdentity,
 } from "./reader-journal.ts";
 import { lockReader, readerLeaseJournal } from "./reader-lease.ts";
+import { beginList, recoverList } from "./reader-list.ts";
 import {
   boundIntake,
   intakeTimeout,
@@ -235,6 +238,8 @@ import { unopenedNotice } from "./unopened-notice.ts";
 import type { UnopenedNotice } from "./unopened-notice.ts";
 import { setUnopenedAside } from "./unopened.ts";
 import { waitingLetters } from "./waiting-letters.ts";
+
+export type { WaitingList } from "./waiting-list.ts";
 
 export const NotDeliveredCode = Schema.Literals([
   "NotConfigured",
@@ -694,6 +699,8 @@ export interface Delivered extends Admitted, RecipientWarnings {
 }
 
 interface FrontLoops {
+  readonly closed: (mail: MailRef) => Effect.Effect<boolean>;
+  readonly transferred: (mail: MailRef) => Effect.Effect<boolean>;
   readonly answered: (
     names: readonly string[]
   ) => Effect.Effect<void, NotDelivered>;
@@ -883,7 +890,8 @@ interface RelayRoute {
     redelivered: boolean
   ) => Effect.Effect<void, NotDelivered>;
   readonly record: (
-    inbound: InboundRecord
+    inbound: InboundRecord,
+    local?: Deliver
   ) => Effect.Effect<void, NotDelivered>;
 }
 
@@ -2345,13 +2353,198 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       })
     );
 
+  const classify = Effect.fn("RatKing.classify")(function* classify(
+    own: Self,
+    message: OpenedMessage,
+    how: Seen = "arrived"
+  ) {
+    const { inbound, payload } = yield* inboundOf(own, message);
+
+    const record = Option.isNone(payload)
+      ? yield* decodeRecord(message.body)
+      : Option.none<LexiconRecordValue>();
+
+    yield* threads.remember(inbound, how);
+
+    if (Option.isNone(record)) {
+      return inbound;
+    }
+
+    const direct: InboundRecord = {
+      alarmCrashDid: settings.alarmCrashDid,
+      cc: inbound.cc,
+      did: inbound.did,
+      encrypted: message.encrypted ?? true,
+      from: inbound.from,
+      id: inbound.id,
+      record: record.value,
+      replyTo: inbound.replyTo,
+      verified: inbound.verified,
+    };
+
+    if (inbound.sender !== undefined) {
+      Object.assign(direct, { sender: inbound.sender });
+    }
+
+    if (inbound.sharedId !== undefined) {
+      Object.assign(direct, { sharedId: inbound.sharedId });
+    }
+
+    if (message.expiresAt !== undefined) {
+      Object.assign(direct, { expiresAt: message.expiresAt });
+    }
+
+    if (inbound.reply !== undefined) {
+      Object.assign(direct, { reply: inbound.reply });
+    }
+
+    if (inbound.thread !== undefined) {
+      Object.assign(direct, { thread: inbound.thread });
+    }
+
+    return direct;
+  });
+
+  const openPeeked = Effect.fn("RatKing.openPeeked")(function* openPeeked(
+    own: Self,
+    client: Prepared,
+    {
+      envelope,
+      receipt,
+      seq,
+    }: Pick<Defs.MessageEventValue, "envelope" | "receipt" | "seq">,
+    refreshed?: Set<string>
+  ) {
+    const opened = yield* client.open(envelope, receipt).pipe(
+      Effect.catch((error) => {
+        if (refreshed?.has(envelope.aad.senderDid) === true) {
+          return Effect.fail(error);
+        }
+
+        refreshed?.add(envelope.aad.senderDid);
+
+        return client.refresh(envelope.aad.senderDid).pipe(
+          Effect.andThen(client.open(envelope, receipt)),
+          Effect.mapError(() => error)
+        );
+      }),
+      Effect.result
+    );
+
+    if (Result.isFailure(opened)) {
+      return Result.fail({
+        id: envelope.aad.messageId,
+        reason: opened.failure.reason,
+        senderDid: envelope.aad.senderDid,
+        seq,
+      });
+    }
+
+    const message = opened.success;
+
+    return Result.succeed({
+      encrypted: message.encrypted ?? true,
+      received: yield* classify(own, message, "looked"),
+      redelivered: receipt.state === "delivered",
+      seq,
+      state: receipt.state,
+    });
+  });
+
+  const waitingBatch = Effect.fn("RatKing.waitingBatch")(function* waitingBatch(
+    own: Self,
+    held?: LeaseFence,
+    fixedHead?: number
+  ) {
+    const events: (Defs.MessageEventValue & {
+      readonly $type: "sh.mschf.ratking.defs#messageEvent";
+    })[] = [];
+
+    const listed = new Set<number>();
+    let throughSeq: number | undefined = fixedHead;
+    let beforeSeq: number | undefined;
+
+    do {
+      const params = yield* Schema.decodeUnknownEffect(Waiting.Params)({
+        recipientDid: own.did,
+        ...(held === undefined
+          ? undefined
+          : { generation: held.generation, leaseId: held.leaseId }),
+        ...(throughSeq === undefined ? undefined : { throughSeq }),
+        ...(beforeSeq === undefined ? undefined : { beforeSeq }),
+      }).pipe(
+        Effect.mapError(
+          () => new MailboxClientError({ reason: "Invalid waiting mail query" })
+        )
+      );
+
+      const firstPage = throughSeq === undefined;
+
+      const page: Waiting.OutputValue | null = yield* Transport.use(
+        (transport) => listWaiting(transport, params)
+      ).pipe(
+        Effect.provide(
+          transportLayer(
+            settings.endpoint,
+            `${settings.serviceDid.replace(/#mailbox$/u, "")}#mailbox`,
+            own.identity
+          )
+        ),
+        Effect.provideService(HttpClient.HttpClient, http),
+        Effect.catchIf(
+          (failure) =>
+            firstPage &&
+            failure.status === 404 &&
+            failure.error === "InvalidRequest",
+          () =>
+            Effect.logWarning(
+              "This mailbox does not support listWaiting. Reading only the first 1,000 events; later waiting letters may be missing."
+            ).pipe(Effect.as(null))
+        )
+      );
+
+      if (page === null) {
+        return null;
+      }
+
+      if (
+        (throughSeq !== undefined && page.throughSeq !== throughSeq) ||
+        (page.nextBeforeSeq !== undefined &&
+          page.nextBeforeSeq >
+            (beforeSeq === undefined ? page.throughSeq : beforeSeq - 1))
+      ) {
+        return yield* new MailboxClientError({
+          reason: "Waiting mail cursor did not advance",
+        });
+      }
+
+      for (const seq of page.listed) {
+        listed.add(seq);
+      }
+
+      for (const { admissionSeq, envelope, receipt } of page.messages) {
+        events.push({
+          $type: "sh.mschf.ratking.defs#messageEvent",
+          envelope,
+          receipt,
+          seq: admissionSeq,
+        });
+      }
+
+      ({ throughSeq, nextBeforeSeq: beforeSeq } = page);
+    } while (beforeSeq !== undefined);
+
+    return { events: events.toReversed(), listed, throughSeq };
+  });
+
   const consumeOnce = (
     own: Self,
     facts: SessionFacts,
     route: RelayRoute,
     refreshAttention: AttentionApi["refresh"],
     startedAt: number,
-    budget: IntakeBudget
+    budget: IntakeBudget,
+    startup: { offered: boolean; head?: number; readonly kept: RelayRoute }
   ) =>
     Effect.gen(function* consumeLease() {
       const leases = path.join(settings.state, "leases", "readers");
@@ -2381,9 +2574,33 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
       const saved = yield* readCursor(own.name);
 
-      const afterSeq = Option.isSome(saved) ? saved.value : yield* client.head;
+      const afterSeq = Option.isSome(saved)
+        ? saved.value
+        : (startup.head ?? (yield* client.head));
+
+      const show = facts.t3Thread === undefined ? facts.showWaiting : undefined;
+
+      const file = path.join(
+        settings.state,
+        "earlier",
+        `${provisionLabel(own.name)}.json`
+      );
+
+      const listFailure = Effect.logWarning(
+        "Earlier mail could not be listed. Use ratking inbox to check."
+      );
 
       if (Option.isNone(saved)) {
+        startup.head = afterSeq;
+
+        if (show !== undefined && afterSeq > 0) {
+          yield* beginList(file, own.did, afterSeq).pipe(
+            Effect.provideService(FileSystem.FileSystem, fs),
+            Effect.provideService(Path.Path, path),
+            Effect.catch(() => listFailure)
+          );
+        }
+
         yield* writeCursor(own.name, afterSeq);
       }
 
@@ -2590,6 +2807,79 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
             );
             yield* Effect.addFinalizer(() => ackRetries.lastTry);
             freshStartReason = Option.none();
+
+            if (show !== undefined && !startup.offered) {
+              const refreshed = new Set<string>();
+
+              const prepared = yield* recoverList({
+                boundary: (through) => {
+                  startup.head ??= through;
+                },
+                confirm: (throughSeq, exceptions) =>
+                  Schema.decodeUnknownEffect(Confirm.Input)({
+                    exceptions,
+                    generation: lease.generation,
+                    leaseId: lease.leaseId,
+                    recipientDid: own.did,
+                    throughSeq,
+                  }).pipe(
+                    Effect.flatMap((input) =>
+                      Transport.use((transport) =>
+                        confirmListing(transport, input)
+                      )
+                    ),
+                    Effect.provide(
+                      transportLayer(
+                        settings.endpoint,
+                        `${settings.serviceDid.replace(/#mailbox$/u, "")}#mailbox`,
+                        own.identity
+                      )
+                    ),
+                    Effect.provideService(HttpClient.HttpClient, http),
+                    Effect.asVoid
+                  ),
+                fetch: (through) =>
+                  waitingBatch(own, lease, through).pipe(
+                    Effect.map((batch) =>
+                      batch === null
+                        ? null
+                        : {
+                            events: batch.events.toReversed(),
+                            listed: batch.listed,
+                          }
+                    )
+                  ),
+                file,
+                head: afterSeq,
+                open: (event) =>
+                  openPeeked(own, client, event, refreshed).pipe(
+                    Effect.map((result) =>
+                      Result.isSuccess(result) ? result.success.received : null
+                    )
+                  ),
+                recipient: own.did,
+                show: (list) =>
+                  Effect.suspend(() => {
+                    startup.offered = true;
+
+                    return show(list);
+                  }),
+              }).pipe(
+                Effect.provideService(FileSystem.FileSystem, fs),
+                Effect.provideService(Path.Path, path),
+                Effect.timeout("10 seconds"),
+                Effect.catchCause(() => listFailure.pipe(Effect.as(null)))
+              );
+
+              if (prepared !== null) {
+                yield* prepared.pipe(
+                  Effect.provideService(FileSystem.FileSystem, fs),
+                  Effect.provideService(Path.Path, path),
+                  Effect.catchCause(() => listFailure),
+                  Effect.forkScoped
+                );
+              }
+            }
           }).pipe(
             Effect.tapError((failure) =>
               Effect.logError("Reader restoration failed", failure)
@@ -2742,7 +3032,16 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       yield* client
         .consume(
           (message, meta) =>
-            intake(own, route)(message, meta).pipe(
+            intake(
+              own,
+              show !== undefined &&
+                startup.head !== undefined &&
+                meta.redelivered &&
+                meta.receiptSeq !== undefined &&
+                meta.receiptSeq <= startup.head
+                ? startup.kept
+                : route
+            )(message, meta).pipe(
               Deadline.timeoutOrElse({
                 duration: Deadline.REQUEST_MS,
                 orElse: () =>
@@ -4610,7 +4909,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         return {
           message: (inbound: Inbound, settled: boolean) =>
             deliver(inbound, settled),
-          record: (inbound: InboundRecord) =>
+          record: (inbound: InboundRecord, local?: Deliver) =>
             Effect.gen(function* staffRecord() {
               const accepted = yield* deliverRelay(config, own.name, inbound, {
                 claim: underOwnId,
@@ -4619,7 +4918,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
                     relayed.set(received.id, inbound.id);
                   }).pipe(
                     Effect.andThen(
-                      deliver(
+                      (local ?? deliver)(
                         received,
                         settled,
                         acknowledgeShown(own.name, received, inbound.id)
@@ -4894,7 +5193,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           router
             .receive(inbound, settled, encrypted, redelivered)
             .pipe(Effect.asVoid),
-        record: (inbound: InboundRecord) =>
+        record: (inbound: InboundRecord, local?: Deliver) =>
           Effect.gen(function* routeThreadRecord() {
             const relay = settings.relays.find(
               (entry) => entry.to === own.name
@@ -4911,6 +5210,12 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
             ) {
               relayed.set(original.value.id, inbound.id);
               yield* threads.remember(original.value);
+
+              if (local !== undefined) {
+                yield* fallback.record(inbound, local);
+
+                return;
+              }
 
               const passed = yield* router.receive(
                 original.value,
@@ -4959,21 +5264,21 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
       return {
         message: base.message,
-        record: (inbound) =>
+        record: (inbound, local) =>
           Effect.gen(function* projectThreadRecord() {
             const projected = yield* underOwnIds(
               projectThread(settings, own.name, inbound)
             );
 
             if (Option.isNone(projected)) {
-              yield* base.record(inbound);
+              yield* base.record(inbound, local);
 
               return;
             }
 
             relayed.set(projected.value.id, inbound.id);
             yield* threads.remember(projected.value);
-            yield* deliver(
+            yield* (local ?? deliver)(
               projected.value,
               false,
               acknowledgeShown(own.name, projected.value, inbound.id)
@@ -5354,9 +5659,19 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       yield* waitForClaim(own.name);
     }
 
-    const route = yield* supervise(
-      Option.some(own.name),
-      routing(own, (inbound, settled, ack) =>
+    const wouldRelay = (inbound: Inbound) =>
+      inbound.noReply !== true &&
+      inbound.askSummary === undefined &&
+      inbound.kind !== "data" &&
+      settings.relays.some(
+        (relay) =>
+          relay.name === own.name &&
+          !(inbound.verified && inbound.from === relay.to)
+      );
+
+    const handoff =
+      (local: boolean, forwarded = false): Deliver =>
+      (inbound, settled, ack) =>
         Effect.gen(function* deliverAttention() {
           const levers: Levers = { ...(yield* attention.levers) };
           const owner = facts.owner ?? Option.none<string>();
@@ -5368,18 +5683,37 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           const sourceId = relayed.get(inbound.id) ?? inbound.id;
           const canRead = yield* stageDelivery(own.name, inbound, sourceId);
 
+          const names =
+            !("record" in inbound) && injects(inbound, settled)
+              ? forwardNames(inbound, levers).filter(
+                  (name) => name !== own.name && name !== inbound.from
+                )
+              : [];
+
+          const withheld =
+            local &&
+            !("record" in inbound) &&
+            (names.length > 0 ||
+              wouldRelay(inbound) ||
+              settings.threadRouting?.some(
+                (router) => router.name === own.name
+              ) === true);
+
+          const item = withheld
+            ? {
+                ...inbound,
+                body: `Not forwarded: this retry predates startup and ${forwarded ? "went out before" : "may have gone out before"}.\n${inbound.body}`,
+              }
+            : inbound;
+
           yield* deliver(
-            { ...inbound, levers },
+            { ...item, levers },
             settled,
             ack ?? acknowledgeShown(own.name, inbound),
             Option.getOrUndefined(canRead)
           );
 
-          if (!("record" in inbound) && injects(inbound, settled)) {
-            const names = forwardNames(inbound, levers).filter(
-              (name) => name !== own.name && name !== inbound.from
-            );
-
+          if (!local && !("record" in inbound)) {
             yield* Effect.forEach(
               names,
               (name) =>
@@ -5403,8 +5737,39 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
               { discard: true }
             ).pipe(Effect.forkIn(lifetime));
           }
-        })
-      )
+        });
+
+    const route = yield* supervise(
+      Option.some(own.name),
+      routing(own, handoff(false))
+    );
+
+    const local = handoff(true);
+
+    const journalRelay = settings.relays.some(
+      (relay) => relay.name === own.name && relay.mode === "front"
+    )
+      ? yield* Ref.get(front)
+      : Option.none<FrontLoops>();
+
+    const localMessage = Effect.fn("RatKing.localMessage")(
+      function* localMessage(inbound: Inbound, settled: boolean) {
+        if (Option.isSome(journalRelay)) {
+          if (yield* journalRelay.value.closed(inbound)) {
+            yield* consumeAck(inbound.id);
+
+            return;
+          }
+
+          if (yield* journalRelay.value.transferred(inbound)) {
+            yield* handoff(true, true)(inbound, settled);
+
+            return;
+          }
+        }
+
+        yield* local(inbound, settled);
+      }
     );
 
     yield* journal.nudges.pipe(
@@ -5444,8 +5809,24 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       Effect.forkScoped
     );
 
+    const startup = {
+      kept: {
+        message: localMessage,
+        record: (inbound) => route.record(inbound, local),
+      } satisfies RelayRoute,
+      offered: false,
+    };
+
     const consumeAttempt = boundIntake((budget) =>
-      consumeOnce(own, facts, route, attention.refresh, startedAt, budget)
+      consumeOnce(
+        own,
+        facts,
+        route,
+        attention.refresh,
+        startedAt,
+        budget,
+        startup
+      )
     );
 
     const worker = supervise(
@@ -5572,97 +5953,6 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
       return yield* Effect.addFinalizer(() => retireHeartbeat);
     });
-
-  const classify = Effect.fn("RatKing.classify")(function* classify(
-    own: Self,
-    message: OpenedMessage,
-    how: Seen = "arrived"
-  ) {
-    const { inbound, payload } = yield* inboundOf(own, message);
-
-    const record = Option.isNone(payload)
-      ? yield* decodeRecord(message.body)
-      : Option.none<LexiconRecordValue>();
-
-    yield* threads.remember(inbound, how);
-
-    if (Option.isNone(record)) {
-      return inbound;
-    }
-
-    const direct: InboundRecord = {
-      alarmCrashDid: settings.alarmCrashDid,
-      cc: inbound.cc,
-      did: inbound.did,
-      encrypted: message.encrypted ?? true,
-      from: inbound.from,
-      id: inbound.id,
-      record: record.value,
-      replyTo: inbound.replyTo,
-      verified: inbound.verified,
-    };
-
-    if (inbound.sender !== undefined) {
-      Object.assign(direct, { sender: inbound.sender });
-    }
-
-    if (inbound.sharedId !== undefined) {
-      Object.assign(direct, { sharedId: inbound.sharedId });
-    }
-
-    if (message.expiresAt !== undefined) {
-      Object.assign(direct, { expiresAt: message.expiresAt });
-    }
-
-    if (inbound.reply !== undefined) {
-      Object.assign(direct, { reply: inbound.reply });
-    }
-
-    if (inbound.thread !== undefined) {
-      Object.assign(direct, { thread: inbound.thread });
-    }
-
-    return direct;
-  });
-
-  const openPeeked = Effect.fn("RatKing.openPeeked")(function* openPeeked(
-    own: Self,
-    client: Prepared,
-    {
-      envelope,
-      receipt,
-      seq,
-    }: Pick<Defs.MessageEventValue, "envelope" | "receipt" | "seq">
-  ) {
-    const opened = yield* client.open(envelope, receipt).pipe(
-      Effect.catch((error) =>
-        client.refresh(envelope.aad.senderDid).pipe(
-          Effect.andThen(client.open(envelope, receipt)),
-          Effect.mapError(() => error)
-        )
-      ),
-      Effect.result
-    );
-
-    if (Result.isFailure(opened)) {
-      return Result.fail({
-        id: envelope.aad.messageId,
-        reason: opened.failure.reason,
-        senderDid: envelope.aad.senderDid,
-        seq,
-      });
-    }
-
-    const message = opened.success;
-
-    return Result.succeed({
-      encrypted: message.encrypted ?? true,
-      received: yield* classify(own, message, "looked"),
-      redelivered: receipt.state === "delivered",
-      seq,
-      state: receipt.state,
-    });
-  });
 
   const readPage = Effect.fn("RatKing.readPage")(function* readPage(
     options: ReadPageOptions
@@ -6087,83 +6377,6 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         )
       )
     );
-  });
-
-  const waitingBatch = Effect.fn("RatKing.waitingBatch")(function* waitingBatch(
-    own: Self,
-    held?: LeaseFence
-  ) {
-    const events: Batch["events"][number][] = [];
-    let throughSeq: number | undefined;
-    let beforeSeq: number | undefined;
-
-    do {
-      const params = yield* Schema.decodeUnknownEffect(Waiting.Params)({
-        recipientDid: own.did,
-        ...(held === undefined
-          ? undefined
-          : { generation: held.generation, leaseId: held.leaseId }),
-        ...(throughSeq === undefined ? undefined : { throughSeq }),
-        ...(beforeSeq === undefined ? undefined : { beforeSeq }),
-      }).pipe(
-        Effect.mapError(
-          () => new MailboxClientError({ reason: "Invalid waiting mail query" })
-        )
-      );
-
-      const firstPage = throughSeq === undefined;
-
-      const page: Waiting.OutputValue | null = yield* Transport.use(
-        (transport) => listWaiting(transport, params)
-      ).pipe(
-        Effect.provide(
-          transportLayer(
-            settings.endpoint,
-            `${settings.serviceDid.replace(/#mailbox$/u, "")}#mailbox`,
-            own.identity
-          )
-        ),
-        Effect.provideService(HttpClient.HttpClient, http),
-        Effect.catchIf(
-          (failure) =>
-            firstPage &&
-            failure.status === 404 &&
-            failure.error === "InvalidRequest",
-          () =>
-            Effect.logWarning(
-              "This mailbox does not support listWaiting. Reading only the first 1,000 events; later waiting letters may be missing."
-            ).pipe(Effect.as(null))
-        )
-      );
-
-      if (page === null) {
-        return null;
-      }
-
-      if (
-        (throughSeq !== undefined && page.throughSeq !== throughSeq) ||
-        (page.nextBeforeSeq !== undefined &&
-          page.nextBeforeSeq >
-            (beforeSeq === undefined ? page.throughSeq : beforeSeq - 1))
-      ) {
-        return yield* new MailboxClientError({
-          reason: "Waiting mail cursor did not advance",
-        });
-      }
-
-      for (const { admissionSeq, envelope, receipt } of page.messages) {
-        events.push({
-          $type: "sh.mschf.ratking.defs#messageEvent",
-          envelope,
-          receipt,
-          seq: admissionSeq,
-        });
-      }
-
-      ({ throughSeq, nextBeforeSeq: beforeSeq } = page);
-    } while (beforeSeq !== undefined);
-
-    return { events: events.toReversed(), throughSeq } satisfies Batch;
   });
 
   const unsettledPage = Effect.fn("RatKing.unsettledPage")(

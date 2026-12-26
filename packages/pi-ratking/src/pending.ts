@@ -237,6 +237,10 @@ class ShownIndex extends Set<string> {
   }
 
   record(entry: Carried) {
+    if (entry.customType === "ratking_waiting_list") {
+      return;
+    }
+
     for (const id of shownIn(entry)) {
       if (!this.has(id)) {
         this.order.set(id, this.size);
