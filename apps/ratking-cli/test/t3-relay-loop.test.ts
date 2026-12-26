@@ -2,6 +2,8 @@ import { DatabaseSync } from "node:sqlite";
 
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
+import * as Lease from "@rat-king/lexicon/runtime.lease";
+import { MailboxClientError, RatKingMailbox } from "@rat-king/mailbox-client";
 import { settingsLayer } from "@rat-king/ratking-client/config";
 import { Directory } from "@rat-king/ratking-client/directory";
 import { didFor, secretName } from "@rat-king/ratking-client/name";
@@ -35,10 +37,12 @@ import {
   Sink,
   Stream,
 } from "effect";
+import { HttpClient, HttpClientResponse } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { TestClock } from "effect/testing";
 import { expect, vi } from "vitest";
 
+import { consume } from "../../../packages/mailbox-client/src/consume.ts";
 import { identity } from "../../../packages/mailbox-client/test/identity.ts";
 import { harness } from "../../../packages/pi-ratking/test/harness.ts";
 import { t3Cards } from "../../../packages/ratking-client/test/t3-cards.ts";
@@ -49,6 +53,7 @@ import {
   configuration,
   discover,
   notifyDesk,
+  readerAttempts,
   readerWarning,
   relaySeat,
   seatReplies,
@@ -275,6 +280,7 @@ interface State {
   urgentSenders?: readonly string[];
   ready: boolean;
   noticeDesk?: string;
+  switchNote?: string;
   threadDesk?: string | undefined;
   settle: string;
   status: string;
@@ -653,6 +659,10 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
 
       if (state.personSenders !== undefined) {
         Object.assign(config, { personSenders: state.personSenders });
+      }
+
+      if (state.switchNote !== undefined) {
+        Object.assign(config, { switchNote: state.switchNote });
       }
 
       if (state.noticeDesk !== undefined) {
@@ -1121,6 +1131,7 @@ it.effect(
       yield* fs.writeFileString(
         file,
         JSON.stringify({
+          switchNote: path.join(dir, "switching.json"),
           threads: {
             [record.name]: {
               block: ["other"],
@@ -1144,6 +1155,7 @@ it.effect(
         const config = yield* read;
 
         expect(config.threads?.[record.name]?.block).toEqual(["other"]);
+        expect(config.switchNote).toBe(path.join(dir, "switching.json"));
 
         yield* read;
       }).pipe(Effect.provide(Layer.merge(provider, capture)));
@@ -3635,6 +3647,184 @@ it.effect.prop(
     }).pipe(Effect.scoped)
 );
 
+it.effect.prop(
+  "failed acquisitions are counted per reader, with a separate warning for another holder",
+  [Schema.Int.check(Schema.isBetween({ maximum: 20, minimum: 2 }))],
+  ([failed]) =>
+    Effect.gen(function* acquisition() {
+      const attempts = readerAttempts();
+      const lines: string[] = [];
+
+      const lease = yield* Schema.decodeUnknownEffect(Lease.Main)({
+        did: "did:web:agent.example.invalid",
+        expiresAt: "1970-01-01T00:05:00.000Z",
+        generation: 2,
+        harness: {
+          $type: "sh.mschf.ratking.runtime.lease#other",
+          kind: "test",
+          sessionId: "reader",
+        },
+        issuedAt: "1970-01-01T00:00:00.000Z",
+        leaseId: "3mxcx45mn7sex",
+      });
+
+      const run = (name: string, reason?: string) =>
+        Effect.gen(function* reader() {
+          const attempt = attempts.start(name);
+
+          const client = yield* RatKingMailbox.pipe(
+            Effect.provide(
+              Layer.mock(RatKingMailbox, {
+                lease: {
+                  acquire: () =>
+                    reason === undefined
+                      ? Effect.succeed(lease)
+                      : Effect.fail(
+                          new MailboxClientError({ error: reason, reason })
+                        ),
+                  release: () => Effect.void,
+                  renew: () => Effect.never,
+                  resolve: () => Effect.succeed(lease),
+                },
+                watch: () => Stream.never,
+              })
+            )
+          );
+
+          const reading = consume(client, lease.did, () => Effect.void, {
+            acquireLog: attempt.acquireLog,
+            failOnHeld: true,
+            harness: lease.harness,
+            leaseName: name,
+          }).pipe(Effect.catch(attempt.warn));
+
+          if (reason !== undefined) {
+            yield* reading;
+
+            return;
+          }
+
+          const fiber = yield* Effect.forkScoped(reading);
+          yield* TestClock.adjust(1);
+          yield* Fiber.interrupt(fiber);
+        }).pipe(
+          Effect.provide(
+            Logger.layer([
+              Logger.make(({ message }) => {
+                lines.push(String(message));
+              }),
+            ])
+          )
+        );
+
+      for (let i = 0; i < failed; i += 1) {
+        yield* run("one", "MailboxUnavailable");
+      }
+
+      yield* run("one", "Forbidden");
+      yield* run("one", "MailboxUnavailable");
+      yield* run("one", "Forbidden");
+      yield* run("two", "MailboxUnavailable");
+      yield* run("one", "LeaseHeld");
+      yield* run("one", "LeaseHeld");
+      yield* run("two");
+      yield* run("one");
+      yield* run("one", "MailboxUnavailable");
+      expect(
+        lines.filter((line) => line.startsWith("lease acquire-failed"))
+      ).toEqual([
+        expect.stringMatching(/name=one .*MailboxUnavailable/u),
+        expect.stringMatching(/name=one .*Forbidden/u),
+        expect.stringMatching(/name=two .*MailboxUnavailable/u),
+        expect.stringMatching(/name=one .*LeaseHeld/u),
+        expect.stringMatching(/name=one .*MailboxUnavailable/u),
+      ]);
+      expect(lines.filter((line) => line.startsWith("lease acquire "))).toEqual(
+        [
+          expect.stringMatching(/name=two .*attempts=1"/u),
+          expect.stringContaining(`attempts=${failed + 5}"`),
+        ]
+      );
+      expect(
+        lines.some(
+          (line) =>
+            line.includes("will retry") || line.includes("acquire-attempt")
+        )
+      ).toBe(false);
+    }).pipe(Effect.scoped),
+  { arbitrary: { runs: 5 } }
+);
+
+it.effect(
+  "long absences repeat the refusal and unrelated reader faults still warn",
+  () =>
+    Effect.gen(function* absence() {
+      const attempts = readerAttempts();
+      const lines: string[] = [];
+
+      const capture = Logger.layer([
+        Logger.make(({ message }) => {
+          lines.push(String(message));
+        }),
+      ]);
+
+      const fail = () =>
+        attempts.start("one").acquireLog.firstFailure("LeaseHeld");
+
+      expect(fail()).toBe(true);
+      expect(Array.from({ length: 239 }, fail).some(Boolean)).toBe(false);
+      const last = attempts.start("one");
+      expect(last.acquireLog.firstFailure("LeaseHeld")).toBe(true);
+      expect(last.acquireLog.recovered()).toBe(241);
+      yield* last
+        .warn(new RelayFault({ reason: "Lease expired" }))
+        .pipe(Effect.provide(capture));
+      expect(lines).toEqual([expect.stringContaining("reader is unavailable")]);
+      expect(fail()).toBe(true);
+      attempts.prune([]);
+      expect(attempts.start("one").retrying).toBe(false);
+    })
+);
+
+it.effect(
+  "stagger failed readers without delaying new seats or launching removed seats",
+  () =>
+    Effect.gen(function* spread() {
+      const fibers = yield* FiberMap.make<string>();
+
+      const seats = Array.from({ length: 32 }, (_, i) => ({
+        record,
+        thread: thread + i,
+      }));
+
+      const retries = new Set(seats.map((seat) => seat.thread));
+      const starts = new Map<string, number>();
+
+      const launch = (seat: { readonly thread: string }) =>
+        Effect.gen(function* start() {
+          starts.set(seat.thread, yield* Clock.currentTimeMillis);
+
+          return yield* Effect.never;
+        });
+
+      yield* discover({
+        fibers,
+        launch,
+        retries,
+        seats: [...seats, { record, thread }],
+      });
+      yield* TestClock.adjust(0);
+      expect([...starts.keys()]).toEqual([thread]);
+      yield* discover({ fibers, launch, retries, seats: seats.slice(1) });
+      yield* TestClock.adjust(5000);
+      expect(starts.size).toBe(32);
+      expect(
+        new Set([...starts.values()].map((ms) => Math.floor(ms / 1000))).size
+      ).toBeGreaterThan(2);
+      expect(retries.size).toBe(0);
+    }).pipe(Effect.scoped, Random.withSeed("restart"))
+);
+
 const minute = 60_000;
 
 const Arrivals = Schema.Array(
@@ -5020,6 +5210,206 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
+const duringUpdate = Effect.fn("Test.duringUpdate")(function* duringUpdate(
+  latency: readonly number[] = []
+) {
+  const rig = yield* busyRig();
+  const fs = yield* FileSystem.FileSystem;
+  const path = `${yield* fs.makeTempDirectoryScoped()}/switch.json`;
+  const missing = yield* Effect.flip(fs.readFileString(path));
+  rig.state.switchNote = path;
+
+  const status = {
+    checks: Array.of<number>(),
+    hang: false,
+    reason: "T3 thread show failed",
+    text: "",
+  };
+
+  rig.state.check = () =>
+    Effect.gen(function* failedShow() {
+      yield* Effect.sleep(latency[status.checks.length] ?? 0);
+      status.checks.push(yield* Clock.currentTimeMillis);
+
+      return yield* new RelayFault({ reason: status.reason });
+    });
+  yield* Effect.forkScoped(
+    rig.loop.pipe(
+      Effect.provideService(FileSystem.FileSystem, {
+        ...fs,
+        readFileString: (file) =>
+          Effect.suspend(() => {
+            if (file !== path || status.text === "") {
+              return Effect.fail(missing);
+            }
+
+            if (status.hang) {
+              return Effect.never;
+            }
+
+            return Effect.succeed(status.text);
+          }),
+      })
+    )
+  );
+  yield* tick;
+  const stop = yield* Clock.currentTimeMillis;
+  status.text = JSON.stringify({
+    at: stop / 1000 - 1200,
+    down: stop / 1000,
+    phase: "stopping",
+  });
+
+  const warnings = () =>
+    rig.actual.notices.filter((text) =>
+      text.includes("failed consecutive passes")
+    );
+
+  return { rig, status, stop, warnings };
+});
+
+it.effect(
+  "the installer still reports downtime after restart until T3 answers",
+  () =>
+    Effect.gen(function* replay() {
+      const stopped = Date.parse("2026-12-26T03:19:04-08:00");
+      yield* TestClock.setTime(stopped - 15_000);
+      const { rig, status, warnings } = yield* duringUpdate([4000, 2000, 1000]);
+      yield* rig.add(1, "vip");
+      yield* TestClock.adjust(31_000);
+      status.text = JSON.stringify({
+        down: stopped / 1000 + 0.125,
+        phase: "checking",
+      });
+      yield* TestClock.adjust(6000);
+      expect(status.checks).toEqual([
+        stopped + 4000,
+        stopped + 21_000,
+        stopped + 37_000,
+      ]);
+      expect(warnings()).toHaveLength(0);
+      status.text = JSON.stringify({ down: null, phase: "checking" });
+      yield* tick;
+      expect(warnings()).toHaveLength(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "removing the switch note ends the grace on the next failed pass",
+  () =>
+    Effect.gen(function* removed() {
+      const { rig, status, warnings } = yield* duringUpdate();
+      yield* rig.add(1, "vip");
+      yield* TestClock.adjust(60_000);
+      expect(warnings()).toHaveLength(0);
+      status.text = "";
+      yield* tick;
+      expect(warnings()).toHaveLength(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "a fresh switch does not postpone a stranded urgent letter already held before the stop",
+  () =>
+    Effect.gen(function* urgentBeforeStop() {
+      const { rig, status, warnings } = yield* duringUpdate();
+      yield* rig.add(1, "vip");
+      yield* TestClock.adjust("10 minutes");
+      status.text = JSON.stringify({
+        down: (yield* Clock.currentTimeMillis) / 1000,
+      });
+      yield* TestClock.adjust("6 minutes");
+      expect(warnings()).toHaveLength(0);
+      expect(
+        rig.actual.notices.some((text) => text.includes("urgent mail stranded"))
+      ).toBe(true);
+      expect(rig.actual.acked).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "a leftover switch note defers only the pass alarm, until fifteen minutes from the stop",
+  () =>
+    Effect.gen(function* cleanStop() {
+      const { rig, status, warnings } = yield* duringUpdate();
+      yield* rig.add(1, "vip");
+      yield* TestClock.adjust(899_999);
+      expect(status.checks.length).toBeGreaterThan(3);
+      expect(warnings()).toHaveLength(0);
+      expect(
+        rig.actual.notices.some((text) =>
+          text.includes("still held beyond deadline")
+        )
+      ).toBe(true);
+      yield* TestClock.adjust(1);
+      expect(warnings()).toHaveLength(1);
+      yield* TestClock.adjust("1 minute");
+      expect(warnings()).toHaveLength(1);
+      expect(
+        rig.actual.notices.some((text) => text.includes("urgent mail stranded"))
+      ).toBe(true);
+      expect(rig.actual.acked).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
+  "disabled",
+  "missing",
+  "broken",
+  "future",
+  "unknown",
+  "zero",
+  "string",
+  "hanging",
+  "mixed",
+] as const)("T3 still warns on the third failed pass: %s", (kind) =>
+  Effect.gen(function* ordinary() {
+    const { rig, status, stop, warnings } = yield* duringUpdate();
+
+    if (kind === "disabled") {
+      delete rig.state.switchNote;
+    }
+
+    if (kind === "missing") {
+      rig.state.switchNote = "/other";
+    }
+
+    if (kind === "broken") {
+      status.text = "{";
+    }
+
+    if (kind === "future") {
+      status.text = JSON.stringify({ down: stop / 1000 + 30.001 });
+    }
+
+    if (kind === "unknown") {
+      status.text = '{"down":false}';
+    }
+
+    if (kind === "zero") {
+      status.text = '{"down":0}';
+    }
+
+    if (kind === "string") {
+      status.text = JSON.stringify({ down: String(stop / 1000) });
+    }
+
+    status.hang = kind === "hanging";
+
+    if (kind === "mixed") {
+      status.reason = "T3 thread show disagrees with the projection";
+    }
+
+    yield* rig.add(1, "vip");
+    yield* tick;
+    status.reason = "T3 thread show failed";
+    expect(warnings()).toHaveLength(0);
+    yield* TestClock.adjust(17_000);
+    expect(status.checks).toHaveLength(3);
+    expect(warnings()).toHaveLength(1);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
 it.effect(
   "while the journal can't save that a notice went out, each notice still goes once and within its limits, and a later restart doesn't repeat it",
   () =>
@@ -5995,6 +6385,115 @@ const settles = (done: () => boolean, times = 500) =>
       Effect.repeat({ times, until: () => Effect.sync(done) })
     )
   );
+
+it.effect.each([true, false])(
+  "the relay reader reports failed acquisitions and backs off only for relay Inbox.follow: %s",
+  (relay) =>
+    Effect.gen(function* relayRetry() {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped();
+      const who = yield* people;
+      const mailbox = fakeMailbox([]);
+      const logs: string[] = [];
+      let refused = true;
+      const times: number[] = [];
+
+      const http = HttpClient.make((request) =>
+        Effect.gen(function* outage() {
+          const method = new URL(request.url).pathname;
+
+          if (method.endsWith(".renewLease")) {
+            times.push(yield* Clock.currentTimeMillis);
+          } else if (!refused || !method.endsWith(".acquireLease")) {
+            return yield* mailbox.http.execute(request);
+          }
+
+          return HttpClientResponse.fromWeb(
+            request,
+            Response.json(
+              { error: "MailboxUnavailable", message: "offline" },
+              { status: 503 }
+            )
+          );
+        })
+      );
+
+      const wiring = harness(dir, http, [], { secrets: seeded(who) });
+      yield* Effect.gen(function* exercise() {
+        const inbox = yield* Inbox;
+        yield* inbox.attach("tester");
+        const attempts = readerAttempts();
+
+        const launch = () => {
+          const follow = attempts.start("tester").follow(inbox);
+
+          return busyRig(
+            relay
+              ? follow
+              : (deliver, { ready, retrying, session }) =>
+                  follow(deliver, { ready, retrying, session })
+          );
+        };
+
+        const first = yield* launch();
+        expect(yield* Effect.isFailure(first.loop)).toBe(true);
+        refused = false;
+        const next = yield* launch();
+        yield* Effect.forkScoped(next.loop);
+
+        const acquired = () =>
+          logs.some((line) => line.includes("lease acquire name="));
+
+        yield* settles(acquired);
+        expect(
+          logs.filter((line) => line.includes("lease acquire name="))
+        ).toEqual([
+          expect.stringContaining("acquired after failed attempts=1"),
+        ]);
+        yield* TestClock.adjust(150_000);
+        yield* settles(() =>
+          logs.some((line) => line.includes("lease renew-failed "))
+        );
+        yield* TestClock.adjust(1000);
+        yield* settles(() => times.length >= 2);
+
+        if (!relay) {
+          expect(
+            logs.some((line) => line.includes("lease renew-attempt "))
+          ).toBe(true);
+
+          return;
+        }
+
+        expect(times).toHaveLength(2);
+        expect(times[0]).toBe(150_000);
+        expect(times[1]).toBeGreaterThanOrEqual(150_500);
+        expect(times[1]).toBeLessThanOrEqual(151_000);
+        expect(
+          logs.filter((line) => line.includes("lease renew-attempt "))
+        ).toEqual([]);
+        expect(
+          logs.filter((line) => line.includes("lease renew-failed "))
+        ).toHaveLength(1);
+      }).pipe(
+        Effect.provide(
+          Layer.merge(
+            wiring.pipe(Layer.provideMerge(socketLayer)),
+            Logger.layer([
+              Logger.make(({ message }) => {
+                logs.push(String(message));
+              }),
+            ])
+          )
+        )
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(NodeServices.layer),
+      Random.withSeed(949)
+    ),
+  30_000
+);
 
 const passesUntil = (done: () => boolean) =>
   tick.pipe(

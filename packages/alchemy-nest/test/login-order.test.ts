@@ -832,6 +832,44 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
+it.effect(
+  "a deploy cut off while it saves the record leaves the last record in force and the next one can save its own",
+  () =>
+    Effect.gen(function* cutOff() {
+      const { fs, go } = yield* workspace;
+      const second = build("new", "b");
+
+      yield* go(second, Option.none()).pipe(
+        Effect.flatMap((checked) => publishInOrder(checked, Effect.void))
+      );
+
+      const died = yield* go(second, Option.none()).pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          writeFileString: (path, text, options) =>
+            fs
+              .writeFileString(path, text.slice(0, 20), options)
+              .pipe(Effect.andThen(Effect.die("cut off"))),
+        }),
+        Effect.exit
+      );
+
+      expect(Exit.hasDies(died)).toBe(true);
+
+      const refused = yield* go(build("old", "a"), Option.none()).pipe(
+        Effect.flip
+      );
+
+      expect(refused.message).toContain(
+        "because bbbbbbbbbbbb (tokens_by_expiry) may still be running."
+      );
+
+      yield* go(build("both", "c"), Option.none()).pipe(
+        Effect.flatMap((checked) => publishInOrder(checked, Effect.void))
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
 it.effect("a build may be named the way a stage names it", () =>
   Effect.gen(function* names() {
     const { go } = yield* workspace;

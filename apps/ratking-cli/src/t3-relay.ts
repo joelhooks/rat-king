@@ -118,6 +118,7 @@ const RelayConfig = Schema.fromJsonString(
     probeSeat: Schema.optionalKey(ProbeSeat),
     probeSocket: Schema.optionalKey(Schema.NonEmptyString),
     quietMinutes: Schema.optionalKey(PositiveInt),
+    switchNote: Schema.optionalKey(Schema.Unknown),
     threadAllowlist: Schema.optionalKey(Schema.Array(AgentName)),
     threads: Schema.optionalKey(Schema.Record(AgentName, Policy)),
     urgentHintMinutes: Schema.optionalKey(Schema.Unknown),
@@ -128,6 +129,34 @@ const RelayConfig = Schema.fromJsonString(
 const sweep = "15 seconds";
 
 const interval = Schedule.spaced(sweep);
+
+const SwitchNote = Schema.fromJsonString(
+  Schema.Struct({ down: Schema.Finite })
+);
+
+const plannedStop = (file: (typeof RelayConfig.Type)["switchNote"]) =>
+  Effect.gen(function* readSwitch() {
+    if (!Schema.is(Schema.String)(file) || file.trim() === "") {
+      return false;
+    }
+
+    const fs = yield* Effect.serviceOption(FileSystem.FileSystem);
+
+    if (Option.isNone(fs)) {
+      return false;
+    }
+
+    const { down } = yield* fs.value
+      .readFileString(file)
+      .pipe(Effect.flatMap(Schema.decodeUnknownEffect(SwitchNote)));
+
+    const age = (yield* Clock.currentTimeMillis) - down * 1000;
+
+    return down > 0 && age >= 0 && age < 15 * 60_000;
+  }).pipe(
+    Effect.timeout(1000),
+    Effect.orElseSucceed(() => false)
+  );
 
 const alarmAfter = 3;
 
@@ -750,6 +779,8 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
   let failures = 0;
 
+  let onlyShowFailures = true;
+  let switchNote: unknown;
   let terminalPasses = 0;
 
   let strandedOpen = false;
@@ -2202,6 +2233,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
   const pass = Effect.gen(function* pass() {
     const config = yield* readConfig;
+    ({ switchNote } = config);
 
     const enabled =
       wakeEnabled(config, name) &&
@@ -2272,14 +2304,21 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
         Effect.gen(function* failedPass() {
           yield* serving.clear;
           terminalPasses = 0;
+          const reason = reasonOf(failure);
+          onlyShowFailures =
+            (failures === 0 || onlyShowFailures) &&
+            reason === "T3 thread show failed";
           failures += 1;
 
           yield* Effect.logWarning(
             "T3 relay pass failed; unsettled mail stays held",
-            { name, reason: reasonOf(failure) }
+            { name, reason }
           );
 
-          if (failures >= alarmAfter) {
+          if (
+            failures >= alarmAfter &&
+            !(onlyShowFailures && (yield* plannedStop(switchNote)))
+          ) {
             const now = yield* Clock.currentTimeMillis;
 
             yield* alarm(
@@ -2333,12 +2372,22 @@ type Seat = Effect.Success<typeof eligibleSeats>[number];
 export const discover = Effect.fn("T3Relay.discover")(function* discover({
   fibers,
   launch,
+  retries,
   seats,
 }: {
+  readonly retries?: Set<string>;
   readonly fibers: FiberMap.FiberMap<string>;
   readonly launch: (seat: Seat) => Effect.Effect<void>;
   readonly seats: readonly Seat[];
 }) {
+  if (retries !== undefined) {
+    for (const thread of retries) {
+      if (!seats.some((seat) => seat.thread === thread)) {
+        retries.delete(thread);
+      }
+    }
+  }
+
   for (const [thread] of fibers) {
     if (!seats.some((seat) => seat.thread === thread)) {
       yield* FiberMap.remove(fibers, thread);
@@ -2347,7 +2396,18 @@ export const discover = Effect.fn("T3Relay.discover")(function* discover({
 
   for (const seat of seats) {
     if (!(yield* FiberMap.has(fibers, seat.thread))) {
-      yield* FiberMap.run(fibers, seat.thread, launch(seat));
+      const pause =
+        retries?.delete(seat.thread) === true
+          ? Random.nextIntBetween(1, 5001).pipe(
+              Effect.flatMap((ms) => Effect.sleep(ms))
+            )
+          : Effect.void;
+
+      yield* FiberMap.run(
+        fibers,
+        seat.thread,
+        pause.pipe(Effect.andThen(launch(seat)))
+      );
     }
   }
 });
@@ -2677,7 +2737,74 @@ export const readerWarning = (
       });
 };
 
-export const seatReplies = (name: string) =>
+export const readerAttempts = () => {
+  const attemptsPerHour = 240;
+  const pending = new Map<string, { failed: number; reasons: Set<string> }>();
+
+  const prune = (seats: readonly Seat[]) => {
+    const active = new Set<string>(seats.map((seat) => seat.record.name));
+
+    for (const name of pending.keys()) {
+      if (!active.has(name)) {
+        pending.delete(name);
+      }
+    }
+  };
+
+  const start = (name: string) => {
+    let refused = false;
+
+    const acquireLog = {
+      firstFailure: (reason: string) => {
+        refused = true;
+
+        const absence = pending.get(name) ?? {
+          failed: 0,
+          reasons: new Set<string>(),
+        };
+
+        if (absence.failed % attemptsPerHour === 0) {
+          absence.reasons.clear();
+        }
+
+        const report = !absence.reasons.has(reason);
+        absence.reasons.add(reason);
+        absence.failed += 1;
+        pending.set(name, absence);
+
+        return report;
+      },
+      recovered: () => {
+        refused = false;
+        const count = pending.get(name)?.failed ?? 0;
+        pending.delete(name);
+
+        return count;
+      },
+    };
+
+    return {
+      acquireLog,
+      follow:
+        (inbox: Inbox["Service"]): SeatOptions["follow"] =>
+        (deliver, options) =>
+          inbox
+            .follow(deliver, { ...options, acquireLog })
+            .pipe(
+              Effect.mapError(
+                () => new RelayFault({ reason: "T3 relay reader unavailable" })
+              )
+            ),
+      retrying: pending.has(name),
+      warn: (failure: { readonly _tag: string }) =>
+        refused ? Effect.void : readerWarning(failure, name),
+    };
+  };
+
+  return { prune, start };
+};
+
+export const seatReplies = (name: string, retrying = false) =>
   Effect.context<Effect.Services<ReturnType<typeof sentBy>>>().pipe(
     Effect.map((services) =>
       sentBy(name).pipe(
@@ -2689,10 +2816,12 @@ export const seatReplies = (name: string) =>
     ),
     Effect.tap(
       Effect.flatMap((found) =>
-        Effect.logInfo("T3 relay read the thread's sent log", {
-          name,
-          replies: found.length,
-        })
+        retrying
+          ? Effect.void
+          : Effect.logInfo("T3 relay read the thread's sent log", {
+              name,
+              replies: found.length,
+            })
       )
     )
   );
@@ -2809,8 +2938,14 @@ export const relay = Effect.gen(function* relay() {
 
   let failures = 0;
 
-  const launch = (seat: Seat) =>
-    Effect.gen(function* launchSeat() {
+  const retries = new Set<string>();
+
+  const attempts = readerAttempts();
+
+  const launch = (seat: Seat) => {
+    const attempt = attempts.start(seat.record.name);
+
+    return Effect.gen(function* launchSeat() {
       const inbox = yield* Inbox;
 
       const ratking = yield* RatKing;
@@ -2819,14 +2954,7 @@ export const relay = Effect.gen(function* relay() {
       yield* relaySeat({
         ...seat,
         adapter,
-        follow: (deliver, options) =>
-          inbox
-            .follow(deliver, options)
-            .pipe(
-              Effect.mapError(
-                () => new RelayFault({ reason: "T3 relay reader unavailable" })
-              )
-            ),
+        follow: attempt.follow(inbox),
         gone: markThreadGone(seat.thread, seat.record.row).pipe(
           Effect.provideService(
             FileSystem.FileSystem,
@@ -2840,7 +2968,7 @@ export const relay = Effect.gen(function* relay() {
         hints,
         readConfig,
         receipts,
-        replies: yield* seatReplies(seat.record.name),
+        replies: yield* seatReplies(seat.record.name, attempt.retrying),
         sendNotice: notifyDesk(seat.record, ratking),
         sentBySelf: (id) =>
           inbox
@@ -2851,13 +2979,19 @@ export const relay = Effect.gen(function* relay() {
     }).pipe(
       Effect.provide(clientLayer),
       Effect.matchEffect({
-        onFailure: (failure) => readerWarning(failure, seat.record.name),
+        onFailure: (failure) => {
+          retries.add(seat.thread);
+
+          return attempt.warn(failure);
+        },
         onSuccess: () => Effect.void,
       })
     );
+  };
 
   yield* Effect.gen(function* scan() {
     const seats = yield* eligibleSeats;
+    attempts.prune(seats);
 
     const config = yield* readConfig;
 
@@ -2884,6 +3018,7 @@ export const relay = Effect.gen(function* relay() {
     return yield* discover({
       fibers,
       launch,
+      retries,
       seats: seats.filter(
         ({ record, thread }) =>
           dedicated === undefined ||

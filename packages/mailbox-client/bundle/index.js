@@ -6093,6 +6093,20 @@ var intakeRetryDelay = (attempt) => Random.nextBetween(
     INTAKE_RETRY_FIRST_MS * 2 ** Math.min(Math.max(attempt, 0), 10)
   )
 ).pipe(Effect32.map((delay) => Duration3.millis(Math.max(1, delay))));
+var renewalDelay = (backoff, attempt, left, timedOut) => {
+  if (timedOut && (!backoff || left <= 2 * ATTEMPT_MS)) {
+    return Effect32.succeed(0);
+  }
+  const budget = Math.max(0, left - RENEW_FLOOR_MS);
+  const ceiling = backoff ? Math.min(
+    attempt <= 7 ? 4e3 : 8e3,
+    1e3 * 2 ** Math.min(attempt - 1, 3),
+    Math.max(RENEW_FLOOR_MS, left / 4)
+  ) : Math.min(1e3, budget);
+  return Random.nextBetween(backoff ? ceiling / 2 : 0, ceiling).pipe(
+    Effect32.map((delay) => Math.max(1, Math.min(budget, delay)))
+  );
+};
 var RELEASE_FOR_MS = 1e4;
 var RELEASE_RETRY = { cap: 4e3, first: 1e3 };
 var releasePause = (retry) => Random.nextBetween(
@@ -6137,9 +6151,11 @@ var consume = (mailbox, did, handler, options) => Effect32.scoped(
           leaseId: options.resume.leaseId
         });
       }
-      yield* Effect32.logInfo(
-        `lease acquire-attempt name=${options.leaseName ?? did} generation=${input.generation ?? "new"} expiresAt=${input.expiresAt} reason=acquire requested`
-      );
+      if (options.acquireLog === void 0) {
+        yield* Effect32.logInfo(
+          `lease acquire-attempt name=${options.leaseName ?? did} generation=${input.generation ?? "new"} expiresAt=${input.expiresAt} reason=acquire requested`
+        );
+      }
       return yield* mailbox.lease.acquire(input).pipe(
         timeoutOrElse2({
           duration: ATTEMPT_MS,
@@ -6151,7 +6167,7 @@ var consume = (mailbox, did, handler, options) => Effect32.scoped(
           (error) => options.onRetryMetric?.(retryFailure("acquire", error)) ?? Effect32.void
         ),
         Effect32.tapError(
-          (error) => Effect32.logInfo(
+          (error) => options.acquireLog?.firstFailure(error.error ?? error.reason) === false ? Effect32.void : Effect32.logInfo(
             `lease acquire-failed name=${options.leaseName ?? did} generation=${input.generation ?? "new"} expiresAt=${input.expiresAt} reason=${JSON.stringify(error.error ?? error.reason)}`
           )
         ),
@@ -6230,7 +6246,14 @@ var consume = (mailbox, did, handler, options) => Effect32.scoped(
     );
     let current = yield* Effect32.acquireRelease(
       acquire.pipe(
-        Effect32.tap((lease) => logLease("acquire", lease, "acquired"))
+        Effect32.tap((lease) => {
+          const failed = options.acquireLog?.recovered() ?? 0;
+          return logLease(
+            "acquire",
+            lease,
+            failed === 0 ? "acquired" : `acquired after failed attempts=${failed}`
+          );
+        })
       ),
       () => Effect32.gen(function* release() {
         yield* step("STOP");
@@ -6272,6 +6295,9 @@ var consume = (mailbox, did, handler, options) => Effect32.scoped(
       generation: current.generation,
       leaseId: current.leaseId
     });
+    const backoff = options.renewalPolicy === "backoff";
+    let renewalAttempts = 0;
+    const renewalSummary = (reason) => backoff && renewalAttempts > 0 ? `${reason} attempts=${renewalAttempts}` : reason;
     const lost = (error) => Effect32.gen(function* classifyLoss() {
       yield* step("LOST");
       const actual = yield* mailbox.lease.resolve(did).pipe(
@@ -6291,7 +6317,11 @@ var consume = (mailbox, did, handler, options) => Effect32.scoped(
       if (reason === "LeaseRenewalFailed" && unavailable(error)) {
         event = "retry";
       }
-      yield* logLease(event, current, `${reason}: ${error.reason}`);
+      yield* logLease(
+        event,
+        current,
+        renewalSummary(`${reason}: ${error.reason}`)
+      );
       return yield* Effect32.fail(
         new MailboxClientError({ error: reason, reason: error.reason })
       );
@@ -6338,6 +6368,7 @@ var consume = (mailbox, did, handler, options) => Effect32.scoped(
         });
       }
       yield* Effect32.sleep(Math.max(1, Math.floor(remaining3 / 2)));
+      renewalAttempts = 0;
       const renewedAt = yield* Clock6.currentTimeMillis;
       const renewal = {
         ...fence(),
@@ -6360,7 +6391,8 @@ var consume = (mailbox, did, handler, options) => Effect32.scoped(
                 })
               );
             }
-            return logLease("renew-attempt", current, "renew requested").pipe(
+            renewalAttempts += 1;
+            return (backoff ? Effect32.void : logLease("renew-attempt", current, "renew requested")).pipe(
               Effect32.andThen(mailbox.lease.renew(renewal)),
               timeoutOrElse2({
                 duration: Math.min(left, ATTEMPT_MS),
@@ -6379,7 +6411,7 @@ var consume = (mailbox, did, handler, options) => Effect32.scoped(
           (error) => options.onRetryMetric?.(retryFailure("renew", error)) ?? Effect32.void
         ),
         Effect32.tapError(
-          (error) => logLease("renew-failed", current, error.reason).pipe(
+          (error) => (backoff && renewalAttempts > 1 ? Effect32.void : logLease("renew-failed", current, error.reason)).pipe(
             Effect32.andThen(retrying(error)),
             Effect32.andThen(
               Effect32.sync(() => {
@@ -6392,18 +6424,14 @@ var consume = (mailbox, did, handler, options) => Effect32.scoped(
           Schedule3.spaced("1 second").pipe(
             Schedule3.setInputType(),
             Schedule3.modifyDelay(
-              ({ input }) => input.reason === TIMED_OUT ? Effect32.succeed(0) : Clock6.currentTimeMillis.pipe(
+              ({ input, attempt }) => Clock6.currentTimeMillis.pipe(
                 Effect32.flatMap(
-                  (time) => Random.nextBetween(
-                    0,
-                    Math.max(
-                      0,
-                      Math.min(
-                        1e3,
-                        Date.parse(current.expiresAt) - time - RENEW_FLOOR_MS
-                      )
-                    )
-                  ).pipe(Effect32.map((delay) => Math.max(1, delay)))
+                  (time) => renewalDelay(
+                    backoff,
+                    attempt,
+                    Date.parse(current.expiresAt) - time,
+                    input.reason === TIMED_OUT
+                  )
                 )
               )
             ),
@@ -6427,7 +6455,8 @@ var consume = (mailbox, did, handler, options) => Effect32.scoped(
           )
         )
       );
-      yield* logLease("renew", current, "renewed");
+      yield* logLease("renew", current, renewalSummary("renewed"));
+      renewalAttempts = 0;
       yield* recovered(true);
       if (renewalFailed) {
         renewalFailed = false;

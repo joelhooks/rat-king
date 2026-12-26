@@ -980,6 +980,7 @@ export class RatKing extends Context.Service<
 >()("pi-ratking/RatKing") {}
 
 interface FollowOptions {
+  readonly acquireLog?: ConsumeOptions["acquireLog"];
   readonly afterSeq?: number;
   readonly reader?: "t3-relay";
   readonly session: string;
@@ -6701,6 +6702,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           }),
         {
           ackOnReturn: false,
+          acquireLog: options.acquireLog,
           afterSeq: saved,
           failOnHeld: true,
           harness: {
@@ -6713,6 +6715,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           onDrained: () => options.ready,
           onRetry: () => options.retrying,
           renders: relay ? [...RENDERS, T3_RELAY_RENDER] : RENDERS,
+          renewalPolicy: relay ? "backoff" : undefined,
           retryRelease: true,
           unopenable: (event, error, offerAgain) =>
             setAside(event, error, offerAgain).pipe(

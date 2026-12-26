@@ -181,6 +181,10 @@ export interface ConsumeOptions {
     readonly renders?: readonly string[];
     readonly resume?: LeaseFence;
     readonly acquireAttempt?: string;
+    readonly acquireLog?: {
+        readonly firstFailure: (reason: string) => boolean;
+        readonly recovered: () => number;
+    } | undefined;
     readonly onAcquired?: (lease: Lease.MainValue) => Effect.Effect<void, MailboxClientError>;
     readonly afterSeq?: number;
     readonly beside?: (offer: (event: Defs.MessageEventValue) => Effect.Effect<Offered, MailboxClientError>) => Effect.Effect<never, MailboxClientError>;
@@ -190,6 +194,7 @@ export interface ConsumeOptions {
     readonly leaseName?: string;
     readonly failOnHeld?: boolean;
     readonly retryRelease?: boolean;
+    readonly renewalPolicy?: "backoff" | undefined;
     readonly unopenable?: (event: Defs.MessageEventValue, error: MailboxClientError, offerAgain: Effect.Effect<void, MailboxClientError>) => Effect.Effect<Option.Option<OpenedMessage>, MailboxClientError>;
     readonly onSkip?: (skipped: Skipped) => Effect.Effect<void>;
     readonly onInvalidSignature?: (event: Defs.MessageEventValue, meta: MessageMeta) => Effect.Effect<void, MailboxClientError>;
