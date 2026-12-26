@@ -350,6 +350,34 @@ it.prop(
   }
 );
 
+it("counts a night whose backup fits to the last byte, and not one byte less", () => {
+  const last = Date.parse("2026-12-26T10:00:00Z");
+  const now = last + 12 * hour;
+
+  const nightsWith = (room: number, perNight: number) =>
+    backupNights({
+      free: [1, 0].map((days) => ({ at: now - days * day, value: room })),
+      needs: [1, 0].map((days) => ({
+        at: last - days * day,
+        value: 300 - days * perNight,
+      })),
+      nextStart: last + day,
+      now,
+    });
+
+  for (let perNight = 1; perNight <= 40; perNight += 1) {
+    for (let nights = 1; nights < 60; nights += 1) {
+      const room = 300 + perNight * nights;
+
+      expect(nightsWith(room, perNight)).toEqual({ kind: "measured", nights });
+      expect(nightsWith(room - 1, perNight)).toEqual({
+        kind: "measured",
+        nights: nights - 1,
+      });
+    }
+  }
+});
+
 it.prop(
   "a jump in the backup's size three nights ago still sets its pace after nights without growth",
   [Growing, integer(10 * gib, 40 * gib)],

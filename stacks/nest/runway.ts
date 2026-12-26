@@ -182,10 +182,12 @@ export const backupNights = ({
   const fits = (night: number) => {
     const start = nextStart + night * DAY_MS;
 
-    return (
-      room.value - used.rate * (start - room.at) >=
-      size.value + need.rate * DAY_MS * (firstNight + night)
-    );
+    const missingBytes =
+      size.value +
+      need.rate * DAY_MS * (firstNight + night) -
+      (room.value - used.rate * (start - room.at));
+
+    return missingBytes < 0.5;
   };
 
   const refused = Array.from({ length: MOST_NIGHTS }, (_, night) => night).find(
