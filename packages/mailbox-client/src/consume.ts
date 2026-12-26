@@ -23,6 +23,7 @@ import { MailboxClientError, clientError } from "./error.ts";
 import { handoffHistory } from "./handoff-history.ts";
 import type {
   AcquireRequest,
+  Batch,
   LeaseFence,
   OpenedMessage,
   RatKingMailbox,
@@ -130,6 +131,7 @@ export interface Skipped {
 }
 
 export interface ConsumeOptions {
+  readonly heldBatch?: Batch;
   readonly onDrained?: () => Effect.Effect<void, MailboxClientError>;
   readonly onRetryMetric?: RetryObserver;
   readonly onAttentionReceipt?: (
@@ -589,45 +591,52 @@ export const consume = <E, R>(
       const handed = handoffHistory();
 
       const intake = Stream.suspend(() =>
-        mailbox.watch(
-          checkpoint,
-          fence(),
-          (error) => retrying(error, true),
-          options.idlePollInterval,
-          {
-            ask: Effect.raceFirst(
-              Queue.take(rechecks).pipe(
-                Effect.andThen(Random.nextBetween(0, RECHECK_SPREAD_MS)),
-                Effect.flatMap(Effect.sleep),
-                Effect.as("renewal" as const)
-              ),
-              Random.nextBetween(QUIET_CHECK_MS.min, QUIET_CHECK_MS.max).pipe(
-                Effect.flatMap(Effect.sleep),
-                Effect.map(() => {
-                  askedQuietly = true;
+        options.heldBatch === undefined
+          ? mailbox.watch(
+              checkpoint,
+              fence(),
+              (error) => retrying(error, true),
+              options.idlePollInterval,
+              {
+                ask: Effect.raceFirst(
+                  Queue.take(rechecks).pipe(
+                    Effect.andThen(Random.nextBetween(0, RECHECK_SPREAD_MS)),
+                    Effect.flatMap(Effect.sleep),
+                    Effect.as("renewal" as const)
+                  ),
+                  Random.nextBetween(
+                    QUIET_CHECK_MS.min,
+                    QUIET_CHECK_MS.max
+                  ).pipe(
+                    Effect.flatMap(Effect.sleep),
+                    Effect.map(() => {
+                      askedQuietly = true;
 
-                  return "quiet" as const;
-                })
-              )
-            ),
-            missed: (error) =>
-              Effect.gen(function* missedCheck() {
-                askedQuietly = false;
-                quietRefusals += 1;
+                      return "quiet" as const;
+                    })
+                  )
+                ),
+                missed: (error) =>
+                  Effect.gen(function* missedCheck() {
+                    askedQuietly = false;
+                    quietRefusals += 1;
 
-                yield* Effect.logWarning(
-                  `quiet check failed name=${options.leaseName ?? did} error=${error.error ?? "unknown"}`
-                );
+                    yield* Effect.logWarning(
+                      `quiet check failed name=${options.leaseName ?? did} error=${error.error ?? "unknown"}`
+                    );
 
-                yield* options.onMissedCheck?.(error) ?? Effect.void;
-                yield* unavailable(error) ? Effect.void : Effect.fail(error);
-              }),
-            unannounced: ({ asked, connectedMs, waitedMs }) =>
-              Effect.logWarning(
-                `mail without notice name=${options.leaseName ?? did} waitedMs=${waitedMs} connectedMs=${connectedMs} asked=${asked}`
-              ),
-          }
-        )
+                    yield* options.onMissedCheck?.(error) ?? Effect.void;
+                    yield* unavailable(error)
+                      ? Effect.void
+                      : Effect.fail(error);
+                  }),
+                unannounced: ({ asked, connectedMs, waitedMs }) =>
+                  Effect.logWarning(
+                    `mail without notice name=${options.leaseName ?? did} waitedMs=${waitedMs} connectedMs=${connectedMs} asked=${asked}`
+                  ),
+              }
+            )
+          : Stream.make(options.heldBatch)
       ).pipe(
         Stream.tap(() =>
           Effect.suspend(() => {

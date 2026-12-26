@@ -13,6 +13,7 @@ import {
   Fiber,
   FileSystem,
   Layer,
+  Logger,
   Option,
   Predicate,
   Result,
@@ -916,8 +917,206 @@ it.live(
 );
 
 it.live.prop(
+  "only an unknown waiting method on the first page falls back; failures and interruptions leave the lease free and mail untouched",
+  [Schema.Int.check(Schema.isBetween({ maximum: 1000, minimum: 1 }))],
+  ([gap]) =>
+    Effect.gen(function* rollback() {
+      const fs = yield* FileSystem.FileSystem;
+      const who = yield* people;
+
+      const letters = yield* Effect.forEach([1, 2, 3], (n) =>
+        mail(who, n * gap, "accepted", { body: heldBody(n) })
+      );
+
+      for (const mode of [
+        "down",
+        "forbidden",
+        "wrongCode",
+        "badParams",
+        "lostLease",
+        "later",
+        "moving",
+        "stuck",
+        "interrupt",
+        "old",
+      ] as const) {
+        const state = yield* fs.makeTempDirectoryScoped();
+        const fake = fakeMailbox(letters);
+        const paused = yield* Deferred.make<boolean>();
+        const pages: string[] = [];
+        const warnings: string[] = [];
+
+        const capture = Logger.layer([
+          Logger.make(({ message, logLevel }) => {
+            if (
+              logLevel === "Warn" &&
+              String(message).includes("listWaiting")
+            ) {
+              warnings.push(String(message));
+            }
+          }),
+        ]);
+
+        let pauseList = false;
+
+        const http = HttpClient.make((request) => {
+          const url = new URL(request.url);
+
+          if (pauseList && url.pathname.endsWith(".list")) {
+            return Deferred.succeed(paused, true).pipe(
+              Effect.andThen(Effect.never)
+            );
+          }
+
+          if (!url.pathname.endsWith(".listWaiting")) {
+            return fake.http.execute(request);
+          }
+
+          const before = url.searchParams.get("beforeSeq");
+          pages.push(before ?? "start");
+
+          if (
+            mode === "later" ||
+            mode === "moving" ||
+            mode === "stuck" ||
+            mode === "interrupt"
+          ) {
+            if (before === null) {
+              return fake.http.execute(request);
+            }
+
+            expect(url.searchParams.get("throughSeq")).toBe(String(gap * 3));
+
+            if (mode === "interrupt") {
+              return Deferred.succeed(paused, true).pipe(
+                Effect.andThen(Effect.never)
+              );
+            }
+
+            if (mode !== "later") {
+              return Effect.succeed(
+                HttpClientResponse.fromWeb(
+                  request,
+                  Response.json({
+                    listed: [],
+                    messages: [],
+                    throughSeq: mode === "moving" ? gap * 4 : gap * 3,
+                    ...(mode === "stuck"
+                      ? { nextBeforeSeq: Number(before) }
+                      : undefined),
+                  })
+                )
+              );
+            }
+          }
+
+          const failures = {
+            badParams: [400, "InvalidRequest"],
+            down: [503, "MailboxUnavailable"],
+            forbidden: [403, "Forbidden"],
+            later: [404, "InvalidRequest"],
+            lostLease: [409, "LeaseMismatch"],
+            old: [404, "InvalidRequest"],
+            wrongCode: [404, "NotFound"],
+          } as const;
+
+          const [status, error] = failures[mode];
+
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              Response.json({ error }, { status })
+            )
+          );
+        });
+
+        const wiring = harness(state, http, [], { secrets: seeded(who) }).pipe(
+          Layer.provideMerge(socketLayer)
+        );
+
+        yield* Effect.gen(function* reader() {
+          yield* Directory.use((directory) =>
+            directory.record("peer", who.peerDocument)
+          );
+          const inbox = yield* Inbox;
+          yield* inbox.attach("tester");
+          const shown: string[] = [];
+
+          const hold = inbox.hold(
+            ({ received }, ack) =>
+              Effect.sync(() => shown.push(received.id)).pipe(
+                Effect.andThen(ack)
+              ),
+            { session: "rollback" }
+          );
+
+          if (mode === "old" || mode === "interrupt") {
+            pauseList = mode === "old";
+            const readerFiber = yield* Effect.forkScoped(hold);
+            yield* Deferred.await(paused);
+            yield* Fiber.interrupt(readerFiber);
+            pauseList = false;
+            expect(fake.lease()).toBeUndefined();
+            expect(shown).toEqual([]);
+          }
+
+          if (mode !== "interrupt") {
+            const preview = yield* Effect.result(inbox.peek());
+
+            if (mode === "old") {
+              expect(
+                Result.isSuccess(preview) && preview.success.messages.length
+              ).toBe(3);
+            } else {
+              expect(Result.isFailure(preview)).toBe(true);
+            }
+
+            expect(yield* Effect.isSuccess(hold)).toBe(mode === "old");
+          }
+
+          if (mode === "down") {
+            expect((yield* inbox.peek({ afterSeq: 0 })).messages).toHaveLength(
+              3
+            );
+            yield* fs.makeDirectory(`${state}/cursors`, { recursive: true });
+            yield* fs.writeFileString(
+              `${state}/cursors/tester.json`,
+              JSON.stringify({ afterSeq: 0 })
+            );
+            expect((yield* inbox.peek()).messages).toHaveLength(3);
+          }
+
+          const multi =
+            mode === "moving" || mode === "stuck" || mode === "later";
+
+          expect(warnings).toHaveLength(mode === "old" ? 3 : 0);
+          const attempts = mode === "old" ? 3 : 2;
+          expect(pages).toHaveLength(multi ? 4 : attempts);
+          expect(shown.length).toBe(mode === "old" ? 3 : 0);
+          expect(fake.calls.some(({ nsid }) => nsid === List.Method.nsid)).toBe(
+            mode === "old" || mode === "down"
+          );
+          expect(fake.lease()).toBeUndefined();
+          expect(letters.map((row) => row.state)).toEqual(
+            letters.map(() => (mode === "old" ? "acked" : "accepted"))
+          );
+
+          if (mode === "old") {
+            yield* inbox.hold((_item, ack) => ack, {
+              afterSeq: 0,
+              session: "explicit",
+            });
+            expect(pages).toHaveLength(3);
+          }
+        }).pipe(Effect.provide(Layer.merge(wiring, capture)));
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 3 }, timeout: 60_000 }
+);
+
+it.live.prop(
   "inbox --hold on a free lease delivers every unsettled message once, acks each only after it was shown, and releases the lease",
-  [Schema.Int.check(Schema.isBetween({ maximum: 3, minimum: 1 }))],
+  [Schema.Int.check(Schema.isBetween({ maximum: 5, minimum: 3 }))],
   ([count]) =>
     Effect.gen(function* holdProof() {
       const fs = yield* FileSystem.FileSystem;
@@ -927,14 +1126,25 @@ it.live.prop(
       const mails = yield* Effect.forEach(
         Array.from({ length: count }, (_, index) => index + 1),
         (seq) =>
-          mail(who, seq, "accepted", {
+          mail(who, seq + 1100, "accepted", {
             body: heldBody(seq),
             cc: [],
             thread: `thread-${seq}`,
           })
       );
 
-      const fake = fakeMailbox(mails);
+      const previous = yield* mail(who, 1, "acked", {
+        body: "older",
+        cc: [],
+        thread: "earlier",
+      });
+
+      const history = Array.from({ length: 1100 }, (_, index) => ({
+        ...previous,
+        event: { ...previous.event, seq: index + 1 },
+      }));
+
+      const fake = fakeMailbox([...history, ...mails]);
       const shown: string[] = [];
 
       const out = captured((line) => {
@@ -950,6 +1160,22 @@ it.live.prop(
       yield* Directory.use((directory) =>
         directory.record("peer", who.peerDocument)
       ).pipe(Effect.provide(wiring));
+
+      const preview = captured();
+
+      yield* runRatking(["inbox", "--as", "tester", "--json"]).pipe(
+        Effect.provideService(Console.Console, preview.console),
+        Effect.provideService(Wiring, wiring)
+      );
+
+      const document = yield* Schema.decodeUnknownEffect(
+        Schema.fromJsonString(Document)
+      )(preview.stdout.join("\n"));
+
+      expect(document.messages?.map(({ id }) => id)).toEqual(
+        mails.map(({ event }) => event.receipt.message.messageId)
+      );
+      expect(writes(fake.calls)).toEqual([]);
 
       yield* runRatking(["inbox", "--as", "tester", "--hold"]).pipe(
         Effect.provideService(Console.Console, out.console),
@@ -1150,7 +1376,9 @@ it.live.prop(
         Effect.gen(function* runOnce() {
           const state = yield* fs.makeTempDirectoryScoped();
 
-          const fake = fakeMailbox(mails.map(({ entry }) => entry));
+          const fake = fakeMailbox(
+            mails.map(({ entry, final }) => ({ ...entry, state: final }))
+          );
 
           const http = HttpClient.make((request) => {
             const url = new URL(request.url);

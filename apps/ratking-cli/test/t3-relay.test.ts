@@ -677,20 +677,27 @@ it.effect.prop(
         leaseId: "3mzkpkz7qbw2x",
       });
 
-      let lists = 0;
+      let walks = 0;
 
       const http = HttpClient.make((request) => {
-        if (request.url.includes("mailbox.list")) {
-          lists += 1;
+        const url = new URL(request.url);
+
+        if (
+          !url.pathname.endsWith(".listWaiting") ||
+          url.searchParams.has("beforeSeq")
+        ) {
+          return mailbox.http.execute(request);
         }
 
-        if (count === "timed out" && lists > 1) {
+        walks += 1;
+
+        if (count === "timed out" && walks === 2) {
           return Effect.forkDetach(TestClock.adjust("1 second")).pipe(
             Effect.andThen(Effect.never)
           );
         }
 
-        return count === "failed" && lists > 1
+        return count === "failed" && walks === 2
           ? Effect.succeed(
               HttpClientResponse.fromWeb(
                 request,

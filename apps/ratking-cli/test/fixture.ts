@@ -1,6 +1,7 @@
 import * as Defs from "@rat-king/lexicon/defs";
 import * as List from "@rat-king/lexicon/mailbox.list";
 import * as Page from "@rat-king/lexicon/mailbox.listPage";
+import * as Waiting from "@rat-king/lexicon/mailbox.listWaiting";
 import * as Renew from "@rat-king/lexicon/runtime.renewLease";
 import { ownIdentity, prepare } from "@rat-king/mailbox-client";
 import { PayloadJson } from "@rat-king/ratking-client/payload";
@@ -423,6 +424,55 @@ export const fakeMailbox = (
 
   const documents = new Map<string, Schema.Json>();
 
+  const waiting = (url: URL) =>
+    Effect.gen(function* waitingPage() {
+      const params = yield* Waiting.decodeParams([
+        ...url.searchParams.entries(),
+      ]);
+
+      if (
+        params.leaseId !== undefined &&
+        (params.leaseId !== lease?.leaseId ||
+          params.generation !== lease.generation)
+      ) {
+        return { body: { error: "LeaseMismatch" }, status: 409 };
+      }
+
+      const throughSeq =
+        params.throughSeq ??
+        Math.max(0, ...mails.map(({ event }) => event.seq));
+
+      const rows = mails
+        .filter(
+          ({ event, state }) =>
+            event.seq <= throughSeq &&
+            (params.beforeSeq === undefined || event.seq < params.beforeSeq) &&
+            (state === "accepted" ||
+              state === "queued" ||
+              state === "delivered")
+        )
+        .toReversed();
+
+      const page = rows.slice(0, 2);
+
+      const body = yield* Schema.decodeUnknownEffect(
+        Schema.toType(Waiting.Output)
+      )({
+        listed: [],
+        throughSeq,
+        ...(rows.length > 2
+          ? { nextBeforeSeq: page.at(-1)?.event.seq }
+          : undefined),
+        messages: page.map((row) => ({
+          admissionSeq: row.event.seq,
+          envelope: row.event.envelope,
+          receipt: receiptOf(row),
+        })),
+      }).pipe(Effect.flatMap(Schema.encodeEffect(Waiting.Output)));
+
+      return { body, status: 200 };
+    });
+
   const answer = (nsid: string, url: URL, text: string) =>
     Effect.gen(function* route() {
       const now = yield* Clock.currentTimeMillis;
@@ -432,6 +482,10 @@ export const fakeMailbox = (
           body: yield* listing(url.searchParams),
           status: 200,
         };
+      }
+
+      if (nsid === Waiting.Method.nsid) {
+        return yield* waiting(url);
       }
 
       if (nsid === Page.Method.nsid) {

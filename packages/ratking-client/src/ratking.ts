@@ -6,6 +6,7 @@ import * as Defs from "@rat-king/lexicon/defs";
 import * as ListNames from "@rat-king/lexicon/identity.listNames";
 import * as Retire from "@rat-king/lexicon/identity.retireName";
 import * as InboxPage from "@rat-king/lexicon/mailbox.listPage";
+import * as Waiting from "@rat-king/lexicon/mailbox.listWaiting";
 import * as Runtime from "@rat-king/lexicon/runtime";
 import type * as Lease from "@rat-king/lexicon/runtime.lease";
 import { Transport } from "@rat-king/lexicon/transport";
@@ -13,6 +14,7 @@ import type { Request as XrpcRequest } from "@rat-king/lexicon/transport";
 import { signedTurn } from "@rat-king/lexicon/turns";
 import {
   listPage,
+  listWaiting,
   MailboxClientError,
   ownIdentity,
   prepare,
@@ -22,6 +24,7 @@ import {
   transportLayer,
 } from "@rat-king/mailbox-client";
 import type {
+  Batch,
   ConsumeOptions,
   LeaseFence,
   MessageMeta,
@@ -5525,7 +5528,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     return direct;
   });
 
-  const afterSeqOf = (
+  const inboxPosition = (
     own: Self,
     options:
       | {
@@ -5540,7 +5543,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
     return options?.all === true
       ? Effect.succeed(0)
-      : readCursor(own.name).pipe(Effect.map(Option.getOrElse(() => 0)));
+      : readCursor(own.name).pipe(Effect.map(Option.getOrUndefined));
   };
 
   const openPeeked = Effect.fn("RatKing.openPeeked")(function* openPeeked(
@@ -5616,7 +5619,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           });
 
           if (options.scope === "unread") {
-            const afterSeq = yield* afterSeqOf(own, {});
+            const afterSeq = (yield* inboxPosition(own, {})) ?? 0;
 
             const page = yield* client.mailbox.list({ afterSeq, limit: 100 });
 
@@ -5947,9 +5950,86 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     );
   });
 
+  const waitingBatch = Effect.fn("RatKing.waitingBatch")(function* waitingBatch(
+    own: Self,
+    held?: LeaseFence
+  ) {
+    const events: Batch["events"][number][] = [];
+    let throughSeq: number | undefined;
+    let beforeSeq: number | undefined;
+
+    do {
+      const params = yield* Schema.decodeUnknownEffect(Waiting.Params)({
+        recipientDid: own.did,
+        ...(held === undefined
+          ? undefined
+          : { generation: held.generation, leaseId: held.leaseId }),
+        ...(throughSeq === undefined ? undefined : { throughSeq }),
+        ...(beforeSeq === undefined ? undefined : { beforeSeq }),
+      }).pipe(
+        Effect.mapError(
+          () => new MailboxClientError({ reason: "Invalid waiting mail query" })
+        )
+      );
+
+      const firstPage = throughSeq === undefined;
+
+      const page: Waiting.OutputValue | null = yield* Transport.use(
+        (transport) => listWaiting(transport, params)
+      ).pipe(
+        Effect.provide(
+          transportLayer(
+            settings.endpoint,
+            `${settings.serviceDid.replace(/#mailbox$/u, "")}#mailbox`,
+            own.identity
+          )
+        ),
+        Effect.provideService(HttpClient.HttpClient, http),
+        Effect.catchIf(
+          (failure) =>
+            firstPage &&
+            failure.status === 404 &&
+            failure.error === "InvalidRequest",
+          () =>
+            Effect.logWarning(
+              "This mailbox does not support listWaiting. Reading only the first 1,000 events; later waiting letters may be missing."
+            ).pipe(Effect.as(null))
+        )
+      );
+
+      if (page === null) {
+        return null;
+      }
+
+      if (
+        (throughSeq !== undefined && page.throughSeq !== throughSeq) ||
+        (page.nextBeforeSeq !== undefined &&
+          page.nextBeforeSeq >
+            (beforeSeq === undefined ? page.throughSeq : beforeSeq - 1))
+      ) {
+        return yield* new MailboxClientError({
+          reason: "Waiting mail cursor did not advance",
+        });
+      }
+
+      for (const { admissionSeq, envelope, receipt } of page.messages) {
+        events.push({
+          $type: "sh.mschf.ratking.defs#messageEvent",
+          envelope,
+          receipt,
+          seq: admissionSeq,
+        });
+      }
+
+      ({ throughSeq, nextBeforeSeq: beforeSeq } = page);
+    } while (beforeSeq !== undefined);
+
+    return { events: events.toReversed(), throughSeq } satisfies Batch;
+  });
+
   const peek = Effect.fn("RatKing.peek")(function* peek(options?: PeekOptions) {
     const own = yield* awaitSelf;
-    const afterSeq = yield* afterSeqOf(own, options);
+    const afterSeq = yield* inboxPosition(own, options);
 
     if (options?.refreshAsks === true) {
       yield* (yield* Deferred.await(asks)).reload;
@@ -5960,7 +6040,12 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       peersOf(yield* directory.documents),
       (client) =>
         Effect.gen(function* listInbox() {
-          const batch = yield* client.mailbox.poll(afterSeq);
+          const waiting =
+            afterSeq === undefined ? yield* waitingBatch(own) : undefined;
+
+          const batch: Batch =
+            waiting ?? (yield* client.mailbox.poll(afterSeq ?? 0));
+
           const messages: Peeked[] = [];
           const unreadable: Unreadable[] = [];
 
@@ -6356,7 +6441,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       );
     }
 
-    const afterSeq = yield* afterSeqOf(own, { afterSeq: options.afterSeq });
+    const afterSeq = yield* inboxPosition(own, { afterSeq: options.afterSeq });
 
     return yield* withClient(
       own,
@@ -6417,9 +6502,18 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
             .release(held)
             .pipe(Effect.ignore);
 
-          const batch = yield* client.mailbox
-            .poll(afterSeq)
-            .pipe(Effect.tapError(() => release));
+          const waiting =
+            afterSeq === undefined
+              ? yield* waitingBatch(own, held).pipe(
+                  Effect.onError(() => release)
+                )
+              : undefined;
+
+          const batch =
+            waiting ??
+            (yield* client.mailbox
+              .poll(afterSeq ?? 0)
+              .pipe(Effect.onError(() => release)));
 
           const backlog = new Set<string>(
             currentMail(batch.events)
@@ -6485,7 +6579,9 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
               }),
             {
               ackOnReturn: false,
-              afterSeq,
+              ...(waiting === undefined || waiting === null
+                ? { afterSeq: afterSeq ?? 0 }
+                : { heldBatch: waiting }),
               harness,
               onSkip: ({ messageId, senderDid }) =>
                 settle(senderDid, messageId),

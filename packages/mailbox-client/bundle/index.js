@@ -6321,7 +6321,7 @@ var consume = (mailbox, did, handler, options) => Effect32.scoped(
     }).pipe(Effect32.repeat(Schedule3.spaced("0 millis")), Effect32.catch(lost));
     const handed = handoffHistory();
     const intake = Stream2.suspend(
-      () => mailbox.watch(
+      () => options.heldBatch === void 0 ? mailbox.watch(
         checkpoint,
         fence(),
         (error) => retrying(error, true),
@@ -6333,7 +6333,10 @@ var consume = (mailbox, did, handler, options) => Effect32.scoped(
               Effect32.flatMap(Effect32.sleep),
               Effect32.as("renewal")
             ),
-            Random.nextBetween(QUIET_CHECK_MS.min, QUIET_CHECK_MS.max).pipe(
+            Random.nextBetween(
+              QUIET_CHECK_MS.min,
+              QUIET_CHECK_MS.max
+            ).pipe(
               Effect32.flatMap(Effect32.sleep),
               Effect32.map(() => {
                 askedQuietly = true;
@@ -6354,7 +6357,7 @@ var consume = (mailbox, did, handler, options) => Effect32.scoped(
             `mail without notice name=${options.leaseName ?? did} waitedMs=${waitedMs} connectedMs=${connectedMs} asked=${asked}`
           )
         }
-      )
+      ) : Stream2.make(options.heldBatch)
     ).pipe(
       Stream2.tap(
         () => Effect32.suspend(() => {
@@ -7848,51 +7851,155 @@ var Method22 = {
   path: "/xrpc/sh.mschf.ratking.mailbox.listPage"
 };
 
-// packages/lexicon/src/mailbox.markRead.ts
+// packages/lexicon/src/mailbox.listWaiting.ts
+import * as Effect43 from "effect/Effect";
 import * as Schema66 from "effect/Schema";
-var Params24 = Schema66.Undefined;
-var Input23 = lexObject(
+var Params24 = lexObject(
   Schema66.Struct({
+    beforeSeq: Schema66.optionalKey(
+      Schema66.Int.check(
+        Schema66.isGreaterThanOrEqualTo(1),
+        Schema66.isLessThanOrEqualTo(9007199254740991)
+      )
+    ),
+    generation: Schema66.optionalKey(
+      Schema66.Int.check(
+        Schema66.isGreaterThanOrEqualTo(1),
+        Schema66.isLessThanOrEqualTo(9007199254740991)
+      )
+    ),
+    leaseId: Schema66.optionalKey(
+      lexString({ format: "tid", type: "string" }).pipe(
+        Schema66.brand("Lexicon:tid")
+      )
+    ),
+    limit: Schema66.optionalKey(
+      Schema66.Int.check(
+        Schema66.isGreaterThanOrEqualTo(1),
+        Schema66.isLessThanOrEqualTo(100)
+      )
+    ),
     recipientDid: lexString({ format: "did", type: "string" }).pipe(
       Schema66.brand("Lexicon:did")
     ),
-    upToSeq: Schema66.Int.check(
+    throughSeq: Schema66.optionalKey(
+      Schema66.Int.check(
+        Schema66.isGreaterThanOrEqualTo(0),
+        Schema66.isLessThanOrEqualTo(9007199254740991)
+      )
+    )
+  })
+);
+var Input23 = Schema66.Undefined;
+var Output22 = lexObject(
+  Schema66.Struct({
+    listed: Schema66.Array(
+      Schema66.Int.check(
+        Schema66.isGreaterThanOrEqualTo(1),
+        Schema66.isLessThanOrEqualTo(9007199254740991)
+      )
+    ).check(Schema66.isMinLength(0), Schema66.isMaxLength(100)),
+    messages: Schema66.Array(Message2).check(
+      Schema66.isMinLength(0),
+      Schema66.isMaxLength(100)
+    ),
+    nextBeforeSeq: Schema66.optionalKey(
+      Schema66.Int.check(
+        Schema66.isGreaterThanOrEqualTo(1),
+        Schema66.isLessThanOrEqualTo(9007199254740991)
+      )
+    ),
+    throughSeq: Schema66.Int.check(
       Schema66.isGreaterThanOrEqualTo(0),
       Schema66.isLessThanOrEqualTo(9007199254740991)
     )
   })
 );
-var Output22 = lexObject(
+var ParamsFromQuery13 = lexObject(
   Schema66.Struct({
-    marked: Schema66.Int.check(
-      Schema66.isGreaterThanOrEqualTo(0),
-      Schema66.isLessThanOrEqualTo(9007199254740991)
-    ),
-    more: Schema66.Boolean
+    beforeSeq: Schema66.optionalKey(Schema66.FiniteFromString),
+    generation: Schema66.optionalKey(Schema66.FiniteFromString),
+    leaseId: Schema66.optionalKey(Schema66.String),
+    limit: Schema66.optionalKey(Schema66.FiniteFromString),
+    recipientDid: Schema66.String,
+    throughSeq: Schema66.optionalKey(Schema66.FiniteFromString)
   })
+).pipe(Schema66.decodeTo(Params24));
+var encodeParams25 = Effect43.fn("lexicon.encodeParams")(
+  function* encodeParams26(params) {
+    return entries(
+      yield* Schema66.decodeUnknownEffect(Params2)(
+        yield* Schema66.encodeEffect(ParamsFromQuery13)(params)
+      )
+    );
+  }
+);
+var decodeParams25 = Effect43.fn("lexicon.decodeParams")(
+  function* decodeParams26(entries2) {
+    return yield* Schema66.decodeUnknownEffect(ParamsFromQuery13)(
+      parameters(entries2)
+    );
+  }
 );
 var ErrorBody22 = XrpcErrorBody;
 var Method23 = {
-  defaults: {},
+  defaults: { limit: 100 },
   error: ErrorBody22,
   input: Input23,
-  inputEncoding: "application/json",
-  method: "POST",
-  nsid: "sh.mschf.ratking.mailbox.markRead",
+  inputEncoding: "",
+  method: "GET",
+  nsid: "sh.mschf.ratking.mailbox.listWaiting",
   output: Output22,
   outputEncoding: "application/json",
   params: Params24,
+  path: "/xrpc/sh.mschf.ratking.mailbox.listWaiting"
+};
+
+// packages/lexicon/src/mailbox.markRead.ts
+import * as Schema67 from "effect/Schema";
+var Params25 = Schema67.Undefined;
+var Input24 = lexObject(
+  Schema67.Struct({
+    recipientDid: lexString({ format: "did", type: "string" }).pipe(
+      Schema67.brand("Lexicon:did")
+    ),
+    upToSeq: Schema67.Int.check(
+      Schema67.isGreaterThanOrEqualTo(0),
+      Schema67.isLessThanOrEqualTo(9007199254740991)
+    )
+  })
+);
+var Output23 = lexObject(
+  Schema67.Struct({
+    marked: Schema67.Int.check(
+      Schema67.isGreaterThanOrEqualTo(0),
+      Schema67.isLessThanOrEqualTo(9007199254740991)
+    ),
+    more: Schema67.Boolean
+  })
+);
+var ErrorBody23 = XrpcErrorBody;
+var Method24 = {
+  defaults: {},
+  error: ErrorBody23,
+  input: Input24,
+  inputEncoding: "application/json",
+  method: "POST",
+  nsid: "sh.mschf.ratking.mailbox.markRead",
+  output: Output23,
+  outputEncoding: "application/json",
+  params: Params25,
   path: "/xrpc/sh.mschf.ratking.mailbox.markRead"
 };
 
 // packages/mailbox-client/src/inbox.ts
-import { Effect as Effect43, Option as Option8, Schema as Schema67 } from "effect";
-var ErrorBody23 = Schema67.Struct({ error: Schema67.String });
-var phoneCall = Effect43.fn("Mailbox.phoneCall")(function* phoneCall2(transport, request, schema) {
+import { Effect as Effect44, Option as Option8, Schema as Schema68 } from "effect";
+var ErrorBody24 = Schema68.Struct({ error: Schema68.String });
+var phoneCall = Effect44.fn("Mailbox.phoneCall")(function* phoneCall2(transport, request, schema) {
   const response = yield* transport.request(request);
   if (response.kind !== "json" || response.status !== 200) {
     const error = Option8.getOrUndefined(
-      Schema67.decodeUnknownOption(ErrorBody23)(response.body)
+      Schema68.decodeUnknownOption(ErrorBody24)(response.body)
     )?.error;
     return yield* new MailboxClientError({
       ...error === void 0 ? void 0 : { error },
@@ -7900,32 +8007,47 @@ var phoneCall = Effect43.fn("Mailbox.phoneCall")(function* phoneCall2(transport,
       status: response.status
     });
   }
-  return yield* Schema67.decodeUnknownEffect(schema)(response.body);
-}, Effect43.mapError(clientError));
-var listPage = Effect43.fn("Mailbox.listPage")(function* listPage2(transport, params) {
+  return yield* Schema68.decodeUnknownEffect(schema)(response.body);
+}, Effect44.mapError(clientError));
+var listPage = Effect44.fn("Mailbox.listPage")(function* listPage2(transport, params) {
   return yield* phoneCall(
     transport,
     {
       input: void 0,
       method: "GET",
       nsid: Method22.nsid,
-      params: yield* Schema67.encodeEffect(Params23)(params)
+      params: yield* Schema68.encodeEffect(Params23)(params)
     },
     Output21
   );
-}, Effect43.mapError(clientError));
-var markRead = Effect43.fn("Mailbox.markRead")(function* markRead2(transport, input) {
+}, Effect44.mapError(clientError));
+var listWaiting = Effect44.fn("Mailbox.listWaiting")(
+  function* listWaiting2(transport, params) {
+    return yield* phoneCall(
+      transport,
+      {
+        input: void 0,
+        method: "GET",
+        nsid: Method23.nsid,
+        params: yield* Schema68.encodeEffect(Params24)(params)
+      },
+      Output22
+    );
+  },
+  Effect44.mapError(clientError)
+);
+var markRead = Effect44.fn("Mailbox.markRead")(function* markRead2(transport, input) {
   return yield* phoneCall(
     transport,
     {
-      input: yield* Schema67.encodeEffect(Input23)(input),
+      input: yield* Schema68.encodeEffect(Input24)(input),
       method: "POST",
-      nsid: Method23.nsid,
+      nsid: Method24.nsid,
       params: void 0
     },
-    Output22
+    Output23
   );
-}, Effect43.mapError(clientError));
+}, Effect44.mapError(clientError));
 export {
   AgentName,
   Claims,
@@ -7964,6 +8086,7 @@ export {
   intakeRetryDelay,
   layer,
   listPage,
+  listWaiting,
   lookupPresence,
   markRead,
   ownIdentity,

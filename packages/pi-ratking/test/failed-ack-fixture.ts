@@ -121,6 +121,13 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox(
         return HttpClientResponse.fromWeb(request, missing);
       }
 
+      if (nsid.endsWith(".listWaiting")) {
+        return HttpClientResponse.fromWeb(
+          request,
+          Response.json({ error: "InvalidRequest" }, { status: 404 })
+        );
+      }
+
       if (nsid.endsWith(".list")) {
         lists += 1;
         yield* listing;

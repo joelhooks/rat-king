@@ -1,4 +1,5 @@
 import * as Page from "@rat-king/lexicon/mailbox.listPage";
+import * as Waiting from "@rat-king/lexicon/mailbox.listWaiting";
 import * as Mark from "@rat-king/lexicon/mailbox.markRead";
 import type { Request, Transport } from "@rat-king/lexicon/transport";
 import { Effect, Option, Schema } from "effect";
@@ -42,6 +43,25 @@ export const listPage = Effect.fn("Mailbox.listPage")(function* listPage(
     Page.Output
   );
 }, Effect.mapError(clientError));
+
+export const listWaiting = Effect.fn("Mailbox.listWaiting")(
+  function* listWaiting(
+    transport: Transport["Service"],
+    params: Waiting.ParamsValue
+  ) {
+    return yield* phoneCall(
+      transport,
+      {
+        input: undefined,
+        method: "GET",
+        nsid: Waiting.Method.nsid,
+        params: yield* Schema.encodeEffect(Waiting.Params)(params),
+      },
+      Waiting.Output
+    );
+  },
+  Effect.mapError(clientError)
+);
 
 export const markRead = Effect.fn("Mailbox.markRead")(function* markRead(
   transport: Transport["Service"],

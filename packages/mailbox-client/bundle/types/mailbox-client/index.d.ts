@@ -13,5 +13,5 @@ export type { OwnIdentity, PeerDocument, PrepareOptions, SealOptions, SealedMess
 export { lookupPresence, readerCannotRender, recordType, } from "./record-visibility.js";
 export { consumerMachine, heldRetryDelay, HELD_RETRY_JITTER_MS, INTAKE_RETRY_CAP_MS, INTAKE_RETRY_FIRST_MS, intakeRetryDelay, } from "./consume.js";
 export { readPendingPush, registerDevice } from "./device.js";
-export { listPage, markRead } from "./inbox.js";
+export { listPage, listWaiting, markRead } from "./inbox.js";
 export type { ConsumeOptions, MessageMeta, Skipped } from "./consume.js";

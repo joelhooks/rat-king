@@ -4,7 +4,7 @@ import type * as Lease from "../lexicon/runtime.lease.js";
 import type { Scope } from "effect";
 import { Duration, Effect, Option } from "effect";
 import { MailboxClientError } from "./error.js";
-import type { LeaseFence, OpenedMessage, RatKingMailbox } from "./mailbox.js";
+import type { Batch, LeaseFence, OpenedMessage, RatKingMailbox } from "./mailbox.js";
 import type { RetryObserver } from "./retry-metrics.js";
 export declare const consumerMachine: import("xstate").StateMachine<{}, {
     type: string;
@@ -167,6 +167,7 @@ export interface Skipped {
     readonly seq: number;
 }
 export interface ConsumeOptions {
+    readonly heldBatch?: Batch;
     readonly onDrained?: () => Effect.Effect<void, MailboxClientError>;
     readonly onRetryMetric?: RetryObserver;
     readonly onAttentionReceipt?: (receipt: AttentionReceipt.MainValue) => Effect.Effect<void>;

@@ -201,6 +201,84 @@ export declare const listPage: (transport: {
     readonly nextAfterSeq?: number;
     readonly nextBeforeSeq?: number;
 } & import("../lexicon/runtime.js").LexMap, MailboxClientError, never>;
+export declare const listWaiting: (transport: {
+    readonly request: (request: Request) => Effect.Effect<import("../lexicon/transport.js").Response, import("../lexicon/transport-failure.js").TransportFailure>;
+}, params: {
+    readonly beforeSeq?: number;
+    readonly generation?: number;
+    readonly leaseId?: string & import("effect/Brand").Brand<"Lexicon:tid">;
+    readonly limit?: number;
+    readonly recipientDid: string & import("effect/Brand").Brand<"Lexicon:did">;
+    readonly throughSeq?: number;
+} & import("../lexicon/runtime.js").LexMap) => Effect.Effect<{
+    readonly listed: readonly number[];
+    readonly messages: readonly ({
+        readonly admissionSeq: number;
+        readonly envelope: {
+            readonly aad: {
+                readonly expiresAt?: string & import("effect/Brand").Brand<"Lexicon:datetime">;
+                readonly messageId: string & import("effect/Brand").Brand<"Lexicon:tid">;
+                readonly recipientDid: string & import("effect/Brand").Brand<"Lexicon:did">;
+                readonly recipientKeyId: string & import("effect/Brand").Brand<"Lexicon:uri">;
+                readonly senderDid: string & import("effect/Brand").Brand<"Lexicon:did">;
+            } & import("../lexicon/runtime.js").LexMap;
+            readonly ciphertext: Uint8Array<ArrayBufferLike>;
+            readonly enc: Uint8Array<ArrayBufferLike>;
+            readonly suite: {
+                readonly aeadId: number;
+                readonly kdfId: number;
+                readonly kemId: number;
+            } & import("../lexicon/runtime.js").LexMap;
+            readonly version: number;
+        } & import("../lexicon/runtime.js").LexMap;
+        readonly receipt: {
+            readonly delegated?: {
+                readonly to: string;
+                readonly until?: string & import("effect/Brand").Brand<"Lexicon:datetime">;
+            } & import("../lexicon/runtime.js").LexMap;
+            readonly delegatedFor?: string;
+            readonly delegatedTo?: string;
+            readonly detail?: string;
+            readonly message: {
+                readonly cid?: string & import("effect/Brand").Brand<"Lexicon:cid">;
+                readonly messageId: string & import("effect/Brand").Brand<"Lexicon:tid">;
+                readonly senderDid: string & import("effect/Brand").Brand<"Lexicon:did">;
+                readonly uri?: string & import("effect/Brand").Brand<"Lexicon:at-uri">;
+            } & import("../lexicon/runtime.js").LexMap;
+            readonly originalId?: string & import("effect/Brand").Brand<"Lexicon:tid">;
+            readonly recipientDid: string & import("effect/Brand").Brand<"Lexicon:did">;
+            readonly recordedAt?: string & import("effect/Brand").Brand<"Lexicon:datetime">;
+            readonly resolvedFrom?: string;
+            readonly seq: number;
+            readonly state: string;
+            readonly via?: {
+                readonly desk: string;
+                readonly deskDid: string & import("effect/Brand").Brand<"Lexicon:did">;
+                readonly pass: {
+                    readonly record: {
+                        readonly $type: "sh.ratking.pass";
+                        readonly desk: string;
+                        readonly deskDid: string & import("effect/Brand").Brand<"Lexicon:did">;
+                        readonly exp: number;
+                        readonly iat: number;
+                        readonly nonce: string;
+                        readonly run: string;
+                        readonly scope: readonly string[];
+                        readonly v: 1;
+                        readonly worker: string & import("effect/Brand").Brand<"Lexicon:did">;
+                    } & import("../lexicon/runtime.js").LexMap;
+                    readonly signature: string;
+                } & import("../lexicon/runtime.js").LexMap;
+                readonly run: string;
+                readonly worker: string & import("effect/Brand").Brand<"Lexicon:did">;
+            } & import("../lexicon/runtime.js").LexMap;
+            readonly wakeReason?: string;
+            readonly woke?: boolean;
+        } & import("../lexicon/runtime.js").LexMap;
+    } & import("../lexicon/runtime.js").LexMap)[];
+    readonly nextBeforeSeq?: number;
+    readonly throughSeq: number;
+} & import("../lexicon/runtime.js").LexMap, MailboxClientError, never>;
 export declare const markRead: (transport: {
     readonly request: (request: Request) => Effect.Effect<import("../lexicon/transport.js").Response, import("../lexicon/transport-failure.js").TransportFailure>;
 }, input: {

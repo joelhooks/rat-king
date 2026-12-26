@@ -3786,13 +3786,11 @@ it.effect(
 
 type LoopRig = Effect.Success<ReturnType<typeof modelRig>>;
 
+const readIds = ({ actual }: Pick<LoopRig, "actual">) =>
+  actual.saved.flatMap(({ ids, readBy }) => (readBy === undefined ? [] : ids));
+
 const givenIds = ({ actual }: Pick<LoopRig, "actual">) =>
-  new Set([
-    ...actual.sent.flat(),
-    ...actual.saved.flatMap(({ ids, readBy }) =>
-      readBy === undefined ? [] : ids
-    ),
-  ]);
+  new Set([...actual.sent.flat(), ...readIds({ actual })]);
 
 const busyRig = Effect.fn("Test.busyRig")(function* busyRig(reader?: Follow) {
   const rig = yield* modelRig(undefined, undefined, reader);
@@ -3923,6 +3921,58 @@ const Exchange = Schema.Struct({
   ),
 });
 
+const neverQuiet = Effect.fn("Test.neverQuiet")(
+  function* neverQuiet(exchanges: readonly (typeof Exchange.Type)[]) {
+    const rig = yield* busyRig();
+    const arrived = new Map<number, number>();
+    yield* Effect.forkScoped(rig.loop);
+    yield* tick;
+
+    for (const [index, exchange] of exchanges.entries()) {
+      rig.joelSpeaks();
+      yield* TestClock.adjust(`${exchange.turnSeconds} seconds`);
+      yield* rig.turnEnds;
+
+      if (exchange.mail) {
+        arrived.set(index, yield* Clock.currentTimeMillis);
+        yield* rig.add(index);
+      }
+
+      yield* TestClock.adjust(`${exchange.gapSeconds} seconds`);
+      expect(rig.actual.attempts).toBe(0);
+    }
+
+    rig.joelSpeaks();
+    yield* tick;
+
+    const now = yield* Clock.currentTimeMillis;
+
+    for (const [id, at] of arrived) {
+      const note = rig.actual.saved.find(({ ids }) => ids.includes(id));
+
+      expect((note?.at ?? now) - at).toBeLessThanOrEqual(30 * minute + 15_000);
+
+      if (note !== undefined && note.at < now - 15_000) {
+        expect(note.readBy).toMatch(/^joel-/u);
+      }
+    }
+
+    expect(savedIds(rig).flat()).toEqual([...new Set(savedIds(rig).flat())]);
+    expect(rig.actual.acked).toEqual(readIds(rig));
+
+    const inThread = savedIds(rig).flat();
+    yield* rig.turnEnds;
+    rig.joelSpeaks();
+    yield* tick;
+    expect(rig.actual.acked).toEqual(readIds(rig));
+    expect(rig.actual.acked.slice(0, inThread.length)).toEqual(inThread);
+    expect(rig.actual.sent).toEqual([]);
+    expect(rig.actual.notices).toEqual([]);
+  },
+  Effect.scoped,
+  Effect.provide(NodeServices.layer)
+);
+
 it.effect.prop(
   "on a thread that never goes quiet, mail reaches Joel's own next turn and the relay never starts one while they could be typing",
   [
@@ -3933,50 +3983,21 @@ it.effect.prop(
       )
     ),
   ],
-  ([exchanges]) =>
-    Effect.gen(function* neverQuiet() {
-      const rig = yield* busyRig();
-      const arrived = new Map<number, number>();
-      yield* Effect.forkScoped(rig.loop);
-      yield* tick;
-
-      for (const [index, exchange] of exchanges.entries()) {
-        rig.joelSpeaks();
-        yield* TestClock.adjust(`${exchange.turnSeconds} seconds`);
-        yield* rig.turnEnds;
-
-        if (exchange.mail) {
-          arrived.set(index, yield* Clock.currentTimeMillis);
-          yield* rig.add(index);
-        }
-
-        yield* TestClock.adjust(`${exchange.gapSeconds} seconds`);
-        expect(rig.actual.attempts).toBe(0);
-      }
-
-      rig.joelSpeaks();
-      yield* tick;
-
-      const now = yield* Clock.currentTimeMillis;
-
-      for (const [id, at] of arrived) {
-        const note = rig.actual.saved.find(({ ids }) => ids.includes(id));
-
-        expect((note?.at ?? now) - at).toBeLessThanOrEqual(
-          30 * minute + 15_000
-        );
-
-        if (note !== undefined && note.at < now - 15_000) {
-          expect(note.readBy).toMatch(/^joel-/u);
-        }
-      }
-
-      expect(savedIds(rig).flat()).toEqual([...new Set(savedIds(rig).flat())]);
-      expect(rig.actual.acked).toEqual(savedIds(rig).flat());
-      expect(rig.actual.sent).toEqual([]);
-      expect(rig.actual.notices).toEqual([]);
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  ([exchanges]) => neverQuiet(exchanges),
   { arbitrary: { runs: 40 } }
+);
+
+it.effect(
+  "mail saved just after a turn began is acknowledged with the turn after it",
+  () =>
+    neverQuiet([
+      { gapSeconds: 1, mail: false, turnSeconds: 1 },
+      { gapSeconds: 1, mail: false, turnSeconds: 1 },
+      { gapSeconds: 1, mail: false, turnSeconds: 1 },
+      { gapSeconds: 7, mail: false, turnSeconds: 1 },
+      { gapSeconds: 431, mail: true, turnSeconds: 1 },
+      { gapSeconds: 375, mail: false, turnSeconds: 979 },
+    ])
 );
 
 it.effect(
