@@ -211,7 +211,7 @@ it.prop(
 );
 
 it.prop(
-  "the latest declared operator override survives following gates that do not declare one",
+  "every declared operator override survives following gates that do not declare one, each named once",
   [count],
   ([n]) => {
     const override = `operator authorization ${n}`;
@@ -219,9 +219,10 @@ it.prop(
       deployOutcome(n, [
         event({ override: "older" }),
         event({ override }),
+        event({ override }),
         event(),
       ])
-    ).toMatchObject({ override, result: "failed" });
+    ).toMatchObject({ override: `older; ${override}`, result: "failed" });
   }
 );
 

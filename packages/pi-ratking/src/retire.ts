@@ -3,6 +3,8 @@ import { RatKing } from "@rat-king/ratking-client/ratking";
 import type { NotDelivered } from "@rat-king/ratking-client/ratking";
 import { Effect, Match, Option, Schema } from "effect";
 
+import { checkSuccessor } from "./successor.ts";
+import type { SuccessorCheckError } from "./successor.ts";
 import { retireOwn } from "./tool.ts";
 
 export const RETIRE_COMMAND = "ratking-retire";
@@ -90,6 +92,40 @@ export const againOutcome = (
       );
 };
 
+const successorCheckOutcome = (error: SuccessorCheckError) =>
+  Match.value(error.kind).pipe(
+    Match.when("no-identity", () => noNameOutcome(error.reason)),
+    Match.when("unavailable", () =>
+      refused(
+        `couldn't check successor ${error.name}`,
+        error.reason,
+        "retry /ratking-retire when the directory answers"
+      )
+    ),
+    Match.when("retired", () =>
+      refused(
+        `successor ${error.name} is retired`,
+        error.reason,
+        "choose a live Rat King name"
+      )
+    ),
+    Match.when("self", () =>
+      refused(
+        `successor ${error.name} is this Pi's own name`,
+        error.reason,
+        USAGE
+      )
+    ),
+    Match.when("unknown", () =>
+      refused(
+        `successor ${error.name} is unknown`,
+        error.reason,
+        "check the name with ratking list, then retry"
+      )
+    ),
+    Match.exhaustive
+  );
+
 const notDeliveredOutcome = (error: NotDelivered) =>
   Match.value(error.code).pipe(
     Match.when("NoIdentity", () => noNameOutcome(error.reason)),
@@ -119,27 +155,7 @@ export const retireCommand = Effect.fn("RatKing.retireCommand")(
 
     const wanted = args.trim();
     const ratking = yield* RatKing;
-    const status = yield* ratking.status;
-
-    const entry = (yield* ratking.list).find(
-      (listed) => listed.name === wanted || listed.aliases.includes(wanted)
-    );
-
-    if (entry === undefined) {
-      return refused(
-        `successor ${wanted} is unknown`,
-        "the Rat King directory has no such name",
-        "check the name with ratking list, then retry"
-      );
-    }
-
-    if (Option.exists(status.self, (own) => own.name === entry.name)) {
-      return refused(
-        `successor ${wanted} is this Pi's own name`,
-        "a name cannot succeed itself",
-        USAGE
-      );
-    }
+    const entry = yield* checkSuccessor(ratking, wanted);
 
     const retired = yield* retireOwn(ratking, entry.name);
 
@@ -156,5 +172,7 @@ export const retireCommand = Effect.fn("RatKing.retireCommand")(
   },
   Effect.catchTags({
     NotDelivered: (error) => Effect.succeed(notDeliveredOutcome(error)),
+    SuccessorCheckError: (error) =>
+      Effect.succeed(successorCheckOutcome(error)),
   })
 );

@@ -93,10 +93,13 @@ export const sanitizeCandidateStderr = (raw: string): string => {
       tail
     )?.[0];
 
+  const order = /Login order: [\w (),.;:/+-]{1,1200}/u.exec(tail)?.[0];
+
   const exit = /Candidate command failed \(exit (?<exit>\d+)\)/u.exec(tail)
     ?.groups?.exit;
 
   const parts = [
+    ...(order === undefined ? [] : [redactStderrExcerpt(order)]),
     ...known,
     ...frames,
     ...(code === undefined ? [] : [code]),

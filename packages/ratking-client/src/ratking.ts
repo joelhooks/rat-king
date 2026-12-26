@@ -188,7 +188,7 @@ import {
 import type { RelayOutboundValue } from "./relay.ts";
 import { awaitRestartGate } from "./restart-gate.ts";
 import { countRetry, emptyRetries } from "./retry-counters.ts";
-import { listRoles, resolveRecipient } from "./roles.ts";
+import { listRoles, resolveRecipient, RoleRefusal } from "./roles.ts";
 import type { RoleEntry, Route } from "./roles.ts";
 import {
   guardOutbound,
@@ -956,6 +956,13 @@ export class RatKing extends Context.Service<
     readonly directory: (
       params: ListNames.ParamsValue
     ) => Effect.Effect<ListNames.OutputValue, IssuerError>;
+    readonly lookup: (name: string) => Effect.Effect<
+      {
+        readonly name: string;
+        readonly aliases: readonly string[];
+      },
+      NotDelivered
+    >;
     readonly roles: Effect.Effect<readonly RoleEntry[], NotDelivered>;
     readonly retire: (
       successor: Option.Option<string>
@@ -3288,13 +3295,14 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
   const lookup = Effect.fn("RatKing.lookup")(function* lookup(
     identity: Parameters<typeof ownIdentity>[0],
-    did: string
+    did: string,
+    fresh?: boolean
   ) {
     const key = JSON.stringify([settings.endpoint, settings.serviceDid, did]);
     const cached = peerDocuments.get(key);
     const now = yield* Clock.currentTimeMillis;
 
-    if (cached !== undefined && now < cached.until) {
+    if (fresh !== true && cached !== undefined && now < cached.until) {
       return cached.document;
     }
 
@@ -7284,6 +7292,92 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
               : projectLocalNames(listed, yield* directory.retired, "active");
           }),
       })
+    ),
+    lookup: Effect.fn("RatKing.lookupSuccessor")(
+      function* lookupSuccessor(requested) {
+        const own = yield* awaitSelf;
+        const name = canonicalName(settings.reserved, requested);
+        const aliases = settings.reserved[name]?.aliases ?? [];
+
+        const document = yield* lookup(
+          own.identity,
+          didFor(settings.didTemplate, settings.reserved, name),
+          true
+        ).pipe(Effect.result);
+
+        const entry = { aliases, name };
+
+        if (Result.isSuccess(document)) {
+          return entry;
+        }
+
+        if (
+          document.failure.error !== "Retired" &&
+          !notRegistered(document.failure)
+        ) {
+          return yield* refused("Uncertain")(
+            "Could not check the successor directory"
+          );
+        }
+
+        const route = yield* resolveRecipient(
+          issuerCall(own.identity),
+          name
+        ).pipe(
+          Deadline.timeout(ROUTE_MS),
+          Effect.mapError((error) =>
+            Schema.is(RoleRefusal)(error)
+              ? refused(error.code)(error.reason)
+              : refused("Uncertain")("Could not check the successor directory")
+          ),
+          Effect.result
+        );
+
+        if (document.failure.error === "Retired") {
+          const onward = Result.isSuccess(route)
+            ? route.success
+            : Option.none();
+
+          const reason = Option.match(onward, {
+            onNone: () => document.failure.reason,
+            onSome: (value) =>
+              value.name === name
+                ? document.failure.reason
+                : `${name} is retired; use ${value.name} instead`,
+          });
+
+          return yield* refused("Retired")(reason);
+        }
+
+        if (Result.isFailure(route)) {
+          return yield* route.failure;
+        }
+
+        const destination = route.success;
+
+        if (Option.isNone(destination)) {
+          return yield* refused("Uncertain")(
+            "Could not check the successor directory"
+          );
+        }
+
+        if (destination.value.name === name) {
+          return yield* refused("UnknownName")(
+            "the Rat King directory has no such name"
+          );
+        }
+
+        if (
+          destination.value.name === own.name ||
+          destination.value.did === own.did
+        ) {
+          return yield* refused("Self")(
+            "a name cannot succeed itself through a role"
+          );
+        }
+
+        return entry;
+      }
     ),
     pending: Effect.gen(function* pendingAsks() {
       if (Option.isNone(yield* Ref.get(established))) {

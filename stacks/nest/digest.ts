@@ -1,4 +1,4 @@
-import { Clock, DateTime, Effect, FileSystem, Schema } from "effect";
+import { Clock, DateTime, Effect, FileSystem, Option, Schema } from "effect";
 
 import { clientsLine, readClientVersions } from "./alarm-clients.ts";
 import { alarmSourceMetadata } from "./alarm-config.ts";
@@ -60,6 +60,26 @@ export const composeDigest = (
   return backupRunOnly ? { ...line, backupRunOnly: true } : line;
 };
 
+const LOOK_BACK_LINES = 50;
+
+const newestHealth = Effect.fn("Nest.newestHealth")(function* newestHealth(
+  lines: readonly string[]
+) {
+  let newest: string | undefined;
+
+  for (const line of lines.slice(-LOOK_BACK_LINES).toReversed()) {
+    const read = yield* decodeDigestHistoryLine(line).pipe(Effect.option);
+
+    if (Option.isSome(read) && "observedAt" in read.value.rat_king) {
+      newest = yield* Schema.encodeEffect(DigestJson)(read.value.rat_king);
+
+      break;
+    }
+  }
+
+  return newest;
+});
+
 export const digest = Effect.fn("Nest.digest")(function* digest<E, R = never>(
   config: StageConfigValue,
   health: (prior: string | undefined) => Effect.Effect<HealthDigest, E>,
@@ -85,9 +105,7 @@ export const digest = Effect.fn("Nest.digest")(function* digest<E, R = never>(
       previousDoctorCount = previous.doctorUnavailableCount ?? 0;
       previousHealthCount = previous.healthUnavailableCount ?? 0;
 
-      if ("observedAt" in previous.rat_king) {
-        prior = yield* Schema.encodeEffect(DigestJson)(previous.rat_king);
-      }
+      prior = yield* newestHealth(lines);
     }
   }
 

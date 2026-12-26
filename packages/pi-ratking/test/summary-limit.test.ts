@@ -44,6 +44,7 @@ it.effect.prop(
         flush: unavailable,
         handled: () => unavailable,
         list: unavailable,
+        lookup: () => unavailable,
         pending: Effect.succeed([]),
         reply: (id, body, options) =>
           Effect.sync(() => {

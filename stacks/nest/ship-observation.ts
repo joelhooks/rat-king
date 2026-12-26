@@ -213,9 +213,9 @@ export const deployOutcome = (
     result = "deferred";
   }
 
-  const override = events.findLast(
-    (event) => event.override !== undefined
-  )?.override;
+  const overrides = new Set(
+    events.flatMap(({ override }) => (override === undefined ? [] : [override]))
+  );
 
   const restarts = restartOutcome(events);
   const reason = restartReason(restarts.celldRestarted, events);
@@ -224,9 +224,9 @@ export const deployOutcome = (
     reason === null ? restarts : { ...restarts, restartReason: reason };
 
   const verdict =
-    override === undefined
+    overrides.size === 0
       ? { ...outcome, result }
-      : { ...outcome, override, result };
+      : { ...outcome, override: [...overrides].join("; "), result };
 
   const retryAt = result === "deferred" ? deferral?.retryAt : lastGate?.retryAt;
 

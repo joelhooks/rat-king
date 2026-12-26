@@ -104,7 +104,7 @@ except Exception:
     sys.exit(2)
 `;
 
-const attempt = Config.option(
+export const shipAttempt = Config.option(
   Config.schema(Schema.fromJsonString(ShipAttempt), "RAT_KING_SHIP_ATTEMPT")
 );
 
@@ -192,7 +192,7 @@ export const observeShipDeploy =
         return yield* deployment;
       }
 
-      const settings = yield* attempt;
+      const settings = yield* shipAttempt;
 
       if (Option.isNone(settings)) {
         return yield* deployment;
@@ -298,7 +298,7 @@ const checked = Effect.fn("Ship.checkRestart")(function* checked(
 
 export const guardRestartPlan = Effect.fn("Ship.guardRestartPlan")(
   function* guardRestartPlan(shell: Interface, restarting: boolean) {
-    const settings = yield* attempt;
+    const settings = yield* shipAttempt;
 
     if (restarting && Option.isSome(settings)) {
       return yield* checked(shell, settings.value);
@@ -364,7 +364,7 @@ const lifecycleMode = (argv: readonly string[]) => {
 
 export const guardedShell = Effect.fn("Ship.guardedShell")(
   function* guardedShell(shell: Interface) {
-    const settings = yield* attempt;
+    const settings = yield* shipAttempt;
 
     if (Option.isNone(settings)) {
       return shell;

@@ -86,6 +86,8 @@ import {
   directoryPage,
   directorySearch,
 } from "./directory-page.ts";
+import { checkSuccessor } from "./successor.ts";
+import type { SuccessorCheckError } from "./successor.ts";
 
 export const Action = Schema.Literals([
   "attention",
@@ -393,6 +395,30 @@ const loud = (text: string, details: ToolText["details"] = {}): ToolText => ({
   isError: true,
   text,
 });
+
+const successorFailure = (error: SuccessorCheckError) =>
+  Match.value(error.kind).pipe(
+    Match.when("no-identity", () =>
+      loud(
+        `This Pi has no Rat King name: ${error.reason}; retire from the Pi that holds the name.`
+      )
+    ),
+    Match.when("unavailable", () =>
+      loud(`Could not check successor ${error.name}: ${error.reason}`)
+    ),
+    Match.when("retired", () =>
+      loud(
+        `Successor ${error.name} is retired: ${error.reason}; choose a live Rat King name.`
+      )
+    ),
+    Match.when("self", () =>
+      loud(`Successor ${error.name} is this Pi's own name.`)
+    ),
+    Match.when("unknown", () =>
+      loud(`Successor ${error.name} is unknown: ${error.reason}.`)
+    ),
+    Match.exhaustive
+  );
 
 const withPresence = (text: string, delivered: Delivered) =>
   delivered.presence === undefined ? text : `${text}\n${delivered.presence}`;
@@ -1293,7 +1319,23 @@ export const runAction = Effect.fn("RatKing.runAction")(function* runAction(
     ),
     Match.when("retire", () =>
       Effect.gen(function* retire() {
-        const retired = yield* retireOwn(ratking, params.successor);
+        const checked =
+          params.successor === undefined || params.successor.trim() === ""
+            ? undefined
+            : yield* checkSuccessor(ratking, params.successor.trim()).pipe(
+                Effect.catchTag("SuccessorCheckError", (error) =>
+                  Effect.succeed(successorFailure(error))
+                )
+              );
+
+        if (checked !== undefined && "isError" in checked) {
+          return checked;
+        }
+
+        const retired = yield* retireOwn(
+          ratking,
+          checked?.name ?? params.successor
+        );
 
         return ok(
           `Retired ${retired.name} at ${retired.retiredAt}. Mail to it is now refused${

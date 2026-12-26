@@ -1,9 +1,29 @@
-import { Schema } from "effect";
+import { DateTime, Schema } from "effect";
 
 import type { UnitProps } from "../../packages/alchemy-nest/src/systemd.ts";
 import { restoreDrillFailureScript } from "./restore-drill-receipts.ts";
 
-const schedule = "Wed *-*-* 13:00:00 America/Los_Angeles";
+const drill = {
+  day: "Wed",
+  hour: 13,
+  startHours: 4,
+  stopMinutes: 5,
+  weekDay: 3,
+  zone: "America/Los_Angeles",
+};
+
+const schedule = `${drill.day} *-*-* ${drill.hour}:00:00 ${drill.zone}`;
+
+export const restoreDrillCovers = (at: DateTime.Utc) => {
+  const local = DateTime.toParts(DateTime.setZoneNamedUnsafe(at, drill.zone));
+  const minutes = (local.hour - drill.hour) * 60 + local.minute;
+
+  return (
+    local.weekDay === drill.weekDay &&
+    minutes >= 0 &&
+    minutes <= drill.startHours * 60 + drill.stopMinutes
+  );
+};
 
 const service = "rat-king-restore-drill.service";
 
@@ -63,8 +83,8 @@ export const restoreDrillService = (
         ["IOReadBandwidthMax", `${quote(input.scratchParent)} 150M`],
         ["IOWriteBandwidthMax", `${quote(input.scratchParent)} 150M`],
         ["UMask", "0077"],
-        ["TimeoutStartSec", "4h"],
-        ["TimeoutStopSec", "5min"],
+        ["TimeoutStartSec", `${drill.startHours}h`],
+        ["TimeoutStopSec", `${drill.stopMinutes}min`],
         ["KillMode", "control-group"],
         ["StandardOutput", "journal"],
         ["StandardError", "journal"],

@@ -9,6 +9,7 @@ import {
   Effect,
   FileSystem,
   Layer,
+  Option,
   Path,
   Predicate,
   Redacted,
@@ -241,7 +242,8 @@ it.effect.prop(
       const run = (
         args: readonly string[],
         secretSource = "systemd",
-        guest = "34359738368"
+        guest = "34359738368",
+        tables: readonly [string] = ["tokens"]
       ) =>
         preparedApply(args, {
           beforeDeploy: () => Effect.void,
@@ -255,6 +257,9 @@ it.effect.prop(
               state: fake.state,
             };
           },
+          running: Effect.succeed(
+            Option.some({ commit: "4".repeat(40), tables })
+          ),
         }).pipe(
           Effect.provideService(FetchHttpClient.Fetch, () => {
             throw new Error(
@@ -322,8 +327,42 @@ it.effect.prop(
 
       expect(Result.isFailure(undersized)).toBe(true);
       expect(applied).toHaveLength(0);
+
+      const outOfOrder = yield* run(
+        [bundleFile, sha, digest(bytes)],
+        "systemd",
+        "34359738368",
+        ["elsewhere"]
+      ).pipe(Effect.result);
+
+      expect(
+        Result.isFailure(outOfOrder) &&
+          Schema.is(FleetError)(outOfOrder.failure) &&
+          outOfOrder.failure.reason
+      ).toContain("Login order: 222222222222 (tokens) refused");
+      expect(applied).toHaveLength(0);
+      yield* fs.remove(`${root}/login-order.json`);
       yield* run([bundleFile, sha, digest(bytes)]);
       expect(applied).toHaveLength(1);
+
+      const recorded = yield* Schema.decodeEffect(
+        Schema.fromJsonString(
+          Schema.Struct({
+            builds: Schema.Array(
+              Schema.Struct({
+                commit: Schema.String,
+                confirmedAt: Schema.Finite,
+                tables: Schema.Tuple([Schema.Literal("tokens")]),
+              })
+            ),
+          })
+        )
+      )(yield* fs.readFileString(`${root}/login-order.json`));
+
+      expect(recorded.builds.map(({ commit }) => commit)).toEqual([
+        "4".repeat(40),
+        sha,
+      ]);
       expect(applied[0]?.config).toContain(`"compatibility_date":"${date}"`);
       expect(applied[0]?.config).toContain('"NAME_STATE_VIEWS":"projected"');
       expect(applied[0]?.projection).toBe("systemd:fixture-credential");

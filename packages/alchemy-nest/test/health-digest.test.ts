@@ -506,11 +506,28 @@ it.effect.prop(
         previousMemory
       ).pipe(Effect.provideService(HttpClient.HttpClient, client));
 
-      const dayBefore = digestFrom({
-        ...healthy,
-        objectHistory: [],
-        observedAt: at("2026-10-08T14:00:00.000Z"),
-      });
+      const nightOf = (date: string, before?: HealthDigest) =>
+        digestFrom(
+          {
+            ...healthy,
+            backup: {
+              ...healthy.backup,
+              lastRun: {
+                endedAt: at(`${date}T12:34:32.000Z`),
+                memoryPeak: null,
+                result: "success",
+                size: { bytes: 1_000_000_000, entries: 100 },
+                startedAt: at(`${date}T12:32:39.000Z`),
+                stopMs: null,
+              },
+            },
+            objectHistory: [],
+            observedAt: at(`${date}T14:00:00.000Z`),
+          },
+          before
+        );
+
+      const dayBefore = nightOf("2026-10-08", nightOf("2026-10-07"));
 
       const verdict = digestFrom(facts, dayBefore);
 
@@ -1043,3 +1060,88 @@ it("a digest written before this change, with the old directory walk field, stil
     Schema.decodeUnknownSync(Schema.fromJsonString(Digest))(text)
   ).not.toThrow();
 });
+
+const Tree = Schema.Struct({
+  bytes: Schema.Int.check(Schema.isBetween({ maximum: 1e12, minimum: 0 })),
+  directories: Schema.Int.check(Schema.isBetween({ maximum: 1e6, minimum: 0 })),
+  files: Schema.Int.check(Schema.isBetween({ maximum: 1e7, minimum: 0 })),
+});
+
+it.effect.prop(
+  "the size a backup measured before it started comes from its own journal, and is absent when it did not get that far",
+  [Tree, Tree, Schema.Boolean],
+  ([celld, seaweedfs, passed]) =>
+    Effect.gen(function* measuredSize() {
+      yield* TestClock.setTime(DateTime.toEpochMillis(at(observedAt)));
+
+      const line = passed
+        ? `[10:01:37.642] INFO (#1): BACKUP_PREFLIGHT_PASSED ${JSON.stringify({ celld, seaweedfs })} elapsedMs=96391.082727`
+        : "BACKUP_STEP_FAILED preflight";
+
+      const shell = {
+        exec: (argv: readonly string[]) => {
+          const command = argv.slice(4);
+
+          return Effect.succeed({
+            code: 0,
+            stdout:
+              command[0] === "journalctl"
+                ? `[10:00:01.246] INFO (#1):\n${line}\nBACKUP_SNAPSHOT_CAPTURED {"celld": {"bytes": 1}}\n`
+                : reply(command),
+          });
+        },
+      };
+
+      const facts = yield* collectHealth(shell, {
+        ...inputFor,
+        splitDisks: true,
+      }).pipe(Effect.provideService(HttpClient.HttpClient, okClient));
+
+      const size = {
+        bytes: celld.bytes + seaweedfs.bytes,
+        entries:
+          celld.files +
+          celld.directories +
+          seaweedfs.files +
+          seaweedfs.directories,
+      };
+
+      expect(facts.backup.lastRun?.size).toEqual(passed ? size : undefined);
+      expect(facts.backup.splitDisks).toBe(true);
+      expect(facts.unavailable).toEqual({});
+    })
+);
+
+it.effect.prop(
+  "a reading counts as taken during the weekly restore drill from Wednesday 1 PM Los Angeles time for as long as the drill may run, summer and winter, and only where one is set up",
+  [
+    Schema.Int.check(Schema.isBetween({ maximum: 200, minimum: 0 })),
+    Schema.Union([
+      Schema.Literals([-1, 0, 240, 245, 246]),
+      Schema.Int.check(Schema.isBetween({ maximum: 5000, minimum: -5000 })),
+    ]),
+    Schema.Boolean,
+  ],
+  ([week, offset, weeklyDrill]) =>
+    Effect.gen(function* drillWindow() {
+      const start = DateTime.makeZonedUnsafe(
+        { day: 7 + 7 * week, hour: 13, month: 1, year: 2026 },
+        { adjustForTimeZone: true, timeZone: "America/Los_Angeles" }
+      );
+
+      const now = DateTime.toEpochMillis(start) + offset * 60_000;
+      yield* TestClock.setTime(now);
+
+      const facts = yield* collectHealth(
+        {
+          exec: (argv: readonly string[]) =>
+            Effect.succeed({ code: 0, stdout: reply(argv.slice(4)) }),
+        },
+        { ...inputFor, weeklyDrill }
+      ).pipe(Effect.provideService(HttpClient.HttpClient, okClient));
+
+      expect(facts.backup.restoreDrill).toBe(
+        weeklyDrill && offset >= 0 && offset <= 245
+      );
+    })
+);

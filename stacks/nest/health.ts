@@ -1,4 +1,12 @@
-import { Clock, DateTime, Duration, Effect, Result, Schema } from "effect";
+import {
+  Clock,
+  DateTime,
+  Duration,
+  Effect,
+  Option,
+  Result,
+  Schema,
+} from "effect";
 import { HttpClient } from "effect/http";
 
 import { HostError } from "../../packages/alchemy-nest/src/host-shell.ts";
@@ -19,6 +27,19 @@ import {
 import { nodeService, storeService } from "./backup.ts";
 import { healthScript } from "./health-script.ts";
 import { mirrorHealth } from "./mirror-health.ts";
+import { restoreDrillCovers } from "./restore-drill-units.ts";
+import {
+  BACKUP_NIGHTS_FLOOR,
+  backupNeed,
+  backupNights,
+  BackupSize,
+  keepSamples,
+  keepSizes,
+  RunwaySample,
+  SLOT_DAYS_FLOOR,
+  slotDays,
+} from "./runway.ts";
+import type { BackupNights, Point, SlotDays } from "./runway.ts";
 import {
   readStopMemoryJournal,
   rememberStopMemory,
@@ -135,6 +156,9 @@ export const Facts = Schema.Struct({
         publishTimedOut: Schema.optionalKey(Schema.Boolean),
         publishWaitMs: Schema.optionalKey(Count),
         retentionRefused: Schema.optionalKey(Schema.Boolean),
+        size: Schema.optionalKey(
+          Schema.Struct({ bytes: Count, entries: Count })
+        ),
         snapshotCapacity: Schema.optionalKey(Schema.Boolean),
         stopMs: Schema.NullOr(Count),
         syncFallback: Schema.optionalKey(Schema.Boolean),
@@ -149,6 +173,9 @@ export const Facts = Schema.Struct({
       })
     ),
     nextRun: Schema.NullOr(Instant),
+    restoreDrill: Schema.optionalKey(Schema.Boolean),
+    sizes: Schema.optionalKey(Schema.Array(BackupSize)),
+    splitDisks: Schema.optionalKey(Schema.Boolean),
   }),
   health: Schema.Struct({
     latencyMs: Schema.NullOr(Count),
@@ -165,6 +192,7 @@ export const Facts = Schema.Struct({
   objectHistory: Schema.optionalKey(Schema.Array(ObjectSample)),
   observedAt: Instant,
   retention: Schema.NullOr(Run),
+  runway: Schema.optionalKey(Schema.Array(RunwaySample)),
   services: Schema.Struct({
     celld: Schema.NullOr(UnitState),
     seaweedfs: Schema.NullOr(UnitState),
@@ -451,6 +479,143 @@ export const objectGrowth = (facts: HealthFacts): ObjectGrowth => {
   };
 };
 
+const runwaySample = (facts: HealthFacts): typeof RunwaySample.Type => {
+  const { filesystem, slots } = facts.storage;
+  const { lastRun } = facts.backup;
+
+  const cleanedUp =
+    !backupRunning(facts) &&
+    facts.backup.restoreDrill !== true &&
+    lastRun?.result === "success" &&
+    lastRun.endedAt !== null;
+
+  const free = filesystem?.availableBytes;
+
+  return {
+    at: facts.observedAt,
+    dataFree: cleanedUp && free !== undefined ? Math.max(0, free) : null,
+    slotsUsed: slots === null ? null : Math.max(0, slots.max - slots.free),
+  };
+};
+
+export const withRunway = (
+  facts: HealthFacts,
+  previous: HealthDigest | undefined
+): HealthFacts => {
+  const { lastRun } = facts.backup;
+
+  const latest =
+    lastRun?.size === undefined || lastRun.startedAt === null
+      ? undefined
+      : { ...lastRun.size, at: lastRun.startedAt };
+
+  return {
+    ...facts,
+    backup: {
+      ...facts.backup,
+      sizes: keepSizes(previous?.backup.sizes ?? [], latest),
+    },
+    runway: keepSamples(
+      [...(previous?.runway ?? []), runwaySample(facts)],
+      ({ at }) => DateTime.toEpochMillis(at),
+      DateTime.toEpochMillis(facts.observedAt)
+    ),
+  };
+};
+
+const pointsOf = (
+  samples: readonly (typeof RunwaySample.Type)[],
+  key: "dataFree" | "slotsUsed"
+) =>
+  samples.flatMap((sample): Point[] => {
+    const value = sample[key];
+
+    return value === null
+      ? []
+      : [{ at: DateTime.toEpochMillis(sample.at), value }];
+  });
+
+export const slotRunway = (facts: HealthFacts): SlotDays | undefined => {
+  const { slots } = facts.storage;
+
+  return slots === null || facts.runway === undefined
+    ? undefined
+    : slotDays(pointsOf(facts.runway, "slotsUsed"), slots.free);
+};
+
+const nextBackupStart = (facts: HealthFacts, now: number) => {
+  const next = millis(facts.backup.nextRun);
+
+  if (next !== undefined && next > now) {
+    return next;
+  }
+
+  const started = millis(facts.backup.lastRun?.startedAt ?? null);
+  const day = Duration.toMillis(Duration.hours(24));
+
+  return started === undefined
+    ? undefined
+    : started + Math.max(1, Math.ceil((now - started) / day)) * day;
+};
+
+export const backupRunway = (facts: HealthFacts): BackupNights | undefined => {
+  const { sizes, splitDisks } = facts.backup;
+  const { runway } = facts;
+
+  if (runway === undefined || sizes === undefined) {
+    return undefined;
+  }
+
+  const now = DateTime.toEpochMillis(facts.observedAt);
+  const nextStart = nextBackupStart(facts, now);
+
+  if (nextStart === undefined) {
+    return { kind: "unknown", reason: "no next backup time" };
+  }
+
+  return backupNights({
+    free: pointsOf(runway, "dataFree"),
+    needs: sizes.map((size) => ({
+      at: DateTime.toEpochMillis(size.at),
+      value: backupNeed(size, splitDisks === true),
+    })),
+    nextStart,
+    now,
+  });
+};
+
+const slotFindings = (left: SlotDays | undefined) => {
+  if (left === undefined) {
+    return [];
+  }
+
+  if (left.kind === "unknown") {
+    return [`volume slot days unknown: ${left.reason}`];
+  }
+
+  return left.days < SLOT_DAYS_FLOOR
+    ? [
+        `volume slots last ${left.days.toFixed(1)} days at ${left.perDay.toFixed(0)} a day (limit ${SLOT_DAYS_FLOOR} days)`,
+      ]
+    : [];
+};
+
+const nightFindings = (left: BackupNights | undefined) => {
+  if (left === undefined) {
+    return [];
+  }
+
+  if (left.kind === "unknown") {
+    return [`backup nights unknown: ${left.reason}`];
+  }
+
+  return left.nights < BACKUP_NIGHTS_FLOOR
+    ? [
+        `backup has room for ${left.nights} more nights (limit ${BACKUP_NIGHTS_FLOOR})`,
+      ]
+    : [];
+};
+
 const growthFindings = (facts: HealthFacts, limits: GrowthLimits): string[] => {
   const growth = objectGrowth(facts);
   const collection = facts.storage.objects?.collection ?? "objects";
@@ -556,7 +721,11 @@ const storageFindings = (
     warnings.push(`objects ${before} -> ${now}`);
   }
 
-  warnings.push(...growthFindings(facts, limits));
+  warnings.push(
+    ...growthFindings(facts, limits),
+    ...slotFindings(slotRunway(facts)),
+    ...nightFindings(backupRunway(facts))
+  );
 
   return { failures, warnings };
 };
@@ -717,7 +886,7 @@ export const digestFrom = (
   previous?: HealthDigest,
   limits: GrowthLimits = defaultGrowthLimits
 ): HealthDigest => {
-  const facts = withObjectHistory(collected, previous);
+  const facts = withRunway(withObjectHistory(collected, previous), previous);
 
   return { ...facts, ...assess(facts, previous, limits) };
 };
@@ -762,6 +931,20 @@ const growthSummary = (digest: HealthDigest) => {
       ];
 };
 
+const runwaySummary = (digest: HealthDigest) => {
+  const slots = slotRunway(digest);
+  const nights = backupRunway(digest);
+
+  return [
+    ...(slots?.kind === "measured" && Number.isFinite(slots.days)
+      ? [`slots last ${slots.days.toFixed(1)} days`]
+      : []),
+    ...(nights?.kind === "measured"
+      ? [`backup room ${nights.nights} nights`]
+      : []),
+  ];
+};
+
 export const summarize = (digest: HealthDigest) =>
   [
     `health ${digest.status}`,
@@ -774,6 +957,7 @@ export const summarize = (digest: HealthDigest) =>
       ? "objects ?"
       : `objects ${digest.storage.objects.fileCount} (${gib(digest.storage.objects.bytes)})`,
     ...growthSummary(digest),
+    ...runwaySummary(digest),
     `backup ${digest.backup.newest === null ? "none" : `${digest.backup.newest.ageHours.toFixed(1)}h`}`,
     `stop ${digest.backup.lastRun?.stopMs ?? "?"}ms`,
     ...(digest.reasons.length > 0 ? [`(${digest.reasons.join("; ")})`] : []),
@@ -928,6 +1112,33 @@ export const publishReceiptFrom = (journal: string) => {
       };
 };
 
+const Trees = Schema.fromJsonString(
+  Schema.Record(
+    Schema.String,
+    Schema.Struct({ bytes: Count, directories: Count, files: Count })
+  )
+);
+
+export const backupSizeFrom = (journal: string) => {
+  const text = /\bBACKUP_PREFLIGHT_PASSED (?<trees>\{.*\})/u.exec(journal)
+    ?.groups?.trees;
+
+  const trees = Schema.decodeUnknownOption(Trees)(text);
+
+  if (Option.isNone(trees)) {
+    return {};
+  }
+
+  const size = { bytes: 0, entries: 0 };
+
+  for (const tree of Object.values(trees.value)) {
+    size.bytes += tree.bytes;
+    size.entries += tree.files + tree.directories;
+  }
+
+  return { size };
+};
+
 export const stopMsFrom = (journal: string) => {
   const values = [...journal.matchAll(/\bBACKUP_STOP_MS (?<ms>\d+)\b/gu)];
 
@@ -972,6 +1183,8 @@ export interface HealthInput {
   readonly home: string;
   readonly publicIPv4: string;
   readonly sidecar: boolean;
+  readonly splitDisks?: boolean;
+  readonly weeklyDrill?: boolean;
 }
 
 const unreadable = (reason: string) =>
@@ -1210,6 +1423,7 @@ export const collectHealth = Effect.fn("Nest.health")(function* collectHealth(
         memoryPeak: count(props.get("MemoryPeak")),
         precopyCapacity: /\bBACKUP_PRECOPY_CAPACITY\b/u.test(journal),
         ...publishReceiptFrom(journal),
+        ...backupSizeFrom(journal),
         retentionRefused: retentionRefusedFrom(journal),
         snapshotCapacity: /\bBACKUP_SNAPSHOT_CAPACITY\b/u.test(journal),
         stopMs: stopMsFrom(journal),
@@ -1308,6 +1522,9 @@ export const collectHealth = Effect.fn("Nest.health")(function* collectHealth(
       lastRun: facts.lastRun?.run ?? null,
       newest: facts.newest,
       nextRun: facts.nextRun,
+      restoreDrill:
+        input.weeklyDrill === true && restoreDrillCovers(observedAt),
+      splitDisks: input.splitDisks ?? false,
     },
     health: facts.health ?? { latencyMs: null, status: null },
     listeners: facts.listeners,

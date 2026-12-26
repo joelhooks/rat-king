@@ -74,6 +74,7 @@ const harness = () => {
     flush: unavailable,
     handled: () => unavailable,
     list: unavailable,
+    lookup: () => unavailable,
     pending: Effect.succeed([]),
     reply: (_id, body, options) =>
       Effect.sync(() => {

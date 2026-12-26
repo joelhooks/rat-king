@@ -56,9 +56,11 @@ import {
   digestFrom,
   DigestJson,
 } from "./health.ts";
+import { askRunning, checkLoginOrder, publishInOrder } from "./login-order.ts";
 import { recordMemory, transitionMemory } from "./memory-transition.ts";
 import { nestProviders } from "./nest-providers.ts";
 import { qualifyPlanActions } from "./plan-guard.ts";
+import { mailboxManifest } from "./prepared-manifest.ts";
 import type { PreparedFleetPayload } from "./prepared-payload.ts";
 import { isDeferredAdoption, qualifyRecoveryPlan } from "./recovery-plan.ts";
 import { preflightRestore, restoreSnapshot } from "./restore.ts";
@@ -247,6 +249,7 @@ const beforeShipDeploy = Effect.fn("Ship.beforeDeploy")(
 export interface PreparedRuntimePorts {
   readonly beforeDeploy?: typeof beforeShipDeploy;
   readonly guestCapacity?: typeof guestCapacity;
+  readonly running?: ReturnType<typeof askRunning>;
   readonly providers?: (
     trusted: ReturnType<typeof nestProviders>
   ) => ReturnType<typeof nestProviders>;
@@ -303,12 +306,9 @@ const deployNest = Effect.fn("Nest.deploy")(function* deployNest(
   }
 
   const fs = yield* FileSystem.FileSystem;
+  const directory = yield* Config.String("RAT_KING_STATE_DIR");
 
-  if (
-    !(yield* fs.exists(
-      `${yield* Config.String("RAT_KING_STATE_DIR")}/claude-mtimes.json`
-    ))
-  ) {
+  if (!(yield* fs.exists(`${directory}/claude-mtimes.json`))) {
     return yield* refuse("Prepare must record Claude mtimes before deploy");
   }
 
@@ -316,16 +316,25 @@ const deployNest = Effect.fn("Nest.deploy")(function* deployNest(
     yield* verifyFleetGuest(yield* HostShell, ports.guestCapacity);
   }
 
+  const host = yield* (yield* Host).node(
+    yield* Config.String("RAT_KING_LIVE_NODE")
+  );
+
+  const checked = yield* checkLoginOrder(
+    directory,
+    ports.running ?? askRunning(workerUrl(stage, host)),
+    {
+      commit: payload?.commit ?? (yield* Config.String("RAT_KING_COMMIT")),
+      tables: mailboxManifest.loginTables,
+    }
+  );
+
   const stack = yield* deploymentStack(action, stage, payload, ports);
 
   yield* (ports.beforeDeploy ?? beforeShipDeploy)(action, stack, stage);
 
-  yield* deploy({ stack, stage }).pipe(adopt(true));
+  yield* publishInOrder(checked, deploy({ stack, stage }).pipe(adopt(true)));
   const shell = yield* HostShell;
-
-  const host = yield* (yield* Host).node(
-    yield* Config.String("RAT_KING_LIVE_NODE")
-  );
 
   const sidecar = yield* Config.Boolean("RAT_KING_CLAUDE_SIDECAR").pipe(
     Config.withDefault(false)
@@ -737,6 +746,10 @@ export const healthDigest = (previous?: string, config?: StageConfigValue) =>
 
     const mirror = yield* Config.option(Config.String("RAT_KING_CELLS_MIRROR"));
 
+    const archiveRoot = yield* Config.option(
+      Config.String("RAT_KING_BACKUP_ARCHIVE_ROOT")
+    );
+
     const collected = yield* collectHealth(
       yield* HostShell,
       {
@@ -754,6 +767,8 @@ export const healthDigest = (previous?: string, config?: StageConfigValue) =>
         sidecar: yield* Config.Boolean("RAT_KING_CLAUDE_SIDECAR").pipe(
           Config.withDefault(false)
         ),
+        splitDisks: Option.isSome(archiveRoot),
+        weeklyDrill: config?.restoreDrill?.weekly !== undefined,
       },
       prior?.stopMemory
     );

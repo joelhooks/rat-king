@@ -1,6 +1,9 @@
 import { Effect, Equal, Schema } from "effect";
 
-import { bindings } from "../../apps/mailbox/src/mailbox-declaration.ts";
+import {
+  bindings,
+  loginTables,
+} from "../../apps/mailbox/src/mailbox-declaration.ts";
 import {
   BindingName,
   Declaration,
@@ -9,12 +12,14 @@ import { FleetError } from "./stage-config.ts";
 
 export const PreparedManifest = Schema.Struct({
   declaration: Declaration,
+  loginTables: Schema.NonEmptyArray(Schema.String),
   secrets: Schema.Array(BindingName),
   variables: Schema.Array(BindingName),
 });
 
 export const mailboxManifest: typeof PreparedManifest.Type = {
   declaration: bindings,
+  loginTables,
   secrets: [],
   variables: [
     "DELEGATION",

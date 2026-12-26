@@ -69,6 +69,7 @@ const capturing = (sent: unknown[]) => {
     flush: unavailable,
     handled: () => unavailable,
     list: unavailable,
+    lookup: () => unavailable,
     pending: unavailable,
     reply: () => unavailable,
     retire: () => unavailable,

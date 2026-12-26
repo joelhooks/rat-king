@@ -255,6 +255,7 @@ it.effect.prop(
         flush: unavailable,
         handled: () => unavailable,
         list: unavailable,
+        lookup: () => unavailable,
         pending: unavailable,
         reply: () => unavailable,
         retire: () => unavailable,
