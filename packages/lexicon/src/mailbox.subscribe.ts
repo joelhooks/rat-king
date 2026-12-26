@@ -29,6 +29,16 @@ export const Message = Schema.Union([
   Runtime.lexObject(
     Schema.Struct({
       $type: Schema.Literal("sh.mschf.ratking.mailbox.subscribe#notice"),
+      answersPing: Schema.optionalKey(Schema.Boolean),
+      seq: Schema.Int.check(
+        Schema.isGreaterThanOrEqualTo(0),
+        Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
+      ),
+    })
+  ),
+  Runtime.lexObject(
+    Schema.Struct({
+      $type: Schema.Literal("sh.mschf.ratking.mailbox.subscribe#pong"),
       seq: Schema.Int.check(
         Schema.isGreaterThanOrEqualTo(0),
         Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
@@ -38,7 +48,10 @@ export const Message = Schema.Union([
   Runtime.TaggedMap.check(
     Schema.makeFilter(
       (value) =>
-        !["sh.mschf.ratking.mailbox.subscribe#notice"].includes(value.$type),
+        ![
+          "sh.mschf.ratking.mailbox.subscribe#notice",
+          "sh.mschf.ratking.mailbox.subscribe#pong",
+        ].includes(value.$type),
       { expected: "unknown union tag only" }
     )
   ),
@@ -91,6 +104,7 @@ export const Method = {
 
 export const Notice = Runtime.lexObject(
   Schema.Struct({
+    answersPing: Schema.optionalKey(Schema.Boolean),
     seq: Schema.Int.check(
       Schema.isGreaterThanOrEqualTo(0),
       Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
@@ -99,3 +113,18 @@ export const Notice = Runtime.lexObject(
 );
 
 export type NoticeValue = typeof Notice.Type;
+
+export const Ping = Runtime.lexObject(Schema.Struct({}));
+
+export type PingValue = typeof Ping.Type;
+
+export const Pong = Runtime.lexObject(
+  Schema.Struct({
+    seq: Schema.Int.check(
+      Schema.isGreaterThanOrEqualTo(0),
+      Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
+    ),
+  })
+);
+
+export type PongValue = typeof Pong.Type;

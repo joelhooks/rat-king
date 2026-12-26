@@ -130,6 +130,7 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox(
   let fault = noFault;
   let lookup = alwaysFound;
   let listing: Effect.Effect<void> = Effect.void;
+  let paging: Effect.Effect<void> = Effect.void;
   let lists = 0;
   let refusingLists = false;
   let outage = false;
@@ -181,11 +182,15 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox(
         }
       }
 
-      if (nsid.endsWith(".listPage") && outage) {
-        return HttpClientResponse.fromWeb(
-          request,
-          Response.json({ error: "MailboxUnavailable" }, { status: 503 })
-        );
+      if (nsid.endsWith(".listPage")) {
+        yield* paging;
+
+        if (outage) {
+          return HttpClientResponse.fromWeb(
+            request,
+            Response.json({ error: "MailboxUnavailable" }, { status: 503 })
+          );
+        }
       }
 
       if (nsid.endsWith(".renewLease")) {
@@ -406,6 +411,9 @@ export const ackMailbox = Effect.fn("Test.ackMailbox")(function* ackMailbox(
     sent: server.requests,
     slowLists: (wait: Effect.Effect<void>) => {
       listing = wait;
+    },
+    slowPages: (wait: Effect.Effect<void>) => {
+      paging = wait;
     },
     spoil: Effect.fn("Test.spoil")(function* spoil(
       from: keyof typeof people,

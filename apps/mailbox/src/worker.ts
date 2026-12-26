@@ -137,7 +137,9 @@ import {
 } from "./retirement.ts";
 import { SenderFence } from "./sender-fence.ts";
 import {
+  PING_INTERVAL_MS,
   SocketAttachment,
+  pingFrame,
   sendIfOpen,
   socketStep,
   socketCodes,
@@ -258,6 +260,7 @@ export class Mailbox extends DurableObject<Bindings> {
   protected readonly extraDeadline:
     | ((now: number, fire: boolean) => number)
     | undefined;
+  protected readonly answersPing: boolean = true;
   private readonly sql;
   private readonly feedSockets;
   private readonly lookupScope: AsyncLocalStorage<LookupDispatchObservation>;
@@ -1262,6 +1265,14 @@ export class Mailbox extends DurableObject<Bindings> {
       socket.deserializeAttachment()
     );
 
+    if (
+      this.answersPing &&
+      attachment.state === "authenticated" &&
+      message === pingFrame
+    ) {
+      return this.answerPing(socket);
+    }
+
     if (attachment.state !== "awaitingAuth") {
       Mailbox.closeSocket(socket, socketCodes.auth, "Unexpected frame");
 
@@ -1341,6 +1352,7 @@ export class Mailbox extends DurableObject<Bindings> {
               socket,
               JSON.stringify({
                 $type: "sh.mschf.ratking.mailbox.subscribe#notice",
+                answersPing: this.answersPing || undefined,
                 seq: tx.watermark(),
               })
             );
@@ -1369,6 +1381,47 @@ export class Mailbox extends DurableObject<Bindings> {
 
             Mailbox.closeSocket(socket, code, "Authentication refused");
           })
+        )
+      )
+    );
+  }
+
+  private answerPing(socket: WebSocket) {
+    return Effect.runPromise(
+      Effect.gen(function* answer() {
+        const store = yield* MailboxStore;
+        const now = yield* Clock.currentTimeMillis;
+
+        yield* store.readTransaction((tx) => {
+          const current = Schema.decodeUnknownSync(SocketAttachment)(
+            socket.deserializeAttachment()
+          );
+
+          validLease(tx, current, now);
+
+          if (now < (current.answeredPingAt ?? 0) + PING_INTERVAL_MS) {
+            return;
+          }
+
+          socket.serializeAttachment({ ...current, answeredPingAt: now });
+          sendIfOpen(
+            socket,
+            JSON.stringify({
+              $type: "sh.mschf.ratking.mailbox.subscribe#pong",
+              seq: tx.watermark(),
+            })
+          );
+        });
+      }).pipe(
+        Effect.provide(this.store),
+        Effect.catchTag("XrpcFailure", (error) =>
+          error.error === "LeaseMismatch"
+            ? Effect.sync(() => {
+                Mailbox.closeSocket(socket, socketCodes.stale, "Stale lease");
+              })
+            : Effect.logWarning(
+                "A ping got no answer; the reader reconnects when a second one goes unanswered"
+              )
         )
       )
     );

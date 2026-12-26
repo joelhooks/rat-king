@@ -23,6 +23,7 @@ import { base64url, serviceToken } from "../../src/auth.ts";
 import type { Bindings } from "../../src/bindings.ts";
 import hosted from "../../src/hosted-worker.ts";
 import type { HostedMailboxBindings } from "../../src/hosted-worker.ts";
+import { pingFrame, socketCodes } from "../../src/socket.ts";
 import ordinary from "../../src/worker.ts";
 import { TestFailure } from "../celld.ts";
 import type { Mailbox } from "./hosted-activation-mailbox.ts";
@@ -606,13 +607,22 @@ const socketResult = Effect.fn("Test.socketResult")(function* socketResult(
   }
 
   return yield* Effect.callback<number>((resume) => {
+    let pinged = false;
+
     socket.accept();
-    socket.addEventListener("close", (event) => {
-      resume(Effect.succeed(event.code));
+    socket.addEventListener("close", ({ code }) => {
+      resume(Effect.succeed(pinged && code === socketCodes.auth ? 0 : code));
     });
-    socket.addEventListener("message", () => {
+    socket.addEventListener("message", ({ data }) => {
+      if (params && !pinged && !String(data).includes("answersPing")) {
+        pinged = true;
+        socket.send(pingFrame);
+
+        return;
+      }
+
       socket.close(1000, "Done");
-      resume(Effect.succeed(0));
+      resume(Effect.succeed(params ? 1 : 0));
     });
     socket.send(JSON.stringify({ $type: `${nsid}#auth`, token }));
 
@@ -662,7 +672,7 @@ const proveSocketScope = Effect.fn("Test.socketScope")(
     );
     yield* assert(
       own === expected && traffic === expected,
-      `Socket authorization: mailbox ${own}, traffic ${traffic}, expected ${expected}`
+      `Socket authorization, with pings neither offered nor answered: mailbox ${own}, traffic ${traffic}, expected ${expected}`
     );
   }
 );

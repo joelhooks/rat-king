@@ -27,6 +27,7 @@ export interface HostedMailboxBindings extends Bindings {
 
 export class Mailbox extends BaseMailbox {
   private readonly age;
+  protected override readonly answersPing = false;
   protected override readonly extraDeadline;
 
   constructor(ctx: DurableObjectState, env: Bindings) {

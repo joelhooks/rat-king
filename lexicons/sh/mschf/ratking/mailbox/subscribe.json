@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "subscription",
-      "description": "Recipient-scoped sequence notices. The service-auth JWT never goes in the URL, because URLs land in logs. The client's first frame is #auth { token }; the server closes the socket if it does not arrive within 5 seconds. Notices carry { seq } only, never sender or content. A newer lease generation closes older sockets. Use list with exclusive afterSeq as the catch-up path. After successful #auth the server sends one #notice carrying the current watermark; this is the ready barrier, and clients list only after it.",
+      "description": "Recipient-scoped sequence notices. The service-auth JWT never goes in the URL, because URLs land in logs. The client's first frame is #auth { token }; the server closes the socket if it does not arrive within 5 seconds. Notices carry { seq } only, never sender or content. A newer lease generation closes older sockets. Use list with exclusive afterSeq as the catch-up path. After successful #auth the server sends one #notice carrying the current watermark; this is the ready barrier, and clients list only after it. When that first #notice says answersPing, the client may send the #ping frame at most every 10 seconds to learn whether a #notice went missing; any other frame closes the socket, and so does a #ping to a server that did not say answersPing.",
       "parameters": {
         "type": "params",
         "required": [
@@ -32,7 +32,8 @@
         "schema": {
           "type": "union",
           "refs": [
-            "#notice"
+            "#notice",
+            "#pong"
           ],
           "closed": false
         }
@@ -59,6 +60,10 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 9007199254740991
+        },
+        "answersPing": {
+          "type": "boolean",
+          "description": "Set on the first #notice of a socket whose server answers #ping. Absent means a #ping closes the socket."
         }
       }
     },
@@ -73,6 +78,25 @@
         }
       },
       "description": "First client frame carries a fresh service-auth JWT, never a URL parameter."
+    },
+    "ping": {
+      "type": "object",
+      "properties": {},
+      "description": "Client frame, sent as exactly {\"$type\":\"sh.mschf.ratking.mailbox.subscribe#ping\"} with no other bytes. It neither renews the lease nor writes anything. A lease that ended closes the socket instead of answering. A #ping within 10 seconds of the last answered one gets no answer."
+    },
+    "pong": {
+      "type": "object",
+      "required": [
+        "seq"
+      ],
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "description": "Answer to #ping: the sequence number of the newest event in this mailbox."
     }
   }
 }

@@ -195,18 +195,39 @@ it.effect.prop(
   { arbitrary: { runs: 300 } }
 );
 
+const checkParentIssuer = (template: string, name: string) => {
+  const parentDid = nameDid("did:web:{agent}.rats.example", name);
+  const suffix = "/pi";
+
+  const overlaps =
+    name.endsWith(suffix) &&
+    Schema.is(AgentName)(name.slice(0, -suffix.length));
+
+  expect(isNameDid(template, parentDid)).toBe(overlaps);
+};
+
+const issuerTemplate = "did:web:{agent}.pi.rats.example";
+
+it.each(["h-z-z0/pi", "0/pi"])(
+  "the parent issuer's %s needs a valid standalone name before /pi",
+  (name) => {
+    checkParentIssuer(issuerTemplate, name);
+  }
+);
+
 it.prop(
   "an identity is ours only if our issuer could have made it from a name",
   [AgentName],
   ([name]) => {
-    const template = "did:web:{agent}.pi.rats.example";
+    const template = issuerTemplate;
     const did = nameDid(template, name);
 
     expect(isNameDid(template, did)).toBe(true);
 
+    checkParentIssuer(template, name);
+
     for (const guest of [
       nameDid("did:web:{agent}.ratking.dev", name),
-      nameDid("did:web:{agent}.rats.example", name),
       nameDid("did:web:{agent}.pi.rats.example.partner.example", name),
       nameDid("did:web:{agent}.x.y.pi.rats.example", name),
       `${did}xx`,

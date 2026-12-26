@@ -1933,6 +1933,24 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
     }
   );
 
+  const shownFrom = Effect.fn("RatKing.shownFrom")(function* shownFrom(
+    id: string,
+    person: string
+  ) {
+    const shown = shownBy === undefined ? undefined : yield* shownBy(id);
+
+    if (shown === undefined) {
+      return false;
+    }
+
+    const { did, name } = shown;
+    const wanted = canonicalName(settings.reserved, person);
+
+    return did === undefined
+      ? name !== undefined && canonicalName(settings.reserved, name) === wanted
+      : did === person || Option.contains(yield* directory.nameOf(did), wanted);
+  });
+
   const claimId = Effect.fn("RatKing.claimId")(function* claimId(
     id: string,
     did: string
@@ -5873,6 +5891,36 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       : yield* unclear(ref, found, senders);
   });
 
+  const onlyClear = Effect.fn("RatKing.onlyClear")(function* onlyClear(
+    ref: string,
+    senders: ReadonlySet<string>
+  ) {
+    const found = yield* threads.matching(ref);
+    const { forwarded } = yield* threads.dropped(ref);
+    const [only, ...others] = found;
+
+    return only !== undefined &&
+      others.length === 0 &&
+      only.sharedId === undefined &&
+      [...senders].every((did) => did === only.did) &&
+      !forwarded &&
+      !(yield* askedByUs(ref))
+      ? asRecord(only)
+      : yield* unclear(ref, found, senders);
+  });
+
+  const onlyAsked = Effect.fn("RatKing.onlyAsked")(function* onlyAsked(
+    ref: string
+  ) {
+    const asked = yield* askMailbox(ref);
+
+    return Option.isNone(asked)
+      ? yield* refused("NotAttempted")(
+          `Could not check who else used id ${ref}. Name the person with to. Nothing was sent`
+        )
+      : yield* onlyClear(ref, asked.value);
+  });
+
   const lookedUp = Effect.fn("RatKing.lookedUp")(function* lookedUp(
     ref: string
   ) {
@@ -5893,29 +5941,17 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
       );
     }
 
-    const senders = asked.value;
-    const found = yield* threads.matching(ref);
-    const [only, ...others] = found;
-
-    if (senders.size === 0) {
+    if (asked.value.size === 0) {
       return { id: ref, stored: Option.none<Received>() };
     }
 
-    if (only === undefined) {
+    if ((yield* threads.matching(ref)).length === 0) {
       return yield* refused("NotAttempted")(
         `Message ${ref} is in this mailbox but could not be verified. Nothing was sent`
       );
     }
 
-    const { forwarded } = yield* threads.dropped(ref);
-
-    return others.length === 0 &&
-      only.sharedId === undefined &&
-      [...senders].every((did) => did === only.did) &&
-      !forwarded &&
-      !(yield* askedByUs(ref))
-      ? asRecord(only)
-      : yield* unclear(ref, found, senders);
+    return yield* onlyClear(ref, asked.value);
   });
 
   const meant = Effect.fn("RatKing.meantMessage")(function* meant(
@@ -5941,8 +5977,9 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
     const dropped = yield* threads.dropped(ref);
     const hidden = dropped.forwarded || (yield* askedByUs(ref));
+    const elsewhere = records.every(({ sharedId }) => sharedId !== undefined);
 
-    if (others.length === 0 && !hidden && !dropped.direct) {
+    if (others.length === 0 && !hidden && !elsewhere && !dropped.direct) {
       return asRecord(first);
     }
 
@@ -5953,31 +5990,20 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
         return asRecord(record);
       }
 
-      return hidden || dropped.direct
-        ? yield* meantByName(ref, to, hidden)
+      return hidden || elsewhere || dropped.direct
+        ? yield* meantByName(
+            ref,
+            to,
+            hidden || (elsewhere && (yield* shownFrom(ref, to)))
+          )
         : yield* unclear(ref, records);
     }
 
-    if (hidden || others.length > 0) {
+    if (hidden || (others.length > 0 && !elsewhere)) {
       return yield* unclear(ref, records);
     }
 
-    const asked = yield* askMailbox(ref);
-
-    if (Option.isNone(asked)) {
-      return yield* refused("NotAttempted")(
-        `Could not check who else used id ${ref}. Name the person with to. Nothing was sent`
-      );
-    }
-
-    const found = yield* threads.matching(ref);
-    const [only, ...rest] = found;
-
-    return only !== undefined &&
-      rest.length === 0 &&
-      [...asked.value].every((sender) => sender === only.did)
-      ? asRecord(only)
-      : yield* unclear(ref, found, asked.value);
+    return yield* onlyAsked(ref);
   });
 
   const chosen = Effect.fn("RatKing.chosenMessage")(function* chosen(

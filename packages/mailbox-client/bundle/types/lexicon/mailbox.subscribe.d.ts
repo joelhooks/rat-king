@@ -13,6 +13,10 @@ export declare const Params: Runtime.LexObject<Schema.Struct<{
 export type ParamsValue = typeof Params.Type;
 export declare const Message: Schema.Union<readonly [Runtime.LexObject<Schema.Struct<{
     readonly $type: Schema.Literal<"sh.mschf.ratking.mailbox.subscribe#notice">;
+    readonly answersPing: Schema.optionalKey<Schema.Boolean>;
+    readonly seq: Schema.Int;
+}>>, Runtime.LexObject<Schema.Struct<{
+    readonly $type: Schema.Literal<"sh.mschf.ratking.mailbox.subscribe#pong">;
     readonly seq: Schema.Int;
 }>>, Runtime.LexObject<Schema.Struct<{
     readonly $type: Schema.String;
@@ -50,6 +54,13 @@ export declare const Method: {
     readonly path: "/xrpc/sh.mschf.ratking.mailbox.subscribe";
 };
 export declare const Notice: Runtime.LexObject<Schema.Struct<{
+    readonly answersPing: Schema.optionalKey<Schema.Boolean>;
     readonly seq: Schema.Int;
 }>>;
 export type NoticeValue = typeof Notice.Type;
+export declare const Ping: Runtime.LexObject<Schema.Struct<{}>>;
+export type PingValue = typeof Ping.Type;
+export declare const Pong: Runtime.LexObject<Schema.Struct<{
+    readonly seq: Schema.Int;
+}>>;
+export type PongValue = typeof Pong.Type;

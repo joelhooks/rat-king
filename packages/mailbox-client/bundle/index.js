@@ -5056,6 +5056,16 @@ var Message = Schema45.Union([
   lexObject(
     Schema45.Struct({
       $type: Schema45.Literal("sh.mschf.ratking.mailbox.subscribe#notice"),
+      answersPing: Schema45.optionalKey(Schema45.Boolean),
+      seq: Schema45.Int.check(
+        Schema45.isGreaterThanOrEqualTo(0),
+        Schema45.isLessThanOrEqualTo(9007199254740991)
+      )
+    })
+  ),
+  lexObject(
+    Schema45.Struct({
+      $type: Schema45.Literal("sh.mschf.ratking.mailbox.subscribe#pong"),
       seq: Schema45.Int.check(
         Schema45.isGreaterThanOrEqualTo(0),
         Schema45.isLessThanOrEqualTo(9007199254740991)
@@ -5064,7 +5074,10 @@ var Message = Schema45.Union([
   ),
   TaggedMap.check(
     Schema45.makeFilter(
-      (value) => !["sh.mschf.ratking.mailbox.subscribe#notice"].includes(value.$type),
+      (value) => ![
+        "sh.mschf.ratking.mailbox.subscribe#notice",
+        "sh.mschf.ratking.mailbox.subscribe#pong"
+      ].includes(value.$type),
       { expected: "unknown union tag only" }
     )
   )
@@ -5098,6 +5111,16 @@ var Method15 = {
   path: "/xrpc/sh.mschf.ratking.mailbox.subscribe"
 };
 var Notice = lexObject(
+  Schema45.Struct({
+    answersPing: Schema45.optionalKey(Schema45.Boolean),
+    seq: Schema45.Int.check(
+      Schema45.isGreaterThanOrEqualTo(0),
+      Schema45.isLessThanOrEqualTo(9007199254740991)
+    )
+  })
+);
+var Ping = lexObject(Schema45.Struct({}));
+var Pong = lexObject(
   Schema45.Struct({
     seq: Schema45.Int.check(
       Schema45.isGreaterThanOrEqualTo(0),

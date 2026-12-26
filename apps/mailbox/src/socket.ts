@@ -23,6 +23,7 @@ export const socketMachine = createMachine({
 
 export const SocketAttachment = Schema.Struct({
   ...Subscribe.Params.schema.fields,
+  answeredPingAt: Schema.optionalKey(Schema.Int),
   deadline: Schema.Int,
   state: Schema.Literals([
     "awaitingAuth",
@@ -51,6 +52,12 @@ export const socketStep = (
 };
 
 export const socketCodes = { auth: 4401, stale: 4409, timeout: 4408 } as const;
+
+export const pingFrame = JSON.stringify({
+  $type: "sh.mschf.ratking.mailbox.subscribe#ping",
+});
+
+export const PING_INTERVAL_MS = 10_000;
 
 const socketOpen = 1;
 
