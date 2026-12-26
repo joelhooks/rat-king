@@ -3,16 +3,22 @@ import { Clock, Console, Effect, Option, Random } from "effect";
 import type { DeskWakeSighting } from "./alarm-desk-wake.ts";
 import { prepareAlarmMail } from "./alarm-mail.ts";
 import { needsTurnHealth } from "./alarm-stranded.ts";
-import { mergeWakeTargets } from "./alarm-wakes.ts";
+import { livingTargets, mergeWakeTargets } from "./alarm-wakes.ts";
 import type { MailCheck, WakeSighting, WakeTarget } from "./alarm-wakes.ts";
 import type { StageConfigValue } from "./stage-config.ts";
+
+interface CheckProgress {
+  expected: readonly (typeof WakeTarget.Type)[];
+  total: number;
+  unlisted: number;
+}
 
 const observeWakes = Effect.fn("Alarm.observeWakes")(function* observeWakes(
   config: StageConfigValue,
   readers: readonly (typeof WakeTarget.Type)[] | undefined,
   previous: readonly (typeof WakeTarget.Type)[],
   finished: (typeof WakeSighting.Type)[],
-  progress: { total: number; unlisted: number }
+  progress: CheckProgress
 ) {
   const configured = config.alarm?.wakeTargets ?? [];
 
@@ -24,8 +30,12 @@ const observeWakes = Effect.fn("Alarm.observeWakes")(function* observeWakes(
     return null;
   }
 
-  const unique =
-    mergeWakeTargets([...previous, ...(readers ?? [])], configured) ?? [];
+  const known =
+    config.alarm?.readersLeasedOnly === true
+      ? livingTargets(previous, readers ?? [], configured)
+      : [...previous, ...(readers ?? [])];
+
+  const unique = mergeWakeTargets(known, configured) ?? [];
 
   if (unique.length === 0) {
     return [];
@@ -47,6 +57,8 @@ const observeWakes = Effect.fn("Alarm.observeWakes")(function* observeWakes(
   const now = yield* Clock.currentTimeMillis;
 
   const expected = unique.filter((reader) => reader.configured === true);
+
+  progress.expected = expected;
 
   const others = yield* Random.shuffle(
     unique.filter((reader) => reader.configured !== true)
@@ -110,7 +122,7 @@ export const checkWakeHealth = Effect.fn("Alarm.checkWakeHealth")(
     previous: readonly (typeof WakeTarget.Type)[] = []
   ) {
     const finished: (typeof WakeSighting.Type)[] = [];
-    const progress = { total: 0, unlisted: 0 };
+    const progress: CheckProgress = { expected: [], total: 0, unlisted: 0 };
 
     const complete = yield* observeWakes(
       config,
@@ -135,9 +147,13 @@ export const checkWakeHealth = Effect.fn("Alarm.checkWakeHealth")(
       JSON.stringify({ alarm: "mail-health-partial", ...cut })
     );
 
+    const unread: readonly (typeof WakeSighting.Type)[] = progress.expected
+      .filter(({ name }) => !answered.some((item) => item.name === name))
+      .map((target) => ({ ...target, health: null, retired: null }));
+
     return {
       cut,
-      wakes: answered.length === 0 ? null : answered,
+      wakes: answered.length === 0 ? null : [...answered, ...unread],
     } satisfies MailCheck;
   },
   Effect.orElseSucceed((): MailCheck => ({ failed: true, wakes: null }))

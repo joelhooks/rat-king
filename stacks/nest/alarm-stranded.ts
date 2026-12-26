@@ -3,6 +3,7 @@ import type {
   AlarmReadingValue,
   AlarmStateValue,
 } from "./alarm-config.ts";
+import { hostUnread } from "./alarm-reader-hosts.ts";
 import type { AlarmFacts } from "./alarm-sources.ts";
 import { readerAbsence, stalledWakes } from "./alarm-wakes.ts";
 import type { WakeSighting, WakeTarget } from "./alarm-wakes.ts";
@@ -19,7 +20,11 @@ export const rememberMailTargets = (
     ...new Map(
       [...prior, ...(seen ?? [])].map((item) => [
         item.name,
-        { name: item.name, owner: item.owner },
+        {
+          ...(item.host === undefined ? undefined : { host: item.host }),
+          name: item.name,
+          owner: item.owner,
+        },
       ])
     ).values(),
   ].filter((target) => {
@@ -34,6 +39,26 @@ export const rememberMailTargets = (
         item.health.oldestWake !== null)
     );
   });
+
+export const forgetGoneTargets = (
+  targets: readonly (typeof WakeTarget.Type)[],
+  facts: Pick<typeof AlarmFacts.Type, "readers" | "readersLeasedOnly">
+) => {
+  if (facts.readersLeasedOnly !== true || facts.readers === null) {
+    return targets;
+  }
+
+  const { hosts = [], seen } = facts.readers;
+
+  const read = new Set(hosts.flatMap((item) => (item.read ? [item.host] : [])));
+
+  const living = new Set(seen.map(({ name }) => name));
+
+  return targets.filter(
+    ({ host, name }) =>
+      host === undefined || !read.has(host) || living.has(name)
+  );
+};
 
 const waitingAge = (item: typeof WakeSighting.Type, now: number) => {
   const { health } = item;
@@ -64,7 +89,7 @@ export const recentlyExisted = (item: typeof WakeSighting.Type, now: number) =>
 type MailFacts = Pick<typeof AlarmFacts.Type, "readers" | "wakes">;
 
 const readerUnread = (item: typeof WakeSighting.Type, facts: MailFacts) =>
-  item.alive === undefined && facts.readers?.complete === false;
+  item.alive === undefined && hostUnread(facts.readers, item.host);
 
 export const unseenButDrained = (
   item: typeof WakeSighting.Type,

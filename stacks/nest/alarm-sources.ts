@@ -6,6 +6,7 @@ import {
 } from "../../packages/ratking-client/src/reader-health.ts";
 import type { ReaderHeartbeatValue } from "../../packages/ratking-client/src/reader-health.ts";
 import { SessionsBackupFact, sessionsBackupReading } from "./alarm-backups.ts";
+import { CacheBreach, cacheReading } from "./alarm-cache.ts";
 import {
   ClientHolds,
   ClientVersionsFact,
@@ -35,6 +36,12 @@ import {
   overrunEvidence,
 } from "./alarm-maintenance.ts";
 import type { Cover } from "./alarm-maintenance.ts";
+import {
+  HostReads,
+  ReaderHosts,
+  readersSettled,
+  trackReaderHosts,
+} from "./alarm-reader-hosts.ts";
 import { readerRecovering } from "./alarm-reader-windows.ts";
 import { RecallCanaryFact, recallCanaryReading } from "./alarm-recall.ts";
 import {
@@ -47,7 +54,11 @@ import {
   RestoreDrillFact,
   restoreDrillReading,
 } from "./alarm-restore-drill.ts";
-import { mailReadings, rememberMailTargets } from "./alarm-stranded.ts";
+import {
+  forgetGoneTargets,
+  mailReadings,
+  rememberMailTargets,
+} from "./alarm-stranded.ts";
 import {
   UplinkFact,
   UplinkLoss,
@@ -71,14 +82,6 @@ export const DeployMarker = Schema.Struct({
   phase: Schema.Literals(["restarting", "done"]),
   sha: Schema.optionalKey(Sha),
   started: Schema.Finite,
-});
-
-export const CacheBreach = Schema.Struct({
-  fullRewrites: Count,
-  host: Schema.String,
-  hour: Schema.String,
-  name: Schema.optional(Schema.NullOr(Schema.String)),
-  session: Schema.String,
 });
 
 export const ReaderSighting = Schema.Struct({
@@ -194,9 +197,11 @@ export const AlarmFacts = Schema.Struct({
   readers: Schema.NullOr(
     Schema.Struct({
       complete: Schema.Boolean,
+      hosts: Schema.optionalKey(HostReads),
       seen: Schema.Array(ReaderSighting),
     })
   ),
+  readersLeasedOnly: Schema.optionalKey(Schema.Literal(true)),
   recallCanary: Schema.optionalKey(
     Schema.Union([Schema.Literal("off"), Schema.NullOr(RecallCanaryFact)])
   ),
@@ -240,6 +245,7 @@ export const SourceState = Schema.Struct({
   ),
   measurementMisses: Schema.optionalKey(Count),
   preStopHistory: Schema.optionalKey(StopMemoryHistory),
+  readerHosts: Schema.optionalKey(ReaderHosts),
   unexplained: Schema.Array(Schema.Finite),
   uplinkLoss: Schema.optionalKey(UplinkLoss),
   wakeTargets: Schema.optionalKey(Schema.Array(WakeTarget)),
@@ -537,6 +543,24 @@ const duplicateReader = (
     );
   });
 
+const leasedAndWaiting = (
+  reader: ReaderSightingValue,
+  facts: typeof AlarmFacts.Type,
+  now: number
+) =>
+  (facts.wakes ?? []).some(({ health, name }) => {
+    const waitingSince = health?.oldestUndeliveredAt ?? health?.oldestWake?.at;
+
+    return (
+      name === reader.name &&
+      reader.session !== undefined &&
+      health?.lease?.holder === reader.session &&
+      health.lease.expiresAt > now &&
+      waitingSince !== undefined &&
+      now - waitingSince > READER_STUCK_MS
+    );
+  });
+
 const READER_CROWD = 10;
 
 const CROWD_NAMES = 5;
@@ -554,16 +578,10 @@ const crowdEvidence = (stuck: readonly ReaderSightingValue[]) => {
     .join("; ")}`;
 };
 
-const readerReadings = (
-  facts: typeof AlarmFacts.Type,
-  raised: readonly string[],
-  now: number
-): Record<"readers.crowd" | "readers.stuck", AlarmReadingValue> => {
-  if (facts.readers === null) {
-    return { "readers.crowd": unknown, "readers.stuck": unknown };
-  }
+const UNNAMED_SESSION = /^pi-[0-9a-f-]+$/u;
 
-  const stuck = facts.readers.seen.filter(
+const checkReaders = (facts: typeof AlarmFacts.Type, now: number) => {
+  const suspects = (facts.readers?.seen ?? []).filter(
     (reader) =>
       reader.verdict === "stuck" &&
       !duplicateReader(reader, facts, now) &&
@@ -574,7 +592,84 @@ const readerReadings = (
       )
   );
 
-  const quiet = facts.readers.complete ? ok : unknown;
+  if (facts.readersLeasedOnly !== true) {
+    return { stuck: suspects, unsure: [] };
+  }
+
+  const named = suspects.filter(
+    ({ name, owner }) => owner !== null || !UNNAMED_SESSION.test(name)
+  );
+
+  return {
+    stuck: named.filter((reader) => leasedAndWaiting(reader, facts, now)),
+    unsure: named.filter(
+      ({ name }) =>
+        !(facts.wakes ?? []).some(
+          (item) => item.name === name && item.health !== null
+        )
+    ),
+  };
+};
+
+const toldOwners = (
+  stuck: readonly ReaderSightingValue[],
+  facts: typeof AlarmFacts.Type,
+  now: number
+) => {
+  const owners = new Set(
+    stuck.flatMap(({ owner }) => (owner === null ? [] : [owner]))
+  );
+
+  if (facts.readersLeasedOnly !== true) {
+    return [...owners];
+  }
+
+  const silent = new Set(stuck.map(({ name }) => name));
+
+  return [...owners].filter(
+    (owner) =>
+      !silent.has(owner) &&
+      (facts.wakes ?? []).some(
+        ({ health, name }) =>
+          name === owner &&
+          health !== null &&
+          health.lease !== null &&
+          health.lease.expiresAt > now
+      )
+  );
+};
+
+const rememberReaderHosts = (
+  prior: typeof SourceState.Type,
+  facts: typeof AlarmFacts.Type,
+  now: number
+) => {
+  const readerHosts = trackReaderHosts(
+    prior.readerHosts,
+    facts.readers,
+    checkReaders(facts, now),
+    now
+  );
+
+  return readerHosts === undefined ? undefined : { readerHosts };
+};
+
+const readerReadings = (
+  prior: typeof SourceState.Type,
+  facts: typeof AlarmFacts.Type,
+  raised: readonly string[],
+  now: number
+): Record<"readers.crowd" | "readers.stuck", AlarmReadingValue> => {
+  if (facts.readers === null) {
+    return { "readers.crowd": unknown, "readers.stuck": unknown };
+  }
+
+  const check = checkReaders(facts, now);
+  const { stuck } = check;
+
+  const quiet = readersSettled(prior.readerHosts, facts.readers, check)
+    ? ok
+    : unknown;
 
   if (stuck.length === 0) {
     return { "readers.crowd": quiet, "readers.stuck": quiet };
@@ -587,20 +682,21 @@ const readerReadings = (
     };
   }
 
-  const owners = stuck.flatMap((reader) =>
-    reader.owner === null ? [] : [reader.owner]
-  );
+  const fault =
+    facts.readersLeasedOnly === true
+      ? "hold their mailbox but took no mail for over 5 minutes while mail waits"
+      : "made no lease or consume progress for over 5 minutes";
 
   return {
     "readers.crowd": quiet,
     "readers.stuck": {
-      evidence: `${stuck.length} live Pi readers made no lease or consume progress for over 5 minutes: ${stuck
+      evidence: `${stuck.length} live Pi readers ${fault}: ${stuck
         .map(
           (reader) =>
             `${reader.name} on ${reader.host} ${reader.state}${reader.lastError === null ? "" : ` (${reader.lastError})`}${reader.lastReason === undefined ? "" : `: ${reader.lastReason}`} idle ${Math.floor(reader.idleSeconds / 60)}m`
         )
         .join("; ")}`,
-      recipients: [...new Set(owners)],
+      recipients: toldOwners(stuck, facts, now),
       severity: "warn",
       status: "firing",
     },
@@ -749,49 +845,6 @@ const restartReading = (
         `${sources.unexplained.length} observed process starts lack an explaining ship receipt or backup run`
       )
     : ok;
-};
-
-export const CACHE_PAGE_SESSIONS = 3;
-
-const cacheReading = (
-  facts: typeof AlarmFacts.Type,
-  now: number
-): AlarmReadingValue => {
-  if (facts.cacheBreaches === null) {
-    return unknown;
-  }
-
-  const current = facts.cacheBreaches.filter(
-    (breach) => now - Date.parse(breach.hour) < 7_200_000
-  );
-
-  const sessions = [
-    ...new Set(current.map((breach) => `${breach.host}/${breach.session}`)),
-  ];
-
-  if (sessions.length === 0) {
-    return ok;
-  }
-
-  const worst = [
-    ...new Map(
-      current
-        .toSorted((a, b) => a.fullRewrites - b.fullRewrites)
-        .map((breach) => [`${breach.host}/${breach.session}`, breach] as const)
-    ).values(),
-  ]
-    .toSorted((a, b) => b.fullRewrites - a.fullRewrites)
-    .slice(0, 3)
-    .map(
-      (breach) =>
-        `${breach.name ?? breach.session} on ${breach.host} ${breach.fullRewrites} rebuilds`
-    )
-    .join("; ");
-
-  return firing(
-    sessions.length >= CACHE_PAGE_SESSIONS ? "critical" : "warn",
-    `${sessions.length} sessions did 10 or more full cache rebuilds in an hour: ${worst}`
-  );
 };
 
 const digestEvidence = (
@@ -1029,7 +1082,11 @@ export const observeAlarms = (
     ...trackStopMemory(prior, facts, now),
     ...(clientHolds === undefined ? undefined : { clientHolds }),
     ...(frontDeskRelay === undefined ? undefined : { frontDeskRelay }),
-    wakeTargets: rememberMailTargets(prior.wakeTargets ?? [], facts.wakes),
+    ...rememberReaderHosts(prior, facts, now),
+    wakeTargets: forgetGoneTargets(
+      rememberMailTargets(prior.wakeTargets ?? [], facts.wakes),
+      facts
+    ),
   };
 
   const disabled = facts.alarmSources;
@@ -1039,7 +1096,7 @@ export const observeAlarms = (
     "backup.restore-drill": restoreDrillReading(facts.restoreDrill, now),
     "backup.run": facts.backupRun ?? unknown,
     "backup.sessions-index": sessionsBackupReading(facts.sessionsBackup, now),
-    "cache.rewrites": cacheReading(facts, now),
+    "cache.rewrites": cacheReading(facts.cacheBreaches, now),
     "celld.down": downReading(facts, sources, now),
     "celld.restarted": restartReading(facts, sources, now),
     "client.drift": clientDriftReading(facts.clientVersions, clientHolds, now),
@@ -1050,7 +1107,7 @@ export const observeAlarms = (
     "instance.down": instanceReading(facts, sources, now),
     "issuer.broken":
       disabled?.doctor === "off" ? off : doctorReading(facts, sources, now),
-    ...readerReadings(facts, raised, now),
+    ...readerReadings(prior, facts, raised, now),
     "recall.flowing-canary": recallCanaryReading(facts.recallCanary),
     "relay.front-desk": relayReading(facts.frontDeskRelay, frontDeskRelay, now),
     "ship.churn":

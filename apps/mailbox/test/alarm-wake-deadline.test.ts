@@ -35,7 +35,7 @@ const until = Effect.fn("Test.until")(function* until(ready: () => boolean) {
 });
 
 it.effect.prop(
-  "a mail check that runs out of time keeps every answer it got, always covers configured names, and still reaches every remembered name",
+  "a mail check that runs out of time keeps every answer it got, always covers configured names, names a configured one that never answered as unread, still reaches every remembered name, and with the lease rule on leaves out readers that are dead everywhere unless they are configured",
   [
     StageConfig,
     ShipSettings,
@@ -72,6 +72,7 @@ it.effect.prop(
 
       let directoryReads = 0;
       let hung = false;
+      let silentDesk = false;
       let asked: string[] = [];
 
       const fs = FileSystem.layerNoop({
@@ -99,7 +100,7 @@ it.effect.prop(
             woke: true,
           };
 
-          return hung
+          return hung || (silentDesk && name === "desk")
             ? Effect.never
             : Effect.succeed(
                 HttpClientResponse.fromWeb(
@@ -154,9 +155,15 @@ it.effect.prop(
             Effect.andThen(TestClock.adjust(`${seconds} seconds`))
           );
 
+        const width = silentDesk ? 3 : 4;
+
         yield* hung
           ? step(4, 15)
-          : Effect.all([step(4, 4), step(8, 4), step(12, 4), step(16, 3)]);
+          : Effect.all(
+              [4, 4, 4, 3].map((seconds, index) =>
+                step(4 + index * width, seconds)
+              )
+            );
 
         return yield* Fiber.join(running);
       });
@@ -192,6 +199,53 @@ it.effect.prop(
             ...named("missing", missing).map(({ name }) => name),
           ])
         );
+
+        asked = [];
+
+        const living = yield* checkWakeHealth(
+          { ...config, alarm: { ...config.alarm, readersLeasedOnly: true } },
+          [
+            { alive: false, host: "host-a", name: "desk", owner: null },
+            { alive: false, host: "host-a", name: "waiting-0", owner: null },
+            { alive: true, host: "host-a", name: "waiting-1", owner: null },
+            { alive: false, host: "host-b", name: "waiting-1", owner: null },
+            { alive: true, host: "host-b", name: "waiting-2", owner: null },
+          ],
+          [
+            { host: "host-z", name: "desk", owner: null },
+            ...named("waiting", 4),
+          ]
+        ).pipe(Effect.forkChild);
+
+        yield* until(() => asked.length >= 4);
+        yield* TestClock.adjust("4 seconds");
+
+        expect(
+          ((yield* Fiber.join(living)).wakes ?? [])
+            .map(({ alive, name }) => `${name} ${alive}`)
+            .toSorted()
+        ).toEqual([
+          "desk false",
+          "waiting-1 true",
+          "waiting-2 true",
+          "waiting-3 undefined",
+        ]);
+
+        silentDesk = true;
+        const silent = yield* cycle(remembered);
+        const partly = silent.wakes ?? [];
+
+        expect(silent.cut?.answered).toBeGreaterThanOrEqual(9);
+        expect(partly).toHaveLength((silent.cut?.answered ?? 0) + 1);
+        expect(partly.filter(({ health }) => health === null)).toEqual([
+          {
+            configured: true,
+            health: null,
+            name: "desk",
+            owner: "owner",
+            retired: null,
+          },
+        ]);
 
         hung = true;
         expect((yield* cycle(remembered)).wakes).toBeNull();

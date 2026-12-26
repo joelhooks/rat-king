@@ -129,7 +129,12 @@ it.effect.prop(
       ]);
 
       expect(targets).toEqual([
-        { alive: true, name: "fixture-reader", owner: null },
+        {
+          alive: true,
+          host: "fixture-host",
+          name: "fixture-reader",
+          owner: null,
+        },
       ]);
     })
 );
@@ -216,6 +221,7 @@ it.effect.prop(
       expect(result.targets).toEqual([
         {
           alive: false,
+          host: "fixture-host",
           name,
           owner: "fixture-owner",
           session: `session-${id}`,

@@ -56,6 +56,7 @@ import {
   deskWakeReadings,
   firingKeys,
   runAlarmCycle,
+  withReaderHosts,
 } from "./alarm.ts";
 import type { AlarmPorts, AlarmJournalValue } from "./alarm.ts";
 import type { HealthDigest } from "./health.ts";
@@ -76,13 +77,22 @@ export { readAlarmJournal } from "./alarm-journal.ts";
 
 type TrackStep = (pending: string) => void;
 
+const missingOf = (facts: typeof AlarmFacts.Type) => [
+  ...new Set([
+    ...(facts.failed ?? []),
+    ...(facts.readers?.hosts ?? []).flatMap(({ host, read }) =>
+      read ? [] : [`readers@${host}`]
+    ),
+  ]),
+];
+
 const reportMissing = (facts: typeof AlarmFacts.Type) =>
-  facts.failed === undefined || facts.failed.length === 0
+  missingOf(facts).length === 0
     ? Effect.void
     : Console.log(
         JSON.stringify({
           health: facts.health,
-          measurementsUnavailable: facts.failed,
+          measurementsUnavailable: missingOf(facts),
         })
       );
 
@@ -505,7 +515,7 @@ export const alarmReadings = Effect.fn("Alarm.readings")(
 
     const now = yield* Clock.currentTimeMillis;
 
-    const { readings } = observeAlarms(
+    const { readings, sources } = observeAlarms(
       prior.sources,
       { ...facts, ...(yield* hosted) },
       now,
@@ -513,7 +523,7 @@ export const alarmReadings = Effect.fn("Alarm.readings")(
     );
 
     return watchSources(
-      facts,
+      withReaderHosts(facts, sources.readerHosts),
       { ...readings, ...deskWakeReadings(prior) },
       prior.sources.watch,
       now

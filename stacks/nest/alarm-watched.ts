@@ -6,6 +6,8 @@ import type {
   AlarmReadingValue,
   AlarmSettingsValue,
 } from "./alarm-config.ts";
+import { darkReaderHosts, describeDarkHosts } from "./alarm-reader-hosts.ts";
+import type { ReaderHostsValue } from "./alarm-reader-hosts.ts";
 
 export const DARK_LIMIT_MS = 86_400_000;
 
@@ -84,6 +86,7 @@ type History = typeof WatchHistory.Type;
 type AlarmReadings = Partial<Record<AlarmKeyValue, AlarmReadingValue>>;
 
 interface WatchFacts {
+  readonly readerHosts?: ReaderHostsValue;
   readonly sources?: Statuses;
   readonly wakesCut?: typeof CutCheck.Type;
 }
@@ -235,9 +238,10 @@ const report = (
   missing: readonly string[],
   named: readonly string[],
   readings: Observed,
-  mailboxes: ReturnType<typeof mailboxesOf>
+  mailboxes: ReturnType<typeof mailboxesOf>,
+  hosts: ReturnType<typeof darkReaderHosts>
 ): AlarmReadingValue => {
-  if (missing.length === 0 && named.length === 0) {
+  if (missing.length === 0 && named.length === 0 && hosts.length === 0) {
     return { status: "ok" };
   }
 
@@ -260,6 +264,7 @@ const report = (
       ...(silent.length === 0
         ? []
         : [`No reading for most of the last day: ${silent.join(", ")}`]),
+      ...describeDarkHosts(hosts),
     ].join(". "),
     severity: "warn",
     status: "firing",
@@ -267,7 +272,7 @@ const report = (
 };
 
 export const watchSources = (
-  { sources: statuses, wakesCut }: WatchFacts,
+  { readerHosts, sources: statuses, wakesCut }: WatchFacts,
   readings: AlarmReadings,
   prior: History | undefined,
   now: number
@@ -321,14 +326,30 @@ export const watchSources = (
     .filter(({ status }) => status === "missing")
     .map(({ name }) => name);
 
-  const listed = [...missing, ...tracked.named];
+  const hosts = darkReaderHosts(
+    statuses.readerHeartbeats === "set" ? readerHosts : undefined,
+    now
+  );
+
+  const listed = [
+    ...missing,
+    ...tracked.named,
+    ...hosts.map(({ host }) => `readers@${host}`),
+  ];
+
   const told = (prior?.told ?? []).filter((name) => listed.includes(name));
 
   return {
     history: { ...tracked, told },
     readings: {
       ...settled,
-      "alarm.unwatched": report(missing, tracked.named, observed, mailboxes),
+      "alarm.unwatched": report(
+        missing,
+        tracked.named,
+        observed,
+        mailboxes,
+        hosts
+      ),
     },
     untold: listed.filter((name) => !told.includes(name)),
   };

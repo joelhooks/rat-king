@@ -1,6 +1,7 @@
 import { Clock, Console, DateTime, Effect, Option, Schema } from "effect";
 
 import * as Defs from "../../packages/lexicon/src/defs.ts";
+import { CACHE_REPEAT_MS } from "./alarm-cache.ts";
 import { AlarmKey, AlarmState, alarmKeys } from "./alarm-config.ts";
 import type {
   AlarmKeyValue,
@@ -34,6 +35,7 @@ import {
 } from "./alarm-hosted.ts";
 import { advanceAlarm, emptyAlarm } from "./alarm-machine.ts";
 import { PushAttempts } from "./alarm-push-state.ts";
+import type { ReaderHostsValue } from "./alarm-reader-hosts.ts";
 import type { AlarmRefused } from "./alarm-refusal.ts";
 import {
   SourceState,
@@ -863,6 +865,10 @@ const renotifyMs = (
     return untold.length > 0 ? 0 : UNWATCHED_RENOTIFY_MS;
   }
 
+  if (key === "cache.rewrites") {
+    return CACHE_REPEAT_MS;
+  }
+
   return (settings.renotifyMinutes ?? 120) * 60_000;
 };
 
@@ -883,6 +889,14 @@ const rememberTold = (
         },
       };
 };
+
+export const withReaderHosts = (
+  facts: typeof AlarmFacts.Type,
+  readerHosts: ReaderHostsValue | undefined
+) => ({
+  ...facts,
+  ...(readerHosts === undefined ? undefined : { readerHosts }),
+});
 
 export const alarmCycle = Effect.fn("Alarm.cycle")(function* alarmCycle<R>(
   start: AlarmJournalValue,
@@ -925,7 +939,7 @@ export const alarmCycle = Effect.fn("Alarm.cycle")(function* alarmCycle<R>(
   };
 
   const { history, readings, untold } = watchSources(
-    facts,
+    withReaderHosts(facts, observation.sources.readerHosts),
     { ...observation.readings, ...deskWakeReadings(current) },
     prior.sources.watch,
     now

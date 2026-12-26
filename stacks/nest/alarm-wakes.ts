@@ -7,6 +7,7 @@ import type { AlarmReadingValue } from "./alarm-config.ts";
 export const WakeTarget = Schema.Struct({
   alive: Schema.optionalKey(Schema.Boolean),
   configured: Schema.optionalKey(Schema.Literal(true)),
+  host: Schema.optionalKey(Schema.String),
   lastProgressAt: Schema.optionalKey(Schema.Finite),
   name: Schema.String,
   owner: Schema.NullOr(Schema.String),
@@ -26,13 +27,18 @@ export const mergeWakeTargets = (
           [
             ...(readers ?? []),
             ...configured.map((target) => {
-              const reader = readers?.find((item) => item.name === target.name);
+              const reader = readers?.findLast(
+                (item) => item.name === target.name
+              );
+
               const alive = reader?.alive;
               const session = reader?.session;
               const lastProgressAt = reader?.lastProgressAt;
+              const host = reader?.host;
 
               return {
                 ...(alive === undefined ? undefined : { alive }),
+                ...(host === undefined ? undefined : { host }),
                 ...(session === undefined ? undefined : { session }),
                 ...(lastProgressAt === undefined
                   ? undefined
@@ -44,6 +50,23 @@ export const mergeWakeTargets = (
           ].map((target) => [target.name, target])
         ).values(),
       ];
+
+export const livingTargets = (
+  previous: readonly (typeof WakeTarget.Type)[],
+  readers: readonly (typeof WakeTarget.Type)[],
+  configured: readonly (typeof ConfiguredWakeTarget.Type)[]
+): readonly (typeof WakeTarget.Type)[] => {
+  const live = readers.filter(({ alive }) => alive !== false);
+  const kept = new Set([...live, ...configured].map(({ name }) => name));
+
+  const dead = readers.filter(({ alive }) => alive === false);
+
+  const gone = new Set(
+    dead.flatMap(({ name }) => (kept.has(name) ? [] : [name]))
+  );
+
+  return [...previous, ...dead, ...live].filter(({ name }) => !gone.has(name));
+};
 
 export const WakeSighting = Schema.Struct({
   ...WakeTarget.fields,

@@ -34,7 +34,10 @@ const configured = {
   instances: [
     { name: "instance-a", owner: "owner-a", versionUrl: "https://a.invalid" },
   ],
-  readerHeartbeats: [{ dir: "/fixture/readers", host: "host-a" }],
+  readerHeartbeats: [
+    { dir: "/fixture/readers", host: "host-a" },
+    { file: "/fixture/host-b.jsonl", host: "host-b" },
+  ],
   recallCanary: files,
   restoreDrillReceipt: "/fixture/drill.jsonl",
   sessionsBackup: files,

@@ -144,6 +144,23 @@ export const ConfiguredWakeTargets = Schema.optionalKey(
   Schema.Array(ConfiguredWakeTarget)
 );
 
+const ReaderSource = Schema.Union([
+  Schema.Struct({
+    dir: Schema.NonEmptyString,
+    file: Schema.optionalKey(Schema.Never),
+    host: Schema.NonEmptyString,
+    ssh: Schema.optionalKey(Schema.NonEmptyString),
+  }),
+  Schema.Struct({
+    dir: Schema.optionalKey(Schema.Never),
+    file: SystemdPath,
+    host: Schema.NonEmptyString,
+    ssh: Schema.optionalKey(Schema.Never),
+  }),
+]);
+
+export type ReaderSourceValue = typeof ReaderSource.Type;
+
 const AlarmSourceSwitches = Schema.Struct({
   doctor: Schema.optionalKey(Schema.Boolean),
   receipts: Schema.optionalKey(Schema.Boolean),
@@ -251,16 +268,9 @@ const AlarmCommon = Schema.Struct({
       secret: SecretName,
     })
   ),
-  readerHeartbeats: Schema.optionalKey(
-    Schema.NonEmptyArray(
-      Schema.Struct({
-        dir: Schema.NonEmptyString,
-        host: Schema.NonEmptyString,
-        ssh: Schema.optionalKey(Schema.NonEmptyString),
-      })
-    )
-  ),
+  readerHeartbeats: Schema.optionalKey(Schema.NonEmptyArray(ReaderSource)),
   readers: Schema.optionalKey(Schema.Array(IgnoredAliveProbe)),
+  readersLeasedOnly: Schema.optionalKey(Schema.Boolean),
   recallCanary: Schema.optionalKey(
     Schema.Struct({
       alarmFile: Schema.NonEmptyString,

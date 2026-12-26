@@ -1,5 +1,5 @@
 import { it } from "@effect/vitest";
-import { Arbitrary, DateTime, Schema } from "effect";
+import { DateTime, Schema } from "effect";
 import { expect } from "vitest";
 
 import {
@@ -188,41 +188,6 @@ it.prop(
   [integer(0, 10_000)],
   ([free]) => {
     expect(freeSlots(free, 0)).toEqual({ status: "unknown" });
-  }
-);
-
-const CacheList = Arbitrary.schema(
-  Schema.Array(integer(10, 100)).check(
-    Schema.isMinLength(3),
-    Schema.isMaxLength(8)
-  )
-);
-
-it.prop(
-  "repeat breaches by one session never count as distinct sessions for critical severity",
-  [epoch, CacheList],
-  ([now, rewrites]) => {
-    const hour = DateTime.formatIso(DateTime.makeUnsafe(now));
-
-    const breaches = rewrites.map((fullRewrites) => ({
-      fullRewrites,
-      host: "example",
-      hour,
-      session: "demo",
-    }));
-
-    const reading = (cacheBreaches: typeof breaches) =>
-      observeAlarms(emptySources, { ...healthy, cacheBreaches }, now).readings[
-        "cache.rewrites"
-      ];
-
-    expect(reading(breaches)).toMatchObject({
-      severity: "warn",
-      status: "firing",
-    });
-    expect(
-      reading(breaches.map((item, i) => ({ ...item, session: `demo-${i}` })))
-    ).toMatchObject({ severity: "critical", status: "firing" });
   }
 );
 

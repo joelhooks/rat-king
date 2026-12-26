@@ -1,6 +1,16 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { Effect, Fiber, FileSystem, Schema } from "effect";
+import {
+  Array as Arr,
+  ByteSize,
+  DateTime,
+  Effect,
+  Fiber,
+  FileSystem,
+  Option,
+  Schema,
+  pipe,
+} from "effect";
 import { FetchHttpClient } from "effect/http";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
@@ -270,6 +280,163 @@ it.effect.prop(
       Effect.provide([NodeServices.layer, FetchHttpClient.layer])
     ),
   { arbitrary: { runs: 10 } }
+);
+
+const beatOf = (index: number) =>
+  JSON.stringify({
+    alive: true,
+    kind: "beat",
+    text: JSON.stringify({
+      lastConsumeOk: null,
+      lastError: null,
+      leaseHeldSince: null,
+      name: `row-${index}`,
+      pid: 1,
+      session: `session-${index}`,
+      startedAt: "1970-01-01T00:00:00.000Z",
+      state: "Live",
+      updatedAt: "1970-01-01T00:00:00.000Z",
+    }),
+  });
+
+const hostOf = (index: number) => `host-${Math.floor(index / 2)}`;
+
+const pathOf = (index: number) => `/fixture/readers/${index}.jsonl`;
+
+it.effect.prop(
+  "a reader file that can't be read makes its host unread, never a failed measurement, and a cache breach is addressed only through a reader that was read",
+  [
+    StageConfig,
+    ShipSettings,
+    LaunchdAlarmSettings,
+    Schema.NonEmptyArray(
+      Schema.Literals(["good", "old", "garbled", "missing"])
+    ),
+    Schema.UndefinedOr(Schema.Boolean),
+  ],
+  ([base, ship, alarm, files, leasedOnly]) =>
+    Effect.gen(function* readerFiles() {
+      const cacheHealth = "/fixture/cache.jsonl";
+      const state = "/fixture/state";
+      const digest = `${state}/health.jsonl`;
+
+      const kinds = new Map(
+        files.map((kind, index) => [pathOf(index), kind] as const)
+      );
+
+      const fs = FileSystem.layerNoop({
+        exists: (path) => Effect.succeed(path === digest),
+        readFileString: (path) => {
+          if (path === digest) {
+            return Effect.succeed(digestLine(0));
+          }
+
+          if (path === cacheHealth) {
+            return Effect.succeed(
+              files
+                .map((_, index) =>
+                  JSON.stringify({
+                    fullRewrites: 10,
+                    host: "host",
+                    hour: "1970-01-01T00:00Z",
+                    session: `session-${index}`,
+                  })
+                )
+                .join("\n")
+            );
+          }
+
+          return Effect.succeed(
+            kinds.get(path) === "garbled"
+              ? "{"
+              : `{"kind":"now","now":0}\n${beatOf(files.findIndex((_, index) => pathOf(index) === path))}\n`
+          );
+        },
+        stat: (path) => {
+          const kind = kinds.get(path);
+
+          return kind === undefined || kind === "missing"
+            ? FileSystem.makeNoop({}).stat(path)
+            : Effect.succeed({
+                atime: Option.none(),
+                birthtime: Option.none(),
+                blksize: Option.none(),
+                blocks: Option.none(),
+                dev: 1n,
+                gid: Option.none(),
+                ino: Option.none(),
+                mode: 0o640,
+                mtime: Option.some(
+                  DateTime.toDate(
+                    DateTime.makeUnsafe(kind === "old" ? -300_001 : 0)
+                  )
+                ),
+                nlink: Option.none(),
+                rdev: Option.none(),
+                size: ByteSize.bytes(1),
+                type: "File" as const,
+                uid: Option.none(),
+              });
+        },
+      });
+
+      const facts = yield* collectAlarmFacts(
+        {
+          ...base,
+          alarm: {
+            broadcast: alarm.broadcast,
+            cacheHealth,
+            enabled: true,
+            launchd: alarm.launchd,
+            musterDesk: alarm.musterDesk,
+            notify: alarm.notify,
+            owners: alarm.owners,
+            readerHeartbeats: pipe(
+              files,
+              Arr.map((_, index) => ({
+                file: pathOf(index),
+                host: hostOf(index),
+              }))
+            ),
+            ...(leasedOnly === undefined
+              ? undefined
+              : { readersLeasedOnly: leasedOnly }),
+            sources: { doctor: false, receipts: false },
+          },
+          runtime: { ...base.runtime, RAT_KING_STATE_DIR: state },
+          ship,
+        },
+        Effect.fail("no health fallback"),
+        Effect.succeed(null),
+        undefined,
+        undefined,
+        {
+          doctor: () => Effect.die("doctor is disabled"),
+          liveness: Effect.succeed(200),
+        }
+      ).pipe(Effect.provide(fs));
+
+      expect(facts.readers?.hosts).toEqual(
+        [...new Set(files.map((_, index) => hostOf(index)))].map((host) => ({
+          host,
+          read: files.every(
+            (kind, index) => hostOf(index) !== host || kind === "good"
+          ),
+        }))
+      );
+      expect(
+        (facts.failed ?? []).filter((name) => name.startsWith("readers"))
+      ).toEqual([]);
+      expect(facts.cacheBreaches?.map(({ recipient }) => recipient)).toEqual(
+        files.map((kind, index) =>
+          kind === "good" ? `row-${index}` : undefined
+        )
+      );
+      expect(facts.readersLeasedOnly).toBe(
+        leasedOnly === true ? true : undefined
+      );
+    }).pipe(Effect.provide([NodeServices.layer, FetchHttpClient.layer])),
+  { arbitrary: { runs: 30 } }
 );
 
 it.effect.prop(

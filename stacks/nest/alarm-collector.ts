@@ -17,17 +17,25 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { shellQuote } from "../../packages/alchemy-nest/src/ssh.ts";
 import { HeartbeatJson } from "../../packages/ratking-client/src/reader-health.ts";
 import { collectSessionsBackup } from "./alarm-backups.ts";
+import { addressBreaches, CacheBreach } from "./alarm-cache.ts";
+import type { CacheBreachValue } from "./alarm-cache.ts";
 import { readClientVersions } from "./alarm-clients.ts";
 import { alarmSourceMetadata } from "./alarm-config.ts";
+import type { ReaderSourceValue } from "./alarm-config.ts";
 import { collectInstanceHealth } from "./alarm-instances.ts";
 import { readMaintenance } from "./alarm-maintenance.ts";
+import {
+  checkReaderClock,
+  hostReads,
+  readReaderFile,
+} from "./alarm-reader-hosts.ts";
 import type { ReaderWindowFacts } from "./alarm-reader-windows.ts";
 import { collectRecallCanary } from "./alarm-recall.ts";
 import { readRelay } from "./alarm-relay.ts";
 import type { collectRelay } from "./alarm-relay.ts";
 import { observeRestoreDrill } from "./alarm-restore-drill.ts";
 import type { DeployMarker, WindowReceipt } from "./alarm-sources.ts";
-import { AlarmFacts, CacheBreach, sightReaders } from "./alarm-sources.ts";
+import { AlarmFacts, sightReaders } from "./alarm-sources.ts";
 import { probeUplink } from "./alarm-uplink.ts";
 import type {
   UplinkFactValue,
@@ -45,8 +53,6 @@ import { FleetError } from "./stage-config.ts";
 import type { StageConfigValue } from "./stage-config.ts";
 import { crashedReader } from "./turn-crash-record.ts";
 
-type CacheBreachValue = typeof CacheBreach.Type;
-
 type WindowReceiptValue = typeof WindowReceipt.Type;
 
 const HeartbeatLine = Schema.Union([
@@ -60,17 +66,11 @@ const HeartbeatLine = Schema.Union([
 
 export const READER_PROBE_LIMIT = "30 seconds";
 
-export const collectReaderHeartbeats = Effect.fn(
-  "Alarm.collectReaderHeartbeats"
-)(
-  function* readHeartbeats(
-    source: {
-      readonly dir: string;
-      readonly host: string;
-      readonly ssh?: string;
-    },
-    windows: ReaderWindowFacts = {}
-  ) {
+const probeReaders = Effect.fn("Alarm.probeReaders")(
+  function* probeReaders(source: {
+    readonly dir: string;
+    readonly ssh?: string;
+  }) {
     const fs = yield* FileSystem.FileSystem;
 
     const script = yield* fs.readFileString(
@@ -107,9 +107,6 @@ export const collectReaderHeartbeats = Effect.fn(
           Stream.decodeText(),
           Stream.splitLines,
           Stream.filter((line) => line.length > 0),
-          Stream.mapEffect((line) =>
-            Schema.decodeEffect(Schema.fromJsonString(HeartbeatLine))(line)
-          ),
           Stream.runCollect
         ),
         handle.exitCode,
@@ -118,10 +115,39 @@ export const collectReaderHeartbeats = Effect.fn(
       { concurrency: "unbounded" }
     );
 
+    if (code !== 0) {
+      return yield* new FleetError({ reason: "Reader heartbeats unreadable" });
+    }
+
+    return lines;
+  },
+  Effect.scoped
+);
+
+export const collectReaderHeartbeats = Effect.fn(
+  "Alarm.collectReaderHeartbeats"
+)(
+  function* readHeartbeats(
+    source: ReaderSourceValue,
+    windows: ReaderWindowFacts = {}
+  ) {
+    const raw =
+      source.file === undefined
+        ? yield* probeReaders(source)
+        : yield* readReaderFile(source.file);
+
+    const lines = yield* Schema.decodeEffect(
+      Schema.Array(Schema.fromJsonString(HeartbeatLine))
+    )(raw);
+
     const now = lines.find((line) => line.kind === "now");
 
-    if (code !== 0 || now === undefined || now.kind !== "now") {
+    if (now === undefined || now.kind !== "now") {
       return yield* new FleetError({ reason: "Reader heartbeats unreadable" });
+    }
+
+    if (source.file !== undefined) {
+      yield* checkReaderClock(now.now);
     }
 
     const beats = lines.flatMap((line) =>
@@ -151,6 +177,7 @@ export const collectReaderHeartbeats = Effect.fn(
 
         return {
           alive,
+          host: source.host,
           ...(progress.length === 0
             ? undefined
             : { lastProgressAt: Math.min(now.now, Math.max(...progress)) }),
@@ -163,7 +190,6 @@ export const collectReaderHeartbeats = Effect.fn(
       }),
     };
   },
-  Effect.scoped,
   (effect) =>
     effect.pipe(
       Effect.timeoutOrElse({
@@ -179,48 +205,46 @@ export const collectReaderHeartbeats = Effect.fn(
     )
 );
 
-export const readHeartbeats = (source: {
-  readonly dir: string;
-  readonly host: string;
-  readonly ssh?: string;
-}) => collectReaderHeartbeats(source).pipe(Effect.map((value) => value.seen));
+export const readHeartbeats = (source: ReaderSourceValue) =>
+  collectReaderHeartbeats(source).pipe(Effect.map((value) => value.seen));
 
 const observeReaders = (
   sources: NonNullable<StageConfigValue["alarm"]>["readerHeartbeats"]
 ) =>
   sources === undefined
-    ? Effect.succeed({ facts: null, failed: [], targets: undefined })
+    ? Effect.succeed({
+        facts: null,
+        failed: [],
+        targets: undefined,
+      })
     : Effect.forEach(
         sources,
         (source) => collectReaderHeartbeats(source).pipe(Effect.option),
         { concurrency: "unbounded" }
       ).pipe(
-        Effect.map((hosts) => {
-          const complete = hosts.every(Option.isSome);
-
-          return {
-            facts: {
-              complete,
-              seen: hosts.flatMap((host) =>
-                Option.match(host, {
-                  onNone: () => [],
-                  onSome: (value) => value.seen,
-                })
-              ),
-            },
-            failed: sources.flatMap((source, index) =>
-              Option.isNone(hosts[index] ?? Option.none())
-                ? [`readers@${source.host}`]
-                : []
-            ),
-            targets: hosts.flatMap((host) =>
+        Effect.map((hosts) => ({
+          facts: {
+            complete: hosts.every(Option.isSome),
+            hosts: hostReads(sources, hosts.map(Option.isSome)),
+            seen: hosts.flatMap((host) =>
               Option.match(host, {
                 onNone: () => [],
-                onSome: (value) => value.targets,
+                onSome: (value) => value.seen,
               })
             ),
-          };
-        })
+          },
+          failed: sources.flatMap(({ file, host }, index) =>
+            file === undefined && Option.isNone(hosts[index] ?? Option.none())
+              ? [`readers@${host}`]
+              : []
+          ),
+          targets: hosts.flatMap((host) =>
+            Option.match(host, {
+              onNone: () => [],
+              onSome: (value) => value.targets,
+            })
+          ),
+        }))
       );
 
 const probe = <A, E, R>(name: string, effect: Effect.Effect<A, E, R>) =>
@@ -506,7 +530,16 @@ export const collectAlarmFacts = Effect.fn("Alarm.collect")(
       ...metadata,
       backup: backupWindowOf(healthy),
       ...backupAlarmFacts(healthy, Option.getOrNull(observations.digest)),
-      cacheBreaches: Option.getOrNull(observations.cache),
+      cacheBreaches: observations.cache.pipe(
+        Option.map((breaches) =>
+          addressBreaches(
+            breaches,
+            observations.readers.targets ?? [],
+            config.alarm?.broadcast ?? ""
+          )
+        ),
+        Option.getOrNull
+      ),
       ...(ship.restart.churnLimit === undefined
         ? undefined
         : { churnLimit: ship.restart.churnLimit }),
@@ -530,6 +563,9 @@ export const collectAlarmFacts = Effect.fn("Alarm.collect")(
       maintenance: Option.getOrElse(observations.maintenance, () => []),
       measurementFailed: failed.length > 0,
       readers: observations.readers.facts,
+      ...(config.alarm.readersLeasedOnly === true
+        ? { readersLeasedOnly: true }
+        : undefined),
       recallCanary: observations.recallCanary,
       receipts: Option.getOrElse(observations.receipts, () => []),
       receiptsKnown: Option.isSome(observations.receipts),
