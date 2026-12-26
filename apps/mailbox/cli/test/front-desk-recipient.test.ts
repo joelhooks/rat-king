@@ -208,7 +208,7 @@ const makeFixture = Effect.fn("Test.frontDeskFixture")(function* fixture(
 
     if (
       answers.directory === "signer-refused" &&
-      (did === desk.did || did === copy.did)
+      (did === home.did || did === desk.did || did === copy.did)
     ) {
       return Effect.succeed(refusal("NotRegistered", 401));
     }
@@ -246,6 +246,11 @@ const makeFixture = Effect.fn("Test.frontDeskFixture")(function* fixture(
       if (name === undefined) {
         return yield* Effect.die("Unexpected recipient");
       }
+
+      expect(input).toMatchObject({
+        wakeReason: name === "copy" ? "cc" : "to",
+        woke: name !== "copy",
+      });
 
       const { handlers, store } = mailboxes[name];
       const answer = answers[name];
@@ -708,6 +713,159 @@ it.effect.prop(
   { arbitrary: { runs: 100 }, timeout: 60_000 }
 );
 
+const sameDesk = { RAT_KING_FRONT_DESK_CC: "aih-support-sweep/desk" };
+
+const oneDesk = { to: "aih-support-sweep/desk" };
+
+it.live(
+  "a single recipient survives every journal boundary, including a refused send and a lost receipt",
+  () =>
+    Effect.forEach(
+      [
+        ["prepared", "lost", "primary-accepted", "done"],
+        [
+          "prepared",
+          "primary-refused",
+          "prepared",
+          "lost",
+          "primary-accepted",
+          "done",
+        ],
+      ],
+      (cuts) =>
+        Effect.gen(function* recover() {
+          const fs = yield* FileSystem.FileSystem;
+          const { answers, mail, posts, send } = yield* fixture;
+          const refused = cuts.includes("primary-refused");
+          answers.desk = refused ? "retired" : "ok";
+
+          for (const cut of cuts) {
+            if (cut === "lost") {
+              answers[refused ? "home" : "desk"] = "lost";
+              expect((yield* send(oneDesk, sameDesk)).line).toBeUndefined();
+              answers[refused ? "home" : "desk"] = "ok";
+              continue;
+            }
+
+            let reached = false;
+
+            yield* send(oneDesk, sameDesk).pipe(
+              Effect.provideService(FileSystem.FileSystem, {
+                ...fs,
+                rename: (from, to) =>
+                  fs.rename(from, to).pipe(
+                    Effect.tap(() =>
+                      Effect.gen(function* afterWrite() {
+                        if (
+                          !to.includes("/front-desk-send/") ||
+                          !to.endsWith(".json")
+                        ) {
+                          return yield* Effect.void;
+                        }
+
+                        const { step: saved } = yield* Schema.decodeEffect(
+                          Schema.fromJsonString(
+                            Schema.Struct({ step: Schema.String })
+                          )
+                        )(yield* fs.readFileString(to)).pipe(Effect.orDie);
+
+                        if (saved === cut) {
+                          reached = true;
+
+                          return yield* Effect.interrupt;
+                        }
+
+                        return yield* Effect.void;
+                      })
+                    )
+                  ),
+              }),
+              Effect.forkScoped,
+              Effect.flatMap(Fiber.await)
+            );
+            expect(reached).toBe(true);
+          }
+
+          const { line = "missing" } = yield* send(oneDesk, sameDesk);
+          expect((yield* send(oneDesk, sameDesk)).line).toBe(line);
+          expect(posts).toEqual(
+            refused ? ["desk", "home", "home"] : ["desk", "desk"]
+          );
+
+          const fallback = refused ? frontDeskFallbacks.refused : undefined;
+
+          expect((yield* Schema.decodeEffect(receipt)(line)).fallback).toBe(
+            fallback
+          );
+
+          const letter = {
+            body: noted(fallback),
+            cc: [],
+            to: refused ? "home" : oneDesk.to,
+          };
+
+          expect(yield* mail).toMatchObject({
+            copies: 0,
+            desk: refused ? [] : [letter],
+            home: refused ? [letter] : [],
+          });
+        }).pipe(Effect.scoped)
+    ).pipe(Effect.provide(NodeServices.layer))
+);
+
+it.live("an unavailable sole desk falls back without requiring its copy", () =>
+  Effect.forEach(
+    [
+      { fallback: frontDeskFallbacks.unknownRecipient, to: "stranger" },
+      { fallback: frontDeskFallbacks.noEncryptionKey, to: "keyless" },
+      { fallback: frontDeskFallbacks.lookup, to: "flaky" },
+    ],
+    ({ to, fallback }) =>
+      Effect.gen(function* missingDesk() {
+        const { mail, send } = yield* fixture;
+
+        const { line = "missing" } = yield* send(
+          { to },
+          { RAT_KING_FRONT_DESK_CC: to }
+        );
+
+        expect((yield* Schema.decodeEffect(receipt)(line)).fallback).toBe(
+          fallback
+        );
+        expect(yield* mail).toMatchObject({
+          copies: 0,
+          desk: [],
+          home: [{ body: noted(fallback), cc: [], to: "home" }],
+        });
+      }).pipe(Effect.scoped)
+  ).pipe(Effect.provide(NodeServices.layer))
+);
+
+it.live(
+  "a signer with no identity is named and sends nothing, with or without a copy",
+  () =>
+    Effect.gen(function* unregistered() {
+      const { answers, posts, send } = yield* fixture;
+
+      answers.directory = "signer-refused";
+
+      for (const overrides of [
+        sameDesk,
+        { RAT_KING_FRONT_DESK_TO: "stranger" },
+      ]) {
+        expect((yield* send(oneDesk, overrides)).stderr).toEqual([
+          "Front desk delivery not confirmed: signer has no identity (NotRegistered)",
+        ]);
+      }
+
+      expect(posts).toEqual([]);
+
+      answers.directory = "listed";
+      yield* send(oneDesk, sameDesk);
+      expect(posts).toEqual(["desk"]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
 const recipients: readonly {
   readonly fallback?: string;
   readonly overrides?: Readonly<Record<string, string>>;
@@ -745,7 +903,11 @@ const recipients: readonly {
     fallback: frontDeskFallbacks.noEncryptionKey,
     recipient: { to: "keyless" },
   },
-  { fallback: frontDeskFallbacks.unusable, recipient: { to: "copy" } },
+  {
+    fallback: frontDeskFallbacks.notAllowed,
+    overrides: { RAT_KING_FRONT_DESK_ALLOW: "home" },
+    recipient: { to: "copy" },
+  },
   { fallback: frontDeskFallbacks.unusable, recipient: { to: "relay" } },
 ];
 

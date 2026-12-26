@@ -18,6 +18,7 @@ import {
 } from "./alarm-heartbeat.ts";
 import { hostedProbe } from "./alarm-hosted-collector.ts";
 import { readAlarmJournal, saveAlarmJournal } from "./alarm-journal.ts";
+import { checkMailboxFeed, lastMailboxFeed } from "./alarm-letter-collector.ts";
 import {
   checkAlarmDirectory,
   deskWakeMail,
@@ -230,6 +231,7 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
         const facts = Effect.all(
           [
             hosted,
+            checkMailboxFeed(config),
             collectAlarmFacts(
               config,
               health,
@@ -240,9 +242,13 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
               withLiveness(liveness)
             ),
           ],
-          { concurrency: 2 }
+          { concurrency: "unbounded" }
         ).pipe(
-          Effect.map(([extra, measured]) => ({ ...measured, ...extra })),
+          Effect.map(([extra, feed, measured]) => ({
+            ...measured,
+            ...extra,
+            ...feed,
+          })),
           (effect) => alarmStep("facts.collect", effect),
           Effect.tap((observed) =>
             Effect.gen(function* reportFacts() {
@@ -517,7 +523,7 @@ export const alarmReadings = Effect.fn("Alarm.readings")(
 
     const { readings, sources } = observeAlarms(
       prior.sources,
-      { ...facts, ...(yield* hosted) },
+      { ...facts, ...(yield* hosted), ...(yield* lastMailboxFeed(config)) },
       now,
       firingKeys(prior)
     );

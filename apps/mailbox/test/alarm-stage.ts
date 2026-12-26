@@ -124,6 +124,7 @@ export const alarmStage = Effect.fn("Test.alarmStage")(function* alarmStage(
           frontDeskRelay: elsewhere,
           hostedTarget: elsewhere,
           instances: elsewhere,
+          mailboxFeed: elsewhere,
           readerHeartbeats: elsewhere,
           recallCanary: elsewhere,
           restarts: elsewhere,

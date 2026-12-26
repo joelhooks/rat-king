@@ -1,0 +1,199 @@
+import { DateTime, Schema } from "effect";
+
+import type { AlarmReadingValue } from "./alarm-config.ts";
+import { DAY_MS, Letter, Loss, Verdict } from "./alarm-letters.ts";
+import type { FeedNotesValue } from "./alarm-letters.ts";
+
+const NAMED_LETTERS = 5;
+
+const NAMED_MAILBOXES = 5;
+
+const DIGEST_LETTERS = 20;
+
+const OpenLetter = Schema.Struct({
+  at: Schema.Finite,
+  id: Schema.String,
+  judged: Schema.Finite,
+  mailbox: Letter.fields.mailbox,
+  recipient: Schema.String,
+  sender: Schema.String,
+  verdict: Verdict,
+});
+
+type OpenLetterValue = typeof OpenLetter.Type;
+
+export const FeedFact = Schema.Struct({
+  behind: Schema.Boolean,
+  doubt: Schema.Boolean,
+  full: Schema.Array(Schema.String),
+  letters: Schema.Array(OpenLetter),
+  loss: Schema.optionalKey(Loss),
+  raised: Schema.optionalKey(Schema.Finite),
+});
+
+export type FeedFactValue = typeof FeedFact.Type;
+
+export const feedFact = (
+  { behind, doubt, full, letters, loss, raised }: FeedNotesValue,
+  names: ReadonlyMap<string, string>
+): FeedFactValue => {
+  const nameOf = (did: string) => names.get(did) ?? did;
+
+  return {
+    behind,
+    doubt,
+    full: Object.keys(full).map(nameOf),
+    letters: letters
+      .flatMap(({ at, id, judged, mailbox, recipient, sender, verdict }) =>
+        judged === undefined || verdict === undefined
+          ? []
+          : [
+              {
+                at,
+                id,
+                judged,
+                mailbox,
+                recipient: nameOf(recipient),
+                sender: nameOf(sender),
+                verdict,
+              },
+            ]
+      )
+      .toSorted((left, right) => right.judged - left.judged),
+    ...(loss === undefined ? undefined : { loss }),
+    ...(raised === undefined ? undefined : { raised }),
+  };
+};
+
+const checks = {
+  missing: ", no longer in the mailbox and never recorded as read",
+  skipped: "",
+  unchecked: ", mailbox could not be asked",
+};
+
+const causes = {
+  known:
+    "The store may have lost events, the reader may not be able to open the letter, or the name may have moved to a new host",
+  new: "The mailbox had never read a letter before this one arrived",
+  unsure: "No list of older mailboxes, so the name may be new",
+};
+
+const describeLetter = ({ at, id, sender, verdict }: OpenLetterValue) =>
+  `${id} from ${sender} at ${DateTime.formatIso(DateTime.makeUnsafe(at))}${checks[verdict]}`;
+
+const more = (count: number, limit: number) =>
+  count > limit ? [`${count - limit} more`] : [];
+
+const describeMailbox = (
+  mailbox: string,
+  letters: readonly OpenLetterValue[]
+) => {
+  const own = letters.filter(({ recipient }) => recipient === mailbox);
+  const kinds = [...new Set(own.map((letter) => letter.mailbox))];
+
+  return `${mailbox}: ${[
+    ...own.slice(0, NAMED_LETTERS).map(describeLetter),
+    ...more(own.length, NAMED_LETTERS),
+  ].join(", ")}. ${kinds.map((kind) => causes[kind]).join(". ")}`;
+};
+
+const describeLetters = (letters: readonly OpenLetterValue[]) => {
+  const mailboxes = [...new Set(letters.map(({ recipient }) => recipient))];
+
+  return [
+    `${letters.length} waiting although a later letter in the same mailbox was read`,
+    ...mailboxes
+      .slice(0, NAMED_MAILBOXES)
+      .map((mailbox) => describeMailbox(mailbox, letters)),
+    ...more(mailboxes.length, NAMED_MAILBOXES).map(
+      (rest) => `${rest} mailboxes, listed in the digest`
+    ),
+    "Ask each sender to send the letter again",
+  ].join(". ");
+};
+
+const lettersReading = ({
+  behind,
+  doubt,
+  letters,
+  raised,
+}: FeedFactValue): AlarmReadingValue => {
+  if (behind || doubt) {
+    return { status: "unknown" };
+  }
+
+  return letters.length === 0
+    ? { status: "ok" }
+    : {
+        attempt: String(raised),
+        evidence: describeLetters(letters),
+        severity: "warn",
+        status: "firing",
+      };
+};
+
+const lossReading = (
+  { doubt, loss }: FeedFactValue,
+  now: number
+): AlarmReadingValue => {
+  if (doubt) {
+    return { status: "unknown" };
+  }
+
+  return loss === undefined || now - loss.at >= DAY_MS
+    ? { status: "ok" }
+    : {
+        attempt: String(loss.at),
+        evidence: `The mail store no longer has the newest events this alarm had read. Moving or restoring the store on purpose looks the same. ${
+          loss.blind
+            ? "No earlier event matched either, so letters from before the loss were not checked again"
+            : "The alarm reads on from the last event that still matches"
+        }`,
+        severity: "warn",
+        status: "firing",
+      };
+};
+
+export const feedReadings = (
+  fact: FeedFactValue | null | undefined,
+  now: number
+): Record<"letters.skipped" | "store.rewound", AlarmReadingValue> =>
+  fact === undefined || fact === null
+    ? {
+        "letters.skipped": { status: "unknown" },
+        "store.rewound": { status: "unknown" },
+      }
+    : {
+        "letters.skipped": lettersReading(fact),
+        "store.rewound": lossReading(fact, now),
+      };
+
+export const feedLines = (fact: FeedFactValue | null) => {
+  if (fact === null) {
+    return ["letter check has no result from the last 15 minutes"];
+  }
+
+  const { behind, doubt, full, letters } = fact;
+
+  return [
+    ...(behind || doubt
+      ? [
+          "letter check is still catching up, so passed-over letters may be missing here",
+        ]
+      : []),
+    ...(full.length === 0
+      ? []
+      : [
+          `letter check keeps only the newest waiting letters of ${full.join(", ")}`,
+        ]),
+    ...letters
+      .slice(0, DIGEST_LETTERS)
+      .map(
+        (letter) =>
+          `passed-over letter in ${letter.recipient}: ${describeLetter(letter)}`
+      ),
+    ...more(letters.length, DIGEST_LETTERS).map(
+      (rest) => `${rest} passed-over letters`
+    ),
+  ];
+};

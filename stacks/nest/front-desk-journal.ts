@@ -40,7 +40,7 @@ const route = {
 
 const Pending = Schema.Struct({
   ...route,
-  copy: Defs.EncryptedEnvelope,
+  copy: Schema.NullOr(Defs.EncryptedEnvelope),
   hash: Hex,
   primary: Defs.EncryptedEnvelope,
   step: Schema.Literals(["prepared", "primary-accepted"]),
@@ -51,6 +51,7 @@ export type FrontDeskPending = typeof Pending.Type;
 const Refused = Schema.Struct({
   fallback: Fallback,
   hash: Hex,
+  single: Schema.optionalKey(Schema.Literal(true)),
   step: Schema.Literal("primary-refused"),
 });
 

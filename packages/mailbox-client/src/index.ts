@@ -103,3 +103,5 @@ export { readPendingPush, registerDevice } from "./device.ts";
 export { listPage, listWaiting, markRead } from "./inbox.ts";
 
 export type { ConsumeOptions, MessageMeta, Skipped } from "./consume.ts";
+
+export type { FeedEvent, FeedPage, LetterState } from "./feed.ts";

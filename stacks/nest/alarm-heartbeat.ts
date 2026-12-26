@@ -12,6 +12,8 @@ import type { HealthDigest } from "./health.ts";
 import { FleetError } from "./stage-config.ts";
 import type { StageConfigValue } from "./stage-config.ts";
 
+export { writePrivateJson as writeAlarmFile } from "../../packages/ratking-client/src/directory.ts";
+
 export { AlarmHeartbeat } from "./alarm-heartbeat-schema.ts";
 
 export const alarmStep = <A, E, R>(

@@ -4,6 +4,8 @@ import { FetchHttpClient } from "effect/http";
 import { secretStoreLayer } from "../../apps/mailbox/cli/secrets.ts";
 import { collectReaderHeartbeats } from "./alarm-collector.ts";
 import { readAlarmJournal } from "./alarm-command.ts";
+import { lastMailboxFeed } from "./alarm-letter-collector.ts";
+import { feedLines } from "./alarm-letter-readings.ts";
 import { prepareAlarmMail } from "./alarm-mail.ts";
 import {
   busyMailLines,
@@ -105,12 +107,17 @@ export const collectDigestWaitingMail = Effect.fn(
 
     const now = yield* Clock.currentTimeMillis;
 
-    return digestMailLines(
-      observations,
-      check,
-      readers.length > 0 && readers.every(Option.isSome),
-      now
-    );
+    const { mailboxFeed } = yield* lastMailboxFeed(config);
+
+    return [
+      ...digestMailLines(
+        observations,
+        check,
+        readers.length > 0 && readers.every(Option.isSome),
+        now
+      ),
+      ...(mailboxFeed === undefined ? [] : feedLines(mailboxFeed)),
+    ];
   },
   (effect) =>
     effect.pipe(Effect.provide([FetchHttpClient.layer, secretStoreLayer({})]))

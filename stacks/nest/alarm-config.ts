@@ -36,6 +36,8 @@ const FixedAlarmKey = Schema.Literals([
   "recall.flowing-canary",
   "client.drift",
   "relay.front-desk",
+  "letters.skipped",
+  "store.rewound",
 ]);
 
 const AgentAlarmKey = Schema.Union([
@@ -176,6 +178,7 @@ const SourcesOff = Schema.Struct({
   frontDeskRelay: OffReason,
   hostedTarget: OffReason,
   instances: OffReason,
+  mailboxFeed: OffReason,
   readerHeartbeats: OffReason,
   recallCanary: OffReason,
   restarts: OffReason,
@@ -234,6 +237,7 @@ const AlarmCommon = Schema.Struct({
       })
     )
   ),
+  mailboxFeed: Schema.optionalKey(Schema.Literal(true)),
   maintenanceInbox: Schema.optionalKey(
     Schema.Struct({
       operatorUid: Schema.Int.check(
@@ -389,4 +393,6 @@ export const alarmKeys: readonly AlarmKeyValue[] = [
   "recall.flowing-canary",
   "client.drift",
   "relay.front-desk",
+  "letters.skipped",
+  "store.rewound",
 ];

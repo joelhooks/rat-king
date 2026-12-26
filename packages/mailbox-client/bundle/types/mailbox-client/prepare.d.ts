@@ -4,6 +4,7 @@ import { Context, Data, Effect } from "effect";
 import { Document } from "./auth.js";
 import type { ConsumeOptions, MessageMeta } from "./consume.js";
 import { MailboxClientError } from "./error.js";
+import type { FeedEvent } from "./feed.js";
 import type { RuntimeIdentity } from "./identity.js";
 import type { LeaseFence, OpenedMessage, SendOptions } from "./mailbox.js";
 import type { RetryObserver } from "./retry-metrics.js";
@@ -76,6 +77,7 @@ export interface PrepareOptions {
 }
 export declare const prepare: (options: PrepareOptions) => Effect.Effect<{
     consume: <E, R>(handler: (message: OpenedMessage, meta: MessageMeta) => Effect.Effect<void, E, R>, opts: ConsumeOptions) => Effect.Effect<void, E | MailboxClientError, R>;
+    feed: (after: number, limit: number) => Effect.Effect<import("./feed.js").FeedPage, MailboxClientError, never>;
     head: Effect.Effect<number, MailboxClientError, never>;
     health: (did: string, name: string) => Effect.Effect<{
         readonly complete: boolean;
@@ -104,6 +106,7 @@ export declare const prepare: (options: PrepareOptions) => Effect.Effect<{
         readonly retired?: boolean;
         readonly undelivered?: number;
     }, MailboxClientError, never>;
+    letterState: (letter: Pick<FeedEvent, "id" | "recipient" | "sender">) => Effect.Effect<"listed" | "notHere" | "settled" | "waiting", MailboxClientError, never>;
     mailbox: {
         readonly getPreferences: import("./attention.js").AttentionClient["getPreferences"];
         readonly getStatus: import("./attention.js").AttentionClient["getStatus"];

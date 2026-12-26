@@ -31,6 +31,7 @@ const optionalSources: Record<OptionalSource, Watched> = {
   frontDeskRelay: { alarms: ["relay.front-desk"] },
   hostedTarget: { alarms: ["hosted.unsettled/"] },
   instances: { alarms: ["instance.down"] },
+  mailboxFeed: { alarms: ["letters.skipped", "store.rewound"] },
   readerHeartbeats: {
     alarms: ["readers.crowd", "readers.stuck", "mail.owner/", "mail.stranded/"],
     proof: "readers.crowd",
@@ -131,6 +132,7 @@ export const sourceStatuses = (settings: AlarmSettingsValue): Statuses => ({
   hostedTarget: optionalStatus(settings, "hostedTarget"),
   instances: optionalStatus(settings, "instances"),
   mailbox: "set",
+  mailboxFeed: optionalStatus(settings, "mailboxFeed"),
   readerHeartbeats: optionalStatus(settings, "readerHeartbeats"),
   recallCanary: optionalStatus(settings, "recallCanary"),
   receipts: settings.sources?.receipts === false ? "off" : "set",

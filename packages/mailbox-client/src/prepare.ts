@@ -30,6 +30,8 @@ import type { ConsumeOptions, MessageMeta } from "./consume.ts";
 import * as Deadline from "./deadline.ts";
 import { readPendingPush } from "./device.ts";
 import { clientError, MailboxClientError } from "./error.ts";
+import { readFeed, readLetterState } from "./feed.ts";
+import type { FeedEvent } from "./feed.ts";
 import { readMailboxHealth } from "./health.ts";
 import { Identity, signingFor } from "./identity.ts";
 import type { RuntimeIdentity } from "./identity.ts";
@@ -688,11 +690,14 @@ export const prepare = Effect.fn("Mailbox.prepare")(function* prepare(
           )
         );
       }),
+    feed: (after: number, limit: number) => readFeed(transport, after, limit),
     head: mailbox
       .list({ afterSeq: 0, limit: 1 })
       .pipe(Effect.map(({ throughSeq }) => throughSeq)),
     health: (did: string, name: string) =>
       readMailboxHealth(transport, did, name),
+    letterState: (letter: Pick<FeedEvent, "id" | "recipient" | "sender">) =>
+      readLetterState(transport, letter),
     mailbox,
     open: mailbox.open,
     pendingPush: (did: string) => readPendingPush(transport, did),

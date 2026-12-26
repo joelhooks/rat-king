@@ -146,12 +146,14 @@ const summaries: Partial<Record<AlarmKeyValue, string>> = {
   "filer.slots": "Storage free slots are low",
   "instance.down": "Named celld instance health is unavailable",
   "issuer.broken": "Identity configuration is broken",
+  "letters.skipped": "Letters were passed over",
   "readers.crowd": "Many readers are stuck at once",
   "readers.stuck": "Desk readers are stuck",
   "recall.flowing-canary": "Flowing recall canary failed",
   "relay.front-desk": "Front-desk relay passes are failing",
   "ship.churn": "Ship restarts exceed the 24 hour churn limit",
   "ship.failed": "Candidate deployment failed",
+  "store.rewound": "The mail store lost its newest events",
   "wake.unacked": "Agents are not acknowledging delivered wake mail",
 };
 

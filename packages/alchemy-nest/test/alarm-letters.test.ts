@@ -1,0 +1,859 @@
+import { it } from "@effect/vitest";
+import { Arbitrary, Effect, Match, Schema } from "effect";
+import { flow } from "effect/Function";
+import { TestClock } from "effect/testing";
+import { asyncModelRun } from "fast-check";
+import type { AsyncCommand } from "fast-check";
+import { expect } from "vitest";
+
+import { checkFeed, startNotes } from "../../../stacks/nest/alarm-feed.ts";
+import type { FeedPort } from "../../../stacks/nest/alarm-feed.ts";
+import {
+  ALL_LETTERS,
+  ASKED_AGAIN,
+  FEED_OVERLAP,
+  FeedEvent,
+  KEEP_LETTER_MS,
+  letterKey,
+  MAILBOX_LETTERS,
+  OVERTAKEN_MS,
+  readEvents,
+} from "../../../stacks/nest/alarm-letters.ts";
+import type {
+  Answer,
+  FeedEventValue,
+  FeedNotesValue,
+  LetterValue,
+} from "../../../stacks/nest/alarm-letters.ts";
+import { integer, minute } from "./nest-rule-generators.ts";
+
+const START = 1_800_000_000_000;
+
+const LATE_MS = 5 * minute;
+
+const fields = Object.keys(FeedEvent.fields);
+
+const boxNames = ["box-a", "box-b"] as const;
+
+type BoxName = (typeof boxNames)[number];
+
+interface Stored {
+  readonly at: number;
+  readonly id: string;
+  readonly listed?: true;
+  readonly number: number;
+  readonly state: "accepted" | "delivered" | "expired";
+  readonly taken?: { readonly at: number; readonly number: number };
+}
+
+interface Box {
+  readonly letters: readonly Stored[];
+  readonly number: number;
+  readonly outbox: readonly Omit<FeedEventValue, "seq">[];
+}
+
+interface Store {
+  readonly boxes: Readonly<Record<BoxName, Box>>;
+  readonly feed: readonly FeedEventValue[];
+  readonly next: number;
+}
+
+interface Model {
+  readonly start: number;
+}
+
+interface World {
+  readonly asked: string[];
+  readonly closed: Set<string>;
+  clockNumbers: boolean;
+  letters: number;
+  lost: boolean;
+  notes: FeedNotesValue;
+  now: number;
+  saved: Store;
+  store: Store;
+}
+
+const emptyBox: Box = { letters: [], number: 0, outbox: [] };
+
+const eventAt = (seq: number): FeedEventValue => ({
+  at: START - 1000 + seq,
+  id: `before-${seq}`,
+  number: seq,
+  recipient: "elsewhere",
+  sender: "sender",
+  seq,
+  state: "queued",
+});
+
+const newWorld = (): World => {
+  const store: Store = {
+    boxes: { "box-a": emptyBox, "box-b": emptyBox },
+    feed: [eventAt(1)],
+    next: 2,
+  };
+
+  return {
+    asked: [],
+    clockNumbers: false,
+    closed: new Set(),
+    letters: 0,
+    lost: false,
+    notes: { ...startNotes([eventAt(1)]), listed: true },
+    now: START,
+    saved: store,
+    store,
+  };
+};
+
+const boxOf = (world: World, letter: LetterValue) =>
+  letter.recipient === "box-a"
+    ? world.store.boxes["box-a"]
+    : world.store.boxes["box-b"];
+
+const setBox = (world: World, name: BoxName, box: Partial<Box>) => {
+  world.store = {
+    ...world.store,
+    boxes: {
+      ...world.store.boxes,
+      [name]: { ...world.store.boxes[name], ...box },
+    },
+  };
+};
+
+const flush = (world: World, name: BoxName, gap: number, before = Infinity) => {
+  const { outbox } = world.store.boxes[name];
+  const ready = outbox.filter((event) => event.at <= before);
+  let { next } = world.store;
+
+  const events = ready.map((event) => {
+    const seq = next;
+    next += 1 + gap;
+
+    return { ...event, seq };
+  });
+
+  world.store = {
+    ...world.store,
+    feed: [...world.store.feed, ...events],
+    next,
+  };
+  setBox(world, name, { outbox: outbox.slice(ready.length) });
+};
+
+const pass = (world: World, minutes: number) => {
+  world.now += minutes * minute;
+
+  for (const name of boxNames) {
+    flush(world, name, 0, world.now - LATE_MS);
+  }
+};
+
+const nextNumber = (world: World, name: BoxName) => {
+  const { number } = world.store.boxes[name];
+
+  return world.clockNumbers ? Math.max(number + 1, world.now) : number + 1;
+};
+
+const record = (
+  world: World,
+  name: BoxName,
+  letters: readonly Stored[],
+  { id, number, state }: { id: string; number: number; state: string }
+) => {
+  setBox(world, name, {
+    letters,
+    number,
+    outbox: [
+      ...world.store.boxes[name].outbox,
+      { at: world.now, id, number, recipient: name, sender: "sender", state },
+    ],
+  });
+};
+
+const send = (world: World, box: BoxName) => {
+  world.letters += 1;
+  const id = `letter-${world.letters}`;
+  const number = nextNumber(world, box);
+
+  record(
+    world,
+    box,
+    [
+      ...world.store.boxes[box].letters,
+      { at: world.now, id, number, state: "accepted" },
+    ],
+    { id, number, state: "accepted" }
+  );
+};
+
+const take = (world: World, box: BoxName, index: number, expire = false) => {
+  const { letters } = world.store.boxes[box];
+  const waiting = letters.filter(({ state }) => state === "accepted");
+  const chosen = waiting[index % Math.max(waiting.length, 1)];
+
+  if (chosen === undefined) {
+    return;
+  }
+
+  const number = nextNumber(world, box);
+  const state = expire ? "expired" : "delivered";
+
+  const taken: Stored = {
+    ...chosen,
+    state,
+    ...(expire ? undefined : { taken: { at: world.now, number } }),
+  };
+
+  world.closed.add(chosen.id);
+  record(
+    world,
+    box,
+    letters.map((letter) => (letter.id === chosen.id ? taken : letter)),
+    { id: chosen.id, number, state }
+  );
+};
+
+const stored = (world: World, letter: LetterValue) =>
+  boxOf(world, letter).letters.find(({ id }) => id === letter.id);
+
+const answerFor = (world: World, letter: LetterValue): Answer => {
+  const found = stored(world, letter);
+
+  if (found === undefined) {
+    return "missing";
+  }
+
+  return found.state === "accepted" && found.listed !== true
+    ? "waiting"
+    : "settled";
+};
+
+const portOf = (world: World): FeedPort<never, never> => ({
+  ask: (letter) =>
+    Effect.sync(() => {
+      const answer = answerFor(world, letter);
+
+      if (answer === "settled") {
+        expect(world.asked).not.toContain(letter.id);
+        world.asked.push(letter.id);
+      }
+
+      return answer;
+    }),
+  page: (after, limit) =>
+    Effect.sync(() =>
+      after > (world.store.feed.at(-1)?.seq ?? 0)
+        ? "refused"
+        : world.store.feed.filter(({ seq }) => seq > after).slice(0, limit)
+    ),
+});
+
+const arrival = (
+  recipient: string,
+  number: number,
+  at: number,
+  id = `letter-${number}`
+): FeedEventValue => ({
+  at,
+  id,
+  number,
+  recipient,
+  sender: "sender",
+  seq: number,
+  state: "accepted",
+});
+
+const inFeed = (world: World, id: string, state: string) =>
+  world.store.feed.some((event) => event.id === id && event.state === state);
+
+const overtakenBy = (world: World, letter: LetterValue | Stored, box: Box) =>
+  box.letters.some(
+    ({ id, number, taken }) =>
+      number > letter.number &&
+      taken !== undefined &&
+      world.now - taken.at >= OVERTAKEN_MS &&
+      inFeed(world, id, "delivered")
+  );
+
+const requireVerdict = (world: World, letter: LetterValue) => {
+  const box = boxOf(world, letter);
+  const found = stored(world, letter);
+
+  if (letter.verdict === "missing") {
+    expect(found).toBeUndefined();
+  } else {
+    expect(letter.verdict).toBe("skipped");
+    expect(found).toMatchObject({ state: "accepted" });
+    expect(found?.listed).toBeUndefined();
+  }
+
+  if (!world.lost) {
+    expect(overtakenBy(world, letter, box)).toBe(true);
+    expect(letter.mailbox).toBe(
+      box.letters.some(
+        ({ taken }) => taken !== undefined && taken.number < letter.number
+      )
+        ? "known"
+        : "new"
+    );
+  }
+};
+
+const verdictsOf = ({ letters }: FeedNotesValue) =>
+  new Map(
+    letters.flatMap((letter) =>
+      letter.verdict === undefined ? [] : [[letterKey(letter), letter] as const]
+    )
+  );
+
+const lossGone = (world: World) => {
+  const known = world.notes.recent.slice(-FEED_OVERLAP);
+
+  const live = world.store.feed
+    .filter(({ seq }) => seq >= (known[0]?.seq ?? 0))
+    .slice(0, known.length);
+
+  return JSON.stringify(live, fields) !== JSON.stringify(known, fields);
+};
+
+const requireComplete = (world: World) => {
+  const named = new Set(
+    [...verdictsOf(world.notes).values()].map(({ id }) => id)
+  );
+
+  for (const name of boxNames) {
+    const box = world.store.boxes[name];
+
+    for (const letter of box.letters) {
+      if (
+        letter.state === "accepted" &&
+        letter.listed !== true &&
+        !world.closed.has(letter.id) &&
+        overtakenBy(world, letter, box)
+      ) {
+        expect(named).toContain(letter.id);
+      }
+    }
+  }
+};
+
+const runCheck = (world: World) =>
+  Effect.gen(function* run() {
+    world.now += 1;
+    yield* TestClock.setTime(world.now);
+    const before = world.notes;
+    const gone = lossGone(world);
+    world.notes = yield* checkFeed(portOf(world), before);
+    const reported = world.notes.loss?.at !== before.loss?.at;
+    expect(reported).toBe(gone && before.doubt);
+    expect(world.notes.doubt).toBe(gone && !before.doubt);
+
+    const old = verdictsOf(before);
+
+    const fresh = [...verdictsOf(world.notes)].filter(([key]) => !old.has(key));
+
+    if (world.notes.behind || world.notes.doubt) {
+      expect(fresh).toEqual([]);
+    } else {
+      requireComplete(world);
+    }
+
+    expect(world.notes.raised).toBe(
+      fresh.length > 0 ? world.now : before.raised
+    );
+
+    for (const [, letter] of fresh) {
+      requireVerdict(world, letter);
+    }
+  });
+
+const box = Schema.Literals(boxNames);
+
+const Step = Schema.TaggedUnion({
+  Check: {},
+  Clock: {},
+  Expire: { box, index: integer(0, 5) },
+  Flush: { box, gap: integer(0, 2) },
+  List: { box },
+  Lose: {},
+  Save: {},
+  Send: { box },
+  Take: { box, index: integer(0, 5) },
+  Wait: { minutes: integer(1, 12) },
+});
+
+const Common = Schema.Union([
+  Step.cases.Send,
+  Step.cases.Take,
+  Step.cases.Wait,
+  Step.cases.Check,
+]);
+
+const Steps = Schema.Array(Schema.Union([Common, Common, Common, Step])).check(
+  Schema.isMinLength(20),
+  Schema.isMaxLength(60)
+);
+
+const act = (world: World, step: typeof Step.Type) =>
+  Match.valueTags(step, {
+    Check: () => runCheck(world),
+    Clock: () =>
+      Effect.sync(() => {
+        world.clockNumbers = true;
+      }),
+    Expire: ({ box: name, index }) =>
+      Effect.sync(() => {
+        take(world, name, index, true);
+      }),
+    Flush: ({ box: name, gap }) =>
+      Effect.sync(() => {
+        flush(world, name, gap);
+      }),
+    List: ({ box: name }) =>
+      Effect.sync(() => {
+        setBox(world, name, {
+          letters: world.store.boxes[name].letters.map((letter) => ({
+            ...letter,
+            listed: true,
+          })),
+        });
+      }),
+    Lose: () =>
+      Effect.sync(() => {
+        world.store = world.saved;
+        world.lost = true;
+      }),
+    Save: () =>
+      Effect.sync(() => {
+        world.saved = world.store;
+      }),
+    Send: ({ box: name }) =>
+      Effect.sync(() => {
+        send(world, name);
+      }),
+    Take: ({ box: name, index }) =>
+      Effect.sync(() => {
+        take(world, name, index);
+      }),
+    Wait: ({ minutes }) =>
+      Effect.sync(() => {
+        pass(world, minutes);
+      }),
+  });
+
+const command = (step: typeof Step.Type): AsyncCommand<Model, World> => ({
+  check: () => true,
+  run: flow(
+    (_model: Model, world: World) => act(world, step),
+    Effect.provide(TestClock.layer()),
+    Effect.runPromise
+  ),
+  toString: () => JSON.stringify(step),
+});
+
+const check = command(Step.cases.Check.make({}));
+
+const settle = Array.from({ length: 6 }, () => [
+  command(Step.cases.Wait.make({ minutes: 6 })),
+  check,
+]).flat();
+
+const drive = (world: World, commands: readonly AsyncCommand<Model, World>[]) =>
+  Effect.promise(
+    asyncModelRun.bind(
+      undefined,
+      () => ({ model: { start: START }, real: world }),
+      commands
+    )
+  );
+
+it.effect.prop(
+  "The alarm names the letters that a later one overtook and no others, through late events, listed letters, clock numbers and a store that goes back",
+  { steps: Arbitrary.schema(Steps) },
+  ({ steps }) =>
+    Effect.gen(function* overtaken() {
+      const world = newWorld();
+      yield* drive(world, [...steps.map(command), ...settle]);
+      expect(world.notes).toMatchObject({ behind: false, doubt: false });
+      requireComplete(world);
+
+      for (const letter of verdictsOf(world.notes).values()) {
+        expect(["accepted", undefined]).toContain(stored(world, letter)?.state);
+      }
+    }),
+  { arbitrary: { runs: 1500 } }
+);
+
+it.effect.prop(
+  "A mailbox over the limit keeps its newest letters, says so, and raises nothing while its reader catches up in order",
+  { extra: integer(1, 300) },
+  ({ extra }) =>
+    Effect.gen(function* backlog() {
+      const world = newWorld();
+      const count = MAILBOX_LETTERS + extra;
+      send(world, "box-b");
+      send(world, "box-b");
+      take(world, "box-b", 1);
+
+      for (let index = 0; index < count; index += 1) {
+        send(world, "box-a");
+        world.now += 1;
+      }
+
+      yield* drive(world, settle);
+
+      const held = world.notes.letters.filter(
+        ({ recipient }) => recipient === "box-a"
+      );
+
+      expect(held.map(({ id }) => id)).toEqual(
+        world.store.boxes["box-a"].letters
+          .slice(-MAILBOX_LETTERS)
+          .map(({ id }) => id)
+      );
+      expect(Object.keys(world.notes.full)).toEqual(["box-a"]);
+
+      for (let index = 0; index < count; index += 1) {
+        take(world, "box-a", 0);
+
+        if (index % 50 === 0) {
+          yield* drive(world, [
+            command(Step.cases.Wait.make({ minutes: 11 })),
+            check,
+          ]);
+        }
+
+        expect(
+          [...verdictsOf(world.notes).values()].map(({ id }) => id)
+        ).toEqual(["letter-1"]);
+      }
+    }),
+  { arbitrary: { runs: 4 } }
+);
+
+it.effect.prop(
+  "After a long pause no letter is judged before the alarm has caught up",
+  { others: integer(900, 1100) },
+  ({ others }) =>
+    Effect.gen(function* catchUp() {
+      const world = newWorld();
+      send(world, "box-a");
+      send(world, "box-a");
+      send(world, "box-a");
+      take(world, "box-a", 2);
+      flush(world, "box-a", 0);
+
+      for (let index = 0; index < others; index += 1) {
+        send(world, "box-b");
+      }
+
+      flush(world, "box-b", 0);
+      take(world, "box-a", 1);
+      yield* drive(world, [
+        command(Step.cases.Wait.make({ minutes: 11 })),
+        check,
+      ]);
+      expect(world.notes.behind).toBe(true);
+      yield* drive(world, [check]);
+      expect(world.notes.behind).toBe(false);
+      expect([...verdictsOf(world.notes).values()].map(({ id }) => id)).toEqual(
+        ["letter-1"]
+      );
+    }),
+  { arbitrary: { runs: 3 } }
+);
+
+it.effect.prop(
+  "Any change to the last twenty events the alarm has read, or their loss, is a store that went back",
+  {
+    before: integer(0, 30),
+    change: Schema.Literals(["replaced", "missing", "cut"]),
+    known: integer(1, 40),
+    place: integer(0, 19),
+  },
+  ({ before, change, known, place }) =>
+    Effect.gen(function* changed() {
+      const world = newWorld();
+
+      const feed = Array.from({ length: before + known }, (_, index) =>
+        eventAt(index + 1)
+      );
+
+      const last = feed.length - 1 - (place % Math.min(known, FEED_OVERLAP));
+      const start = startNotes([eventAt(before + 1)]);
+      world.store = { ...world.store, feed };
+      world.notes = yield* checkFeed(portOf(world), start);
+      expect(world.notes.doubt).toBe(false);
+
+      const damaged = {
+        cut: feed.slice(0, last),
+        missing: feed.toSpliced(last, 1),
+        replaced: feed.with(last, { ...eventAt(last + 1), id: "other" }),
+      };
+
+      world.store = { ...world.store, feed: damaged[change] };
+      world.notes = yield* checkFeed(portOf(world), world.notes);
+      expect(world.notes).toMatchObject({
+        doubt: true,
+        recent: feed.slice(-known),
+      });
+      world.notes = yield* checkFeed(portOf(world), world.notes);
+      expect(world.notes.doubt).toBe(false);
+      expect(world.notes.loss?.blind).toBe(last <= before);
+    }),
+  { arbitrary: { runs: 300 } }
+);
+
+it.effect.prop(
+  "After a loss further back than the last hundred events the alarm carries on from an hourly one",
+  { kept: integer(12, 199), read: integer(200, 280) },
+  ({ kept, read }) =>
+    Effect.gen(function* hourly() {
+      const world = newWorld();
+
+      const feed = Array.from({ length: read }, (_, index) => ({
+        ...eventAt(index + 1),
+        at: START + index * 5 * minute,
+      }));
+
+      world.store = { ...world.store, feed };
+      const port = portOf(world);
+      const notes = startNotes(feed.slice(0, 1));
+      world.notes = yield* checkFeed(port, yield* checkFeed(port, notes));
+      yield* checkFeed(port, world.notes);
+      world.store = { ...world.store, feed: feed.slice(0, kept) };
+      const doubt = yield* checkFeed(port, world.notes);
+      const back = yield* checkFeed(port, doubt);
+      expect(back).toMatchObject({ behind: true, loss: { blind: false } });
+      const last = back.recent.at(-1)?.seq ?? 0;
+      expect(last).toBeLessThanOrEqual(kept);
+      expect(last).toBeGreaterThan(kept - 13);
+    }),
+  { arbitrary: { runs: 40 } }
+);
+
+it.effect.prop(
+  "The alarm forgets letters after a week and holds at most the newest five thousand",
+  { boxes: integer(26, 30), old: integer(1, 40) },
+  ({ boxes, old }) =>
+    Effect.sync(() => {
+      const now = START + KEEP_LETTER_MS;
+
+      const events = Array.from(
+        { length: boxes * MAILBOX_LETTERS },
+        (_, index) => arrival(`box-${index % boxes}`, index, START + 1 + index)
+      );
+
+      const { full, letters } = readEvents(
+        startNotes([]),
+        [
+          ...Array.from({ length: old }, (_, index) =>
+            arrival("old", index, START - index)
+          ),
+          ...events,
+        ],
+        now
+      );
+
+      expect(letters.map(({ at }) => at)).toEqual(
+        events.slice(-ALL_LETTERS).map(({ at }) => at)
+      );
+      expect(Object.keys(full)).toHaveLength(boxes);
+      expect(
+        readEvents(
+          { ...startNotes([]), full, letters },
+          [],
+          now + KEEP_LETTER_MS
+        )
+      ).toMatchObject({ full: {}, letters: [] });
+    }),
+  { arbitrary: { runs: 5 } }
+);
+
+it.effect.prop(
+  "Without an answer or a list of known mailboxes the alarm still warns, and says so; a letter sent again starts over",
+  { again: Schema.Boolean, numbers: integer(1, 1000) },
+  ({ again, numbers }) =>
+    Effect.gen(function* unsure() {
+      const world = newWorld();
+
+      world.store = {
+        ...world.store,
+        feed: [
+          eventAt(1),
+          { ...arrival("box-a", numbers, START, "early"), seq: 2 },
+          { ...arrival("box-a", numbers + 1, START, "late"), seq: 3 },
+          {
+            ...arrival("box-a", numbers + 1, START, "late"),
+            seq: 4,
+            state: "delivered",
+          },
+          ...(again
+            ? [{ ...arrival("box-a", numbers + 3, START, "early"), seq: 5 }]
+            : []),
+        ],
+      };
+
+      yield* TestClock.setTime(START + OVERTAKEN_MS);
+
+      const notes = yield* checkFeed(
+        { ...portOf(world), ask: () => Effect.succeed("unknown") },
+        startNotes([eventAt(1)])
+      );
+
+      expect(notes.letters).toHaveLength(1);
+      expect(notes.letters[0]?.verdict).toBe(again ? undefined : "unchecked");
+      expect(notes.letters[0]?.mailbox).toBe(again ? "known" : "unsure");
+    })
+);
+
+it.effect.prop(
+  "A letter whose mailbox could not be asked is asked about again, behind new finds, and warned about only once",
+  {
+    answer: Schema.Literals(["missing", "settled", "unknown", "waiting"]),
+    others: integer(0, 25),
+  },
+  ({ answer, others }) =>
+    Effect.gen(function* proof() {
+      const event = (recipient: string, number: number, state: string) => ({
+        ...arrival(recipient, number, START),
+        state,
+      });
+
+      const feed: FeedEventValue[] = [
+        event("box-a", 1, "accepted"),
+        event("box-a", 2, "accepted"),
+        { ...event("box-a", 2, "delivered"), seq: 3 },
+      ];
+
+      let reply: Answer = "unknown";
+      const asked: string[] = [];
+
+      const port: FeedPort<never, never> = {
+        ask: ({ id, recipient }) =>
+          Effect.sync(() => {
+            asked.push(recipient);
+
+            return id === "letter-1" ? reply : "waiting";
+          }),
+        page: (after, limit) =>
+          Effect.sync(() =>
+            feed.filter(({ seq }) => seq > after).slice(0, limit)
+          ),
+      };
+
+      const first = START + OVERTAKEN_MS;
+      yield* TestClock.setTime(first);
+      const warned = yield* checkFeed(port, startNotes([]));
+      expect(warned.raised).toBe(first);
+      expect(warned.letters).toMatchObject([{ verdict: "unchecked" }]);
+
+      for (let index = 0; index < others; index += 1) {
+        const number = 4 + index * 3;
+        const recipient = `other-${index}`;
+
+        feed.push(
+          event(recipient, number, "accepted"),
+          event(recipient, number + 1, "accepted"),
+          { ...event(recipient, number + 1, "delivered"), seq: number + 2 }
+        );
+      }
+
+      asked.length = 0;
+      reply = answer;
+      yield* TestClock.setTime(first + minute);
+      let notes = yield* checkFeed(port, warned);
+      expect(notes.raised).toBe(others === 0 ? first : first + minute);
+      expect(asked.indexOf("box-a")).toBe(others < 20 ? others : -1);
+
+      yield* TestClock.setTime(first + 2 * minute);
+      notes = yield* checkFeed(port, notes);
+      yield* TestClock.setTime(first + 3 * minute);
+      notes = yield* checkFeed(port, notes);
+
+      const letter = notes.letters.find(({ id }) => id === "letter-1");
+
+      expect(letter?.verdict).toBe(
+        {
+          missing: "missing",
+          settled: undefined,
+          unknown: "unchecked",
+          waiting: "skipped",
+        }[answer]
+      );
+      expect(letter?.judged).toBe(answer === "settled" ? undefined : first);
+    }),
+  { arbitrary: { runs: 60 } }
+);
+
+it.effect.prop(
+  "Letters whose mailbox stays silent cost at most a few questions per check, and every one of them gets its turn",
+  { count: integer(1, 40), late: integer(0, 200) },
+  ({ count, late }) =>
+    Effect.gen(function* proof() {
+      const feed = Array.from({ length: count }, (_, index) => {
+        const number = index * 3 + 1;
+        const recipient = `box-${index}`;
+
+        return [
+          arrival(recipient, number, START),
+          arrival(recipient, number + 1, START),
+          {
+            ...arrival(recipient, number + 1, START),
+            seq: number + 2,
+            state: "delivered",
+          },
+        ];
+      }).flat();
+
+      const asked: string[] = [];
+
+      const port: FeedPort<never, never> = {
+        ask: ({ recipient }) =>
+          Effect.sync(() => {
+            asked.push(recipient);
+
+            return "unknown";
+          }),
+        page: (after, limit) =>
+          Effect.sync(() =>
+            feed.filter(({ seq }) => seq > after).slice(0, limit)
+          ),
+      };
+
+      let now = START + OVERTAKEN_MS + late * minute;
+      let notes = startNotes([]);
+
+      const look = Effect.fn(function* look() {
+        asked.length = 0;
+        yield* TestClock.setTime(now);
+        notes = yield* checkFeed(port, notes);
+        now += minute;
+
+        return [...asked];
+      });
+
+      while (
+        notes.letters.length === 0 ||
+        notes.letters.some(({ verdict }) => verdict === undefined)
+      ) {
+        yield* look();
+      }
+
+      const seen = new Set<string>();
+
+      for (let left = count; left > 0; left -= ASKED_AGAIN) {
+        const questions = yield* look();
+
+        expect(questions).toHaveLength(Math.min(count, ASKED_AGAIN));
+
+        for (const name of questions) {
+          seen.add(name);
+        }
+      }
+
+      expect(seen.size).toBe(count);
+    }),
+  { arbitrary: { runs: 60 } }
+);

@@ -34,6 +34,7 @@ const configured = {
   instances: [
     { name: "instance-a", owner: "owner-a", versionUrl: "https://a.invalid" },
   ],
+  mailboxFeed: true,
   readerHeartbeats: [
     { dir: "/fixture/readers", host: "host-a" },
     { file: "/fixture/host-b.jsonl", host: "host-b" },
@@ -51,6 +52,7 @@ const alarmsOf = {
   frontDeskRelay: ["relay.front-desk"],
   hostedTarget: ["hosted.unsettled/hosted-a"],
   instances: ["instance.down"],
+  mailboxFeed: ["letters.skipped", "store.rewound"],
   readerHeartbeats: [
     "readers.crowd",
     "readers.stuck",
@@ -74,6 +76,7 @@ const Choices = Schema.Struct({
   frontDeskRelay: Choice,
   hostedTarget: Choice,
   instances: Choice,
+  mailboxFeed: Choice,
   readerHeartbeats: Choice,
   recallCanary: Choice,
   restoreDrillReceipt: Choice,
