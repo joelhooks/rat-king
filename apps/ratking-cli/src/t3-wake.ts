@@ -49,6 +49,10 @@ const ThreadView = Schema.Struct({
 const Show = Schema.fromJsonString(Schema.Struct({ thread: ThreadView }));
 
 const diagnostic = (line: string) => {
+  if (/SQLITE_BUSY|database is locked|LockTimeoutError/iu.test(line)) {
+    return "database busy";
+  }
+
   if (/ETIMEDOUT|timed?\s*out/iu.test(line)) {
     return "timeout";
   }
@@ -61,8 +65,8 @@ const diagnostic = (line: string) => {
     return "connection lost";
   }
 
-  if (/SQLITE_BUSY|database is locked/iu.test(line)) {
-    return "database busy";
+  if (/could not reach the T3 Code server/iu.test(line)) {
+    return "server unreachable";
   }
 
   if (/EACCES|permission denied|unauthorized/iu.test(line)) {
@@ -74,6 +78,18 @@ const diagnostic = (line: string) => {
   }
 
   return "unclassified";
+};
+
+export const diagnosis = (stderr: string) => {
+  if (stderr.trim() === "") {
+    return "empty";
+  }
+
+  const known = new Set(stderr.split(/\r?\n/u).map(diagnostic));
+
+  known.delete("unclassified");
+
+  return known.size === 0 ? "unclassified" : [...known].join(", ");
 };
 
 const Accepted = Schema.Struct({
@@ -388,6 +404,19 @@ const supportTtl = 600_000;
 
 const personGap = 3_600_000;
 
+const day = 86_400_000;
+
+const visitPage = 5000;
+
+const visitTypes = "('thread.visited', 'thread.visit-recorded')";
+
+const Unread = Schema.Struct({ before: Schema.Finite, newest: Schema.Finite });
+
+const VisitPage = Schema.Struct({
+  oldest: Schema.NullOr(Schema.Finite),
+  visit: Schema.NullOr(Schema.Finite),
+});
+
 const Printout = Schema.fromJsonString(
   Schema.Struct({
     message: Schema.optionalKey(Schema.Unknown),
@@ -610,6 +639,100 @@ export const t3 = (binary: string, base: string) => {
       }
     }).pipe(Effect.orElseSucceed(() => true));
 
+  const personLookedSince = (thread: string, since: number) =>
+    local("Could not read who last looked at the T3 thread", () => {
+      const db = new DatabaseSync(file, { readOnly: true });
+
+      try {
+        return (
+          db
+            .prepare(`SELECT MAX(event_type IN ${visitTypes}
+                AND (unixepoch(occurred_at, 'subsec') * 1000 <= ?) IS NOT 1) AS looked
+              FROM orchestration_events
+              WHERE aggregate_kind = 'thread' AND stream_id = ? AND sequence >= COALESCE((
+                SELECT sequence FROM orchestration_events
+                WHERE aggregate_kind = 'thread' AND stream_id = ? AND unixepoch(occurred_at, 'subsec') * 1000 <= ?
+                ORDER BY sequence DESC LIMIT 1), 0)`)
+            .get(since, thread, thread, since)?.looked !== 0
+        );
+      } finally {
+        db.close();
+      }
+    }).pipe(Effect.orElseSucceed(() => true));
+
+  let visitedAt = Number.NEGATIVE_INFINITY;
+  let warnedAt = Number.NEGATIVE_INFINITY;
+  let readTo = 0;
+  let unread: typeof Unread.Type | undefined;
+
+  const findVisit = (since: number) =>
+    local("Could not read T3's visits", () => {
+      const db = new DatabaseSync(file, { readOnly: true });
+
+      try {
+        const { before, newest } =
+          unread ??
+          Schema.decodeUnknownSync(Unread)(
+            db
+              .prepare(
+                "SELECT COALESCE(MAX(sequence), 0) AS before, COALESCE(MAX(sequence), 0) AS newest FROM orchestration_events"
+              )
+              .get()
+          );
+
+        const after = Math.max(readTo, before - visitPage);
+
+        const { oldest, visit } = Schema.decodeUnknownSync(VisitPage)(
+          db
+            .prepare(`SELECT MIN(at) AS oldest, MAX(CASE WHEN event_type IN ${visitTypes} THEN at END) AS visit
+              FROM (SELECT event_type, unixepoch(occurred_at, 'subsec') * 1000 AS at
+                FROM orchestration_events WHERE sequence > ? AND sequence <= ?)`)
+            .get(after, before)
+        );
+
+        if (visit !== null && visit > since) {
+          visitedAt = visit;
+          unread = undefined;
+
+          return "found";
+        }
+
+        if (after <= readTo || (oldest !== null && oldest <= since)) {
+          readTo = newest;
+          unread = undefined;
+
+          return "none";
+        }
+
+        unread = { before: after, newest };
+
+        return "unread";
+      } finally {
+        db.close();
+      }
+    }).pipe(Effect.orElseSucceed(() => "unread" as const));
+
+  const visitsLogged = Effect.fn("T3Relay.visitsLogged")(
+    function* visitsLogged() {
+      const now = yield* Clock.currentTimeMillis;
+
+      if (now - visitedAt < day) {
+        return true;
+      }
+
+      const found = yield* findVisit(now - day);
+
+      if (found === "none" && now - warnedAt >= day) {
+        warnedAt = now;
+        yield* Effect.logWarning(
+          "T3 logged no visit to any thread in the last 24 hours, so the relay can't tell which ones people read; every thread keeps quietMinutes"
+        );
+      }
+
+      return found === "found";
+    }
+  );
+
   const lastUsed = (
     thread: string,
     { created_at, run_id, updated_at }: typeof Projection.Type
@@ -686,6 +809,32 @@ export const t3 = (binary: string, base: string) => {
           .get(thread, marker, marker);
 
         return Schema.is(Schema.String)(row?.messageId) ? row.messageId : null;
+      } finally {
+        db.close();
+      }
+    });
+
+  const trace = (thread: string, marker: string) =>
+    local("Could not look for a trace of the send in T3", () => {
+      const db = new DatabaseSync(file, { readOnly: true });
+
+      try {
+        const found = db
+          .prepare(`SELECT 1 FROM orchestration_v2_projection_messages
+            WHERE thread_id = ? AND substr(json_extract(payload_json, '$.text'), 1, length(?)) = ? LIMIT 1`)
+          .get(thread, marker, marker);
+
+        if (found !== undefined) {
+          return "found";
+        }
+
+        const running = db
+          .prepare(
+            "SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ? AND status = 'running' AND completed_at IS NULL LIMIT 1"
+          )
+          .get(thread);
+
+        return running === undefined ? "none" : "running";
       } finally {
         db.close();
       }
@@ -1083,26 +1232,24 @@ export const t3 = (binary: string, base: string) => {
     return yield* fallback(threadId, quietMs, row, gate);
   });
 
-  const quietFor = (
+  const quietFor = Effect.fn("T3Relay.quietFor")(function* quietFor(
     threadId: string,
     quietMs: number,
-    unusedQuietMs = quietMs
-  ) =>
-    unusedQuietMs >= quietMs
-      ? Effect.succeed(quietMs)
-      : Clock.currentTimeMillis.pipe(
-          Effect.map((now) => now - personGap),
-          Effect.flatMap((since) =>
-            personActiveSince(threadId, since).pipe(
-              Effect.flatMap((active) =>
-                active
-                  ? Effect.succeed(true)
-                  : personStoppedSince(threadId, since)
-              )
-            )
-          ),
-          Effect.map((used) => (used ? quietMs : unusedQuietMs))
-        );
+    unusedQuietMs?: number
+  ) {
+    if (unusedQuietMs === undefined || unusedQuietMs >= quietMs) {
+      return quietMs;
+    }
+
+    const since = (yield* Clock.currentTimeMillis) - personGap;
+
+    const used =
+      (yield* personActiveSince(threadId, since)) ||
+      (yield* personStoppedSince(threadId, since)) ||
+      (yield* personLookedSince(threadId, since));
+
+    return used || !(yield* visitsLogged()) ? quietMs : unusedQuietMs;
+  });
 
   const check = Effect.fn("T3Relay.check")(function* check(
     threadId: string,
@@ -1201,12 +1348,8 @@ export const t3 = (binary: string, base: string) => {
     }
 
     if (sent.code !== 0) {
-      const tail = sent.stderrTail?.trim() ?? "";
-
-      const reasons = tail.split(/\r?\n/u).slice(-3).map(diagnostic).join(", ");
-
       return yield* new RelayFault({
-        reason: `T3 acceptance is unknown (exit ${sent.code}; stderr: ${tail.length > 0 ? reasons : "empty"})`,
+        reason: `T3 acceptance is unknown (exit ${sent.code}; stderr: ${diagnosis(sent.stderrTail ?? "")})`,
       });
     }
 
@@ -1301,5 +1444,6 @@ export const t3 = (binary: string, base: string) => {
     saves,
     send,
     sideTask,
+    trace,
   };
 };

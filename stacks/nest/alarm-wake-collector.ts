@@ -1,7 +1,9 @@
 import { Clock, Console, Effect, Option, Random } from "effect";
 
 import type { DeskWakeSighting } from "./alarm-desk-wake.ts";
+import { isNamedReader } from "./alarm-held-mail.ts";
 import { prepareAlarmMail } from "./alarm-mail.ts";
+import type { NameLookup } from "./alarm-name-lookup.ts";
 import { needsTurnHealth } from "./alarm-stranded.ts";
 import { livingTargets, mergeWakeTargets } from "./alarm-wakes.ts";
 import type { MailCheck, WakeSighting, WakeTarget } from "./alarm-wakes.ts";
@@ -18,7 +20,8 @@ const observeWakes = Effect.fn("Alarm.observeWakes")(function* observeWakes(
   readers: readonly (typeof WakeTarget.Type)[] | undefined,
   previous: readonly (typeof WakeTarget.Type)[],
   finished: (typeof WakeSighting.Type)[],
-  progress: CheckProgress
+  progress: CheckProgress,
+  lookup: NameLookup | undefined
 ) {
   const configured = config.alarm?.wakeTargets ?? [];
 
@@ -47,7 +50,17 @@ const observeWakes = Effect.fn("Alarm.observeWakes")(function* observeWakes(
     config,
     unique.map((reader) => reader.name),
     "",
-    true
+    true,
+    undefined,
+    undefined,
+    lookup === undefined
+      ? undefined
+      : {
+          lookup,
+          names: unique
+            .filter((reader) => reader.alive === true && isNamedReader(reader))
+            .map(({ name }) => name),
+        }
   );
 
   const listed = new Set(prepared.targets.map((target) => target.name));
@@ -65,7 +78,11 @@ const observeWakes = Effect.fn("Alarm.observeWakes")(function* observeWakes(
   );
 
   yield* Effect.forEach(
-    [...expected, ...others],
+    [
+      ...expected,
+      ...others.filter(({ name }) => !listed.has(name)),
+      ...others.filter(({ name }) => listed.has(name)),
+    ],
     (reader) =>
       Effect.gen(function* observe() {
         const target = prepared.targets.find(
@@ -103,6 +120,9 @@ const observeWakes = Effect.fn("Alarm.observeWakes")(function* observeWakes(
           ...reader,
           health,
           retired: retirement,
+          ...(target === undefined
+            ? { unlisted: true as const }
+            : { did: target.did }),
           ...(lastTurn === undefined ? undefined : { lastTurnAt: lastTurn }),
           ...(defaultUnackedMinutes === undefined
             ? undefined
@@ -119,7 +139,8 @@ export const checkWakeHealth = Effect.fn("Alarm.checkWakeHealth")(
   function* checkWakeHealth(
     config: StageConfigValue,
     readers?: readonly (typeof WakeTarget.Type)[],
-    previous: readonly (typeof WakeTarget.Type)[] = []
+    previous: readonly (typeof WakeTarget.Type)[] = [],
+    lookup?: NameLookup
   ) {
     const finished: (typeof WakeSighting.Type)[] = [];
     const progress: CheckProgress = { expected: [], total: 0, unlisted: 0 };
@@ -129,7 +150,8 @@ export const checkWakeHealth = Effect.fn("Alarm.checkWakeHealth")(
       readers,
       previous,
       finished,
-      progress
+      progress,
+      lookup
     ).pipe(Effect.timeoutOption("15 seconds"));
 
     if (Option.isSome(complete)) {
@@ -151,9 +173,17 @@ export const checkWakeHealth = Effect.fn("Alarm.checkWakeHealth")(
       .filter(({ name }) => !answered.some((item) => item.name === name))
       .map((target) => ({ ...target, health: null, retired: null }));
 
+    const unlisted = finished.filter(
+      (item) =>
+        item.unlisted === true &&
+        item.alive === true &&
+        item.configured !== true
+    );
+
     return {
       cut,
-      wakes: answered.length === 0 ? null : [...answered, ...unread],
+      wakes:
+        answered.length === 0 ? null : [...answered, ...unread, ...unlisted],
     } satisfies MailCheck;
   },
   Effect.orElseSucceed((): MailCheck => ({ failed: true, wakes: null }))

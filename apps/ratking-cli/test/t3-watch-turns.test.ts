@@ -1,6 +1,6 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { Arbitrary, Effect, Schema, Sink, Stream } from "effect";
+import { Arbitrary, Effect, Logger, Schema, Sink, Stream } from "effect";
 import { ChildProcessSpawner } from "effect/process";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
@@ -40,6 +40,78 @@ const Turn = Schema.Struct({
     "the relay",
   ]),
 });
+
+const Look = Schema.Literals([
+  "nobody",
+  "nobody",
+  "nobody",
+  "a person",
+  "a person, in an older T3",
+  "a person, at another thread",
+  "only T3 itself",
+]);
+
+type Recorded = Effect.Success<ReturnType<typeof t3Record>>;
+
+const looks = (record: Recorded, who: typeof Look.Type, at: number) => {
+  if (who === "a person") {
+    record.visited(at);
+  } else if (who === "a person, in an older T3") {
+    record.visited(at, undefined, "thread.visited");
+  } else if (who === "a person, at another thread") {
+    record.visited(at, "thread-2");
+  } else if (who === "only T3 itself") {
+    record.marksItselfRead(at);
+  }
+
+  return who === "a person" || who === "a person, in an older T3";
+};
+
+const Unreadable = Schema.Literals([
+  "nothing",
+  "nothing",
+  "answered requests",
+  "Stops",
+  "visits",
+  "when a visit was",
+  "any record of the thread",
+]);
+
+const hides = (record: Recorded, what: typeof Unreadable.Type) => {
+  if (what === "answered requests") {
+    record.db.exec(
+      "ALTER TABLE orchestration_v2_projection_runtime_requests RENAME COLUMN resolved_at TO hidden"
+    );
+  } else if (what === "Stops") {
+    record.db.exec(
+      "ALTER TABLE orchestration_v2_projection_turn_items RENAME COLUMN updated_at TO hidden"
+    );
+  } else if (what === "visits") {
+    record.db.exec("ALTER TABLE orchestration_events RENAME TO hidden");
+  } else if (what === "when a visit was") {
+    record.logs("thread.visit-recorded", "last Tuesday");
+  } else if (what === "any record of the thread") {
+    record.db.exec("UPDATE orchestration_events SET stream_id = 'thread-3'");
+  }
+};
+
+const acts = (
+  record: Recorded,
+  during: (typeof Turn.Type)["during"],
+  at: number
+) => {
+  if (during === "a person writes") {
+    record.writes("user");
+  } else if (during === "an agent writes") {
+    record.writes("agent");
+  } else if (during === "a person answers") {
+    record.answered(at);
+  } else if (during === "a person presses Stop") {
+    record.stopped("a person", at);
+  } else if (during === "an agent presses Stop") {
+    record.stopped("an agent", at);
+  }
+};
 
 const showing = (latestRunId: string | null) =>
   ChildProcessSpawner.make(() =>
@@ -167,23 +239,33 @@ it.effect.prop(
     Arbitrary.schema(
       Schema.Struct({
         answersBetween: Schema.Boolean,
+        looksAfter: Look,
+        looksBetween: Look,
+        looksDuring: Look,
         stopsBetween: Schema.Literals(["nobody", "a person", "an agent"]),
         turns: Schema.Array(Turn).check(
           Schema.isMinLength(1),
           Schema.isMaxLength(6)
         ),
-        unreadable: Schema.Literals([
-          "nothing",
-          "nothing",
-          "answered requests",
-          "Stops",
-        ]),
+        unreadable: Unreadable,
         viaShow: Schema.Boolean,
         waited: Schema.Int.check(Schema.isBetween({ maximum: 70, minimum: 0 })),
       })
     ),
   ],
-  ([{ answersBetween, stopsBetween, turns, unreadable, viaShow, waited }]) =>
+  ([
+    {
+      answersBetween,
+      looksAfter,
+      looksBetween,
+      looksDuring,
+      stopsBetween,
+      turns,
+      unreadable,
+      viaShow,
+      waited,
+    },
+  ]) =>
     Effect.gen(function* quietForPeople() {
       const record = yield* t3Record("thread-1");
       const used: number[] = [];
@@ -193,6 +275,10 @@ it.effect.prop(
         if (answersBetween) {
           used.push(now + (after * minute) / 2);
           record.answered(now + (after * minute) / 2);
+        }
+
+        if (looks(record, looksBetween, now + (after * minute) / 2)) {
+          used.push(now + (after * minute) / 2);
         }
 
         if (stopsBetween !== "nobody" && record.latestRun() !== null) {
@@ -206,17 +292,14 @@ it.effect.prop(
         now += after * minute;
         record.starts(starter, now);
 
-        if (during === "a person writes") {
-          record.writes("user");
-        } else if (during === "an agent writes") {
-          record.writes("agent");
-        } else if (during === "a person answers") {
+        acts(record, during, now + (lasts * minute) / 2);
+
+        if (during === "a person answers") {
           used.push(now + (lasts * minute) / 2);
-          record.answered(now + (lasts * minute) / 2);
-        } else if (during === "a person presses Stop") {
-          record.stopped("a person", now + (lasts * minute) / 2);
-        } else if (during === "an agent presses Stop") {
-          record.stopped("an agent", now + (lasts * minute) / 2);
+        }
+
+        if (looks(record, looksDuring, now + (lasts * minute) / 2)) {
+          used.push(now + (lasts * minute) / 2);
         }
 
         now += lasts * minute;
@@ -235,11 +318,17 @@ it.effect.prop(
         record.backgroundWork();
       }
 
+      if (looks(record, looksAfter, now + (waited * minute) / 2)) {
+        used.push(now + (waited * minute) / 2);
+      }
+
       now += waited * minute;
       yield* TestClock.adjust(now);
 
+      const relay = t3("fake-t3", record.base);
+
       const check = (quietMs: number, unusedQuietMs?: number) =>
-        t3("fake-t3", record.base)
+        relay
           .check("thread-1", quietMs, {
             hold: () => Effect.void,
             prioritySender: false,
@@ -256,15 +345,8 @@ it.effect.prop(
       const long = yield* check(15 * minute);
       const short = yield* check(2 * minute);
 
-      if (unreadable === "answered requests") {
-        record.db.exec(
-          "ALTER TABLE orchestration_v2_projection_runtime_requests RENAME COLUMN resolved_at TO hidden"
-        );
-      } else if (unreadable === "Stops") {
-        record.db.exec(
-          "ALTER TABLE orchestration_v2_projection_turn_items RENAME COLUMN updated_at TO hidden"
-        );
-      }
+      yield* check(15 * minute, 2 * minute);
+      hides(record, unreadable);
 
       const unwatched = yield* check(15 * minute);
 
@@ -321,6 +403,170 @@ it.effect.each([
 
       expect(proof?.quietMs).toBe(window * minute);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
+  ["2 minutes before a letter", 2, 15],
+  ["59 minutes before it", 59, 15],
+  ["61 minutes before it", 61, 2],
+] as const)(
+  "with a shorter wait set, a chat a person opened %s, 90 minutes after they last wrote, leaves a window of (%j ago) %j minutes",
+  ([, ago, window]) =>
+    Effect.gen(function* opened() {
+      const record = yield* t3Record("thread-1");
+      const now = 300 * minute;
+      record.starts("a person", now - 95 * minute);
+      record.ends(now - 90 * minute);
+      record.visited(now - ago * minute);
+      yield* TestClock.adjust(now);
+
+      const proof = yield* t3("fake-t3", record.base)
+        .check("thread-1", 15 * minute, {
+          hold: () => Effect.void,
+          prioritySender: false,
+          seat: "test-seat",
+          unusedQuietMs: 2 * minute,
+        })
+        .pipe(
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            showing(record.latestRun())
+          )
+        );
+
+      expect(proof?.quietMs).toBe(window * minute);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "a letter for a chat a person opened 3 minutes ago, 5 minutes after its last turn, waits until the chat has been idle 15 minutes",
+  () =>
+    Effect.gen(function* thisMorning() {
+      const record = yield* t3Record("thread-1");
+      const now = 200 * minute;
+      record.starts("a person", now - 95 * minute);
+      record.ends(now - 90 * minute);
+      record.starts("the relay", now - 7 * minute);
+      record.ends(now - 5 * minute);
+      record.visited(now - 3 * minute);
+
+      const check = t3("fake-t3", record.base)
+        .check("thread-1", 15 * minute, {
+          hold: () => Effect.void,
+          prioritySender: false,
+          seat: "test-seat",
+          unusedQuietMs: 2 * minute,
+        })
+        .pipe(
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            showing(record.latestRun())
+          )
+        );
+
+      yield* TestClock.adjust(now);
+      expect(yield* check).toBeNull();
+      yield* TestClock.adjust("599 seconds");
+      expect(yield* check).toBeNull();
+      yield* TestClock.adjust("1 second");
+      expect(yield* check).toMatchObject({ quietMs: 15 * minute });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.prop(
+  "if T3 logged no visit to any chat in the last 24 hours, every chat waits the full time, with one warning a day at most",
+  [
+    Arbitrary.schema(
+      Schema.Array(
+        Schema.Struct({
+          entries: Schema.Literals([0, 1, 100, 6000, 12_000]),
+          entriesAfter: Schema.Literals([0, 0, 4999, 5000]),
+          hours: Schema.Int.check(
+            Schema.isBetween({ maximum: 30, minimum: 1 })
+          ),
+          visit: Schema.Literals([
+            "nobody",
+            "nobody",
+            "a person",
+            "a person, in an older T3",
+            "under another name",
+            "at an unreadable time",
+          ]),
+        })
+      ).check(Schema.isMinLength(1), Schema.isMaxLength(6))
+    ),
+  ],
+  ([steps]) =>
+    Effect.gen(function* visitsStop() {
+      const record = yield* t3Record("thread-1");
+      const day = 24 * 60 * minute;
+      const warnings: string[] = [];
+      const relay = t3("fake-t3", record.base);
+
+      const window = relay
+        .check("thread-1", 15 * minute, {
+          hold: () => Effect.void,
+          prioritySender: false,
+          seat: "test-seat",
+          unusedQuietMs: 2 * minute,
+        })
+        .pipe(
+          Effect.map((proof) => (proof?.quietMs ?? 0) / minute),
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            showing(null)
+          ),
+          Effect.provide(
+            Logger.layer([
+              Logger.make(({ message }) => {
+                warnings.push(JSON.stringify(message));
+              }),
+            ])
+          )
+        );
+
+      let now = 0;
+      let visited = 0;
+      let warned = Number.NEGATIVE_INFINITY;
+      let expected = 0;
+
+      for (const { entries, entriesAfter, hours, visit } of steps) {
+        const from = now;
+        now += hours * 60 * minute;
+        record.busy(entries, from, now);
+
+        if (visit === "a person") {
+          record.visited(now, "neighbour");
+          visited = now;
+        } else if (visit === "a person, in an older T3") {
+          record.visited(now, "neighbour", "thread.visited");
+          visited = now;
+        } else if (visit === "under another name") {
+          record.visited(now, "neighbour", "thread.seen");
+        } else if (visit === "at an unreadable time") {
+          record.logs("thread.visit-recorded", "last Tuesday", "neighbour");
+        }
+
+        record.busy(entriesAfter, now, now);
+        yield* TestClock.setTime(now);
+
+        const windows = yield* Effect.replicateEffect(window, 12);
+        const logged = now - visited < day;
+
+        if (!logged) {
+          expect(new Set(windows)).toEqual(new Set([15]));
+
+          if (now - warned >= day) {
+            warned = now;
+            expected += 1;
+          }
+        }
+
+        expect(windows.at(-1)).toBe(logged ? 2 : 15);
+        expect(warnings).toHaveLength(expected);
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 100 } }
 );
 
 it.effect(

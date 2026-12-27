@@ -1,4 +1,4 @@
-import { Console, Effect, Schema, Struct } from "effect";
+import { Console, DateTime, Effect, Schema, Struct } from "effect";
 
 import { HELD_MAIL_MS } from "./alarm-letter-readings.ts";
 import { readerRecovering } from "./alarm-reader-windows.ts";
@@ -53,20 +53,26 @@ export const leasedHealth = (
       health.lease.expiresAt > now
   )?.health;
 
+const isUnlisted = ({ wakes }: Pick<HeldMailFacts, "wakes">, mailbox: string) =>
+  (wakes ?? []).some(
+    ({ name, unlisted }) => name === mailbox && unlisted === true
+  );
+
 const holderOf = (facts: HeldMailFacts, name: string, now: number) =>
   (facts.readers?.seen ?? []).find(
     (reader) =>
       reader.name === name &&
       isNamedReader(reader) &&
-      leasedHealth(reader, facts, now) !== undefined
+      (leasedHealth(reader, facts, now) !== undefined ||
+        (reader.heldSince !== undefined && isUnlisted(facts, name)))
   );
 
 const rememberedAs = (
   known: HeldReadersValue[number] | undefined,
-  lease: { readonly holder: string } | null,
+  holder: string | undefined,
   now: number
 ) => {
-  const taken = lease !== null && lease.holder !== known?.session;
+  const taken = holder !== undefined && holder !== known?.session;
 
   return known === undefined || taken || now - known.seen >= HELD_MAIL_MS
     ? undefined
@@ -100,9 +106,11 @@ const trackHeldReader = (
   const health = (facts.wakes ?? []).find((item) => item.name === name)?.health;
   const oldest = health?.oldestUndeliveredAt;
 
+  const reader = holderOf(facts, name, now);
+
   const sighted = sightHolder(
-    holderOf(facts, name, now),
-    rememberedAs(known, health?.lease ?? null, now),
+    reader,
+    rememberedAs(known, health?.lease?.holder ?? reader?.session, now),
     now
   );
 
@@ -219,6 +227,25 @@ export const rememberToldLetters = (
   });
 };
 
+const unlistedReaders = (facts: HeldMailFacts, now: number) =>
+  (facts.heldReaders ?? []).flatMap(({ name, since }) =>
+    isUnlisted(facts, name) && holderOf(facts, name, now) !== undefined
+      ? [{ name, since: DateTime.formatIso(DateTime.makeUnsafe(since)) }]
+      : []
+  );
+
+export const reportUnlisted = Effect.fn("Alarm.reportUnlisted")(
+  function* reportUnlisted(facts: HeldMailFacts, now: number) {
+    const readers = unlistedReaders(facts, now);
+
+    if (readers.length > 0) {
+      yield* Console.log(
+        JSON.stringify({ alarm: "readers-unlisted", readers })
+      );
+    }
+  }
+);
+
 export const reportHeldMail = Effect.fn("Alarm.reportHeldMail")(
   function* reportHeldMail(facts: HeldMailFacts, now: number) {
     if (facts.readersHeldMail !== "print") {
@@ -227,8 +254,12 @@ export const reportHeldMail = Effect.fn("Alarm.reportHeldMail")(
 
     const held = heldReaders(facts, now);
 
+    const unlisted = new Set(
+      unlistedReaders(facts, now).map(({ name }) => name)
+    );
+
     const unasked = (facts.heldReaders ?? [])
-      .filter(({ letters }) => letters === null)
+      .filter(({ letters, name }) => letters === null && !unlisted.has(name))
       .map(({ name }) => name);
 
     if (held.length > 0 || unasked.length > 0) {

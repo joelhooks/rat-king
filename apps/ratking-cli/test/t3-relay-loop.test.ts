@@ -206,6 +206,8 @@ const T3_TEXT_LIMIT = 120_000;
 
 const T3_SAVED_LIMIT = 16_000;
 
+const never = 100_000;
+
 const readNotes = ({ saved }: Model, runId: string, promptLength = 0) => {
   let left = Math.min(T3_SAVED_LIMIT, T3_TEXT_LIMIT - promptLength - 32) - 75;
 
@@ -236,6 +238,14 @@ interface SavedNote {
   readBy?: string;
 }
 
+interface LostHandOver {
+  readonly at: number;
+  readonly ids: number[];
+  readonly kind: "save" | "send";
+  readonly marker: string;
+  readonly text: string;
+}
+
 interface Model {
   readonly acked: number[];
   readonly looks: number[];
@@ -245,6 +255,7 @@ interface Model {
   readonly quietly: string[];
   readonly routed: { desk: string; summary: string }[];
   readonly saved: SavedNote[];
+  readonly handed: number[][];
   readonly headers: string[];
   readonly texts: string[];
   readonly sent: number[][];
@@ -276,7 +287,11 @@ interface State {
   noticesFail?: boolean;
   openRequests?: readonly string[];
   loseSave?: "after T3 stored it" | "before T3 stored it";
+  halfSeen?: boolean;
+  losing?: number;
+  lostSeenAfter?: number;
   saveBlocked?: boolean;
+  traceFault?: boolean;
   save?: ReturnType<typeof t3>["save"];
   readFault?: boolean;
   saves?: boolean | null;
@@ -319,6 +334,7 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
   const actual: Model = {
     acked: [],
     attempts: 0,
+    handed: [],
     headers: [],
     looks: [],
     notices: [],
@@ -428,15 +444,58 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
   let lostMarker = "";
   let marked = false;
 
+  const lost: LostHandOver[] = [];
+
+  const lose = Effect.fn("Test.lose")(function* lose(
+    kind: LostHandOver["kind"],
+    text: string
+  ) {
+    const ids = mailIds(text);
+
+    actual.handed.push(ids);
+
+    const losing = state.losing ?? 0;
+
+    if (losing <= 0 || !ids.includes(1)) {
+      return ids;
+    }
+
+    state.losing = losing - 1;
+    lost.push({
+      at: yield* Clock.currentTimeMillis,
+      ids,
+      kind,
+      marker: text.slice(0, text.indexOf("\n") + 1),
+      text,
+    });
+
+    return yield* new RelayFault({ reason: "T3 acceptance is unknown" });
+  });
+
+  const foundLost = (kind: LostHandOver["kind"], marker: string) =>
+    Clock.currentTimeMillis.pipe(
+      Effect.map((now) =>
+        lost.find(
+          (one) =>
+            one.kind === kind &&
+            one.marker === marker &&
+            now - one.at >= (state.lostSeenAfter ?? Number.POSITIVE_INFINITY)
+        )
+      )
+    );
+
   const loop = relaySeat({
     adapter: {
       acceptedRun: (target, marker) =>
-        Effect.sync(() =>
-          target === thread &&
-          marker === lostMarker &&
-          state.status === "proven"
-            ? "recovered"
-            : null
+        foundLost("send", marker).pipe(
+          Effect.map((found) =>
+            found !== undefined ||
+            (target === thread &&
+              marker === lostMarker &&
+              state.status === "proven")
+              ? "recovered"
+              : null
+          )
         ),
       check: (_thread, quietMs, gate) =>
         Effect.gen(function* check() {
@@ -552,9 +611,11 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
             return "unavailable" as const;
           }
 
+          const ids = yield* lose("save", text);
+
           const note: SavedNote = {
             at: yield* Clock.currentTimeMillis,
-            ids: mailIds(text),
+            ids,
             messageId: `note-${actual.saved.length + 1}`,
             text,
           };
@@ -572,10 +633,21 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
             : yield* new RelayFault({ reason: "T3 acceptance is unknown" });
         }),
       savedMessage: (_thread, marker) =>
-        Effect.sync(
-          () =>
-            actual.saved.find(({ text }) => text.startsWith(marker))
-              ?.messageId ?? null
+        foundLost("save", marker).pipe(
+          Effect.map((found) => {
+            const known = actual.saved.find(({ text }) =>
+              text.startsWith(marker)
+            );
+
+            if (known === undefined && found !== undefined) {
+              const messageId = `found-${actual.saved.length + 1}`;
+              actual.saved.push({ ...found, messageId });
+
+              return messageId;
+            }
+
+            return known?.messageId ?? null;
+          })
         ),
       saves: Effect.sync(() =>
         state.saves === undefined ? false : state.saves
@@ -590,7 +662,7 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
             return yield* state.send(_thread, text, proof);
           }
 
-          const ids = mailIds(text);
+          const ids = yield* lose("send", text);
 
           if (state.status === "lost" || state.status === "lost-advanced") {
             if (state.status === "lost-advanced") {
@@ -645,6 +717,18 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
             ? Effect.fail(thrown)
             : Effect.succeed(state.sideTask === true)
         ),
+      trace: () =>
+        Effect.gen(function* trace() {
+          if (state.traceFault === true) {
+            return yield* thrown;
+          }
+
+          if (state.halfSeen === true) {
+            return "found";
+          }
+
+          return state.status === "running" ? "running" : "none";
+        }),
     },
     follow: reader ?? modelReader,
     gone: Effect.sync(() => {
@@ -1016,7 +1100,7 @@ it.effect.prop(
 );
 
 it.effect.each(["advanced", "unchanged", "legacy next attempt"])(
-  "%s thread waits for marker proof after lost receipt without repeating alarms or sending again",
+  "%s thread sends once more after 3 minutes without proof, then waits for it without repeating alarms or sending again",
   (mode) =>
     Effect.gen(function* recover() {
       const { actual, add, loop, receipts, state, marked, drain } =
@@ -1040,24 +1124,30 @@ it.effect.each(["advanced", "unchanged", "legacy next attempt"])(
       yield* add(1, "vip");
       yield* tick;
       expect(marked()).toBe(false);
+      yield* TestClock.adjust("150 seconds");
       expect(actual.attempts).toBe(1);
-
-      yield* TestClock.adjust("3 minutes");
       expect(marked()).toBe(false);
-      const noticeCount = mode === "advanced" ? 1 : 2;
-      expect(actual.notices).toHaveLength(noticeCount);
+
+      const uncertain = () =>
+        actual.notices.filter((notice) => notice.includes("uncertain"));
+
+      expect(uncertain()).toEqual([]);
+      yield* TestClock.adjust("1 minute");
+      expect(actual.attempts).toBe(2);
+      expect(uncertain()).toHaveLength(1);
       expect(
         actual.notices.filter((notice) =>
           notice.includes("urgent mail still held beyond deadline")
         )
       ).toHaveLength(1);
+      expect(actual.notices).toHaveLength(2);
       yield* Fiber.interrupt(reader);
       yield* TestClock.adjust("2 hours");
       yield* Effect.forkScoped(loop);
       yield* tick;
       yield* add(1, "vip");
       yield* tick;
-      expect(actual.notices).toHaveLength(noticeCount + 1);
+      expect(actual.notices).toHaveLength(3);
       expect(actual.notices.at(-1)).toContain("urgent mail stranded: 1 held");
       expect(actual.acked).toEqual([]);
       expect(yield* receipts.seen(record.name, "mail-1")).toBeNull();
@@ -1068,7 +1158,7 @@ it.effect.each(["advanced", "unchanged", "legacy next attempt"])(
       expect(yield* receipts.seen(record.name, "mail-1")).toBe("accepted");
       expect(marked()).toBe(true);
       expect(actual.acked).toEqual([1]);
-      expect(actual.attempts).toBe(1);
+      expect(actual.attempts).toBe(2);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
@@ -3667,9 +3757,12 @@ it.effect.each([
     if (mode !== "captured-swap" && mode !== "settings-prefix") {
       expect(unresolved).not.toBeNull();
       expect(actual.attempts).toBe(1);
-      expect(actual.notices).toContain(
-        "T3 relay acceptance uncertain; wake held"
-      );
+      expect(actual.notices).toEqual([]);
+      yield* TestClock.adjust("3 minutes");
+      expect(actual.attempts).toBe(2);
+      expect(actual.notices).toEqual([
+        "T3 relay acceptance uncertain; wake held",
+      ]);
 
       return;
     }
@@ -4593,10 +4686,10 @@ it.effect.each(["idle", "running"])(
       yield* tick;
       yield* rig.add(1, "peer", "verified", { replyTo: "our-ask" });
       yield* TestClock.adjust("12 minutes");
-      expect(rig.actual.attempts).toBe(1);
+      expect(rig.actual.attempts).toBe(2);
       rig.state.status = status;
       yield* TestClock.adjust("20 minutes");
-      expect(rig.actual.attempts).toBe(1);
+      expect(rig.actual.attempts).toBe(2);
       expect(
         rig.actual.notices.filter((notice) => notice.includes("stranded"))
       ).toEqual([
@@ -9309,7 +9402,7 @@ it.effect.each(["send", "save"] as const)(
 );
 
 it.effect(
-  "a send that hangs is ended 10 seconds into a stop, and the notice afterwards says the relay stopped during it",
+  "a send that hangs is ended 10 seconds into a stop and tried once more; if that is cut off too, the notice says the relay stopped during it",
   () =>
     Effect.gen(function* hungSend() {
       const rig = yield* busyRig();
@@ -9336,14 +9429,27 @@ it.effect(
       yield* Fiber.join(stopped);
       expect(ended).toBe(true);
 
+      const again = yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* rig.add(1, "vip");
+      yield* TestClock.adjust("4 minutes");
+      expect(rig.actual.attempts).toBe(2);
+      expect(
+        rig.actual.notices.filter((notice) => notice.includes("uncertain"))
+      ).toEqual([]);
+
+      const stoppedAgain = yield* stopRelay(again);
+      yield* TestClock.adjust("10 seconds");
+      yield* Fiber.join(stoppedAgain);
+
       yield* Effect.forkScoped(rig.loop);
       yield* tick;
       yield* rig.add(1, "vip");
-      yield* TestClock.adjust("1 minute");
-      expect(rig.actual.attempts).toBe(1);
-      expect(rig.actual.notices).toEqual([
-        "T3 relay acceptance uncertain; wake held. The relay stopped or lost its mailbox lease during this send, so check whether T3 got it, then follow the relay doc's manual recovery",
-      ]);
+      yield* TestClock.adjust("10 minutes");
+      expect(rig.actual.attempts).toBe(2);
+      expect(rig.actual.notices).toContain(
+        "T3 relay acceptance uncertain; wake held. The relay stopped or lost its mailbox lease during this send, so check whether T3 got it, then follow the relay doc's manual recovery"
+      );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
@@ -9527,7 +9633,7 @@ it.effect(
 );
 
 it.effect.each(["after T3 stored it", "before T3 stored it"] as const)(
-  "a save whose receipt is lost %s is never sent twice",
+  "a save whose receipt is lost %s reaches the thread once",
   (loseSave) =>
     Effect.gen(function* lostSave() {
       const rig = yield* busyRig();
@@ -9560,9 +9666,16 @@ it.effect.each(["after T3 stored it", "before T3 stored it"] as const)(
       expect(yield* rig.receipts.uncertain(record.name)).toMatchObject({
         settle: "next:mail-1",
       });
-      expect(rig.loud()).toEqual([
-        expect.stringContaining("acceptance uncertain"),
-      ]);
+      expect(rig.actual.handed).toEqual([[1]]);
+      delete rig.state.loseSave;
+      yield* rig.turnEnds;
+      yield* TestClock.adjust("20 minutes");
+      expect(rig.actual.handed.flat()).toEqual([1, 1]);
+      rig.joelSpeaks();
+      yield* TestClock.adjust("1 minute");
+      expect(rig.actual.acked).toEqual([1]);
+      expect(givenIds(rig)).toEqual(new Set([1]));
+      expect(yield* rig.receipts.uncertain(record.name)).toBeNull();
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
@@ -11277,5 +11390,120 @@ it.effect(
       expect(savedIds(rig)).toEqual([[1], [2]]);
       expect(rig.actual.saved[1]?.text).toContain(bulk);
       expect(rig.actual.acked).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.prop(
+  "a send or save with an unknown outcome is tried once more after 3 minutes, if no turn runs and T3 shows no trace of it",
+  [
+    Arbitrary.schema(
+      Schema.Struct({
+        kind: Schema.Literals(["save", "send"]),
+        losing: Schema.Literals([1, 2]),
+        restarts: Schema.Boolean,
+        runsFor: Schema.Literals([0, 0, 2, 5, 40]),
+        seenAfter: Schema.Literals([0, 1, 4, 20, never, never]),
+      })
+    ),
+  ],
+  ([{ kind, losing, restarts, runsFor, seenAfter }]) =>
+    Effect.gen(function* unknownOutcome() {
+      const rig = yield* busyRig();
+      const { actual, state } = rig;
+      const due = Math.max(3, runsFor);
+      const repeated = seenAfter > due;
+      const lostTwice = repeated && losing === 2;
+      let reader = yield* Effect.forkScoped(rig.loop);
+
+      const tries = () => actual.handed.filter((ids) => ids.includes(1)).length;
+
+      const alarms = () =>
+        rig.loud().filter((notice) => notice.includes("uncertain")).length;
+
+      const restart = Effect.gen(function* restart() {
+        if (restarts) {
+          yield* Fiber.interrupt(reader);
+          reader = yield* Effect.forkScoped(rig.loop);
+          yield* tick;
+          yield* rig.add(1, "vip");
+          yield* rig.add(2, "vip");
+        }
+      });
+
+      yield* tick;
+      state.losing = losing;
+      state.lostSeenAfter = seenAfter * minute;
+
+      if (kind === "save") {
+        rig.joelSpeaks();
+      }
+
+      yield* rig.add(1, "vip");
+      yield* TestClock.adjust(kind === "save" ? "2 minutes" : "1 second");
+      expect(tries()).toBe(1);
+
+      if (runsFor > 0) {
+        state.status = "running";
+      } else {
+        yield* rig.turnEnds;
+      }
+
+      yield* rig.add(2, "vip");
+      yield* restart;
+      yield* TestClock.adjust((due - 0.5) * minute);
+      expect(tries()).toBe(1);
+      expect(alarms()).toBe(0);
+
+      if (runsFor > 0) {
+        yield* rig.turnEnds;
+      }
+
+      yield* TestClock.adjust(minute);
+      expect(tries()).toBe(repeated ? 2 : 1);
+      expect(alarms()).toBe(lostTwice ? 1 : 0);
+      yield* restart;
+      yield* TestClock.adjust("3 hours");
+      expect(tries()).toBe(repeated ? 2 : 1);
+
+      if (lostTwice && seenAfter === never) {
+        expect(actual.acked).toEqual([]);
+        expect(yield* rig.receipts.uncertain(record.name)).not.toBeNull();
+
+        return;
+      }
+
+      rig.joelSpeaks();
+      yield* TestClock.adjust("1 minute");
+      expect(new Set(actual.acked)).toEqual(new Set([1, 2]));
+      expect(yield* rig.receipts.uncertain(record.name)).toBeNull();
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 80 } }
+);
+
+it.effect.each([
+  ["T3 has a message with its marker that no turn took", { halfSeen: true }, 1],
+  ["T3's record can't be read", { traceFault: true }, 0],
+] as const)(
+  "a send with an unknown outcome isn't tried again while %s",
+  ([, fault, alarms]) =>
+    Effect.gen(function* unproven() {
+      const rig = yield* busyRig();
+      yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      rig.state.losing = 1;
+      Object.assign(rig.state, fault);
+      yield* rig.add(1, "vip");
+      yield* TestClock.adjust("2 hours");
+      expect(rig.actual.handed).toEqual([[1]]);
+      expect(rig.actual.acked).toEqual([]);
+      expect(rig.loud().length).toBeGreaterThan(0);
+      expect(
+        rig.loud().filter((notice) => notice.includes("uncertain"))
+      ).toHaveLength(alarms);
+      rig.state.halfSeen = false;
+      rig.state.traceFault = false;
+      yield* TestClock.adjust("1 minute");
+      expect(rig.actual.handed).toEqual([[1], [1]]);
+      expect(rig.actual.acked).toEqual([1]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );

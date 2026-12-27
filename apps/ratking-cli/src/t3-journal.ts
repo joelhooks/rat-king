@@ -56,6 +56,10 @@ export const savedSettle = (mailId: string) => `${savedPrefix}${mailId}`;
 
 export const isSavedSettle = (settle: string) => settle.startsWith(savedPrefix);
 
+const unclearLetters = `SELECT 'tried-again:' || letter.value AS letter
+  FROM deliveries, json_each(CASE json_array_length(ids) WHEN 0 THEN json_array(settle) ELSE ids END) letter
+  WHERE name = :name AND settle = :settle AND receipt IS NULL`;
+
 export type HourlyNotice =
   | "overdue-at"
   | "stranded-at"
@@ -609,6 +613,25 @@ export const journal = (db: DatabaseSync) => {
             WHERE name = ? AND settle = ? AND json_extract(receipt, '$.delivery') = 'stored'`
         ).run(runId, now, name, settle);
       }),
+    release: (name: string, settle: string) =>
+      local("Could not release an unclear T3 attempt", () => {
+        transaction(() => {
+          prepare(
+            `INSERT OR IGNORE INTO t3_notices SELECT :name, letter FROM (${unclearLetters})`
+          ).run({ name, settle });
+          prepare(
+            "DELETE FROM deliveries WHERE name = ? AND settle = ? AND receipt IS NULL"
+          ).run(name, settle);
+        });
+      }),
+    released: (name: string, settle: string) =>
+      local(
+        "Could not read whether an unclear T3 attempt was tried again",
+        () =>
+          prepare(
+            `SELECT 1 FROM t3_notices WHERE name = :name AND notice IN (SELECT letter FROM (${unclearLetters})) LIMIT 1`
+          ).get({ name, settle }) !== undefined
+      ),
     seen: (name: string, id: string) =>
       local("Could not read T3 mail disposition", () => {
         const row = prepare(

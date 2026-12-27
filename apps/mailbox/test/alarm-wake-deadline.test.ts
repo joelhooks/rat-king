@@ -35,7 +35,7 @@ const until = Effect.fn("Test.until")(function* until(ready: () => boolean) {
 });
 
 it.effect.prop(
-  "a mail check that runs out of time keeps every answer it got, always covers configured names, names a configured one that never answered as unread, still reaches every remembered name, and with the lease rule on leaves out readers that are dead everywhere unless they are configured",
+  "a mail check that runs out of time keeps every answer it got, always covers configured names, names a configured one that never answered as unread and a live reader without an address as unlisted, still reaches every remembered name, and with the lease rule on leaves out readers that are dead everywhere unless they are configured",
   [
     StageConfig,
     ShipSettings,
@@ -139,14 +139,15 @@ it.effect.prop(
       };
 
       const cycle = Effect.fn("Test.cycle")(function* cycle(
-        remembered: readonly (typeof WakeTarget.Type)[]
+        remembered: readonly (typeof WakeTarget.Type)[],
+        readers?: readonly (typeof WakeTarget.Type)[]
       ) {
         asked = [];
         directoryReads = 0;
 
         const running = yield* checkWakeHealth(
           config,
-          undefined,
+          readers,
           remembered
         ).pipe(Effect.forkChild);
 
@@ -246,6 +247,22 @@ it.effect.prop(
             retired: null,
           },
         ]);
+
+        const late = {
+          alive: true,
+          host: "host-a",
+          name: "late",
+          owner: null,
+        };
+
+        const partial = yield* cycle(remembered, [late]);
+
+        expect(partial.cut?.answered).toBeGreaterThanOrEqual(9);
+        expect(
+          (partial.wakes ?? [])
+            .filter(({ unlisted }) => unlisted === true)
+            .map(({ health, name }) => ({ health, name }))
+        ).toEqual([{ health: null, name: "late" }]);
 
         hung = true;
         expect((yield* cycle(remembered)).wakes).toBeNull();

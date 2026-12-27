@@ -10,6 +10,7 @@ import type { Resolved } from "../../packages/ratking-client/src/directory.ts";
 import { encodePayload } from "../../packages/ratking-client/src/payload.ts";
 import type { AlarmKeyValue } from "./alarm-config.ts";
 import type { PendingWake } from "./alarm-desk-wake.ts";
+import type { NameLookup } from "./alarm-name-lookup.ts";
 import { terminalRefusal } from "./alarm-refusal.ts";
 import type { Delivery } from "./alarm.ts";
 import { MaintenancePreparationRefused } from "./maintenance-inbox.ts";
@@ -133,6 +134,33 @@ const completeDeskTargets =
       return [...targets, ...found];
     });
 
+export interface ReaderLookup {
+  readonly lookup: NameLookup;
+  readonly names: readonly string[];
+}
+
+const completeReaderTargets =
+  (
+    config: StageConfigValue,
+    { lookup, names }: ReaderLookup
+  ): CompleteNotificationTargets =>
+  (identity, targets) => {
+    const known = new Set(targets.map(({ name }) => name));
+
+    return lookup
+      .resolve(
+        names.filter((name) => !known.has(name)),
+        (name) =>
+          maintenanceRecipient(
+            config.runtime.RAT_KING_ENDPOINT,
+            config.runtime.RAT_KING_SERVICE_DID,
+            identity,
+            name
+          ).pipe(Effect.timeout(DESK_LOOKUP_TIMEOUT))
+      )
+      .pipe(Effect.map((found) => [...targets, ...found]));
+  };
+
 export const prepareAlarmMail = Effect.fn("Alarm.prepareMail")(
   function* prepareAlarmMail(
     config: StageConfigValue,
@@ -140,7 +168,8 @@ export const prepareAlarmMail = Effect.fn("Alarm.prepareMail")(
     text: string,
     skipUnknown?: boolean,
     purpose?: "maintenance" | "desk-wake",
-    lookup?: DeskLookup
+    lookup?: DeskLookup,
+    readers?: ReaderLookup
   ) {
     if (config.alarm === undefined || config.ship === undefined) {
       return yield* new FleetError({
@@ -181,6 +210,8 @@ export const prepareAlarmMail = Effect.fn("Alarm.prepareMail")(
       names[0] === desk
     ) {
       complete = completeMaintenanceTargets(config, sender, desk);
+    } else if (readers !== undefined) {
+      complete = completeReaderTargets(config, readers);
     }
 
     const prepared = yield* prepareShipNotification(

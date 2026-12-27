@@ -228,6 +228,7 @@ const rig = Effect.fn("Test.attendRig")(function* makeRig(
           })
         ),
       sideTask: () => Effect.succeed(false),
+      trace: () => Effect.succeed("none" as const),
     },
     follow: (handler, options) =>
       Effect.sync(() => {

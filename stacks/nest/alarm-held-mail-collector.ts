@@ -52,15 +52,15 @@ const waitingLetters = Effect.fn("Alarm.waitingLetters")(
 const answerHeldMail = Effect.fn("Alarm.answerHeldMail")(
   function* answerHeldMail(
     config: StageConfigValue,
-    names: readonly string[],
+    mailboxes: readonly (readonly [name: string, did: string])[],
     waiting: NonNullable<FeedFactValue["waiting"]>
   ) {
     const { client } = yield* prepareAlarmMail(config, [], "", true);
 
     const answers = yield* Effect.forEach(
-      names,
-      (name) => {
-        const letters = waiting[name];
+      mailboxes,
+      ([name, did]) => {
+        const letters = waiting[did];
 
         return letters === undefined
           ? Effect.succeed([name, undefined] as const)
@@ -95,14 +95,18 @@ export const askHeldMail = Effect.fn("Alarm.askHeldMail")(function* askHeldMail(
   const now = yield* Clock.currentTimeMillis;
   const held = trackHeldReaders(prior ?? [], facts, now);
 
-  const names = held.flatMap(({ letters, name, seen }) =>
-    letters === null && seen === now ? [name] : []
-  );
+  const mailboxes = held.flatMap(({ letters, name, seen }) => {
+    const did = (facts.wakes ?? []).find((item) => item.name === name)?.did;
+
+    return letters === null && seen === now && did !== undefined
+      ? [[name, did] as const]
+      : [];
+  });
 
   const { mailboxFeed: feed } = facts;
 
   if (
-    names.length === 0 ||
+    mailboxes.length === 0 ||
     feed === null ||
     feed === undefined ||
     feed.behind ||
@@ -111,7 +115,11 @@ export const askHeldMail = Effect.fn("Alarm.askHeldMail")(function* askHeldMail(
     return { heldReaders: held };
   }
 
-  const answers = yield* answerHeldMail(config, names, feed.waiting ?? {}).pipe(
+  const answers = yield* answerHeldMail(
+    config,
+    mailboxes,
+    feed.waiting ?? {}
+  ).pipe(
     Effect.orElseSucceed(() => new Map<string, HeldLettersValue | null>())
   );
 

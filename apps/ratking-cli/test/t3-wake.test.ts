@@ -20,7 +20,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
-import { t3, wakeCheck } from "../src/t3-wake.ts";
+import { diagnosis, t3, wakeCheck } from "../src/t3-wake.ts";
 
 const Condition = Schema.Literals([
   "eligible",
@@ -587,7 +587,7 @@ it.effect.each([
           if (state === "failed-send") {
             expect(yield* Effect.flip(sent)).toMatchObject({
               reason:
-                "T3 acceptance is unknown (exit 17; stderr: unclassified, connection lost, timeout)",
+                "T3 acceptance is unknown (exit 17; stderr: access denied, connection lost, timeout)",
             });
           } else {
             expect(yield* sent).toEqual(receipt);
@@ -756,3 +756,27 @@ it.effect.each([
       }
     }).pipe(Effect.provide(NodeServices.layer))
 );
+
+it.each([
+  [
+    `ERROR (#1): ServerAuthSessionTokenIssueError: Failed to issue session token.
+    at SessionStore.issue (file:///t3/EnvironmentAuth.mjs:369:28523) {
+  [cause]: PersistenceSqlError: SQL error in AuthSessionRepository.create:query {
+    [cause]: effect/sql/SqlError/LockTimeoutError: Failed to execute statement {
+      [cause]: Error: database is locked
+    }
+  }
+}
+`,
+    "database busy",
+  ],
+  [
+    "Could not reach the T3 Code server at http://127.0.0.1:1. fetch failed\n",
+    "server unreachable",
+  ],
+  ["database is locked\ndatabase is locked\n", "database busy"],
+  ["quoted mail\n}\n}\n", "unclassified"],
+  ["\n", "empty"],
+])("%j is logged as %s", (stderr, category) => {
+  expect(diagnosis(stderr)).toBe(category);
+});

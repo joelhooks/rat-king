@@ -51,10 +51,12 @@ export const FeedFact = Schema.Struct({
 
 export type FeedFactValue = typeof FeedFact.Type;
 
-const waitingLetters = (
-  { checked, letters }: Pick<FeedNotesValue, "checked" | "letters">,
-  nameOf: (did: string) => string
-): NonNullable<FeedFactValue["waiting"]> => {
+const waitingLetters = ({
+  checked,
+  letters,
+}: Pick<FeedNotesValue, "checked" | "letters">): NonNullable<
+  FeedFactValue["waiting"]
+> => {
   const boxes = new Map<
     string,
     { newest: WaitingLetterValue; oldest: WaitingLetterValue }
@@ -69,11 +71,10 @@ const waitingLetters = (
 
   for (const { at, id, recipient, sender } of due) {
     const letter = { at, id, recipient, sender };
-    const name = nameOf(recipient);
 
-    boxes.set(name, {
+    boxes.set(recipient, {
       newest: letter,
-      oldest: boxes.get(name)?.oldest ?? letter,
+      oldest: boxes.get(recipient)?.oldest ?? letter,
     });
   }
 
@@ -115,7 +116,7 @@ export const feedFact = (
       ),
     ...(loss === undefined ? undefined : { loss }),
     ...(raised === undefined ? undefined : { raised }),
-    waiting: waitingLetters(notes, nameOf),
+    waiting: waitingLetters(notes),
   };
 };
 

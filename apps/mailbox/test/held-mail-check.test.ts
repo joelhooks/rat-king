@@ -123,8 +123,36 @@ const expected = ({
   };
 };
 
+const unlisted = ({
+  before,
+  opened,
+  remembered,
+}: {
+  readonly before: number;
+  readonly opened: number;
+  readonly remembered: number | null;
+}) => {
+  const recalled = remembered !== null && remembered < 10;
+  const held = recalled ? 300 : opened;
+
+  return {
+    entry: [
+      {
+        ...(recalled ? { due: NOW - before * MINUTE } : undefined),
+        ...(held >= 10 ? { letters: null } : undefined),
+        name: "desk-1",
+        seen: NOW,
+        session: "session",
+        since: NOW - held * MINUTE,
+      },
+    ],
+    minutes: [],
+    questions: 0,
+  };
+};
+
 it.effect.prop(
-  "a reader is held to a letter only when the mailbox itself still has it waiting and unlisted and no later letter was taken, counted from when the alarm first saw its session there unless that was over ten minutes ago without a sight since; what the mailbox or the feed can't answer stays open, and a reader without old mail costs no question",
+  "a reader is held to a letter only when the mailbox itself still has it waiting and unlisted and no later letter was taken, counted from when the alarm first saw its session there unless that was over ten minutes ago without a sight since; whether the feed knows the reader's name makes no difference; what the mailbox or the feed can't answer stays open, so does a reader the alarm has no address for, without a question, and a reader without old mail costs no question",
   {
     base: StageConfig,
     before: Schema.Literals([0, 10, 30]),
@@ -141,7 +169,9 @@ it.effect.prop(
     ]),
     leased: Schema.Literals([true, true, true, false]),
     letters: Schema.Array(Letter).check(Schema.isMaxLength(5)),
+    listed: Schema.Literals([true, true, true, true, false]),
     mode: Schema.Literals(["off", "print", "warn"]),
+    named: Schema.Boolean,
     opened: Schema.Literals([9, 10, 240, 240]),
     remembered: Schema.NullOr(Schema.Literals([1, 9, 10])),
     ship: ShipSettings,
@@ -151,8 +181,10 @@ it.effect.prop(
     before,
     feed,
     leased,
+    listed,
     letters: drawn,
     mode,
+    named,
     opened,
     remembered,
     ship,
@@ -205,7 +237,7 @@ it.effect.prop(
                     sender: "did:web:desk-0.invalid",
                   })),
                 },
-                new Map([["did:web:desk-1.invalid", "desk-1"]])
+                new Map(named ? [["did:web:desk-1.invalid", "desk-1"]] : [])
               ),
         readers: {
           complete: true,
@@ -226,25 +258,30 @@ it.effect.prop(
         ...(mode === "off" ? undefined : { readersHeldMail: mode }),
         wakes: [
           {
-            health: {
-              complete: true,
-              lastAck: null,
-              lease: {
-                expiresAt: leased ? NOW + MINUTE : NOW,
-                generation: 1,
-                holder: "session",
-                pane: null,
-              },
-              ...(oldest === undefined
-                ? undefined
-                : { oldestUndeliveredAt: NOW - oldest * MINUTE }),
-              oldestWake: null,
-              quietUnacked: 0,
-              retired: false,
-            },
+            health: listed
+              ? {
+                  complete: true,
+                  lastAck: null,
+                  lease: {
+                    expiresAt: leased ? NOW + MINUTE : NOW,
+                    generation: 1,
+                    holder: "session",
+                    pane: null,
+                  },
+                  ...(oldest === undefined
+                    ? undefined
+                    : { oldestUndeliveredAt: NOW - oldest * MINUTE }),
+                  oldestWake: null,
+                  quietUnacked: 0,
+                  retired: false,
+                }
+              : null,
             name: "desk-1",
             owner: null,
             retired: false,
+            ...(listed
+              ? { did: "did:web:desk-1.invalid" }
+              : { unlisted: true as const }),
           },
         ],
       };
@@ -272,15 +309,17 @@ it.effect.prop(
         Effect.provide(systemd)
       );
 
-      const { entry, minutes, questions } = expected({
-        before,
-        feed,
-        leased,
-        letters,
-        oldest: mode === "off" ? undefined : oldest,
-        opened,
-        remembered,
-      });
+      const { entry, minutes, questions } = listed
+        ? expected({
+            before,
+            feed,
+            leased,
+            letters,
+            oldest: mode === "off" ? undefined : oldest,
+            opened,
+            remembered,
+          })
+        : unlisted({ before, opened, remembered });
 
       expect(answers).toEqual(mode === "off" ? {} : { heldReaders: entry });
 

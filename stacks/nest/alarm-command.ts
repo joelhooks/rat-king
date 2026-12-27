@@ -17,7 +17,7 @@ import {
   writeAlarmHeartbeat,
 } from "./alarm-heartbeat.ts";
 import { askHeldMail } from "./alarm-held-mail-collector.ts";
-import { reportHeldMail } from "./alarm-held-mail.ts";
+import { reportHeldMail, reportUnlisted } from "./alarm-held-mail.ts";
 import { hostedProbe } from "./alarm-hosted-collector.ts";
 import { readAlarmJournal, saveAlarmJournal } from "./alarm-journal.ts";
 import { checkMailboxFeed, lastMailboxFeed } from "./alarm-letter-collector.ts";
@@ -29,6 +29,7 @@ import {
   sendAlarmDelivery,
   withAlarmMailTransport,
 } from "./alarm-mail.ts";
+import { nameLookup } from "./alarm-name-lookup.ts";
 import {
   ALARM_INTERVAL_MS,
   alarmCycleReporter,
@@ -192,6 +193,7 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
     const retryDelivery = alarmDeliveryRetry();
     let heartbeat = yield* readAlarmHeartbeat(directory);
 
+    const lookup = yield* nameLookup;
     const reportCycle = alarmCycleReporter();
     const reportRecipients = alarmRecipientReporter(recipientNames(settings));
 
@@ -242,7 +244,12 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
               health,
               deploy,
               (readers) =>
-                checkWakeHealth(config, readers, prior.sources.wakeTargets),
+                checkWakeHealth(
+                  config,
+                  readers,
+                  prior.sources.wakeTargets,
+                  lookup
+                ),
               windows,
               withLiveness(liveness)
             ),
@@ -270,6 +277,7 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
 
               yield* reportMissing(observed);
               yield* reportHeldMail(observed, observedAt);
+              yield* reportUnlisted(observed, observedAt);
 
               if (observed.hosted?.status === null) {
                 yield* Console.log(
@@ -521,12 +529,14 @@ export const alarmReadings = Effect.fn("Alarm.readings")(
     );
 
     const hosted = hostedProbe(config);
+    const lookup = yield* nameLookup;
 
     const facts = yield* collectAlarmFacts(
       config,
       health,
       deploy,
-      (readers) => checkWakeHealth(config, readers, prior.sources.wakeTargets),
+      (readers) =>
+        checkWakeHealth(config, readers, prior.sources.wakeTargets, lookup),
       windows,
       withLiveness(liveness)
     );

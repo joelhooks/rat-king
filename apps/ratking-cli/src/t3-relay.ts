@@ -186,6 +186,8 @@ const handOverLimit = "10 seconds";
 
 const quietRetryGap = 5 * 60_000;
 
+const unclearRetryGap = 3 * 60_000;
+
 const quietLookGap = 60_000;
 
 interface TextLimit {
@@ -458,6 +460,10 @@ const urgentIn = (
     plan.urgent.includes(entry) ? [entry.mail.received.id] : []
   );
 
+type UnclearAttempt = NonNullable<
+  Effect.Success<ReturnType<ReturnType<typeof journal>["uncertain"]>>
+>;
+
 interface SeatOptions {
   readonly adapter: Pick<
     ReturnType<typeof t3>,
@@ -475,6 +481,7 @@ interface SeatOptions {
     | "saves"
     | "send"
     | "sideTask"
+    | "trace"
   >;
   readonly follow: (
     deliver: HeldDelivery,
@@ -698,6 +705,38 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     }
   );
 
+  const triesAgain = Effect.fn("T3Relay.triesAgain")(function* triesAgain({
+    attempted,
+    marker,
+    settle,
+  }: Pick<UnclearAttempt, "attempted" | "marker" | "settle">) {
+    if (
+      marker === null ||
+      marker.length === 0 ||
+      (yield* receipts.released(name, settle))
+    ) {
+      return false;
+    }
+
+    const now = yield* Clock.currentTimeMillis;
+
+    if (now - attempted < unclearRetryGap) {
+      return true;
+    }
+
+    const trace = yield* adapter.trace(thread, marker);
+
+    if (trace === "none") {
+      yield* receipts.release(name, settle);
+      yield* Effect.logWarning(
+        "T3 shows no trace of a send with an unknown outcome; the relay tries its mail once more",
+        { name }
+      );
+    }
+
+    return trace !== "found";
+  });
+
   const resolveAttempt = (latest: string | null) =>
     Effect.gen(function* unresolved() {
       const attempt = yield* receipts.uncertain(name);
@@ -762,6 +801,10 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
           yield* dropQuietSave(now);
         }
 
+        return;
+      }
+
+      if (yield* triesAgain(attempt)) {
         return;
       }
 

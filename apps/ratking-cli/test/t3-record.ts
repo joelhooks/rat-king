@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 
+import type { Schema } from "effect";
 import { DateTime, Effect, FileSystem } from "effect";
 
 const watchId = "message:awakes:watch-1:key";
@@ -89,10 +90,25 @@ export const t3Record = Effect.fn("Test.t3Record")(function* t3Record(
     CREATE TABLE orchestration_v2_projection_provider_threads (thread_id TEXT, payload_json TEXT);
     CREATE TABLE orchestration_v2_projection_subagents (thread_id TEXT, run_id TEXT, status TEXT, completion_delivery_state TEXT, origin TEXT);
     CREATE TABLE orchestration_v2_projection_turn_items (thread_id TEXT, type TEXT, status TEXT, payload_json TEXT, run_id TEXT, updated_at TEXT);
+    CREATE TABLE orchestration_events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, aggregate_kind TEXT, stream_id TEXT, event_type TEXT, occurred_at TEXT, payload_json TEXT);
   `);
   db.prepare(
     "INSERT INTO orchestration_v2_projection_threads VALUES (?, NULL, NULL, ?, ?, '{}')"
   ).run(thread, iso(0), iso(0));
+
+  const logs = (
+    type: string,
+    occurredAt: string,
+    where = thread,
+    payload: Schema.Json = {}
+  ) => {
+    db.prepare(
+      "INSERT INTO orchestration_events (aggregate_kind, stream_id, event_type, occurred_at, payload_json) VALUES ('thread', ?, ?, ?, ?)"
+    ).run(where, type, occurredAt, JSON.stringify(payload));
+  };
+
+  logs("thread.created", iso(0));
+  logs("thread.visit-recorded", iso(0), "neighbour");
 
   let runs = 0;
 
@@ -119,6 +135,13 @@ export const t3Record = Effect.fn("Test.t3Record")(function* t3Record(
       ).run(thread);
     },
     base,
+    busy: (entries: number, from: number, to: number) => {
+      db.prepare(
+        `WITH RECURSIVE entry(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM entry WHERE n < ?1)
+          INSERT INTO orchestration_events (aggregate_kind, stream_id, event_type, occurred_at)
+          SELECT 'thread', 'neighbour', 'run.updated', strftime('%Y-%m-%dT%H:%M:%fZ', (?2 + (?3 - ?2) * n / ?1) / 1000.0, 'unixepoch') FROM entry WHERE n <= ?1`
+      ).run(entries, from, to);
+    },
     db,
     ends: (at: number, run = runs) => {
       db.prepare(
@@ -127,8 +150,19 @@ export const t3Record = Effect.fn("Test.t3Record")(function* t3Record(
       db.prepare(
         "UPDATE orchestration_v2_projection_threads SET updated_at = ?"
       ).run(iso(at));
+      logs("run.updated", iso(at));
+      logs("run.updated", iso(at), "neighbour");
     },
     latestRun: () => (runs === 0 ? null : `run-${runs}`),
+    logs,
+    marksItselfRead: (at: number) => {
+      const lastVisitedAt = iso(at);
+
+      db.prepare(
+        "UPDATE orchestration_v2_projection_threads SET payload_json = ?"
+      ).run(JSON.stringify({ lastVisitedAt }));
+      logs("thread.metadata-updated", iso(at), thread, { lastVisitedAt });
+    },
     starts: (starter: Starter, at: number) => {
       const { id, ...message } = starters[starter];
       runs += 1;
@@ -146,6 +180,7 @@ export const t3Record = Effect.fn("Test.t3Record")(function* t3Record(
       db.prepare(
         "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, 'user', ?)"
       ).run(userMessageId, thread, `run-${runs}`, JSON.stringify(message));
+      logs("run.created", iso(at));
     },
     stopped: (by: "a person" | "an agent", at: number, where = thread) => {
       db.prepare(
@@ -158,6 +193,9 @@ export const t3Record = Effect.fn("Test.t3Record")(function* t3Record(
         `run-${runs}`,
         iso(at)
       );
+    },
+    visited: (at: number, where = thread, type = "thread.visit-recorded") => {
+      logs(type, iso(at), where, { lastVisitedAt: iso(0) });
     },
     withdrawn: (at: number) => {
       runs += 1;

@@ -1,5 +1,6 @@
 import * as Option from "effect/Option";
 
+import { formatMailField } from "./mail-field.ts";
 import type { FailedEntryValue, FlushReport, OutboxSummary } from "./outbox.ts";
 
 const plural = (count: number, noun: string) =>
@@ -27,7 +28,7 @@ const letter = ({ encrypted, summary }: FailedEntryValue) => {
     return " (encrypted)";
   }
 
-  return summary === undefined ? "" : ` (${JSON.stringify(summary)})`;
+  return summary === undefined ? "" : ` (${formatMailField(summary)})`;
 };
 
 export const failureSummary = (failure: FailedEntryValue) =>

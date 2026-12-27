@@ -8,6 +8,7 @@ import {
   heldReaders,
   rememberToldLetters,
   reportHeldMail,
+  reportUnlisted,
   trackHeldReaders,
 } from "../../../stacks/nest/alarm-held-mail.ts";
 import type { HeldReadersValue } from "../../../stacks/nest/alarm-held-mail.ts";
@@ -28,7 +29,14 @@ const often = <const A extends boolean | string>(value: A) =>
 
 const Reader = Schema.Struct({
   answer: Schema.Literals([...often("waiting"), "none", "unknown"]),
-  lease: Schema.Literals([...often("own"), "other", "lapsed", "unread"]),
+  lease: Schema.Literals([
+    ...often("own"),
+    "other",
+    "lapsed",
+    "unread",
+    "unlisted",
+    "unlisted",
+  ]),
   letter: Schema.Union([
     Schema.Literals([
       ...often("same"),
@@ -149,6 +157,9 @@ const arrivals = (steps: readonly (typeof Step.Type)[], calm: boolean) => {
 
 type Moment = ReturnType<typeof arrivals>[number];
 
+const unanswered = ({ lease }: typeof Reader.Type) =>
+  lease === "unread" || lease === "unlisted";
+
 const mailbox = (
   { lease, session }: typeof Reader.Type,
   arrived: Arrival | null,
@@ -201,13 +212,15 @@ const factsOf = (
     ...(mode === "off" ? undefined : { readersHeldMail: mode }),
     readersLeasedOnly: true,
     wakes: readers.map((reader, index) => ({
-      health:
-        reader.lease === "unread"
-          ? null
-          : mailbox(reader, arrived[index] ?? null, now),
+      health: unanswered(reader)
+        ? null
+        : mailbox(reader, arrived[index] ?? null, now),
       name: NAMES[index] ?? "",
       owner: null,
       retired: false,
+      ...(reader.lease === "unlisted"
+        ? { unlisted: true as const }
+        : undefined),
     })),
   };
 
@@ -223,7 +236,12 @@ const factsOf = (
       held,
       new Map(
         held
-          .filter(({ letters, seen }) => letters === null && seen === now)
+          .filter(
+            ({ letters, name, seen }) =>
+              letters === null &&
+              seen === now &&
+              readers[name === NAMES[0] ? 0 : 1]?.lease !== "unlisted"
+          )
           .map(({ name }) => {
             const index = name === NAMES[0] ? 0 : 1;
             const answer = readers[index]?.answer;
@@ -237,8 +255,12 @@ const factsOf = (
   };
 };
 
-const holds = ({ arrived, reader, watched }: Seen) =>
-  watched && reader.lease === "own" && arrived !== null;
+const absent = ({ reader, watched }: Seen) =>
+  watched && reader.lease === "unlisted" && reader.opened !== null;
+
+const holds = (seen: Seen) =>
+  absent(seen) ||
+  (seen.watched && seen.reader.lease === "own" && seen.arrived !== null);
 
 const starts = ({ now, reader }: Seen) => now - (reader.opened ?? 0) * MINUTE;
 
@@ -255,10 +277,10 @@ const chainOf = (history: readonly Seen[]): readonly Seen[] => {
 
   for (const seen of history.toReversed()) {
     const { arrived, reader } = seen;
-    const known = reader.lease !== "unread";
+    const known = !unanswered(reader);
 
     const live =
-      reader.lease === "own" || reader.lease === "lapsed"
+      reader.lease === "own" || reader.lease === "lapsed" || absent(seen)
         ? reader.session
         : null;
 
@@ -290,7 +312,7 @@ const judge = (history: readonly Seen[]) => {
     return { minutes: 0, status: "quiet" as const };
   }
 
-  const known = last.reader.lease === "unread" ? null : last.arrived;
+  const known = unanswered(last.reader) ? null : last.arrived;
   const since = Math.max(known?.oldest ?? 0, Math.min(...chain.map(starts)));
   const minutes = (last.now - since) / MINUTE;
 
@@ -298,7 +320,7 @@ const judge = (history: readonly Seen[]) => {
     return { minutes, status: "quiet" as const };
   }
 
-  if (!holds(last) || last.reader.answer === "unknown") {
+  if (!holds(last) || absent(last) || last.reader.answer === "unknown") {
     return { minutes, status: "unasked" as const };
   }
 
@@ -391,10 +413,10 @@ it.effect.prop(
               unsure:
                 listed &&
                 (mode === "warn"
-                  ? reader.lease === "unread" ||
+                  ? unanswered(reader) ||
                     status === "unasked" ||
                     status === "first"
-                  : reader.lease === "unread" && reader.stuck),
+                  : unanswered(reader) && reader.stuck),
             };
           }
         );
@@ -456,27 +478,42 @@ it.effect.prop(
   { arbitrary: { runs: 3000 } }
 );
 
-const PrintedLine = Schema.fromJsonString(
-  Schema.Struct({
-    alarm: Schema.Literal("readers-held-mail"),
-    held: Schema.Array(
-      Schema.Struct({
-        host: Schema.String,
-        minutes: Schema.Int,
-        name: Schema.String,
-      })
-    ),
-    unasked: Schema.Array(Schema.String),
-  })
-);
-
-const inOrder = ({ held, unasked }: typeof PrintedLine.Type) => ({
-  held: held.toSorted((a, b) => a.name.localeCompare(b.name)),
-  unasked: unasked.toSorted(),
+const HeldLine = Schema.Struct({
+  alarm: Schema.Literal("readers-held-mail"),
+  held: Schema.Array(
+    Schema.Struct({
+      host: Schema.String,
+      minutes: Schema.Int,
+      name: Schema.String,
+    })
+  ),
+  unasked: Schema.Array(Schema.String),
 });
 
+const UnlistedLine = Schema.Struct({
+  alarm: Schema.Literal("readers-unlisted"),
+  readers: Schema.Array(
+    Schema.Struct({ name: Schema.String, since: Schema.String })
+  ),
+});
+
+const PrintedLine = Schema.fromJsonString(
+  Schema.Union([HeldLine, UnlistedLine])
+);
+
+const byName = (a: { readonly name: string }, b: { readonly name: string }) =>
+  a.name.localeCompare(b.name);
+
+const inOrder = (line: typeof PrintedLine.Type) =>
+  line.alarm === "readers-unlisted"
+    ? line.readers.toSorted(byName)
+    : {
+        held: line.held.toSorted(byName),
+        unasked: line.unasked.toSorted(),
+      };
+
 it.effect.prop(
-  "set to print, each check logs one line with the name, host and minutes of every reader that leaves a letter waiting and the names whose mail could not be checked, and no line in any other mode or when there is none",
+  "set to print, each check logs one line with the name, host and minutes of every reader that leaves a letter waiting and the names whose mail could not be checked, and no line in any other mode or when there is none; a live named reader that the alarm has no address for gets a line of its own from the first check on, with its name and since when its session has held the mailbox, whether the rule prints or warns",
   Run,
   ({ calm, mode, owned, steps }) =>
     Effect.gen(function* provePrint() {
@@ -488,6 +525,7 @@ it.effect.prop(
         const facts = factsOf(step, mode, owned, prior);
 
         yield* reportHeldMail(facts, step.now).pipe(
+          Effect.andThen(reportUnlisted(facts, step.now)),
           Effect.provideService(Console.Console, {
             ...console,
             log: (line: string) => {
@@ -510,19 +548,39 @@ it.effect.prop(
             name,
           }));
 
+        const unlisted = views
+          .filter(({ chain }) => {
+            const [seen] = chain;
+
+            return seen !== undefined && seen.now === step.now && absent(seen);
+          })
+          .map(({ chain, name }) => ({
+            name,
+            since: DateTime.formatIso(
+              DateTime.makeUnsafe(Math.min(...chain.map(starts)))
+            ),
+          }));
+
         const unasked = views
-          .filter(({ status }) => status === "unasked")
+          .filter(
+            ({ name, status }) =>
+              status === "unasked" &&
+              !unlisted.some((reader) => reader.name === name)
+          )
           .map(({ name }) => name);
 
         const printed = yield* Schema.decodeEffect(Schema.Array(PrintedLine))(
           lines
         );
 
-        expect(printed.map((line) => inOrder(line))).toEqual(
-          mode === "print" && held.length + unasked.length > 0
+        expect(printed.map((line) => inOrder(line))).toEqual([
+          ...(mode === "print" && held.length + unasked.length > 0
             ? [inOrder({ alarm: "readers-held-mail", held, unasked })]
-            : []
-        );
+            : []),
+          ...(mode !== "off" && unlisted.length > 0
+            ? [inOrder({ alarm: "readers-unlisted", readers: unlisted })]
+            : []),
+        ]);
       }
     }),
   { arbitrary: { runs: 1500 } }
