@@ -291,6 +291,7 @@ interface State {
   losing?: number;
   lostSeenAfter?: number;
   saveBlocked?: boolean;
+  tookAsAnswer?: number;
   traceFault?: boolean;
   save?: ReturnType<typeof t3>["save"];
   readFault?: boolean;
@@ -716,6 +717,10 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
           state.sideTask === "unreadable"
             ? Effect.fail(thrown)
             : Effect.succeed(state.sideTask === true)
+        ),
+      tookAsAnswer: (_thread, marker) =>
+        Effect.sync(
+          () => lost[(state.tookAsAnswer ?? 0) - 1]?.marker === marker
         ),
       trace: () =>
         Effect.gen(function* trace() {
@@ -11506,4 +11511,104 @@ it.effect.each([
       expect(rig.actual.handed).toEqual([[1], [1]]);
       expect(rig.actual.acked).toEqual([1]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
+  ["nobody opens the chat", false, 5],
+  ["a person opens the chat a minute later", true, 15],
+] as const)(
+  "with the shorter wait, if a send ends unclear and %s (%j), its letter goes again %j minutes after the last turn",
+  ([, opened, again]) =>
+    Effect.gen(function* readWhileUnclear() {
+      const rig = yield* recordRig(
+        { unusedQuietMinutes: 2, wakesPerHour: 12 },
+        false
+      );
+
+      yield* TestClock.adjust("3 hours");
+      rig.rows.starts("a schedule", yield* Clock.currentTimeMillis);
+      yield* TestClock.adjust("1 minute");
+      rig.rows.ends(yield* Clock.currentTimeMillis);
+      rig.state.losing = 1;
+      yield* rig.add(1);
+      yield* TestClock.adjust("135 seconds");
+      expect(rig.actual.handed).toEqual([[1]]);
+      yield* TestClock.adjust("45 seconds");
+
+      if (opened) {
+        rig.rows.visited(yield* Clock.currentTimeMillis);
+      }
+
+      yield* TestClock.adjust(`${again * 60 - 195} seconds`);
+      expect(rig.actual.handed).toEqual([[1]]);
+      yield* TestClock.adjust("45 seconds");
+      expect(rig.actual.handed).toEqual([[1], [1]]);
+      expect(rig.actual.acked).toEqual([1]);
+      expect(rig.actual.notices).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.prop(
+  "if T3 took a letter as the answer to a question but its reply was lost, the relay says so once, whatever turn runs or ran since, and never sends it again",
+  [
+    Arbitrary.schema(
+      Schema.Struct({
+        from: Schema.Literals(["sender", "vip"]),
+        restarts: Schema.Boolean,
+        since: Schema.Literals(["no turn", "a turn that ended", "a long turn"]),
+        tries: Schema.Literals([1, 2]),
+      })
+    ),
+  ],
+  ([{ from, restarts, since, tries }]) =>
+    Effect.gen(function* takenAsAnswer() {
+      const rig = yield* busyRig();
+      let reader = yield* Effect.forkScoped(rig.loop);
+
+      const alarms = (text: string) =>
+        rig.actual.notices.filter((notice) => notice.includes(text)).length;
+
+      yield* tick;
+      rig.state.losing = tries;
+      rig.state.tookAsAnswer = tries;
+      yield* rig.add(1, from);
+
+      for (let second = 0; second < 200; second += 1) {
+        if (rig.actual.handed.length < tries) {
+          yield* TestClock.adjust("1 second");
+        }
+      }
+
+      expect(rig.actual.handed).toHaveLength(tries);
+      expect(alarms("stop and review the thread")).toBe(0);
+
+      if (since !== "no turn") {
+        rig.state.status = "running";
+        rig.state.settle = "later";
+      }
+
+      if (since === "a turn that ended") {
+        yield* rig.turnEnds;
+      }
+
+      yield* TestClock.adjust("30 seconds");
+      expect(alarms("stop and review the thread")).toBe(1);
+
+      if (restarts) {
+        yield* Fiber.interrupt(reader);
+        reader = yield* Effect.forkScoped(rig.loop);
+        yield* tick;
+        yield* rig.add(1, from);
+      }
+
+      yield* TestClock.adjust("3 hours");
+      expect(alarms("stop and review the thread")).toBe(1);
+      expect(alarms("acceptance uncertain")).toBe(0);
+      expect(rig.actual.handed).toHaveLength(tries);
+      expect(rig.actual.acked).toEqual([]);
+      expect(yield* rig.receipts.uncertain(record.name)).toMatchObject({
+        answered: 1,
+      });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 40 } }
 );

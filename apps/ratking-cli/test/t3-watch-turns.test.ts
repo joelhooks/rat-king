@@ -489,6 +489,8 @@ it.effect.prop(
             "nobody",
             "a person",
             "a person, in an older T3",
+            "a person, by a clock a second ahead",
+            "20 days ahead",
             "under another name",
             "at an unreadable time",
           ]),
@@ -541,6 +543,11 @@ it.effect.prop(
         } else if (visit === "a person, in an older T3") {
           record.visited(now, "neighbour", "thread.visited");
           visited = now;
+        } else if (visit === "a person, by a clock a second ahead") {
+          record.visited(now + 1000, "neighbour");
+          visited = now + 1000;
+        } else if (visit === "20 days ahead") {
+          record.visited(now + 20 * day, "neighbour");
         } else if (visit === "under another name") {
           record.visited(now, "neighbour", "thread.seen");
         } else if (visit === "at an unreadable time") {
@@ -567,6 +574,121 @@ it.effect.prop(
       }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 100 } }
+);
+
+it.effect.each([
+  ["a second", 1000, 2],
+  ["2 minutes", 2 * minute, 15],
+] as const)(
+  "if T3's only recent visit is %s ahead of the clock (%j ms), a chat waits %j minutes",
+  ([, ahead, waits]) =>
+    Effect.gen(function* aheadOfTheClock() {
+      const record = yield* t3Record("thread-1");
+      const now = 30 * 60 * minute;
+      record.visited(now + ahead, "neighbour");
+      yield* TestClock.adjust(now);
+
+      const proof = yield* t3("fake-t3", record.base)
+        .check("thread-1", 15 * minute, {
+          hold: () => Effect.void,
+          prioritySender: false,
+          seat: "test-seat",
+          unusedQuietMs: 2 * minute,
+        })
+        .pipe(
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            showing(null)
+          )
+        );
+
+      expect(proof?.quietMs).toBe(waits * minute);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "a visit logged while the clock ran 20 days ahead counts only until the clock is put right",
+  () =>
+    Effect.gen(function* wrongClock() {
+      const record = yield* t3Record("thread-1");
+      const day = 24 * 60 * minute;
+
+      const window = t3("fake-t3", record.base)
+        .check("thread-1", 15 * minute, {
+          hold: () => Effect.void,
+          prioritySender: false,
+          seat: "test-seat",
+          unusedQuietMs: 2 * minute,
+        })
+        .pipe(
+          Effect.map((proof) => (proof?.quietMs ?? 0) / minute),
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            showing(null)
+          )
+        );
+
+      record.visited(22 * day, "neighbour");
+      yield* TestClock.setTime(22 * day);
+      expect(yield* window).toBe(2);
+
+      for (const days of [2, 4, 12, 21]) {
+        yield* TestClock.setTime(days * day);
+        expect(yield* window).toBe(15);
+      }
+
+      record.visited(21 * day, "neighbour");
+      expect(yield* window).toBe(2);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "while the relay can read a chat's own visits but not when T3 last logged one, the chat waits the full time, without a warning",
+  () =>
+    Effect.gen(function* halfReadable() {
+      const record = yield* t3Record("thread-1");
+      const warnings: string[] = [];
+      const now = 300 * minute;
+      record.visited(now, "neighbour");
+      record.db.exec(`
+        ALTER TABLE orchestration_events RENAME TO hidden;
+        CREATE VIEW orchestration_events AS
+          SELECT sequence, aggregate_kind, stream_id, event_type, payload_json,
+            CASE stream_id WHEN 'neighbour' THEN json(stream_id) ELSE occurred_at END AS occurred_at
+          FROM hidden;
+      `);
+      yield* TestClock.adjust(now);
+
+      const window = t3("fake-t3", record.base)
+        .check("thread-1", 15 * minute, {
+          hold: () => Effect.void,
+          prioritySender: false,
+          seat: "test-seat",
+          unusedQuietMs: 2 * minute,
+        })
+        .pipe(
+          Effect.map((proof) => (proof?.quietMs ?? 0) / minute),
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            showing(null)
+          ),
+          Effect.provide(
+            Logger.layer([
+              Logger.make(({ message }) => {
+                warnings.push(JSON.stringify(message));
+              }),
+            ])
+          )
+        );
+
+      expect(yield* window).toBe(15);
+      record.db.exec(`
+        DROP VIEW orchestration_events;
+        ALTER TABLE hidden RENAME TO orchestration_events;
+      `);
+      expect(yield* window).toBe(2);
+      expect(warnings).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
 it.effect(

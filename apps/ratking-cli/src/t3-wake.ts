@@ -408,6 +408,8 @@ const day = 86_400_000;
 
 const visitPage = 5000;
 
+const clockDrift = 60_000;
+
 const visitTypes = "('thread.visited', 'thread.visit-recorded')";
 
 const Unread = Schema.Struct({ before: Schema.Finite, newest: Schema.Finite });
@@ -665,7 +667,7 @@ export const t3 = (binary: string, base: string) => {
   let readTo = 0;
   let unread: typeof Unread.Type | undefined;
 
-  const findVisit = (since: number) =>
+  const findVisit = (since: number, until: number) =>
     local("Could not read T3's visits", () => {
       const db = new DatabaseSync(file, { readOnly: true });
 
@@ -684,10 +686,10 @@ export const t3 = (binary: string, base: string) => {
 
         const { oldest, visit } = Schema.decodeUnknownSync(VisitPage)(
           db
-            .prepare(`SELECT MIN(at) AS oldest, MAX(CASE WHEN event_type IN ${visitTypes} THEN at END) AS visit
+            .prepare(`SELECT MIN(at) AS oldest, MAX(CASE WHEN event_type IN ${visitTypes} AND at <= ? THEN at END) AS visit
               FROM (SELECT event_type, unixepoch(occurred_at, 'subsec') * 1000 AS at
                 FROM orchestration_events WHERE sequence > ? AND sequence <= ?)`)
-            .get(after, before)
+            .get(until, after, before)
         );
 
         if (visit !== null && visit > since) {
@@ -716,11 +718,11 @@ export const t3 = (binary: string, base: string) => {
     function* visitsLogged() {
       const now = yield* Clock.currentTimeMillis;
 
-      if (now - visitedAt < day) {
+      if (now - visitedAt < day && visitedAt <= now + clockDrift) {
         return true;
       }
 
-      const found = yield* findVisit(now - day);
+      const found = yield* findVisit(now - day, now + clockDrift);
 
       if (found === "none" && now - warnedAt >= day) {
         warnedAt = now;
@@ -809,6 +811,22 @@ export const t3 = (binary: string, base: string) => {
           .get(thread, marker, marker);
 
         return Schema.is(Schema.String)(row?.messageId) ? row.messageId : null;
+      } finally {
+        db.close();
+      }
+    });
+
+  const tookAsAnswer = (thread: string, marker: string) =>
+    local("Could not look for the send among T3's answers", () => {
+      const db = new DatabaseSync(file, { readOnly: true });
+
+      try {
+        return (
+          db
+            .prepare(`SELECT 1 FROM orchestration_v2_projection_turn_items item, json_tree(item.payload_json, '$.questionAnswer.answers') answer
+              WHERE item.thread_id = ? AND item.type = 'user_input_request' AND substr(answer.atom, 1, length(?)) = ? LIMIT 1`)
+            .get(thread, marker, marker) !== undefined
+        );
       } finally {
         db.close();
       }
@@ -1444,6 +1462,7 @@ export const t3 = (binary: string, base: string) => {
     saves,
     send,
     sideTask,
+    tookAsAnswer,
     trace,
   };
 };

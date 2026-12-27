@@ -24,6 +24,19 @@ const Message = Schema.Struct({
   where: Schema.Literals(["thread-1", "thread-1", "thread-2"]),
 });
 
+const Item = Schema.Struct({
+  answer: Schema.NullOr(
+    Schema.Literals([
+      `${marker}a letter`,
+      `quoted: ${marker}`,
+      "[rat-king batch 2]\na letter",
+    ])
+  ),
+  listed: Schema.Boolean,
+  question: Schema.Literals(["Which one?", `${marker}a letter`]),
+  where: Schema.Literals(["thread-1", "thread-1", "thread-2"]),
+});
+
 const Run = Schema.Struct({
   status: Schema.Literals([
     "running",
@@ -40,16 +53,17 @@ const here = <A extends { readonly where: string }>(rows: readonly A[]) =>
   rows.filter(({ where }) => where === "thread-1");
 
 it.effect.prop(
-  "a send left a trace if any message in its thread starts with the marker; without one, a running turn there still counts",
+  "a send left a trace if any message in its thread starts with the marker; without one, a running turn there still counts; and T3 took it as an answer if any answer to a question there starts with the marker",
   [
     Arbitrary.schema(
       Schema.Struct({
+        items: Schema.Array(Item).check(Schema.isMaxLength(3)),
         messages: Schema.Array(Message).check(Schema.isMaxLength(4)),
         runs: Schema.Array(Run).check(Schema.isMaxLength(4)),
       })
     ),
   ],
-  ([{ messages, runs }]) =>
+  ([{ items, messages, runs }]) =>
     Effect.gen(function* traces() {
       const { base, db } = yield* t3Record("thread-1");
 
@@ -57,6 +71,24 @@ it.effect.prop(
         db.prepare(
           "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?, ?)"
         ).run(`message-${index}`, where, run, role, JSON.stringify({ text }));
+      }
+
+      for (const { answer, listed, question, where } of items) {
+        const id = listed ? "0" : question;
+        const answers = { [id]: listed ? [answer] : answer, other: "yes" };
+
+        db.prepare(
+          "INSERT INTO orchestration_v2_projection_turn_items VALUES (?, 'user_input_request', 'completed', ?, 'run-1', NULL)"
+        ).run(
+          where,
+          JSON.stringify({
+            questionAnswer:
+              answer === null
+                ? undefined
+                : { answers, questionTextById: { [id]: question } },
+            questions: [{ id, question }],
+          })
+        );
       }
 
       for (const [index, { status, where }] of runs.entries()) {
@@ -80,12 +112,21 @@ it.effect.prop(
       expect(yield* t3("fake-t3", base).trace("thread-1", marker)).toBe(
         found ? "found" : quiet
       );
+      expect(yield* t3("fake-t3", base).tookAsAnswer("thread-1", marker)).toBe(
+        here(items).some(({ answer }) => answer?.startsWith(marker) === true)
+      );
 
       db.exec("ALTER TABLE orchestration_v2_projection_messages RENAME TO x");
       expect(
         yield* Effect.flip(t3("fake-t3", base).trace("thread-1", marker))
       ).toMatchObject({
         reason: "Could not look for a trace of the send in T3",
+      });
+      db.exec("ALTER TABLE orchestration_v2_projection_turn_items RENAME TO y");
+      expect(
+        yield* Effect.flip(t3("fake-t3", base).tookAsAnswer("thread-1", marker))
+      ).toMatchObject({
+        reason: "Could not look for the send among T3's answers",
       });
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 100 } }

@@ -481,6 +481,7 @@ interface SeatOptions {
     | "saves"
     | "send"
     | "sideTask"
+    | "tookAsAnswer"
     | "trace"
   >;
   readonly follow: (
@@ -705,6 +706,31 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     }
   );
 
+  const answeredQuestion = Effect.fn("T3Relay.answeredQuestion")(
+    function* answeredQuestion({
+      answered,
+      marker,
+      settle,
+    }: Pick<UnclearAttempt, "answered" | "marker" | "settle">) {
+      if (answered !== 1) {
+        if (
+          marker === null ||
+          marker.length === 0 ||
+          !(yield* adapter.tookAsAnswer(thread, marker))
+        ) {
+          return false;
+        }
+
+        yield* receipts.answered(name, settle);
+      }
+
+      yield* hold("answered a pending question");
+      yield* answeredAlarm(settle);
+
+      return true;
+    }
+  );
+
   const triesAgain = Effect.fn("T3Relay.triesAgain")(function* triesAgain({
     attempted,
     marker,
@@ -745,11 +771,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
         return;
       }
 
-      if (attempt.answered === 1) {
-        yield* hold("answered a pending question");
-
-        yield* answeredAlarm(attempt.settle);
-
+      if (yield* answeredQuestion(attempt)) {
         return;
       }
 
