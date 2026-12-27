@@ -1,6 +1,6 @@
-import { open, seal, suite } from "@rat-king/envelope";
+import { EnvelopeFailure, open, seal, suite } from "@rat-king/envelope";
 import * as Defs from "@rat-king/lexicon/defs";
-import { Context, Effect, Match, Result, Schema } from "effect";
+import { Clock, Context, Effect, Match, Result, Schema } from "effect";
 import type { Scope } from "effect";
 import { createMachine, transition } from "xstate";
 
@@ -85,6 +85,8 @@ export const dropQuestion = Effect.fn("Agent.dropQuestion")(
 );
 
 export const drainLimit = 10;
+
+export const lookupRetryMillis = 60_000;
 
 export interface PendingMail {
   readonly envelope: Defs.EncryptedEnvelopeValue;
@@ -261,6 +263,7 @@ export const drainMailbox = Effect.fn("Agent.drainMailbox")(
       }
 
       let held: number | undefined;
+      let unanswered = false;
 
       let current: JournalValue =
         stored ??
@@ -337,8 +340,20 @@ export const drainMailbox = Effect.fn("Agent.drainMailbox")(
                   recipientKey: keys.agreement,
                   recipientKeyId: `${keys.did}#encryption`,
                   resolveSigningKey: (did, keyId) =>
-                    keys.resolve(did, keyId, "authentication"),
+                    keys.resolve(did, keyId, "authentication").pipe(
+                      Effect.catchTag("HarnessFailure", ({ reason }) => {
+                        unanswered = true;
+
+                        return Effect.fail(new EnvelopeFailure({ reason }));
+                      })
+                    ),
                 }).pipe(Effect.result);
+
+                if (unanswered) {
+                  held = (yield* Clock.currentTimeMillis) + lookupRetryMillis;
+
+                  return yield* Effect.void;
+                }
 
                 if (Result.isFailure(opened)) {
                   return yield* save(
@@ -453,7 +468,10 @@ export const drainMailbox = Effect.fn("Agent.drainMailbox")(
         }
       }
 
-      if (held === undefined && !Journal.guards.skipped(current)) {
+      if (
+        (held === undefined || unanswered) &&
+        !Journal.guards.skipped(current)
+      ) {
         processed += 1;
       }
     }

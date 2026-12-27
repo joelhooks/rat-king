@@ -121,7 +121,7 @@ import {
   provisionLabel,
   verifiedSender,
 } from "./name.ts";
-import { failureNotice, failureTitle } from "./outbox-view.ts";
+import { failureNotice, failureSummary } from "./outbox-view.ts";
 import * as Outbox from "./outbox.ts";
 import type { FlushReport, OutboxSummary, WakeIntentValue } from "./outbox.ts";
 import {
@@ -3399,7 +3399,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
               {
                 body: `🐀 ${failureNotice(failure)}`,
                 cc: false,
-                copy: true,
+                copy: failure.woke !== true,
                 did:
                   failure.recipientDid === "" ? own.did : failure.recipientDid,
                 from: failure.to === "" ? own.name : failure.to,
@@ -3408,9 +3408,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
                 label: Option.none(),
                 noReply: true,
                 replyTo: Option.none(),
-                summary: Option.some(
-                  `${failureTitle(failure)} from the outbox: ${failure.code}`
-                ),
+                summary: Option.some(failureSummary(failure)),
                 verified: true,
               },
               false

@@ -3,6 +3,7 @@ import { EnvelopeFailure } from "@rat-king/envelope/failure";
 import { openPlaintext } from "@rat-king/envelope/signed";
 import * as Defs from "@rat-king/lexicon/defs";
 import { MailboxHandlers } from "@rat-king/lexicon/mailbox-handlers";
+import type { XrpcFailure } from "@rat-king/lexicon/xrpc-failure";
 import { Clock, DateTime, Effect, Layer, Option, Result, Schema } from "effect";
 
 import { AttentionDirectory, delegates } from "./attention-directory.ts";
@@ -448,8 +449,15 @@ export const mailboxHandlers = (policy: MailboxPolicy, onReplay?: () => void) =>
           let signed: Defs.SigningPayloadValue | undefined;
 
           if (plaintext(envelope)) {
+            let unanswered: XrpcFailure | undefined;
+
             signed = yield* openPlaintext(envelope, (did, keyId) =>
               resolver.resolve(did, keyId, "authentication").pipe(
+                Effect.tapError((error) =>
+                  Effect.sync(() => {
+                    unanswered = error.status >= 500 ? error : undefined;
+                  })
+                ),
                 Effect.mapError(
                   () =>
                     new EnvelopeFailure({
@@ -458,8 +466,10 @@ export const mailboxHandlers = (policy: MailboxPolicy, onReplay?: () => void) =>
                 )
               )
             ).pipe(
-              Effect.mapError(() =>
-                failure("InvalidRequest", 400, "Invalid plaintext signature")
+              Effect.mapError(
+                () =>
+                  unanswered ??
+                  failure("InvalidRequest", 400, "Invalid plaintext signature")
               )
             );
           }

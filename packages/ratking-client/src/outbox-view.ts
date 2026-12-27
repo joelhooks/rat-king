@@ -19,11 +19,22 @@ export const ageText = (ms: number) => {
     : `${Math.floor(minutes / 60)}h${minutes % 60}m`;
 };
 
-export const failureTitle = (failure: FailedEntryValue) =>
+const failureTitle = (failure: FailedEntryValue) =>
   failure.code === "Rejected" ? "NOT DELIVERED" : "DELIVERY UNCONFIRMED";
 
+const letter = ({ encrypted, summary }: FailedEntryValue) => {
+  if (encrypted === true) {
+    return " (encrypted)";
+  }
+
+  return summary === undefined ? "" : ` (${JSON.stringify(summary)})`;
+};
+
+export const failureSummary = (failure: FailedEntryValue) =>
+  `${failureTitle(failure)} from the outbox: ${failure.code}${letter(failure)}`;
+
 export const failureNotice = (failure: FailedEntryValue) => {
-  const message = `Message ${failure.messageId.slice(0, 8)} to ${failure.to === "" ? "an unknown recipient" : failure.to}`;
+  const message = `Message ${failure.messageId.slice(0, 8)} to ${failure.to === "" ? "an unknown recipient" : failure.to}${letter(failure)}`;
 
   const action =
     failure.code === "Rejected"

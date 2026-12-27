@@ -7,7 +7,6 @@ import { AgentMailbox } from "@rat-king/agent-runtime/mailbox-loop";
 import type { LoopMailbox } from "@rat-king/agent-runtime/mailbox-loop";
 // @effect-diagnostics asyncFunction:off -- Local response.json Promise interface.
 /* oxlint-disable typescript/promise-function-async, promise/prefer-await-to-callbacks -- Local DO RPC and Request parsing adapters. */
-import { EnvelopeFailure } from "@rat-king/envelope";
 import * as Defs from "@rat-king/lexicon/defs";
 import * as Ack from "@rat-king/lexicon/mailbox.ack";
 import * as List from "@rat-king/lexicon/mailbox.list";
@@ -16,13 +15,14 @@ import * as Acquire from "@rat-king/lexicon/runtime.acquireLease";
 import * as RuntimeLease from "@rat-king/lexicon/runtime.lease";
 import * as Release from "@rat-king/lexicon/runtime.releaseLease";
 import * as Renew from "@rat-king/lexicon/runtime.renewLease";
-import { base64url, DidResolver, serviceToken } from "@rat-king/mailbox-client";
+import { base64url, serviceToken } from "@rat-king/mailbox-client";
 import { Clock, DateTime, Effect, Schema } from "effect";
 
+import { resolveAgentKey } from "./agent-key.ts";
 import type { SnapshotCache } from "./agent-snapshot.ts";
 import { pendingSnapshot } from "./agent-snapshot.ts";
 import type { Bindings } from "./bindings.ts";
-import { configuredDocuments, documentsLayer } from "./documents.ts";
+import { configuredDocuments } from "./documents.ts";
 import type { HostedMailboxBindings } from "./hosted-worker.ts";
 import {
   AgentName,
@@ -31,20 +31,6 @@ import {
   nameDid,
 } from "./issuer-policy.ts";
 import { fetchRequest } from "./worker.ts";
-
-export const resolveAgentKey =
-  (env: Bindings) =>
-  (did: string, keyId: string, purpose: "authentication" | "keyAgreement") =>
-    Effect.gen(function* resolveKey() {
-      const resolver = yield* DidResolver;
-
-      return yield* resolver.resolve(did, keyId, purpose);
-    }).pipe(
-      Effect.provide(documentsLayer(env)),
-      Effect.mapError(
-        () => new EnvelopeFailure({ reason: "Unauthorized agent envelope key" })
-      )
-    );
 
 const rpc = <A>(operation: string, run: () => Promise<A>) =>
   Effect.tryPromise({

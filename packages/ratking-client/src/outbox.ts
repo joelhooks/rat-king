@@ -1,6 +1,9 @@
+import { plaintext } from "@rat-king/envelope/canonical";
+import { plaintextBody } from "@rat-king/envelope/signed";
 import * as Defs from "@rat-king/lexicon/defs";
 import { SendOutcomes } from "@rat-king/mailbox-client";
 import type { SendOutcome } from "@rat-king/mailbox-client";
+import { PayloadJson } from "@rat-king/mailbox-client/payload";
 import {
   Clock,
   DateTime,
@@ -65,16 +68,21 @@ export const FailureCode = Schema.Literals([
 
 export const FailedEntry = Schema.Struct({
   code: FailureCode,
+  encrypted: Schema.optionalKey(Schema.Literal(true)),
   failedAt: Schema.Int,
   from: Schema.String,
   messageId: Schema.String,
   queuedAt: Schema.Int,
   reason: Schema.String,
   recipientDid: Schema.String,
+  summary: Schema.optionalKey(Schema.String),
   to: Schema.String,
+  woke: Schema.optionalKey(Schema.Boolean),
 });
 
 export type FailedEntryValue = typeof FailedEntry.Type;
+
+type Failure = Pick<FailedEntryValue, "code" | "failedAt" | "reason">;
 
 const FailedJson = Schema.fromJsonString(FailedEntry);
 
@@ -355,13 +363,34 @@ const trimFailed = Effect.fn("Outbox.trimFailed")(function* trimFailed(
   );
 });
 
+const letterOf = (envelope: Defs.EncryptedEnvelopeValue) =>
+  plaintext(envelope)
+    ? plaintextBody(envelope).pipe(
+        Effect.flatMap(Schema.decodeEffect(PayloadJson)),
+        Effect.map(({ summary }) => (summary === undefined ? {} : { summary })),
+        Effect.orElseSucceed(() => ({}))
+      )
+    : Effect.succeed({ encrypted: true as const });
+
 const failEntry = Effect.fn("Outbox.fail")(function* failEntry(
   paths: OutboxPaths,
   base: string,
   current: string,
-  record: FailedEntryValue
+  entry: OutboxEntryValue,
+  failure: Failure
 ) {
   const path = yield* Path.Path;
+
+  const record: FailedEntryValue = {
+    ...failure,
+    ...(yield* letterOf(entry.envelope)),
+    from: entry.from,
+    messageId: entry.messageId,
+    queuedAt: entry.queuedAt,
+    recipientDid: entry.envelope.aad.recipientDid,
+    to: entry.to,
+    woke: entry.intent.woke,
+  };
 
   yield* writePrivateJson(
     path.join(paths.failed, path.basename(base)),
@@ -724,7 +753,7 @@ const terminalOf = (
   senderDid: string,
   now: number,
   blockedBy: Option.Option<string>,
-  record: (code: FailedEntryValue["code"], reason: string) => FailedEntryValue
+  record: (code: FailedEntryValue["code"], reason: string) => Failure
 ) => {
   if (entry.senderDid !== senderDid) {
     return Option.some(
@@ -742,7 +771,7 @@ const terminalOf = (
           `Admission not confirmed within ${minutes(entry.deliverBy - entry.queuedAt)} minutes in the outbox: ${Option.getOrElse(blockedBy, () => entry.reason)}`
         )
       )
-    : Option.none<FailedEntryValue>();
+    : Option.none<Failure>();
 };
 
 export const reclaimStale = Effect.fn("Outbox.reclaimStale")(
@@ -1034,16 +1063,7 @@ export const flush = Effect.fn("Outbox.flush")(function* flush(
     const record = (
       code: FailedEntryValue["code"],
       reason: string
-    ): FailedEntryValue => ({
-      code,
-      failedAt: now,
-      from: entry.from,
-      messageId: entry.messageId,
-      queuedAt: entry.queuedAt,
-      reason,
-      recipientDid: entry.envelope.aad.recipientDid,
-      to: entry.to,
-    });
+    ): Failure => ({ code, failedAt: now, reason });
 
     if (entry.pendingReceipt !== undefined) {
       if (!(yield* repairClaim(paths, file, taken.value, entry))) {
@@ -1060,7 +1080,7 @@ export const flush = Effect.fn("Outbox.flush")(function* flush(
       yield* persistFailure(
         file,
         taken.value,
-        failEntry(paths, file, taken.value, terminal.value)
+        failEntry(paths, file, taken.value, entry, terminal.value)
       );
 
       continue;
@@ -1106,6 +1126,7 @@ export const flush = Effect.fn("Outbox.flush")(function* flush(
           paths,
           file,
           taken.value,
+          entry,
           SendOutcomes.$is("Rejected")(outcome)
             ? record(
                 "Rejected",

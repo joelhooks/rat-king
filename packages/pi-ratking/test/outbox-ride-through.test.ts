@@ -4,6 +4,7 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import * as Deadline from "@rat-king/mailbox-client/deadline";
+import { attend, Verdicts } from "@rat-king/ratking-client/attend";
 import { Directory } from "@rat-king/ratking-client/directory";
 import type { SessionFacts } from "@rat-king/ratking-client/identity";
 import { provisionLabel } from "@rat-king/ratking-client/name";
@@ -1006,6 +1007,98 @@ it.live(
       }).pipe(withPeer, Effect.provide(harness(state, http)));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { timeout: 30_000 }
+);
+
+it.live.prop(
+  "a letter that leaves the outbox undelivered comes back with its own summary in the notice and the failed file, an encrypted one says only that it was encrypted, and the notice wakes the sender only if the letter would have woken its reader",
+  [
+    Schema.Literals(["expired", "refused"]),
+    Schema.Struct({
+      encrypt: Schema.Boolean,
+      quiet: Schema.optionalKey(Schema.Literal(true)),
+      summary: Schema.optionalKey(
+        Schema.String.check(Schema.isPattern(/^[a-z]{4,9} [a-z]{4,9}$/u))
+      ),
+    }),
+  ],
+  ([end, options]) =>
+    Effect.gen(function* undelivered() {
+      const fs = yield* FileSystem.FileSystem;
+      const state = yield* fs.makeTempDirectoryScoped();
+      const { http, wire } = flakyMailbox();
+      const notices: (Inbound | InboundRecord)[] = [];
+
+      yield* Effect.gen(function* drive() {
+        const ratking = yield* RatKing;
+
+        yield* ratking
+          .run(facts(), (inbound) =>
+            Effect.sync(() => {
+              notices.push(inbound);
+            })
+          )
+          .pipe(
+            Effect.provideService(OutboxTiming, {
+              ...QUIET_TICKS,
+              tickCapMs: 40,
+              tickMs: 20,
+            })
+          );
+
+        wire.mode = "down";
+
+        const sent = yield* ratking.send("peer", "PRIVATE-BODY", options).pipe(
+          Effect.flip,
+          Effect.provideService(OutboxTiming, {
+            ...QUIET_TICKS,
+            ttlMs: end === "expired" ? 0 : 7_200_000,
+          })
+        );
+
+        expect(sent._tag).toBe("Queued");
+
+        if (end === "refused") {
+          wire.mode = "refuse";
+        }
+
+        yield* awaitTrue(() => notices.length > 0);
+
+        const { encrypt, quiet, summary } = options;
+        const directory = `${state}/outbox-failed/${provisionLabel(ME)}`;
+        const [file] = yield* fs.readDirectory(directory);
+        const saved = yield* fs.readFileString(`${directory}/${file}`);
+        const [notice] = notices;
+
+        const shown =
+          notice !== undefined && "body" in notice
+            ? [notice.body, Option.getOrElse(notice.summary, () => "")]
+            : [];
+
+        expect(notices).toMatchObject([
+          { cc: false, kind: "message", noReply: true },
+        ]);
+        expect(
+          notices.map((inbound) =>
+            "record" in inbound
+              ? []
+              : Verdicts.$is("Now")(
+                  attend(inbound, {}, 0, undefined, Option.none())
+                )
+          )
+        ).toEqual([quiet !== true]);
+        expect(shown).toHaveLength(2);
+
+        for (const text of [...shown, saved]) {
+          expect(text).not.toContain("PRIVATE-BODY");
+          expect(text.includes("encrypted")).toBe(encrypt);
+
+          if (summary !== undefined) {
+            expect(text.includes(summary)).toBe(!encrypt);
+          }
+        }
+      }).pipe(withPeer, Effect.provide(harness(state, http)));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 12 }, timeout: 60_000 }
 );
 
 it.live(
