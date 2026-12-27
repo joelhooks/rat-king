@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { it } from "@effect/vitest";
-import { Effect, Schedule, Schema } from "effect";
+import { Clock, Effect, Schedule, Schema } from "effect";
 import { afterEach, expect } from "vitest";
 
 import { WindowReceipt } from "../../../stacks/nest/alarm-sources.ts";
@@ -261,7 +261,9 @@ it.live(
   "SIGKILL defeats the trap, so the external deadline timer was already requested to start celld",
   () =>
     Effect.gen(function* killWindow() {
+      const began = yield* Clock.currentTimeMillis;
       const box = yield* killedMidWindow("SIGKILL");
+      const ended = yield* Clock.currentTimeMillis;
       const calls = box.calls();
 
       const stopAt = calls.findIndex((c) =>
@@ -272,7 +274,14 @@ it.live(
 
       expect(timerAt).toBeGreaterThanOrEqual(0);
       expect(timerAt).toBeLessThan(stopAt);
-      expect(calls[timerAt]).toContain("--on-active=30min");
+      expect(calls[timerAt]).not.toContain("--on-active");
+
+      const due = Number(
+        /--on-calendar=@(?<due>\d+) /u.exec(calls[timerAt] ?? "")?.groups?.due
+      );
+
+      expect(due).toBeGreaterThanOrEqual(Math.floor(began / 1000) + 1800);
+      expect(due).toBeLessThanOrEqual(Math.floor(ended / 1000) + 1800);
       expect(calls[timerAt]).toContain("--unit=rat-king-celld-window-deadline");
       expect(calls[timerAt]).toContain(
         "systemctl --user start rat-king-celld.service"

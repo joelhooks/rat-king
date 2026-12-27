@@ -2,11 +2,48 @@ import * as Retire from "@rat-king/lexicon/identity.retireName";
 import * as Resolve from "@rat-king/lexicon/runtime.resolveLease";
 import { Transport } from "@rat-king/lexicon/transport";
 import { Identity, transportLayer } from "@rat-king/mailbox-client";
-import { Effect, Option, Redacted, Schema } from "effect";
+import { Effect, Number as Num, Option, Redacted, Schema } from "effect";
 
 import { Settings } from "./config.ts";
-import { AgentName, canonicalName, didFor } from "./name.ts";
+import { AgentName, canonicalName, didFor, nameFor } from "./name.ts";
 import { locateIdentitySecret, SecretStore } from "./secrets.ts";
+
+interface Unread {
+  readonly count: number;
+  readonly from: readonly { readonly count: number; readonly did: string }[];
+}
+
+const letters = (count: number) => `${count} letter${count === 1 ? "" : "s"}`;
+
+export const leftLine = (
+  settings: Pick<typeof Settings.Service, "didTemplate" | "reserved">,
+  { unread }: { readonly unread?: Unread | undefined }
+) => {
+  if (unread === undefined) {
+    return "Unread letters couldn't be counted.";
+  }
+
+  if (unread.count === 0) {
+    return "Nothing was left unread.";
+  }
+
+  const named = unread.from.map(({ count, did }) => {
+    const name = Option.getOrElse(
+      nameFor(settings.didTemplate, settings.reserved, did),
+      () => did
+    );
+
+    return `${count} from ${name}`;
+  });
+
+  const others =
+    unread.count - Num.sumAll(unread.from.map(({ count }) => count));
+
+  return `${letters(unread.count)} left unread: ${[
+    ...named,
+    ...(others > 0 ? [`${others} from others`] : []),
+  ].join(", ")}.`;
+};
 
 export class SelfRetireError extends Schema.TaggedError<
   SelfRetireError,

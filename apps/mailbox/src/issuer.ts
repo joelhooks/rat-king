@@ -69,6 +69,13 @@ export const issuerMethods = [
   DocumentBackfills.Method,
 ];
 
+const UNREAD_WAIT = "3 seconds";
+
+const isUnread = (
+  value: typeof Retire.Unread.Encoded | null
+): value is typeof Retire.Unread.Encoded =>
+  Option.isSome(Schema.decodeUnknownOption(Retire.Unread)(value));
+
 export class NamedCell extends Context.Service<
   NamedCell,
   {
@@ -93,6 +100,9 @@ export class NamedCell extends Context.Service<
     readonly current: (
       did: string
     ) => Effect.Effect<RetirementValue | undefined, XrpcFailure>;
+    readonly leftUnread: (
+      did: string
+    ) => Effect.Effect<typeof Retire.Unread.Encoded | null, XrpcFailure>;
     readonly presence: (did: string) => Effect.Effect<
       {
         readonly exists: boolean;
@@ -437,6 +447,30 @@ export const issuerHandlers = (
 
         return yield* Effect.void;
       });
+
+      const retirementReceipt = Effect.fn("Issuer.retirementReceipt")(
+        function* retirementReceipt(
+          did: string,
+          receipt: ReturnType<typeof retiredOutput>
+        ) {
+          const unread = yield* retirements.leftUnread(did).pipe(
+            Effect.timeout(UNREAD_WAIT),
+            Effect.tapError(() =>
+              Effect.logWarning("Unread letters not counted at retirement")
+            ),
+            Effect.option,
+            Effect.map(Option.filter(isUnread))
+          );
+
+          return yield* output(
+            Retire.Output,
+            Option.match(unread, {
+              onNone: () => receipt,
+              onSome: (value) => ({ ...receipt, unread: value }),
+            })
+          );
+        }
+      );
 
       const settledDirectoryRetirement = Effect.fn(
         "Issuer.settledDirectoryRetirement"
@@ -892,7 +926,7 @@ export const issuerHandlers = (
             : null;
 
           if (settled !== null) {
-            return yield* output(Retire.Output, settled);
+            return yield* retirementReceipt(did, settled);
           }
 
           const toRole =
@@ -939,8 +973,8 @@ export const issuerHandlers = (
             onlyDirectory
           );
 
-          return yield* output(
-            Retire.Output,
+          return yield* retirementReceipt(
+            did,
             retiredOutput({ ...retirement, did })
           );
         }),

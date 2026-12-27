@@ -20,6 +20,13 @@ import {
 import { AlarmSourcesOff } from "./alarm-config.ts";
 import { BACKUP_OWNER, backupCover } from "./alarm-maintenance.ts";
 import {
+  backupRunHours,
+  BUDGET_WARNING,
+  precopyAlarmSeconds,
+  precopyLimit,
+  precopyMaxLimit,
+} from "./backup-limits.ts";
+import {
   backupFailurePhase,
   backupRunning,
   backupRunReading,
@@ -38,6 +45,7 @@ import {
   RunwaySample,
   SLOT_DAYS_FLOOR,
   slotDays,
+  timeNights,
 } from "./runway.ts";
 import type { BackupNights, Point, SlotDays } from "./runway.ts";
 import {
@@ -152,6 +160,7 @@ export const Facts = Schema.Struct({
         failurePhase: Schema.optionalKey(Schema.String),
         memoryPeak: Schema.NullOr(Count),
         precopyCapacity: Schema.optionalKey(Schema.Boolean),
+        precopyMs: Schema.optionalKey(Count),
         publishPauses: Schema.optionalKey(Count),
         publishTimedOut: Schema.optionalKey(Schema.Boolean),
         publishWaitMs: Schema.optionalKey(Count),
@@ -498,6 +507,18 @@ const runwaySample = (facts: HealthFacts): typeof RunwaySample.Type => {
   };
 };
 
+const runTime = ({ endedAt, result, startedAt }: typeof Run.Type) => {
+  const ended = millis(endedAt);
+  const started = millis(startedAt);
+
+  return result === "success" &&
+    ended !== undefined &&
+    started !== undefined &&
+    ended > started
+    ? { runMs: ended - started }
+    : {};
+};
+
 export const withRunway = (
   facts: HealthFacts,
   previous: HealthDigest | undefined
@@ -507,7 +528,14 @@ export const withRunway = (
   const latest =
     lastRun?.size === undefined || lastRun.startedAt === null
       ? undefined
-      : { ...lastRun.size, at: lastRun.startedAt };
+      : {
+          ...lastRun.size,
+          at: lastRun.startedAt,
+          ...(lastRun.precopyMs === undefined
+            ? undefined
+            : { copyMs: lastRun.precopyMs }),
+          ...runTime(lastRun),
+        };
 
   return {
     ...facts,
@@ -558,7 +586,30 @@ const nextBackupStart = (facts: HealthFacts, now: number) => {
     : started + Math.max(1, Math.ceil((now - started) / day)) * day;
 };
 
-export const backupRunway = (facts: HealthFacts): BackupNights | undefined => {
+type BackupLimit = "copy" | "room" | "run";
+
+export type BackupLimits = Readonly<Record<BackupLimit, BackupNights>>;
+
+const limitTexts = {
+  copy: {
+    name: "copy time",
+    warning: (nights: number) =>
+      `backup copy stays under its ${Duration.toMinutes(precopyMaxLimit)} minutes for ${nights} more nights`,
+  },
+  room: {
+    name: "room",
+    warning: (nights: number) => `backup has room for ${nights} more nights`,
+  },
+  run: {
+    name: "whole run",
+    warning: (nights: number) =>
+      `backup stays under its ${backupRunHours} hours for ${nights} more nights`,
+  },
+};
+
+const limitOrder = ["room", "copy", "run"] as const;
+
+export const backupRunway = (facts: HealthFacts): BackupLimits | undefined => {
   const { sizes, splitDisks } = facts.backup;
   const { runway } = facts;
 
@@ -570,19 +621,52 @@ export const backupRunway = (facts: HealthFacts): BackupNights | undefined => {
   const nextStart = nextBackupStart(facts, now);
 
   if (nextStart === undefined) {
-    return { kind: "unknown", reason: "no next backup time" };
+    const unknown = { kind: "unknown", reason: "no next backup time" } as const;
+
+    return { copy: unknown, room: unknown, run: unknown };
   }
 
-  return backupNights({
-    free: pointsOf(runway, "dataFree"),
-    needs: sizes.map((size) => ({
+  const timed = (key: "copyMs" | "runMs") =>
+    sizes.map((size) => ({
       at: DateTime.toEpochMillis(size.at),
-      value: backupNeed(size, splitDisks === true),
-    })),
-    nextStart,
-    now,
-  });
+      ms: size[key],
+      value: size.bytes,
+    }));
+
+  return {
+    copy: timeNights({
+      limitMs: (bytes) => precopyAlarmSeconds(precopyLimit(bytes)) * 1000,
+      nextStart,
+      runs: timed("copyMs"),
+    }),
+    room: backupNights({
+      free: pointsOf(runway, "dataFree"),
+      needs: sizes.map((size) => ({
+        at: DateTime.toEpochMillis(size.at),
+        value: backupNeed(size, splitDisks === true),
+      })),
+      nextStart,
+      now,
+    }),
+    run: timeNights({
+      limitMs: () => Duration.toMillis(Duration.hours(backupRunHours)),
+      nextStart,
+      runs: timed("runMs"),
+    }),
+  };
 };
+
+const firstLimit = (left: BackupLimits) =>
+  limitOrder
+    .flatMap((limit) => {
+      const nights = left[limit];
+
+      return nights.kind === "measured"
+        ? [{ limit, nights: nights.nights }]
+        : [];
+    })
+    .toSorted((one, other) => one.nights - other.nights)
+    .at(0);
 
 const slotFindings = (left: SlotDays | undefined) => {
   if (left === undefined) {
@@ -600,20 +684,29 @@ const slotFindings = (left: SlotDays | undefined) => {
     : [];
 };
 
-const nightFindings = (left: BackupNights | undefined) => {
+const nightFindings = (left: BackupLimits | undefined) => {
   if (left === undefined) {
     return [];
   }
 
-  if (left.kind === "unknown") {
-    return [`backup nights unknown: ${left.reason}`];
-  }
+  const first = firstLimit(left);
 
-  return left.nights < BACKUP_NIGHTS_FLOOR
-    ? [
-        `backup has room for ${left.nights} more nights (limit ${BACKUP_NIGHTS_FLOOR})`,
-      ]
-    : [];
+  return [
+    ...limitOrder.flatMap((limit) => {
+      const nights = left[limit];
+
+      return nights.kind === "unknown"
+        ? [
+            `backup nights unknown (${limitTexts[limit].name}): ${nights.reason}`,
+          ]
+        : [];
+    }),
+    ...(first === undefined || first.nights >= BACKUP_NIGHTS_FLOOR
+      ? []
+      : [
+          `${limitTexts[first.limit].warning(first.nights)} (limit ${BACKUP_NIGHTS_FLOOR})`,
+        ]),
+  ];
 };
 
 const growthFindings = (facts: HealthFacts, limits: GrowthLimits): string[] => {
@@ -755,7 +848,7 @@ const backupFindings = (facts: HealthFacts): Findings => {
 
   if (lastRun.precopyCapacity === true) {
     warnings.push(
-      "backup precopy capacity exceeded; inspect storage throughput"
+      `backup copy used >${BUDGET_WARNING * 100}% of its time limit`
     );
   }
 
@@ -933,15 +1026,18 @@ const growthSummary = (digest: HealthDigest) => {
 
 const runwaySummary = (digest: HealthDigest) => {
   const slots = slotRunway(digest);
-  const nights = backupRunway(digest);
+  const limits = backupRunway(digest);
+  const nights = limits === undefined ? undefined : firstLimit(limits);
 
   return [
     ...(slots?.kind === "measured" && Number.isFinite(slots.days)
       ? [`slots last ${slots.days.toFixed(1)} days`]
       : []),
-    ...(nights?.kind === "measured"
-      ? [`backup room ${nights.nights} nights`]
-      : []),
+    ...(nights === undefined
+      ? []
+      : [
+          `backup fits ${nights.nights} nights (${limitTexts[nights.limit].name})`,
+        ]),
   ];
 };
 
@@ -1137,6 +1233,14 @@ export const backupSizeFrom = (journal: string) => {
   }
 
   return { size };
+};
+
+const precopyMsFrom = (journal: string) => {
+  const precopyMs = count(
+    /\bBACKUP_PHASE precopy (?<ms>\d+)\b/u.exec(journal)?.groups?.ms
+  );
+
+  return precopyMs === null ? {} : { precopyMs };
 };
 
 export const stopMsFrom = (journal: string) => {
@@ -1421,7 +1525,8 @@ export const collectHealth = Effect.fn("Nest.health")(function* collectHealth(
       run: {
         ...observed,
         memoryPeak: count(props.get("MemoryPeak")),
-        precopyCapacity: /\bBACKUP_PRECOPY_CAPACITY\b/u.test(journal),
+        precopyCapacity: /\bBACKUP_PRECOPY_CAPACITY elapsedMs=/u.test(journal),
+        ...precopyMsFrom(journal),
         ...publishReceiptFrom(journal),
         ...backupSizeFrom(journal),
         retentionRefused: retentionRefusedFrom(journal),

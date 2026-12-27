@@ -16,6 +16,7 @@ export interface Retirement {
   readonly name: string;
   readonly successor: string;
   readonly aliases: readonly string[];
+  readonly left: string;
 }
 
 export interface RetireOutcome {
@@ -29,8 +30,8 @@ const oneLine = (text: string) =>
     .replaceAll(/\s+/gu, " ")
     .trim();
 
-export const retiredLine = (name: string, successor: string) =>
-  oneLine(`ratking retired ${name} -> ${successor}`);
+export const retiredLine = (name: string, successor: string, left: string) =>
+  oneLine(`ratking retired ${name} -> ${successor} | ${left}`);
 
 export const refusedLine = (what: string, why: string, next: string) =>
   `ratking retire refused: ${oneLine(what)} | ${oneLine(why) || "no reason given"} | ${oneLine(next)}`;
@@ -84,7 +85,10 @@ export const againOutcome = (
   const wanted = args.trim();
 
   return wanted === prior.successor || prior.aliases.includes(wanted)
-    ? { line: retiredLine(prior.name, prior.successor), retired: prior }
+    ? {
+        line: retiredLine(prior.name, prior.successor, prior.left),
+        retired: prior,
+      }
     : refused(
         `${prior.name} already retired to ${prior.successor}`,
         "one retirement names one successor",
@@ -161,12 +165,13 @@ export const retireCommand = Effect.fn("RatKing.retireCommand")(
 
     const retirement: Retirement = {
       aliases: entry.aliases,
+      left: retired.left,
       name: retired.name,
       successor: retired.successor ?? entry.name,
     };
 
     return {
-      line: retiredLine(retirement.name, retirement.successor),
+      line: retiredLine(retirement.name, retirement.successor, retirement.left),
       retired: retirement,
     };
   },

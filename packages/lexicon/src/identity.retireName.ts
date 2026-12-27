@@ -2,6 +2,35 @@ import * as Schema from "effect/Schema";
 
 import * as Runtime from "./runtime.ts";
 
+export const UnreadFrom = Runtime.lexObject(
+  Schema.Struct({
+    count: Schema.Int.check(
+      Schema.isGreaterThanOrEqualTo(1),
+      Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
+    ),
+    did: Runtime.lexString({ format: "did", type: "string" }).pipe(
+      Schema.brand("Lexicon:did")
+    ),
+  })
+);
+
+export type UnreadFromValue = typeof UnreadFrom.Type;
+
+export const Unread = Runtime.lexObject(
+  Schema.Struct({
+    count: Schema.Int.check(
+      Schema.isGreaterThanOrEqualTo(0),
+      Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
+    ),
+    from: Schema.Array(UnreadFrom).check(
+      Schema.isMinLength(0),
+      Schema.isMaxLength(20)
+    ),
+  })
+);
+
+export type UnreadValue = typeof Unread.Type;
+
 export const Retirement = Runtime.lexObject(
   Schema.Struct({
     by: Runtime.lexString({ format: "did", type: "string" }).pipe(
@@ -22,6 +51,7 @@ export const Retirement = Runtime.lexObject(
     successor: Schema.optionalKey(
       Runtime.lexString({ maxLength: 128, type: "string" })
     ),
+    unread: Schema.optionalKey(Unread),
     updatedAt: Schema.optionalKey(
       Runtime.lexString({
         description:

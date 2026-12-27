@@ -324,7 +324,7 @@ it.prop(
       );
     }
 
-    const lines = feedLines(fact);
+    const lines = feedLines(fact, 0);
     expect(named(lines.join("\n"))).toEqual(
       letters
         .toReversed()
@@ -338,6 +338,75 @@ it.prop(
 );
 
 it.prop(
+  "A letter left in a retired mailbox never warns, but the digest keeps it on a line with its recipient, sender and age until it is gone",
+  [
+    Schema.Array(
+      Schema.Struct({ box: integer(0, 5), hours: integer(0, 160) })
+    ).check(Schema.isMaxLength(20)),
+    Schema.Array(integer(0, 5)),
+    epoch,
+  ],
+  ([found, retired, now]) => {
+    const letters = found.map(({ box, hours }, index) =>
+      letterOf(`letter-${index}`, now - hours * 60 * minute, {
+        judged: now,
+        recipient: `did:web:box-${box}.invalid`,
+        verdict: "skipped",
+      })
+    );
+
+    const fact = feedFact(
+      {
+        ...notes,
+        letters,
+        raised: now,
+        retired: Object.fromEntries(
+          retired.map((box) => [`did:web:box-${box}.invalid`, now])
+        ),
+      },
+      new Map([
+        ["did:web:sender.invalid", "some-desk"],
+        ...Array.from(
+          { length: 6 },
+          (_, box) => [`did:web:box-${box}.invalid`, `box-${box}`] as const
+        ),
+      ])
+    );
+
+    const reading = feedReadings(fact, now)["letters.skipped"];
+    const active = found.filter(({ box }) => !retired.includes(box)).length;
+
+    expect(reading.status).toBe(active === 0 ? "ok" : "firing");
+
+    if (reading.status === "firing") {
+      expect(reading.evidence).toContain(`${active} waiting although`);
+      expect(
+        retired.some((box) => reading.evidence.includes(`box-${box}`))
+      ).toBe(false);
+    }
+
+    const lines = feedLines(fact, now);
+    expect(lines).toHaveLength(found.length);
+
+    for (const [index, { box, hours }] of found.entries()) {
+      const age =
+        hours < 48 ? `${hours} h old` : `${Math.floor(hours / 24)} days old`;
+
+      const own = lines.filter((line) =>
+        line.includes(`: letter-${index} from some-desk at `)
+      );
+
+      expect(own).toHaveLength(1);
+      expect(own[0]?.split(": letter-")[0]).toBe(
+        retired.includes(box)
+          ? `passed-over letter in the retired mailbox box-${box}, ${age}`
+          : `passed-over letter in box-${box}`
+      );
+    }
+  }
+);
+
+it.prop(
   "The digest says when the check has no result, is catching up or holds a full mailbox",
   [Schema.Boolean, Schema.Boolean, Schema.Boolean],
   ([behind, doubt, full]) => {
@@ -346,11 +415,11 @@ it.prop(
       new Map([["did:web:a.invalid", "box-a"]])
     );
 
-    const lines = feedLines(fact);
+    const lines = feedLines(fact, 0);
     expect(lines).toHaveLength(Number(behind || doubt) + Number(full));
     expect(lines.join("\n").includes("catching up")).toBe(behind || doubt);
     expect(lines.join("\n").includes("box-a")).toBe(full);
-    expect(feedLines(null)).toHaveLength(1);
+    expect(feedLines(null, 0)).toHaveLength(1);
     expect(feedReadings(fact, 0)["letters.skipped"].status).toBe(
       behind || doubt ? "unknown" : "ok"
     );

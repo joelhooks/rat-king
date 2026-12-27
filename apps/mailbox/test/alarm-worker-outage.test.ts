@@ -2,7 +2,7 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import * as Traffic from "@rat-king/lexicon/mailbox.listTraffic";
-import { Effect, FileSystem, Layer, Schema } from "effect";
+import { Console, Effect, FileSystem, Layer, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import { expect, vi } from "vitest";
 
@@ -19,7 +19,7 @@ import {
   prepareAlarmDeliveries,
   withAlarmMailTransport,
 } from "../../../stacks/nest/alarm-mail.ts";
-import { emptyJournal } from "../../../stacks/nest/alarm.ts";
+import { emptyJournal, recipientNames } from "../../../stacks/nest/alarm.ts";
 import { ShipSettings } from "../../../stacks/nest/ship-config.ts";
 import { FleetError, StageConfig } from "../../../stacks/nest/stage-config.ts";
 import { secretStoreLayer } from "../cli/secrets.ts";
@@ -106,11 +106,22 @@ it.effect.prop(
         })
       );
 
+      const logged: string[] = [];
+
       const worker = yield* alarmWorker(
         config,
         Effect.fail(new FleetError({ reason: "Health unavailable" })),
         Effect.succeed(null)
-      ).pipe(Effect.provide(systemd), Effect.forkScoped);
+      ).pipe(
+        Effect.provide(systemd),
+        Effect.provideService(Console.Console, {
+          ...console,
+          info: (line: string) => {
+            logged.push(line);
+          },
+        }),
+        Effect.forkScoped
+      );
 
       const recorded = readAlarmHeartbeat(state).pipe(
         Effect.map((heartbeat) => (heartbeat?.at ?? 0) >= START)
@@ -126,6 +137,12 @@ it.effect.prop(
       }
 
       expect(worker.pollUnsafe()).toBeUndefined();
+      expect(logged).toContain(
+        JSON.stringify({
+          alarm: "recipients",
+          names: recipientNames(config.alarm),
+        })
+      );
       expect(requests).toBeGreaterThan(1);
       expect(yield* readAlarmHeartbeat(state)).toMatchObject({
         consecutiveFailures: 0,

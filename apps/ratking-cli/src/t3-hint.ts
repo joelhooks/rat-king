@@ -1,4 +1,4 @@
-import { Effect, FileSystem, Path } from "effect";
+import { Effect, FileSystem, Path, Predicate } from "effect";
 
 import type { journal } from "./t3-journal.ts";
 import { RelayFault } from "./t3-wake.ts";
@@ -8,6 +8,10 @@ const lifetime = 5 * 60_000;
 
 const hintGap = 10 * 60_000;
 
+const lookGap = 60_000;
+
+const askPatience = 30 * 60_000;
+
 interface Hint {
   readonly afterSeq: number;
   readonly arrivedAt: number;
@@ -15,7 +19,8 @@ interface Hint {
   readonly sender: string;
 }
 
-interface UrgentMail {
+export interface WaitingMail {
+  readonly ask: boolean;
   readonly id: string;
   readonly seenAt: number;
   readonly sender: string;
@@ -30,7 +35,7 @@ const shortName = (sender: string) =>
 const seconds = (ms: number) => Math.floor(ms / 1000);
 
 const hintFault = () =>
-  new RelayFault({ reason: "Could not use the urgent mail hint folder" });
+  new RelayFault({ reason: "Could not use the mail hint folder" });
 
 export const hintFolder = Effect.fn("T3Relay.hintFolder")(function* hintFolder(
   state: string
@@ -85,19 +90,91 @@ export type HintFolder = Pick<
   "leave" | "remove" | "state"
 >;
 
-export const urgentHints = ({
+type Seen = Effect.Success<ReturnType<ReturnType<typeof t3>["mailSeen"]>>;
+
+export const turnHints = ({
   adapter,
   folder,
   name,
   receipts,
+  replies,
   thread,
 }: {
-  readonly adapter: Pick<ReturnType<typeof t3>, "hookSession">;
+  readonly adapter: Pick<ReturnType<typeof t3>, "hookSession" | "mailSeen">;
   readonly folder: HintFolder;
   readonly name: string;
   readonly receipts: Pick<ReturnType<typeof journal>, "notice" | "noted">;
+  readonly replies: Effect.Effect<readonly { readonly replyTo?: string }[]>;
   readonly thread: string;
 }) => {
+  let lookedAt = Number.NEGATIVE_INFINITY;
+
+  let answered: ReadonlySet<string> = new Set();
+
+  let seen: ReadonlyMap<string, "listed" | "opened" | "unseen"> = new Map();
+
+  const isLate = ({ ask, id, seenAt }: WaitingMail, now: number) =>
+    ask && seen.get(id) === "listed" && now - seenAt >= askPatience;
+
+  const isNews = (mail: WaitingMail, now: number) =>
+    (seen.get(mail.id) ?? "unseen") === "unseen" ||
+    (isLate(mail, now) && !answered.has(mail.id));
+
+  const look = Effect.fn("T3Relay.lookForSeen")(function* look(
+    news: readonly WaitingMail[],
+    now: number
+  ) {
+    const found = yield* adapter
+      .mailSeen(
+        thread,
+        Math.min(...news.map(({ seenAt }) => seenAt)),
+        news.map(({ id }) => id)
+      )
+      .pipe(Effect.orElseSucceed((): Seen => new Map()));
+
+    seen = new Map([
+      ...seen,
+      ...news.map(
+        ({ id }) => [id, found.get(id) ?? seen.get(id) ?? "unseen"] as const
+      ),
+    ]);
+
+    if (news.some((mail) => isLate(mail, now))) {
+      answered = new Set(
+        (yield* replies).flatMap(({ replyTo }) =>
+          replyTo === undefined ? [] : [replyTo]
+        )
+      );
+    }
+
+    lookedAt = now;
+  });
+
+  const unseen = Effect.fn("T3Relay.unseenMail")(function* unseen(
+    waiting: readonly WaitingMail[],
+    now: number
+  ) {
+    const ids = new Set(waiting.map(({ id }) => id));
+
+    seen = new Map([...seen].filter(([id]) => ids.has(id)));
+
+    const news = waiting.filter((mail) => isNews(mail, now));
+
+    if (
+      news.length > 0 &&
+      (now < lookedAt ||
+        now - lookedAt >= lookGap ||
+        news.some(
+          (mail) =>
+            !seen.has(mail.id) || isLate(mail, now) !== isLate(mail, lookedAt)
+        ))
+    ) {
+      yield* look(news, now);
+    }
+
+    return news.filter((mail) => isNews(mail, now));
+  });
+
   let left:
     | { readonly ids: readonly string[]; readonly session: string }
     | undefined;
@@ -123,8 +200,8 @@ export const urgentHints = ({
 
     yield* Effect.logInfo(
       state === "shown"
-        ? "T3 relay told a running turn about urgent mail"
-        : "T3 relay's urgent mail hint was taken but not shown; it will try again",
+        ? "T3 relay told a running turn about waiting mail"
+        : "T3 relay's mail hint was taken but not shown; it will try again",
       { mail: left.ids, name }
     );
     yield* folder.remove(left.session);
@@ -133,26 +210,33 @@ export const urgentHints = ({
   });
 
   const find = Effect.fn("T3Relay.findHint")(function* find(
-    urgent: readonly UrgentMail[],
+    waiting: readonly WaitingMail[],
+    skipSeen: boolean,
     now: number
   ) {
-    const news: UrgentMail[] = [];
+    const untold: WaitingMail[] = [];
 
-    for (const mail of urgent) {
+    for (const mail of waiting) {
       if (!(yield* receipts.notice(name, shownKey(mail.id)))) {
-        news.push(mail);
+        untold.push(mail);
       }
     }
 
-    const [first, ...others] = news;
-
-    if (first === undefined || (now >= takenAt && now - takenAt < hintGap)) {
+    if (untold.length === 0 || (now >= takenAt && now - takenAt < hintGap)) {
       return null;
     }
 
     const session = yield* adapter.hookSession(thread);
 
     if (session === null) {
+      return null;
+    }
+
+    const news = skipSeen ? yield* unseen(untold, now) : untold;
+
+    const [first, ...others] = news;
+
+    if (first === undefined) {
       return null;
     }
 
@@ -174,13 +258,14 @@ export const urgentHints = ({
     };
   });
 
-  return Effect.fn("T3Relay.hintUrgent")(function* hintUrgent(
-    urgent: readonly UrgentMail[],
+  return Effect.fn("T3Relay.hintTurn")(function* hintTurn(
+    waiting: readonly WaitingMail[],
+    skipSeen: boolean,
     now: number
   ) {
     yield* settle(now);
 
-    const next = yield* find(urgent, now);
+    const next = yield* find(waiting, skipSeen, now);
 
     if (left !== undefined && left.session !== next?.session) {
       yield* folder.remove(left.session);
@@ -192,4 +277,26 @@ export const urgentHints = ({
       left = next;
     }
   });
+};
+
+const codePlace = /^\s+at .*?(?<place>[\w.-]+\.[cm]?[jt]s:\d+):\d+\)?$/u;
+
+export const crashCause = (error: Error) => {
+  const [message = "", name = "", stack = ""] = [
+    error.message,
+    error.name,
+    error.stack,
+  ].map((part) => (Predicate.isString(part) ? part : ""));
+
+  const places = stack
+    .slice(stack.indexOf(message) + message.length)
+    .split("\n")
+    .filter((line) => !line.includes("node_modules"))
+    .flatMap((line) => codePlace.exec(line)?.groups?.place ?? [])
+    .slice(0, 3);
+
+  return [
+    /^\w{1,40}$/u.test(name) ? name : "Error",
+    ...(places.length === 0 ? [] : ["at", places.join(", ")]),
+  ].join(" ");
 };

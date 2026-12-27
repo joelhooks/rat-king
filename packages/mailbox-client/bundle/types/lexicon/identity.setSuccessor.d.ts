@@ -14,6 +14,13 @@ export declare const Output: Runtime.LexObject<Schema.Struct<{
     readonly observedAt: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:datetime">>;
     readonly retiredAt: Schema.brand<Schema.String, "Lexicon:datetime">;
     readonly successor: Schema.optionalKey<Schema.String>;
+    readonly unread: Schema.optionalKey<Runtime.LexObject<Schema.Struct<{
+        readonly count: Schema.Int;
+        readonly from: Schema.$Array<Runtime.LexObject<Schema.Struct<{
+            readonly count: Schema.Int;
+            readonly did: Schema.brand<Schema.String, "Lexicon:did">;
+        }>>>;
+    }>>>;
     readonly updatedAt: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:datetime">>;
 }>>;
 export type OutputValue = typeof Output.Type;
@@ -45,6 +52,13 @@ export declare const Method: {
         readonly observedAt: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:datetime">>;
         readonly retiredAt: Schema.brand<Schema.String, "Lexicon:datetime">;
         readonly successor: Schema.optionalKey<Schema.String>;
+        readonly unread: Schema.optionalKey<Runtime.LexObject<Schema.Struct<{
+            readonly count: Schema.Int;
+            readonly from: Schema.$Array<Runtime.LexObject<Schema.Struct<{
+                readonly count: Schema.Int;
+                readonly did: Schema.brand<Schema.String, "Lexicon:did">;
+            }>>>;
+        }>>>;
         readonly updatedAt: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:datetime">>;
     }>>;
     readonly outputEncoding: "application/json";

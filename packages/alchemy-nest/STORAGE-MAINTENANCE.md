@@ -31,6 +31,14 @@ Keep `/.well-known/celld/health` and its `200 {"ok":true}` contract unchanged. D
 
 It performs **only GET** against the existing loopback master `/dir/status`. JSON includes `observedAt`, `freeVolumeSlots`, `maxVolumeSlots`, `defaultCollectionWritableVolumes` and `alarm`. The writable count matches the empty collection, replication `000`, no-TTL layout. This is the master's current writability view, **not** a successful conditional-write proof and not a check of all bucket collections.
 
+`diagnose` also prints `startOrder` and `storeStartedAt`. They say which part of the running store came up first:
+
+- `right`: the volume server, then the filer. The next stop is clean.
+- `wrong`: the filer first. Mail works, but SeaweedFS 4.48 stops its parts in reverse order, so at the next stop the filer can wait for a volume server that is already gone, until systemd kills the store after 90 seconds.
+- `unknown`: systemd or the journal gave no clear answer, or one of the two lines is missing. The journal is kept for a day or two on a busy host, so a store that has run for longer reads `unknown` even if its start was right. Judge `unknown` only within the first hour after `storeStartedAt`.
+
+It reads two log lines of the current start only, from its first five minutes, through `systemctl show` and `journalctl`. `startOrder` never changes `alarm` or the exit code.
+
 Proposed hawk cadence: one minute. Alert immediately on `alarm` (free slots **<= 64**, or zero default writable volumes with free slots **< 16**), command failure or unavailable/stale diagnostics. Zero writable volumes with plenty of free slots is not an alarm: the master grows a volume on the first assign. Exit 0 means the counters passed; exit 1 means alarm or unavailable. Treat a missing/malformed signal as unhealthy, never as zero usage. The desk relays this proposal; this packet does not change the hawk.
 
 The hourly retention pass also prints this signal to the journal. At or below the instance's slot floor, `retain` warns with the free slots, maximum, floor and shortfall, then exits 0 if retention and diagnostics succeeded. `diagnose` still exits 1 for the same alarm. Celld's `ExecStopPost` runs the read-only diagnostic on every exit, including startup failure. If free slots are at or below 64, the journal says `storage free-volume slots at or below threshold 64`; if the default collection has no writable volume but slots remain, it says `no writable default-collection volume yet; will grow on first write`. The original celld exception remains intact. The diagnostic's exit status is ignored for celld, preserving its existing failure exit and restart policy.

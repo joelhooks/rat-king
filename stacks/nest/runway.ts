@@ -16,6 +16,8 @@ const MOST_NIGHTS = 60;
 
 const KEEP_SIZES = 8;
 
+const SPEED_RUNS = 3;
+
 export const SLOT_DAYS_FLOOR = 14;
 
 export const BACKUP_NIGHTS_FLOOR = 5;
@@ -31,7 +33,9 @@ export const RunwaySample = Schema.Struct({
 export const BackupSize = Schema.Struct({
   at: Schema.DateTimeUtcFromString,
   bytes: Count,
+  copyMs: Schema.optionalKey(Count),
   entries: Count,
+  runMs: Schema.optionalKey(Count),
 });
 
 export interface Point {
@@ -133,6 +137,61 @@ export type BackupNights =
   | Unknown
   | { readonly kind: "measured"; readonly nights: number };
 
+const nightsUntil = (fits: (night: number) => boolean): BackupNights => ({
+  kind: "measured",
+  nights:
+    Array.from({ length: MOST_NIGHTS }, (_, night) => night).find(
+      (night) => !fits(night)
+    ) ?? MOST_NIGHTS,
+});
+
+const firstNightAfter = (last: number, nextStart: number) =>
+  Math.max(1, Math.round((nextStart - last) / DAY_MS));
+
+export interface TimedRun extends Point {
+  readonly ms: number | undefined;
+}
+
+interface TimeInput {
+  readonly limitMs: (bytes: number) => number;
+  readonly nextStart: number;
+  readonly runs: readonly TimedRun[];
+}
+
+export const timeNights = ({
+  limitMs,
+  nextStart,
+  runs,
+}: TimeInput): BackupNights => {
+  const growth = usePerMs(runs, backups);
+  const size = runs.at(-1);
+
+  if (size === undefined || growth.kind === "unknown") {
+    return {
+      kind: "unknown",
+      reason: `backup sizes: ${growth.kind === "unknown" ? growth.reason : "none"}`,
+    };
+  }
+
+  const paces = runs
+    .flatMap(({ ms, value }) =>
+      ms === undefined || value === 0 ? [] : [ms / value]
+    )
+    .slice(-SPEED_RUNS);
+
+  if (paces.length === 0) {
+    return { kind: "unknown", reason: "no backup time measured yet" };
+  }
+
+  const firstNight = firstNightAfter(size.at, nextStart);
+
+  return nightsUntil((night) => {
+    const bytes = size.value + growth.rate * DAY_MS * (firstNight + night);
+
+    return Math.max(...paces) * bytes < limitMs(bytes);
+  });
+};
+
 interface NightsInput {
   readonly free: readonly Point[];
   readonly needs: readonly Point[];
@@ -177,9 +236,9 @@ export const backupNights = ({
     };
   }
 
-  const firstNight = Math.max(1, Math.round((nextStart - size.at) / DAY_MS));
+  const firstNight = firstNightAfter(size.at, nextStart);
 
-  const fits = (night: number) => {
+  return nightsUntil((night) => {
     const start = nextStart + night * DAY_MS;
 
     const missingBytes =
@@ -188,16 +247,7 @@ export const backupNights = ({
       (room.value - used.rate * (start - room.at));
 
     return missingBytes < 0.5;
-  };
-
-  const refused = Array.from({ length: MOST_NIGHTS }, (_, night) => night).find(
-    (night) => !fits(night)
-  );
-
-  return {
-    kind: "measured",
-    nights: refused ?? MOST_NIGHTS,
-  };
+  });
 };
 
 export const keepSamples = <A>(
@@ -222,11 +272,18 @@ export const keepSizes = (
   sizes: readonly (typeof BackupSize.Type)[],
   latest: typeof BackupSize.Type | undefined
 ) => {
-  const last = sizes.at(-1);
+  if (latest === undefined) {
+    return sizes;
+  }
 
-  return latest === undefined ||
-    (last !== undefined &&
-      DateTime.toEpochMillis(latest.at) <= DateTime.toEpochMillis(last.at))
+  const at = DateTime.toEpochMillis(latest.at);
+
+  const startOf = (size: typeof BackupSize.Type) =>
+    DateTime.toEpochMillis(size.at);
+
+  return sizes.some((size) => startOf(size) > at)
     ? sizes
-    : [...sizes, latest].slice(-KEEP_SIZES);
+    : [...sizes.filter((size) => startOf(size) < at), latest].slice(
+        -KEEP_SIZES
+      );
 };

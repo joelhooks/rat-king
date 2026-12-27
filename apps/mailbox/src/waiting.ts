@@ -1,7 +1,7 @@
 import type * as Confirm from "@rat-king/lexicon/mailbox.confirmListing";
 import type * as Waiting from "@rat-king/lexicon/mailbox.listWaiting";
 import type * as State from "@rat-king/lexicon/mailbox.waitingState";
-import { Clock, Effect } from "effect";
+import { Array as Arr, Clock, Effect, Order } from "effect";
 
 import { failure } from "./failure.ts";
 import { wireMessage } from "./inbox-page.ts";
@@ -9,9 +9,11 @@ import { validLease } from "./lease.ts";
 import { MailboxStore } from "./store.ts";
 import type { Message, ReadTransaction } from "./store.ts";
 
+const pastDue = (expiresAt: string | undefined, now: number) =>
+  expiresAt !== undefined && Date.parse(expiresAt) <= now;
+
 const expired = ({ envelope }: Message, now: number) =>
-  envelope.aad.expiresAt !== undefined &&
-  Date.parse(envelope.aad.expiresAt) <= now;
+  pastDue(envelope.aad.expiresAt, now);
 
 const listedBy = (tx: ReadTransaction) => {
   const mark = tx.listing();
@@ -22,6 +24,46 @@ const listedBy = (tx: ReadTransaction) => {
     message.admission.seq <= mark.throughSeq &&
     !expired(message, mark.listedAt) &&
     !exceptions.has(message.admission.seq);
+};
+
+export const UNREAD_ROWS = 10_000;
+
+export const UNREAD_SENDERS = 20;
+
+interface SenderCount {
+  readonly count: number;
+  readonly did: string;
+}
+
+const mostFirst = Order.combine(
+  Order.flip(Order.mapInput(Order.Number, (row: SenderCount) => row.count)),
+  Order.mapInput(Order.String, (row: SenderCount) => row.did)
+);
+
+export const leftUnread = (tx: ReadTransaction, now: number) => {
+  const rows = tx.openLetters(UNREAD_ROWS + 1);
+
+  if (rows.length > UNREAD_ROWS) {
+    return null;
+  }
+
+  const senders = rows
+    .filter(({ expiresAt }) => !pastDue(expiresAt ?? undefined, now))
+    .map(({ sender }) => sender);
+
+  const counts = new Map<string, number>();
+
+  for (const sender of senders) {
+    counts.set(sender, (counts.get(sender) ?? 0) + 1);
+  }
+
+  return {
+    count: senders.length,
+    from: Arr.sort(
+      Array.from(counts, ([did, count]) => ({ count, did })),
+      mostFirst
+    ).slice(0, UNREAD_SENDERS),
+  };
 };
 
 const snapshotHead = (tx: ReadTransaction, through: number | undefined) => {

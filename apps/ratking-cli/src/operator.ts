@@ -1,7 +1,8 @@
-import { settingsLayer } from "@rat-king/ratking-client/config";
+import { Settings, settingsLayer } from "@rat-king/ratking-client/config";
 import { Directory, directoryLayer } from "@rat-king/ratking-client/directory";
 import {
   retireSelf,
+  leftLine,
   SelfRetireError,
 } from "@rat-king/ratking-client/retirement";
 import { secretStoreLayer as localSecretStoreLayer } from "@rat-king/ratking-client/secrets";
@@ -91,6 +92,17 @@ export const retireAsName = Effect.fn("RatkingCli.retireAsName")(
   }
 );
 
+export const printRetired = Effect.fn("RatkingCli.printRetired")(
+  function* printRetired(
+    receipt: Effect.Success<ReturnType<typeof retireAsName>>
+  ) {
+    const settings = yield* Settings;
+
+    yield* Console.log(JSON.stringify(receipt));
+    yield* Console.error(leftLine(settings, receipt));
+  }
+);
+
 const selfRetireLayer = Layer.mergeAll(
   localSecretStoreLayer,
   directoryLayer,
@@ -121,7 +133,8 @@ const retireCommand = Command.make(
         Effect.provide(selfRetireLayer),
         Effect.matchEffect({
           onFailure: (fault) => refuse(false, "retire", { as: name }, fault),
-          onSuccess: (result) => Console.log(JSON.stringify(result)),
+          onSuccess: (result) =>
+            printRetired(result).pipe(Effect.provide(settingsLayer)),
         })
       );
     }
@@ -131,7 +144,9 @@ const retireCommand = Command.make(
       args.successor
     ).pipe(
       Effect.provide([FetchHttpClient.layer, secretStoreLayer({})]),
-      Effect.flatMap((result) => Console.log(JSON.stringify(result)))
+      Effect.flatMap((result) =>
+        printRetired(result).pipe(Effect.provide(settingsLayer))
+      )
     );
   }
 ).pipe(

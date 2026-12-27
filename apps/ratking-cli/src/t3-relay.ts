@@ -47,6 +47,7 @@ import {
   Option,
   Queue,
   Path,
+  Predicate,
   Random,
   Schedule,
   Schema,
@@ -66,7 +67,7 @@ import {
   wakePlan,
 } from "./t3-attend.ts";
 import type { Judged } from "./t3-attend.ts";
-import { hintFolder, urgentHints } from "./t3-hint.ts";
+import { crashCause, hintFolder, turnHints } from "./t3-hint.ts";
 import type { HintFolder } from "./t3-hint.ts";
 import {
   isSavedSettle,
@@ -112,15 +113,18 @@ const ThreadKeys = Schema.fromJsonString(
 
 const RelayConfig = Schema.fromJsonString(
   Schema.Struct({
+    hints: Schema.optionalKey(Schema.Unknown),
     maxHoldMinutes: Schema.optionalKey(PositiveInt),
     noticeDesk: Schema.optionalKey(AgentName),
     personSenders: Schema.optionalKey(Schema.Array(AgentName)),
     probeSeat: Schema.optionalKey(ProbeSeat),
     probeSocket: Schema.optionalKey(Schema.NonEmptyString),
     quietMinutes: Schema.optionalKey(PositiveInt),
+    sideTaskHintMinutes: Schema.optionalKey(Schema.Unknown),
     switchNote: Schema.optionalKey(Schema.Unknown),
     threadAllowlist: Schema.optionalKey(Schema.Array(AgentName)),
     threads: Schema.optionalKey(Schema.Record(AgentName, Policy)),
+    unusedQuietMinutes: Schema.optionalKey(Schema.Unknown),
     urgentHintMinutes: Schema.optionalKey(Schema.Unknown),
     wakesPerHour: Schema.optionalKey(PositiveInt),
   })
@@ -271,14 +275,24 @@ const hourlyCap = (config: typeof RelayConfig.Type, name: string) => {
   return Schema.is(PositiveInt)(own) ? own : (config.wakesPerHour ?? 6);
 };
 
-const hintPatience = (config: typeof RelayConfig.Type, name: string) => {
+const hintsAllowed = (config: typeof RelayConfig.Type, name: string) =>
+  (config.hints === undefined || config.hints === "on") &&
+  wakeEnabled(config, name);
+
+const hintPatience = (
+  config: typeof RelayConfig.Type,
+  name: string,
+  forSideTask: boolean
+) => {
   const own = config.threads?.[name]?.urgentHintMinutes;
 
-  const minutes = own === undefined ? config.urgentHintMinutes : own;
+  const general = forSideTask
+    ? config.sideTaskHintMinutes
+    : config.urgentHintMinutes;
 
-  return Schema.is(PositiveInt)(minutes) && wakeEnabled(config, name)
-    ? minutes * 60_000
-    : undefined;
+  const minutes = own === undefined ? general : own;
+
+  return Schema.is(PositiveInt)(minutes) ? minutes * 60_000 : undefined;
 };
 
 const noticeDesks = (
@@ -450,6 +464,7 @@ interface SeatOptions {
     | "acceptedRun"
     | "check"
     | "hookSession"
+    | "mailSeen"
     | "openRequests"
     | "printedBy"
     | "projection"
@@ -459,6 +474,7 @@ interface SeatOptions {
     | "savedMessage"
     | "saves"
     | "send"
+    | "sideTask"
   >;
   readonly follow: (
     deliver: HeldDelivery,
@@ -609,13 +625,22 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       return receipts.begin(...attempt);
     });
 
-  const hintUrgent = urgentHints({
+  const hintTurn = turnHints({
     adapter,
     folder: hints,
     name,
     receipts,
+    replies,
     thread,
   });
+
+  let knownSideTask: boolean | undefined;
+
+  const isSideTask = Effect.gen(function* isSideTask() {
+    knownSideTask ??= yield* adapter.sideTask(thread);
+
+    return knownSideTask;
+  }).pipe(Effect.orElseSucceed(() => false));
 
   let alarmDesk = record.desk;
 
@@ -1321,7 +1346,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       inboxVersion !== version ||
       !(yield* begin(
         name,
-        { ...checks, quietMs: quiet ? quietMs : 0 },
+        { ...checks, quietMs: quiet ? quietMs : checks.quietMs },
         ids,
         marker,
         { startsSaved, urgent: priority, urgentIds: urgentIn(batch, plan) }
@@ -1381,6 +1406,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       quietMs,
       saveDue,
       unread,
+      unusedQuietMs,
       urgentSenders,
       version,
     }: {
@@ -1395,6 +1421,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
       readonly quietMs: number;
       readonly saveDue: boolean;
       readonly unread: readonly UnreadMail[];
+      readonly unusedQuietMs: number | undefined;
       readonly urgentSenders: readonly string[];
       readonly version: number;
     }) {
@@ -1420,6 +1447,7 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
         prioritySender:
           prioritySent || unread.some((saved) => saved.prioritySender === 1),
         seat: name,
+        unusedQuietMs,
         urgent: priority,
       });
 
@@ -1973,40 +2001,72 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
     }
   );
 
+  const hintCrashes = new Set<string>();
+
   const tellTurn = Effect.fn("T3Relay.tellTurn")(function* tellTurn(
     batch: readonly {
       readonly judged: Judged;
       readonly mail: Peeked;
     }[],
-    patience: number | undefined,
+    config: typeof RelayConfig.Type,
     now: number
   ) {
-    const urgentHeld = batch.flatMap(({ judged, mail }) =>
-      judged.urgent && isHeld(mail.received.id)
+    if (!hintsAllowed(config, name)) {
+      yield* hintTurn([], false, now);
+
+      return;
+    }
+
+    const everyLetter =
+      Schema.is(PositiveInt)(config.sideTaskHintMinutes) && (yield* isSideTask);
+
+    const patience = hintPatience(config, name, everyLetter);
+
+    const stillHeld = batch.flatMap(({ judged, mail: { received, seq } }) =>
+      isHeld(received.id) &&
+      (judged.urgent ||
+        (everyLetter &&
+          Verdicts.$is("Now")(judged.verdict) &&
+          direct(received)))
         ? [
             {
-              id: mail.received.id,
+              ask: !("record" in received) && received.kind === "ask",
+              id: received.id,
               seenAt: judged.seenAt,
-              sender: mail.received.from,
-              seq: mail.seq,
+              sender: received.from,
+              seq,
             },
           ]
         : []
     );
 
-    const urgentSaved = (yield* receipts.unread(name)).flatMap(
-      ({ mailId, seenAt, sender, seq, urgent: isUrgent, wokenAt }) =>
-        isUrgent === 1 && wokenAt === null && sender !== null && seq !== null
-          ? [{ id: mailId, seenAt, sender, seq }]
+    const saved = (yield* receipts.unread(name)).flatMap(
+      ({
+        kind,
+        mailId,
+        quiet,
+        role,
+        seenAt,
+        sender,
+        seq,
+        urgent: isUrgent,
+        wokenAt,
+      }) =>
+        (isUrgent === 1 || (everyLetter && role === "to" && quiet !== 1)) &&
+        wokenAt === null &&
+        sender !== null &&
+        seq !== null
+          ? [{ ask: kind === "ask", id: mailId, seenAt, sender, seq }]
           : []
     );
 
-    yield* hintUrgent(
+    yield* hintTurn(
       patience === undefined
         ? []
-        : [...urgentHeld, ...urgentSaved].filter(
+        : [...stillHeld, ...saved].filter(
             ({ seenAt }) => now - seenAt >= patience
           ),
+      everyLetter,
       now
     );
   });
@@ -2147,9 +2207,10 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
           })),
         ];
 
+        const underHalfCap = bar.recent < cap / 2;
+
         const pastMaxHold =
-          bar.recent < cap / 2 &&
-          ages.some(({ seenAt }) => now - seenAt >= maxHoldMs);
+          underHalfCap && ages.some(({ seenAt }) => now - seenAt >= maxHoldMs);
 
         const pastUrgentPatience = ages.some(
           ({ seenAt, urgent: isUrgent }) =>
@@ -2174,6 +2235,10 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
               now - seenAt >= (isUrgent ? urgentPatience : maxHoldMs)
           ),
           unread: unwoken,
+          unusedQuietMs:
+            underHalfCap && Schema.is(PositiveInt)(config.unusedQuietMinutes)
+              ? config.unusedQuietMinutes * 60_000
+              : undefined,
           urgentSenders,
           version,
         });
@@ -2214,16 +2279,32 @@ export const relaySeat = Effect.fn("T3Relay.seat")(function* relaySeat({
 
     yield* tellTurn(
       batch.map(({ item, judged }) => ({ judged, mail: item.mail })),
-      hintPatience(config, name),
+      config,
       now
     ).pipe(
       Effect.tapError(({ reason }) =>
-        Effect.logWarning("T3 relay could not hint at urgent mail", {
+        Effect.logWarning("T3 relay could not hint at waiting mail", {
           name,
           reason,
         })
       ),
-      Effect.ignore
+      Effect.ignore,
+      Effect.catchDefect((defect) => {
+        const cause = Predicate.isError(defect)
+          ? crashCause(defect)
+          : "not an error";
+
+        if (hintCrashes.has(cause)) {
+          return Effect.void;
+        }
+
+        hintCrashes.add(cause);
+
+        return Effect.logError("T3 relay's mail hints crashed; mail goes on", {
+          cause,
+          name,
+        });
+      })
     );
 
     yield* saveNotices;
@@ -2501,17 +2582,24 @@ export const configuration = Effect.gen(function* configuration() {
       )
     );
 
-  const warnHint = (
-    { urgentHintMinutes }: Pick<typeof Policy.Type, "urgentHintMinutes">,
+  const warnMinutes = (
+    setting: "sideTaskHintMinutes" | "urgentHintMinutes",
+    minutes: (typeof Policy.Type)["urgentHintMinutes"],
     thread: string
   ) =>
-    urgentHintMinutes === undefined ||
-    urgentHintMinutes === 0 ||
-    Schema.is(PositiveInt)(urgentHintMinutes)
+    minutes === undefined || minutes === 0 || Schema.is(PositiveInt)(minutes)
       ? Effect.void
       : warnThread(
-          "T3 relay found an urgentHintMinutes that isn't a whole number above zero; hints are off there",
+          `T3 relay found ${setting === "urgentHintMinutes" ? "an" : "a"} ${setting} that isn't a whole number above zero; hints are off there`,
           thread
+        );
+
+  const warnSwitch = ({ hints }: typeof RelayConfig.Type) =>
+    hints === undefined || hints === "on" || hints === "off"
+      ? Effect.void
+      : warnThread(
+          "T3 relay found a value for hints that isn't on or off; hints are off there",
+          "every thread"
         );
 
   const read = readConfiguration.pipe(
@@ -2539,10 +2627,36 @@ export const configuration = Effect.gen(function* configuration() {
           );
         }
 
-        yield* warnHint(config, "every thread");
+        yield* warnSwitch(config);
+
+        if (
+          config.unusedQuietMinutes !== undefined &&
+          config.unusedQuietMinutes !== 0 &&
+          !Schema.is(PositiveInt)(config.unusedQuietMinutes)
+        ) {
+          yield* warnThread(
+            "T3 relay found an unusedQuietMinutes that isn't a whole number above zero; the usual quiet window applies",
+            "every thread"
+          );
+        }
+
+        yield* warnMinutes(
+          "sideTaskHintMinutes",
+          config.sideTaskHintMinutes,
+          "every side task"
+        );
+        yield* warnMinutes(
+          "urgentHintMinutes",
+          config.urgentHintMinutes,
+          "every thread"
+        );
 
         for (const [thread, policy] of Object.entries(config.threads ?? {})) {
-          yield* warnHint(policy, thread);
+          yield* warnMinutes(
+            "urgentHintMinutes",
+            policy.urgentHintMinutes,
+            thread
+          );
 
           if (
             policy.wakesPerHour !== undefined &&

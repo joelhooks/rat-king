@@ -155,6 +155,8 @@ export const sendSystemdWatchdog = (socket: string) =>
     )
   );
 
+const RECIPIENTS_NANOS = 6n * 3_600_000_000_000n;
+
 export const alarmCycleReporter = (
   write: (line: string) => Effect.Effect<void> = Console.info
 ) => {
@@ -179,6 +181,25 @@ export const alarmCycleReporter = (
         ms: Number((now - started) / nanosPerMillis),
       })
     );
+  });
+};
+
+export const alarmRecipientReporter = (
+  names: readonly string[],
+  write: (line: string) => Effect.Effect<void> = Console.info
+) => {
+  let last: bigint | undefined;
+
+  return Effect.fn("Alarm.reportRecipients")(function* report() {
+    const now = yield* Clock.monotonicTimeNanos;
+
+    if (last !== undefined && now - last < RECIPIENTS_NANOS) {
+      return;
+    }
+
+    last = now;
+
+    yield* write(JSON.stringify({ alarm: "recipients", names }));
   });
 };
 

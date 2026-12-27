@@ -686,7 +686,7 @@ it.prop(
     ).toEqual({
       reasons: [
         `health ${status}`,
-        "backup precopy capacity exceeded; inspect storage throughput",
+        "backup copy used >75% of its time limit",
         "backup retention refused",
       ],
       status: "fail",

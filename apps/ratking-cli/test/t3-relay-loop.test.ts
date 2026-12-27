@@ -24,9 +24,11 @@ import {
   Console,
   DateTime,
   Effect,
+  Exit,
   Fiber,
   FiberMap,
   FileSystem,
+  Latch,
   Layer,
   Logger,
   Option,
@@ -48,6 +50,8 @@ import { harness } from "../../../packages/pi-ratking/test/harness.ts";
 import { t3Cards } from "../../../packages/ratking-client/test/t3-cards.ts";
 import { runRatking } from "../src/main.ts";
 import { Wiring } from "../src/session.ts";
+import { crashCause, hintFolder } from "../src/t3-hint.ts";
+import type { HintFolder } from "../src/t3-hint.ts";
 import { journal } from "../src/t3-journal.ts";
 import {
   configuration,
@@ -237,6 +241,7 @@ interface Model {
   readonly looks: number[];
   readonly notices: string[];
   readonly printedSince: number[];
+  readonly scans: { readonly at: number; readonly since: number }[];
   readonly quietly: string[];
   readonly routed: { desk: string; summary: string }[];
   readonly saved: SavedNote[];
@@ -252,9 +257,16 @@ const launchNever = () => Effect.never;
 type Hint = Parameters<Parameters<typeof relaySeat>[0]["hints"]["leave"]>[1];
 
 interface State {
+  folder?: HintFolder;
   hintFault?: boolean;
   hintMinutes?: unknown;
   hintMinutesForAll?: unknown;
+  hintSwitch?: unknown;
+  mailSeen?: Map<string, "listed" | "opened">;
+  mailSeenFault?: boolean;
+  reads?: Partial<ReturnType<typeof t3>>;
+  sideHintMinutes?: unknown;
+  sideTask?: boolean | "unreadable";
   ignoresSaved?: boolean;
   printed?: Set<string>;
   printedFault?: boolean;
@@ -282,6 +294,7 @@ interface State {
   noticeDesk?: string;
   switchNote?: string;
   threadDesk?: string | undefined;
+  unusedQuietMinutes?: unknown;
   settle: string;
   status: string;
   wake: "on" | "off";
@@ -314,6 +327,7 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
     replyReads: 0,
     routed: [],
     saved: [],
+    scans: [],
     sent: [],
     texts: [],
   };
@@ -464,8 +478,20 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
               }
             : null;
         }),
-      hookSession: () =>
+      hookSession: (target) =>
+        state.reads?.hookSession?.(target) ??
         Effect.sync(() => (state.status === "running" ? "session-1" : null)),
+      mailSeen: (target, since, ids) =>
+        state.reads?.mailSeen?.(target, since, ids) ??
+        Effect.gen(function* mailSeen() {
+          actual.scans.push({ at: yield* Clock.currentTimeMillis, since });
+
+          return state.mailSeenFault === true
+            ? yield* thrown
+            : new Map(
+                [...(state.mailSeen ?? [])].filter(([id]) => ids.includes(id))
+              );
+        }),
       openRequests: () => Effect.sync(() => [...(state.openRequests ?? [])]),
       printedBy: (_thread, since) =>
         Effect.gen(function* printedBy() {
@@ -612,22 +638,32 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
             threadId: thread,
           };
         }),
+      sideTask: (target) =>
+        state.reads?.sideTask?.(target) ??
+        Effect.suspend(() =>
+          state.sideTask === "unreadable"
+            ? Effect.fail(thrown)
+            : Effect.succeed(state.sideTask === true)
+        ),
     },
     follow: reader ?? modelReader,
     gone: Effect.sync(() => {
       state.gone = true;
     }),
     hints: {
-      leave: (session, hint) =>
+      leave: (session, hint, now) =>
+        state.folder?.leave(session, hint, now) ??
         hintable.pipe(
           Effect.andThen(Effect.sync(() => hints.set(session, hint)))
         ),
       remove: (session) =>
+        state.folder?.remove(session) ??
         Effect.sync(() => {
           hints.delete(session);
           shown.delete(session);
         }),
       state: (session) =>
+        state.folder?.state(session) ??
         Effect.sync(() => {
           if (hints.has(session)) {
             return "waiting";
@@ -647,6 +683,20 @@ const modelRig = Effect.fn("Test.modelRig")(function* makeRig(
 
       if (state.hintMinutesForAll !== undefined) {
         Object.assign(config, { urgentHintMinutes: state.hintMinutesForAll });
+      }
+
+      if (state.sideHintMinutes !== undefined) {
+        Object.assign(config, { sideTaskHintMinutes: state.sideHintMinutes });
+      }
+
+      if (state.unusedQuietMinutes !== undefined) {
+        Object.assign(config, {
+          unusedQuietMinutes: state.unusedQuietMinutes,
+        });
+      }
+
+      if (state.hintSwitch !== undefined) {
+        Object.assign(config, { hints: state.hintSwitch });
       }
 
       if (state.quietMinutes !== undefined) {
@@ -1266,6 +1316,65 @@ it.effect.each([0, -1, 1.5, "30", null])(
           : [
               expect.stringMatching(/urgentHintMinutes.*every thread/u),
               expect.stringContaining(record.name),
+            ]
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
+  [{ sideTaskHintMinutes: 0 }, undefined],
+  [{ sideTaskHintMinutes: 10 }, undefined],
+  [{ sideTaskHintMinutes: "10" }, "sideTaskHintMinutes"],
+  [{ sideTaskHintMinutes: 1.5 }, "sideTaskHintMinutes"],
+  [{ hints: "on" }, undefined],
+  [{ hints: "off" }, undefined],
+  [{ hints: "of" }, "hints"],
+  [{ hints: false }, "hints"],
+  [{ unusedQuietMinutes: 2 }, undefined],
+  [{ unusedQuietMinutes: 0 }, undefined],
+  [{ unusedQuietMinutes: "2" }, "unusedQuietMinutes"],
+] as const)(
+  "the setting %j never stops the config from loading; a warning names %j",
+  ([setting, named]) =>
+    Effect.gen(function* badSideHint() {
+      const fs = yield* FileSystem.FileSystem;
+      const file = `${yield* fs.makeTempDirectoryScoped()}/relay.json`;
+      const logs: string[] = [];
+
+      yield* fs.writeFileString(
+        file,
+        JSON.stringify({ noticeDesk: "example/fleet-desk", ...setting })
+      );
+
+      yield* Effect.gen(function* reload() {
+        const { read } = yield* configuration;
+        expect(yield* read).toMatchObject(setting);
+        yield* read;
+      }).pipe(
+        Effect.provide(
+          Layer.merge(
+            ConfigProvider.layer(
+              ConfigProvider.fromEnv({ env: { RATKING_T3_RELAY_CONFIG: file } })
+            ),
+            Logger.layer([
+              Logger.make(({ message }) => {
+                logs.push(JSON.stringify(message));
+              }),
+            ])
+          )
+        )
+      );
+
+      expect(logs).toEqual(
+        named === undefined
+          ? []
+          : [
+              expect.stringMatching(
+                new RegExp(
+                  `${named}\\b.*(?:hints are off|usual quiet window)`,
+                  "u"
+                )
+              ),
             ]
       );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
@@ -6889,6 +6998,355 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
+const withoutMarker = (text: string) => text.slice(text.indexOf("\n"));
+
+const story = ({ actual, sentAt }: LoopRig) => ({
+  acked: actual.acked,
+  notices: actual.notices,
+  routed: actual.routed,
+  saved: actual.saved.map((note) => ({
+    ...note,
+    text: withoutMarker(note.text),
+  })),
+  sent: actual.sent,
+  sentAt,
+  texts: actual.texts.map(withoutMarker),
+});
+
+const recordRig = Effect.fn("Test.recordRig")(function* recordRig(
+  config: Pick<State, "unusedQuietMinutes" | "wakesPerHour">,
+  ownsParent: boolean
+) {
+  const rows = yield* t3Record(thread);
+
+  const rig = yield* modelRig(undefined, () => Effect.succeed(ownsParent));
+
+  Object.assign(rig.state, {
+    check: t3("fake-t3", rows.base).check,
+    ready: true,
+    saves: true,
+    wake: "on",
+    ...config,
+  });
+
+  let handled = 0;
+  let endsAt = Number.POSITIVE_INFINITY;
+
+  const settle = Effect.fn("Test.settleTurn")(function* settleTurn() {
+    const now = yield* Clock.currentTimeMillis;
+
+    if (rig.actual.sent.length > handled) {
+      handled = rig.actual.sent.length;
+      rows.starts("the relay", now);
+      endsAt = now + minute;
+    } else if (now >= endsAt) {
+      endsAt = Number.POSITIVE_INFINITY;
+      rows.ends(now);
+
+      return true;
+    }
+
+    return false;
+  });
+
+  const act = Effect.fn("Test.act")(function* act(
+    starter: Parameters<typeof rows.starts>[0]
+  ) {
+    const now = yield* Clock.currentTimeMillis;
+
+    rows.starts(starter, now);
+    readNotes(rig.actual, `run-${starter}-${now}`);
+    endsAt = now + minute;
+  });
+
+  yield* Effect.forkScoped(rig.loop);
+
+  return { ...rig, act, busy: () => Number.isFinite(endsAt), rows, settle };
+});
+
+const mostInAnHour = (turns: readonly number[]) =>
+  Math.max(
+    ...turns.map(
+      (from) =>
+        turns.filter((at) => at >= from && at < from + 60 * minute).length
+    )
+  );
+
+const conversation = Effect.fn("Test.conversation")(function* conversation(
+  config: Parameters<typeof recordRig>[0],
+  replies: boolean
+) {
+  const left = yield* recordRig(config, replies);
+  const right = yield* recordRig(config, replies);
+  const refs = replies ? { replyTo: "mail-0" } : {};
+  let id = 1;
+
+  const pass = Effect.gen(function* pass() {
+    yield* tick;
+
+    for (const [side, other] of [
+      [left, right],
+      [right, left],
+    ] as const) {
+      if (yield* side.settle()) {
+        id += 1;
+        yield* other.add(id, "sender", "verified", refs);
+      }
+    }
+  });
+
+  yield* TestClock.adjust("1 hour");
+  yield* left.add(id);
+  yield* Effect.repeat(pass, { times: 6 * 240 });
+
+  return [left, right].map(({ sentAt }) => ({
+    mostInAnHour: mostInAnHour(sentAt),
+    turns: sentAt,
+  }));
+});
+
+it.effect.each([
+  [12, undefined, 23, 4],
+  [12, 2, 38, 8],
+  [6, undefined, 23, 4],
+  [6, 2, 25, 6],
+  [1, undefined, 7, 1],
+  [1, 2, 7, 1],
+] as const)(
+  "two threads that keep answering each other with plain letters, with a cap of %j and a shorter wait of %j minutes, start at most %j turns each in 6 hours and %j in any hour",
+  ([wakesPerHour, unusedQuietMinutes, turns, most]) =>
+    Effect.gen(function* plainLetters() {
+      const sides = yield* conversation(
+        { unusedQuietMinutes, wakesPerHour },
+        false
+      );
+
+      expect(Math.max(...sides.map((side) => side.turns.length))).toBe(turns);
+      expect(sides.map((side) => side.mostInAnHour)).toEqual([most, most]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "two threads that keep answering each other with real replies start the same turns at the same times with the shorter wait as without, and no cap holds them",
+  () =>
+    Effect.gen(function* realReplies() {
+      const from = yield* Clock.currentTimeMillis;
+      const before = yield* conversation({ wakesPerHour: 12 }, true);
+      const between = (yield* Clock.currentTimeMillis) - from;
+
+      const after = yield* conversation(
+        { unusedQuietMinutes: 2, wakesPerHour: 12 },
+        true
+      );
+
+      expect(after.map(({ turns }) => turns.map((at) => at - between))).toEqual(
+        before.map(({ turns }) => turns)
+      );
+      expect(before.map((side) => side.mostInAnHour)).toEqual([24, 24]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+const Visit = Schema.Struct({
+  kind: Schema.Literals([
+    "a letter",
+    "a letter",
+    "an urgent letter",
+    "a copy",
+    "a person",
+    "the relay",
+    "a watch",
+    "a schedule",
+  ]),
+  minutes: Schema.Int.check(Schema.isBetween({ maximum: 18, minimum: 0 })),
+});
+
+it.effect.prop(
+  "in a thread a person used in the last hour, the shorter wait changes nothing: the same mail goes, is saved and is acknowledged at the same times",
+  [
+    Arbitrary.schema(
+      Schema.Array(Visit).check(Schema.isMinLength(6), Schema.isMaxLength(24))
+    ),
+  ],
+  ([visits]) =>
+    Effect.gen(function* usedThread() {
+      const today = yield* recordRig({ wakesPerHour: 12 }, false);
+
+      const shorter = yield* recordRig(
+        { unusedQuietMinutes: 2, wakesPerHour: 12 },
+        false
+      );
+
+      const rigs = [today, shorter];
+      let personAt = yield* Clock.currentTimeMillis;
+
+      const wait = Effect.fn("Test.wait")(function* wait(minutes: number) {
+        for (let pass = 0; pass <= minutes * 4; pass += 1) {
+          yield* tick;
+
+          for (const rig of rigs) {
+            yield* rig.settle();
+          }
+        }
+      });
+
+      const visit = Effect.fn("Test.visit")(function* visit(
+        starter: Parameters<typeof today.act>[0]
+      ) {
+        while (rigs.some((rig) => rig.busy())) {
+          yield* wait(0);
+        }
+
+        for (const rig of rigs) {
+          yield* rig.act(starter);
+        }
+
+        yield* wait(1);
+      });
+
+      for (const rig of rigs) {
+        rig.state.urgentSenders = ["vip"];
+      }
+
+      yield* visit("a person");
+
+      for (const [index, { kind, minutes }] of visits.entries()) {
+        const now = yield* Clock.currentTimeMillis;
+
+        if (kind === "a person" || now - personAt > 35 * minute) {
+          personAt = now;
+          yield* visit("a person");
+        }
+
+        if (
+          kind === "a letter" ||
+          kind === "an urgent letter" ||
+          kind === "a copy"
+        ) {
+          for (const rig of rigs) {
+            yield* rig.add(
+              index + 1,
+              kind === "an urgent letter" ? "vip" : "sender",
+              "verified",
+              { cc: kind === "a copy" }
+            );
+          }
+        } else if (kind !== "a person") {
+          yield* visit(kind);
+        }
+
+        yield* wait(minutes);
+      }
+
+      expect(story(shorter)).toEqual(story(today));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 40 } }
+);
+
+it.effect.each([
+  ["held", 1],
+  ["saved during a long turn", 40],
+] as const)(
+  "in a thread no person used, ordinary mail %s goes 2 minutes after the last turn, or at once if that is longer ago",
+  ([, lasts]) =>
+    Effect.gen(function* unusedThread() {
+      const rig = yield* recordRig(
+        { unusedQuietMinutes: 2, wakesPerHour: 12 },
+        false
+      );
+
+      yield* TestClock.adjust("1 hour");
+      rig.rows.starts("a schedule", yield* Clock.currentTimeMillis);
+      yield* tick;
+      yield* rig.add(1);
+      yield* TestClock.adjust(`${lasts} minutes`);
+      expect(savedIds(rig)).toEqual(lasts > 30 ? [[1]] : []);
+      rig.rows.ends(yield* Clock.currentTimeMillis);
+      yield* TestClock.adjust("105 seconds");
+      expect(rig.actual.sent).toHaveLength(0);
+      yield* TestClock.adjust("30 seconds");
+      expect(rig.actual.sent).toHaveLength(1);
+      yield* rig.settle();
+      yield* TestClock.adjust("1 minute");
+      yield* rig.settle();
+      yield* TestClock.adjust("10 minutes");
+      yield* rig.add(2);
+      yield* tick;
+      expect(rig.actual.sent).toHaveLength(2);
+      expect(rig.actual.acked).toEqual([1, 2]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
+  ["a person presses Stop and writes nothing", "a person", "sender", 15, 15],
+  ["an agent presses Stop", "an agent", "sender", 2, 2],
+  ["nobody does anything", "nobody", "sender", 2, 2],
+  ["an urgent letter comes", "nobody", "vip", 0, 0],
+] as const)(
+  "with the shorter wait, if %s (%s) and then a schedule's turn runs, the next letter from %s waits %j minutes, and the journal says %j",
+  ([, stopper, from, waits, journaled]) =>
+    Effect.gen(function* afterStop() {
+      const rig = yield* recordRig(
+        { unusedQuietMinutes: 2, wakesPerHour: 12 },
+        false
+      );
+
+      const { begin } = rig.receipts;
+      const windows: number[] = [];
+
+      Object.assign(rig.receipts, {
+        begin: (...attempt: Parameters<typeof begin>) => {
+          windows.push(attempt[1].quietMs);
+
+          return begin(...attempt);
+        },
+      });
+      rig.state.urgentSenders = ["vip"];
+      yield* TestClock.adjust("3 hours");
+      rig.rows.starts("a schedule", yield* Clock.currentTimeMillis);
+      yield* TestClock.adjust("1 minute");
+
+      if (stopper !== "nobody") {
+        rig.rows.stopped(stopper, yield* Clock.currentTimeMillis);
+      }
+
+      rig.rows.ends(yield* Clock.currentTimeMillis);
+      yield* TestClock.adjust("20 minutes");
+      rig.rows.starts("a schedule", yield* Clock.currentTimeMillis);
+      yield* TestClock.adjust("1 minute");
+      rig.rows.ends(yield* Clock.currentTimeMillis);
+      yield* rig.add(1, from);
+
+      if (waits > 0) {
+        yield* TestClock.adjust(`${waits * 60 - 15} seconds`);
+        expect(rig.actual.sent).toEqual([]);
+      }
+
+      yield* TestClock.adjust("30 seconds");
+      expect(rig.actual.sent).toEqual([[1]]);
+      expect(windows).toEqual([journaled * minute]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([undefined, 0, "2", 1.5, 15, 60])(
+  "with an unusedQuietMinutes of %j, ordinary mail waits the usual 15 minutes",
+  (unusedQuietMinutes) =>
+    Effect.gen(function* notShorter() {
+      const rig = yield* recordRig(
+        { unusedQuietMinutes, wakesPerHour: 12 },
+        false
+      );
+
+      yield* TestClock.adjust("1 hour");
+      rig.rows.starts("a schedule", yield* Clock.currentTimeMillis);
+      rig.rows.ends(yield* Clock.currentTimeMillis);
+      yield* rig.add(1);
+      yield* TestClock.adjust("885 seconds");
+      expect(rig.actual.sent).toHaveLength(0);
+      yield* TestClock.adjust("30 seconds");
+      expect(rig.actual.sent).toHaveLength(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
 it.effect(
   "printed mail behind a question that opened while the clock was ahead is still reported on time",
   () =>
@@ -7714,8 +8172,17 @@ it.effect.each([
   ],
   ["a longer wait", { hintMinutes: 30, hintMinutesForAll: 5 }, false],
   ["wake off", { hintMinutesForAll: 5, wake: "off" as const }, false],
+  ["hints on", { hintMinutes: 5, hintSwitch: "on" }, true],
+  ["hints off", { hintMinutes: 5, hintSwitch: "off" }, false],
+  ["an unusable value for hints", { hintMinutes: 5, hintSwitch: true }, false],
+  ["side tasks only, in an ordinary chat", { sideHintMinutes: 5 }, false],
+  [
+    "side tasks, in an ordinary chat with its own value",
+    { hintMinutes: 5, sideHintMinutes: 5 },
+    true,
+  ],
 ] as const)(
-  "with %s in the config, a hint after 10 minutes: %j",
+  "with %s in the config, an urgent hint after 10 minutes: %j",
   ([, config, expected]) =>
     Effect.gen(function* hintConfig() {
       const rig = yield* busyRig();
@@ -7726,6 +8193,966 @@ it.effect.each([
       yield* rig.add(1, "vip");
       yield* TestClock.adjust("10 minutes");
       expect(rig.hints.has("session-1")).toBe(expected);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
+  ["nothing", {}, false, false],
+  ["side tasks", { sideHintMinutes: 5 }, true, true],
+  ["every thread", { hintMinutesForAll: 5 }, false, true],
+  [
+    "side tasks and an unusable value for every thread",
+    { hintMinutesForAll: "5", sideHintMinutes: 5 },
+    true,
+    true,
+  ],
+  [
+    "side tasks, and 0 for this one",
+    { hintMinutes: 0, sideHintMinutes: 5 },
+    false,
+    false,
+  ],
+  [
+    "side tasks, and a longer wait for this one",
+    { hintMinutes: 30, sideHintMinutes: 5 },
+    false,
+    false,
+  ],
+  [
+    "side tasks, and a shorter wait for this one",
+    { hintMinutes: 5, sideHintMinutes: 30 },
+    true,
+    true,
+  ],
+  [
+    "an unusable value for side tasks",
+    { hintMinutes: 5, sideHintMinutes: "5" },
+    false,
+    true,
+  ],
+  [
+    "side tasks, and the switch off",
+    { hintMinutes: 5, hintSwitch: "off", sideHintMinutes: 5 },
+    false,
+    false,
+  ],
+  [
+    "side tasks, and wake off",
+    { sideHintMinutes: 5, wake: "off" as const },
+    false,
+    false,
+  ],
+  [
+    "side tasks, but T3 can't say whether this is one",
+    { hintMinutes: 5, sideHintMinutes: 5, sideTask: "unreadable" as const },
+    false,
+    true,
+  ],
+] as const)(
+  "in a side task with %s in the config (%j), an ordinary first letter gets a hint: %j, and an urgent one: %j",
+  ([, config, ordinary, vip]) =>
+    Effect.gen(function* sideConfig() {
+      for (const [sender, expected] of [
+        ["sender", ordinary],
+        ["vip", vip],
+      ] as const) {
+        const rig = yield* busyRig();
+        Object.assign(rig.state, { sideTask: true }, config);
+        yield* Effect.forkScoped(rig.loop);
+        rig.joelSpeaks();
+        yield* tick;
+        yield* rig.add(1, sender);
+        yield* TestClock.adjust("10 minutes");
+        expect(rig.hints.has("session-1")).toBe(expected);
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+const SideStep = Schema.Struct({
+  kind: Schema.Literals([
+    "a letter",
+    "a letter",
+    "an urgent letter",
+    "an ask",
+    "an ask",
+    "a copy",
+    "a quiet letter",
+    "tool call",
+    "tool call",
+    "tool call that loses the hint",
+    "a command lists the mail",
+    "a command opens the mail",
+    "the thread answers",
+    "turn ends",
+    "Joel speaks",
+  ]),
+  minutes: Schema.Int.check(Schema.isBetween({ maximum: 12, minimum: 0 })),
+});
+
+const sideSteps = (most: number) =>
+  Arbitrary.schema(
+    Schema.Array(SideStep).check(
+      Schema.isMinLength(8),
+      Schema.isMaxLength(most)
+    )
+  );
+
+const addSideLetter = (
+  rig: Pick<LoopRig, "add">,
+  id: number,
+  kind: (typeof SideStep.Type)["kind"]
+) =>
+  rig.add(id, kind === "an urgent letter" ? "vip" : "sender", "verified", {
+    ask: kind === "an ask",
+    cc: kind === "a copy",
+    quiet: kind === "a quiet letter",
+  });
+
+const isLetter = (kind: (typeof SideStep.Type)["kind"]) =>
+  kind.startsWith("a letter") ||
+  kind.startsWith("an ") ||
+  kind === "a copy" ||
+  kind === "a quiet letter";
+
+it.effect.prop(
+  "a side task's running turn is told once about each letter sent to it that no command has printed, and about an unanswered ask it has only listed after 30 minutes",
+  [sideSteps(40)],
+  ([steps]) =>
+    Effect.gen(function* sideHinted() {
+      const rig = yield* busyRig();
+      const letters = new Map<number, { ask: boolean; at: number }>();
+      const listedAt = new Map<number, number>();
+      const openedAt = new Map<number, number>();
+      const answeredAt = new Map<number, number>();
+      const told = new Set<number>();
+      let toldAt = Number.NEGATIVE_INFINITY;
+      rig.state.sideHintMinutes = 5;
+      rig.state.sideTask = true;
+      rig.state.mailSeen = new Map();
+      yield* Effect.forkScoped(rig.loop);
+      rig.joelSpeaks();
+      yield* tick;
+
+      const slack = 75_000;
+
+      const wanted = (now: number, sure: boolean) =>
+        [...letters].flatMap(([id, { ask, at }]) => {
+          const since = (when: number | undefined) =>
+            when !== undefined && (sure || now - when > slack);
+
+          const dueAt =
+            since(listedAt.get(id)) && ask ? at + 30 * minute : at + 5 * minute;
+
+          const hidden = since(listedAt.get(id)) && !ask;
+
+          return now >= dueAt + (sure ? slack : 0) &&
+            !hidden &&
+            !since(openedAt.get(id)) &&
+            !(since(listedAt.get(id)) && since(answeredAt.get(id))) &&
+            !told.has(id) &&
+            !rig.actual.acked.includes(id) &&
+            !rig.actual.sent.flat().includes(id) &&
+            !rig.actual.saved.some(
+              ({ ids, readBy }) => readBy !== undefined && ids.includes(id)
+            )
+            ? [id]
+            : [];
+        });
+
+      const toolCall = Effect.fn("Test.sideToolCall")(function* sideToolCall(
+        printed: boolean
+      ) {
+        const now = yield* Clock.currentTimeMillis;
+        const running = rig.state.status === "running";
+        const surely = running ? wanted(now, true) : [];
+        const maybe = running ? wanted(now, false) : [];
+        const hint = rig.hints.get("session-1");
+
+        if (hint === undefined) {
+          expect(surely.length > 0 && now - toldAt >= 11 * minute).toBe(false);
+
+          return;
+        }
+
+        expect(maybe).not.toEqual([]);
+        expect(now - toldAt).toBeGreaterThanOrEqual(10 * minute);
+        rig.takeHint(printed);
+        toldAt = now;
+        yield* tick;
+
+        const news: number[] = [];
+
+        for (const id of letters.keys()) {
+          if (
+            !told.has(id) &&
+            (yield* rig.receipts.notice(record.name, `hinted:mail-${id}`))
+          ) {
+            news.push(id);
+            told.add(id);
+          }
+        }
+
+        expect(news).toHaveLength(printed ? hint.count : 0);
+
+        if (printed) {
+          expect(maybe).toEqual(expect.arrayContaining(news));
+          expect(news).toEqual(expect.arrayContaining(surely));
+          expect(hint.afterSeq).toBe(Math.min(...news) - 1);
+        }
+      });
+
+      const mark = (level: "listed" | "opened", now: number) => {
+        for (const id of letters.keys()) {
+          const when = level === "listed" ? listedAt : openedAt;
+
+          if (!when.has(id)) {
+            when.set(id, now);
+          }
+
+          if (rig.state.mailSeen?.get(`mail-${id}`) !== "opened") {
+            rig.state.mailSeen?.set(`mail-${id}`, level);
+          }
+        }
+      };
+
+      for (const [index, { kind, minutes }] of steps.entries()) {
+        const id = index + 1;
+        const now = yield* Clock.currentTimeMillis;
+
+        if (isLetter(kind)) {
+          if (kind !== "a copy" && kind !== "a quiet letter") {
+            letters.set(id, { ask: kind === "an ask", at: now });
+          }
+
+          yield* addSideLetter(rig, id, kind);
+        } else if (kind.startsWith("tool call")) {
+          yield* toolCall(kind === "tool call");
+        } else if (kind === "a command lists the mail") {
+          mark("listed", now);
+        } else if (kind === "a command opens the mail") {
+          mark("opened", now);
+        } else if (kind === "the thread answers") {
+          rig.state.replies = [...letters.keys()].map((letter) => {
+            answeredAt.set(letter, answeredAt.get(letter) ?? now);
+
+            return { replyTo: `mail-${letter}`, to: "sender" };
+          });
+        } else if (kind === "turn ends") {
+          yield* rig.turnEnds;
+        } else {
+          rig.joelSpeaks();
+        }
+
+        yield* TestClock.adjust(`${minutes} minutes`);
+        yield* tick;
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 100 } }
+);
+
+it.effect.prop(
+  "hints change nothing about delivery: with hints on, off, left out because everything was printed, failing or crashing, the relay sends, saves and acknowledges the same mail at the same times, and every letter arrives once",
+  [sideSteps(18)],
+  ([steps]) =>
+    Effect.gen(function* sameDelivery() {
+      const off = yield* busyRig();
+      const on = yield* busyRig();
+      const printed = yield* busyRig();
+      const failing = yield* busyRig();
+      const unknown = yield* busyRig();
+      const crashing = yield* busyRig();
+      const rigs = [off, on, printed, failing, unknown, crashing];
+      const letters: number[] = [];
+
+      const everything = new Map(
+        steps.map((_step, index) => [`mail-${index + 1}`, "opened"] as const)
+      );
+
+      for (const rig of rigs) {
+        rig.state.sideTask = true;
+        rig.state.wakesPerHour = 60;
+        rig.state.sideHintMinutes = rig === off ? undefined : 5;
+      }
+
+      printed.state.mailSeen = everything;
+      failing.state.mailSeenFault = true;
+      failing.state.hintFault = true;
+      unknown.state.sideTask = "unreadable";
+      crashing.state.reads = { mailSeen: () => Effect.die("planted crash") };
+
+      for (const rig of rigs) {
+        yield* Effect.forkScoped(rig.loop);
+        rig.joelSpeaks();
+      }
+
+      yield* tick;
+
+      for (const [index, { kind, minutes }] of steps.entries()) {
+        if (isLetter(kind)) {
+          letters.push(index + 1);
+        }
+
+        for (const rig of rigs) {
+          if (isLetter(kind)) {
+            yield* addSideLetter(rig, index + 1, kind);
+          } else if (kind.startsWith("tool call")) {
+            rig.takeHint(kind === "tool call");
+          } else if (kind === "turn ends") {
+            yield* rig.turnEnds;
+          } else if (kind === "Joel speaks") {
+            rig.joelSpeaks();
+          }
+        }
+
+        yield* TestClock.adjust(`${minutes} minutes`);
+        yield* tick;
+      }
+
+      const ending = steps.length + 1;
+
+      for (const rig of rigs) {
+        yield* rig.add(ending, "vip");
+      }
+
+      for (let turn = 1; turn <= 3; turn += 1) {
+        for (const rig of rigs) {
+          rig.joelSpeaks();
+          yield* rig.turnEnds;
+        }
+
+        yield* TestClock.adjust("20 minutes");
+      }
+
+      const got = [
+        ...off.actual.sent.flat(),
+        ...off.actual.saved.flatMap(({ ids, readBy }) =>
+          readBy === undefined ? [] : ids
+        ),
+      ];
+
+      expect(got.toSorted((a, b) => a - b)).toEqual([...letters, ending]);
+      expect(printed.hints.size).toBe(0);
+
+      for (const rig of [on, printed, failing, unknown, crashing]) {
+        expect(story(rig)).toEqual(story(off));
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 25 } }
+);
+
+const crash = () => Effect.die(new Error("planted crash"));
+
+const misread = () =>
+  Effect.sync(() => {
+    JSON.parse("private-fixture");
+
+    return new Map();
+  });
+
+it.effect.each([
+  ["the delivery check", (rig: BusyRig) => (rig.state.check = crash)],
+  ["sending", (rig: BusyRig) => (rig.state.send = crash)],
+  [
+    "acknowledging",
+    (rig: BusyRig) =>
+      Object.assign(rig.actual.acked, {
+        push: () => {
+          throw new Error("planted crash");
+        },
+      }),
+  ],
+] as const)(
+  "a crash in %s ends the loop with that crash and acknowledges nothing, also with hints on",
+  ([, plant]) =>
+    Effect.gen(function* deliveryCrash() {
+      const rig = yield* busyRig();
+      rig.state.sideTask = true;
+      rig.state.sideHintMinutes = 5;
+      plant(rig);
+      const running = yield* Effect.forkScoped(rig.loop);
+      yield* tick;
+      yield* rig.add(1);
+      yield* TestClock.adjust("20 minutes");
+      const exit = running.pollUnsafe();
+      expect(exit !== undefined && Exit.hasDies(exit)).toBe(true);
+      expect([...rig.actual.acked]).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "a crash in the hints that lasts is logged once for each thread and cause, with its place in the code and no message text",
+  () =>
+    Effect.gen(function* crashLines() {
+      const lines: string[] = [];
+
+      const capture = Logger.layer([
+        Logger.make(({ message }) => {
+          const line = JSON.stringify(message);
+
+          if (line.includes("hints crashed")) {
+            lines.push(line);
+          }
+        }),
+      ]);
+
+      const rigs = [yield* busyRig(), yield* busyRig()];
+
+      for (const rig of rigs) {
+        rig.state.sideTask = true;
+        rig.state.sideHintMinutes = 5;
+        rig.state.reads = { mailSeen: misread };
+        yield* Effect.forkScoped(rig.loop.pipe(Effect.provide(capture)));
+        rig.joelSpeaks();
+      }
+
+      yield* tick;
+
+      for (const rig of rigs) {
+        yield* rig.add(1);
+      }
+
+      yield* TestClock.adjust("15 minutes");
+      expect(lines).toHaveLength(2);
+
+      for (const rig of rigs) {
+        rig.state.reads = { mailSeen: crash };
+      }
+
+      yield* TestClock.adjust("15 minutes");
+      expect(lines).toHaveLength(4);
+
+      for (const rig of rigs) {
+        rig.state.reads = { mailSeen: misread };
+      }
+
+      yield* TestClock.adjust("15 minutes");
+      expect(lines).toHaveLength(4);
+
+      for (const rig of rigs) {
+        rig.state.reads = { mailSeen: () => Effect.die("private-fixture") };
+      }
+
+      yield* TestClock.adjust("15 minutes");
+      expect(lines).toHaveLength(6);
+      expect(lines[4]).toContain("not an error");
+      expect(lines[0]).toContain(record.name);
+      expect(lines[0]).toMatch(/SyntaxError at t3-relay-loop\.test\.ts:\d+/u);
+      expect(lines[2]).toMatch(/"Error at t3-relay-loop\.test\.ts:\d+/u);
+      expect(lines.join("\n")).not.toMatch(/private|fixture|planted/u);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
+  ["no message", { message: undefined }, "Error at "],
+  ["a null stack", { stack: null }, "Error"],
+  ["no name", { name: undefined }, "Error at "],
+  ["a number for a message", { message: 7 }, "Error at "],
+] as const)(
+  "a crash in the hints whose error has %s (%j) is logged as %s and mail goes on",
+  ([, odd, cause]) =>
+    Effect.gen(function* oddError() {
+      const rig = yield* busyRig();
+      const lines: string[] = [];
+      rig.state.sideTask = true;
+      rig.state.sideHintMinutes = 5;
+      rig.state.reads = {
+        mailSeen: () => Effect.die(Object.assign(new Error("private"), odd)),
+      };
+
+      const running = yield* Effect.forkScoped(
+        rig.loop.pipe(
+          Effect.provide(
+            Logger.layer([
+              Logger.make(({ message }) => {
+                lines.push(JSON.stringify(message));
+              }),
+            ])
+          )
+        )
+      );
+
+      rig.joelSpeaks();
+      yield* tick;
+      yield* rig.add(1);
+      yield* TestClock.adjust("10 minutes");
+      yield* rig.turnEnds;
+      yield* TestClock.adjust("20 minutes");
+      expect(running.pollUnsafe()).toBeUndefined();
+      expect(rig.actual.sent.flat()).toEqual([1]);
+
+      const crashes = lines.filter((line) => line.includes("hints crashed"));
+
+      expect(crashes).toHaveLength(1);
+      expect(crashes[0]).toContain(`"cause":"${cause}`);
+      expect(crashes[0]).not.toContain("private");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+const thrownWith = (message: string) => new TypeError(message);
+
+it.prop(
+  "the cause named for a crash never depends on the error's message, even if that looks like a place in the code",
+  [
+    Schema.Array(
+      Schema.Union([
+        Schema.String,
+        Schema.Literals(["\n", "    at letter (/letter.ts:1:2)", "private"]),
+      ])
+    ),
+  ],
+  ([parts]) => {
+    const [plain, wordy] = ["", parts.join("")].map((message) =>
+      crashCause(thrownWith(message))
+    );
+
+    expect(plain).toMatch(/^TypeError at t3-relay-loop\.test\.ts:\d+/u);
+    expect(wordy).toBe(plain);
+  }
+);
+
+it.effect(
+  "if the thread's commands can't be read, the hint comes, and the relay tries to read them once a minute",
+  () =>
+    Effect.gen(function* unreadableCommands() {
+      const rig = yield* busyRig();
+      rig.state.sideHintMinutes = 5;
+      rig.state.sideTask = true;
+      rig.state.mailSeen = new Map([["mail-1", "opened"]]);
+      rig.state.mailSeenFault = true;
+      yield* Effect.forkScoped(rig.loop);
+      rig.joelSpeaks();
+      yield* tick;
+      yield* rig.add(1);
+      yield* TestClock.adjust("5 minutes");
+      yield* tick;
+      expect(rig.hints.get("session-1")).toMatchObject({ count: 1 });
+      yield* TestClock.adjust("4 minutes");
+      expect(rig.actual.scans.length).toBeGreaterThanOrEqual(4);
+      expect(rig.actual.scans.length).toBeLessThanOrEqual(5);
+      expect(rig.actual.scans.every(({ since }) => since === 15_000)).toBe(
+        true
+      );
+      rig.state.mailSeenFault = false;
+      yield* TestClock.adjust("75 seconds");
+      expect(rig.hints.size).toBe(0);
+      rig.state.mailSeenFault = true;
+      yield* TestClock.adjust("10 minutes");
+      expect(rig.hints.size).toBe(0);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "the relay reads a side task's commands only while a hint is due, and never in an ordinary chat",
+  () =>
+    Effect.gen(function* fewReads() {
+      for (const sideTask of [true, false]) {
+        const rig = yield* busyRig();
+        rig.state.hintMinutes = 5;
+        rig.state.sideHintMinutes = 5;
+        rig.state.sideTask = sideTask;
+        rig.state.mailSeen = new Map([["mail-2", "opened"]]);
+        yield* Effect.forkScoped(rig.loop);
+        rig.joelSpeaks();
+        yield* tick;
+        yield* TestClock.adjust("1 hour");
+        yield* rig.add(1, "vip");
+        yield* rig.add(2, "vip");
+        yield* TestClock.adjust("4 minutes");
+        expect(rig.actual.scans).toEqual([]);
+        yield* TestClock.adjust("90 seconds");
+        expect(rig.actual.scans).toHaveLength(sideTask ? 1 : 0);
+        expect(rig.hints.get("session-1")).toMatchObject({
+          count: sideTask ? 1 : 2,
+        });
+        rig.takeHint(true);
+        yield* TestClock.adjust("1 hour");
+        expect(rig.actual.scans.length).toBeLessThanOrEqual(sideTask ? 1 : 0);
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
+  ["held, a copy that wakes", true, { cc: true, extra: { routedWake: true } }],
+  [
+    "saved, a copy that wakes",
+    false,
+    { cc: true, extra: { routedWake: true } },
+  ],
+  ["held, a quiet ask", true, { ask: true, quiet: true }],
+  ["saved, a quiet ask", false, { ask: true, quiet: true }],
+] as const)(
+  "mail that is %s gets no hint in a side task, and is delivered",
+  ([, saveBlocked, refs]) =>
+    Effect.gen(function* noCopies() {
+      const rig = yield* busyRig();
+      rig.state.sideHintMinutes = 5;
+      rig.state.sideTask = true;
+      rig.state.saveBlocked = saveBlocked;
+      yield* Effect.forkScoped(rig.loop);
+      rig.joelSpeaks();
+      yield* tick;
+      yield* rig.add(1, "sender", "verified", refs);
+      yield* TestClock.adjust("25 minutes");
+      expect(rig.hints.size).toBe(0);
+      yield* rig.add(2);
+      yield* TestClock.adjust("6 minutes");
+      expect(rig.hints.get("session-1")).toMatchObject({
+        afterSeq: 1,
+        count: 1,
+      });
+      yield* rig.turnEnds;
+      yield* TestClock.adjust("20 minutes");
+      expect(rig.actual.acked.toSorted((a, b) => a - b)).toEqual([1, 2]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
+  ["only listed", "listed", [], false, true],
+  ["listed and answered", "listed", ["mail-1"], false, false],
+  ["listed, with another one answered", "listed", ["mail-2"], false, true],
+  [
+    "listed and answered, with commands unreadable since",
+    "listed",
+    ["mail-1"],
+    true,
+    false,
+  ],
+  ["opened", "opened", [], false, false],
+] as const)(
+  "an ask a side task has %s (%s, %j, %j) gets its one hint 30 minutes after it arrived: %j",
+  ([, level, answers, unreadable, expected]) =>
+    Effect.gen(function* listedAsk() {
+      const rig = yield* busyRig();
+      rig.state.sideHintMinutes = 5;
+      rig.state.sideTask = true;
+      rig.state.mailSeen = new Map([
+        ["mail-1", level],
+        ["mail-2", "opened"],
+      ]);
+      yield* Effect.forkScoped(rig.loop);
+      rig.joelSpeaks();
+      yield* tick;
+      yield* rig.add(1, "sender", "verified", { ask: true });
+      yield* rig.add(2, "vip");
+      yield* TestClock.adjust("20 minutes");
+      expect(savedIds(rig).flat()).toContain(1);
+      rig.state.mailSeenFault = unreadable;
+
+      rig.state.replies = answers.map((replyTo) => ({
+        replyTo,
+        to: "sender",
+      }));
+
+      const { replyReads } = rig.actual;
+      yield* TestClock.adjust("585 seconds");
+      expect(rig.hints.size).toBe(0);
+      expect(rig.actual.replyReads).toBe(replyReads);
+      yield* tick;
+      yield* tick;
+      expect(rig.hints.size).toBe(expected ? 1 : 0);
+      rig.takeHint(true);
+      yield* TestClock.adjust("30 minutes");
+      expect(rig.hints.size).toBe(0);
+      yield* rig.turnEnds;
+      yield* TestClock.adjust("20 minutes");
+      expect(rig.actual.acked.toSorted((a, b) => a - b)).toEqual([1, 2]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "with two letters due at once, a command that printed the first before the second arrived still counts",
+  () =>
+    Effect.gen(function* printedBetween() {
+      const rig = yield* busyRig();
+      rig.state.sideTask = true;
+      yield* Effect.forkScoped(rig.loop);
+      rig.joelSpeaks();
+      yield* tick;
+      yield* rig.add(1);
+      yield* TestClock.adjust("1 minute");
+      const printedAt = yield* Clock.currentTimeMillis;
+
+      rig.state.reads = {
+        mailSeen: (_target, since) =>
+          Effect.succeed(
+            new Map(since <= printedAt ? [["mail-1", "opened"]] : [])
+          ),
+      };
+      yield* TestClock.adjust("1 minute");
+      yield* rig.add(2);
+      yield* TestClock.adjust("6 minutes");
+      expect(rig.hints.size).toBe(0);
+      rig.state.sideHintMinutes = 5;
+      yield* tick;
+      expect(rig.hints.get("session-1")).toMatchObject({
+        afterSeq: 1,
+        count: 1,
+      });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "a side task T3 can't name as one at first gets its hints as soon as T3 can",
+  () =>
+    Effect.gen(function* namedLater() {
+      const rig = yield* busyRig();
+      rig.state.sideHintMinutes = 5;
+      rig.state.sideTask = "unreadable";
+      yield* Effect.forkScoped(rig.loop);
+      rig.joelSpeaks();
+      yield* tick;
+      yield* rig.add(1);
+      yield* TestClock.adjust("10 minutes");
+      expect(rig.hints.size).toBe(0);
+      rig.state.sideTask = true;
+      yield* tick;
+      expect(rig.hints.get("session-1")).toMatchObject({ count: 1 });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "a letter that comes due while another hint waits is checked at once, not at the next minute",
+  () =>
+    Effect.gen(function* checkedAtOnce() {
+      const rig = yield* busyRig();
+      rig.state.sideHintMinutes = 5;
+      rig.state.sideTask = true;
+      rig.state.mailSeen = new Map([["mail-2", "listed"]]);
+      yield* Effect.forkScoped(rig.loop);
+      rig.joelSpeaks();
+      yield* tick;
+      yield* rig.add(1);
+      yield* tick;
+      yield* tick;
+      yield* rig.add(2);
+      yield* TestClock.adjust("255 seconds");
+
+      for (let pass = 1; pass <= 8; pass += 1) {
+        yield* tick;
+        expect(rig.hints.get("session-1")?.count ?? 1).toBe(1);
+      }
+
+      expect(rig.hints.size).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "turning hints off takes back a waiting hint on the next pass and sets no mail aside; turning them on again brings it back",
+  () =>
+    Effect.gen(function* switchedOff() {
+      const rig = yield* busyRig();
+      rig.state.sideHintMinutes = 5;
+      rig.state.sideTask = true;
+      yield* Effect.forkScoped(rig.loop);
+      rig.joelSpeaks();
+      yield* tick;
+      yield* rig.add(1);
+      yield* TestClock.adjust("6 minutes");
+      expect(rig.hints.size).toBe(1);
+      rig.state.hintSwitch = "off";
+      yield* tick;
+      expect(rig.hints.size).toBe(0);
+      expect(yield* rig.receipts.notice(record.name, "hinted:mail-1")).toBe(
+        false
+      );
+      rig.state.hintSwitch = "on";
+      yield* tick;
+      expect(rig.hints.size).toBe(1);
+      yield* rig.turnEnds;
+      yield* TestClock.adjust("20 minutes");
+      expect(rig.actual.sent.length).toBe(1);
+      expect(yield* rig.receipts.seen(record.name, "mail-1")).toBe("accepted");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+const letterId = "3n5m4b4n7i5zu";
+
+const neighbourId = "3n5m4b4nk2abc";
+
+const recordedCommand = (
+  change: Partial<Record<"input" | "output" | "startedAt" | "status", string>>
+) => ({
+  input: "ratking inbox",
+  output: `1 new\n${letterId.slice(0, 8)}  sender  Your ruling?`,
+  startedAt: "1970-01-01T01:00:00.000Z",
+  status: "completed",
+  ...change,
+});
+
+const withCommand = (change: Parameters<typeof recordedCommand>[0]) => {
+  const { status, ...payload } = recordedCommand(change);
+
+  return sendFixture((db) => {
+    db.prepare(
+      "INSERT INTO orchestration_v2_projection_turn_items VALUES (?, 'command_execution', ?, ?, 'settled')"
+    ).run(thread, status, JSON.stringify(payload));
+  });
+};
+
+it.effect.each([
+  ["lists the short id", {}, "listed"],
+  ["lists the whole id", { output: `{"id":"${letterId}"}` }, "listed"],
+  ["lists the id and exits with an error", { status: "failed" }, "listed"],
+  [
+    "prints the whole message",
+    {
+      output: JSON.stringify({
+        messages: [{ body: "please rule", id: letterId }],
+      }),
+    },
+    "opened",
+  ],
+  [
+    "opens the letter by its id",
+    { input: `ratking read ${letterId}`, output: "please rule" },
+    "opened",
+  ],
+  [
+    "opens the letter by its short id",
+    { input: `ratking read ${letterId.slice(0, 8)}`, output: "please rule" },
+    "opened",
+  ],
+  [
+    "lists another letter whose id starts the same",
+    { output: `${neighbourId}  sender  Hello` },
+    undefined,
+  ],
+  ["lists only the start of the id", { output: "3n5m4b4" }, undefined],
+  ["is still running", { status: "running" }, undefined],
+  ["is not ratking", { input: "cat notes.txt" }, undefined],
+  [
+    "ran before the letter arrived",
+    { startedAt: "1970-01-01T00:29:00.000Z" },
+    undefined,
+  ],
+] as const)(
+  "a command that %s (%j) leaves the letter %s",
+  ([, change, expected]) =>
+    Effect.gen(function* seenMail() {
+      const base = yield* withCommand(change);
+
+      const seen = yield* t3("fake-t3", base).mailSeen(thread, 30 * 60_000, [
+        letterId,
+        `${letterId}@did:example:other`,
+      ]);
+
+      expect([...seen]).toEqual(
+        expected === undefined ? [] : [[letterId, expected]]
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
+  ["subagent", true],
+  ["fork", false],
+  [null, false],
+] as const)(
+  "a thread whose link to its parent is %j is a side task: %j",
+  ([relationshipToParent, expected]) =>
+    Effect.gen(function* isSideTask() {
+      const base = yield* sendFixture((db) => {
+        db.prepare(
+          "UPDATE orchestration_v2_projection_threads SET payload_json = ?"
+        ).run(JSON.stringify({ lineage: { relationshipToParent } }));
+      });
+
+      const { sideTask } = t3("fake-t3", base);
+
+      expect(yield* sideTask(thread)).toBe(expected);
+      expect(
+        yield* sideTask("another-thread").pipe(
+          Effect.catchTag("RelayFault", () => Effect.succeed("unknown"))
+        )
+      ).toBe("unknown");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
+  ["a side task's turn", "subagent", false, undefined, 1],
+  [
+    "a side task's turn that printed the first letter",
+    "subagent",
+    false,
+    "mail",
+    0,
+  ],
+  ["a side task's turn after /clear", "subagent", true, undefined, 1],
+  ["a schedule's private run in a side task", "subagent", true, "prompt", 0],
+  ["an ordinary chat's turn", null, false, undefined, 0],
+] as const)(
+  "with T3's real tables and the real hint folder, an ordinary letter during %s (%j, %j, %s) leaves %j hint files",
+  ([, relationshipToParent, freshContext, printed, files]) =>
+    Effect.gen(function* realReads() {
+      const fs = yield* FileSystem.FileSystem;
+
+      const base = yield* sendFixture((db) => {
+        db.exec(`ALTER TABLE orchestration_v2_projection_provider_threads ADD COLUMN provider_thread_id TEXT;
+          ALTER TABLE orchestration_v2_projection_provider_threads ADD COLUMN driver TEXT;`);
+        db.prepare(
+          "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, 'provider-1', 'codex')"
+        ).run(
+          thread,
+          JSON.stringify({ nativeThreadRef: { nativeId: "native-1" } })
+        );
+        db.prepare(
+          "INSERT INTO orchestration_v2_projection_runs VALUES (?, 'private', 2, 'running', NULL, ?)"
+        ).run(
+          thread,
+          JSON.stringify({
+            freshContext,
+            providerThreadId: "provider-1",
+          })
+        );
+        db.prepare(
+          "UPDATE orchestration_v2_projection_threads SET payload_json = ?"
+        ).run(JSON.stringify({ lineage: { relationshipToParent } }));
+
+        db.exec(
+          "ALTER TABLE orchestration_v2_projection_turn_items ADD COLUMN ordinal"
+        );
+
+        if (printed === "prompt") {
+          db.prepare(
+            "INSERT INTO orchestration_v2_projection_turn_items VALUES (?, 'user_message', 'completed', ?, 'private', 1)"
+          ).run(thread, JSON.stringify({ scheduledTaskId: "task-1" }));
+        } else if (printed === "mail") {
+          const { status, ...payload } = recordedCommand({});
+
+          db.prepare(
+            "INSERT INTO orchestration_v2_projection_turn_items VALUES (?, 'command_execution', ?, ?, 'private', 2)"
+          ).run(thread, status, JSON.stringify(payload));
+        }
+      });
+
+      const rig = yield* busyRig();
+      const folder = yield* hintFolder(base);
+      const written = yield* Latch.make();
+      let leaves = 0;
+      rig.state.reads = t3("fake-t3", base);
+      rig.state.sideHintMinutes = 5;
+
+      rig.state.folder = {
+        ...folder,
+        leave: (...hint) => {
+          leaves += 1;
+
+          return folder.leave(...hint).pipe(Effect.ensuring(written.open));
+        },
+      };
+      yield* Effect.forkScoped(rig.loop);
+      rig.joelSpeaks();
+      yield* tick;
+      yield* rig.add(1, "sender", "verified", { extra: { id: letterId } });
+      yield* TestClock.adjust("315 seconds");
+      expect(leaves).toBe(files);
+
+      if (files === 1) {
+        yield* written.await;
+        expect(yield* fs.readDirectory(`${base}/hints`)).toEqual(["native-1"]);
+        expect(yield* fs.readFileString(`${base}/hints/native-1`)).toBe(
+          "615 1 15 0 sender\n"
+        );
+      }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 

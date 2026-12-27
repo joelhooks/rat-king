@@ -151,9 +151,10 @@ it.effect.prop(
       expect(lines).toContainEqual(
         expect.stringMatching(/^BACKUP_PREFLIGHT_PASSED .* elapsedMs=0$/u)
       );
-      expect(
-        lines.some((line) => line.startsWith("BACKUP_PRECOPY_CAPACITY"))
-      ).toBe(sourceBytes > 165 * gib);
+      const limitMs = Duration.toMillis(precopyLimit(sourceBytes));
+      expect(lines).toContain(
+        `BACKUP_PRECOPY_CAPACITY elapsedMs=${limitMs} budgetMs=${limitMs}`
+      );
     })
 );
 

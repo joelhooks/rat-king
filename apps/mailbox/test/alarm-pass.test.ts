@@ -1,10 +1,11 @@
 import { it } from "@effect/vitest";
-import { Clock, Deferred, Effect, Fiber, Schema } from "effect";
+import { Clock, Deferred, Duration, Effect, Fiber, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
 import {
   alarmCycleReporter,
+  alarmRecipientReporter,
   runAlarmPass,
   runAlarmWork,
 } from "../../../stacks/nest/alarm-pass.ts";
@@ -161,5 +162,30 @@ it.effect.prop(
         '{"alarm":"cycle","ms":87}',
         '{"alarm":"cycle","ms":60087}',
       ]);
+    })
+);
+
+it.effect.prop(
+  "the alarm logs whom it writes to at the start and then once every six hours",
+  [Schema.Int.check(Schema.isBetween({ maximum: 359, minimum: 1 }))],
+  ([minutes]) =>
+    Effect.gen(function* proof() {
+      const lines: string[] = [];
+
+      const report = alarmRecipientReporter(["desk-1", "desk-2"], (line) =>
+        Effect.sync(() => {
+          lines.push(line);
+        })
+      );
+
+      yield* report();
+      yield* TestClock.adjust(Duration.minutes(minutes));
+      yield* report();
+      expect(lines).toEqual([
+        '{"alarm":"recipients","names":["desk-1","desk-2"]}',
+      ]);
+      yield* TestClock.adjust(Duration.minutes(360 - minutes));
+      yield* report();
+      expect(lines).toHaveLength(2);
     })
 );

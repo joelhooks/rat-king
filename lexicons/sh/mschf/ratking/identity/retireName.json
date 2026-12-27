@@ -41,7 +41,29 @@
         "successor": { "type": "string", "maxLength": 128 },
         "by": { "type": "string", "format": "did" },
         "observedAt": { "type": "string", "format": "datetime" },
-        "updatedAt": { "type": "string", "format": "datetime", "description": "When identity.setSuccessor last re-pointed the retirement." }
+        "updatedAt": { "type": "string", "format": "datetime", "description": "When identity.setSuccessor last re-pointed the retirement." },
+        "unread": { "type": "ref", "ref": "#unread", "description": "What the name leaves unread. Only identity.retireName fills it. Absent means it could not be counted, never that nothing is left." }
+      }
+    },
+    "unread": {
+      "type": "object",
+      "required": ["count", "from"],
+      "properties": {
+        "count": { "type": "integer", "minimum": 0, "description": "Letters still open: never acknowledged, not expired and not with a delegate. A letter that a reader took or only named in a list is still open." },
+        "from": {
+          "type": "array",
+          "maxLength": 20,
+          "description": "Senders with the most letters first. Their counts add up to less than count when more senders wrote.",
+          "items": { "type": "ref", "ref": "#unreadFrom" }
+        }
+      }
+    },
+    "unreadFrom": {
+      "type": "object",
+      "required": ["did", "count"],
+      "properties": {
+        "did": { "type": "string", "format": "did" },
+        "count": { "type": "integer", "minimum": 1 }
       }
     }
   }

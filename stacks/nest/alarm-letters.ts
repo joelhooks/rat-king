@@ -20,6 +20,8 @@ export const DAY_MS = 86_400_000;
 
 export const ASKED_MAILBOXES = 20;
 
+export const RETIRED_MS = 900_000;
+
 export const ASKED_AGAIN = 4;
 
 const MINUTE_MS = 60_000;
@@ -49,6 +51,7 @@ export const Letter = Schema.Struct({
   seen: Schema.optionalKey(Schema.Boolean),
   sender: Schema.String,
   verdict: Schema.optionalKey(Verdict),
+  warned: Schema.optionalKey(Schema.Finite),
 });
 
 export type LetterValue = typeof Letter.Type;
@@ -68,6 +71,8 @@ export const FeedNotes = Schema.Struct({
   older: Schema.Array(FeedEvent),
   raised: Schema.optionalKey(Schema.Finite),
   recent: Schema.Array(FeedEvent),
+  retired: Schema.optionalKey(Schema.Record(Schema.String, Schema.Finite)),
+  turn: Schema.optionalKey(Schema.String),
   version: Schema.Literal(1),
 });
 
@@ -350,14 +355,96 @@ export const judgeLetters = (
       : [letter];
   });
 
-  return {
+  return { ...notes, checked: now, letters };
+};
+
+const isOpen = ({ judged, verdict }: LetterValue) =>
+  judged !== undefined && verdict !== undefined;
+
+const takeTurns = (names: readonly string[], last: string) => {
+  const sorted = names.toSorted();
+
+  return [
+    ...sorted.filter((name) => name > last),
+    ...sorted.filter((name) => name <= last),
+  ];
+};
+
+export const mailboxesToAsk = ({
+  checked,
+  letters,
+  turn = "",
+}: FeedNotesValue) => {
+  const open = letters.filter(isOpen);
+
+  const found = new Set(
+    open.flatMap(({ judged, recipient }) =>
+      judged === checked ? [recipient] : []
+    )
+  );
+
+  const others = new Set(
+    open.flatMap(({ recipient }) => (found.has(recipient) ? [] : [recipient]))
+  );
+
+  const first = [...found].slice(0, ASKED_MAILBOXES);
+
+  const inTurn = takeTurns([...others], turn).slice(
+    0,
+    ASKED_MAILBOXES - first.length
+  );
+
+  return { mailboxes: [...first, ...inTurn], turn: inTurn.at(-1) ?? turn };
+};
+
+const warningLetters = ({ letters, retired = {} }: FeedNotesValue) =>
+  letters.filter(
+    (letter) => isOpen(letter) && retired[letter.recipient] === undefined
+  );
+
+const warningKey = (letter: LetterValue) =>
+  JSON.stringify([letterKey(letter), letter.judged]);
+
+export const settleRetired = (
+  prior: FeedNotesValue,
+  notes: FeedNotesValue,
+  answers: ReadonlyMap<string, boolean>
+): FeedNotesValue => {
+  const { checked, retired = {} } = notes;
+
+  const saidAt = (mailbox: string) =>
+    answers.get(mailbox) === true ? checked : retired[mailbox];
+
+  const next = {
     ...notes,
-    checked: now,
-    letters,
-    ...(letters.some(({ judged }) => judged === now)
-      ? { raised: now }
-      : undefined),
+    retired: Object.fromEntries(
+      notes.letters.filter(isOpen).flatMap(({ recipient }) => {
+        const at = saidAt(recipient);
+
+        return answers.get(recipient) === false ||
+          at === undefined ||
+          checked - at >= RETIRED_MS
+          ? []
+          : [[recipient, at] as const];
+      })
+    ),
   };
+
+  const before = new Set(warningLetters(prior).map(warningKey));
+
+  const started = new Set(
+    warningLetters(next).filter((letter) => !before.has(warningKey(letter)))
+  );
+
+  return started.size === 0
+    ? next
+    : {
+        ...next,
+        letters: next.letters.map((letter) =>
+          started.has(letter) ? { ...letter, warned: checked } : letter
+        ),
+        raised: checked,
+      };
 };
 
 export const waitingMailboxes = (
@@ -375,12 +462,9 @@ export const waitingMailboxes = (
         )
         .map(({ recipient }) => recipient)
     ),
-  ].toSorted();
+  ];
 
   return behind || doubt
     ? []
-    : [
-        ...names.filter((name) => name > asked),
-        ...names.filter((name) => name <= asked),
-      ].slice(0, ASKED_MAILBOXES);
+    : takeTurns(names, asked).slice(0, ASKED_MAILBOXES);
 };

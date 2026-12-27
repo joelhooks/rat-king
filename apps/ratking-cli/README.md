@@ -181,7 +181,7 @@ Writes read the stored preferences, change one thing and put the whole record ba
 
 ### Local retired listing overlay
 
-`ratking retire --as <name> [--successor <name>]` signs with the name's local key and prints a JSON receipt. Stop the reader first. The CLI refuses if its lease check finds a live reader, but the check and retirement are separate requests: do not start another reader during retirement. If the local key is missing, use `ratking retire --name <name> [--successor <name>]` with operator authority.
+`ratking retire --as <name> [--successor <name>]` signs with the name's local key and prints a JSON receipt. Its `unread` field counts the letters nobody acknowledged, also those a reader took but never showed, and names their senders by DID; without the field they couldn't be counted. The same in plain words goes to stderr. Stop the reader first. The CLI refuses if its lease check finds a live reader, but the check and retirement are separate requests: do not start another reader during retirement. If the local key is missing, use `ratking retire --name <name> [--successor <name>]` with operator authority.
 
 `ratking retired-import --file ./retired-names.txt` reads one name per line, ignores blank lines, and validates the entire file before writing. It prints `{ "added": 12, "already": 3 }`. Repeating an import preserves existing retirement metadata. It makes no network requests and needs no operator identity.
 

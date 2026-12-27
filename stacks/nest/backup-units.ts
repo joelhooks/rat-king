@@ -1,4 +1,5 @@
 import type { UnitProps } from "../../packages/alchemy-nest/src/systemd.ts";
+import { backupRunHours } from "./backup-limits.ts";
 import { backupRecoveryScript } from "./backup-recovery.ts";
 
 export const quote = (value: string): string =>
@@ -72,7 +73,7 @@ export const backupUnit = (input: BackupUnitInput): UnitProps => ({
         ["TasksMax", "64"],
         ["Nice", "10"],
         ["UMask", "0077"],
-        ["TimeoutStartSec", "10h"],
+        ["TimeoutStartSec", `${backupRunHours}h`],
         ["TimeoutStopSec", "90s"],
       ],
       name: "Service",

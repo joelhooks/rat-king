@@ -108,6 +108,7 @@ const setup = (allowCurrent = false) =>
                     ? registry.current(did)
                     : Effect.die("Mailbox current call");
                 },
+                leftUnread: () => Effect.die("Mailbox unread call"),
                 presence: () => Effect.die("Mailbox presence call"),
                 repoint: () => Effect.die("Mailbox repoint call"),
                 retire: () => Effect.die("Mailbox retire call"),

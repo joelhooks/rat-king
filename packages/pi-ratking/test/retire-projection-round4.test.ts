@@ -17,6 +17,7 @@ const control = Schema.Literals(["\u0000", "\u007F", "\u0085", "\r\n", "\t"]);
 
 const prior = (n: number) => ({
   aliases: [`fixture/alias-${n}`],
+  left: `${n} letters left unread: ${n} from fixture/writer.`,
   name: `fixture/old-${n}`,
   successor: `fixture/new-${n}`,
 });
@@ -29,7 +30,7 @@ it.prop(
     expect(
       againOutcome(`${padding}${receipt.successor}${padding}`, receipt)
     ).toEqual({
-      line: `ratking retired ${receipt.name} -> ${receipt.successor}`,
+      line: `ratking retired ${receipt.name} -> ${receipt.successor} | ${receipt.left}`,
       retired: receipt,
     });
   }
@@ -41,7 +42,7 @@ it.prop(
   ([n, padding]) => {
     const receipt = prior(n);
     expect(againOutcome(`${padding}fixture/alias-${n}`, receipt)).toEqual({
-      line: `ratking retired ${receipt.name} -> ${receipt.successor}`,
+      line: `ratking retired ${receipt.name} -> ${receipt.successor} | ${receipt.left}`,
       retired: receipt,
     });
   }
@@ -84,9 +85,11 @@ it.prop(
   "the retired projection collapses embedded controls to one safe separator",
   [count, control],
   ([n, delimiter]) => {
-    expect(retiredLine(`source${delimiter.repeat(n)}name`, "destination")).toBe(
-      "ratking retired source name -> destination"
-    );
+    const gap = delimiter.repeat(n);
+
+    expect(
+      retiredLine(`source${gap}name`, "destination", `1 from${gap}writer`)
+    ).toBe("ratking retired source name -> destination | 1 from writer");
   }
 );
 

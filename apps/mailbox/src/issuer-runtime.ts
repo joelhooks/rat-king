@@ -38,6 +38,7 @@ interface IssuerMailboxes extends TicketCells {
     Mailbox,
     | "storeDocument"
     | "retirement"
+    | "leftUnread"
     | "standing"
     | "standingRevision"
     | "applyStandingTicket"
@@ -178,6 +179,8 @@ export const routeIssuer = (input: {
 
         return json === undefined ? undefined : yield* readRetirement(json);
       }),
+      leftUnread: (did) =>
+        mailboxCall(() => mailboxes.getByName(did).leftUnread()),
       presence: Effect.fn("NamedCell.presence")(function* presence(did) {
         const { retirement, ...standing } = yield* mailboxCall(() =>
           mailboxes.getByName(did).standing()

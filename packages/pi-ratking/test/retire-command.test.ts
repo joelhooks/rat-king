@@ -61,7 +61,11 @@ interface Mailbox {
   readonly http: HttpClient.HttpClient;
 }
 
-const mailbox = (reachable: boolean): Mailbox => {
+const UNCOUNTED = "Unread letters couldn't be counted.";
+
+const WRITER = "did:web:rats-nest.writer.agents.example.invalid";
+
+const mailbox = (reachable: boolean, unread?: number): Mailbox => {
   const retires: (typeof RetireInput.Type)[] = [];
   const names = new Set<string>();
   const retired = new Set<string>();
@@ -76,6 +80,14 @@ const mailbox = (reachable: boolean): Mailbox => {
           by: "did:web:rats-nest.nameless.agents.example.invalid",
           did: "did:web:rats-nest.nameless.agents.example.invalid",
           retiredAt: "2026-10-19T00:00:00.000Z",
+          ...(unread === undefined
+            ? undefined
+            : {
+                unread: {
+                  count: unread,
+                  from: [{ count: unread, did: WRITER }],
+                },
+              }),
         })
       : Response.json({ error: "MailboxUnavailable" }, { status: 503 });
 
@@ -348,24 +360,34 @@ const Successor = AgentName.check(
 
 it.live.prop(
   "/ratking-retire <successor> prints exactly the retired line, retires once, stops the reader, and repeats the line without a second mailbox call; a different successor is refused",
-  [Arbitrary.schema(Successor)],
-  ([successor]) =>
+  [
+    Arbitrary.schema(Successor),
+    Schema.UndefinedOr(
+      Schema.Int.check(Schema.isBetween({ maximum: 9, minimum: 2 }))
+    ),
+  ],
+  ([successor, unread]) =>
     Effect.gen(function* retireOnce() {
+      const left =
+        unread === undefined
+          ? UNCOUNTED
+          : `${unread} letters left unread: ${unread} from rats-nest/writer.`;
+
       const fs = yield* FileSystem.FileSystem;
       const state = yield* fs.makeTempDirectoryScoped();
-      const box = mailbox(true);
+      const box = mailbox(true, unread);
       const pi = yield* boot(state, box, [successor, OTHER], true);
 
       expect([...pi.commands.keys()]).toContain(RETIRE_COMMAND);
 
       expect(yield* pi.retire(` ${successor} `)).toEqual([
-        retiredLine(OWN, successor),
+        `ratking retired ${OWN} -> ${successor} | ${left}`,
       ]);
       expect(box.retires).toEqual([{ name: OWN, successor }]);
       expect(yield* pi.reader).toMatchObject({ reader: "retired" });
 
       expect(yield* pi.retire(successor)).toEqual([
-        retiredLine(OWN, successor),
+        `ratking retired ${OWN} -> ${successor} | ${left}`,
       ]);
 
       const different = yield* pi.retire(OTHER);
@@ -562,13 +584,14 @@ for (const surface of ["command", "tool"] as const) {
           if (acceptedCases.has(scenario)) {
             expect(box.retires).toEqual([{ name: OWN, successor }]);
             expect(text).toContain(successor);
+            expect(text).toContain(UNCOUNTED);
 
             if (`${surface}/${scenario}` === "command/alias") {
               expect(yield* pi.retire(alias)).toEqual([
-                retiredLine(OWN, successor),
+                retiredLine(OWN, successor, UNCOUNTED),
               ]);
               expect(yield* pi.retire(successor)).toEqual([
-                retiredLine(OWN, successor),
+                retiredLine(OWN, successor, UNCOUNTED),
               ]);
               expect(box.retires).toHaveLength(1);
             }

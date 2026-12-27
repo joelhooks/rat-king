@@ -25,6 +25,7 @@ const unused = () => Promise.reject(new Error("unused"));
 const cells = {
   getByName: () => ({
     applyStandingTicket: unused,
+    leftUnread: unused,
     retirement: unused,
     standing: unused,
     standingRevision: unused,

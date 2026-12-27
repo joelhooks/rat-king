@@ -15,6 +15,7 @@ import {
   Lease,
   Listing,
   MailboxStore,
+  OpenLetter,
   Retirement,
   storageOperation,
 } from "./store.ts";
@@ -284,6 +285,17 @@ export const sqliteStore = (
         ? undefined
         : Schema.decodeUnknownSync(Schema.fromJsonString(Listing))(value);
     },
+    openLetters: (limit) =>
+      Array.from(
+        sql.exec(
+          `SELECT sender, json_extract(value,'$.envelope.aad.expiresAt') AS expiresAt FROM messages
+            WHERE json_extract(value,'$.current.state') IN ('accepted','queued','delivered')
+              AND (json_extract(value,'$.current.delegatedTo') IS NULL OR json_extract(value,'$.delegationPending') IS NOT NULL)
+            LIMIT ?`,
+          limit
+        ),
+        (row) => Schema.decodeUnknownSync(OpenLetter)(row)
+      ),
     pendingDelegations: () =>
       Array.from(
         sql.exec(

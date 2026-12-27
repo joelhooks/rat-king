@@ -18,7 +18,9 @@ import {
   BACKUP_NIGHTS_FLOOR,
   SLOT_DAYS_FLOOR,
   slotDays,
+  timeNights,
 } from "../../../stacks/nest/runway.ts";
+import type { BackupNights } from "../../../stacks/nest/runway.ts";
 import { localExec } from "../src/local-exec.ts";
 import { day, epoch, gib, integer, minute } from "./nest-rule-generators.ts";
 
@@ -34,10 +36,12 @@ const SLOTS = 4096;
 
 interface Store {
   readonly archive: boolean;
+  readonly copyPace?: number;
   readonly free: number;
   readonly freeUse: number;
   readonly need: number;
   readonly needUse: number;
+  readonly runPace?: number;
   readonly slotUse: number;
   readonly start: number;
   readonly used: number;
@@ -52,10 +56,18 @@ const roomAt = (store: Store, now: number) =>
 const sizeOn = (store: Store, night: number) =>
   store.need + store.needUse * night;
 
+const copyMsOn = ({ copyPace = 0, ...store }: Store, night: number) =>
+  Math.round((copyPace * 1000 * sizeOn(store, night)) / gib);
+
+const runMsOn = ({ runPace, ...store }: Store, night: number) =>
+  runPace === undefined
+    ? RUN_MS
+    : Math.round((runPace * 1000 * sizeOn(store, night)) / gib);
+
 const factsAt = (store: Store, now: number, max = SLOTS): HealthFacts => {
   const night = nightAt(store, now);
   const started = store.start + night * day;
-  const running = now < started + RUN_MS;
+  const running = now < started + runMsOn(store, night);
   const staged = running ? sizeOn(store, night) : 0;
 
   const used =
@@ -64,8 +76,15 @@ const factsAt = (store: Store, now: number, max = SLOTS): HealthFacts => {
   return {
     backup: {
       lastRun: {
-        endedAt: at(running ? started - day + RUN_MS : started + RUN_MS),
+        endedAt: at(
+          running
+            ? started - day + runMsOn(store, night - 1)
+            : started + runMsOn(store, night)
+        ),
         memoryPeak: null,
+        ...(running || store.copyPace === undefined
+          ? undefined
+          : { precopyMs: copyMsOn(store, night) }),
         result: "success",
         ...(now < started + CHECKED_MS
           ? undefined
@@ -120,6 +139,9 @@ const watch = (
   return digest;
 };
 
+const nightsOf = (left: BackupNights | undefined) =>
+  left?.kind === "measured" ? left.nights : Number.NaN;
+
 const nightsLeft = (store: Store, now: number) => {
   const first = nightAt(store, now) + 1;
 
@@ -156,7 +178,7 @@ it.prop(
   ([store, step]) => {
     const now = store.start + 4 * day + step * 2 * hour + 30 * minute;
     const digest = watch(store, now - 4 * day, now);
-    const left = backupRunway(digest);
+    const left = backupRunway(digest)?.room;
     const real = nightsLeft(store, now);
 
     const near = [-1, 1].map((sign) =>
@@ -164,13 +186,166 @@ it.prop(
     );
 
     expect(left?.kind).toBe("measured");
+    expect([real, ...near]).toContain(nightsOf(left));
+  }
+);
 
-    if (left?.kind === "measured") {
-      expect([real, ...near]).toContain(left.nights);
-      expect(
-        digest.reasons.some((reason) => reason.startsWith("backup has room"))
-      ).toBe(left.nights < BACKUP_NIGHTS_FLOOR);
-      expect(summarize(digest)).toContain(`backup room ${left.nights} nights`);
+const Timed = Schema.Struct({
+  ...Growing.fields,
+  copyPace: integer(4, 14),
+  need: integer(200 * gib, 400 * gib),
+  runPace: integer(30, 58),
+});
+
+const nightsUnder = (
+  store: Store,
+  now: number,
+  limitMs: number,
+  msOn: (store: Store, night: number) => number
+) => {
+  const first = nightAt(store, now) + 1;
+
+  const late = Array.from({ length: 60 }, (_, index) => index).find(
+    (index) => msOn(store, first + index) >= limitMs
+  );
+
+  return late ?? 60;
+};
+
+it.prop(
+  "the digest counts the nights until the copy takes 90 minutes or the whole backup 10 hours, and names whichever limit comes first, room included",
+  [Timed, integer(0, 11)],
+  ([store, step]) => {
+    const now = store.start + 4 * day + step * 2 * hour + 30 * minute;
+    const digest = watch(store, now - 4 * day, now);
+    const left = backupRunway(digest);
+
+    const nights = {
+      copy: nightsOf(left?.copy),
+      room: nightsOf(left?.room),
+      run: nightsOf(left?.run),
+    };
+
+    const around = (
+      limitMs: number,
+      msOn: (store: Store, night: number) => number
+    ) => [-10, 0, 10].map((ms) => nightsUnder(store, now, limitMs + ms, msOn));
+
+    expect(around(90 * minute - 10_000, copyMsOn)).toContain(nights.copy);
+    expect(around(10 * hour, runMsOn)).toContain(nights.run);
+
+    const first = Math.min(nights.copy, nights.room, nights.run);
+
+    const texts = [
+      {
+        line: `backup has room for ${first} more nights`,
+        name: "room",
+        nights: nights.room,
+      },
+      {
+        line: `backup copy stays under its 90 minutes for ${first} more nights`,
+        name: "copy time",
+        nights: nights.copy,
+      },
+      {
+        line: `backup stays under its 10 hours for ${first} more nights`,
+        name: "whole run",
+        nights: nights.run,
+      },
+    ];
+
+    const said = texts.find((text) => text.nights === first);
+
+    expect(
+      digest.reasons.filter((reason) => reason.includes("more nights"))
+    ).toEqual(first < BACKUP_NIGHTS_FLOOR ? [`${said?.line} (limit 5)`] : []);
+    expect(summarize(digest)).toContain(
+      `backup fits ${first} nights (${said?.name})`
+    );
+  }
+);
+
+it.prop(
+  "only a backup that succeeded gives a time for the whole run, and a time that comes in later is filled in for the same night",
+  [Growing, Schema.Literals(["success", "timeout", "oom-kill"])],
+  ([store, result]) => {
+    const now = store.start + 8 * hour;
+    const facts = factsAt({ ...store, copyPace: 5 }, now);
+    const early = digestFrom(factsAt(store, store.start + hour));
+
+    const done = digestFrom(
+      {
+        ...facts,
+        backup: {
+          ...facts.backup,
+          lastRun:
+            facts.backup.lastRun === null
+              ? null
+              : { ...facts.backup.lastRun, result },
+        },
+      },
+      early
+    );
+
+    const later = digestFrom(factsAt(store, store.start - hour), done);
+
+    expect(early.backup.sizes).toEqual([
+      { at: at(store.start), bytes: store.need, entries: 0 },
+    ]);
+    expect(done.backup.sizes).toEqual([
+      {
+        at: at(store.start),
+        bytes: store.need,
+        copyMs: copyMsOn({ ...store, copyPace: 5 }, 0),
+        entries: 0,
+        ...(result === "success" ? { runMs: RUN_MS } : undefined),
+      },
+    ]);
+    expect(later.backup.sizes).toEqual(done.backup.sizes);
+  }
+);
+
+it.prop(
+  "the slowest of the last three backups with a known time sets the speed, and a run without a time does not push one out",
+  [
+    Schema.Array(Schema.NullOr(integer(20, 58))).check(
+      Schema.isMinLength(5),
+      Schema.isMaxLength(8)
+    ),
+    integer(20, 60),
+    Schema.Literals([true, true, true, true, false]),
+  ],
+  ([drawn, growth, timed]) => {
+    const paces = drawn.map((pace) => (timed ? pace : null));
+    const last = Date.parse("2026-12-26T10:00:00Z");
+
+    const runs = paces.map((pace, index) => {
+      const value = 1000 + (index - paces.length + 1) * growth;
+
+      return {
+        at: last + (index - paces.length + 1) * day,
+        ms: pace === null ? undefined : pace * value,
+        value,
+      };
+    });
+
+    const known = paces.filter((pace) => pace !== null).slice(-3);
+    const slowest = Math.max(...known);
+
+    const left = timeNights({
+      limitMs: () => 60_000 + 0.5,
+      nextStart: last + day,
+      runs,
+    });
+
+    if (known.length === 0) {
+      expect(left).toMatchObject({ kind: "unknown" });
+    } else {
+      const late = Array.from({ length: 60 }, (_, night) => night).find(
+        (night) => slowest * (1000 + growth * (night + 1)) > 60_000
+      );
+
+      expect(left).toEqual({ kind: "measured", nights: late ?? 60 });
     }
   }
 );
@@ -262,23 +437,23 @@ it.prop(
     );
 
     expect(slotRunway(fresh)?.kind).toBe("unknown");
-    expect(backupRunway(fresh)?.kind).toBe("unknown");
+    expect(backupRunway(fresh)?.room.kind).toBe("unknown");
     expect(fresh.reasons).toEqual(
       expect.arrayContaining([
         expect.stringMatching(
           /^volume slot days unknown: no reading from a day/u
         ),
-        expect.stringMatching(/^backup nights unknown: /u),
+        expect.stringMatching(/^backup nights unknown \(room\): /u),
       ])
     );
-    expect(backupRunway(known)?.kind).toBe("measured");
-    expect(backupRunway(blind)?.kind).toBe("unknown");
+    expect(backupRunway(known)?.room.kind).toBe("measured");
+    expect(backupRunway(blind)?.room.kind).toBe("unknown");
   }
 );
 
 it.prop(
   "the readings kept for the pace stay under a hundred and survive the digest file",
-  [Growing],
+  [Timed],
   ([store]) => {
     let digest = watch(store, store.start, store.start + 5 * day);
 
@@ -399,7 +574,7 @@ it.prop(
       (night) => flat.free < size(night + 1)
     );
 
-    expect(backupRunway(digest)).toEqual({
+    expect(backupRunway(digest)?.room).toEqual({
       kind: "measured",
       nights: refused ?? 60,
     });
@@ -417,7 +592,7 @@ const nightsAlong = (
 
   for (let now = from; now < store.start + days * day; now += 2 * hour) {
     digest = digestFrom(read(now), digest);
-    const left = backupRunway(digest);
+    const left = backupRunway(digest)?.room;
 
     const real = [-1, 0, 1].map((sign) =>
       nightsLeft({ ...store, free: store.free + sign * minute }, now)

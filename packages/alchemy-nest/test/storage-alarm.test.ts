@@ -8,10 +8,12 @@ import { localExec } from "../src/local-exec.ts";
 import { storageMaintenanceScript } from "../src/storage-maintenance-script.ts";
 
 const fixture = String.raw`
-import contextlib, io, json, os, sys, urllib.error, urllib.request
+import contextlib, io, json, os, subprocess, sys, urllib.error, urllib.request
 os.environ['HOME'] = '/nonexistent'
 legacy, named, free = sys.argv[1], sys.argv[2], int(sys.argv[3])
 fields = ['freeVolumeSlots', 'maxVolumeSlots', 'defaultCollectionWritableVolumes', 'alarm', 'observedAt']
+def absent(argv, **kwargs): raise FileNotFoundError(argv[0])
+subprocess.run = absent
 current = {}
 calls = []
 def volume(identifier, collection='', replica=None, ttl=None):
@@ -99,7 +101,7 @@ for name, slots, maximum, count, writable, layout, alarm in cases:
             if current.get('failure'):
                 assert signal['diagnosticUnavailable'] is True, signal
             else:
-                assert list(signal) == fields, signal
+                assert list(signal) == fields + (['startOrder', 'storeStartedAt'] if action == 'diagnose' else []), signal
                 assert signal['freeVolumeSlots'] == slots and signal['maxVolumeSlots'] == maximum
                 assert signal['defaultCollectionWritableVolumes'] == writable, (name, signal)
                 if action == 'retain' and name in ('cliff', 'low-free-writable'):
@@ -108,13 +110,12 @@ for name, slots, maximum, count, writable, layout, alarm in cases:
                     assert 'no writable default-collection volume yet; will grow on first write' in err.getvalue()
                 if name == 'mailbox':
                     assert err.getvalue() == ''
-                    assert json.dumps(list(signal), separators=(',', ':')) == '["freeVolumeSlots","maxVolumeSlots","defaultCollectionWritableVolumes","alarm","observedAt"]'
             master = 'http://127.0.0.1:' + ('28014' if is_named else '19333')
             filer = 'http://127.0.0.1:' + ('28012' if is_named else '18888')
             expected = [master + '/dir/status', master + '/vol/status']
             if action == 'retain': expected.insert(0, filer + '/topics/.system/log/?limit=1000&lastFileName=')
             assert calls == expected, (name, calls)
-print('STRUCTURAL_ALARMS_AND_FIVE_FIELD_WIRE_CONTRACT_PASSED')
+print('STRUCTURAL_ALARMS_AND_WIRE_CONTRACT_PASSED')
 `;
 
 it.effect.prop(
@@ -153,7 +154,7 @@ it.effect.prop(
 
       expect(result.code, result.stdout).toBe(0);
       expect(result.stdout.trim()).toBe(
-        "STRUCTURAL_ALARMS_AND_FIVE_FIELD_WIRE_CONTRACT_PASSED"
+        "STRUCTURAL_ALARMS_AND_WIRE_CONTRACT_PASSED"
       );
     }).pipe(Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 4 } }

@@ -6,8 +6,10 @@ import {
   goBack,
   judgeLetters,
   letterKey,
+  mailboxesToAsk,
   overdueLetters,
   readEvents,
+  settleRetired,
   sharedEvents,
   startOver,
 } from "./alarm-letters.ts";
@@ -32,6 +34,9 @@ export interface FeedPort<E, R> {
     after: number,
     limit: number
   ) => Effect.Effect<FeedPage, E, R>;
+  readonly retired: (
+    mailboxes: readonly string[]
+  ) => Effect.Effect<ReadonlyMap<string, boolean>, never, R>;
 }
 
 const readFrom = <E, R>(
@@ -177,5 +182,17 @@ export const checkFeed = Effect.fn("Alarm.checkFeed")(function* checkFeed<E, R>(
     { concurrency: 4 }
   );
 
-  return judgeLetters(notes, new Map(answers), yield* Clock.currentTimeMillis);
+  const judged = judgeLetters(
+    notes,
+    new Map(answers),
+    yield* Clock.currentTimeMillis
+  );
+
+  const { mailboxes, turn } = mailboxesToAsk(judged);
+
+  return settleRetired(
+    prior,
+    { ...judged, turn },
+    mailboxes.length === 0 ? new Map() : yield* port.retired(mailboxes)
+  );
 });

@@ -188,6 +188,7 @@ const rig = Effect.fn("Test.attendRig")(function* makeRig(
           )
         ),
       hookSession: () => Effect.succeed(null),
+      mailSeen: () => Effect.succeed(new Map()),
       openRequests: () => Effect.succeed([]),
       printedBy: () => Effect.succeed(new Set<string>()),
       projection: () =>
@@ -226,6 +227,7 @@ const rig = Effect.fn("Test.attendRig")(function* makeRig(
             };
           })
         ),
+      sideTask: () => Effect.succeed(false),
     },
     follow: (handler, options) =>
       Effect.sync(() => {

@@ -2,7 +2,7 @@ import { DateTime, Schema } from "effect";
 
 import type { AlarmReadingValue } from "./alarm-config.ts";
 import { DAY_MS, Letter, Loss, Verdict } from "./alarm-letters.ts";
-import type { FeedNotesValue } from "./alarm-letters.ts";
+import type { FeedNotesValue, LetterValue } from "./alarm-letters.ts";
 
 export const HELD_MAIL_MS = 600_000;
 
@@ -18,6 +18,7 @@ const OpenLetter = Schema.Struct({
   judged: Schema.Finite,
   mailbox: Letter.fields.mailbox,
   recipient: Schema.String,
+  retired: Schema.optionalKey(Schema.Literal(true)),
   sender: Schema.String,
   verdict: Verdict,
 });
@@ -79,11 +80,13 @@ const waitingLetters = (
   return Object.fromEntries(boxes);
 };
 
+const startOf = ({ judged = 0, warned = judged }: LetterValue) => warned;
+
 export const feedFact = (
   notes: FeedNotesValue,
   names: ReadonlyMap<string, string>
 ): FeedFactValue => {
-  const { behind, doubt, full, letters, loss, raised } = notes;
+  const { behind, doubt, full, letters, loss, raised, retired = {} } = notes;
   const nameOf = (did: string) => names.get(did) ?? did;
 
   return {
@@ -91,6 +94,7 @@ export const feedFact = (
     doubt,
     full: Object.keys(full).map(nameOf),
     letters: letters
+      .toSorted((left, right) => startOf(right) - startOf(left))
       .flatMap(({ at, id, judged, mailbox, recipient, sender, verdict }) =>
         judged === undefined || verdict === undefined
           ? []
@@ -101,12 +105,14 @@ export const feedFact = (
                 judged,
                 mailbox,
                 recipient: nameOf(recipient),
+                ...(retired[recipient] === undefined
+                  ? undefined
+                  : { retired: true as const }),
                 sender: nameOf(sender),
                 verdict,
               },
             ]
-      )
-      .toSorted((left, right) => right.judged - left.judged),
+      ),
     ...(loss === undefined ? undefined : { loss }),
     ...(raised === undefined ? undefined : { raised }),
     waiting: waitingLetters(notes, nameOf),
@@ -163,12 +169,14 @@ const describeLetters = (letters: readonly OpenLetterValue[]) => {
 const lettersReading = ({
   behind,
   doubt,
-  letters,
+  letters: open,
   raised,
 }: FeedFactValue): AlarmReadingValue => {
   if (behind || doubt) {
     return { status: "unknown" };
   }
+
+  const letters = open.filter(({ retired }) => retired !== true);
 
   return letters.length === 0
     ? { status: "ok" }
@@ -216,12 +224,20 @@ export const feedReadings = (
         "store.rewound": lossReading(fact, now),
       };
 
-export const feedLines = (fact: FeedFactValue | null) => {
+const ageOf = (ms: number) => {
+  const hours = Math.max(0, Math.floor(ms / 3_600_000));
+
+  return hours < 48 ? `${hours} h old` : `${Math.floor(hours / 24)} days old`;
+};
+
+export const feedLines = (fact: FeedFactValue | null, now: number) => {
   if (fact === null) {
     return ["letter check has no result from the last 15 minutes"];
   }
 
-  const { behind, doubt, full, letters } = fact;
+  const { behind, doubt, full } = fact;
+  const letters = fact.letters.filter(({ retired }) => retired !== true);
+  const left = fact.letters.filter(({ retired }) => retired === true);
 
   return [
     ...(behind || doubt
@@ -242,6 +258,15 @@ export const feedLines = (fact: FeedFactValue | null) => {
       ),
     ...more(letters.length, DIGEST_LETTERS).map(
       (rest) => `${rest} passed-over letters`
+    ),
+    ...left
+      .slice(0, DIGEST_LETTERS)
+      .map(
+        (letter) =>
+          `passed-over letter in the retired mailbox ${letter.recipient}, ${ageOf(now - letter.at)}: ${describeLetter(letter)}`
+      ),
+    ...more(left.length, DIGEST_LETTERS).map(
+      (rest) => `${rest} passed-over letters in retired mailboxes`
     ),
   ];
 };

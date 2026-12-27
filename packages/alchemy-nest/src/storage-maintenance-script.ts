@@ -20,6 +20,7 @@ FRESH_START_SECONDS = 60
 READY_WAIT_SECONDS = 30
 READY_POLL_SECONDS = 1
 UNREADY_START_LIMIT = 3
+START_ORDER_SECONDS = 300
 
 def slot_floor(maximum):
     return min(SLOT_FLOOR, max(2, maximum // 8))
@@ -75,6 +76,27 @@ def store_start():
     if fields.get('ActiveState') != 'active' or started <= 0 or age < 0:
         return None
     return age, restarts, started
+
+def start_order():
+    found = {'startOrder': 'unknown', 'storeStartedAt': None}
+    try:
+        shown = subprocess.run(
+            ['/usr/bin/systemctl', '--user', 'show', '--timestamp=unix', '--property=ActiveState,ExecMainStartTimestamp,InvocationID', '--', STORE_UNIT],
+            capture_output=True, check=True, text=True, timeout=3).stdout
+        fields = dict(line.split('=', 1) for line in shown.splitlines() if '=' in line)
+        started, invocation = int(fields['ExecMainStartTimestamp'].removeprefix('@')), fields['InvocationID']
+        found['storeStartedAt'] = datetime.datetime.fromtimestamp(started, datetime.timezone.utc).isoformat()
+        if fields['ActiveState'] != 'active' or not re.fullmatch('[0-9a-f]{32}', invocation):
+            return found
+        log = subprocess.run(
+            ['/usr/bin/journalctl', '--user', '--quiet', '--no-pager', '--output=cat', f'--since=@{started}', f'--until=@{started + START_ORDER_SECONDS}',
+             '--grep=Start Seaweed (volume server|Filer) ', f'_SYSTEMD_INVOCATION_ID={invocation}'],
+            capture_output=True, check=True, text=True, timeout=3).stdout
+        parts = re.findall('Start Seaweed (volume server|Filer) ', log)
+        found['startOrder'] = {('volume server', 'Filer'): 'right', ('Filer', 'volume server'): 'wrong'}.get(tuple(parts), 'unknown')
+    except (OSError, OverflowError, subprocess.SubprocessError, ValueError, KeyError):
+        pass
+    return found
 
 def unready_record():
     return pathlib.Path.home() / '.local/state/storage-maintenance' / f'{STORE_UNIT}.{sys.argv[1]}.json'
@@ -264,7 +286,7 @@ def main():
         return 0
     if sys.argv[1] == 'retain':
         print(json.dumps({'deletedLogDays': when_ready(retention), 'retentionDays': DAYS}), flush=True)
-    signal = when_ready(diagnostic) if sys.argv[1] == 'retain' else diagnostic()
+    signal = when_ready(diagnostic) if sys.argv[1] == 'retain' else {**diagnostic(), **start_order()}
     if sys.argv[1] == 'retain':
         forget_unready_starts()
     print(json.dumps(signal), flush=True)

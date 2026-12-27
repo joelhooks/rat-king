@@ -10,14 +10,14 @@ import {
 } from "./backup-control.ts";
 import { backupLifecycle } from "./backup-lifecycle.ts";
 import {
+  BUDGET_WARNING,
   precopyAlarmSeconds,
+  precopyBudget,
   precopyLimit,
-  precopyMaxLimit,
-  precopyRequestedMinutes,
-  snapshotBudgetSeconds,
+  snapshotBudget,
   snapshotLimit,
-  snapshotWarningMs,
 } from "./backup-limits.ts";
+import type { PhaseBudget } from "./backup-limits.ts";
 import { backupScript } from "./backup-script.ts";
 import { archiveRootFlag } from "./backup-units.ts";
 
@@ -99,7 +99,11 @@ const bounded = <A, E>(
     )
   );
 
-export const phase = <A, E, R>(name: string, effect: Effect.Effect<A, E, R>) =>
+export const phase = <A, E, R>(
+  name: string,
+  effect: Effect.Effect<A, E, R>,
+  budget?: PhaseBudget
+) =>
   Clock.currentTimeMillis.pipe(
     Effect.flatMap((began) =>
       effect.pipe(
@@ -109,13 +113,14 @@ export const phase = <A, E, R>(name: string, effect: Effect.Effect<A, E, R>) =>
               const elapsedMs = ended - began;
               const recorded = Effect.log("BACKUP_PHASE", name, elapsedMs);
 
-              return name === "snapshot" && elapsedMs > snapshotWarningMs
+              return budget !== undefined &&
+                elapsedMs > budget.ms * BUDGET_WARNING
                 ? recorded.pipe(
                     Effect.andThen(
                       Effect.logWarning(
-                        "BACKUP_SNAPSHOT_CAPACITY",
+                        budget.warning,
                         `elapsedMs=${elapsedMs}`,
-                        `budgetMs=${snapshotBudgetSeconds * 1000}`
+                        `budgetMs=${budget.ms}`
                       )
                     )
                   )
@@ -288,16 +293,6 @@ export const runBackup = Effect.fn("Nest.backup")(function* runBackup(
   const sourceBytes = trees.celld.bytes + trees.seaweedfs.bytes;
   const precopy = precopyLimit(sourceBytes);
 
-  if (
-    precopyRequestedMinutes(sourceBytes) > Duration.toMinutes(precopyMaxLimit)
-  ) {
-    yield* Effect.logWarning(
-      "BACKUP_PRECOPY_CAPACITY",
-      `bytes=${sourceBytes}`,
-      "Required precopy budget exceeds 90 minutes; inspect storage throughput before the next backup"
-    );
-  }
-
   yield* Effect.log(
     "BACKUP_PRECOPY_LIMIT",
     `bytes=${sourceBytes}`,
@@ -318,7 +313,8 @@ export const runBackup = Effect.fn("Nest.backup")(function* runBackup(
             "precopy",
             precopy,
             script("precopy", staging, String(precopyAlarmSeconds(precopy)))
-          )
+          ),
+          precopyBudget(precopy)
         );
         yield* checkpoint("ready");
         yield* memory("before-stop");
@@ -366,7 +362,8 @@ export const runBackup = Effect.fn("Nest.backup")(function* runBackup(
 
           const report = yield* phase(
             "snapshot",
-            bounded("snapshot", snapshotLimit, script("snapshot", staging))
+            bounded("snapshot", snapshotLimit, script("snapshot", staging)),
+            snapshotBudget
           );
 
           yield* Effect.log(report.trim());

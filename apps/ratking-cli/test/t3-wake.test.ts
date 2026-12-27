@@ -406,15 +406,30 @@ it.effect.each([
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
+const scheduled = { scheduledTaskId: "task-1" };
+
 it.effect.each([
   ["claudeAgent", "running", "native-new"],
   ["codex", "running", "native-new"],
   ["antigravity", "running", null],
   ["claudeAgent", "completed", null],
   ["claudeAgent", "running", null, "../native"],
+  ["claudeAgent", "running", "native-new", "native-new", true, []],
+  ["claudeAgent", "running", "native-new", "native-new", true, [{}]],
+  ["codex", "running", null, "native-new", true, [scheduled]],
+  ["codex", "running", null, "native-new", true, [scheduled, {}]],
+  ["codex", "running", "native-new", "native-new", true, [{}, scheduled]],
+  ["codex", "running", "native-new", "native-new", false, [scheduled]],
 ] as const)(
-  "the hook session of a %s turn that is %s is %s, even after the thread changed agents",
-  ([driver, status, session, nativeId = "native-new"]) =>
+  "the hook session of a %s turn that is %s is %s, even after the thread changed agents; only a fresh turn whose first prompt came from a schedule has none (%s, fresh %j, prompts %j)",
+  ([
+    driver,
+    status,
+    session,
+    nativeId = "native-new",
+    freshContext = false,
+    prompts = [],
+  ]) =>
     Effect.gen(function* hookSession() {
       const { base, file } = yield* fixture(status, 0);
 
@@ -423,7 +438,10 @@ it.effect.each([
       try {
         db.exec(`ALTER TABLE orchestration_v2_projection_provider_threads ADD COLUMN provider_thread_id TEXT;
           ALTER TABLE orchestration_v2_projection_provider_threads ADD COLUMN driver TEXT;
-          UPDATE orchestration_v2_projection_runs SET payload_json = '{"providerThreadId":"new"}'`);
+          `);
+        db.prepare(
+          "UPDATE orchestration_v2_projection_runs SET payload_json = ?"
+        ).run(JSON.stringify({ freshContext, providerThreadId: "new" }));
 
         const add = db.prepare(
           "INSERT INTO orchestration_v2_projection_provider_threads (thread_id, payload_json, provider_thread_id, driver) VALUES ('thread-1', ?, ?, ?)"
@@ -439,6 +457,16 @@ it.effect.each([
           "old",
           "codex"
         );
+        db.exec(
+          "ALTER TABLE orchestration_v2_projection_turn_items ADD COLUMN ordinal INTEGER"
+        );
+
+        for (const [index, prompt] of [...prompts.entries()].toReversed()) {
+          db.prepare(
+            "INSERT INTO orchestration_v2_projection_turn_items (thread_id, type, payload_json, run_id, ordinal) VALUES ('thread-1', 'user_message', ?, 'run-1', ?)"
+          ).run(JSON.stringify(prompt), index);
+        }
+
         expect(yield* t3("fake-t3", base).hookSession("thread-1")).toBe(
           session
         );

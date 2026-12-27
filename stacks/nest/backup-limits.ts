@@ -2,7 +2,17 @@ import { Duration } from "effect";
 
 export const snapshotBudgetSeconds = 240;
 
-export const snapshotWarningMs = snapshotBudgetSeconds * 1000 * 0.75;
+export const BUDGET_WARNING = 0.75;
+
+export interface PhaseBudget {
+  readonly ms: number;
+  readonly warning: string;
+}
+
+export const snapshotBudget: PhaseBudget = {
+  ms: snapshotBudgetSeconds * 1000,
+  warning: "BACKUP_SNAPSHOT_CAPACITY",
+};
 
 const snapshotFailureReportingSeconds = 5;
 
@@ -11,6 +21,8 @@ export const snapshotLimit = Duration.seconds(
 );
 
 export const precopyMaxLimit = Duration.minutes(90);
+
+export const backupRunHours = 10;
 
 export const armSlack = Duration.minutes(20);
 
@@ -26,16 +38,18 @@ export const backupStopBudgetMs =
   Duration.toMillis(armSlack) +
   Duration.toMillis(stopRestartLimit);
 
-export const precopyRequestedMinutes = (bytes: number) =>
-  25 + Math.max(0, Math.ceil(bytes / 1_073_741_824) - 100);
-
 export const precopyLimit = (bytes: number) =>
   Duration.minutes(
     Math.min(
       Duration.toMinutes(precopyMaxLimit),
-      precopyRequestedMinutes(bytes)
+      25 + Math.max(0, Math.ceil(bytes / 1_073_741_824) - 100)
     )
   );
 
 export const precopyAlarmSeconds = (limit: Duration.Duration) =>
   Duration.toSeconds(limit) - 10;
+
+export const precopyBudget = (limit: Duration.Duration): PhaseBudget => ({
+  ms: Duration.toMillis(limit),
+  warning: "BACKUP_PRECOPY_CAPACITY",
+});

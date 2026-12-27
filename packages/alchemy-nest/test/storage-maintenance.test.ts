@@ -68,6 +68,7 @@ assert signal['defaultCollectionWritableVolumes'] == payload['writable']
 assert signal['freeVolumeSlots'] == payload['free']
 assert signal['alarm'] == (payload['free'] <= 64 or (payload['writable'] == 0 and payload['free'] < 16))
 namespace['diagnostic'] = lambda: signal
+namespace['start_order'] = lambda: {}
 sys.argv = ['maintenance', 'diagnose']
 out, err = io.StringIO(), io.StringIO()
 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):

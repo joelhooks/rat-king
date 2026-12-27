@@ -5829,6 +5829,29 @@ import * as Schema49 from "effect/Schema";
 
 // packages/lexicon/src/identity.retireName.ts
 import * as Schema48 from "effect/Schema";
+var UnreadFrom = lexObject(
+  Schema48.Struct({
+    count: Schema48.Int.check(
+      Schema48.isGreaterThanOrEqualTo(1),
+      Schema48.isLessThanOrEqualTo(9007199254740991)
+    ),
+    did: lexString({ format: "did", type: "string" }).pipe(
+      Schema48.brand("Lexicon:did")
+    )
+  })
+);
+var Unread = lexObject(
+  Schema48.Struct({
+    count: Schema48.Int.check(
+      Schema48.isGreaterThanOrEqualTo(0),
+      Schema48.isLessThanOrEqualTo(9007199254740991)
+    ),
+    from: Schema48.Array(UnreadFrom).check(
+      Schema48.isMinLength(0),
+      Schema48.isMaxLength(20)
+    )
+  })
+);
 var Retirement = lexObject(
   Schema48.Struct({
     by: lexString({ format: "did", type: "string" }).pipe(
@@ -5849,6 +5872,7 @@ var Retirement = lexObject(
     successor: Schema48.optionalKey(
       lexString({ maxLength: 128, type: "string" })
     ),
+    unread: Schema48.optionalKey(Unread),
     updatedAt: Schema48.optionalKey(
       lexString({
         description: "When identity.setSuccessor last re-pointed the retirement.",

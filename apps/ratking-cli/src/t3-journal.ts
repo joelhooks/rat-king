@@ -27,9 +27,11 @@ const Flag = Schema.Literals([0, 1]);
 
 const Unread = Schema.Struct({
   askExpiresAt: Schema.NullOr(Schema.String),
+  kind: Schema.NullOr(Schema.String),
   mailId: Schema.String,
   messageId: Schema.String,
   prioritySender: Flag,
+  quiet: Schema.NullOr(Schema.Int),
   role: Schema.NullOr(Schema.Literals(["to", "copy"])),
   seenAt: Schema.Int,
   sender: Schema.NullOr(Schema.String),
@@ -692,7 +694,7 @@ export const journal = (db: DatabaseSync) => {
             `SELECT saved.settle, saved.messageId, saved.prioritySender,
               CASE WHEN saved.urgentIds IS NULL THEN saved.urgent
                 ELSE t3_mail.mail_id IN (SELECT value FROM json_each(saved.urgentIds)) END AS urgent,
-              t3_mail.mail_id AS mailId, t3_mail.role AS role, t3_mail.seen_at AS seenAt, t3_mail.sender AS sender, t3_mail.seq AS seq, t3_mail.ask_expires_at AS askExpiresAt,
+              t3_mail.mail_id AS mailId, t3_mail.role AS role, t3_mail.kind AS kind, t3_mail.quiet AS quiet, t3_mail.seen_at AS seenAt, t3_mail.sender AS sender, t3_mail.seq AS seq, t3_mail.ask_expires_at AS askExpiresAt,
               (SELECT MAX(turn.attempted) FROM deliveries turn
                 WHERE turn.name = saved.name AND turn.receipt IS NOT NULL AND turn.attempted >= saved.attempted
                 AND json_extract(turn.checks, '$.startsSaved') IS 1

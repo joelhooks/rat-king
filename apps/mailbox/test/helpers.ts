@@ -3,7 +3,7 @@
 import { DatabaseSync } from "node:sqlite";
 
 import { cryptoOperation } from "@rat-king/envelope/webcrypto";
-import { Effect, Layer, Schema } from "effect";
+import { Clock, Effect, Layer, Schema } from "effect";
 
 import {
   recipientDid,
@@ -17,6 +17,7 @@ import { SenderFence } from "../src/sender-fence.ts";
 import { sqliteStore } from "../src/sqlite.ts";
 import type { Sql } from "../src/sqlite.ts";
 import type { MailboxStore } from "../src/store.ts";
+import { leftUnread } from "../src/waiting.ts";
 
 export const documents = Effect.fn("Test.documents")(function* documents(
   sender: CryptoKey,
@@ -130,6 +131,13 @@ export const storeRetirements = (
         mailbox(did).pipe(
           Effect.flatMap((store) => store.transaction((tx) => tx.retirement()))
         ),
+      leftUnread: (did) =>
+        Effect.gen(function* countUnread() {
+          const store = yield* mailbox(did);
+          const now = yield* Clock.currentTimeMillis;
+
+          return yield* store.readTransaction((tx) => leftUnread(tx, now));
+        }),
       presence: (did) =>
         mailbox(did).pipe(
           Effect.flatMap((store) =>

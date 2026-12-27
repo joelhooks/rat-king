@@ -1342,7 +1342,7 @@ export const runAction = Effect.fn("RatKing.runAction")(function* runAction(
             retired.successor === undefined
               ? ""
               : `, naming ${retired.successor} as the current row`
-          }. This reader stops; a new session under this name acquires its lease and clears the retirement.`,
+          }. ${retired.left} This reader stops; a new session under this name acquires its lease and clears the retirement.`,
           { name: retired.name, retired: true }
         );
       })

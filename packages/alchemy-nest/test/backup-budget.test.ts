@@ -19,6 +19,8 @@ import {
 } from "../../../stacks/nest/alarm-sources.ts";
 import {
   backupStopBudgetMs,
+  precopyBudget,
+  snapshotBudget,
   snapshotLimit,
   stopRestartLimit,
 } from "../../../stacks/nest/backup-limits.ts";
@@ -162,14 +164,30 @@ it.effect(
 );
 
 it.effect.each([
-  { elapsedMs: 179_999, name: "snapshot", warns: false },
-  { elapsedMs: 180_000, name: "snapshot", warns: false },
-  { elapsedMs: 180_001, name: "snapshot", warns: true },
-  { elapsedMs: 180_001, name: "precopy", warns: false },
+  { budget: snapshotBudget, elapsedMs: 180_000, name: "snapshot", warns: "" },
+  {
+    budget: snapshotBudget,
+    elapsedMs: 180_001,
+    name: "snapshot",
+    warns: "BACKUP_SNAPSHOT_CAPACITY",
+  },
+  {
+    budget: precopyBudget(Duration.minutes(4)),
+    elapsedMs: 180_000,
+    name: "precopy",
+    warns: "",
+  },
+  {
+    budget: precopyBudget(Duration.minutes(4)),
+    elapsedMs: 180_001,
+    name: "precopy",
+    warns: "BACKUP_PRECOPY_CAPACITY",
+  },
+  { budget: undefined, elapsedMs: 180_001, name: "stop-node", warns: "" },
 ])(
   "$name at $elapsedMs ms: capacity warning = $warns",
-  ({ elapsedMs, name, warns }) =>
-    Effect.gen(function* snapshotCapacity() {
+  ({ budget, elapsedMs, name, warns }) =>
+    Effect.gen(function* phaseCapacity() {
       const warnings: unknown[] = [];
       const phases: unknown[] = [];
 
@@ -185,21 +203,13 @@ it.effect.each([
         }),
       ]);
 
-      yield* phase(name, TestClock.adjust(elapsedMs)).pipe(
+      yield* phase(name, TestClock.adjust(elapsedMs), budget).pipe(
         Effect.provide(capture)
       );
 
       expect(phases).toEqual([["BACKUP_PHASE", name, elapsedMs]]);
       expect(warnings).toEqual(
-        warns
-          ? [
-              [
-                "BACKUP_SNAPSHOT_CAPACITY",
-                "elapsedMs=180001",
-                "budgetMs=240000",
-              ],
-            ]
-          : []
+        warns === "" ? [] : [[warns, "elapsedMs=180001", "budgetMs=240000"]]
       );
     })
 );

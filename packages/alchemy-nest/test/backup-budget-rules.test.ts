@@ -11,7 +11,6 @@ import {
 import {
   precopyAlarmSeconds,
   precopyLimit,
-  precopyRequestedMinutes,
 } from "../../../stacks/nest/backup-limits.ts";
 import { backupTimer, backupUnit } from "../../../stacks/nest/backup-units.ts";
 import { packLimit, transferLimit } from "../../../stacks/nest/backup.ts";
@@ -25,17 +24,6 @@ it.prop(
   ([whole]) => {
     const before = Duration.toMinutes(precopyLimit(whole * gib));
     expect(Duration.toMinutes(precopyLimit(whole * gib + 1))).toBe(before + 1);
-  }
-);
-
-it.prop(
-  "the requested precopy allowance keeps reporting capacity demand beyond the enforced cap",
-  [integer(166, 2000)],
-  ([whole]) => {
-    expect(precopyRequestedMinutes(whole * gib)).toBeGreaterThan(90);
-    expect(precopyRequestedMinutes((whole + 1) * gib)).toBe(
-      precopyRequestedMinutes(whole * gib) + 1
-    );
   }
 );
 

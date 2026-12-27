@@ -150,6 +150,14 @@ const covers = (alarm: string, key: string) =>
 const coveredBy = ({ alarms }: Watched, key: string) =>
   alarms.some((alarm) => covers(alarm, key));
 
+export const switchedOff = (statuses: Statuses | undefined, key: string) =>
+  watchedSources.some(
+    ([name, source]) =>
+      statuses?.[name] === "off" &&
+      !("ownReadings" in source) &&
+      coveredBy(source, key)
+  );
+
 const proofOf = ({ alarms, proof }: Watched, readings: Observed) =>
   readings.filter(([key]) =>
     proof === undefined ? coveredBy({ alarms }, key) : key === proof

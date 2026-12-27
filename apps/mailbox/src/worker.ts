@@ -168,6 +168,7 @@ import {
   trafficWatermark,
 } from "./traffic-store.ts";
 import { lastTurnStart } from "./turn-starts.ts";
+import { leftUnread } from "./waiting.ts";
 
 const ordinaryCaller = (env: Bindings, issuer: string) =>
   issuer === env.AGENT_STATUS_READER_DID
@@ -1052,6 +1053,15 @@ export class Mailbox extends DurableObject<Bindings> {
             version: standingState(this.sql, tx).version,
           };
         })
+      ).pipe(Effect.provide(this.store))
+    );
+  }
+  leftUnread() {
+    return Effect.runPromise(
+      MailboxStore.use((store) =>
+        store.readTransaction((tx) =>
+          leftUnread(tx, Effect.runSync(Clock.currentTimeMillis))
+        )
       ).pipe(Effect.provide(this.store))
     );
   }

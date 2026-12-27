@@ -5,7 +5,7 @@ celld=rat-king-celld.service
 store=rat-king-seaweedfs.service
 backup=rat-king-mailbox-backup.service
 deadline=rat-king-celld-window-deadline
-deadline_after=30min
+deadline_minutes=30
 state_dir=${XDG_STATE_HOME:-$HOME/.local/state}/rat-king
 marker=$state_dir/deploy.json
 receipts=
@@ -47,7 +47,7 @@ if [ "$dry_run" = 1 ]; then
   printf '  reason: %s\n  approval: %s\n  marker: %s\n  receipts: %s\n' "$reason" "$approval" "$marker" "$receipts"
   printf '  1 precheck: %s not activating; %s and %s active; record pid and ActiveEnterTimestamp\n' "$backup" "$celld" "$store"
   printf '  2 backup first: systemctl --user start %s; abort before any stop if it fails\n' "$backup"
-  printf '  3 arm: trap EXIT INT TERM ERR starts %s; systemd-run --user --on-active=%s --unit=%s systemctl --user start %s\n' "$celld" "$deadline_after" "$deadline" "$celld"
+  printf '  3 arm: trap EXIT INT TERM ERR starts %s; %s minutes later the timer %s starts it too\n' "$celld" "$deadline_minutes" "$deadline"
   printf '  4 marker restarting; systemctl --user stop %s; run:' "$celld"
   printf ' %q' "$@"
   printf '\n'
@@ -135,7 +135,8 @@ trap heal ERR
 trap 'on_signal 130' INT
 trap 'on_signal 143' TERM
 ctl stop "$deadline.timer" 2> /dev/null || true
-systemd-run --user --on-active="$deadline_after" --unit="$deadline" systemctl --user start "$celld"
+due=$(($(date -u +%s) + deadline_minutes * 60))
+systemd-run --user --on-calendar="@$due" --timer-property=AccuracySec=1s --unit="$deadline" systemctl --user start "$celld"
 
 log "step4 marker restarting, stop celld, run work"
 read -r before_pid before_entered <<< "$(sight)"

@@ -190,6 +190,7 @@ import {
 } from "./relay.ts";
 import type { RelayOutboundValue } from "./relay.ts";
 import { awaitRestartGate } from "./restart-gate.ts";
+import { leftLine } from "./retirement.ts";
 import { countRetry, emptyRetries } from "./retry-counters.ts";
 import { listRoles, resolveRecipient, RoleRefusal } from "./roles.ts";
 import type { RoleEntry, Route } from "./roles.ts";
@@ -974,7 +975,10 @@ export class RatKing extends Context.Service<
     readonly roles: Effect.Effect<readonly RoleEntry[], NotDelivered>;
     readonly retire: (
       successor: Option.Option<string>
-    ) => Effect.Effect<Retire.OutputValue, NotDelivered>;
+    ) => Effect.Effect<
+      Retire.OutputValue & { readonly left: string },
+      NotDelivered
+    >;
     readonly status: Effect.Effect<Status>;
   }
 >()("pi-ratking/RatKing") {}
@@ -7816,7 +7820,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
           Effect.ignore
         );
 
-      return retirement;
+      return { ...retirement, left: leftLine(settings, retirement) };
     }, foreground),
     roles: Effect.gen(function* roles() {
       const own = yield* awaitSelf;

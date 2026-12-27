@@ -70,7 +70,13 @@ export const Listing = Schema.Struct({
   throughSeq: Schema.Int,
 });
 
+export const OpenLetter = Schema.Struct({
+  expiresAt: Schema.NullOr(Schema.String),
+  sender: Schema.String,
+});
+
 export interface ReadTransaction {
+  readonly openLetters: (limit: number) => readonly (typeof OpenLetter.Type)[];
   readonly listing: () => typeof Listing.Type | undefined;
   readonly waitingThrough: (
     through: number,

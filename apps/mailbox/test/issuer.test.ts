@@ -949,6 +949,7 @@ it.effect.prop(
             Layer.provide(Layer.succeed(Caller, { did: operator })),
             Layer.provide(
               Layer.mock(NamedCell, {
+                leftUnread: () => Effect.succeed({ count: 0, from: [] }),
                 presence: () => Effect.succeed({ exists: true }),
                 retire: (
                   recipient,

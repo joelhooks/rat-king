@@ -39,6 +39,7 @@ import {
 } from "../src/issuer.ts";
 import {
   Caller,
+  deliverMessage,
   handlersLayer,
   LeaseAuthority,
   leaseLayer,
@@ -84,6 +85,7 @@ interface Model {
   indexed?: Model["retired"];
   holder?: RuntimeLease.MainValue;
   lastHeldAt?: number;
+  waiting: number;
 }
 
 interface Real {
@@ -97,6 +99,7 @@ interface Real {
   ) => Promise<Result.Result<RuntimeLease.MainValue, string>>;
   readonly release: (lease: RuntimeLease.MainValue) => Promise<void>;
   readonly presence: () => Promise<ReturnType<typeof presenceOf>>;
+  readonly take: () => Promise<void>;
   readonly watermark: () => Promise<number>;
   readonly setTime: (now: number) => Promise<void>;
 }
@@ -140,6 +143,7 @@ const checkModel = async (model: Model, real: Real) => {
     const after = await real.watermark();
     expect(after).toBeGreaterThan(before);
     expect(sent).toEqual(Result.succeed(after));
+    model.waiting += 1;
   } else {
     expect(sent).toEqual(Result.fail(`Retired: ${line}`));
     expect(await real.watermark()).toBe(before);
@@ -178,7 +182,7 @@ const Spec = Schema.Union([
     caller: Schema.Int.check(Schema.isBetween({ maximum: 3, minimum: 0 })),
     kind: Schema.Literal("unretire"),
   }),
-  Schema.Struct({ kind: Schema.Literals(["acquire", "release"]) }),
+  Schema.Struct({ kind: Schema.Literals(["acquire", "release", "take"]) }),
   Schema.Struct({
     kind: Schema.Literal("advance"),
     millis: Schema.Int.check(
@@ -254,6 +258,10 @@ const retireCommand = async (
     caller,
     successor,
   ]);
+  expect(output.unread).toEqual({
+    count: model.waiting,
+    from: model.waiting === 0 ? [] : [{ count: model.waiting, did: senderDid }],
+  });
   model.retired =
     successor === undefined ? { at: model.now } : { at: model.now, successor };
   model.indexed = model.retired;
@@ -346,6 +354,11 @@ const command = (spec: SpecValue): fc.AsyncCommand<Model, Real> => ({
           delete model.holder;
         }
 
+        break;
+      }
+
+      case "take": {
+        await real.take();
         break;
       }
 
@@ -605,6 +618,27 @@ it.effect.prop(
         setTime: async (now) => {
           await run(TestClock.setTime(now));
         },
+        take: async () => {
+          await run(
+            Effect.gen(function* takeAll() {
+              const now = yield* Clock.currentTimeMillis;
+
+              yield* store.transaction((tx) => {
+                for (const { admission } of tx.unreadThrough(
+                  tx.watermark(),
+                  100
+                )) {
+                  deliverMessage(
+                    tx,
+                    admission.message.senderDid,
+                    admission.message.messageId,
+                    now
+                  );
+                }
+              });
+            })
+          );
+        },
         watermark: async () =>
           await run(store.transaction((tx) => tx.watermark())),
       };
@@ -612,6 +646,8 @@ it.effect.prop(
       const required: SpecValue[] = [
         { caller: 0, kind: "retire", successor: 2 },
         { caller: 0, kind: "retire", successor: 1 },
+        { kind: "take" },
+        { caller: 0, kind: "retire", successor: 0 },
         { kind: "retireOther" },
         { caller: 0, kind: "retire", successor: 1 },
         { kind: "acquire" },
@@ -620,6 +656,7 @@ it.effect.prop(
       const model: Model = {
         now: yield* Clock.currentTimeMillis,
         otherRetired: false,
+        waiting: 0,
       };
 
       yield* Effect.promise(async () => {

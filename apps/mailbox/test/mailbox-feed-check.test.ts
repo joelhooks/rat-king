@@ -1,13 +1,23 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import * as Traffic from "@rat-king/lexicon/mailbox.listTraffic";
+import * as Health from "@rat-king/lexicon/mailbox.nameHealth";
 import * as Waiting from "@rat-king/lexicon/mailbox.waitingState";
-import { Console, DateTime, Effect, FileSystem, Schema } from "effect";
+import {
+  Clock,
+  Console,
+  DateTime,
+  Effect,
+  Fiber,
+  FileSystem,
+  Schema,
+} from "effect";
 import { FetchHttpClient } from "effect/http";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
 import {
+  askRetired,
   checkMailboxFeed,
   lastMailboxFeed,
 } from "../../../stacks/nest/alarm-letter-collector.ts";
@@ -59,10 +69,14 @@ it.effect.prop(
     before: count(0, 130),
     broken: Schema.Literals(["no", "event", "error", "state"]),
     letters: count(2, 8),
+    retired: Schema.Array(Schema.Literals(["no", "silent", "yes"])).check(
+      Schema.isMinLength(1),
+      Schema.isMaxLength(4)
+    ),
     ship: ShipSettings,
     taken: count(1, 7),
   },
-  ({ answer, base, before, broken, letters, ship, taken }) =>
+  ({ answer, base, before, broken, letters, retired, ship, taken }) =>
     Effect.gen(function* proof() {
       yield* TestClock.setTime(NOW);
       const fs = yield* FileSystem.FileSystem;
@@ -70,6 +84,7 @@ it.effect.prop(
       const lines: string[] = [];
       const asked: string[] = [];
       let failing = false;
+      let standing: "no" | "silent" | "yes" = "no";
       let sequence = 0;
 
       const append = (id: string, state: string, box = "desk-1") =>
@@ -107,6 +122,19 @@ it.effect.prop(
             JSON.stringify({
               body: PRIVATE,
               state: answer === "refused" ? "settled" : answer,
+            })
+          );
+
+          return;
+        }
+
+        if (url.pathname === Health.Method.path && standing !== "silent") {
+          reply(
+            200,
+            JSON.stringify({
+              complete: true,
+              quietUnacked: 0,
+              retired: standing === "yes",
             })
           );
 
@@ -246,7 +274,22 @@ it.effect.prop(
 
       expect(
         yield* collectDigestWaitingMail(stage).pipe(Effect.provide(systemd))
-      ).toEqual(feedLines(mailboxFeed ?? null));
+      ).toEqual(feedLines(mailboxFeed ?? null, NOW + OVERTAKEN_MS));
+
+      const open = mailboxFeed?.letters.length ?? 0;
+
+      for (const [index, said] of retired.entries()) {
+        standing = said;
+        const { mailboxFeed: next } = yield* check;
+
+        const known = retired
+          .slice(0, index + 1)
+          .findLast((word) => word !== "silent");
+
+        expect(next?.letters.map((letter) => letter.retired === true)).toEqual(
+          Array.from({ length: open }).fill(known === "yes")
+        );
+      }
 
       const file = `${state}/mailbox-feed.json`;
       const saved = yield* fs.readFileString(file);
@@ -284,4 +327,47 @@ it.effect.prop(
       ])
     ),
   { arbitrary: { runs: 25 }, timeout: 60_000 }
+);
+
+it.effect.prop(
+  "Every mailbox that answers in time counts, however many others are slow, and the question ends after five seconds",
+  [Schema.Array(count(0, 9000)).check(Schema.isMaxLength(20))],
+  ([delays]) =>
+    Effect.gen(function* proof() {
+      const started = yield* Clock.currentTimeMillis;
+      const answered: string[] = [];
+
+      const asking = yield* askRetired(
+        delays.map((_, index) => `box-${index}`),
+        (mailbox) =>
+          Effect.sleep(delays[Number(mailbox.slice(4))] ?? 0).pipe(
+            Effect.as({
+              complete: true,
+              lastAck: null,
+              lease: null,
+              oldestWake: null,
+              quietUnacked: 0,
+              retired: true,
+              undelivered: 0,
+            }),
+            Effect.tap(() =>
+              Effect.sync(() => {
+                answered.push(mailbox);
+              })
+            )
+          )
+      ).pipe(Effect.forkChild);
+
+      for (let tick = 0; tick < 51; tick += 1) {
+        yield* TestClock.adjust(100);
+      }
+
+      expect(asking.pollUnsafe()).toBeDefined();
+      expect([...(yield* Fiber.join(asking)).keys()]).toEqual(answered);
+      expect((yield* Clock.currentTimeMillis) - started).toBe(5100);
+
+      if (delays.every((delay) => delay < 1600)) {
+        expect(answered).toHaveLength(delays.length);
+      }
+    })
 );

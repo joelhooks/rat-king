@@ -237,6 +237,8 @@ mailbox unretire --name <project>/<row>
 mailbox retired
 ```
 
+The answer to a retirement also says what the name leaves unread: `3 letters left unread: 2 from alpha/desk, 1 from switchboard.` It names senders only, never subjects or text, and at most 20 of them. It counts every letter nobody acknowledged: those no reader took, those a reader took but never showed, such as quiet copies held for a digest, and those only named in the list at a start. A new session under the old name would get the same letters. Expired letters and those a delegate has don't count. If a Pi died between showing a letter and acknowledging it, that letter counts too. `Unread letters couldn't be counted.` means the mailbox gave no number within 3 seconds, holds more than 10,000 or runs an older release; the name is retired all the same. To read what is left, start a session under the old name: it takes the lease and clears the retirement.
+
 The server accepts `retire` and `unretire` from the operator key, the name's own identity or the host that registered it. The CLI signs with the operator key; the in-Pi `retire` action signs as the name itself.
 
 The name's own identity acquiring its lease clears the retirement in the same transaction, so a Pi or Muster restore under the same name just works. A retired reader that keeps renewing does not clear it; only a new acquisition does.

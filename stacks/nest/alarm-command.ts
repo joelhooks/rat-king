@@ -32,6 +32,7 @@ import {
 import {
   ALARM_INTERVAL_MS,
   alarmCycleReporter,
+  alarmRecipientReporter,
   alarmCycleStatus,
   alarmDeliveryRetry,
   recordDirectoryFault,
@@ -58,6 +59,7 @@ import {
   AlarmJournal,
   deskWakeReadings,
   firingKeys,
+  recipientNames,
   runAlarmCycle,
   withReaderHosts,
 } from "./alarm.ts";
@@ -191,6 +193,7 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
     let heartbeat = yield* readAlarmHeartbeat(directory);
 
     const reportCycle = alarmCycleReporter();
+    const reportRecipients = alarmRecipientReporter(recipientNames(settings));
 
     const pass = Effect.fn("Alarm.pass")(function* pass(track: TrackStep) {
       yield* rotateLogs(
@@ -481,6 +484,7 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
     for (;;) {
       const started = yield* Clock.currentTimeMillis;
       const reportStarted = yield* Clock.monotonicTimeNanos;
+      yield* reportRecipients();
 
       const completed = yield* runAlarmPass(pass, {
         notify: sendSystemdWatchdog,

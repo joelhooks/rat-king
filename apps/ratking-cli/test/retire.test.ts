@@ -23,12 +23,17 @@ import {
   Schema,
 } from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
+import { TestConsole } from "effect/testing";
 import { expect } from "vitest";
 
 import { SecretStore as OperatorStore } from "../../mailbox/cli/secrets.ts";
 import { memorySecretStoreLayer } from "../../mailbox/cli/test/secret-store.ts";
 import { faulted } from "../src/faults.ts";
-import { retireAsName, retireAsOperator } from "../src/operator.ts";
+import {
+  printRetired,
+  retireAsName,
+  retireAsOperator,
+} from "../src/operator.ts";
 import { ENDPOINT, LEASE_ID, people, SERVICE } from "./fixture.ts";
 import type { People } from "./fixture.ts";
 
@@ -316,5 +321,47 @@ it.effect.prop(
       expect((yield* directory.retired)[NAME]?.successor).toBe(
         successor ? SUCCESSOR : undefined
       );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.prop(
+  "retire prints the receipt alone on stdout and says on stderr what is left unread",
+  [
+    Schema.UndefinedOr(
+      Schema.Int.check(Schema.isBetween({ maximum: 9, minimum: 0 }))
+    ),
+  ],
+  ([count]) =>
+    Effect.gen(function* proof() {
+      const { settings, who } = yield* fixture;
+
+      const from =
+        count === undefined || count === 0
+          ? []
+          : [{ count, did: who.peer.did }];
+
+      const receipt = yield* Schema.decodeUnknownEffect(
+        Schema.toEncoded(Retire.Output)
+      )({
+        by: who.peer.did,
+        did: who.tester.did,
+        name: NAME,
+        retiredAt: TIME,
+        ...(count === undefined ? undefined : { unread: { count, from } }),
+      });
+
+      yield* printRetired(receipt).pipe(Effect.provide(settings));
+
+      expect(yield* TestConsole.logLines).toEqual([JSON.stringify(receipt)]);
+
+      const [line] = yield* TestConsole.errorLines;
+
+      if (count === undefined) {
+        expect(line).toBe("Unread letters couldn't be counted.");
+      } else if (count === 0) {
+        expect(line).toBe("Nothing was left unread.");
+      } else {
+        expect(line).toContain(`left unread: ${count} from peer.`);
+      }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );

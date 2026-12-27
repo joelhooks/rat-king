@@ -116,7 +116,7 @@ export const collectDigestWaitingMail = Effect.fn(
         readers.length > 0 && readers.every(Option.isSome),
         now
       ),
-      ...(mailboxFeed === undefined ? [] : feedLines(mailboxFeed)),
+      ...(mailboxFeed === undefined ? [] : feedLines(mailboxFeed, now)),
     ];
   },
   (effect) =>

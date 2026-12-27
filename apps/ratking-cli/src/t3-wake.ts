@@ -125,6 +125,7 @@ interface Gate {
   readonly pastMaxHold?: boolean;
   readonly pastUrgentPatience?: boolean;
   readonly pastCommandPatience?: boolean;
+  readonly unusedQuietMs?: number | undefined;
   readonly hold: (reason: string, bound?: HoldBound) => Effect.Effect<void>;
 }
 
@@ -385,6 +386,8 @@ const HookSession = Schema.String.check(Schema.isPattern(/^[a-zA-Z0-9-]+$/u));
 
 const supportTtl = 600_000;
 
+const personGap = 3_600_000;
+
 const Printout = Schema.fromJsonString(
   Schema.Struct({
     message: Schema.optionalKey(Schema.Unknown),
@@ -407,6 +410,22 @@ const printedIds = (output: string) =>
         )
       : [];
   });
+
+const RatkingCommand = Schema.Struct({
+  input: Schema.String,
+  output: Schema.NullOr(Schema.String),
+  status: Schema.String,
+});
+
+const shortestId = 8;
+
+const namesIn = (text: string) => new Set(text.match(/\w{8,}/gu));
+
+const isNamed = (id: string, names: ReadonlySet<string>) =>
+  !id.includes("@") &&
+  Array.from({ length: id.length - shortestId + 1 }, (_, more) =>
+    id.slice(0, shortestId + more)
+  ).some((start) => names.has(start));
 
 const Ended = Schema.Struct({ endedAt: Schema.NullOr(Schema.String) });
 
@@ -468,6 +487,11 @@ export const t3 = (binary: string, base: string) => {
             JOIN orchestration_v2_projection_provider_threads p
               ON p.provider_thread_id = json_extract(r.payload_json, '$.providerThreadId')
             WHERE r.thread_id = ? AND r.status = 'running' AND r.completed_at IS NULL
+              AND NOT (json_extract(r.payload_json, '$.freshContext') IS 1 AND (
+                SELECT json_extract(prompt.payload_json, '$.scheduledTaskId')
+                  FROM orchestration_v2_projection_turn_items prompt
+                  WHERE prompt.run_id = r.run_id AND +prompt.thread_id = r.thread_id AND prompt.type = 'user_message'
+                  ORDER BY prompt.ordinal LIMIT 1) IS NOT NULL)
               AND p.driver IN ('claudeAgent', 'codex')
             ORDER BY r.ordinal DESC LIMIT 1`)
           .get(thread);
@@ -561,6 +585,25 @@ export const t3 = (binary: string, base: string) => {
               UNION ALL SELECT 1 FROM orchestration_v2_projection_runtime_requests
               WHERE thread_id = ? AND status = 'resolved' AND unixepoch(resolved_at, 'subsec') * 1000 > ? LIMIT 1`)
             .get(thread, since, thread, since) !== undefined
+        );
+      } finally {
+        db.close();
+      }
+    }).pipe(Effect.orElseSucceed(() => true));
+
+  const personStoppedSince = (thread: string, since: number) =>
+    local("Could not read who last stopped the T3 thread", () => {
+      const db = new DatabaseSync(file, { readOnly: true });
+
+      try {
+        return (
+          db
+            .prepare(`SELECT 1 FROM orchestration_v2_projection_turn_items stop
+              LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = stop.run_id AND r.thread_id = stop.thread_id
+              WHERE stop.thread_id = ? AND stop.type = 'run_interrupt_request'
+                AND json_extract(stop.payload_json, '$.stoppedBy.threadId') IS NULL
+                AND MAX(unixepoch(stop.updated_at, 'subsec'), COALESCE(unixepoch(r.completed_at, 'subsec'), 0)) * 1000 > ? LIMIT 1`)
+            .get(thread, since) !== undefined
         );
       } finally {
         db.close();
@@ -674,25 +717,81 @@ export const t3 = (binary: string, base: string) => {
       }
     });
 
-  const printedBy = (thread: string, since: number) =>
+  const ratkingCommands = (thread: string, since: number) =>
     local("Could not read what the T3 thread printed", () => {
       const db = new DatabaseSync(file, { readOnly: true });
 
       try {
-        return new Set(
-          db
-            .prepare(`SELECT json_extract(i.payload_json, '$.output') AS output
+        return db
+          .prepare(`SELECT i.status AS status, json_extract(i.payload_json, '$.input') AS input,
+              json_extract(i.payload_json, '$.output') AS output
               FROM orchestration_v2_projection_runs r
               CROSS JOIN orchestration_v2_projection_turn_items i ON i.run_id = r.run_id AND +i.thread_id = r.thread_id
               WHERE r.thread_id = ? AND (r.completed_at IS NULL OR unixepoch(r.completed_at, 'subsec') * 1000 >= ?)
-                AND i.type = 'command_execution' AND i.status = 'completed'
+                AND i.type = 'command_execution' AND i.status IN ('completed', 'failed')
                 AND unixepoch(json_extract(i.payload_json, '$.startedAt'), 'subsec') * 1000 >= ?
                 AND instr(json_extract(i.payload_json, '$.input'), 'ratking') > 0`)
-            .all(thread, since, since)
-            .flatMap(({ output }) =>
-              Schema.is(Schema.String)(output) ? printedIds(output) : []
+          .all(thread, since, since)
+          .flatMap((row) => (Schema.is(RatkingCommand)(row) ? [row] : []));
+      } finally {
+        db.close();
+      }
+    });
+
+  const printedBy = (thread: string, since: number) =>
+    ratkingCommands(thread, since).pipe(
+      Effect.map(
+        (commands) =>
+          new Set(
+            commands.flatMap(({ output, status }) =>
+              status === "completed" && output !== null
+                ? printedIds(output)
+                : []
             )
+          )
+      )
+    );
+
+  const mailSeen = (thread: string, since: number, ids: readonly string[]) =>
+    ratkingCommands(thread, since).pipe(
+      Effect.map((commands) => {
+        const outputs = commands.flatMap(({ output }) =>
+          output === null ? [] : [output]
         );
+
+        const listed = namesIn(outputs.join("\n"));
+        const used = namesIn(commands.map(({ input }) => input).join("\n"));
+        const whole = new Set(outputs.flatMap(printedIds));
+        const seen = new Map<string, "listed" | "opened">();
+
+        for (const id of ids) {
+          if (whole.has(id) || isNamed(id, used)) {
+            seen.set(id, "opened");
+          } else if (isNamed(id, listed)) {
+            seen.set(id, "listed");
+          }
+        }
+
+        return seen;
+      })
+    );
+
+  const sideTask = (thread: string) =>
+    local("Could not read whether the T3 thread is a side task", () => {
+      const db = new DatabaseSync(file, { readOnly: true });
+
+      try {
+        const { parent } = Schema.decodeUnknownSync(
+          Schema.Struct({ parent: Schema.NullOr(Schema.String) })
+        )(
+          db
+            .prepare(
+              "SELECT json_extract(payload_json, '$.lineage.relationshipToParent') AS parent FROM orchestration_v2_projection_threads WHERE thread_id = ?"
+            )
+            .get(thread)
+        );
+
+        return parent === "subagent";
       } finally {
         db.close();
       }
@@ -984,6 +1083,27 @@ export const t3 = (binary: string, base: string) => {
     return yield* fallback(threadId, quietMs, row, gate);
   });
 
+  const quietFor = (
+    threadId: string,
+    quietMs: number,
+    unusedQuietMs = quietMs
+  ) =>
+    unusedQuietMs >= quietMs
+      ? Effect.succeed(quietMs)
+      : Clock.currentTimeMillis.pipe(
+          Effect.map((now) => now - personGap),
+          Effect.flatMap((since) =>
+            personActiveSince(threadId, since).pipe(
+              Effect.flatMap((active) =>
+                active
+                  ? Effect.succeed(true)
+                  : personStoppedSince(threadId, since)
+              )
+            )
+          ),
+          Effect.map((used) => (used ? quietMs : unusedQuietMs))
+        );
+
   const check = Effect.fn("T3Relay.check")(function* check(
     threadId: string,
     quietMs: number,
@@ -1011,7 +1131,12 @@ export const t3 = (binary: string, base: string) => {
       return null;
     }
 
-    const proof = yield* prove(threadId, quietMs, row, gate);
+    const proof = yield* prove(
+      threadId,
+      yield* quietFor(threadId, quietMs, gate.unusedQuietMs),
+      row,
+      gate
+    );
 
     if (proof === null) {
       return null;
@@ -1165,6 +1290,7 @@ export const t3 = (binary: string, base: string) => {
     acceptedRun,
     check,
     hookSession,
+    mailSeen,
     openRequests,
     printedBy,
     projection,
@@ -1174,5 +1300,6 @@ export const t3 = (binary: string, base: string) => {
     savedMessage,
     saves,
     send,
+    sideTask,
   };
 };

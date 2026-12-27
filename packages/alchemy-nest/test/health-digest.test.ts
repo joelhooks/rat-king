@@ -515,6 +515,7 @@ it.effect.prop(
               lastRun: {
                 endedAt: at(`${date}T12:34:32.000Z`),
                 memoryPeak: null,
+                precopyMs: 30_000,
                 result: "success",
                 size: { bytes: 1_000_000_000, entries: 100 },
                 startedAt: at(`${date}T12:32:39.000Z`),
@@ -609,11 +610,14 @@ it.effect.prop(
 it.effect.prop(
   "capacity and global sync warnings independently reach the digest even when backup succeeds",
   {
+    copyMs: Schema.Int.check(
+      Schema.isBetween({ maximum: 5_400_000, minimum: 0 })
+    ),
     fallback: Schema.Boolean,
-    precopy: Schema.Boolean,
+    precopy: Schema.Literals(["guess", "measured", "none"]),
     snapshot: Schema.Boolean,
   },
-  ({ fallback, precopy, snapshot }) =>
+  ({ copyMs, fallback, precopy, snapshot }) =>
     Effect.gen(function* capacityWarnings() {
       yield* TestClock.setTime(DateTime.toEpochMillis(at(observedAt)));
 
@@ -631,9 +635,15 @@ it.effect.prop(
                           "BACKUP_SYNC_FALLBACK reason=io-error action=global-sync",
                         ]
                       : []),
-                    ...(precopy
-                      ? ["BACKUP_PRECOPY_CAPACITY bytes=322122547200"]
-                      : []),
+                    ...{
+                      guess: ["BACKUP_PRECOPY_CAPACITY bytes=322122547200"],
+                      measured: [
+                        `BACKUP_PRECOPY_CAPACITY elapsedMs=${copyMs} budgetMs=5400000`,
+                      ],
+                      none: [],
+                    }[precopy],
+                    `[11:02:04.634] INFO (#1): BACKUP_PHASE precopy ${copyMs}`,
+                    "BACKUP_PHASE stop-node 10796",
                     ...(snapshot
                       ? [
                           "BACKUP_SNAPSHOT_CAPACITY elapsedMs=112501 budgetMs=150000",
@@ -662,7 +672,10 @@ it.effect.prop(
 
       expect(facts.backup.lastRun?.result).toBe("success");
       expect(facts.backup.lastRun?.syncFallback).toBe(fallback);
-      expect(facts.backup.lastRun?.precopyCapacity).toBe(precopy);
+      expect(facts.backup.lastRun?.precopyCapacity).toBe(
+        precopy === "measured"
+      );
+      expect(facts.backup.lastRun?.precopyMs).toBe(copyMs);
       expect(facts.backup.lastRun?.snapshotCapacity).toBe(snapshot);
 
       const digest = assess(facts);
@@ -671,10 +684,8 @@ it.effect.prop(
         digest.reasons.some((reason) => reason.includes("BACKUP_SYNC_FALLBACK"))
       ).toBe(fallback);
       expect(
-        digest.reasons.includes(
-          "backup precopy capacity exceeded; inspect storage throughput"
-        )
-      ).toBe(precopy);
+        digest.reasons.includes("backup copy used >75% of its time limit")
+      ).toBe(precopy === "measured");
       expect(
         digest.reasons.includes("backup snapshot used >75% of its stop budget")
       ).toBe(snapshot);

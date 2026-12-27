@@ -52,7 +52,11 @@ import {
   READER_EXISTENCE_MS,
   unseenButDrained,
 } from "./alarm-stranded.ts";
-import { UNWATCHED_RENOTIFY_MS, watchSources } from "./alarm-watched.ts";
+import {
+  switchedOff,
+  UNWATCHED_RENOTIFY_MS,
+  watchSources,
+} from "./alarm-watched.ts";
 import type { FleetError } from "./stage-config.ts";
 
 export const Delivery = Schema.Struct({
@@ -220,6 +224,24 @@ export const alarmRecipients = (
   return [...new Set(recipients)];
 };
 
+export const recipientNames = ({
+  broadcast,
+  hostedTarget,
+  instances = [],
+  musterDesk,
+  owners,
+  wakeTargets = [],
+}: AlarmSettingsValue): readonly string[] =>
+  [
+    ...new Set([
+      broadcast,
+      musterDesk,
+      ...Object.values(owners),
+      ...[...instances, ...wakeTargets].map(({ owner }) => owner),
+      ...(hostedTarget === undefined ? [] : [hostedTarget.owner]),
+    ]),
+  ].toSorted();
+
 export const mayPage = (
   pages: AlarmJournalValue["pages"],
   key: AlarmKeyValue,
@@ -381,6 +403,31 @@ const retireAlarms = (journal: AlarmJournalValue): AlarmJournalValue => ({
   pending: journal.pending.filter(live),
   wakeRecipients: [],
 });
+
+const dropSwitchedOff = (
+  journal: AlarmJournalValue,
+  { sources }: typeof AlarmFacts.Type
+): AlarmJournalValue => {
+  const watched = ({ key }: { readonly key: string }) =>
+    !switchedOff(sources, key);
+
+  return {
+    ...journal,
+    alarms: Object.fromEntries(
+      Object.entries(journal.alarms).filter(([key]) => watched({ key }))
+    ),
+    ...(switchedOff(sources, "instance.down")
+      ? { instanceRecipients: [] }
+      : undefined),
+    mailRecipients: Object.fromEntries(
+      Object.entries(journal.mailRecipients ?? {}).filter(([key]) =>
+        watched({ key })
+      )
+    ),
+    notices: journal.notices.filter(watched),
+    pending: journal.pending.filter(watched),
+  };
+};
 
 const retireStrandedMail = (
   journal: AlarmJournalValue,
@@ -933,7 +980,14 @@ export const alarmCycle = Effect.fn("Alarm.cycle")(function* alarmCycle<R>(
   ports: AlarmPorts<R>
 ) {
   const prior = resetHosted(
-    expireClearedMail(retireStrandedMail(retireAlarms(start), facts, now), now),
+    expireClearedMail(
+      retireStrandedMail(
+        dropSwitchedOff(retireAlarms(start), facts),
+        facts,
+        now
+      ),
+      now
+    ),
     settings.hostedTarget
   );
 

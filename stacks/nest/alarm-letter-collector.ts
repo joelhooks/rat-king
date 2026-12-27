@@ -15,6 +15,8 @@ const NOTES_AGE_MS = 900_000;
 
 const ASK_LIMIT = "3 seconds";
 
+const RETIRED_LIMIT = "5 seconds";
+
 const NotesJson = Schema.fromJsonString(FeedNotes);
 
 const notesFile = (config: StageConfigValue) =>
@@ -48,6 +50,30 @@ const answers = {
   waiting: "waiting",
 } as const;
 
+export const askRetired = Effect.fn("Alarm.askRetired")(function* askRetired(
+  mailboxes: readonly string[],
+  healthOf: (did: string) => Effect.Effect<DeskWakeSighting["health"]>
+) {
+  const answered = new Map<string, boolean>();
+
+  yield* Effect.forEach(
+    mailboxes,
+    (mailbox) =>
+      healthOf(mailbox).pipe(
+        Effect.tap((health) =>
+          Effect.sync(() =>
+            health === null
+              ? answered
+              : answered.set(mailbox, health.retired === true)
+          )
+        )
+      ),
+    { concurrency: 8, discard: true }
+  ).pipe(Effect.timeoutOption(RETIRED_LIMIT));
+
+  return answered;
+});
+
 const checkOnce = Effect.fn("Alarm.checkMailboxFeed")(function* checkOnce(
   config: StageConfigValue
 ) {
@@ -66,6 +92,7 @@ const checkOnce = Effect.fn("Alarm.checkMailboxFeed")(function* checkOnce(
         Effect.orElseSucceed((): Answer => "unknown")
       ),
     page: client.feed,
+    retired: (mailboxes) => askRetired(mailboxes, healthOf),
   } satisfies FeedPort<unknown, never>;
 
   const prior = yield* readNotes(config);

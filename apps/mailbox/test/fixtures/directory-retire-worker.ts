@@ -329,7 +329,7 @@ export default {
       const sender = yield* prepare({
         endpoint: "https://mail.example.invalid",
         own: yield* ownIdentity(operator),
-        peers: [subjectDocument],
+        peers: [subjectDocument, otherDocument],
         serviceDid: env.SERVICE_DID,
       }).pipe(
         Effect.provideService(
@@ -418,6 +418,28 @@ export default {
       });
 
       yield* requireEqual(restoredName.status, 200);
+
+      const letter = yield* call(Send.Method.nsid, {
+        input: yield* Schema.encodeUnknownEffect(Send.Input)({
+          envelope: yield* sender.seal(other.did, "before retirement"),
+          wakeReason: "to",
+          woke: false,
+        }),
+        views,
+      });
+
+      yield* requireEqual(letter.status, 200);
+
+      const left = yield* call(Retire.Method.nsid, {
+        input: { name: alternate },
+      });
+
+      yield* requireEqual(
+        (yield* Schema.decodeUnknownEffect(
+          Schema.Struct({ unread: Schema.Json })
+        )(left.body)).unread,
+        { count: 1, from: [{ count: 1, did: operator.did }] }
+      );
       yield* requireEqual(
         (yield* Schema.decodeUnknownEffect(Resolve.Output)(restoredName.body))
           .did ?? null,

@@ -88,7 +88,7 @@ export const t3Record = Effect.fn("Test.t3Record")(function* t3Record(
     CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, role TEXT, payload_json TEXT);
     CREATE TABLE orchestration_v2_projection_provider_threads (thread_id TEXT, payload_json TEXT);
     CREATE TABLE orchestration_v2_projection_subagents (thread_id TEXT, run_id TEXT, status TEXT, completion_delivery_state TEXT, origin TEXT);
-    CREATE TABLE orchestration_v2_projection_turn_items (thread_id TEXT, type TEXT, status TEXT, payload_json TEXT, run_id TEXT);
+    CREATE TABLE orchestration_v2_projection_turn_items (thread_id TEXT, type TEXT, status TEXT, payload_json TEXT, run_id TEXT, updated_at TEXT);
   `);
   db.prepare(
     "INSERT INTO orchestration_v2_projection_threads VALUES (?, NULL, NULL, ?, ?, '{}')"
@@ -147,10 +147,17 @@ export const t3Record = Effect.fn("Test.t3Record")(function* t3Record(
         "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, 'user', ?)"
       ).run(userMessageId, thread, `run-${runs}`, JSON.stringify(message));
     },
-    stopped: () => {
+    stopped: (by: "a person" | "an agent", at: number, where = thread) => {
       db.prepare(
-        "INSERT INTO orchestration_v2_projection_turn_items VALUES (?, 'run_interrupt_request', 'completed', '{}', ?)"
-      ).run(thread, `run-${runs}`);
+        "INSERT INTO orchestration_v2_projection_turn_items VALUES (?, 'run_interrupt_request', 'completed', ?, ?, ?)"
+      ).run(
+        where,
+        JSON.stringify(
+          by === "a person" ? {} : { stoppedBy: { threadId: "thread-2" } }
+        ),
+        `run-${runs}`,
+        iso(at)
+      );
     },
     withdrawn: (at: number) => {
       runs += 1;

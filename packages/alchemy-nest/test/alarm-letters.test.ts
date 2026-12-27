@@ -8,6 +8,7 @@ import { expect } from "vitest";
 
 import { checkFeed, startNotes } from "../../../stacks/nest/alarm-feed.ts";
 import type { FeedPort } from "../../../stacks/nest/alarm-feed.ts";
+import { feedFact } from "../../../stacks/nest/alarm-letter-readings.ts";
 import {
   ALL_LETTERS,
   ASKED_AGAIN,
@@ -243,7 +244,12 @@ const answerFor = (world: World, letter: LetterValue): Answer => {
   return found.listed === true ? "listed" : "waiting";
 };
 
+const allInUse = {
+  retired: () => Effect.succeed(new Map<string, boolean>()),
+};
+
 const portOf = (world: World): FeedPort<never, never> => ({
+  ...allInUse,
   ask: (letter) =>
     Effect.sync(() => {
       const answer = answerFor(world, letter);
@@ -985,6 +991,7 @@ it.effect.prop(
       const asked: string[] = [];
 
       const port: FeedPort<never, never> = {
+        ...allInUse,
         ask: ({ id, recipient }) =>
           Effect.sync(() => {
             asked.push(recipient);
@@ -1047,6 +1054,162 @@ it.effect.prop(
   { arbitrary: { runs: 60 } }
 );
 
+const boxNumber = (recipient: string) => Number(recipient.slice(4));
+
+const NameChange = Schema.Struct({
+  box: integer(0, 44),
+  find: Schema.Boolean,
+  minutes: integer(1, 20),
+  retired: Schema.Boolean,
+  silent: Schema.Boolean,
+});
+
+it.effect.prop(
+  "A letter in a mailbox in use is quiet for less than 15 minutes, and the alarm raises exactly when a letter starts to warn, also when its name was retired and is back",
+  {
+    count: integer(1, 45),
+    start: Schema.Boolean,
+    steps: Schema.Array(NameChange).check(Schema.isMaxLength(25)),
+  },
+  ({ count, start, steps }) =>
+    Effect.gen(function* proof() {
+      const feed: FeedEventValue[] = [];
+      let now = START + OVERTAKEN_MS;
+
+      const boxes = Array.from({ length: count }, () => ({
+        answered: Number.NEGATIVE_INFINITY,
+        inUse: start ? Number.NaN : now,
+        silent: false,
+      }));
+
+      const find = (index: number) => {
+        const seq = feed.length + 1;
+        const at = now - OVERTAKEN_MS;
+
+        feed.push(
+          arrival(`box-${index}`, seq, at),
+          arrival(`box-${index}`, seq + 1, at),
+          {
+            ...arrival(`box-${index}`, seq + 2, at, `letter-${seq + 1}`),
+            state: "delivered",
+          }
+        );
+      };
+
+      const asked = new Set<string>();
+      let latest: readonly string[] = [];
+
+      const port: FeedPort<never, never> = {
+        ask: () => Effect.succeed("waiting"),
+        page: (after, limit) =>
+          Effect.sync(() =>
+            feed.filter(({ seq }) => seq > after).slice(0, limit)
+          ),
+        retired: (mailboxes) =>
+          Effect.sync(() => {
+            expect(mailboxes.length).toBeLessThanOrEqual(20);
+            expect(new Set(mailboxes).size).toBe(mailboxes.length);
+            latest = mailboxes;
+
+            return new Map(
+              mailboxes.flatMap((mailbox) => {
+                const own = boxes[boxNumber(mailbox)];
+                asked.add(mailbox);
+
+                if (own === undefined || own.silent) {
+                  return [];
+                }
+
+                const retired = Number.isNaN(own.inUse);
+                own.answered = retired ? now : Number.NEGATIVE_INFINITY;
+
+                return [[mailbox, retired] as const];
+              })
+            );
+          }),
+      };
+
+      let notes = startNotes([]);
+      let warned = new Set<string>();
+
+      const look = Effect.fn(function* look() {
+        const { raised } = notes;
+        yield* TestClock.setTime(now);
+        notes = yield* checkFeed(port, notes);
+        const { letters } = feedFact(notes, new Map());
+
+        for (const { judged, recipient, retired } of letters) {
+          if (judged === now) {
+            expect(latest).toContain(recipient);
+          }
+
+          const own = boxes[boxNumber(recipient)];
+          const quiet = now - (own?.answered ?? 0) < 15 * minute;
+          expect(retired === true).toBe(quiet);
+
+          if (now - (own?.inUse ?? 0) >= 15 * minute) {
+            expect(retired).toBeUndefined();
+          }
+        }
+
+        const warning = letters.flatMap(({ id, retired }) =>
+          retired === true ? [] : [id]
+        );
+
+        const started = warning.filter((id) => !warned.has(id));
+        expect(notes.raised).toBe(started.length > 0 ? now : raised);
+        expect(new Set(warning.slice(0, started.length))).toEqual(
+          new Set(started)
+        );
+        warned = new Set(warning);
+      });
+
+      for (let index = 0; index < count; index += 1) {
+        find(index);
+      }
+
+      for (const {
+        box: drawn,
+        find: finds,
+        minutes,
+        retired,
+        silent,
+      } of steps) {
+        const number = drawn % count;
+        const own = boxes[number];
+
+        if (own !== undefined) {
+          const kept = Number.isNaN(own.inUse) ? now : own.inUse;
+          own.inUse = retired ? Number.NaN : kept;
+          own.silent = silent;
+        }
+
+        if (finds) {
+          find(number);
+        }
+
+        for (let left = minutes; left > 0; left -= 1) {
+          yield* look();
+          now += minute;
+        }
+      }
+
+      for (let left = 0; left < 10; left += 1) {
+        yield* look();
+        now += minute;
+      }
+
+      asked.clear();
+
+      for (let left = count; left > 0; left -= 20) {
+        yield* look();
+        now += minute;
+      }
+
+      expect(asked.size).toBe(count);
+    })
+);
+
 it.effect.prop(
   "When one listed letter of a mailbox turns out unlisted, the others there are asked next, twenty per check; silence keeps them quiet and in turn",
   { count: integer(5, 60), silent: Arbitrary.schema(Schema.Boolean) },
@@ -1073,6 +1236,7 @@ it.effect.prop(
       const asked: string[] = [];
 
       const port: FeedPort<never, never> = {
+        ...allInUse,
         ask: ({ recipient }) =>
           Effect.sync(() => {
             asked.push(recipient);
@@ -1172,6 +1336,7 @@ it.effect.prop(
       let asked = 0;
 
       const port: FeedPort<never, never> = {
+        ...allInUse,
         ask: ({ id }) =>
           Effect.sync(() => {
             asked += 1;
@@ -1255,6 +1420,7 @@ it.effect.prop(
       const asked: string[] = [];
 
       const port: FeedPort<never, never> = {
+        ...allInUse,
         ask: ({ recipient }) =>
           Effect.sync(() => {
             asked.push(recipient);
