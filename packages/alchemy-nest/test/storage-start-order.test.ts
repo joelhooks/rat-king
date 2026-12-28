@@ -7,7 +7,7 @@ import { localExec } from "../src/local-exec.ts";
 import { storageMaintenanceScript } from "../src/storage-maintenance-script.ts";
 
 const fixture = String.raw`
-import contextlib, io, json, re, subprocess, sys, urllib.request
+import contextlib, io, json, os, re, subprocess, sys, types, urllib.request
 script, case = sys.argv[1], json.loads(sys.argv[2])
 texts = {'volumes': 'volume.go:626 Start Seaweed volume server 30GB 4.48 at 127.0.0.1:18081',
          'filer': 'filer.go:448 Start Seaweed Filer 30GB 4.48 at 127.0.0.1:18888',
@@ -31,8 +31,14 @@ def run(argv, **kwargs):
     if trouble == 'undecodable': raise UnicodeDecodeError('utf-8', b'\xff', 0, 1, 'invalid start byte')
     options = {'--': argv[-1], **dict(part.split('=', 1) for part in argv if '=' in part)}
     text = {'systemctl': systemctl, 'journalctl': journalctl}[name](options)
+    if name == 'journalctl' and text == '': raise subprocess.CalledProcessError(1, argv)
     return subprocess.CompletedProcess(argv, 0, {'empty': '', 'garbage': 'x=y\nnothing'}.get(trouble, text), '')
 subprocess.run = run
+def lstat(path):
+    part = {'/tmp/seaweedfs-volume-grpc-28081.sock': 'volumes', '/tmp/seaweedfs-filer-18888.sock': 'filer'}[path]
+    if case['sockets'][part] is None: raise FileNotFoundError(path)
+    return types.SimpleNamespace(st_mtime_ns=case['started'] * 1000000000 + case['sockets'][part] * 1000000)
+os.lstat = lstat
 class Reply:
     def __init__(self, value): self.body = json.dumps(value).encode()
     def __enter__(self): return self
@@ -71,11 +77,25 @@ const Filer = Schema.Struct({
   part: Schema.Literal("filer"),
 });
 
+const Made = Schema.NullOr(
+  Schema.Union([
+    Schema.Int.check(Schema.isBetween({ maximum: 320_000, minimum: -20_000 })),
+    Schema.Literals([-1, 0, 9000, 300_000, 300_001]),
+  ])
+);
+
 const Case = Schema.Struct({
   free: Schema.Literals([64, 65]),
   lines: Schema.Union([
     Schema.Array(Line).check(Schema.isMaxLength(6)),
     Schema.Tuple([Volumes, Filer]),
+  ]),
+  sockets: Schema.Union([
+    Schema.Struct({ filer: Made, volumes: Made }),
+    Schema.Struct({
+      filer: Schema.Literal(9000),
+      volumes: Schema.Literal(9000),
+    }),
   ]),
   started: Schema.Int.check(
     Schema.isBetween({ maximum: 1_900_000_000, minimum: 1_700_000_000 })
@@ -137,21 +157,34 @@ const orders = new Map([
   ["filer then volumes", "wrong"],
 ]);
 
-const expected = (lines: typeof Case.Type.lines) => {
+const fromSockets = ({ filer, volumes }: typeof Case.Type.sockets) => {
+  if (filer === null || volumes === null || filer === volumes) {
+    return "unknown";
+  }
+
+  if (Math.min(filer, volumes) < 0 || Math.max(filer, volumes) > 300_000) {
+    return "unknown";
+  }
+
+  return volumes < filer ? "right" : "wrong";
+};
+
+const expected = ({ lines, sockets }: typeof Case.Type) => {
   const parts = lines
     .toSorted((left, right) => left.at - right.at)
     .filter(
       ({ at, part, start }) =>
         start === "current" && part !== "master" && at <= 300
     )
-    .map(({ part }) => part)
-    .join(" then ");
+    .map(({ part }) => part);
 
-  return orders.get(parts) ?? "unknown";
+  return parts.length < 2
+    ? fromSockets(sockets)
+    : (orders.get(parts.join(" then ")) ?? "unknown");
 };
 
 it.effect.prop(
-  "the start order comes only from the running store's own first five minutes, and never touches the alarm",
+  "the start order comes from the running store's own first five minutes, from its socket files when log lines are missing, and never touches the alarm",
   { input: Arbitrary.schema(Case) },
   ({ input }) =>
     Effect.gen(function* order() {
@@ -162,7 +195,7 @@ it.effect.prop(
         trouble: "none",
       });
 
-      expect(signal.startOrder).toBe(expected(input.lines));
+      expect(signal.startOrder).toBe(expected(input));
       expect(Date.parse(signal.storeStartedAt ?? "")).toBe(
         input.started * 1000
       );
@@ -174,7 +207,7 @@ it.effect.prop(
 );
 
 it.effect.prop(
-  "a store that isn't running, or an unreadable systemd or journal, gives unknown and leaves the counters alone",
+  "a store that isn't running or an unreadable systemd gives unknown, an unreadable journal leaves the socket files, and the counters stay alone",
   {
     free: Arbitrary.schema(Case.fields.free),
     problem: Arbitrary.schema(
@@ -185,8 +218,9 @@ it.effect.prop(
         }),
       ])
     ),
+    sockets: Arbitrary.schema(Case.fields.sockets),
   },
-  ({ free, problem }) =>
+  ({ free, problem, sockets }) =>
     Effect.gen(function* unknown() {
       const { code, signal } = yield* diagnose({
         broken: "none",
@@ -195,16 +229,21 @@ it.effect.prop(
           { at: 4, part: "volumes", start: "current" },
           { at: 16, part: "filer", start: "current" },
         ],
+        sockets,
         started: 1_798_283_081,
         state: "active",
         trouble: "none",
         ...problem,
       });
 
-      expect(signal.startOrder).toBe("unknown");
+      expect(signal.startOrder).toBe(
+        "broken" in problem && problem.broken === "journalctl"
+          ? fromSockets(sockets)
+          : "unknown"
+      );
       expect(signal.freeVolumeSlots).toBe(free);
       expect(signal.alarm).toBe(free === 64);
       expect(code).toBe(free === 64 ? 1 : 0);
     }).pipe(Effect.provide(NodeServices.layer)),
-  { arbitrary: { runs: 40 } }
+  { arbitrary: { runs: 80 } }
 );

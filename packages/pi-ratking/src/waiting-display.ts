@@ -2,6 +2,8 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { WaitingList as List } from "@rat-king/ratking-client/ratking";
 import { Effect, Result } from "effect";
 
+const GIVE_UP_MS = 60 * 60 * 1000;
+
 type Show = (list: List) => Effect.Effect<boolean>;
 
 interface Notice {
@@ -34,6 +36,7 @@ export const waitingDisplay =
       }
 
       let delay = 50;
+      let waited = 0;
 
       for (;;) {
         if (session() !== entries) {
@@ -53,7 +56,16 @@ export const waitingDisplay =
           return true;
         }
 
+        if (waited >= GIVE_UP_MS) {
+          yield* Effect.logWarning(
+            "The earlier mail list did not appear in this session within an hour. Use ratking inbox to see what still waits."
+          );
+
+          return false;
+        }
+
         yield* Effect.sleep(delay);
+        waited += delay;
         delay = Math.min(2000, delay * 2);
       }
     });

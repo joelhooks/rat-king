@@ -77,6 +77,25 @@ def store_start():
         return None
     return age, restarts, started
 
+def logged_order(started, invocation):
+    try:
+        log = subprocess.run(
+            ['/usr/bin/journalctl', '--user', '--quiet', '--no-pager', '--output=cat', f'--since=@{started}', f'--until=@{started + START_ORDER_SECONDS}',
+             '--grep=Start Seaweed (volume server|Filer) ', f'_SYSTEMD_INVOCATION_ID={invocation}'],
+            capture_output=True, check=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return []
+    return re.findall('Start Seaweed (volume server|Filer) ', log)
+
+def socket_order(started):
+    try:
+        made = {part: os.lstat(path).st_mtime_ns - started * 1000000000 for part, path in SOCKETS.items()}
+    except OSError:
+        return []
+    if len(set(made.values())) != 2 or not all(0 <= at <= START_ORDER_SECONDS * 1000000000 for at in made.values()):
+        return []
+    return sorted(made, key=made.get)
+
 def start_order():
     found = {'startOrder': 'unknown', 'storeStartedAt': None}
     try:
@@ -88,11 +107,9 @@ def start_order():
         found['storeStartedAt'] = datetime.datetime.fromtimestamp(started, datetime.timezone.utc).isoformat()
         if fields['ActiveState'] != 'active' or not re.fullmatch('[0-9a-f]{32}', invocation):
             return found
-        log = subprocess.run(
-            ['/usr/bin/journalctl', '--user', '--quiet', '--no-pager', '--output=cat', f'--since=@{started}', f'--until=@{started + START_ORDER_SECONDS}',
-             '--grep=Start Seaweed (volume server|Filer) ', f'_SYSTEMD_INVOCATION_ID={invocation}'],
-            capture_output=True, check=True, text=True, timeout=3).stdout
-        parts = re.findall('Start Seaweed (volume server|Filer) ', log)
+        parts = logged_order(started, invocation)
+        if len(parts) < 2:
+            parts = socket_order(started)
         found['startOrder'] = {('volume server', 'Filer'): 'right', ('Filer', 'volume server'): 'wrong'}.get(tuple(parts), 'unknown')
     except (OSError, OverflowError, subprocess.SubprocessError, ValueError, KeyError):
         pass
@@ -312,7 +329,15 @@ if __name__ == '__main__':
         sys.exit(1)
 `;
 
-export const legacyMaintenanceScript = (master: number, filer: number) =>
-  `${maintenancePrelude}ROOT = '/topics/.system/log'\nMASTER = 'http://127.0.0.1:${master}'\nFILER = 'http://127.0.0.1:${filer}'\nSTORE_UNIT = 'rat-king-seaweedfs.service'\n${maintenanceImplementation}`;
+export const legacyMaintenanceScript = (
+  master: number,
+  filer: number,
+  volumeGrpc: number
+) =>
+  `${maintenancePrelude}ROOT = '/topics/.system/log'\nMASTER = 'http://127.0.0.1:${master}'\nFILER = 'http://127.0.0.1:${filer}'\nSTORE_UNIT = 'rat-king-seaweedfs.service'\nSOCKETS = {'volume server': '/tmp/seaweedfs-volume-grpc-${volumeGrpc}.sock', 'Filer': '/tmp/seaweedfs-filer-${filer}.sock'}\n${maintenanceImplementation}`;
 
-export const storageMaintenanceScript = legacyMaintenanceScript(19_333, 18_888);
+export const storageMaintenanceScript = legacyMaintenanceScript(
+  19_333,
+  18_888,
+  28_081
+);

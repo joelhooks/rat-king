@@ -25,7 +25,7 @@ export const LEASE_MS = 300_000;
 
 export const settled = "settled";
 
-export const clock = { at: 1_800_000_000_000 };
+export const clock = { at: 4_000_000_000_000 };
 
 export class Mailbox extends ProductionMailbox {
   override webSocketMessage(socket: WebSocket, message: string | ArrayBuffer) {

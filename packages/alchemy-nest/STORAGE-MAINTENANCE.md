@@ -35,9 +35,9 @@ It performs **only GET** against the existing loopback master `/dir/status`. JSO
 
 - `right`: the volume server, then the filer. The next stop is clean.
 - `wrong`: the filer first. Mail works, but SeaweedFS 4.48 stops its parts in reverse order, so at the next stop the filer can wait for a volume server that is already gone, until systemd kills the store after 90 seconds.
-- `unknown`: systemd or the journal gave no clear answer, or one of the two lines is missing. The journal is kept for a day or two on a busy host, so a store that has run for longer reads `unknown` even if its start was right. Judge `unknown` only within the first hour after `storeStartedAt`.
+- `unknown`: systemd gave no clear answer, the log lines don't show one clean start, or lines are missing and the socket files can't settle it.
 
-It reads two log lines of the current start only, from its first five minutes, through `systemctl show` and `journalctl`. `startOrder` never changes `alarm` or the exit code.
+It looks only at the first five minutes of the current start, which it takes from `systemctl show`. The two start lines in the journal count first. If one or both are missing, or the journal can't be read, it compares when the volume server and the filer made their socket files in `/tmp`. Both files must be there, from those five minutes, and not made at the same moment. A journal that dropped the lines or no longer goes back to the start is therefore no reason for `unknown` by itself. Only the main store, `rat-king`, uses the socket files. For any other instance a missing line still gives `unknown`, so judge that only within the first hour after `storeStartedAt`. `startOrder` never changes `alarm` or the exit code.
 
 Proposed hawk cadence: one minute. Alert immediately on `alarm` (free slots **<= 64**, or zero default writable volumes with free slots **< 16**), command failure or unavailable/stale diagnostics. Zero writable volumes with plenty of free slots is not an alarm: the master grows a volume on the first assign. Exit 0 means the counters passed; exit 1 means alarm or unavailable. Treat a missing/malformed signal as unhealthy, never as zero usage. The desk relays this proposal; this packet does not change the hawk.
 

@@ -40,6 +40,7 @@ if args.root != "/topics/.system/log":
     parser.error("maintenance root must be the metadata log root")
 ROOT = args.root
 STORE_UNIT = args.instance + "-seaweedfs.service"
+SOCKETS = {}
 sys.argv = [sys.argv[0], args.action]
 `;
 
@@ -51,7 +52,11 @@ export const renderMaintenanceScript = (
 
   const text =
     layout.instance === "rat-king"
-      ? legacyMaintenanceScript(layout.ports.master, layout.ports.filer)
+      ? legacyMaintenanceScript(
+          layout.ports.master,
+          layout.ports.filer,
+          layout.ports.volumeGrpc
+        )
       : maintenancePrelude + configuration + maintenanceImplementation;
 
   maintenanceArguments(layout);

@@ -555,6 +555,7 @@ ROOT = '/topics/.system/log'
 MASTER = 'http://127.0.0.1:19333'
 FILER = 'http://127.0.0.1:18888'
 STORE_UNIT = 'rat-king-seaweedfs.service'
+SOCKETS = {'volume server': '/tmp/seaweedfs-volume-grpc-28081.sock', 'Filer': '/tmp/seaweedfs-filer-18888.sock'}
 DAYS = 2
 SLOT_FLOOR = 64
 SLOT_CRITICAL = 16
@@ -620,6 +621,25 @@ def store_start():
         return None
     return age, restarts, started
 
+def logged_order(started, invocation):
+    try:
+        log = subprocess.run(
+            ['/usr/bin/journalctl', '--user', '--quiet', '--no-pager', '--output=cat', f'--since=@{started}', f'--until=@{started + START_ORDER_SECONDS}',
+             '--grep=Start Seaweed (volume server|Filer) ', f'_SYSTEMD_INVOCATION_ID={invocation}'],
+            capture_output=True, check=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return []
+    return re.findall('Start Seaweed (volume server|Filer) ', log)
+
+def socket_order(started):
+    try:
+        made = {part: os.lstat(path).st_mtime_ns - started * 1000000000 for part, path in SOCKETS.items()}
+    except OSError:
+        return []
+    if len(set(made.values())) != 2 or not all(0 <= at <= START_ORDER_SECONDS * 1000000000 for at in made.values()):
+        return []
+    return sorted(made, key=made.get)
+
 def start_order():
     found = {'startOrder': 'unknown', 'storeStartedAt': None}
     try:
@@ -631,11 +651,9 @@ def start_order():
         found['storeStartedAt'] = datetime.datetime.fromtimestamp(started, datetime.timezone.utc).isoformat()
         if fields['ActiveState'] != 'active' or not re.fullmatch('[0-9a-f]{32}', invocation):
             return found
-        log = subprocess.run(
-            ['/usr/bin/journalctl', '--user', '--quiet', '--no-pager', '--output=cat', f'--since=@{started}', f'--until=@{started + START_ORDER_SECONDS}',
-             '--grep=Start Seaweed (volume server|Filer) ', f'_SYSTEMD_INVOCATION_ID={invocation}'],
-            capture_output=True, check=True, text=True, timeout=3).stdout
-        parts = re.findall('Start Seaweed (volume server|Filer) ', log)
+        parts = logged_order(started, invocation)
+        if len(parts) < 2:
+            parts = socket_order(started)
         found['startOrder'] = {('volume server', 'Filer'): 'right', ('Filer', 'volume server'): 'wrong'}.get(tuple(parts), 'unknown')
     except (OSError, OverflowError, subprocess.SubprocessError, ValueError, KeyError):
         pass
@@ -1056,6 +1074,7 @@ ROOT = '/topics/.system/log'
 MASTER = 'http://127.0.0.1:19333'
 FILER = 'http://127.0.0.1:18888'
 STORE_UNIT = 'rat-king-seaweedfs.service'
+SOCKETS = {'volume server': '/tmp/seaweedfs-volume-grpc-28081.sock', 'Filer': '/tmp/seaweedfs-filer-18888.sock'}
 DAYS = 2
 SLOT_FLOOR = 64
 SLOT_CRITICAL = 16
@@ -1121,6 +1140,25 @@ def store_start():
         return None
     return age, restarts, started
 
+def logged_order(started, invocation):
+    try:
+        log = subprocess.run(
+            ['/usr/bin/journalctl', '--user', '--quiet', '--no-pager', '--output=cat', f'--since=@{started}', f'--until=@{started + START_ORDER_SECONDS}',
+             '--grep=Start Seaweed (volume server|Filer) ', f'_SYSTEMD_INVOCATION_ID={invocation}'],
+            capture_output=True, check=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return []
+    return re.findall('Start Seaweed (volume server|Filer) ', log)
+
+def socket_order(started):
+    try:
+        made = {part: os.lstat(path).st_mtime_ns - started * 1000000000 for part, path in SOCKETS.items()}
+    except OSError:
+        return []
+    if len(set(made.values())) != 2 or not all(0 <= at <= START_ORDER_SECONDS * 1000000000 for at in made.values()):
+        return []
+    return sorted(made, key=made.get)
+
 def start_order():
     found = {'startOrder': 'unknown', 'storeStartedAt': None}
     try:
@@ -1132,11 +1170,9 @@ def start_order():
         found['storeStartedAt'] = datetime.datetime.fromtimestamp(started, datetime.timezone.utc).isoformat()
         if fields['ActiveState'] != 'active' or not re.fullmatch('[0-9a-f]{32}', invocation):
             return found
-        log = subprocess.run(
-            ['/usr/bin/journalctl', '--user', '--quiet', '--no-pager', '--output=cat', f'--since=@{started}', f'--until=@{started + START_ORDER_SECONDS}',
-             '--grep=Start Seaweed (volume server|Filer) ', f'_SYSTEMD_INVOCATION_ID={invocation}'],
-            capture_output=True, check=True, text=True, timeout=3).stdout
-        parts = re.findall('Start Seaweed (volume server|Filer) ', log)
+        parts = logged_order(started, invocation)
+        if len(parts) < 2:
+            parts = socket_order(started)
         found['startOrder'] = {('volume server', 'Filer'): 'right', ('Filer', 'volume server'): 'wrong'}.get(tuple(parts), 'unknown')
     except (OSError, OverflowError, subprocess.SubprocessError, ValueError, KeyError):
         pass

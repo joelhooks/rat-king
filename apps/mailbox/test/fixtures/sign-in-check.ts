@@ -33,6 +33,7 @@ export type Outcome = (typeof outcomes)[number];
 interface Check {
   asked: boolean;
   asleep: number;
+  closeUnheard: boolean;
   givenUp: boolean;
   silent: "everyone" | "journal" | "nobody";
   outcome: Outcome;
@@ -41,6 +42,7 @@ interface Check {
 export const check: Check = {
   asked: false,
   asleep: 0,
+  closeUnheard: false,
   givenUp: false,
   outcome: "accepted",
   silent: "nobody",

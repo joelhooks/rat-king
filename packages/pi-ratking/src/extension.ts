@@ -683,9 +683,11 @@ export const collectFacts = (
     } satisfies NamedFacts;
   }).pipe(Effect.provide(NodeServices.layer));
 
-const delegationDetails = (inbound: Inbound) => {
-  const details: Pick<Inbound, "delegatedFor" | "delegatedTo" | "originalId"> =
-    {};
+const routeDetails = (inbound: Inbound) => {
+  const details: Pick<
+    Inbound,
+    "delegatedFor" | "delegatedTo" | "originalId" | "threadRouter"
+  > = {};
 
   if (inbound.delegatedFor !== undefined) {
     Object.assign(details, {
@@ -698,6 +700,10 @@ const delegationDetails = (inbound: Inbound) => {
     Object.assign(details, { delegatedTo: inbound.delegatedTo });
   }
 
+  if (inbound.threadRouter !== undefined) {
+    Object.assign(details, { threadRouter: inbound.threadRouter });
+  }
+
   return details;
 };
 
@@ -706,7 +712,7 @@ export const inboundDetails = (
   settled: boolean,
   canRead?: boolean
 ) => ({
-  ...delegationDetails(inbound),
+  ...routeDetails(inbound),
   body: inbound.body,
   canRead,
   cc: inbound.cc,

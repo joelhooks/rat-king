@@ -108,6 +108,12 @@ export class Mailbox extends KnownMailbox {
       : this.webSocketError(socket);
   }
 
+  override webSocketClose(socket: WebSocket) {
+    return check.closeUnheard
+      ? Promise.resolve()
+      : super.webSocketClose(socket);
+  }
+
   override registeredDocument() {
     return check.outcome === "stored key unreadable"
       ? Effect.runPromise(Effect.succeed(NEVER_READ))
@@ -313,6 +319,7 @@ const lineEndsAlone = Effect.fn("Test.lineEndsAlone")(function* lineEndsAlone(
   const wake = Math.min(due, plans[planned] ?? due);
 
   yield* Effect.promise(() => box.wakeAt(plans[planned]));
+  check.closeUnheard = how === "breaks";
 
   const over = yield* Effect.promise(() => box.lineEnds(how)).pipe(
     Effect.as(true),
@@ -325,6 +332,7 @@ const lineEndsAlone = Effect.fn("Test.lineEndsAlone")(function* lineEndsAlone(
   const waiting = yield* Effect.promise(() => box.waitingForTheJournal());
   const later = yield* Effect.promise(() => box.wake());
 
+  check.closeUnheard = false;
   check.silent = "nobody";
   yield* line.hangUp;
   yield* assert(
