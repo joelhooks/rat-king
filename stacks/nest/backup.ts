@@ -14,6 +14,7 @@ import {
   precopyAlarmSeconds,
   precopyBudget,
   precopyLimit,
+  precopyMaxLimit,
   snapshotBudget,
   snapshotLimit,
 } from "./backup-limits.ts";
@@ -21,7 +22,11 @@ import type { PhaseBudget } from "./backup-limits.ts";
 import { backupScript } from "./backup-script.ts";
 import { archiveRootFlag } from "./backup-units.ts";
 
-export { precopyLimit, snapshotLimit } from "./backup-limits.ts";
+export {
+  precopyLimit,
+  precopyMaxLimit,
+  snapshotLimit,
+} from "./backup-limits.ts";
 
 export const BackupInput = Schema.Struct({
   archiveRoot: Schema.optional(Schema.String),
@@ -45,10 +50,22 @@ const ArchiveBytes = Schema.FiniteFromString.check(
 
 const SnapshotTree = Schema.Struct({
   bytes: Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0)),
+  epochPolicy: Schema.optional(
+    Schema.Literals([
+      "requested",
+      "selected",
+      "none-eligible",
+      "selection-failed",
+    ])
+  ),
+  omitEpochs: Schema.optional(Schema.Boolean),
 });
 
 const Snapshot = Schema.fromJsonString(
-  Schema.Struct({ celld: SnapshotTree, seaweedfs: SnapshotTree })
+  Schema.Struct({
+    celld: SnapshotTree,
+    seaweedfs: SnapshotTree,
+  })
 );
 
 const PendingName = Schema.String.check(
@@ -278,7 +295,14 @@ export const runBackup = Effect.fn("Nest.backup")(function* runBackup(
   );
 
   const [elapsed, preflight] = yield* Effect.timed(
-    bounded("preflight", preflightLimit, script("preflight"))
+    bounded(
+      "preflight",
+      preflightLimit,
+      script(
+        "preflight",
+        ...(input.target === "cells" ? [] : ["--mailbox-epochs"])
+      )
+    )
   );
 
   yield* Effect.log(
@@ -290,8 +314,22 @@ export const runBackup = Effect.fn("Nest.backup")(function* runBackup(
     preflight.trim().replace(/^BACKUP_PREFLIGHT_PASSED /u, "")
   );
 
+  const selection =
+    trees.celld.omitEpochs === true && input.target !== "cells"
+      ? ["--mailbox-epochs"]
+      : [];
+
   const sourceBytes = trees.celld.bytes + trees.seaweedfs.bytes;
-  const precopy = precopyLimit(sourceBytes);
+
+  const precopy =
+    selection.length > 0 ? precopyMaxLimit : precopyLimit(sourceBytes);
+
+  if (input.target !== "cells" && selection.length === 0) {
+    yield* Effect.logWarning(
+      "BACKUP_EPOCHS_FULL",
+      `reason=${trees.celld.epochPolicy ?? "unavailable"}`
+    );
+  }
 
   yield* Effect.log(
     "BACKUP_PRECOPY_LIMIT",
@@ -307,15 +345,39 @@ export const runBackup = Effect.fn("Nest.backup")(function* runBackup(
     ),
     (staging) =>
       Effect.gen(function* stagedBackup() {
-        yield* phase(
+        const copied = yield* phase(
           "precopy",
           bounded(
             "precopy",
             precopy,
-            script("precopy", staging, String(precopyAlarmSeconds(precopy)))
+            script(
+              "precopy",
+              staging,
+              String(precopyAlarmSeconds(precopy)),
+              ...selection
+            )
           ),
           precopyBudget(precopy)
         );
+
+        const counts =
+          /^BACKUP_EPOCHS_LIVE omittedEpochs=\d+ unclearMailboxes=\d+ temporaryEpochs=\d+ vanishedMailboxes=\d+$/mu.exec(
+            copied
+          );
+
+        if (counts !== null) {
+          yield* Effect.log(counts[0]);
+        }
+
+        const insurance =
+          /^BACKUP_EPOCHS_INSURANCE reason=(?:complete|space|time|vanished|error) generations=\d+ bytes=\d+ elapsedNs=\d+$/mu.exec(
+            copied
+          );
+
+        if (insurance !== null) {
+          yield* Effect.log(insurance[0]);
+        }
+
         yield* checkpoint("ready");
         yield* memory("before-stop");
 
@@ -362,7 +424,11 @@ export const runBackup = Effect.fn("Nest.backup")(function* runBackup(
 
           const report = yield* phase(
             "snapshot",
-            bounded("snapshot", snapshotLimit, script("snapshot", staging)),
+            bounded(
+              "snapshot",
+              snapshotLimit,
+              script("snapshot", staging, ...selection)
+            ),
             snapshotBudget
           );
 

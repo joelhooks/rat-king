@@ -55,12 +55,26 @@ export const backupExec = Effect.gen(function* backupExec() {
       publishPause.test(line) || line === "BACKUP_PUBLISH_OOM_BIAS_UNAVAILABLE"
   );
 
-  const precopy = yield* warningExec((line) => syncFallback.test(line));
+  const precopy = yield* warningExec(
+    (line) =>
+      syncFallback.test(line) ||
+      /^BACKUP_EPOCHS_FULL reason=(?:none-eligible|requested|selection-failed)$/u.test(
+        line
+      )
+  );
+
+  const snapshot = yield* warningExec(
+    (line) => line === "BACKUP_EPOCHS_BUDGET" || line === "BACKUP_EPOCHS_FAILED"
+  );
 
   return {
     exec: Effect.fn("Nest.backup.exec")((argv: readonly string[]) => {
       if (argv[0] === "systemctl") {
         return captureCommand(shell, argv);
+      }
+
+      if (argv[0] === "python3" && argv[3] === "snapshot") {
+        return snapshot.exec(argv);
       }
 
       if (argv[0] === "python3" && argv[3] === "precopy") {

@@ -9,7 +9,20 @@ const day = 24 * hour;
 
 const grace = 45 * 60_000;
 
+const epochBudget =
+  "during the mail stop: full mailbox copies exceeded the time or space budget";
+
+const epochFailed = "during the mail stop: mailbox selection failed";
+
 export const backupFailurePhase = (journal: string) => {
+  if (/\bBACKUP_EPOCHS_BUDGET\b/u.test(journal)) {
+    return epochBudget;
+  }
+
+  if (/\bBACKUP_EPOCHS_FAILED\b/u.test(journal)) {
+    return epochFailed;
+  }
+
   if (
     /\bBACKUP_(?:STOP_MS|STATE (?:publishing|verifying|retaining|complete))\b/u.test(
       journal
@@ -99,9 +112,14 @@ const alert = (
 
   const age = backupAge(facts, start);
 
+  const next =
+    reason.includes(epochBudget) || reason.includes(epochFailed)
+      ? "Check recovery. A second run needs the desk's approval today"
+      : "Check the mailbox backup journal and retry after repair";
+
   return {
     attempt,
-    evidence: `${mail}; ${age}. ${reason}. Check the mailbox backup journal and retry after repair`,
+    evidence: `${mail}; ${age}. ${reason}. ${next}`,
     severity: "warn",
     status: "firing",
   };

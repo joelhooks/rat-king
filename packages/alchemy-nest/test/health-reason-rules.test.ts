@@ -89,7 +89,7 @@ it.effect.prop(
   [
     Schema.Boolean,
     Schema.Literals(["exit-code", "timeout", "oom-kill", "signal"]),
-    Schema.Literals(["preflight", "copying", "publishing"]),
+    Schema.Literals(["preflight", "copying", "publishing", "budget", "broken"]),
   ],
   ([owned, result, phase]) =>
     Effect.gen(function* backupAlarm() {
@@ -99,7 +99,12 @@ it.effect.prop(
       const marker =
         phase === "preflight"
           ? "BACKUP_STEP_FAILED preflight"
-          : `BACKUP_STATE ${phase}`;
+          : {
+              broken: "BACKUP_EPOCHS_FAILED\nBACKUP_STATE recovering",
+              budget: "BACKUP_EPOCHS_BUDGET\nBACKUP_STATE recovering",
+              copying: "BACKUP_STATE copying",
+              publishing: "BACKUP_STATE publishing",
+            }[phase];
 
       const failed = {
         ...base,
@@ -174,11 +179,18 @@ it.effect.prop(
       );
       expect(output.sent[0]?.text).toContain(
         {
+          broken: "mailbox selection failed",
+          budget: "exceeded the time or space budget",
           copying: "during the mail stop",
           preflight: "before stopping mail",
           publishing: "after mail restarted",
         }[phase]
       );
+
+      if (phase === "budget" || phase === "broken") {
+        expect(output.sent[0]?.text).toContain("desk's approval today");
+        expect(output.sent[0]?.text).not.toContain("retry after repair");
+      }
 
       const again = yield* cycle(
         running,

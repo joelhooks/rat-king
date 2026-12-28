@@ -3,6 +3,10 @@ import { it } from "@effect/vitest";
 import { Arbitrary, Effect, Exit, Fiber, Schema } from "effect";
 import { expect } from "vitest";
 
+import {
+  precopyAlarmSeconds,
+  precopyMaxLimit,
+} from "../../../stacks/nest/backup-limits.ts";
 import { backupRecoveryScript } from "../../../stacks/nest/backup-recovery.ts";
 import { backupScript } from "../../../stacks/nest/backup-script.ts";
 import { backupUnit } from "../../../stacks/nest/backup-units.ts";
@@ -144,9 +148,11 @@ it.effect.prop(
     at: Arbitrary.schema(
       Schema.Int.check(Schema.isBetween({ maximum: 40, minimum: 0 }))
     ),
+    cells: Arbitrary.schema(Schema.Boolean),
     hang: Arbitrary.schema(Schema.Boolean),
+    reduced: Arbitrary.schema(Schema.Boolean),
   },
-  ({ at, hang }) =>
+  ({ at, cells, hang, reduced }) =>
     Effect.gen(function* faultModel() {
       const model: Model = {
         armed: false,
@@ -165,6 +171,24 @@ it.effect.prop(
           const label = labelOf(argv);
           const index = calls.push(label) - 1;
 
+          if (["preflight", "precopy", "snapshot"].includes(label)) {
+            const selected = !cells && (label === "preflight" || reduced);
+
+            if (argv.includes("--mailbox-epochs") !== selected) {
+              violations.push(`wrong epoch policy at ${label}`);
+            }
+
+            if (
+              selected &&
+              label === "precopy" &&
+              Number(argv[7]) !== precopyAlarmSeconds(precopyMaxLimit)
+            ) {
+              violations.push(
+                "reduced preflight left no time for full fallback"
+              );
+            }
+          }
+
           if (index === at) {
             faulted = index;
 
@@ -179,7 +203,10 @@ it.effect.prop(
 
           return {
             code: apply(model, label, index),
-            stdout: outputs.get(label) ?? "",
+            stdout:
+              label === "preflight" && reduced
+                ? 'BACKUP_PREFLIGHT_PASSED {"celld":{"bytes":2048,"omitEpochs":true},"seaweedfs":{"bytes":2048}}'
+                : (outputs.get(label) ?? ""),
           };
         }),
       };
@@ -190,6 +217,7 @@ it.effect.prop(
           commit: "invented-commit",
           dataRoot: "/srv/example",
           home: "/home/example",
+          target: cells ? "cells" : "mailbox",
           version: "invented-version",
         })
       );
@@ -220,6 +248,10 @@ it.effect.prop(
         expect(calls.indexOf("cleanup")).toBeGreaterThan(
           calls.indexOf("gzip share")
         );
+      }
+
+      if (calls[faulted] === "snapshot") {
+        expect(calls.some(publication)).toBe(false);
       }
 
       if (calls.includes("cleanup")) {

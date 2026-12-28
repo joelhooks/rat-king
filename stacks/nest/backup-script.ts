@@ -58,7 +58,7 @@ STAGE_PREFIX = '.mailbox-backup-'
 STAGING_ENTRY_BYTES = 4096
 FICLONE = 0x40049409
 LEGACY_STAGING_FILES = {'objects.tar', 'celld.tar', 'objects.tar.gz', 'celld.tar.gz', 'objects.tar.sqlite', 'objects.tar.sqlite-journal', 'objects.tar.data'}
-STAGING_FILES = LEGACY_STAGING_FILES | {'snapshot.json', 'precopy.json', 'precopy-ready.json', 'entries.json', 'entries.sealed', 'archive.json', 'publish-pressure.json', 'publish-pressure.pending', SNAPSHOT_ARCHIVE}
+STAGING_FILES = LEGACY_STAGING_FILES | {'epoch-selection.json', 'snapshot.json', 'precopy.json', 'precopy-ready.json', 'entries.json', 'entries.sealed', 'archive.json', 'publish-pressure.json', 'publish-pressure.pending', SNAPSHOT_ARCHIVE}
 PUBLISH_FILES = {'objects.tar', 'celld.tar', 'objects.tar.gz', 'celld.tar.gz', SNAPSHOT_ARCHIVE, 'manifest.pending', 'manifest.json'}
 def regular(path):
     return path.is_file() and not path.is_symlink()
@@ -175,6 +175,234 @@ def entry_mode(path, tolerate):
         if tolerate:
             return None
         raise
+EPOCH_CELL = re.compile(r'Mailbox:[0-9a-f]{64}')
+EPOCH_NAME = re.compile(r'e([1-9][0-9]{0,19})')
+EPOCH_SEGMENT = re.compile(r'([0-9a-f]{16})-([0-9a-f]{16})\.ltx')
+EPOCH_FILES = {'db.sqlite', 'db.sqlite-wal', 'db.sqlite-shm', 'db.sqlite-journal'}
+EPOCH_DIRS = ('.db.sqlite-litestream', 'ltx', '0')
+
+def ordinary_epoch(path, depth=0):
+    database = temporary = False
+    with os.scandir(path) as entries:
+        for item in entries:
+            if depth < len(EPOCH_DIRS) and item.name == EPOCH_DIRS[depth] and item.is_dir(follow_symlinks=False):
+                _, temporary = ordinary_epoch(item.path, depth+1)
+            elif depth == 0 and item.name in EPOCH_FILES and item.is_file(follow_symlinks=False):
+                if item.name == 'db.sqlite':
+                    if not item.stat(follow_symlinks=False).st_size:
+                        raise UnclearMailbox
+                    database = True
+            elif depth == len(EPOCH_DIRS) and item.is_file(follow_symlinks=False):
+                temporary |= item.name.endswith('.tmp')
+                segment = EPOCH_SEGMENT.fullmatch(item.name.removesuffix('.tmp'))
+                if not segment or segment[1] > segment[2]:
+                    raise UnclearMailbox
+            else:
+                raise UnclearMailbox
+    return database, temporary
+
+class UnclearMailbox(Exception):
+    pass
+
+insurance = set()
+def cell_epochs(cell):
+    if not EPOCH_CELL.fullmatch(cell.name) or not cell.is_dir(follow_symlinks=False):
+        raise UnclearMailbox
+    dbs = []
+    protected = set()
+    with os.scandir(cell.path) as contents:
+        for directory in contents:
+            if directory.name != 'ltx' or not directory.is_dir(follow_symlinks=False):
+                raise UnclearMailbox
+            with os.scandir(directory.path) as epochs:
+                for epoch in epochs:
+                    match = EPOCH_NAME.fullmatch(epoch.name)
+                    if not match or int(match[1]) >= 2**64 or not epoch.is_dir(follow_symlinks=False):
+                        raise UnclearMailbox
+                    database, temporary = ordinary_epoch(epoch.path)
+                    if database:
+                        dbs.append(int(match[1]))
+                    if temporary:
+                        protected.add(int(match[1]))
+    prefix = 'celld/' + cell.name + '/ltx/e'
+    older = sorted(dbs)[:-2]
+    if operation == 'precopy' and older and older[-1] not in protected:
+        insurance.add(prefix + str(older[-1]))
+    return {prefix + str(n) for n in older if n not in protected}, len(protected)
+
+def mailbox_epochs(root):
+    no_links(root)
+    omitted = set()
+    unclear = protected = vanished = 0
+    with os.scandir(root) as cells:
+        for cell in cells:
+            if cell.name.startswith('.clean-reload'):
+                raise ValueError
+            if not cell.name.startswith('Mailbox:'):
+                continue
+            try:
+                eligible, kept = cell_epochs(cell)
+                omitted.update(eligible)
+                protected += kept
+            except UnclearMailbox:
+                unclear += 1
+            except FileNotFoundError:
+                vanished += 1
+    return omitted, unclear, protected, vanished
+
+def live_epochs():
+    if sys.argv[-1] != '--mailbox-epochs' or os.environ.get('RAT_KING_BACKUP_FULL') == '1':
+        return set(), 0, 0, 0, 'requested'
+    try:
+        result = mailbox_epochs(data / 'celld')
+        return (*result, 'selected' if result[0] else 'none-eligible')
+    except PrecopyTimeout:
+        raise
+    except Exception:
+        return set(), 0, 0, 0, 'selection-failed'
+
+class EpochBudget(RuntimeError):
+    pass
+
+def check_fallback_time(totals, started):
+    elapsed = (time.monotonic_ns() - started) / 1e9
+    extra = totals['fallbackBytes'] / 140000000 + totals['fallbackEntries'] / 10000
+    if elapsed + extra + 180 >= SNAPSHOT_BUDGET:
+        raise EpochBudget('Epoch fallback exceeds safe time; recover mail and ask the backup owner before retrying')
+
+def insure_epochs(staging, trees, deadline):
+    started = time.monotonic_ns()
+    size = count = 0
+    # Leave room for the live inventory and even a cold 60 s fallback on a shared disk.
+    floor = space_needs(trees)[0][1] - sum(tree['bytes'] for tree in trees.values()) + 32 * GIB
+    reason = 'complete'
+    # Outside both packed trees. Normal cleanup takes every unused copy after restart.
+    for key in sorted(insurance & omitted_epochs):
+        try:
+            source = data / key
+            no_links(source)
+            if not source.is_dir():
+                if reason == 'complete':
+                    reason = 'vanished'
+                continue
+            stats = tree_stats(source, key_names=True, live=True)
+            need = stats['bytes'] + (stats['files'] + stats['directories'] + 3) * STAGING_ENTRY_BYTES
+            if shutil.disk_usage(data).free < floor + need:
+                reason = 'space'
+                break
+            if time.monotonic() + 180 + need / 70000000 >= deadline:
+                reason = 'time'
+                break
+            folder = staging / 'insurance' / hashlib.sha256(key.encode()).hexdigest()
+            no_links(folder)
+            folder.mkdir(mode=0o700, parents=True)
+            record = {}
+            scan_tree(source, folder / 'tree', key, {}, {}, record, True)
+            # Only a closed, complete inventory can make a reserve eligible.
+            pending = folder / 'precopy.pending'
+            with pending.open('x') as stream:
+                json.dump(record, stream)
+            pending.rename(folder / 'precopy.json')
+            count += 1
+            size += sum(row[1] for row in record.values() if row is not None)
+        except PrecopyTimeout:
+            raise
+        except (FileNotFoundError, NotADirectoryError):
+            if reason == 'complete':
+                reason = 'vanished'
+        except Exception as error:
+            if isinstance(error, OSError) and error.errno == errno.ENOSPC:
+                shutil.rmtree(staging / 'insurance', ignore_errors=True)
+                size = count = 0
+                reason = 'space'
+                break
+            # An unreadable optional generation must not veto the mandatory copy.
+            reason = 'error'
+    print(f'BACKUP_EPOCHS_INSURANCE reason={reason} generations={count} bytes={size} elapsedNs={time.monotonic_ns()-started}', flush=True)
+
+def reserve_for(staging, key):
+    folder = staging / 'insurance' / hashlib.sha256(key.encode()).hexdigest()
+    if not folder.is_dir():
+        return {}
+    no_links(folder)
+    record = load_precopy(folder)
+    if not record or key not in record or record[key] is not None or not all(k == key or k.startswith(key + '/') for k in record):
+        return {}
+    source = folder / 'tree'
+    target = staging / key
+    no_links(source)
+    no_links(target)
+    if not source.is_dir() or target.exists() or not target.parent.is_dir():
+        return {}
+    for name, row in record.items():
+        if name != key and record.get(name.rpartition('/')[0], False) is not None:
+            return {}
+        item = source / pathlib.PurePosixPath(name).relative_to(key)
+        try:
+            info = item.lstat()
+        except FileNotFoundError:
+            return {}
+        if row is None:
+            if not stat.S_ISDIR(info.st_mode):
+                return {}
+        elif not stat.S_ISREG(info.st_mode) or [info.st_size, info.st_mtime_ns] != row[1:3]:
+            return {}
+    source.rename(target)
+    return record
+
+def charge_reintroduced(path, totals, started, reserved):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    totals['fallbackEntries'] += 1
+    if stat.S_ISREG(info.st_mode):
+        if same_file(info, reserved.get(path.relative_to(data).as_posix())):
+            totals['insuredBytes'] += info.st_size
+        else:
+            totals['fallbackBytes'] += info.st_size
+    elif not stat.S_ISDIR(info.st_mode):
+        fail('Unsafe epoch entry')
+    check_fallback_time(totals, started)
+    if stat.S_ISDIR(info.st_mode):
+        for child in path.iterdir():
+            charge_reintroduced(child, totals, started, reserved)
+
+def stopped_epochs(staging, started, reserved):
+    if sys.argv[-1] != '--mailbox-epochs':
+        return set()
+    try:
+        marker = staging / 'epoch-selection.json'
+        if not regular(marker):
+            raise ValueError
+        payload, checksum = json.loads(marker.read_bytes())
+        if not isinstance(payload, str) or hashlib.sha256(payload.encode()).hexdigest() != checksum:
+            raise ValueError
+        if not payload:
+            return set()
+        previous = set(payload.split('\n'))
+        omitted, unclear, protected, vanished = mailbox_epochs(data / 'celld')
+        timing.update(unclearMailboxes=unclear, temporaryEpochs=protected, vanishedMailboxes=vanished, fallbackBytes=0, fallbackEntries=0, insuredBytes=0)
+        for key in previous - omitted:
+            if not re.fullmatch(r'celld/Mailbox:[0-9a-f]{64}/ltx/e[1-9][0-9]{0,19}', key):
+                raise ValueError
+            path = data / key
+            no_links(path.parent)
+            if path.is_dir():
+                try:
+                    reserved.update(reserve_for(staging, key))
+                except OSError:
+                    # No promotion: charge and copy this source as a cold return.
+                    pass
+            charge_reintroduced(path, timing, started, reserved)
+        return previous & omitted
+    except (SnapshotTimeout, EpochBudget):
+        raise
+    except Exception:
+        print('BACKUP_EPOCHS_FAILED', file=sys.stderr, flush=True)
+        fail('Stopped mailbox selection failed; recover mail and ask the backup owner before retrying')
+
+omitted_epochs = set()
 def tree_stats(root, key_names=False, live=False):
     # Regular files and directories only. Counts are the copy's acceptance check.
     no_links(root)
@@ -182,6 +410,9 @@ def tree_stats(root, key_names=False, live=False):
         fail('Missing data directory')
     files = directories = size = 0
     for directory, names, entries in os.walk(root):
+        if omitted_epochs and key_names and directory.endswith('/ltx'):
+            parent = pathlib.Path(directory).relative_to(data).as_posix()
+            names[:] = [name for name in names if parent + '/' + name not in omitted_epochs]
         for name in names + entries:
             path = pathlib.Path(directory) / name
             info = entry_mode(path, live)
@@ -289,6 +520,10 @@ def append_tail(source, target, info, prior, key):
     os.chmod(target, stat.S_IMODE(info.st_mode))
     os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns))
     return [size, prior[4], checksum]
+class PrecopyTimeout(RuntimeError):
+    pass
+def precopy_timeout(*_):
+    raise PrecopyTimeout('Warm-up copy exceeded its budget')
 class SnapshotTimeout(RuntimeError):
     pass
 def snapshot_timeout(*_):
@@ -408,6 +643,12 @@ def scan_tree(source, target, key, known, children, record, live):
     present = set()
     with os.scandir(source) as entries:
         for entry in entries:
+            if omitted_epochs and key.endswith('/ltx') and key + '/' + entry.name in omitted_epochs:
+                if not live and entry.name not in children.get(key, ()):
+                    stale = target / entry.name
+                    if stale.is_symlink() or stale.exists():
+                        remove_entry(stale)
+                continue
             present.add(entry.name)
             try:
                 observed_at = time.time_ns()
@@ -547,6 +788,27 @@ def space_needs(trees):
     entries = sum(tree['files'] + tree['directories'] for tree in trees.values())
     side = size + STAGING_ENTRY_BYTES * entries + max(GIB, size // 20)
     return [(data, side), (archive_root, side)]
+def check_capture_space(prior=None):
+    if prior is None:
+        trees = {name: tree_stats(data / name, key_names=name == 'celld', live=True) for name in SNAPSHOT_ROOTS}
+    else:
+        if not prior:
+            raise EpochBudget('Missing staging inventory for epoch fallback')
+        trees = entry_counts(prior)
+        staged_bytes = sum(tree['bytes'] for tree in trees.values())
+        staged_bytes += timing['insuredBytes']
+        trees['celld']['bytes'] += timing['fallbackBytes'] + timing['insuredBytes']
+        trees['celld']['files'] += timing['fallbackEntries']
+    for root, need in space_needs(trees):
+        free = shutil.disk_usage(root).free
+        if prior is not None and root == data:
+            need -= staged_bytes
+        if free < need:
+            if prior is not None:
+                raise EpochBudget('Not enough local space for epoch fallback')
+            fail('Not enough local space for a staging snapshot: ' + str(root) + ' has ' + str(free) + ' bytes free, needs ' + str(need))
+    return trees
+
 def staging_path(argument=4, prefix=STAGE_PREFIX):
     staging = pathlib.Path(sys.argv[argument])
     no_links(staging)
@@ -721,7 +983,7 @@ def prune_staging():
 def cleanup_partials():
     # Only directories this job creates, with only names it writes. Never a dated backup with a manifest.
     for candidate in data.iterdir():
-        if re.fullmatch(r'\.mailbox-backup-[0-9a-f]{32}', candidate.name) and removable(candidate, STAGING_FILES, SNAPSHOT_ROOTS):
+        if re.fullmatch(r'\.mailbox-backup-[0-9a-f]{32}', candidate.name) and removable(candidate, STAGING_FILES, (*SNAPSHOT_ROOTS, 'insurance')):
             remove(candidate)
         elif re.fullmatch(r'\.rk-backup-mem-[0-9]{8}\.log', candidate.name) and regular(candidate):
             candidate.unlink()
@@ -796,12 +1058,10 @@ elif operation in gzip_tests:
     if test.returncode != 0:
         fail('Gzip integrity check failed')
 elif operation == 'preflight':
-    trees = {name: tree_stats(data / name, key_names=name == 'celld', live=True) for name in SNAPSHOT_ROOTS}
-    # Staging copy plus compressed archive must fit before anything stops.
-    for root, need in space_needs(trees):
-        free = shutil.disk_usage(root).free
-        if free < need:
-            fail('Not enough local space for a staging snapshot: ' + str(root) + ' has ' + str(free) + ' bytes free, needs ' + str(need))
+    omitted_epochs, unclear, protected, vanished, policy = live_epochs()
+    trees = check_capture_space()
+    if sys.argv[-1] == '--mailbox-epochs':
+        trees['celld'].update(omitEpochs=bool(omitted_epochs), epochPolicy=policy, unclearMailboxes=unclear, temporaryEpochs=protected, vanishedMailboxes=vanished)
     print('BACKUP_PREFLIGHT_PASSED ' + json.dumps(trees, sort_keys=True))
 elif operation == 'arm':
     target = sys.argv[5] if len(sys.argv) > 5 else 'mailbox'
@@ -847,15 +1107,26 @@ elif operation == 'stage':
             raise
     print(str(staging))
 elif operation == 'precopy':
-    signal.signal(signal.SIGALRM, lambda *_: fail('Warm-up copy exceeded its budget'))
+    signal.signal(signal.SIGALRM, precopy_timeout)
     budget = int(sys.argv[5])
     if budget <= 0:
         fail('Precopy budget must be positive; retry with a valid limit')
+    deadline = time.monotonic() + budget
     signal.alarm(budget)
     staging = staging_path()
+    omitted_epochs, unclear, protected, vanished, policy = live_epochs()
+    if sys.argv[-1] == '--mailbox-epochs':
+        if not omitted_epochs:
+            print('BACKUP_EPOCHS_FULL reason=' + policy, file=sys.stderr, flush=True)
+        print(f'BACKUP_EPOCHS_LIVE omittedEpochs={len(omitted_epochs)} unclearMailboxes={unclear} temporaryEpochs={protected} vanishedMailboxes={vanished}', flush=True)
+        check_capture_space()
+        payload = '\n'.join(sorted(omitted_epochs))
+        write_synced(staging / 'epoch-selection.json', [payload, hashlib.sha256(payload.encode()).hexdigest()])
     record = {}
     for name in SNAPSHOT_ROOTS:
         sync_tree(data / name, staging / name, name, {}, record)
+    if omitted_epochs:
+        insure_epochs(staging, entry_counts(record), deadline)
     sync_staged(staging)
     write_synced(staging / 'precopy.json', record)
     write_synced(staging / 'precopy-ready.json', time.monotonic_ns() // 1000)
@@ -872,9 +1143,21 @@ elif operation == 'snapshot':
     started = time.monotonic_ns()
     known = load_precopy(staging)
     loaded = time.monotonic_ns()
-    children = prior_children(known)
-    indexed = time.monotonic_ns()
-    timing.update(loadNs=loaded-started, indexNs=indexed-loaded, coldCopy=not known)
+    reserved = {}
+    try:
+        omitted_epochs = stopped_epochs(staging, started, reserved)
+        if timing.get('fallbackEntries'):
+            check_capture_space(known)
+        scanned = time.monotonic_ns()
+        known.update(reserved)
+        children = prior_children(known)
+        if timing.get('fallbackEntries'):
+            check_fallback_time(timing, started)
+    except EpochBudget:
+        print('BACKUP_EPOCHS_BUDGET', file=sys.stderr, flush=True)
+        raise
+    timing.update(epochScanNs=scanned-loaded, omittedEpochs=len(omitted_epochs))
+    timing.update(loadNs=loaded-started, indexNs=time.monotonic_ns()-scanned, coldCopy=not known)
     ready_ns = None
     timing['copyProfile'] = {'status': 'unavailable'}
     if known:

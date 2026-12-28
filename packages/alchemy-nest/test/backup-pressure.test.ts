@@ -194,7 +194,7 @@ it.effect.prop(
 );
 
 it.effect.prop(
-  "publish and precopy forward only their own warning markers from stderr",
+  "publish, snapshot and precopy forward only their own warning markers from stderr",
   {
     reason: Schema.Literals([
       "exit:1",
@@ -213,17 +213,21 @@ it.effect.prop(
 
       const fallback = `BACKUP_SYNC_FALLBACK reason=${reason} action=global-sync`;
 
-      for (const action of ["pack", "precopy", "other"] as const) {
+      const failures = ["BACKUP_EPOCHS_BUDGET", "BACKUP_EPOCHS_FAILED"];
+
+      for (const action of ["pack", "precopy", "snapshot", "other"] as const) {
         const journal: string[] = [];
 
         const result = yield* shell
           .exec([
             "python3",
             "-c",
-            "import sys; print(sys.argv[2], file=sys.stderr); print(sys.argv[3], file=sys.stderr); print(sys.argv[3] + ' extra', file=sys.stderr); print('archive diagnostic', file=sys.stderr); print('4096')",
+            "import sys; print('\\n'.join(line for arg in sys.argv[2:] for line in (arg, arg+' extra')), file=sys.stderr); print('4096')",
             action,
             marker,
             fallback,
+            "BACKUP_EPOCHS_FULL reason=selection-failed",
+            ...failures,
             ...(action === "pack" ? ["--guard-publish"] : []),
           ])
           .pipe(
@@ -240,7 +244,12 @@ it.effect.prop(
 
         expect(result.stdout.trim()).toBe("4096");
         expect(journal).toEqual(
-          { other: [], pack: [marker], precopy: [fallback] }[action]
+          {
+            other: [],
+            pack: [marker],
+            precopy: [fallback, "BACKUP_EPOCHS_FULL reason=selection-failed"],
+            snapshot: failures,
+          }[action]
         );
       }
     }).pipe(Effect.provide(NodeServices.layer)),

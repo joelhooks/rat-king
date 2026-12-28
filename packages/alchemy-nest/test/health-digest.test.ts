@@ -1086,7 +1086,7 @@ it.effect.prop(
       yield* TestClock.setTime(DateTime.toEpochMillis(at(observedAt)));
 
       const line = passed
-        ? `[10:01:37.642] INFO (#1): BACKUP_PREFLIGHT_PASSED ${JSON.stringify({ celld, seaweedfs })} elapsedMs=96391.082727`
+        ? `[10:01:37.642] INFO (#1): BACKUP_PREFLIGHT_PASSED ${JSON.stringify({ celld: { ...celld, omitEpochs: true, unclearMailboxes: 2 }, seaweedfs })} elapsedMs=96391.082727`
         : "BACKUP_STEP_FAILED preflight";
 
       const shell = {
