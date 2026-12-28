@@ -1,7 +1,7 @@
 import type { XrpcFailure } from "@rat-king/lexicon/xrpc-failure";
-import { Cause, Effect, Option } from "effect";
+import { Cause, Clock, Duration, Effect, Option } from "effect";
 
-import { unavailableCause } from "./failure.ts";
+import { unavailable, unavailableCause } from "./failure.ts";
 import { socketCodes } from "./socket.ts";
 
 const CAUSE_LENGTH = 200;
@@ -36,6 +36,20 @@ export const uncheckedSignIn = (
     Effect.annotateLogs({ cause: cause.slice(0, CAUSE_LENGTH), method }),
     Effect.as({ code: socketCodes.unavailable, reason: "Try again later" })
   );
+
+export const beforeDeadline =
+  (deadline: number) =>
+  <A, R>(check: Effect.Effect<A, XrpcFailure, R>) =>
+    Clock.currentTimeMillis.pipe(
+      Effect.flatMap((now) =>
+        check.pipe(
+          Effect.timeoutOrElse({
+            duration: Duration.millis(Math.max(0, deadline - now)),
+            orElse: () => Effect.fail(unavailable(SLOW_CHECK)),
+          })
+        )
+      )
+    );
 
 export const signInRefusal = (
   method: string,

@@ -16,6 +16,8 @@ import {
   check,
   outcomes,
   SIGN_IN_MS,
+  SILENT,
+  silenced,
   turningAway,
   until,
 } from "./sign-in-check.ts";
@@ -39,6 +41,10 @@ export { Issuer } from "../../src/worker.ts";
 
 export { AuthTokens } from "./sign-in-check.ts";
 
+const LAST_MOMENT_MS = 50;
+
+const RETRY_MS = 1000;
+
 const NEVER_READ = "{";
 
 export class Mailbox extends KnownMailbox {
@@ -46,10 +52,60 @@ export class Mailbox extends KnownMailbox {
     this.env.AUTH_TOKENS,
     this.env.SERVICE_DID
   );
+  private readonly boxes = silenced(this.env.MAILBOX);
+
+  constructor(ctx: DurableObjectState, bindings: FixtureBindings) {
+    super(ctx, bindings);
+
+    if (ctx.id.name?.startsWith(SILENT) === true) {
+      Effect.runFork(
+        Effect.promise(() =>
+          ctx.blockConcurrencyWhile(() =>
+            Effect.runPromise(
+              until(() => check.silent === "nobody").pipe(
+                Effect.andThen(Effect.die("asleep"))
+              )
+            )
+          )
+        )
+      );
+    }
+  }
 
   override know(documents: string) {
     super.know(documents);
-    this.env = { ...this.env, AUTH_TOKENS: this.tokens };
+    this.env = {
+      ...this.env,
+      AUTH_TOKENS: this.tokens,
+      MAILBOX: this.boxes,
+    };
+  }
+
+  wake() {
+    return this.ctx.storage.getAlarm();
+  }
+
+  wakeAt(at: number | null) {
+    return at === null
+      ? this.ctx.storage.deleteAlarm()
+      : this.ctx.storage.setAlarm(at);
+  }
+
+  waitingForTheJournal() {
+    return [...this.ctx.storage.sql.exec("SELECT 1 FROM traffic_outbox")]
+      .length;
+  }
+
+  lineEnds(how: "closes" | "breaks") {
+    const [socket] = this.ctx.getWebSockets();
+
+    if (socket === undefined) {
+      return Promise.reject(new Error("No line is open"));
+    }
+
+    return how === "closes"
+      ? this.webSocketClose(socket)
+      : this.webSocketError(socket);
   }
 
   override registeredDocument() {
@@ -69,8 +125,10 @@ const expected: Record<Outcome, number | undefined> = {
   "new table breaks": 4503,
   "nothing said": 4408,
   "old table breaks": 4503,
+  "only the mailbox knows the key": undefined,
   "someone else": 4401,
   "stored key unreadable": 4503,
+  "time runs out": 4503,
   "token used before": 4401,
 };
 
@@ -81,6 +139,7 @@ const causes: Partial<Record<Outcome, string>> = {
   "new table breaks": "overloaded",
   "old table breaks": "overloaded",
   "stored key unreadable": "stored document",
+  "time runs out": "the check took longer than 5 seconds",
 };
 
 const logged: string[] = [];
@@ -96,6 +155,10 @@ const print = (...parts: readonly unknown[]) => {
       .join(" ")
   );
 };
+
+interface Boxes {
+  readonly MAILBOX: DurableObjectNamespace<Mailbox>;
+}
 
 interface Ends {
   readonly forget: (known: boolean) => Effect.Effect<unknown>;
@@ -122,6 +185,10 @@ const speak = Effect.fn("Test.speak")(function* speak(
     yield* other.hangUp;
   }
 
+  if (outcome === "time runs out") {
+    clock.at += SIGN_IN_MS - LAST_MOMENT_MS;
+  }
+
   if (outcome === "check never answers") {
     yield* Effect.forkChild(
       until(() => check.asked).pipe(
@@ -146,10 +213,18 @@ const attempt = (ends: Ends, outcome: Outcome) =>
     check.asked = false;
     check.givenUp = false;
     check.outcome = outcome;
-    yield* forget(outcome !== "stored key unreadable");
+    yield* forget(
+      outcome !== "stored key unreadable" &&
+        outcome !== "only the mailbox knows the key"
+    );
+
+    check.silent =
+      outcome === "only the mailbox knows the key" ? "everyone" : "nobody";
 
     const lease = yield* real.acquire;
     const line = yield* real.open(lease);
+
+    const before = yield* real.contents;
 
     logged.length = 0;
 
@@ -162,10 +237,17 @@ const attempt = (ends: Ends, outcome: Outcome) =>
           )
         : yield* speak(ends, line, lease, outcome);
 
-    if (outcome === "check never answers") {
+    check.silent = "nobody";
+
+    if (outcome === "check never answers" || outcome === "time runs out") {
       check.givenUp = true;
       yield* Effect.sleep("20 millis");
     }
+
+    yield* assert(
+      expected[outcome] !== 4503 || Equal.equals(before, yield* real.contents),
+      `${outcome}: a sign-in without an answer changed the mailbox`
+    );
 
     const said = logged.filter((entry) =>
       entry.includes("Mailbox could not check a sign-in")
@@ -175,7 +257,7 @@ const attempt = (ends: Ends, outcome: Outcome) =>
 
     yield* assert(
       line.closed() === expected[outcome] &&
-        frames.length === (outcome === "accepted" ? 1 : 0),
+        frames.length === (expected[outcome] === undefined ? 1 : 0),
       `${outcome}: closed ${line.closed()} instead of ${expected[outcome]}, heard ${JSON.stringify(frames)}`
     );
     yield* assert(
@@ -204,6 +286,52 @@ const everyOutcome = (ends: Ends) =>
       numRuns: 60,
     }
   );
+
+const lineEndsAlone = Effect.fn("Test.lineEndsAlone")(function* lineEndsAlone(
+  boxes: Boxes["MAILBOX"],
+  recipient: string,
+  { forget, real }: Ends,
+  how: "closes" | "breaks",
+  planned: "later" | "never" | "sooner"
+) {
+  const box = boxes.getByName(recipient);
+
+  clock.at += LEASE_MS;
+  check.outcome = "accepted";
+  yield* forget(true);
+  yield* real.hangUp;
+
+  const lease = yield* real.acquire;
+  const line = yield* real.open(lease);
+
+  check.silent = "journal";
+  yield* real.letter;
+  check.silent = "everyone";
+
+  const due = clock.at + RETRY_MS;
+  const plans = { later: due + 1, never: null, sooner: due - 1 };
+  const wake = Math.min(due, plans[planned] ?? due);
+
+  yield* Effect.promise(() => box.wakeAt(plans[planned]));
+
+  const over = yield* Effect.promise(() => box.lineEnds(how)).pipe(
+    Effect.as(true),
+    Effect.timeoutOrElse({
+      duration: "2 seconds",
+      orElse: () => Effect.succeed(false),
+    })
+  );
+
+  const waiting = yield* Effect.promise(() => box.waitingForTheJournal());
+  const later = yield* Effect.promise(() => box.wake());
+
+  check.silent = "nobody";
+  yield* line.hangUp;
+  yield* assert(
+    over && waiting > 0 && later === wake,
+    `A line that ${how} while no other mailbox answers, next wake ${planned}: over ${over}, ${waiting} notes waiting, wakes at ${later} instead of ${wake}`
+  );
+});
 
 const readerReturns = Effect.fn("Test.readerReturns")(function* readerReturns(
   bindings: FixtureBindings,
@@ -260,7 +388,10 @@ const readerReturns = Effect.fn("Test.readerReturns")(function* readerReturns(
 export default {
   test: flow(
     Effect.fn("Test.signIn")(function* signIn(
-      ...[, bindings]: readonly [controller: unknown, env: FixtureBindings]
+      ...[, bindings]: readonly [
+        controller: unknown,
+        env: Boxes & FixtureBindings,
+      ]
     ) {
       Date.now = () => clock.at;
       Object.assign(console, { error: print, log: print, warn: print });
@@ -269,7 +400,8 @@ export default {
       const sender = yield* identity("did:web:sender.example.invalid");
       const box = bindings.MAILBOX.getByName(recipient.did);
       const others = [yield* document(sender)];
-      const everyone = [...others, yield* document(recipient)];
+      const own = yield* document(recipient);
+      const everyone = [...others, own];
 
       const ends: Ends = {
         forget: (known) =>
@@ -280,7 +412,23 @@ export default {
         stranger: yield* realFor(bindings, sender, recipient),
       };
 
+      yield* ends.forget(false);
+      yield* Effect.promise(() => box.storeDocument(JSON.stringify(own)));
       yield* Effect.promise(() => everyOutcome(ends));
+      check.givenUp = true;
+
+      for (const how of ["closes", "breaks"] as const) {
+        for (const planned of ["later", "never", "sooner"] as const) {
+          yield* lineEndsAlone(
+            bindings.MAILBOX,
+            recipient.did,
+            ends,
+            how,
+            planned
+          );
+        }
+      }
+
       yield* ends.forget(true);
 
       for (const broken of [0, 1, 3]) {

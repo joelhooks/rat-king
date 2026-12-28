@@ -137,6 +137,7 @@ import {
 } from "./retirement.ts";
 import { SenderFence } from "./sender-fence.ts";
 import {
+  beforeDeadline,
   refuseSignIn,
   signInRefusal,
   SLOW_CHECK,
@@ -311,7 +312,7 @@ export class Mailbox extends DurableObject<Bindings> {
               nsid: SubscribeTraffic.Method.nsid,
             })
           ),
-          Effect.provide(Layer.merge(documentsLayer(env), replayLayer(env))),
+          Effect.provide(Layer.merge(this.documents(), replayLayer(env))),
           Effect.tapError((error) =>
             logSocketClaimsFailure(SubscribeTraffic.Method.nsid, error)
           ),
@@ -573,6 +574,13 @@ export class Mailbox extends DurableObject<Bindings> {
     );
   }
 
+  protected documents(): ReturnType<typeof documentsLayer> {
+    return documentsLayer(this.env, false, {
+      did: this.ctx.id.name,
+      registeredDocument: () => this.registeredDocument(),
+    });
+  }
+
   private hasPendingDelegations() {
     return (
       this.env.DELEGATION === "true" &&
@@ -659,7 +667,7 @@ export class Mailbox extends DurableObject<Bindings> {
         }
 
         return yield* Effect.void;
-      }).pipe(Effect.provide(Layer.merge(this.store, documentsLayer(env))))
+      }).pipe(Effect.provide(Layer.merge(this.store, this.documents())))
     );
   }
 
@@ -738,7 +746,7 @@ export class Mailbox extends DurableObject<Bindings> {
       Layer.provide(this.delegationTransport()),
       Layer.provide(this.store),
       Layer.provide(Layer.succeed(Caller, { did: issuer })),
-      Layer.provide(documentsLayer(this.env))
+      Layer.provide(this.documents())
     );
 
     return Effect.runPromise(
@@ -1360,12 +1368,13 @@ export class Mailbox extends DurableObject<Bindings> {
             nsid: Subscribe.Method.nsid,
           }).pipe(
             Effect.provide(
-              Layer.merge(documentsLayer(this.env), replayLayer(this.env))
+              Layer.merge(this.documents(), replayLayer(this.env))
             ),
             Effect.tapError((error) =>
               logSocketClaimsFailure(Subscribe.Method.nsid, error)
             ),
-            Effect.tap((caller) => ordinaryCaller(this.env, caller))
+            Effect.tap((caller) => ordinaryCaller(this.env, caller)),
+            beforeDeadline(attachment.deadline)
           );
 
           if (issuer !== attachment.recipientDid || issuer === trafficDid) {
@@ -1474,7 +1483,7 @@ export class Mailbox extends DurableObject<Bindings> {
 
     socket.serializeAttachment(socketStep(attachment, "close"));
 
-    return this.alarm();
+    return this.wakeBy(this.nextDeadline());
   }
 
   override webSocketError(socket: WebSocket) {
@@ -1492,7 +1501,7 @@ export class Mailbox extends DurableObject<Bindings> {
 
     Mailbox.closeSocket(socket, socketCodes.auth, "Socket error");
 
-    return this.alarm();
+    return this.wakeBy(this.nextDeadline());
   }
 
   override alarm() {
@@ -1530,12 +1539,20 @@ export class Mailbox extends DurableObject<Bindings> {
         ),
         Effect.tapError(() => Effect.logWarning("Traffic retry pending")),
         Effect.ignore,
-        Effect.flatMap(() => Effect.promise(() => this.mailboxAlarm()))
+        Effect.flatMap(() => Effect.promise(() => this.rearm()))
       )
     );
   }
 
-  private mailboxAlarm() {
+  private rearm() {
+    const deadline = this.nextDeadline();
+
+    return Number.isFinite(deadline)
+      ? this.ctx.storage.setAlarm(deadline)
+      : Promise.resolve();
+  }
+
+  private nextDeadline() {
     let deadline =
       this.extraDeadline?.(Effect.runSync(Clock.currentTimeMillis), true) ??
       Number.POSITIVE_INFINITY;
@@ -1564,9 +1581,21 @@ export class Mailbox extends DurableObject<Bindings> {
       );
     }
 
-    return Number.isFinite(deadline)
-      ? this.ctx.storage.setAlarm(deadline)
-      : Promise.resolve();
+    return deadline;
+  }
+
+  private wakeBy(deadline: number) {
+    const { storage } = this.ctx;
+
+    return Effect.runPromise(
+      Effect.gen(function* wakeBy() {
+        const alarm = yield* Effect.promise(() => storage.getAlarm());
+
+        if (Number.isFinite(deadline) && (alarm === null || alarm > deadline)) {
+          yield* Effect.promise(() => storage.setAlarm(deadline));
+        }
+      })
+    );
   }
 }
 

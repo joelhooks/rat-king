@@ -11,6 +11,7 @@ import { issuerInstance } from "./issuer-policy.ts";
 import { directoryMode } from "./list-names.ts";
 import { observeIssuerRead } from "./peer-lookup-dispatch.ts";
 import type {
+  LookupDocumentCell,
   LookupDocumentMailbox,
   LookupReach,
 } from "./peer-lookup-dispatch.ts";
@@ -552,9 +553,14 @@ interface DocumentBindings extends Omit<PeerBindings, "ISSUER"> {
   };
 }
 
+interface OwnDocument extends LookupDocumentCell {
+  readonly did: string | undefined;
+}
+
 export const documentsLayer = (
   env: DocumentBindings,
-  directoryOnly = false
+  directoryOnly = false,
+  own?: OwnDocument
 ) => {
   const documents = configuredDocuments(env);
 
@@ -579,7 +585,10 @@ export const documentsLayer = (
             ? Promise.resolve(
                 env.ISSUER?.getByName(issuerInstance).directoryDocument(did)
               )
-            : env.MAILBOX.getByName(did).registeredDocument(),
+            : (did === own?.did
+                ? own
+                : env.MAILBOX.getByName(did)
+              ).registeredDocument(),
       });
 
       if (registered === undefined) {

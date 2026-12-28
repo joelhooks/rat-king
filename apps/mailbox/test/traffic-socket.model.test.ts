@@ -1,5 +1,6 @@
 import { it } from "@effect/vitest";
-import { Arbitrary, Effect, Schema } from "effect";
+import { Arbitrary, Clock, Effect, Schema } from "effect";
+import { TestClock } from "effect/testing";
 import { asyncModelRun } from "fast-check";
 import type { AsyncCommand } from "fast-check";
 import { expect } from "vitest";
@@ -254,7 +255,12 @@ it.effect.prop(
   {
     check: Schema.Union([
       Status,
-      Schema.Literals(["breaks", "comes too late", "never comes"]),
+      Schema.Literals([
+        "breaks",
+        "comes too late",
+        "never answers",
+        "never comes",
+      ]),
     ]),
   },
   ({ check }) =>
@@ -274,6 +280,10 @@ it.effect.prop(
           return accepts;
         }
 
+        if (check === "never answers") {
+          return Effect.never;
+        }
+
         if (check === "never comes") {
           real.socket.serializeAttachment({
             deadline: 0,
@@ -288,6 +298,14 @@ it.effect.prop(
 
         return Effect.fail(failure("Refused", check));
       });
+
+      if (check === "never answers") {
+        real.socket.serializeAttachment({
+          deadline: (yield* TestClock.withLive(Clock.currentTimeMillis)) + 20,
+          expiresAt: Number.MAX_SAFE_INTEGER,
+          state: "awaitingAuth",
+        });
+      }
 
       yield* Effect.promise(
         real.api.message.bind(undefined, real.socket, SIGN_IN)

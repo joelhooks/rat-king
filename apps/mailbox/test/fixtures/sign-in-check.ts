@@ -3,7 +3,9 @@ import { DurableObject } from "cloudflare:workers";
 import { Effect } from "effect";
 
 import { AuthTokens as ProductionAuthTokens } from "../../src/auth-tokens.ts";
+import type { Bindings } from "../../src/bindings.ts";
 import { byExpiryName } from "../../src/replica.ts";
+import { trafficDid } from "../../src/traffic-store.ts";
 import { clock } from "./subscribe-ping-mailbox.ts";
 import type { FixtureBindings } from "./subscribe-ping-mailbox.ts";
 
@@ -19,8 +21,10 @@ export const outcomes = [
   "new table breaks",
   "nothing said",
   "old table breaks",
+  "only the mailbox knows the key",
   "someone else",
   "stored key unreadable",
+  "time runs out",
   "token used before",
 ] as const;
 
@@ -28,14 +32,18 @@ export type Outcome = (typeof outcomes)[number];
 
 interface Check {
   asked: boolean;
+  asleep: number;
   givenUp: boolean;
+  silent: "everyone" | "journal" | "nobody";
   outcome: Outcome;
 }
 
 export const check: Check = {
   asked: false,
+  asleep: 0,
   givenUp: false,
   outcome: "accepted",
+  silent: "nobody",
 };
 
 export const until = (done: () => boolean) =>
@@ -62,6 +70,23 @@ export const turningAway = (
   newUniqueId: tokens.newUniqueId.bind(tokens),
 });
 
+export const SILENT = "did:web:silent-";
+
+export const silenced = (boxes: Bindings["MAILBOX"]): Bindings["MAILBOX"] => ({
+  get: boxes.get.bind(boxes),
+  getByName: (name) =>
+    boxes.getByName(
+      check.silent === "everyone" ||
+        (check.silent === "journal" && name === trafficDid)
+        ? `${SILENT}${(check.asleep += 1)}.example.invalid`
+        : name
+    ),
+  idFromName: boxes.idFromName.bind(boxes),
+  idFromString: boxes.idFromString.bind(boxes),
+  jurisdiction: boxes.jurisdiction.bind(boxes),
+  newUniqueId: boxes.newUniqueId.bind(boxes),
+});
+
 export class AuthTokens extends DurableObject<FixtureBindings> {
   private readonly table = new ProductionAuthTokens(this.ctx, this.env);
 
@@ -76,7 +101,7 @@ export class AuthTokens extends DurableObject<FixtureBindings> {
 
     return Effect.runPromise(
       Effect.gen({ self: this }, function* answer() {
-        if (outcome === "check never answers") {
+        if (outcome === "check never answers" || outcome === "time runs out") {
           yield* until(() => check.givenUp);
         }
 

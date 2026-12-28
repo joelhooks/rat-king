@@ -7,6 +7,7 @@ import { transition } from "xstate";
 import type { ClaimsValue } from "./auth.ts";
 import { failure, unavailable } from "./failure.ts";
 import {
+  beforeDeadline,
   refuseSignIn,
   signInRefusal,
   SLOW_CHECK,
@@ -183,7 +184,10 @@ export const trafficSockets = (
           )
         )(message).pipe(Effect.mapError(() => failure("AuthRequired", 401)));
 
-        const claims = yield* authenticate(auth.token);
+        const claims = yield* authenticate(auth.token).pipe(
+          beforeDeadline(attachment.deadline)
+        );
+
         const now = yield* Clock.currentTimeMillis;
         const current = attachmentOf(socket);
 
