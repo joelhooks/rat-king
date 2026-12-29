@@ -10,6 +10,7 @@ import { Directory } from "@rat-king/ratking-client/directory";
 import { PayloadJson } from "@rat-king/ratking-client/payload";
 import type { Inbound } from "@rat-king/ratking-client/payload";
 import { RatKing } from "@rat-king/ratking-client/ratking";
+import { letterText } from "@rat-king/ratking-client/stranger-text";
 import {
   Clock,
   DateTime,
@@ -43,8 +44,8 @@ const serviceDid = "did:web:mailbox.example.invalid";
 
 it.live.prop(
   "A preferences receipt refreshes levers; forward sends a signed encrypted copy and leaves original display custody intact",
-  [Schema.String],
-  ([body]) =>
+  [Schema.String, Schema.Boolean],
+  ([body, stranger]) =>
     Effect.gen(function* readerProof() {
       const fs = yield* FileSystem.FileSystem;
       const state = yield* fs.makeTempDirectoryScoped();
@@ -250,7 +251,7 @@ it.live.prop(
             Schema.encodeSync(PayloadJson)({
               body,
               cc: [],
-              from: "peer",
+              from: stranger ? "gateway" : "peer",
               quiet: true,
               thread: "incident",
               to: "tester",
@@ -292,7 +293,8 @@ it.live.prop(
           Effect.timeout("5 seconds")
         );
 
-        expect(original.from).toBe("peer");
+        expect(original.from).toBe(stranger ? "gateway" : "peer");
+        expect(original.verified).toBe(!stranger);
         expect(original.body).toBe(body);
         expect(original.quiet).toBe(true);
         expect(original.copy).toBe(false);
@@ -326,7 +328,9 @@ it.live.prop(
         expect(payload.from).toBe("tester");
         expect(payload.to).toBe("tester");
         expect(payload.cc).toEqual(["copy/desk"]);
-        expect(payload.body).toContain(body);
+        expect(payload.body).toBe(
+          `Forwarded copy from ${stranger ? `gateway (unverified name; sender ${peer.did})` : "peer"} (original ${originalId}):\n${letterText(!stranger, body)}`
+        );
         yield* acknowledge;
         expect(acks).toBe(1);
       }).pipe(

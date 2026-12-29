@@ -1,6 +1,8 @@
 import { Option } from "effect";
 import type { Effect } from "effect";
 
+import { senderText } from "./sender-text.ts";
+
 const ALPHABET = "234567abcdefghijklmnopqrstuvwxyz";
 
 const VARIANTS = 1000 * 1024;
@@ -36,6 +38,9 @@ const TID = /^[2-7a-j][2-7a-z]{12}$/u;
 
 export const sentAt = (id: string) =>
   TID.test(id) ? Option.some(millisOf(id)) : Option.none<number>();
+
+export const shownId = (id: string | undefined) =>
+  id !== undefined && TID.test(id) ? id : undefined;
 
 export const fromTheFuture = (id: string, now: number) =>
   millisOf(id) > now + AHEAD_MS;
@@ -108,8 +113,14 @@ export const unopened = (
 
 export const sharedReason = (
   id: string,
-  mails: readonly (MailRef & { readonly from: string })[]
+  mails: readonly (MailRef & {
+    readonly from: string;
+    readonly verified?: boolean;
+  })[]
 ) =>
   `Id ${id} doesn't clearly belong to one message. Use the id of the one you mean: ${mails
-    .map((mail) => `${localId(realId(mail), mail.did)} (from ${mail.from})`)
+    .map(
+      (mail) =>
+        `${localId(realId(mail), mail.did)} (from ${senderText({ did: mail.did, from: mail.from, verified: mail.verified })})`
+    )
     .join(", ")}`;

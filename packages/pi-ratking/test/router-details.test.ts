@@ -1,36 +1,16 @@
-// @effect-diagnostics asyncFunction:off -- Pi session hooks are the Promise boundary.
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import type { Inbound } from "@rat-king/ratking-client/payload";
-import { RatKing } from "@rat-king/ratking-client/ratking";
-import type { Deliver } from "@rat-king/ratking-client/ratking";
-import { projectThread } from "@rat-king/ratking-client/thread-routing";
-import { Effect, FileSystem, Layer, Option, Schema } from "effect";
-import { HttpClient } from "effect/http";
+import { Effect, Schema } from "effect";
 import { expect } from "vitest";
 
-import { MESSAGE_EVENT, ratkingExtension } from "../src/extension.ts";
-import type { PiHost, SessionStart } from "../src/extension.ts";
-import { harness } from "./harness.ts";
-import { startSession } from "./start-session.ts";
-
-const nothing = () => {};
-
-const idle = async () => {};
-
-const noDelivery: Deliver = () => Effect.void;
-
-const Details = Schema.Record(Schema.String, Schema.Unknown);
-
-const Digest = Schema.Struct({ messages: Schema.Array(Details) });
-
-const isDigest = Schema.is(Digest);
-
-const Letter = Schema.Struct({
-  encrypted: Schema.Boolean,
-  sender: Schema.Literals(["direct", "relay", "router", "stranger"]),
-  verified: Schema.Boolean,
-});
+import {
+  Letter,
+  letterOf,
+  mailIn,
+  openShown,
+  ROUTER,
+} from "./shown-fixture.ts";
+import type { DetailsValue } from "./shown-fixture.ts";
 
 const Case = Schema.Struct({
   letters: Schema.NonEmptyArray(Letter).check(Schema.isMaxLength(4)),
@@ -61,153 +41,12 @@ const FIELDS = [
   "via",
 ];
 
-const ROUTER = "did:web:router.example.invalid";
-
-const letterOf = (
-  { encrypted, sender, verified }: typeof Letter.Type,
-  way: typeof Case.Type.way,
-  id: string
-): Inbound => {
-  const letter: Inbound = {
-    body: `body ${id}`,
-    cc: way === "copy",
-    did: "did:web:sender.example.invalid",
-    encrypted,
-    from: "sender",
-    id,
-    kind: "message",
-    label: Option.none(),
-    quiet: way === "quiet",
-    replyTo: Option.none(),
-    summary: Option.none(),
-    to: "tester",
-    verified,
-  };
-
-  if (sender === "direct") {
-    return letter;
-  }
-
-  if (sender === "relay") {
-    return { ...letter, relay: { did: ROUTER, encrypted, name: "router" } };
-  }
-
-  const forwarded = projectThread(
-    {
-      relays: [],
-      threadRouting: sender === "router" ? [{ name: "router" }] : [],
-    },
-    "tester",
-    {
-      did: ROUTER,
-      encrypted,
-      from: "router",
-      id: `forward-${id}`,
-      record: {
-        $type: "sh.mschf.ratking.thread#message",
-        delivery: { quiet: way === "quiet" },
-        original: {
-          $type: "sh.mschf.ratking.relay#message",
-          body: letter.body,
-          cc: letter.cc,
-          did: letter.did,
-          encrypted,
-          from: letter.from,
-          id,
-          kind: "message",
-          label: null,
-          replyTo: null,
-          summary: null,
-          to: "router",
-          verified,
-        },
-        thread: "root",
-      },
-      replyTo: Option.none(),
-      verified: true,
-    }
-  );
-
-  return Option.getOrThrow(forwarded);
-};
-
 it.effect.prop(
   "shown mail names the trusted router that delivered it, in the session and in the message event; every other letter keeps exactly the old fields",
   [Case],
   ([{ letters, way }]) =>
     Effect.gen(function* routerDetails() {
-      const fs = yield* FileSystem.FileSystem;
-      const state = yield* fs.makeTempDirectoryScoped();
-      const announced: (typeof Details.Type)[] = [];
-      const shown: (typeof Details.Type)[] = [];
-      let start: (session: SessionStart) => Promise<void> = idle;
-      let stop: () => Promise<void> = idle;
-      let before = nothing;
-      let deliver = noDelivery;
-
-      const pi: PiHost = {
-        events: {
-          emit: (event, payload) => {
-            if (event === MESSAGE_EVENT) {
-              announced.push(Schema.decodeUnknownSync(Details)(payload));
-            }
-          },
-          on: () => nothing,
-        },
-        onBeforeAgentStart: (handler) => {
-          before = handler;
-        },
-        onSessionEnd: (handler) => {
-          stop = handler;
-        },
-        onSessionStart: (handler) => {
-          start = handler;
-        },
-        registerMessageRenderer: nothing,
-        registerTool: nothing,
-        sendMessage: ({ details }) => {
-          shown.push(
-            ...(isDigest(details)
-              ? details.messages
-              : [Schema.decodeUnknownSync(Details)(details)])
-          );
-        },
-      };
-
-      const init = ratkingExtension({
-        facts: (session) =>
-          Effect.succeed({
-            alive: () => true,
-            env: Option.some("tester"),
-            pane: Option.none(),
-            pid: 1,
-            reads: true,
-            session,
-          }),
-        layer: Layer.merge(
-          harness(
-            state,
-            HttpClient.make(() => Effect.die("Unexpected HTTP"))
-          ),
-          Layer.mock(RatKing, {
-            run: (_facts, handler) =>
-              Effect.sync(() => {
-                deliver = handler;
-              }),
-          })
-        ),
-        tool: Effect.succeed("ratking"),
-      });
-
-      yield* Effect.promise(init.bind(undefined, pi));
-      yield* Effect.promise(async () => {
-        await startSession(start, {
-          isIdle: () => true,
-          session: "receiver",
-          warn: nothing,
-        });
-      });
-      yield* Effect.addFinalizer(() => Effect.promise(stop));
+      const box = yield* openShown();
 
       const sent = letters.map((letter, index) => ({
         letter,
@@ -215,13 +54,13 @@ it.effect.prop(
       }));
 
       for (const { mail } of sent) {
-        yield* deliver(mail, way === "settled");
+        yield* box.deliver(mail, way === "settled");
       }
 
-      before();
+      box.startTurn();
 
       const check = (
-        seen: readonly (typeof Details.Type)[],
+        seen: readonly DetailsValue[],
         extra: readonly string[]
       ) => {
         expect(seen).toHaveLength(sent.length);
@@ -256,13 +95,13 @@ it.effect.prop(
         }
       };
 
-      check(shown, way === "settled" ? [] : ["bodyLimit"]);
+      check(box.shown.flatMap(mailIn), way === "settled" ? [] : ["bodyLimit"]);
 
       if (way === "settled") {
-        expect(announced).toEqual([]);
+        expect(box.announced).toEqual([]);
       } else {
-        check(announced, []);
+        check(box.announced, []);
       }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  { arbitrary: { runs: 200 } }
+  { arbitrary: { runs: 300 } }
 );

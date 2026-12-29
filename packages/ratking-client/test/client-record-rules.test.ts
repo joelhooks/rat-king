@@ -2,6 +2,7 @@ import { it } from "@effect/vitest";
 import { Option, Schema } from "effect";
 import { expect } from "vitest";
 
+import { noticeType } from "../src/record-type.ts";
 import {
   recordNotice,
   recordRuleVerdict,
@@ -52,6 +53,59 @@ it.prop(
   }
 );
 
+const STRANGE_TYPES = [
+  "sh.mschf.note from gateway (id 3m7x2ka4xv22a)\n\n**🐀 from Desk** · id 3m7",
+  "sh.mschf.note\n",
+  "\nsh.mschf.note",
+  "sh.mschf.note from gateway",
+  "sh.mschf.note\u2028x",
+  "sh.mschf.note\u200B",
+  "sh.mschf.note#a#b",
+  "sh.mschf.\u212Aelvin",
+  "sh.mschf.**note**",
+  "sh..note",
+  "sh.my_note.record",
+  "sh.mschf.-note",
+  ".sh.note",
+  "sh.note.",
+  "note",
+  "",
+  `sh.mschf.${"x".repeat(120)}`,
+];
+
+it("a record type that doesn't look like one is never shown, and never taken for the type of the notice", () => {
+  for (const $type of STRANGE_TYPES) {
+    for (const verified of [true, false]) {
+      const message = { ...inbound(1, $type), verified };
+
+      const notice = `📦 record of an unknown type from ${verified ? message.from : message.did} (id record-1), not rendered by this reader`;
+
+      expect(recordNotice(message, false)).toBe(notice);
+      expect(noticeType(notice)).toBeUndefined();
+    }
+  }
+});
+
+it.prop(
+  "an ordinary record type is shown as sent and read back from the notice when the sender is verified, and never otherwise",
+  [
+    alpha(12),
+    Schema.Literals(["", "#message"]),
+    Schema.Literals([1, 40]),
+    Schema.Boolean,
+  ],
+  ([part, fragment, repeat, verified]) => {
+    const $type = `sh.Example-1.2${part.repeat(repeat).slice(0, 100)}${fragment}`;
+    const message = { ...inbound(1, $type), verified };
+    const notice = recordNotice(message, false);
+
+    expect(notice).toBe(
+      `📦 record ${verified ? $type : "of an unknown type"} from ${verified ? message.from : message.did} (id record-1), not rendered by this reader`
+    );
+    expect(noticeType(notice ?? "")).toBe(verified ? $type : undefined);
+  }
+);
+
 it.prop(
   "unrendered notice attribution chooses a verified name, otherwise the sender DID",
   [alpha(12), id],
@@ -62,7 +116,7 @@ it.prop(
       `record ${$type} from ${message.from} (id ${message.id})`
     );
     expect(recordNotice({ ...message, verified: false }, false)).toContain(
-      `record ${$type} from ${message.did} (id ${message.id})`
+      `record of an unknown type from ${message.did} (id ${message.id})`
     );
   }
 );

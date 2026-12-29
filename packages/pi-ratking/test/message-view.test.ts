@@ -216,7 +216,9 @@ it.effect.prop(
       const collapsed = render(false);
       const all = collapsed.join("\n");
 
-      expect(collapsed[0]).toContain((sample.label ?? "peer").split(" · ")[0]);
+      expect(collapsed[0]).toContain(
+        ((sample.verified ? sample.label : undefined) ?? "peer").split(" · ")[0]
+      );
       expect(collapsed[0]).toMatch(/^🐀[✓⚠]/u);
 
       if (!sample.verified) {
@@ -225,11 +227,16 @@ it.effect.prop(
 
       const lead = (sample.summary ?? sample.body).slice(0, 20).trim();
       expect(
-        squash(collapsed[sample.summary === undefined ? 1 : 0] ?? "")
+        squash(
+          collapsed[sample.verified && sample.summary !== undefined ? 0 : 1] ??
+            ""
+        )
       ).toContain(squash(lead));
 
       if (!sample.verified) {
-        expect(all).toContain("unverified");
+        expect(collapsed[0]).toContain(
+          "from peer (unverified name; sender did:web:peer.example.invalid)"
+        );
       }
 
       if (sample.relay) {
@@ -237,7 +244,7 @@ it.effect.prop(
       }
 
       if (sample.ccNames !== undefined) {
-        expect(all).toContain("cc hawk");
+        expect(all).toContain(sample.verified ? "cc hawk" : "> cc: hawk");
       }
 
       if (sample.replyTo !== undefined) {
@@ -246,10 +253,10 @@ it.effect.prop(
 
       const expanded = squash(render(true).join(""));
 
-      expect(expanded).toContain(squash(sample.body));
+      expect(expanded.replaceAll(">", "")).toContain(squash(sample.body));
 
       if (sample.summary !== undefined) {
-        expect(expanded).toContain(squash(sample.summary));
+        expect(expanded.replaceAll(">", "")).toContain(squash(sample.summary));
       }
     })
 );
@@ -296,7 +303,7 @@ const fixtures = {
     },
     replyTo: "3m7x2ka4xv22b",
     summary: "Restart wave clear on alpha; hold beta",
-    thread: "3m7x2ka4xv220",
+    thread: "3m7x2ka4xv22z",
     to: "pi-ratking",
     verified: true,
   },

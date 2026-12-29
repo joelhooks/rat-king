@@ -19,6 +19,7 @@ export {
   roleColour,
   roleOf,
   terminalStyles,
+  wrapped,
 } from "./ui/text.ts";
 
 export type { Labels, Paint } from "./ui/text.ts";

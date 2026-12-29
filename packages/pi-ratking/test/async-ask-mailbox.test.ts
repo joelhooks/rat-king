@@ -23,6 +23,7 @@ import {
   Schema,
 } from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
+import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
 import { WebSocketPort } from "../../mailbox-client/src/watch.ts";
@@ -279,18 +280,44 @@ it.live.prop(
           let askId = "";
           let receiverDocument: Resolved["document"] = peerDocument;
           yield* Effect.gen(function* firstPi() {
+            yield* TestClock.setTime(
+              yield* TestClock.withLive(Clock.currentTimeMillis)
+            );
             const king = yield* RatKing;
             yield* begin(king, () => Effect.die("No reply exists yet"));
 
-            const result = yield* runAction("ratking", 1, {
-              action: "ask",
-              dueBy: 0,
-              message: "question",
-              summary,
-              timeoutSeconds: 1,
-              to: "peer",
-              wait: blocking,
-            });
+            const awaiting = yield* Deferred.make<boolean>();
+
+            const task = yield* runAction(
+              "ratking",
+              1,
+              {
+                action: "ask",
+                dueBy: 0,
+                message: "question",
+                summary,
+                timeoutSeconds: 1,
+                to: "peer",
+                wait: blocking,
+              },
+              undefined,
+              undefined,
+              (phase) =>
+                Predicate.isTagged(phase, "AwaitingReply")
+                  ? Deferred.succeed(awaiting, true).pipe(Effect.asVoid)
+                  : Effect.void
+            ).pipe(Effect.forkScoped);
+
+            if (blocking) {
+              yield* Deferred.await(awaiting).pipe(
+                Effect.raceFirst(Fiber.join(task))
+              );
+              yield* TestClock.adjust(999);
+              expect(task.pollUnsafe()).toBeUndefined();
+              yield* TestClock.adjust(1);
+            }
+
+            const result = yield* Fiber.join(task);
 
             if (blocking) {
               expect(result.isError).toBe(true);
@@ -304,7 +331,10 @@ it.live.prop(
             expect(yield* king.pending).toHaveLength(1);
             const directory = yield* Directory;
             receiverDocument = (yield* directory.resolve("tester")).document;
-          }).pipe(Effect.scoped, Effect.provide(layer));
+          }).pipe(
+            Effect.scoped,
+            Effect.provide(Layer.provideMerge(layer, TestClock.layer()))
+          );
           const file = `${state}/asks/tester.json`;
 
           if (outcome === "otherSender") {

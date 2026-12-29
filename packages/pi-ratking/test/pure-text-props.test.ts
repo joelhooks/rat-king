@@ -124,7 +124,14 @@ it.prop(
     expect(
       renderInboundBody(
         "ratking",
-        { body, cc: true, encrypted: true, id, kind: "message" },
+        {
+          body,
+          cc: true,
+          encrypted: true,
+          id,
+          kind: "message",
+          verified: true,
+        },
         limit,
         true
       )
@@ -140,7 +147,14 @@ it.prop(
     expect(
       renderInboundBody(
         "ratking",
-        { body, cc: true, encrypted: false, id, kind: "message" },
+        {
+          body,
+          cc: true,
+          encrypted: false,
+          id,
+          kind: "message",
+          verified: true,
+        },
         1,
         false
       )
@@ -160,6 +174,7 @@ it.prop(
         encrypted: false,
         id,
         kind: "message",
+        verified: true,
       },
       2,
       true

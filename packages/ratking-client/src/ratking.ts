@@ -201,6 +201,7 @@ import {
   SecretFound,
 } from "./secret-guard.ts";
 import { locateIdentitySecret, SecretStore } from "./secrets.ts";
+import { senderText } from "./sender-text.ts";
 import {
   CLOSED,
   localId,
@@ -212,6 +213,7 @@ import {
   wireId,
 } from "./shared-id.ts";
 import type { MailRef, ShownBy } from "./shared-id.ts";
+import { letterText } from "./stranger-text.ts";
 import {
   deskOnRecord,
   enrolAndMint,
@@ -5722,7 +5724,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
               (name) =>
                 transmit(
                   name,
-                  `Forwarded copy from ${inbound.from} (original ${inbound.sharedId ?? inbound.id}):\n${inbound.body}`,
+                  `Forwarded copy from ${senderText({ did: inbound.did, from: inbound.from, verified: inbound.verified })} (original ${inbound.sharedId ?? inbound.id}):\n${letterText(inbound.verified, inbound.body)}`,
                   {
                     copyTo: own.name,
                     encrypt: true,

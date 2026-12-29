@@ -42,7 +42,7 @@ export const entryDocument = (
     from: received.from,
     id: received.id,
     kind: received.kind,
-    label: Option.getOrNull(received.label),
+    label: received.verified ? Option.getOrNull(received.label) : null,
     redelivered: entry.redelivered,
     replyTo: Option.getOrNull(received.replyTo),
     seq: entry.seq,

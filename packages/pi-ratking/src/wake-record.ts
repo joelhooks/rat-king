@@ -3,6 +3,7 @@ import * as Prefs from "@rat-king/lexicon/attention.prefs";
 import * as Status from "@rat-king/lexicon/attention.status";
 import { signedTurn } from "@rat-king/lexicon/turns";
 import type { TurnValue } from "@rat-king/lexicon/turns";
+import { letterText } from "@rat-king/ratking-client/stranger-text";
 import { Option, Predicate, Schema } from "effect";
 
 import { attend } from "../../ratking-client/src/attend.ts";
@@ -333,22 +334,30 @@ const pendingWake = (
   verdict: Verdict,
   now: number
 ): PendingMail => {
+  const details = {
+    body: record.text,
+    from: inbound.from,
+    id: inbound.id,
+    kind: "data",
+    summary: `${record.label} · ${record.status}`,
+    wake: record,
+  };
+
   const pending: PendingMail = {
     coalesce: true,
-    content: record.text,
-    details: {
-      body: record.text,
-      from: inbound.from,
-      id: inbound.id,
-      kind: "data",
-      summary: `${record.label} · ${record.status}`,
-      wake: record,
-    },
+    content: letterText(inbound.verified, record.text),
+    details,
     id: inbound.id,
     wake: true,
     wakeSender: inbound.did,
     watch: record.watch,
   };
+
+  if (!inbound.verified) {
+    Object.assign(pending, {
+      details: { ...details, did: inbound.did, verified: false },
+    });
+  }
 
   return Predicate.isTagged(verdict, "Later")
     ? { ...pending, notBefore: now + verdict.window }

@@ -22,7 +22,7 @@ import { exportCommand } from "./envelope.ts";
 import { heldOutput } from "./held-output.ts";
 import { JsonResult, withField } from "./output.ts";
 import type { Report } from "./output.ts";
-import { inboxLine, oneLine, readLines, short } from "./render.ts";
+import { inboxLine, oneLine, readLines, short, threadLine } from "./render.ts";
 import { commonFlags, named, peeking, toggle } from "./session.ts";
 
 const HISTORY_PAGE_CAP = 32;
@@ -451,7 +451,7 @@ export const threadCommand = Command.make(
             thread: root,
           },
           lines: [
-            `🐀 thread ${short(root)} · ${ordered.length} messages`,
+            threadLine(root, ordered.length),
             ...ordered.flatMap((item) => ["", ...item.lines]),
           ],
         } satisfies Report;

@@ -21,6 +21,7 @@ export interface Reply {
   readonly from: string;
   readonly did: string;
   readonly body: string;
+  readonly verified: boolean;
 }
 
 export interface Received {
@@ -42,6 +43,7 @@ export interface Received {
   readonly ccNames?: readonly string[];
   readonly to?: string;
   readonly thread?: string;
+  readonly verified?: boolean;
 }
 
 export const ThreadJournal = Schema.Array(
@@ -64,6 +66,7 @@ export const ThreadJournal = Schema.Array(
     thread: Schema.optionalKey(Schema.String),
     threadRouter: Schema.optionalKey(RelaySource),
     to: Schema.optionalKey(Schema.String),
+    verified: Schema.optionalKey(Schema.Boolean),
     via: Schema.optionalKey(PassSource),
   })
 );
@@ -289,6 +292,10 @@ const makeThreads = Effect.sync((): ThreadsApi => {
           Object.assign(record, { looked: true });
         }
 
+        if (!inbound.verified) {
+          Object.assign(record, { verified: false });
+        }
+
         if (record.ask) {
           Object.assign(record, {
             directAsk:
@@ -400,6 +407,7 @@ const makeThreads = Effect.sync((): ThreadsApi => {
           did: inbound.did,
           from: inbound.from,
           id: inbound.id,
+          verified: inbound.verified,
         });
       }),
     snapshot: Effect.sync(() =>

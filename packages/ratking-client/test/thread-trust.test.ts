@@ -84,6 +84,14 @@ it.effect.prop(
             );
             expect(message.verified).toBe(trusted && attested.verified);
 
+            const { delegatedTo, noReply, ...rest } = delivery;
+            expect(message).toMatchObject(trusted ? delivery : rest);
+
+            if (trusted) {
+              expect(message.delegatedTo).toBe(delegatedTo);
+              expect(message.noReply).toBe(noReply);
+            }
+
             if (!trusted) {
               expect(message.from).toBe(forwarder);
               expect(message.did).toBe("did:web:forwarder.example.invalid");
@@ -104,9 +112,14 @@ it.effect.prop(
               expect(message.threadRouter).toBeUndefined();
               expect(message.ccNames).toBeUndefined();
               expect(message.via).toBeUndefined();
+              expect(message.noReply).toBeUndefined();
+              expect(message.delegatedTo).toBeUndefined();
               expect(Option.isNone(message.label)).toBe(true);
-              expect(renderInbound("ratking", message)).toContain(
+              expect(message.body).toContain(
                 `Unverified forward from ${forwarder}; claimed original sender: ${from}.`
+              );
+              expect(renderInbound("ratking", message)).toContain(
+                `\n> Unverified forward from ${forwarder}; claimed original sender: `
               );
             }
           }

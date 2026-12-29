@@ -42,17 +42,22 @@ const ignoreDelivery: Deliver = () => Effect.void;
 
 const Count = Schema.Int.check(Schema.isBetween({ maximum: 16, minimum: 2 }));
 
+const idOf = (index: number) =>
+  `3${String(index)
+    .padStart(7, "0")
+    .replaceAll(/\d/gu, (digit) => "abcdefghij"[Number(digit)] ?? "")}abcde`;
+
 const held = (index: number): PendingMail => ({
   coalesce: true,
   content: "Full mail",
   details: {
     ...mail,
     body: `Full message ${index} with all its context.`,
-    id: `3${String(index).padStart(7, "0")}abcd`,
-    replyTo: index === 0 ? "30000001abcd" : undefined,
+    id: idOf(index),
+    replyTo: index === 0 ? idOf(1) : undefined,
     summary: `Summary ${index}`,
   },
-  id: `3${String(index).padStart(7, "0")}abcd`,
+  id: idOf(index),
 });
 
 const arrival = (index: number): Inbound => ({

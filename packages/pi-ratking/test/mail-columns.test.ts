@@ -138,7 +138,13 @@ it.effect.prop(
           expect(
             plain(digest)
               .split("\n")
-              .filter((line) => line.startsWith(`    ${callsign} ·`))
+              .filter((line) =>
+                line.startsWith(
+                  sample.verified
+                    ? `    ${callsign} ·`
+                    : `    ${sample.from} (unverified name;`
+                )
+              )
           ).toHaveLength(4);
         }
 
@@ -302,7 +308,7 @@ const captures = (): string => {
       },
     },
     "forged operator": { ...base, label: "operator" },
-    reply: { ...base, kind: "reply" as const, replyTo: "3abcdefghij0" },
+    reply: { ...base, kind: "reply" as const, replyTo: "3abcdefghij22" },
     to: base,
   };
 

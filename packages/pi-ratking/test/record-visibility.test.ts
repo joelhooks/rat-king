@@ -33,7 +33,7 @@ it.prop(
     };
 
     expect(recordNotice(inbound, false)).toBe(
-      `📦 record sh.example.record.item from ${verified ? "peer" : inbound.did} (id ${id}), not rendered by this reader`
+      `📦 record ${verified ? "sh.example.record.item from peer" : `of an unknown type from ${inbound.did}`} (id ${id}), not rendered by this reader`
     );
     expect(
       recordNotice({ ...inbound, body: "not JSON" }, false)

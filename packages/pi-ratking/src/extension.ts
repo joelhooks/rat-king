@@ -64,6 +64,7 @@ import {
   Kind,
   renderInboundBody,
   LexiconRecord,
+  RelaySource,
   renderInbound,
 } from "@rat-king/ratking-client/payload";
 import type { Inbound, InboundRecord } from "@rat-king/ratking-client/payload";
@@ -83,6 +84,9 @@ import {
   recordRuleVerdict,
 } from "@rat-king/ratking-client/record-visibility";
 import { secretStoreLayer } from "@rat-king/ratking-client/secrets";
+import { senderText, viaRouter } from "@rat-king/ratking-client/sender-text";
+import { shownId } from "@rat-king/ratking-client/shared-id";
+import { flatText } from "@rat-king/ratking-client/stranger-text";
 import type {
   UnopenedLine,
   UnopenedNotice,
@@ -268,23 +272,27 @@ export const digestLine = (inbound: Inbound) => {
       : inbound.body
   );
 
-  const sender = Option.match(inbound.label, {
-    onNone: () => inbound.from,
-    onSome: (label) => `${label} (${inbound.from})`,
+  const sender = senderText({
+    ...inbound,
+    label: Option.getOrUndefined(inbound.label),
   });
 
-  return `- ${sender} · id ${inbound.id}${inbound.delegatedTo === undefined ? "" : ` · handled by ${inbound.delegatedTo}`} · ${gist.replaceAll("\n", " ")}`;
+  return `- ${sender}${viaRouter(inbound)} · id ${inbound.id}${inbound.delegatedTo === undefined ? "" : ` · handled by ${inbound.delegatedTo}`} · ${inbound.verified ? gist.replaceAll("\n", " ") : flatText(gist)}`;
 };
 
 const WakeEntry = Schema.Struct({
   body: Schema.String,
   cc: Schema.optionalKey(Schema.Boolean),
+  did: Schema.optional(Schema.String),
   encrypted: Schema.optional(Schema.Boolean),
   from: Schema.String,
   kind: Schema.optionalKey(Kind),
   quiet: Schema.optional(Schema.Boolean),
+  relay: Schema.optional(RelaySource),
   replyTo: Schema.optional(Schema.String),
   summary: Schema.optional(Schema.String),
+  threadRouter: Schema.optional(RelaySource),
+  verified: Schema.optional(Schema.Boolean),
 });
 
 const isHeld = (verdict: Verdict) =>
@@ -344,7 +352,7 @@ const digestBody = (tool: string, mail: PendingMail, max: number) =>
     ? ["", mail.content, ""]
     : Option.match(digestEntry(mail), {
         onNone: () => [],
-        onSome: ({ body, cc, encrypted, kind }) => [
+        onSome: ({ body, cc, encrypted, kind, verified }) => [
           "",
           ...(mail.notice === undefined ? [] : [mail.notice, ""]),
           renderInboundBody(
@@ -355,6 +363,7 @@ const digestBody = (tool: string, mail: PendingMail, max: number) =>
               encrypted,
               id: mail.id,
               kind: kind ?? "message",
+              verified,
             },
             cc === true ? Math.min(max, COPY_BODY_MAX) : Infinity,
             mail.canRead?.() === true
@@ -367,8 +376,12 @@ const digestBody = (tool: string, mail: PendingMail, max: number) =>
 const wakeLine = (mail: PendingMail) =>
   Option.match(digestEntry(mail), {
     onNone: () => `- id ${mail.id}`,
-    onSome: (value) =>
-      `- ${value.from} · ${(value.summary ?? value.body).replaceAll(/\s+/gu, " ").slice(0, DIGEST_LINE_MAX)} · id ${mail.id}${value.replyTo === undefined ? "" : ` · reply to ${value.replyTo}`}`,
+    onSome: (value) => {
+      const gist = value.summary ?? value.body;
+      const replyTo = shownId(value.replyTo);
+
+      return `- ${senderText({ did: value.did, from: value.from, verified: value.verified })}${viaRouter(value)} · ${(value.verified === false ? flatText(gist) : gist.replaceAll(/\s+/gu, " ")).slice(0, DIGEST_LINE_MAX)} · id ${mail.id}${replyTo === undefined ? "" : ` · reply to ${replyTo}`}`;
+    },
   });
 
 const filterRule = (mail: PendingMail) =>
@@ -735,6 +748,9 @@ export const inboundDetails = (
   verified: inbound.verified,
   via: inbound.via,
 });
+
+const noticeDetails = ({ did, from, id, verified }: InboundRecord) =>
+  verified ? { did, from, id } : { did, from, id, verified };
 
 const toolResult = (result: ToolText) => {
   const content = [{ text: result.text, type: "text" as const }];
@@ -1565,6 +1581,7 @@ export const ratkingExtension = (options: ExtensionOptions) =>
                     cc: entry.cc === true,
                     id: pending.id,
                     kind: entry.kind ?? "message",
+                    verified: entry.verified,
                   }).length > budget
               )
             ) {
@@ -1902,7 +1919,7 @@ export const ratkingExtension = (options: ExtensionOptions) =>
             {
               content: notice,
               customType: "ratking_record_notice",
-              details: { did: inbound.did, from: inbound.from, id: inbound.id },
+              details: noticeDetails(inbound),
               display: true,
             },
             { deliverAs: "followUp", triggerTurn: false }

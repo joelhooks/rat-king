@@ -134,20 +134,28 @@ const untrustedForward = (
   ownName: string,
   inbound: InboundRecord,
   record: typeof ThreadForward.Type
-): Inbound => ({
-  ...deliveryOf(record.delivery ?? {}),
-  body: `Unverified forward from ${inbound.from}; claimed original sender: ${record.original.from}.\n\n${record.original.body}`,
-  cc: record.original.cc,
-  did: inbound.did,
-  from: inbound.from,
-  id: inbound.id,
-  kind: record.original.kind,
-  label: Option.none(),
-  replyTo: Option.none(),
-  summary: Option.none(),
-  to: ownName,
-  verified: false,
-});
+): Inbound => {
+  const {
+    delegatedTo: _delegatedTo,
+    noReply: _noReply,
+    ...delivery
+  } = deliveryOf(record.delivery ?? {});
+
+  return {
+    ...delivery,
+    body: `Unverified forward from ${inbound.from}; claimed original sender: ${record.original.from}.\n\n${record.original.body}`,
+    cc: record.original.cc,
+    did: inbound.did,
+    from: inbound.from,
+    id: inbound.id,
+    kind: record.original.kind,
+    label: Option.none(),
+    replyTo: Option.none(),
+    summary: Option.none(),
+    to: ownName,
+    verified: false,
+  };
+};
 
 export const projectThread = (
   settings: ThreadTrust,

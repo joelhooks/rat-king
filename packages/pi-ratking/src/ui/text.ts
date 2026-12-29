@@ -5,6 +5,7 @@ import {
   visibleWidth,
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
+import { MARK } from "@rat-king/ratking-client/stranger-text";
 
 export type Paint = Pick<Theme, "bold" | "fg">;
 
@@ -20,7 +21,15 @@ export const terminalStyles = (text: string) =>
 export const oneLine = (text: string) =>
   clean(text).replaceAll(/\s+/gu, " ").trim();
 
-export const paragraphs = (text: string, width: number) =>
+export const wrapped = (line: string, width: number, marks: boolean) =>
+  marks && line.startsWith(MARK)
+    ? wrapTextWithAnsi(
+        line.slice(MARK.length),
+        Math.max(1, width - MARK.length)
+      ).map((part) => `${MARK}${part}`)
+    : wrapTextWithAnsi(line, Math.max(1, width));
+
+export const paragraphs = (text: string, width: number, marks = false) =>
   clean(text)
     .trim()
     .split(/\n\s*\n/u)
@@ -29,9 +38,7 @@ export const paragraphs = (text: string, width: number) =>
       ...paragraph
         .split("\n")
         .map((line) => line.trimEnd())
-        .flatMap((line) =>
-          line === "" ? [] : wrapTextWithAnsi(line, Math.max(1, width))
-        ),
+        .flatMap((line) => (line === "" ? [] : wrapped(line, width, marks))),
     ]);
 
 const ROLE_COLOURS: readonly ThemeColor[] = [

@@ -349,7 +349,9 @@ it.effect.prop(
               });
 
               expect(compact.join("\n")).toContain("via desk");
-              expect(compact[0]).toContain("Yaffle");
+              expect(compact[0]).toContain(
+                original.verified ? "Yaffle" : "from person"
+              );
               expect(compact.length).toBeLessThanOrEqual(8);
             }
 

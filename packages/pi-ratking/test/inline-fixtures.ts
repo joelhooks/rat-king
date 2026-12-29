@@ -36,7 +36,7 @@ export const mail: InboundView = {
 export const messages = {
   "inbound cc": { ...mail, cc: true, reason: "quiet: cc" },
   "inbound mail": mail,
-  "inbound reply": { ...mail, kind: "reply", replyTo: "3replyabcdef" },
+  "inbound reply": { ...mail, kind: "reply", replyTo: "3replyabcdefg" },
   "outbound copy": { ...mail, sentBy: "observer", to: "peer" },
   "summary body prefix": {
     ...mail,

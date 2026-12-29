@@ -158,7 +158,7 @@ it.effect.prop(
         from: "sample/sample-desk",
         kind: "reply" as const,
         label: "💬 desk",
-        replyTo: "3replyabcdef",
+        replyTo: "3replyabcdefg",
         summary: "pong",
       });
 
@@ -178,7 +178,7 @@ it.effect.prop(
 
           expect(rendered.split("pong")).toHaveLength(2);
           expect(lines[0]).toContain("💬 desk");
-          expect(rendered.replaceAll(/\s/gu, "")).toContain("↩3replyabcdef");
+          expect(rendered.replaceAll(/\s/gu, "")).toContain("↩3replyabcdefg");
           expect(rendered).not.toContain("✓");
           expect(value.body).toBe(body);
         }

@@ -11,6 +11,9 @@ import { formatReason } from "./attend.ts";
 import type { Levers } from "./attend.ts";
 import { deliveryReason } from "./delivery.ts";
 import { AgentName } from "./name.ts";
+import { senderText, viaRouter } from "./sender-text.ts";
+import { shownId } from "./shared-id.ts";
+import { flatText, letterText } from "./stranger-text.ts";
 
 export const LexiconRecord = Schema.StructWithRest(
   Schema.Struct({ $type: Schema.String }),
@@ -137,12 +140,27 @@ export const replyHint = (tool: string, inbound: Inbound) =>
       : []),
   ].join("\n");
 
+const answered = (inbound: Pick<Inbound, "replyTo">) =>
+  Option.flatMapNullishOr(inbound.replyTo, shownId);
+
+const inReplyTo = (inbound: Pick<Inbound, "replyTo">) =>
+  Option.match(answered(inbound), {
+    onNone: () => "",
+    onSome: (id) => ` · in reply to ${id}`,
+  });
+
+const summaryLines = (inbound: Pick<Inbound, "summary" | "verified">) =>
+  Option.match(inbound.summary, {
+    onNone: () => [],
+    onSome: (summary) =>
+      inbound.verified || flatText(summary) !== ""
+        ? [letterText(inbound.verified, `Summary: ${summary}`), ""]
+        : [],
+  });
+
 const renderSent = (inbound: Inbound, by: string) =>
   [
-    `**🐀 sent by ${by}** · to ${inbound.to ?? "unknown"} · id ${inbound.id}${Option.match(
-      inbound.replyTo,
-      { onNone: () => "", onSome: (id) => ` · in reply to ${id}` }
-    )}`,
+    `**🐀 sent by ${by}** · to ${inbound.to ?? "unknown"} · id ${inbound.id}${inReplyTo(inbound)}`,
     ...((inbound.ccNames?.length ?? 0) > 0
       ? [`cc: ${(inbound.ccNames ?? []).join(", ")}`]
       : []),
@@ -174,6 +192,7 @@ export const renderInboundBody = (
     readonly encrypted?: boolean | undefined;
     readonly quiet?: boolean | undefined;
     readonly sentBy?: string | undefined;
+    readonly verified: boolean | undefined;
   },
   max = bodyLimit(inbound),
   canRead = false
@@ -181,7 +200,10 @@ export const renderInboundBody = (
   const { body } = inbound;
 
   const render = (text: string) =>
-    inbound.kind === "data" ? renderRecordBody(text) : text;
+    letterText(
+      inbound.verified,
+      inbound.kind === "data" ? renderRecordBody(text) : text
+    );
 
   if (body.length <= max || inbound.encrypted !== false || !canRead) {
     return render(body);
@@ -197,7 +219,7 @@ export const renderInboundBody = (
   const clipped =
     inbound.kind === "data" ? `\`\`\`json\n${preview}\n\`\`\`` : preview;
 
-  return `${clipped}\n(clipped; ${hint})`;
+  return `${letterText(inbound.verified, clipped)}\n(clipped; ${hint})`;
 };
 
 export const renderInbound = (
@@ -213,26 +235,16 @@ export const renderInbound = (
     return renderSent(inbound, inbound.sentBy);
   }
 
-  const name = inbound.verified
-    ? inbound.from
-    : `${inbound.from} (unverified name; sender ${inbound.did})`;
-
-  const sender = Option.match(inbound.label, {
-    onNone: () => name,
-    onSome: (label) => `${label} (${name})`,
+  const sender = senderText({
+    ...inbound,
+    label: Option.getOrUndefined(inbound.label),
   });
 
-  const router = inbound.relay?.name ?? inbound.threadRouter?.name;
   const label = inbound.cc ? "🐀 cc" : "🐀";
   const heading = inbound.kind === "reply" ? "🐀 reply" : label;
 
-  const thread = Option.match(inbound.replyTo, {
-    onNone: () => "",
-    onSome: (id) => ` · in reply to ${id}`,
-  });
-
   return [
-    `**${heading} from ${sender}** · id ${inbound.id}${thread}${router === undefined ? "" : ` · via ${router}`} · ${formatReason(deliveryReason(inbound))}`,
+    `**${heading} from ${sender}** · id ${inbound.id}${inReplyTo(inbound)}${viaRouter(inbound)} · ${formatReason(deliveryReason(inbound))}`,
     ...(inbound.via === undefined ? [] : [passMarker(inbound.via)]),
     ...(inbound.delegatedFor === undefined
       ? []
@@ -240,16 +252,18 @@ export const renderInbound = (
     ...(inbound.askSummary === undefined
       ? []
       : [
-          `This is the answer to your ask ${Option.getOrElse(inbound.replyTo, () => "")}. Original summary: ${JSON.stringify(inbound.askSummary)}`,
+          `This is the answer to your ask${Option.match(answered(inbound), { onNone: () => "", onSome: (id) => ` ${id}` })}. Original summary: ${JSON.stringify(inbound.askSummary)}`,
         ]),
     ...((inbound.ccNames?.length ?? 0) > 0
-      ? [`cc: ${(inbound.ccNames ?? []).join(", ")}`]
+      ? [
+          letterText(
+            inbound.verified,
+            `cc: ${(inbound.ccNames ?? []).join(", ")}`
+          ),
+        ]
       : []),
     "",
-    ...Option.match(inbound.summary, {
-      onNone: () => [],
-      onSome: (summary) => [`Summary: ${summary}`, ""],
-    }),
+    ...summaryLines(inbound),
     renderInboundBody(tool, inbound, bodyLimit(inbound), canRead),
     ...(inbound.cc ? ["", COPY_NOTE] : []),
     "",

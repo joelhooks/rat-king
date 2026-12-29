@@ -1,4 +1,5 @@
 import { isOperator } from "@rat-king/ratking-client/attend";
+import { shownName } from "@rat-king/ratking-client/sender-text";
 
 import { oneLine } from "./text.ts";
 
@@ -18,6 +19,10 @@ export const mailParty = (value: MailParty): string => {
     })
   ) {
     return "Joel";
+  }
+
+  if (value.verified === false) {
+    return oneLine(shownName(value));
   }
 
   const label =

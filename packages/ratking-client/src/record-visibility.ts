@@ -6,6 +6,7 @@ import { decodeAgentGraphBody } from "./agentgraph.ts";
 import { ruleVerdict } from "./attend.ts";
 import type { Verdict } from "./attend.ts";
 import type { InboundRecord } from "./payload.ts";
+import { noticeHead } from "./record-type.ts";
 
 const RecordLevers = Schema.Struct({
   enabled: Schema.optionalKey(Schema.Boolean),
@@ -85,5 +86,5 @@ export const recordNotice = (
     return undefined;
   }
 
-  return `📦 record ${type} from ${inbound.verified ? inbound.from : inbound.did} (id ${inbound.id}), not rendered by this reader`;
+  return `${noticeHead(type, inbound.verified)} from ${inbound.verified ? inbound.from : inbound.did} (id ${inbound.id}), not rendered by this reader`;
 };

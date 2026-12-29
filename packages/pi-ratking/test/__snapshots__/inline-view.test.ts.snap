@@ -42,7 +42,7 @@ exports[`inline views at the pattern matrix > dark at 40 columns, expanded false
     "    [38;2;157;165;169mThe gate is clear. Hold the restart[39m[22m[39m",
     "    [38;2;157;165;169mwave until the reader is checked.[39m[22m[39m",
     "    [38;2;126;136;142mid 3abcdefghijk · woken: reply · ↩[22m[39m",
-    "    [38;2;126;136;142m3replyabcdef · cc observer · ctrl+o[22m[39m",
+    "    [38;2;126;136;142m3replyabcdefg · cc observer · ctrl+o[22m[39m",
     "    [38;2;126;136;142mexpands[39m[22m[39m",
   ],
   "outbound copy": [
@@ -174,7 +174,7 @@ exports[`inline views at the pattern matrix > dark at 40 columns, expanded true 
     "    [38;2;126;136;142mreplyTo: "3abcdefghijk", summary:[22m[39m",
     "    [38;2;126;136;142m"...", message: "..." })[39m[22m[39m",
     "    [38;2;126;136;142mid 3abcdefghijk · woken: reply · ↩[22m[39m",
-    "    [38;2;126;136;142m3replyabcdef · cc observer[39m[22m[39m",
+    "    [38;2;126;136;142m3replyabcdefg · cc observer[39m[22m[39m",
   ],
   "outbound copy": [
     "🐀✓ sent to [38;2;205;154;34m🔮 Merlin[39m · Gate ready[22m[39m",
@@ -316,7 +316,7 @@ exports[`inline views at the pattern matrix > dark at 60 columns, expanded false
     "🐀↩ from [38;2;205;154;34m🔮 Merlin[39m · Gate ready[22m[39m",
     "    [38;2;157;165;169mThe gate is clear. Hold the restart wave until the[39m[22m[39m",
     "    [38;2;157;165;169mreader is checked.[39m[22m[39m",
-    "    [38;2;126;136;142mid 3abcdefghijk · woken: reply · ↩ 3replyabcdef · cc[22m[39m",
+    "    [38;2;126;136;142mid 3abcdefghijk · woken: reply · ↩ 3replyabcdefg · cc[22m[39m",
     "    [38;2;126;136;142mobserver · ctrl+o expands[39m[22m[39m",
   ],
   "outbound copy": [
@@ -427,7 +427,7 @@ exports[`inline views at the pattern matrix > dark at 60 columns, expanded true 
     "    [38;2;157;165;169mreader is checked.[39m[22m[39m",
     "    [38;2;126;136;142mTo reply: ratking({ action: "reply", replyTo:[22m[39m",
     "    [38;2;126;136;142m"3abcdefghijk", summary: "...", message: "..." })[39m[22m[39m",
-    "    [38;2;126;136;142mid 3abcdefghijk · woken: reply · ↩ 3replyabcdef · cc[22m[39m",
+    "    [38;2;126;136;142mid 3abcdefghijk · woken: reply · ↩ 3replyabcdefg · cc[22m[39m",
     "    [38;2;126;136;142mobserver[39m[22m[39m",
   ],
   "outbound copy": [
@@ -549,7 +549,7 @@ exports[`inline views at the pattern matrix > dark at 80 columns, expanded false
   "inbound reply": [
     "🐀↩ from [38;2;205;154;34m🔮 Merlin[39m · Gate ready[22m[39m",
     "    [38;2;157;165;169mThe gate is clear. Hold the restart wave until the reader is checked.[39m[22m[39m",
-    "    [38;2;126;136;142mid 3abcdefghijk · woken: reply · ↩ 3replyabcdef · cc observer · ctrl+o[22m[39m",
+    "    [38;2;126;136;142mid 3abcdefghijk · woken: reply · ↩ 3replyabcdefg · cc observer · ctrl+o[22m[39m",
     "    [38;2;126;136;142mexpands[39m[22m[39m",
   ],
   "outbound copy": [
@@ -655,7 +655,7 @@ exports[`inline views at the pattern matrix > dark at 80 columns, expanded true 
     "    [38;2;157;165;169mThe gate is clear. Hold the restart wave until the reader is checked.[39m[22m[39m",
     "    [38;2;126;136;142mTo reply: ratking({ action: "reply", replyTo: "3abcdefghijk", summary:[22m[39m",
     "    [38;2;126;136;142m"...", message: "..." })[39m[22m[39m",
-    "    [38;2;126;136;142mid 3abcdefghijk · woken: reply · ↩ 3replyabcdef · cc observer[39m[22m[39m",
+    "    [38;2;126;136;142mid 3abcdefghijk · woken: reply · ↩ 3replyabcdefg · cc observer[39m[22m[39m",
   ],
   "outbound copy": [
     "🐀✓ sent to [38;2;205;154;34m🔮 Merlin[39m · Gate ready[22m[39m",
@@ -767,7 +767,7 @@ exports[`inline views at the pattern matrix > dark at 120 columns, expanded fals
   "inbound reply": [
     "🐀↩ from [38;2;205;154;34m🔮 Merlin[39m · Gate ready[22m[39m",
     "    [38;2;157;165;169mThe gate is clear. Hold the restart wave until the reader is checked.[39m[22m[39m",
-    "    [38;2;126;136;142mid 3abcdefghijk · woken: reply · ↩ 3replyabcdef · cc observer · ctrl+o expands[39m[22m[39m",
+    "    [38;2;126;136;142mid 3abcdefghijk · woken: reply · ↩ 3replyabcdefg · cc observer · ctrl+o expands[39m[22m[39m",
   ],
   "outbound copy": [
     "🐀✓ sent to [38;2;205;154;34m🔮 Merlin[39m · Gate ready[22m[39m",
@@ -867,7 +867,7 @@ exports[`inline views at the pattern matrix > dark at 120 columns, expanded true
     "🐀↩ from [38;2;205;154;34m🔮 Merlin[39m · Gate ready[22m[39m",
     "    [38;2;157;165;169mThe gate is clear. Hold the restart wave until the reader is checked.[39m[22m[39m",
     "    [38;2;126;136;142mTo reply: ratking({ action: "reply", replyTo: "3abcdefghijk", summary: "...", message: "..." })[39m[22m[39m",
-    "    [38;2;126;136;142mid 3abcdefghijk · woken: reply · ↩ 3replyabcdef · cc observer[39m[22m[39m",
+    "    [38;2;126;136;142mid 3abcdefghijk · woken: reply · ↩ 3replyabcdefg · cc observer[39m[22m[39m",
   ],
   "outbound copy": [
     "🐀✓ sent to [38;2;205;154;34m🔮 Merlin[39m · Gate ready[22m[39m",
@@ -985,7 +985,7 @@ exports[`inline views at the pattern matrix > light at 40 columns, expanded fals
     "    [38;2;103;113;118mThe gate is clear. Hold the restart[39m[22m[39m",
     "    [38;2;103;113;118mwave until the reader is checked.[39m[22m[39m",
     "    [38;2;135;144;149mid 3abcdefghijk · woken: reply · ↩[22m[39m",
-    "    [38;2;135;144;149m3replyabcdef · cc observer · ctrl+o[22m[39m",
+    "    [38;2;135;144;149m3replyabcdefg · cc observer · ctrl+o[22m[39m",
     "    [38;2;135;144;149mexpands[39m[22m[39m",
   ],
   "outbound copy": [
@@ -1117,7 +1117,7 @@ exports[`inline views at the pattern matrix > light at 40 columns, expanded true
     "    [38;2;135;144;149mreplyTo: "3abcdefghijk", summary:[22m[39m",
     "    [38;2;135;144;149m"...", message: "..." })[39m[22m[39m",
     "    [38;2;135;144;149mid 3abcdefghijk · woken: reply · ↩[22m[39m",
-    "    [38;2;135;144;149m3replyabcdef · cc observer[39m[22m[39m",
+    "    [38;2;135;144;149m3replyabcdefg · cc observer[39m[22m[39m",
   ],
   "outbound copy": [
     "🐀✓ sent to [38;2;143;104;2m🔮 Merlin[39m · Gate ready[22m[39m",
@@ -1259,7 +1259,7 @@ exports[`inline views at the pattern matrix > light at 60 columns, expanded fals
     "🐀↩ from [38;2;143;104;2m🔮 Merlin[39m · Gate ready[22m[39m",
     "    [38;2;103;113;118mThe gate is clear. Hold the restart wave until the[39m[22m[39m",
     "    [38;2;103;113;118mreader is checked.[39m[22m[39m",
-    "    [38;2;135;144;149mid 3abcdefghijk · woken: reply · ↩ 3replyabcdef · cc[22m[39m",
+    "    [38;2;135;144;149mid 3abcdefghijk · woken: reply · ↩ 3replyabcdefg · cc[22m[39m",
     "    [38;2;135;144;149mobserver · ctrl+o expands[39m[22m[39m",
   ],
   "outbound copy": [
@@ -1370,7 +1370,7 @@ exports[`inline views at the pattern matrix > light at 60 columns, expanded true
     "    [38;2;103;113;118mreader is checked.[39m[22m[39m",
     "    [38;2;135;144;149mTo reply: ratking({ action: "reply", replyTo:[22m[39m",
     "    [38;2;135;144;149m"3abcdefghijk", summary: "...", message: "..." })[39m[22m[39m",
-    "    [38;2;135;144;149mid 3abcdefghijk · woken: reply · ↩ 3replyabcdef · cc[22m[39m",
+    "    [38;2;135;144;149mid 3abcdefghijk · woken: reply · ↩ 3replyabcdefg · cc[22m[39m",
     "    [38;2;135;144;149mobserver[39m[22m[39m",
   ],
   "outbound copy": [
@@ -1492,7 +1492,7 @@ exports[`inline views at the pattern matrix > light at 80 columns, expanded fals
   "inbound reply": [
     "🐀↩ from [38;2;143;104;2m🔮 Merlin[39m · Gate ready[22m[39m",
     "    [38;2;103;113;118mThe gate is clear. Hold the restart wave until the reader is checked.[39m[22m[39m",
-    "    [38;2;135;144;149mid 3abcdefghijk · woken: reply · ↩ 3replyabcdef · cc observer · ctrl+o[22m[39m",
+    "    [38;2;135;144;149mid 3abcdefghijk · woken: reply · ↩ 3replyabcdefg · cc observer · ctrl+o[22m[39m",
     "    [38;2;135;144;149mexpands[39m[22m[39m",
   ],
   "outbound copy": [
@@ -1598,7 +1598,7 @@ exports[`inline views at the pattern matrix > light at 80 columns, expanded true
     "    [38;2;103;113;118mThe gate is clear. Hold the restart wave until the reader is checked.[39m[22m[39m",
     "    [38;2;135;144;149mTo reply: ratking({ action: "reply", replyTo: "3abcdefghijk", summary:[22m[39m",
     "    [38;2;135;144;149m"...", message: "..." })[39m[22m[39m",
-    "    [38;2;135;144;149mid 3abcdefghijk · woken: reply · ↩ 3replyabcdef · cc observer[39m[22m[39m",
+    "    [38;2;135;144;149mid 3abcdefghijk · woken: reply · ↩ 3replyabcdefg · cc observer[39m[22m[39m",
   ],
   "outbound copy": [
     "🐀✓ sent to [38;2;143;104;2m🔮 Merlin[39m · Gate ready[22m[39m",
@@ -1710,7 +1710,7 @@ exports[`inline views at the pattern matrix > light at 120 columns, expanded fal
   "inbound reply": [
     "🐀↩ from [38;2;143;104;2m🔮 Merlin[39m · Gate ready[22m[39m",
     "    [38;2;103;113;118mThe gate is clear. Hold the restart wave until the reader is checked.[39m[22m[39m",
-    "    [38;2;135;144;149mid 3abcdefghijk · woken: reply · ↩ 3replyabcdef · cc observer · ctrl+o expands[39m[22m[39m",
+    "    [38;2;135;144;149mid 3abcdefghijk · woken: reply · ↩ 3replyabcdefg · cc observer · ctrl+o expands[39m[22m[39m",
   ],
   "outbound copy": [
     "🐀✓ sent to [38;2;143;104;2m🔮 Merlin[39m · Gate ready[22m[39m",
@@ -1810,7 +1810,7 @@ exports[`inline views at the pattern matrix > light at 120 columns, expanded tru
     "🐀↩ from [38;2;143;104;2m🔮 Merlin[39m · Gate ready[22m[39m",
     "    [38;2;103;113;118mThe gate is clear. Hold the restart wave until the reader is checked.[39m[22m[39m",
     "    [38;2;135;144;149mTo reply: ratking({ action: "reply", replyTo: "3abcdefghijk", summary: "...", message: "..." })[39m[22m[39m",
-    "    [38;2;135;144;149mid 3abcdefghijk · woken: reply · ↩ 3replyabcdef · cc observer[39m[22m[39m",
+    "    [38;2;135;144;149mid 3abcdefghijk · woken: reply · ↩ 3replyabcdefg · cc observer[39m[22m[39m",
   ],
   "outbound copy": [
     "🐀✓ sent to [38;2;143;104;2m🔮 Merlin[39m · Gate ready[22m[39m",

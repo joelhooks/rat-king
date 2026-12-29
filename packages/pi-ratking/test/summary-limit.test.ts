@@ -35,6 +35,7 @@ it.effect.prop(
                 did: delivered.did,
                 from: "acme/desk",
                 id: "msg-2",
+                verified: true,
               },
             };
           }),

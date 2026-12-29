@@ -35,7 +35,7 @@ def systemctl(argv, **kwargs):
 subprocess.run = systemctl
 asked = []
 lease = {'node': 'private-name', 'expires_ms': 1}
-def sample(age, *others): return {'started_ms': int((case['now'] - age) * 1000), 'leases': [lease, *others]}
+def sample(age, *others): return {'started_ms': int((time.time() - age) * 1000), 'leases': [lease, *others]}
 def beside(other): return json.dumps({'ready': sample(case['age'], other)}).encode()
 def ready(age): return json.dumps({'ready': sample(age)}).encode()
 def refreshing(previous): return json.dumps({'refreshing': {'expires_ms': 1, **previous}}).encode()
@@ -65,7 +65,6 @@ bodies = {
     'list': b'[]',
     'no-previous': refreshing({}),
     'null-previous': refreshing({'previous': None}),
-    'future': ready(-3),
     'text-date': b'{"ready": {"started_ms": "private-name", "leases": []}}',
     'true-date': b'{"ready": {"started_ms": true, "leases": []}}',
     'two-kinds': json.dumps({'ready': sample(1), 'refreshing': {'expires_ms': 1, 'previous': sample(1)}}).encode(),
@@ -80,7 +79,8 @@ breaks = {'silent': TimeoutError('timed out'), 'refused': ConnectionRefusedError
 class Reply:
     def __init__(self, kind):
         self.kind, self.status = kind, statuses.get(kind, 200)
-        self.left = bodies.get(kind, b'private-name')
+        # A slow first attempt can outlast a timestamp fixed at fixture setup.
+        self.left = ready(-1) if kind == 'future' else bodies.get(kind, b'private-name')
     def read1(self, limit):
         if self.kind == 'reset': raise ConnectionResetError('reset')
         if self.kind == 'slow':
@@ -424,6 +424,20 @@ it.effect.prop(
       );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 40 } }
+);
+
+it.effect.prop(
+  "a future sample stays in the future on a delayed retry",
+  [Arbitrary.schema(Schema.Literals(["slow", "silent"]))],
+  ([first]) =>
+    Effect.gen(function* delayedRetry() {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const outcome = yield* run({ first, home, kind: "future" });
+      expect(outcome.asked).toHaveLength(2);
+      expect(outcome.journal).toContain("sample dated in the future");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 4 } }
 );
 
 it.effect(

@@ -1,6 +1,6 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { it } from "@effect/vitest";
-import { Effect, Fiber, Logger, Schema } from "effect";
+import { Effect, Fiber, Logger, Schema, Struct } from "effect";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
@@ -81,6 +81,10 @@ it.effect.prop(
 
 const HOUR = 60 * 60 * 1000;
 
+const decodeLine = Schema.decodeUnknownSync(
+  Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown))
+);
+
 const Landing = Schema.Union([
   Schema.Struct({
     at: Schema.Int.check(
@@ -132,8 +136,8 @@ it.effect.prop(
       }).pipe(
         Effect.provide(
           Logger.layer([
-            Logger.make(({ logLevel, message }) => {
-              logged.push(`${logLevel} ${String(message)}`);
+            Logger.make((entry) => {
+              logged.push(Logger.formatJson.log(entry));
             }),
           ])
         ),
@@ -160,8 +164,18 @@ it.effect.prop(
       yield* TestClock.adjust("8 seconds");
       expect(task.pollUnsafe()).toBeDefined();
       expect(yield* Fiber.join(task)).toBe(false);
-      expect(logged).toEqual([
-        "Warn The earlier mail list did not appear in this session within an hour. Use ratking inbox to see what still waits.",
+      expect(
+        logged.map((line) =>
+          Struct.omit(decodeLine(line), ["fiberId", "timestamp"])
+        )
+      ).toEqual([
+        {
+          annotations: {},
+          level: "WARN",
+          message:
+            "The earlier mail list did not appear in this session within an hour. Use ratking inbox to see what still waits.",
+          spans: {},
+        },
       ]);
 
       const looked = scans;

@@ -6,6 +6,7 @@ import {
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { Recipients } from "@rat-king/ratking-client/delivery";
+import { senderNote } from "@rat-king/ratking-client/sender-text";
 import { Schema } from "effect";
 
 import {
@@ -15,9 +16,10 @@ import {
   party,
   short,
   terminalStyles,
+  wrapped,
 } from "./tui.ts";
 import type { Labels, Paint } from "./tui.ts";
-import { Block } from "./ui/block.ts";
+import { Block, GUTTER } from "./ui/block.ts";
 import { BRAND } from "./ui/brand.ts";
 
 export interface CallArgs {
@@ -260,9 +262,18 @@ const ReceiptDetails = Schema.Struct({
 type ReceiptDetailsValue = typeof ReceiptDetails.Type;
 
 const replyParts = (text: string) =>
-  /\*\*Reply from [^\n]+?\*\* \(id (?<id>[^)]+)\):\n(?<body>[\s\S]*)/u.exec(
+  /\*\*Reply from (?<who>[^\n]+?)\*\* \(id (?<id>[^)]+)\):\n(?<body>[\s\S]*)/u.exec(
     text
   )?.groups;
+
+const NOTE_START = senderNote({ did: "", verified: false }).slice(0, -1);
+
+const isStranger = (sender: string) => sender.includes(NOTE_START);
+
+const rowsOf = (text: string, width: number, marks: boolean) =>
+  marks
+    ? text.split("\n").flatMap((line) => wrapped(line, width - GUTTER, true))
+    : text.split("\n");
 
 const trimNote = (text: string) => {
   const match = /summary trimmed to (?<length>\d+) characters/u.exec(text);
@@ -384,8 +395,18 @@ const receiptLines = (
   const reply =
     input.action === "ask" ? replyParts(clean(input.text)) : undefined;
 
-  const body =
-    reply?.body?.replace(/\nsummary trimmed to [^\n]*$/u, "").split("\n") ?? [];
+  const stranger = reply?.who !== undefined && isStranger(reply.who);
+
+  const answer =
+    reply?.body === undefined
+      ? []
+      : rowsOf(
+          reply.body.replace(/\nsummary trimmed to [^\n]*$/u, ""),
+          width,
+          stranger
+        );
+
+  const body = answer.slice(0, input.expanded ? undefined : 2);
 
   const waiting = input.action === "ask" && reply === undefined;
   const mark = reply === undefined ? "✓" : "↩";
@@ -404,14 +425,15 @@ const receiptLines = (
   return Block({
     body: [
       ...facts,
+      ...(stranger ? [`from ${reply.who}`] : []),
       ...(input.expanded
         ? [
             ...body,
-            ...clean(input.text)
-              .split("\n")
-              .map((line) => theme.fg("dim", line)),
+            ...rowsOf(clean(input.text), width, stranger).map((line) =>
+              theme.fg("dim", line)
+            ),
           ]
-        : body.slice(0, 2)),
+        : body),
     ],
     footer: input.expanded ? receiptFooter(details, input.text) : undefined,
     glyph: theme.fg("success", mark),
@@ -520,7 +542,11 @@ export const resultLines = (
 
   const content = pending
     ? pendingBody(input.text)
-    : clean(input.text).trim().replaceAll("**", "").split("\n");
+    : rowsOf(
+        clean(input.text).trim().replaceAll("**", ""),
+        width,
+        input.action === "read" && !error && isStranger(input.text)
+      );
 
   const footer: string[] = [];
 

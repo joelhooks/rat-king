@@ -1,15 +1,26 @@
 import type { Inbound, InboundRecord } from "@rat-king/ratking-client/payload";
 import { backupNotice, QUEUED_LINE } from "@rat-king/ratking-client/queued";
 import type { Queued } from "@rat-king/ratking-client/queued";
-import type { Delivered, LeaseHolder } from "@rat-king/ratking-client/ratking";
+import type {
+  Asked,
+  Delivered,
+  LeaseHolder,
+} from "@rat-king/ratking-client/ratking";
 import type { ReceivedMail } from "@rat-king/ratking-client/received-mail";
+import { senderText, viaRouter } from "@rat-king/ratking-client/sender-text";
+import { shownId } from "@rat-king/ratking-client/shared-id";
+import { letterText } from "@rat-king/ratking-client/stranger-text";
 import type { Received } from "@rat-king/ratking-client/threads";
 import * as Option from "effect/Option";
 
 export const short = (id: string) => id.slice(0, 8);
 
 export const oneLine = (text: string, max = 80) =>
-  text.replaceAll(/\s+/gu, " ").trim().slice(0, max);
+  text
+    .replaceAll(/\p{Bidi_Control}/gu, "")
+    .replaceAll(/[\s\p{Cc}]+/gu, " ")
+    .trim()
+    .slice(0, max);
 
 export const recipientsOf = (delivered: Delivered) =>
   delivered.recipients ?? [{ level: "wake" as const, name: delivered.to }];
@@ -49,10 +60,19 @@ export const isRecord = <Entry extends Inbound | InboundRecord>(
   received: Entry
 ): received is Extract<Entry, InboundRecord> => "record" in received;
 
-export const partyOf = (received: Inbound | InboundRecord) =>
-  isRecord(received)
-    ? received.from
-    : Option.getOrElse(received.label, () => received.from);
+const partyOf = (received: Inbound | InboundRecord) => {
+  if (isRecord(received)) {
+    return senderText(received);
+  }
+
+  const label = received.label.pipe(
+    Option.map((value) => oneLine(value)),
+    Option.filter((value) => value !== ""),
+    Option.getOrUndefined
+  );
+
+  return `${senderText({ ...received, label })}${viaRouter(received)}`;
+};
 
 const verbOf = (received: Inbound | InboundRecord) => {
   if (isRecord(received)) {
@@ -83,7 +103,6 @@ const factsOf = (entry: ReceivedMail) => {
             72
           ),
         ]),
-    ...(received.verified ? [] : ["unverified"]),
     ...(entry.encrypted === false ? ["plaintext"] : []),
     ...(entry.redelivered === true ? ["redelivered"] : []),
     ...(entry.ackOutcome !== undefined && entry.ackOutcome !== "acked"
@@ -101,17 +120,43 @@ export const readLines = (entry: ReceivedMail) => {
   return [
     inboxLine(entry),
     ...(isRecord(received)
-      ? ["", JSON.stringify(received.record, null, 2)]
+      ? [
+          "",
+          letterText(
+            received.verified,
+            JSON.stringify(received.record, null, 2)
+          ),
+        ]
       : [
           ...Option.match(received.summary, {
             onNone: () => [],
-            onSome: (summary) => ["", `Summary: ${summary}`],
+            onSome: (summary) => [
+              "",
+              letterText(received.verified, `Summary: ${summary}`),
+            ],
           }),
           "",
-          received.body,
+          letterText(received.verified, received.body),
         ]),
   ];
 };
+
+export const threadLine = (root: string, count: number) => {
+  const id = shownId(root);
+
+  return `🐀 thread${id === undefined ? "" : ` ${short(id)}`} · ${count} messages`;
+};
+
+type Reply = NonNullable<Asked["reply"]>;
+
+export const replyLines = (reply: Reply) => [
+  `🐀 reply from ${senderText(reply)} · ${short(reply.id)}`,
+  "",
+  letterText(reply.verified, reply.body),
+];
+
+export const replyDocument = ({ body, did, from, id, verified }: Reply) =>
+  verified ? { body, from, id } : { body, did, from, id, verified };
 
 export const holderLine = (holder: Option.Option<LeaseHolder>) =>
   Option.match(holder, {
@@ -129,6 +174,6 @@ export const pendingLines = (
     ? ["🐀 pending · none"]
     : asks.map((ask) =>
         ask.outbound === undefined
-          ? `🐀 ask from ${ask.from} · ${ask.id} · ${oneLine(ask.preview)}${ask.notice === undefined ? "" : ` · ${ask.notice}`}`
+          ? `🐀 ask from ${senderText(ask)} · ${ask.id} · ${oneLine(ask.preview)}${ask.notice === undefined ? "" : ` · ${ask.notice}`}`
           : `🐀 asked ${ask.outbound.to} · ${short(ask.id)} · ${oneLine(ask.outbound.summary)}`
       );

@@ -51,6 +51,21 @@ it.prop(
   }
 );
 
+it("says in the quote itself that the sender isn't verified", () => {
+  const text = quoteMail({
+    received: {
+      ...from,
+      body: "hi",
+      label: Option.some("Desk"),
+      verified: false,
+    },
+  });
+
+  expect(text.split("\n")[1]).toBe(
+    '> {"id":"mail-id","sender":"sender (unverified name; sender did:example:sender)","summary":"headerspoof\\u2028details"}'
+  );
+});
+
 it("points encrypted readers at the exact Rat King id without inventing a body", () => {
   expect(quoteMail({ received: from })).toContain(
     "> [encrypted; read with ratking read mail-id]"

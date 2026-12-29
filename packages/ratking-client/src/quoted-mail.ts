@@ -1,6 +1,7 @@
 import { Option } from "effect";
 
 import type { Peeked } from "./ratking.ts";
+import { senderText } from "./sender-text.ts";
 
 type QuoteEntry = Peeked["received"] extends infer Mail
   ? Mail extends { readonly body: string }
@@ -67,7 +68,11 @@ const quoteHeader = (received: QuoteEntry) =>
   plain(
     JSON.stringify({
       id: received.id,
-      sender: received.from,
+      sender: senderText({
+        did: received.did,
+        from: received.from,
+        verified: received.verified,
+      }),
       senderLabel: senderLabel(received),
       summary:
         "record" in received

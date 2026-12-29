@@ -65,7 +65,13 @@ const harness = () => {
 
         return {
           delivered,
-          reply: { body: "ok", did: delivered.did, from: "acme/desk", id: "r" },
+          reply: {
+            body: "ok",
+            did: delivered.did,
+            from: "acme/desk",
+            id: "r",
+            verified: true,
+          },
         };
       }),
     attention: () => Effect.die("Unexpected attention call"),

@@ -54,6 +54,8 @@ import {
   pendingLines,
   queuedLines,
   recipientsOf,
+  replyDocument,
+  replyLines,
   sentLine,
   short,
 } from "./render.ts";
@@ -450,9 +452,7 @@ export const askCommand = Command.make(
                 instruction
               ),
               "reply",
-              reply === undefined
-                ? undefined
-                : { body: reply.body, from: reply.from, id: reply.id }
+              reply === undefined ? undefined : replyDocument(reply)
             ),
             lines:
               reply === undefined
@@ -465,9 +465,7 @@ export const askCommand = Command.make(
                     sentLine("asked", delivered),
                     ...deliveryNotes(delivered),
                     replyMailboxLine(me.name, args.as),
-                    `🐀 reply from ${reply.from} · ${short(reply.id)}`,
-                    "",
-                    reply.body,
+                    ...replyLines(reply),
                   ],
           } satisfies Report;
         }).pipe(Effect.catchTag("Queued", queuedReport("ask queued for"))),

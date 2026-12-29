@@ -1,6 +1,13 @@
 import type { Component } from "@earendil-works/pi-tui";
-import { truncateToWidth } from "@earendil-works/pi-tui";
+import {
+  truncateToWidth,
+  visibleWidth,
+  wrapTextWithAnsi,
+} from "@earendil-works/pi-tui";
 import { DeliveryReason } from "@rat-king/ratking-client/delivery";
+import { noticeType, UNKNOWN_TYPE } from "@rat-king/ratking-client/record-type";
+import { shownName, viaRouter } from "@rat-king/ratking-client/sender-text";
+import { flatText, letterText } from "@rat-king/ratking-client/stranger-text";
 import { Option, Schema } from "effect";
 
 import { messageView } from "./message-view.ts";
@@ -17,15 +24,21 @@ import { Block, GUTTER } from "./ui/block.ts";
 import { BRAND } from "./ui/brand.ts";
 import { mailParty } from "./ui/mail-party.ts";
 import { Party } from "./ui/party.ts";
+import { noteFor } from "./ui/sender-note.ts";
+
+const Router = Schema.Struct({ name: Schema.String });
 
 const PartyDetails = Schema.Struct({
   body: Schema.optional(Schema.String),
+  did: Schema.optional(Schema.String),
   from: Schema.String,
   id: Schema.optional(Schema.String),
   kind: Schema.optional(Schema.Literals(["message", "ask", "reply", "data"])),
   label: Schema.optional(Schema.String),
+  relay: Schema.optional(Router),
   replyTo: Schema.optional(Schema.String),
   summary: Schema.optional(Schema.String),
+  threadRouter: Schema.optional(Router),
   verified: Schema.optional(Schema.Boolean),
 });
 
@@ -129,7 +142,11 @@ const threaded = (messages: readonly unknown[]): readonly DigestEntry[] => {
   return ordered;
 };
 
-const row = (entry: DigestEntry, input: NoticeInput, width: number): string => {
+const row = (
+  entry: DigestEntry,
+  input: NoticeInput,
+  width: number
+): readonly string[] => {
   const { value } = entry;
 
   const name = Party({
@@ -143,11 +160,24 @@ const row = (entry: DigestEntry, input: NoticeInput, width: number): string => {
     theme: input.theme,
   });
 
-  return truncateToWidth(
-    `${"  ".repeat(Math.min(entry.depth, 3))}${name} · ${oneLine(value.summary ?? value.body ?? "message")}`,
-    Math.max(1, width - GUTTER),
-    "…"
-  );
+  const room = Math.max(1, width - GUTTER);
+  const head = `${"  ".repeat(Math.min(entry.depth, 3))}${name}${noteFor(value, input.theme)}${viaRouter(value)}`;
+  const text = oneLine(value.summary ?? value.body ?? "message");
+
+  if (value.verified !== false) {
+    return [truncateToWidth(`${head} · ${text}`, room, "…")];
+  }
+
+  const lines = wrapTextWithAnsi(head, room);
+  const last = lines.at(-1) ?? "";
+  const left = room - visibleWidth(last);
+
+  return [
+    ...lines.slice(0, -1),
+    left > 0
+      ? `${last}${truncateToWidth(` · ${flatText(text)}`, left, "…")}`
+      : last,
+  ];
 };
 
 const digestVerb = (value: typeof DigestDetails.Type | undefined): string => {
@@ -174,7 +204,7 @@ export const digestView = (input: NoticeInput): Component =>
     const entries = Option.isSome(decoded) ? digestEntries(decoded.value) : [];
 
     const rows = Option.isSome(decoded)
-      ? entries.map((entry) => row(entry, input, width))
+      ? entries.flatMap((entry) => row(entry, input, width))
       : input.content
           .split("\n")
           .filter((line) => line.startsWith("- "))
@@ -203,7 +233,8 @@ export const digestView = (input: NoticeInput): Component =>
               .filter((line) => !line.startsWith("- "))
               .slice(1)
               .join("\n"),
-            Math.max(1, width - GUTTER)
+            Math.max(1, width - GUTTER),
+            entries.some(({ value }) => value.verified === false)
           ).map((line) => input.theme.fg("dim", line))
         : [];
 
@@ -231,9 +262,13 @@ export const digestView = (input: NoticeInput): Component =>
                 tool: input.tool ?? "ratking",
               })?.render(width) ??
               Block({
-                body: paragraphs(value.body ?? "", Math.max(1, width - GUTTER)),
+                body: paragraphs(
+                  letterText(value.verified, value.body ?? ""),
+                  Math.max(1, width - GUTTER),
+                  value.verified === false
+                ),
                 glyph: BRAND,
-                headline: `from ${oneLine(value.from)}`,
+                headline: `from ${oneLine(shownName(value))}${noteFor(value, input.theme)}`,
                 theme: input.theme,
                 width,
               })
@@ -246,8 +281,13 @@ export const recordView = (input: NoticeInput): Component =>
   component((width) => {
     const value = Schema.decodeUnknownOption(PartyDetails)(input.details);
 
+    const type =
+      Option.isSome(value) && value.value.verified === false
+        ? undefined
+        : noticeType(input.content);
+
     const sender = Option.isSome(value)
-      ? ` from ${mailParty({ ...value.value, kind: "data" })}`
+      ? ` from ${mailParty({ ...value.value, kind: "data" })}${noteFor(value.value, input.theme)}`
       : "";
 
     return Block({
@@ -257,7 +297,7 @@ export const recordView = (input: NoticeInput): Component =>
       ),
       footer: `${Option.isSome(value) && value.value.id !== undefined ? `id ${oneLine(value.value.id)} · ` : ""}${input.expanded ? "" : "ctrl+o expands"}`,
       glyph: BRAND,
-      headline: `record ${recordType(input.content)}${sender}`,
+      headline: `record ${type === undefined ? UNKNOWN_TYPE : recordType(type)}${sender}`,
       theme: input.theme,
       width,
     });

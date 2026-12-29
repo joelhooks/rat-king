@@ -146,27 +146,36 @@ it.live.prop(
   { arbitrary: { runs: 24 }, timeout: 30_000 }
 );
 
-const OwnerCase = Schema.Struct({
-  encrypted: Schema.Boolean,
-  from: Schema.Literals(["sender", "operator", "joel"]),
-  intent: Schema.Literals(["normal", "quiet", "cc", "delegated", "noReply"]),
-  trusted: Schema.Boolean,
-});
+const INTENTS = {
+  cc: { copy: true },
+  delegated: { delegatedTo: "another-owner" },
+  digest: { digestMinutes: 45 },
+  noReply: { noReply: true },
+  normal: {},
+  quiet: { quiet: true },
+} as const satisfies Record<string, typeof ThreadDelivery.Type>;
 
-it.live.prop(
-  "F2 and F5: only opted-in owners trust forwarded originals; other owners receive labelled unverified mail without operator privileges or forced attention",
-  [Arbitrary.schema(OwnerCase)],
-  ([sample]) =>
+const ownerCases = (
+  ["normal", "quiet", "cc", "digest", "delegated", "noReply"] as const
+).flatMap((intent) =>
+  (["sender", "operator", "joel"] as const).flatMap((from) =>
+    [true, false].flatMap((trusted) =>
+      [true, false].map((encrypted) => ({ encrypted, from, intent, trusted }))
+    )
+  )
+);
+
+it.live.each(ownerCases)(
+  "F2 and F5: only opted-in owners trust forwarded originals; other owners receive labelled unverified mail without operator privileges or forced attention: $intent from $from, trusted $trusted, encrypted $encrypted",
+  (sample) =>
     Effect.gen(function* unconfiguredOwner() {
-      const delivery: typeof ThreadDelivery.Type = {
-        copy: sample.intent === "cc",
-        noReply: sample.intent === "noReply",
-        quiet: sample.intent === "quiet",
-      };
+      const delivery: typeof ThreadDelivery.Type = INTENTS[sample.intent];
 
-      if (sample.intent === "delegated") {
-        Object.assign(delivery, { delegatedTo: "another-owner" });
-      }
+      const kept =
+        !sample.trusted &&
+        (sample.intent === "delegated" || sample.intent === "noReply")
+          ? {}
+          : delivery;
 
       const claimed = {
         ...original(),
@@ -211,6 +220,13 @@ it.live.prop(
         sample.trusted ? "gateway" : undefined
       );
       expect(message.routedWake).toBeUndefined();
+      expect({
+        copy: message.copy,
+        delegatedTo: message.delegatedTo,
+        digestMinutes: message.digestMinutes,
+        noReply: message.noReply,
+        quiet: message.quiet,
+      }).toEqual(kept);
 
       if (!sample.trusted) {
         expect(renderInbound("ratking", message)).toContain(
@@ -223,7 +239,7 @@ it.live.prop(
       const expected = attend(
         {
           ...claimed,
-          ...delivery,
+          ...kept,
           from: sample.trusted ? sample.from : "gateway",
           verified: sample.trusted,
         },
@@ -238,5 +254,5 @@ it.live.prop(
       ).toEqual(expected);
       expect(result.outgoing).toHaveLength(0);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  { arbitrary: { runs: 12 }, timeout: 30_000 }
+  30_000
 );

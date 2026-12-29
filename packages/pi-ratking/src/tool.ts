@@ -36,6 +36,7 @@ import { IssuerError } from "@rat-king/ratking-client/issuer";
 import { Ask, Whoami } from "@rat-king/ratking-client/operations";
 import { outboxStatusLine } from "@rat-king/ratking-client/outbox-view";
 import { LexiconRecord } from "@rat-king/ratking-client/payload";
+import type { Inbound, InboundRecord } from "@rat-king/ratking-client/payload";
 import { literalPrompt } from "@rat-king/ratking-client/prompt";
 import { backupNotice, queuedText } from "@rat-king/ratking-client/queued";
 import type { Queued } from "@rat-king/ratking-client/queued";
@@ -59,11 +60,13 @@ import {
   findSecret,
   secretRefusalPrompt,
 } from "@rat-king/ratking-client/secret-guard";
+import { senderText } from "@rat-king/ratking-client/sender-text";
 import {
   oneEach,
   refParts,
   sharedReason,
 } from "@rat-king/ratking-client/shared-id";
+import { flatText, letterText } from "@rat-king/ratking-client/stranger-text";
 import { withSummaryLead } from "@rat-king/ratking-client/summary";
 import { ThreadControl } from "@rat-king/ratking-client/thread-routing";
 import {
@@ -753,6 +756,17 @@ const filterTest = Effect.fn("RatKing.filterTest")(function* filterTest(
   );
 });
 
+const readText = (received: Inbound | InboundRecord) => {
+  const text =
+    "record" in received
+      ? JSON.stringify(received.record, null, 2)
+      : received.body;
+
+  return received.verified
+    ? text
+    : `From ${senderText({ did: received.did, from: received.from, verified: false })} · id ${received.id}\n\n${letterText(false, text)}`;
+};
+
 const readMail = Effect.fn("RatKing.readMail")(function* readMail(
   id: string | undefined
 ) {
@@ -771,11 +785,7 @@ const readMail = Effect.fn("RatKing.readMail")(function* readMail(
   if (Result.isSuccess(local) && Option.isSome(local.success)) {
     const { received } = local.success.value;
 
-    return ok(
-      "record" in received
-        ? JSON.stringify(received.record, null, 2)
-        : received.body
-    );
+    return ok(readText(received));
   }
 
   return yield* inbox.value.readPage({ id, scope: "history" }).pipe(
@@ -813,11 +823,7 @@ const readMail = Effect.fn("RatKing.readMail")(function* readMail(
 
         const { received } = found;
 
-        return ok(
-          "record" in received
-            ? JSON.stringify(received.record, null, 2)
-            : received.body
-        );
+        return ok(readText(received));
       },
     })
   );
@@ -1051,7 +1057,8 @@ export const runAction = Effect.fn("RatKing.runAction")(function* runAction(
                       ...asks
                         .filter((ask) => ask.outbound === undefined)
                         .map(
-                          (ask) => `- ${ask.from} · ${ask.id} · ${ask.preview}`
+                          (ask) =>
+                            `- ${senderText(ask)} · ${ask.id} · ${ask.verified === false ? flatText(ask.preview) : ask.preview}`
                         ),
                       "**Outbound open asks:**",
                       ...asks.flatMap((ask) =>
@@ -1305,7 +1312,7 @@ export const runAction = Effect.fn("RatKing.runAction")(function* runAction(
             ...(recipientsOf(delivered).length > 1
               ? [receiptText("Delivered to", delivered), ""]
               : recipientWarningLines(delivered)),
-            `**Reply from ${reply.from}** (id ${reply.id}):\n${reply.body}`,
+            `**Reply from ${senderText(reply)}** (id ${reply.id}):\n${letterText(reply.verified, reply.body)}`,
           ].join("\n"),
           {
             id: delivered.id,
