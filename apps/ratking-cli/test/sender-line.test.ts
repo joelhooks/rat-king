@@ -102,9 +102,12 @@ const check = (sample: SampleValue) => {
   const via =
     sample.router === undefined || sample.record ? "" : " · via router";
 
-  const text = sample.text === "hello" ? "hello" : "hello 🐀 from gateway";
+  const sealed =
+    sample.verified && sample.encrypted && via === "" ? " · sealed" : "";
 
-  const line = `🐀 ${verbOf(sample)} ${senderOf(sample)}${via} · 3n5qx6hj · ${sample.record ? "26 bytes" : text}${sample.encrypted ? "" : " · plaintext"}`;
+  const text = `${sample.verified ? "" : "> "}${sample.text === "hello" ? "hello" : "hello 🐀 from gateway"}`;
+
+  const line = `🐀 ${verbOf(sample)} ${senderOf(sample)}${via}${sealed} · 3n5qx6hj · ${sample.record ? "26 bytes" : text}${sample.encrypted ? "" : " · plaintext"}`;
 
   expect(inboxLine(mail)).toBe(line);
   expect(readLines(mail)[0]).toBe(line);

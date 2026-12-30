@@ -5,6 +5,7 @@ import type { RelaySettingValue } from "./config.ts";
 import { addressedElsewhere } from "./name.ts";
 import { Kind, PassSource } from "./payload.ts";
 import type { Inbound, InboundRecord, LexiconRecordValue } from "./payload.ts";
+import { legFacts } from "./sealed-text.ts";
 import { mailKey, realId } from "./shared-id.ts";
 import type { MailRef } from "./shared-id.ts";
 
@@ -23,6 +24,7 @@ export const RelayRecord = Schema.Struct({
   label: Schema.NullOr(Schema.String),
   quiet: Schema.optionalKey(Schema.Literal(true)),
   replyTo: Schema.NullOr(Schema.String),
+  sealed: Schema.optionalKey(Schema.Boolean),
   summary: Schema.NullOr(Schema.String),
   thread: Schema.optionalKey(Schema.String),
   to: Schema.optionalKey(Schema.String),
@@ -113,6 +115,10 @@ export const relayRecord = (
 
   if (inbound.to !== undefined) {
     Object.assign(record, { to: inbound.to });
+  }
+
+  if (inbound.relay?.sealed === false) {
+    Object.assign(record, { sealed: false });
   }
 
   return record;
@@ -231,6 +237,7 @@ export const projectRelay = (
           did: inbound.did,
           encrypted: record.encrypted,
           name: config.name,
+          ...legFacts(record, inbound.encrypted),
         },
         routedCopy: copy,
         routedWake: config.mode === "front" && !copy,

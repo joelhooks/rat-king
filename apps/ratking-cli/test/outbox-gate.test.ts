@@ -126,6 +126,7 @@ const queuedSend = Schema.fromJsonString(
       deliverBy: Schema.String,
       id: Schema.String,
       outbox: Schema.Int,
+      sealed: Schema.Boolean,
       to: Schema.String,
     }),
   })
@@ -135,12 +136,16 @@ const LIVE_PID = 4242;
 
 const DEAD_PID = 4343;
 
-const Reader = Schema.Literals(["none", "live", "dead"]);
-
-it.live.prop(
-  "a CLI send the mailbox cannot confirm queues only when a live reader for that name runs on this host, and pending then delivers it once under the same id; otherwise it stays a loud exit 3 with nothing parked",
-  [Reader],
-  ([reader]) =>
+it.live.each([
+  ["none", true],
+  ["none", false],
+  ["live", true],
+  ["live", false],
+  ["dead", true],
+  ["dead", false],
+] as const)(
+  "a CLI send the mailbox cannot confirm queues only when a live reader for that name runs on this host, and pending then delivers it once under the same id; otherwise it stays a loud exit 3 with nothing parked; the queued receipt says whether the letter is sealed (reader: %s, sealed: %s)",
+  ([reader, encrypt]) =>
     Effect.gen(function* gate() {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -213,7 +218,14 @@ it.live.prop(
           )
         );
 
-      yield* cli(["send", "--to", "peer", "--body", "hello"]);
+      yield* cli([
+        "send",
+        "--to",
+        "peer",
+        "--body",
+        "hello",
+        ...(encrypt ? ["--encrypt"] : []),
+      ]);
 
       const { exitCode } = process;
       process.exitCode = undefined;
@@ -251,6 +263,7 @@ it.live.prop(
         });
 
       if (receipt !== undefined) {
+        expect(receipt.queued.sealed).toBe(encrypt);
         yield* check({
           deliverBy: receipt.queued.deliverBy,
           id: receipt.queued.id,
@@ -278,5 +291,5 @@ it.live.prop(
         yield* Outbox.count(Outbox.outboxPaths(path, state, "tester"))
       ).toBe(0);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  { arbitrary: { runs: 6 }, timeout: 60_000 }
+  60_000
 );

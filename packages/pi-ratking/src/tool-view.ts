@@ -6,6 +6,7 @@ import {
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { Recipients } from "@rat-king/ratking-client/delivery";
+import { sealedFacts } from "@rat-king/ratking-client/sealed-text";
 import { senderNote } from "@rat-king/ratking-client/sender-text";
 import { Schema } from "effect";
 
@@ -255,6 +256,7 @@ const ReceiptDetails = Schema.Struct({
   id: Schema.String,
   recipients: Schema.optionalKey(Recipients),
   replyId: Schema.optionalKey(Schema.String),
+  sealed: Schema.optionalKey(Schema.Boolean),
   seq: Schema.optionalKey(Schema.Number),
   to: Schema.optionalKey(Schema.String),
 });
@@ -414,6 +416,7 @@ const receiptLines = (
   const [headline = "", ...facts] = receiptRows(
     [
       ...parties,
+      ...sealedFacts(details.sealed).map((fact) => theme.fg("dim", fact)),
       ...(waiting ? ["waiting for the reply"] : []),
       ...trimNote(input.text),
       ...timing(input),

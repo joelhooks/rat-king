@@ -7,6 +7,7 @@ import type { SettingsValue, ThreadRoutingValue } from "./config.ts";
 import { AgentName, Did } from "./name.ts";
 import type { Inbound, InboundRecord } from "./payload.ts";
 import { RelayRecord, relayedInbound, relayRecord } from "./relay.ts";
+import { legFacts } from "./sealed-text.ts";
 import { realId } from "./shared-id.ts";
 
 export const ThreadOperation = Schema.Literals([
@@ -189,6 +190,7 @@ export const projectThread = (
           did: inbound.did,
           encrypted: record.original.encrypted,
           name: inbound.from,
+          ...legFacts(record.original, inbound.encrypted),
         },
         to: ownName,
       };

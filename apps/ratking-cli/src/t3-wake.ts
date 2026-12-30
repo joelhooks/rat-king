@@ -1073,37 +1073,61 @@ export const t3 = (binary: string, base: string) => {
     current: Snapshot,
     thread: typeof ThreadView.Type
   ) =>
-    current?.fallbackReason === "background work may hold completion" &&
-    current.status === "completed" &&
-    current.completed_at !== null &&
+    (current?.fallbackReason === "background work may hold completion" ||
+      current?.fallbackReason ===
+        "latest run was cancelled before it started") &&
+    current.begunStatus === "completed" &&
+    current.begunCompletedAt !== null &&
     thread.status === "waiting" &&
     thread.activeRunId === null &&
     thread.pendingRequestCount === 0 &&
     (thread.pendingQuestionRequestIds?.length ?? 0) === 0;
+
+  const pastNeverStarted = (
+    current: Snapshot,
+    thread: typeof ThreadView.Type
+  ): typeof ThreadView.Type =>
+    current !== null &&
+    current.begunStatus === "completed" &&
+    thread.latestRunId === current.begunRunId
+      ? {
+          ...thread,
+          latestRunId: current.run_id,
+          status: idle.has(thread.status) ? current.status : thread.status,
+        }
+      : thread;
 
   const fallbackReason = (row: Snapshot) =>
     row?.unknownRunStatus === 1
       ? "projection contains an unknown run status"
       : (row?.fallbackReason ?? "projection row or fields unavailable");
 
+  const statusReleased = (
+    wait: BackgroundWait | undefined,
+    gate: Gate | undefined,
+    current: Snapshot
+  ) => (releasedBy(wait, gate) ? current?.status : undefined);
+
   const proveFallback = Effect.fn("T3Relay.proveFallback")(
     function* proveFallback({
       gate,
       projection: latest,
       quietMs,
-      released,
+      releasedAs,
       thread,
       wait,
     }: {
       readonly gate: Gate | undefined;
       readonly projection: typeof Projection.Type;
       readonly quietMs: number;
-      readonly released: boolean;
+      readonly releasedAs: string | undefined;
       readonly thread: typeof ThreadView.Type;
       readonly wait: BackgroundWait | undefined;
     }) {
-      const settled = released ? { ...thread, status: "completed" } : thread;
-      const waiting = released ? undefined : wait;
+      const settled =
+        releasedAs === undefined ? thread : { ...thread, status: releasedAs };
+
+      const waiting = releasedAs === undefined ? wait : undefined;
 
       const proof = wakeCheck({
         now: yield* Clock.currentTimeMillis,
@@ -1159,9 +1183,11 @@ export const t3 = (binary: string, base: string) => {
       `T3 wake check falling back to thread show: ${reason} (${gate?.seat ?? threadId})`
     );
 
-    const thread = yield* show(threadId, gate === undefined ? 90_000 : 15_000);
+    const shown = yield* show(threadId, gate === undefined ? 90_000 : 15_000);
 
     const current = yield* wakeProjection(threadId);
+
+    const thread = pastNeverStarted(current, shown);
 
     const latest = current ?? (yield* projection(threadId));
 
@@ -1186,7 +1212,7 @@ export const t3 = (binary: string, base: string) => {
       ? taskWait(thread.pendingBackgroundTasks ?? [])
       : undefined;
 
-    const released = releasedBy(wait, gate);
+    const releasedAs = statusReleased(wait, gate, current);
 
     if (
       gate !== undefined &&
@@ -1204,7 +1230,7 @@ export const t3 = (binary: string, base: string) => {
       gate,
       projection: latest,
       quietMs: yield* quietBehind(wait, gate, threadId, quietMs),
-      released,
+      releasedAs,
       thread,
       wait,
     });

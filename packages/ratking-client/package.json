@@ -17,6 +17,7 @@
     "./session-markers": "./src/session-markers.ts",
     "./standing": "./src/standing.ts",
     "./record-type": "./src/record-type.ts",
+    "./sealed-text": "./src/sealed-text.ts",
     "./sender-text": "./src/sender-text.ts",
     "./sent": "./src/sent.ts",
     "./shared-id": "./src/shared-id.ts",

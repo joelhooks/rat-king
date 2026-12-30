@@ -1,5 +1,7 @@
 import * as Schema from "effect/Schema";
 
+import { sealedSentence } from "./sealed-text.ts";
+
 export const QUEUED_LINE = "queued: will deliver when the mailbox is back";
 
 export class Queued extends Schema.TaggedError<Queued>()("Queued", {
@@ -8,11 +10,12 @@ export class Queued extends Schema.TaggedError<Queued>()("Queued", {
   id: Schema.String,
   outbox: Schema.Int,
   reason: Schema.String,
+  sealed: Schema.optionalKey(Schema.Boolean),
   to: Schema.String,
 }) {}
 
 export const queuedText = (queued: Queued) =>
-  `${QUEUED_LINE} (id ${queued.id} to ${queued.to}; ${queued.outbox} in the outbox, gives up at ${queued.deliverBy}). Do not resend.`;
+  `${QUEUED_LINE} (id ${queued.id} to ${queued.to}; ${queued.outbox} in the outbox, gives up at ${queued.deliverBy}). Do not resend.${sealedSentence(queued.sealed)}`;
 
 const connection = "Mailbox connection failed";
 

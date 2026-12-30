@@ -8,6 +8,8 @@ import {
 } from "@rat-king/ratking-client/payload";
 import type { Inbound } from "@rat-king/ratking-client/payload";
 import { relayRecord } from "@rat-king/ratking-client/relay";
+import { isSealed } from "@rat-king/ratking-client/sealed-text";
+import { projectThread } from "@rat-king/ratking-client/thread-routing";
 import type { ThreadDelivery } from "@rat-king/ratking-client/thread-routing";
 import { Arbitrary, Effect, Option, Schema } from "effect";
 import { expect } from "vitest";
@@ -144,6 +146,83 @@ it.live.prop(
       }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 24 }, timeout: 30_000 }
+);
+
+it.effect.prop(
+  "a router passes on that a relay sent a sealed letter open, still encrypts it, and the lane shows no word",
+  [Schema.Boolean, Schema.Boolean],
+  ([first, second]) =>
+    Effect.gen(function* passesOn() {
+      const claim = {
+        body: JSON.stringify({
+          $type: "sh.mschf.ratking.thread#control",
+          op: "claim",
+          thread: root,
+        }),
+        encrypted: true,
+        from: "alpha",
+      };
+
+      const result = yield* receiverFixture(
+        [
+          claim,
+          {
+            body: JSON.stringify(
+              relayRecord(original("sender", "hello"), first)
+            ),
+            encrypted: second,
+            from: "gateway",
+          },
+        ],
+        {
+          relays: [
+            {
+              fallbackMinutes: 10,
+              mode: "copy",
+              name: "gateway",
+              to: "tester",
+            },
+          ],
+          threadRouting: [{ name: "tester", senders: ["sender"] }],
+        }
+      );
+
+      const passed = result.outgoing.filter(({ body }) =>
+        body.includes("thread#message")
+      );
+
+      expect(passed).toHaveLength(1);
+
+      for (const { body, encrypted } of passed) {
+        const record = yield* Schema.decodeEffect(RecordJson)(body);
+        expect(encrypted).toBe(first);
+
+        const lane = Option.getOrThrow(
+          projectThread(
+            { relays: [], threadRouting: [{ name: "tester" }] },
+            "alpha",
+            {
+              did: didOf("tester"),
+              encrypted,
+              from: "tester",
+              id: "3m7x2ka4xv22b",
+              record,
+              replyTo: Option.none(),
+              verified: true,
+            }
+          )
+        );
+
+        expect(isSealed(lane)).toBe(first && second);
+        expect(Object.entries(lane.threadRouter ?? {})).toEqual([
+          ["did", didOf("tester")],
+          ["encrypted", first],
+          ["name", "tester"],
+          ...(first && !second ? [["sealed", false]] : []),
+        ]);
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 8 }, timeout: 30_000 }
 );
 
 const INTENTS = {

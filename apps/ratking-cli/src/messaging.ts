@@ -115,9 +115,13 @@ const deliveredDocument = (delivered: Delivered) => {
   );
 
   return withField(
-    withField(receipt, "directoryUnchecked", delivered.directoryUnchecked),
-    "droppedCc",
-    delivered.droppedCc
+    withField(
+      withField(receipt, "directoryUnchecked", delivered.directoryUnchecked),
+      "droppedCc",
+      delivered.droppedCc
+    ),
+    "sealed",
+    delivered.sealed
   );
 };
 
@@ -127,12 +131,16 @@ const queuedReport = (verb: string) => (queued: Queued) =>
       (now) =>
         ({
           document: {
-            queued: {
-              deliverBy: queued.deliverBy,
-              id: queued.id,
-              outbox: queued.outbox,
-              to: queued.to,
-            },
+            queued: withField(
+              {
+                deliverBy: queued.deliverBy,
+                id: queued.id,
+                outbox: queued.outbox,
+                to: queued.to,
+              },
+              "sealed",
+              queued.sealed
+            ),
           },
           lines: queuedLines(verb, queued, now),
         }) satisfies Report

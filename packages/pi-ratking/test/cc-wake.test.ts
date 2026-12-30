@@ -254,7 +254,7 @@ it.live.prop(
         expect(delivered.isError).toBe(false);
         expect(envelopes).toHaveLength(2);
         expect(delivered.text.split("\n")).toEqual([
-          `Delivered over Rat King (id ${sent.id}, seq ${sent.seq}).`,
+          `Delivered over Rat King (id ${sent.id}, seq ${sent.seq}). Not sealed.`,
           "crew/alpha: woken (to).",
           "crew/bravo: quiet copy, no wake (cc: shows next turn or at its digest).",
         ]);

@@ -81,6 +81,9 @@ const isVerified = ({ sender, verified }: LetterValue) =>
 const viaOf = (letter: LetterValue) =>
   isRouted(letter) ? " · via router" : "";
 
+const sealedOf = (letter: LetterValue) =>
+  isVerified(letter) && letter.encrypted ? " · sealed" : "";
+
 const mailOf = (
   { cc, delegated, gist, kind, letter, long, strange, summary }: SampleValue,
   index: number
@@ -156,7 +159,8 @@ it.prop(
       const copy = inbound.cc ? "🐀 cc" : "🐀";
       const glyph = inbound.kind === "reply" ? "🐀 reply" : copy;
       const summary = Option.isSome(inbound.summary);
-      const via = viaOf(letter);
+      const mark = isVerified(letter) ? "" : "> ";
+      const via = `${viaOf(letter)}${sealedOf(letter)}`;
       const [heading = ""] = held.content.split("\n");
 
       if (!isVerified(letter)) {
@@ -168,11 +172,12 @@ it.prop(
         heading.startsWith(`**${glyph} from ${titled}** · id ${held.id}`)
       ).toBe(true);
       expect(heading.includes(" · via router")).toBe(isRouted(letter));
+      expect(heading.endsWith(" · sealed")).toBe(sealedOf(letter) !== "");
       expect(timed[index]).toBe(
-        `- ${titled}${via} · id ${held.id}${handled} · ${shortGist(gist, !summary).replaceAll("\n", " ")}`
+        `- ${titled}${via} · id ${held.id}${handled} · ${mark}${shortGist(gist, !summary).replaceAll("\n", " ")}`
       );
       expect(away[index]).toBe(
-        `- ${short}${via} · ${gist.replaceAll(/\s+/gu, " ").slice(0, 160)} · id ${held.id}`
+        `- ${short}${via} · ${`${mark}${gist.replaceAll(/\s+/gu, " ")}`.slice(0, 160)} · id ${held.id}`
       );
     }
   },
@@ -251,7 +256,7 @@ it.prop(
       const text = sample.summary ? gist : inbound.body;
 
       const row = truncateToWidth(
-        `${callsign}${viaOf(letter)} · ${text.replaceAll(/\s+/gu, " ")}`,
+        `${callsign}${viaOf(letter)}${sealedOf(letter)} · ${text.replaceAll(/\s+/gu, " ")}`,
         width - 4,
         "…"
       );
@@ -336,10 +341,11 @@ it.effect.prop(
       const name = verified ? "gateway" : NOTE;
 
       const strangers = verified ? {} : { did: SENDER, verified: false };
+      const said = `${verified ? "" : "> "}a watch · ${status}`;
 
       expect(result.customType).toBe("ratking_wake");
       expect(result.content.split("\n")[1]).toBe(
-        `- ${name} · a watch · ${status} · id wake-letter`
+        `- ${name} · ${said} · id wake-letter`
       );
       expect(mailIn(result)).toStrictEqual([
         {
@@ -355,7 +361,7 @@ it.effect.prop(
 
       const rows = view(result, expanded, digestView);
       expect(
-        rows.filter((row) => row.trim().startsWith(`${name} · a watch`))
+        rows.filter((row) => row.trim().startsWith(`${name} · ${said}`))
       ).toHaveLength(1);
       expect(rows.filter((row) => row.includes(`from ${name}`))).toHaveLength(
         expanded ? 1 : 0
@@ -678,7 +684,9 @@ it("a row without a DID still says that the name is unverified", () => {
     })
   );
 
-  expect(rows[1]).toBe("    gateway (unverified name; sender unknown) · hello");
+  expect(rows[1]).toBe(
+    "    gateway (unverified name; sender unknown) · > hello"
+  );
 });
 
 it.effect.prop(

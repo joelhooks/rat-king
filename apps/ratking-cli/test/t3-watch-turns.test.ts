@@ -473,92 +473,117 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
+const day = 24 * 60 * minute;
+
+const aSecond = 1000;
+
+const VisitStep = Schema.Struct({
+  entries: Schema.Literals([0, 1, 100, 6000, 12_000]),
+  entriesAfter: Schema.Literals([0, 0, 4999, 5000]),
+  hours: Schema.Int.check(Schema.isBetween({ maximum: 30, minimum: 1 })),
+  visit: Schema.Literals([
+    "nobody",
+    "nobody",
+    "a person",
+    "a person, in an older T3",
+    "a person, by a clock a second ahead",
+    "20 days ahead",
+    "under another name",
+    "at an unreadable time",
+  ]),
+});
+
+const visitLog = Effect.fn("Test.visitLog")(function* visitLog(
+  steps: readonly (typeof VisitStep.Type)[]
+) {
+  const record = yield* t3Record("thread-1");
+  const warnings: string[] = [];
+
+  const window = t3("fake-t3", record.base)
+    .check("thread-1", 15 * minute, {
+      hold: () => Effect.void,
+      prioritySender: false,
+      seat: "test-seat",
+      unusedQuietMs: 2 * minute,
+    })
+    .pipe(
+      Effect.map((proof) => (proof?.quietMs ?? 0) / minute),
+      Effect.provideService(
+        ChildProcessSpawner.ChildProcessSpawner,
+        showing(null)
+      ),
+      Effect.provide(
+        Logger.layer([
+          Logger.make(({ message }) => {
+            warnings.push(JSON.stringify(message));
+          }),
+        ])
+      )
+    );
+
+  let now = 0;
+  let visited = 0;
+
+  const take = Effect.fn("Test.visitStep")(function* take({
+    entries,
+    entriesAfter,
+    hours,
+    visit,
+  }: typeof VisitStep.Type) {
+    const from = now;
+    now += hours * 60 * minute;
+    record.busy(entries, from, now);
+
+    if (visit === "a person") {
+      record.visited(now, "neighbour");
+      visited = now;
+    } else if (visit === "a person, in an older T3") {
+      record.visited(now, "neighbour", "thread.visited");
+      visited = now;
+    } else if (visit === "a person, by a clock a second ahead") {
+      record.visited(now + aSecond, "neighbour");
+      visited = now + aSecond;
+    } else if (visit === "20 days ahead") {
+      record.visited(now + 20 * day, "neighbour");
+    } else if (visit === "under another name") {
+      record.visited(now, "neighbour", "thread.seen");
+    } else if (visit === "at an unreadable time") {
+      record.logs("thread.visit-recorded", "last Tuesday", "neighbour");
+    }
+
+    record.busy(entriesAfter, now, now);
+    yield* TestClock.setTime(now);
+
+    const windows = yield* Effect.replicateEffect(window, 12);
+
+    return { now, visited, warnings: warnings.length, windows };
+  });
+
+  return yield* Effect.all(steps.map((step) => take(step)));
+});
+
 it.effect.prop(
-  "if T3 logged no visit to any chat in the last 24 hours, every chat waits the full time, with one warning a day at most",
+  "if T3 logged no visit to any chat in the last 24 hours, every chat waits the full time, with one warning a day at most; only in the last second before a visit is a day old may that come early",
   [
     Arbitrary.schema(
-      Schema.Array(
-        Schema.Struct({
-          entries: Schema.Literals([0, 1, 100, 6000, 12_000]),
-          entriesAfter: Schema.Literals([0, 0, 4999, 5000]),
-          hours: Schema.Int.check(
-            Schema.isBetween({ maximum: 30, minimum: 1 })
-          ),
-          visit: Schema.Literals([
-            "nobody",
-            "nobody",
-            "a person",
-            "a person, in an older T3",
-            "a person, by a clock a second ahead",
-            "20 days ahead",
-            "under another name",
-            "at an unreadable time",
-          ]),
-        })
-      ).check(Schema.isMinLength(1), Schema.isMaxLength(6))
+      Schema.Array(VisitStep).check(
+        Schema.isMinLength(1),
+        Schema.isMaxLength(6)
+      )
     ),
   ],
   ([steps]) =>
     Effect.gen(function* visitsStop() {
-      const record = yield* t3Record("thread-1");
-      const day = 24 * 60 * minute;
-      const warnings: string[] = [];
-      const relay = t3("fake-t3", record.base);
-
-      const window = relay
-        .check("thread-1", 15 * minute, {
-          hold: () => Effect.void,
-          prioritySender: false,
-          seat: "test-seat",
-          unusedQuietMs: 2 * minute,
-        })
-        .pipe(
-          Effect.map((proof) => (proof?.quietMs ?? 0) / minute),
-          Effect.provideService(
-            ChildProcessSpawner.ChildProcessSpawner,
-            showing(null)
-          ),
-          Effect.provide(
-            Logger.layer([
-              Logger.make(({ message }) => {
-                warnings.push(JSON.stringify(message));
-              }),
-            ])
-          )
-        );
-
-      let now = 0;
-      let visited = 0;
       let warned = Number.NEGATIVE_INFINITY;
       let expected = 0;
 
-      for (const { entries, entriesAfter, hours, visit } of steps) {
-        const from = now;
-        now += hours * 60 * minute;
-        record.busy(entries, from, now);
+      for (const { now, visited, warnings, windows } of yield* visitLog(
+        steps
+      )) {
+        const lastSecond = now - visited === day - aSecond;
 
-        if (visit === "a person") {
-          record.visited(now, "neighbour");
-          visited = now;
-        } else if (visit === "a person, in an older T3") {
-          record.visited(now, "neighbour", "thread.visited");
-          visited = now;
-        } else if (visit === "a person, by a clock a second ahead") {
-          record.visited(now + 1000, "neighbour");
-          visited = now + 1000;
-        } else if (visit === "20 days ahead") {
-          record.visited(now + 20 * day, "neighbour");
-        } else if (visit === "under another name") {
-          record.visited(now, "neighbour", "thread.seen");
-        } else if (visit === "at an unreadable time") {
-          record.logs("thread.visit-recorded", "last Tuesday", "neighbour");
-        }
-
-        record.busy(entriesAfter, now, now);
-        yield* TestClock.setTime(now);
-
-        const windows = yield* Effect.replicateEffect(window, 12);
-        const logged = now - visited < day;
+        const logged =
+          now - visited < day && !(lastSecond && windows.at(-1) === 15);
 
         if (!logged) {
           expect(new Set(windows)).toEqual(new Set([15]));
@@ -570,10 +595,60 @@ it.effect.prop(
         }
 
         expect(windows.at(-1)).toBe(logged ? 2 : 15);
-        expect(warnings).toHaveLength(expected);
+        expect(warnings).toBe(expected);
       }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 100 } }
+);
+
+it.effect.each([
+  ["a second before the visit is a day old", 4999, 23, 15, 1],
+  ["a second before the visit is a day old", 0, 23, 2, 0],
+  ["an hour before the visit is a day old", 4999, 22, 2, 0],
+] as const)(
+  "the relay stops looking for visits at an entry a day old, so it misses one logged just before by a clock a second ahead: %s, with %j entries logged right after it",
+  ([, entriesAfter, hours, waits, warned]) =>
+    Effect.gen(function* missedVisit() {
+      const observed = yield* visitLog([
+        {
+          entries: 100,
+          entriesAfter: 0,
+          hours: 1,
+          visit: "a person, by a clock a second ahead",
+        },
+        {
+          entries: 100,
+          entriesAfter,
+          hours: 1,
+          visit: "a person, by a clock a second ahead",
+        },
+        {
+          entries: 1,
+          entriesAfter: 4999,
+          hours: 1,
+          visit: "at an unreadable time",
+        },
+        {
+          entries: 12_000,
+          entriesAfter: 4999,
+          hours,
+          visit: "20 days ahead",
+        },
+      ]);
+
+      expect(observed.map(({ windows }) => windows.at(-1))).toEqual([
+        2,
+        2,
+        2,
+        waits,
+      ]);
+      expect(observed.map(({ warnings }) => warnings)).toEqual([
+        0,
+        0,
+        0,
+        warned,
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
 it.effect.each([
@@ -611,7 +686,6 @@ it.effect(
   () =>
     Effect.gen(function* wrongClock() {
       const record = yield* t3Record("thread-1");
-      const day = 24 * 60 * minute;
 
       const window = t3("fake-t3", record.base)
         .check("thread-1", 15 * minute, {

@@ -14,6 +14,7 @@ import {
 import type { PendingAskValue } from "./asks.ts";
 import { inboundReply, PassSource, RelaySource } from "./payload.ts";
 import type { Inbound } from "./payload.ts";
+import { isSealed } from "./sealed-text.ts";
 import { fromTheFuture, localId, oneEach, realId } from "./shared-id.ts";
 
 export interface Reply {
@@ -21,6 +22,7 @@ export interface Reply {
   readonly from: string;
   readonly did: string;
   readonly body: string;
+  readonly sealed?: boolean;
   readonly verified: boolean;
 }
 
@@ -407,6 +409,7 @@ const makeThreads = Effect.sync((): ThreadsApi => {
           did: inbound.did,
           from: inbound.from,
           id: inbound.id,
+          sealed: isSealed(inbound),
           verified: inbound.verified,
         });
       }),

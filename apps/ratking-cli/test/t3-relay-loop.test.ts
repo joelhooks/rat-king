@@ -2618,6 +2618,452 @@ const inProjection = (base: string, change: (db: DatabaseSync) => void) => {
   }
 };
 
+const Past = Schema.Struct({
+  kind: Schema.Literals([
+    "completed",
+    "failed",
+    "interrupted",
+    "cancelled after it started",
+    "cancelled before it started",
+    "cancelled while the run before it went on",
+    "queued",
+  ]),
+  minutes: Schema.Int.check(Schema.isBetween({ maximum: 5, minimum: 1 })),
+});
+
+interface PastRun {
+  readonly begun: boolean;
+  readonly endedAt: number | null;
+  readonly id: string;
+  readonly status: string;
+}
+
+const pastStart = "1969-12-31T22:00:00.000Z";
+
+const pastRuns = (history: readonly (typeof Past.Type)[]) => {
+  const runs: PastRun[] = [];
+  let end = Date.parse(pastStart);
+
+  for (const [index, { kind, minutes }] of history.entries()) {
+    const steered = kind === "cancelled while the run before it went on";
+    const queued = kind === "queued";
+
+    if (!steered && !queued) {
+      end += minutes * 60_000;
+    }
+
+    runs.push({
+      begun: kind !== "cancelled before it started" && !steered,
+      endedAt: queued ? null : end - (steered ? 1 : 0),
+      id: `run-${index + 1}`,
+      status: kind.startsWith("cancelled") ? "cancelled" : kind,
+    });
+  }
+
+  return runs;
+};
+
+const shownByT3 = (runs: readonly PastRun[]) =>
+  runs.findLast(
+    (run, index) =>
+      run.begun ||
+      !runs
+        .slice(0, index)
+        .some(
+          ({ endedAt, status }) =>
+            status !== "queued" && (endedAt ?? 0) >= (run.endedAt ?? 0)
+        )
+  );
+
+const statusInT3 = (shown: PastRun, watched: boolean) =>
+  watched && shown.status !== "queued" && shown.status !== "failed"
+    ? "waiting"
+    : shown.status;
+
+interface Meanwhile {
+  change?: () => void;
+}
+
+const pastRig = (
+  runs: readonly PastRun[],
+  watched: boolean,
+  namedByT3 = shownByT3(runs)?.id ?? null,
+  meanwhile: Meanwhile = {}
+) =>
+  Effect.gen(function* seedPast() {
+    const base = yield* sendFixture((db) => {
+      db.exec("DELETE FROM orchestration_v2_projection_runs");
+
+      if (watched) {
+        db.prepare(
+          "UPDATE orchestration_v2_projection_threads SET payload_json = ?"
+        ).run(
+          JSON.stringify({ pullRequests: [{ watch: { checksPending: true } }] })
+        );
+      }
+
+      const insert = db.prepare(
+        "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?, ?)"
+      );
+
+      for (const [index, { begun, endedAt, id, status }] of runs.entries()) {
+        insert.run(
+          thread,
+          id,
+          index + 1,
+          status,
+          endedAt === null
+            ? null
+            : DateTime.formatIso(DateTime.makeUnsafe(endedAt)),
+          JSON.stringify({
+            startedAt: begun && status !== "queued" ? pastStart : null,
+          })
+        );
+      }
+
+      insert.run(
+        "another-thread",
+        "run-elsewhere",
+        runs.length + 1,
+        "failed",
+        pastStart,
+        JSON.stringify({ startedAt: pastStart })
+      );
+    });
+
+    const shown = shownByT3(runs);
+    const sends: string[] = [];
+
+    const spawner = ChildProcessSpawner.make((command) =>
+      Effect.sync(() => {
+        if (
+          ChildProcess.isStandardCommand(command) &&
+          command.args[1] === "show"
+        ) {
+          meanwhile.change?.();
+
+          return fakeExit(
+            0,
+            JSON.stringify({
+              thread: {
+                activeRunId: null,
+                archived: false,
+                latestRunId: namedByT3,
+                pendingBackgroundTasks:
+                  watched && shown?.status !== "queued" ? [watchTask] : [],
+                pendingRequestCount: 0,
+                status:
+                  shown === undefined ? "idle" : statusInT3(shown, watched),
+                threadId: thread,
+              },
+            })
+          );
+        }
+
+        sends.push("send");
+
+        return fakeExit(
+          0,
+          JSON.stringify({
+            delivery: "started",
+            runId: "new",
+            threadId: thread,
+          })
+        );
+      })
+    );
+
+    return { base, sends, shown, spawner };
+  });
+
+const wakesAfter = (runs: readonly PastRun[], watched: boolean) => {
+  const latest = runs.at(-1);
+  const shown = shownByT3(runs);
+  const begun = runs.findLast((run) => run.begun);
+
+  if (
+    latest === undefined ||
+    shown === undefined ||
+    runs.some(({ status }) => status === "queued")
+  ) {
+    return false;
+  }
+
+  if (begun?.status === "completed") {
+    return shown === latest || shown === begun;
+  }
+
+  return shown === latest && (!watched || shown.status === "failed");
+};
+
+it.effect.prop(
+  "a run cancelled before it started never hides the run that did: urgent mail starts a turn exactly when T3 is idle behind a completed run, and ordinary mail names what it waits for",
+  [
+    Arbitrary.schema(
+      Schema.Array(Past).check(Schema.isMinLength(1), Schema.isMaxLength(5))
+    ),
+    Schema.Boolean,
+  ],
+  ([history, watched]) =>
+    Effect.gen(function* looksPast() {
+      const runs = pastRuns(history);
+      const { base, sends, spawner } = yield* pastRig(runs, watched);
+
+      yield* Effect.gen(function* checks() {
+        const adapter = t3("fake-t3", base);
+        const holds: string[] = [];
+
+        const gate = {
+          hold: (reason: string) =>
+            Effect.sync(() => {
+              holds.push(reason);
+            }),
+          prioritySender: false,
+          seat: "example/seat",
+        };
+
+        const wakes = wakesAfter(runs, watched);
+
+        const proof = yield* adapter.check(thread, 0, {
+          ...gate,
+          urgent: true,
+        });
+
+        const sent =
+          proof === null ? null : yield* adapter.send(thread, "mail", proof);
+
+        expect(sent !== null).toBe(wakes);
+        expect(sends).toHaveLength(wakes ? 1 : 0);
+
+        if (
+          wakes &&
+          watched &&
+          runs.findLast((run) => run.begun)?.status === "completed"
+        ) {
+          expect(yield* adapter.check(thread, 0, gate)).toBeNull();
+          expect(holds).toEqual(["waiting on a pull request watch"]);
+        }
+      }).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner)
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 400 }, timeout: 60_000 }
+);
+
+it.effect.each([
+  ["cancelled before it started", true, "an ask reply", 0],
+  ["cancelled while the run before it went on", true, "an ask reply", 0],
+  ["cancelled before it started", true, "ordinary mail", 30],
+  ["cancelled while the run before it went on", true, "ordinary mail", 30],
+  ["cancelled while the run before it went on", false, "ordinary mail", 0],
+] as const)(
+  "after a run that was %s (watching a pull request: %s), %s starts a turn after %s minutes and no notice is sent",
+  ([kind, watched, form, minutes]) =>
+    Effect.gen(function* pastCancelled() {
+      const { base, sends, spawner } = yield* pastRig(
+        pastRuns([
+          { kind: "completed", minutes: 1 },
+          { kind, minutes: 1 },
+        ]),
+        watched
+      );
+
+      const adapter = t3("fake-t3", base);
+
+      const { actual, add, loop, state } = yield* modelRig(record, (id) =>
+        Effect.succeed(id === "our-ask")
+      );
+
+      state.check = adapter.check;
+      state.send = adapter.send;
+      state.wake = "on";
+      yield* Effect.forkScoped(
+        loop.pipe(
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            spawner
+          )
+        )
+      );
+      yield* tick;
+      yield* add(
+        1,
+        "peer",
+        "verified",
+        form === "an ask reply" ? { replyTo: "our-ask" } : {}
+      );
+
+      if (minutes > 0) {
+        yield* TestClock.adjust(`${minutes - 1} minutes`);
+        expect(sends).toEqual([]);
+        yield* TestClock.adjust("75 seconds");
+      } else {
+        yield* tick;
+      }
+
+      expect(sends).toEqual(["send"]);
+      expect(actual.acked).toEqual([1]);
+      expect(actual.notices).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
+  ["T3 names a run that isn't the last one that began", {}, {}, "stale", false],
+  ["the completed run has no end", { endedAt: null }, {}, "run-1", false],
+  ["the cancelled run has no end", {}, { endedAt: null }, "run-1", false],
+  ["a queued run stands between the two", {}, {}, "run-3", true],
+] as const)(
+  "an ask reply stays held when %s",
+  ([, first, second, named, queued]) =>
+    Effect.gen(function* stillHeld() {
+      const [completed, waiting, cancelled] = pastRuns([
+        { kind: "completed", minutes: 1 },
+        { kind: "queued", minutes: 1 },
+        { kind: "cancelled before it started", minutes: 1 },
+      ]);
+
+      if (
+        completed === undefined ||
+        waiting === undefined ||
+        cancelled === undefined
+      ) {
+        throw new Error("Missing runs");
+      }
+
+      const { base, spawner } = yield* pastRig(
+        [
+          { ...completed, ...first },
+          ...(queued ? [waiting] : []),
+          { ...cancelled, ...second },
+        ],
+        true,
+        named
+      );
+
+      inProjection(base, (db) => {
+        db.prepare(
+          "UPDATE orchestration_v2_projection_threads SET updated_at = ?"
+        ).run(pastStart);
+      });
+
+      const proof = yield* t3("fake-t3", base)
+        .check(thread, 0, {
+          hold: () => Effect.void,
+          prioritySender: false,
+          seat: "example/seat",
+          urgent: true,
+        })
+        .pipe(
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            spawner
+          )
+        );
+
+      expect(proof).toBeNull();
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "an ask reply goes by the runs after T3 answered: one cancelled in the meantime no longer hides the completed run",
+  () =>
+    Effect.gen(function* changedMeanwhile() {
+      const runs = pastRuns([
+        { kind: "completed", minutes: 1 },
+        { kind: "cancelled while the run before it went on", minutes: 1 },
+      ]);
+
+      const meanwhile: Meanwhile = {};
+
+      const { base, sends, spawner } = yield* pastRig(
+        runs,
+        true,
+        "run-1",
+        meanwhile
+      );
+
+      const setSecond = (status: string, completedAt: string | null) => {
+        inProjection(base, (db) => {
+          db.prepare(
+            "UPDATE orchestration_v2_projection_runs SET status = ?, completed_at = ? WHERE run_id = 'run-2'"
+          ).run(status, completedAt);
+        });
+      };
+
+      setSecond("queued", null);
+      meanwhile.change = () => {
+        setSecond("cancelled", "1969-12-31T22:00:30.000Z");
+      };
+
+      yield* Effect.gen(function* checkAndSend() {
+        const adapter = t3("fake-t3", base);
+
+        const proof = yield* adapter.check(thread, 0, {
+          hold: () => Effect.void,
+          prioritySender: false,
+          seat: "example/seat",
+          urgent: true,
+        });
+
+        expect(proof).not.toBeNull();
+
+        if (proof !== null) {
+          yield* adapter.send(thread, "mail", proof);
+        }
+
+        expect(sends).toEqual(["send"]);
+      }).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner)
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect(
+  "a completed run T3 may hide for another reason is still an unknown wait, even behind a pull request watch",
+  () =>
+    Effect.gen(function* otherReason() {
+      const { base, spawner } = yield* pastRig(
+        pastRuns([{ kind: "completed", minutes: 1 }]),
+        true
+      );
+
+      inProjection(base, (db) => {
+        db.prepare(
+          "UPDATE orchestration_v2_projection_runs SET payload_json = ? WHERE run_id = 'run-1'"
+        ).run(
+          JSON.stringify({ startedAt: pastStart, userMessageId: "compact" })
+        );
+        db.prepare(
+          "INSERT INTO orchestration_v2_projection_messages VALUES (?, 'compact', 'run-1', 'user', ?)"
+        ).run(
+          thread,
+          JSON.stringify({ idleCompaction: true, text: "/compact" })
+        );
+      });
+
+      const holds: string[] = [];
+
+      const proof = yield* t3("fake-t3", base)
+        .check(thread, 0, {
+          hold: (reason) =>
+            Effect.sync(() => {
+              holds.push(reason);
+            }),
+          prioritySender: false,
+          seat: "example/seat",
+        })
+        .pipe(
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            spawner
+          )
+        );
+
+      expect(proof).toBeNull();
+      expect(holds).toEqual(["unknown wait"]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
 const heldRig = Effect.fn("Test.heldRig")(function* heldRig(
   work: typeof Held.Type
 ) {

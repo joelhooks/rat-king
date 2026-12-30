@@ -25,3 +25,9 @@ export const flatText = (text: string) =>
     .replaceAll(/\p{Bidi_Control}/gu, "")
     .replaceAll(/[\s\p{Cc}]+/gu, " ")
     .trim();
+
+export const markedRow = (text: string) => {
+  const row = flatText(text);
+
+  return row === "" ? "" : `${MARK}${row}`;
+};

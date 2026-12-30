@@ -7,9 +7,10 @@ import type {
   LeaseHolder,
 } from "@rat-king/ratking-client/ratking";
 import type { ReceivedMail } from "@rat-king/ratking-client/received-mail";
+import { arrivedText, sealedFacts } from "@rat-king/ratking-client/sealed-text";
 import { senderText, viaRouter } from "@rat-king/ratking-client/sender-text";
 import { shownId } from "@rat-king/ratking-client/shared-id";
-import { letterText } from "@rat-king/ratking-client/stranger-text";
+import { letterText, markedRow } from "@rat-king/ratking-client/stranger-text";
 import type { Received } from "@rat-king/ratking-client/threads";
 import * as Option from "effect/Option";
 
@@ -36,6 +37,7 @@ export const sentLine = (verb: string, delivered: Delivered) => {
       : [`cc ${rest.map((recipient) => recipient.name).join(", ")}`]),
     short(delivered.id),
     `seq ${delivered.seq}`,
+    ...sealedFacts(delivered.sealed),
   ].join(" · ");
 };
 
@@ -51,7 +53,7 @@ export const failureNotice = (
 };
 
 export const queuedLines = (verb: string, queued: Queued, now = 0) => [
-  `🐀 ${verb} ${queued.to} · ${short(queued.id)} · ${QUEUED_LINE}`,
+  `🐀 ${verb} ${queued.to} · ${[short(queued.id), QUEUED_LINE, ...sealedFacts(queued.sealed)].join(" · ")}`,
   `Do not resend: it replays with the same id, so it lands once. ${queued.outbox} in the outbox; gives up at ${queued.deliverBy}. ratking pending shows it.`,
   ...backupNotice(queued.code, queued.reason, now),
 ];
@@ -90,6 +92,15 @@ const verbOf = (received: Inbound | InboundRecord) => {
   return received.cc ? "cc from" : "from";
 };
 
+const gistOf = (received: Inbound) => {
+  const gist = oneLine(
+    Option.getOrElse(received.summary, () => received.body),
+    72
+  );
+
+  return received.verified ? gist : markedRow(gist);
+};
+
 const factsOf = (entry: ReceivedMail) => {
   const { received } = entry;
 
@@ -97,12 +108,7 @@ const factsOf = (entry: ReceivedMail) => {
     short(received.id),
     ...(isRecord(received)
       ? [`${JSON.stringify(received.record).length} bytes`]
-      : [
-          oneLine(
-            Option.getOrElse(received.summary, () => received.body),
-            72
-          ),
-        ]),
+      : [gistOf(received)]),
     ...(entry.encrypted === false ? ["plaintext"] : []),
     ...(entry.redelivered === true ? ["redelivered"] : []),
     ...(entry.ackOutcome !== undefined && entry.ackOutcome !== "acked"
@@ -112,7 +118,7 @@ const factsOf = (entry: ReceivedMail) => {
 };
 
 export const inboxLine = (entry: ReceivedMail) =>
-  `🐀 ${verbOf(entry.received)} ${partyOf(entry.received)} · ${factsOf(entry).join(" · ")}`;
+  `🐀 ${verbOf(entry.received)} ${partyOf(entry.received)}${arrivedText(entry.encrypted, entry.received)} · ${factsOf(entry).join(" · ")}`;
 
 export const readLines = (entry: ReceivedMail) => {
   const { received } = entry;
@@ -150,7 +156,7 @@ export const threadLine = (root: string, count: number) => {
 type Reply = NonNullable<Asked["reply"]>;
 
 export const replyLines = (reply: Reply) => [
-  `🐀 reply from ${senderText(reply)} · ${short(reply.id)}`,
+  `🐀 reply from ${senderText(reply)}${reply.sealed === true ? " · sealed" : ""} · ${short(reply.id)}`,
   "",
   letterText(reply.verified, reply.body),
 ];

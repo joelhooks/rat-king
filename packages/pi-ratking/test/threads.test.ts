@@ -98,6 +98,7 @@ it.effect.prop(
                   did: step.did,
                   from: "peer",
                   id: inbound.id,
+                  sealed: false,
                   verified: true,
                 });
               }

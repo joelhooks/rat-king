@@ -57,6 +57,10 @@ import type {
   Status,
 } from "@rat-king/ratking-client/ratking";
 import {
+  sealedFacts,
+  sealedSentence,
+} from "@rat-king/ratking-client/sealed-text";
+import {
   findSecret,
   secretRefusalPrompt,
 } from "@rat-king/ratking-client/secret-guard";
@@ -429,21 +433,31 @@ const withPresence = (text: string, delivered: Delivered) =>
 const presenceDetails = (delivered: Delivered) =>
   delivered.presence === undefined ? {} : { presence: delivered.presence };
 
+const sealedDetails = ({ sealed }: Delivered) =>
+  sealed === undefined ? {} : { sealed };
+
 const recipientsOf = (delivered: Delivered) =>
   delivered.recipients ?? [{ level: "wake" as const, name: delivered.to }];
 
+const askSealed = (delivered: Delivered) =>
+  recipientsOf(delivered).length > 1
+    ? ""
+    : sealedFacts(delivered.sealed)
+        .map((fact) => `; your ask was ${fact}`)
+        .join("");
+
 const receiptLine = (lead: string, delivered: Delivered) => {
   if (delivered.delegated !== undefined) {
-    return `Delivered to ${delivered.to}; delegated to ${delivered.delegated.to}${delivered.delegated.until === undefined ? "" : ` until ${delivered.delegated.until}`} (id ${delivered.id}, seq ${delivered.seq}).`;
+    return `Delivered to ${delivered.to}; delegated to ${delivered.delegated.to}${delivered.delegated.until === undefined ? "" : ` until ${delivered.delegated.until}`} (id ${delivered.id}, seq ${delivered.seq}).${sealedSentence(delivered.sealed)}`;
   }
 
   return recipientsOf(delivered).length > 1 ||
     recipientsOf(delivered).some((recipient) => recipient.level === "quiet")
     ? [
-        `Delivered over Rat King (id ${delivered.id}, seq ${delivered.seq}).`,
+        `Delivered over Rat King (id ${delivered.id}, seq ${delivered.seq}).${sealedSentence(delivered.sealed)}`,
         ...recipientLines(recipientsOf(delivered)),
       ].join("\n")
-    : `${lead} ${delivered.to} over Rat King (id ${delivered.id}, seq ${delivered.seq}).`;
+    : `${lead} ${delivered.to} over Rat King (id ${delivered.id}, seq ${delivered.seq}).${sealedSentence(delivered.sealed)}`;
 };
 
 export const receiptText = (lead: string, delivered: Delivered) =>
@@ -1146,6 +1160,7 @@ export const runAction = Effect.fn("RatKing.runAction")(function* runAction(
             seq: delivered.seq,
             to: delivered.to,
             ...presenceDetails(delivered),
+            ...sealedDetails(delivered),
           }
         );
       })
@@ -1257,6 +1272,7 @@ export const runAction = Effect.fn("RatKing.runAction")(function* runAction(
             seq: delivered.seq,
             to: delivered.to,
             ...presenceDetails(delivered),
+            ...sealedDetails(delivered),
           }
         );
       })
@@ -1293,7 +1309,7 @@ export const runAction = Effect.fn("RatKing.runAction")(function* runAction(
           return ok(
             withPresence(
               [
-                `✓ asked ${delivered.to} · ${delivered.id.slice(0, 8)}\nThe reply arrives as a message; your turn is not blocked.`,
+                `${[`✓ asked ${delivered.to}`, delivered.id.slice(0, 8), ...sealedFacts(delivered.sealed)].join(" · ")}\nThe reply arrives as a message; your turn is not blocked.`,
                 ...recipientWarningLines(delivered),
               ].join("\n"),
               delivered
@@ -1303,6 +1319,7 @@ export const runAction = Effect.fn("RatKing.runAction")(function* runAction(
               recipients: recipientsOf(delivered),
               seq: delivered.seq,
               to: delivered.to,
+              ...sealedDetails(delivered),
             }
           );
         }
@@ -1312,7 +1329,7 @@ export const runAction = Effect.fn("RatKing.runAction")(function* runAction(
             ...(recipientsOf(delivered).length > 1
               ? [receiptText("Delivered to", delivered), ""]
               : recipientWarningLines(delivered)),
-            `**Reply from ${senderText(reply)}** (id ${reply.id}):\n${letterText(reply.verified, reply.body)}`,
+            `**Reply from ${senderText(reply)}** (id ${reply.id}${reply.sealed === true ? ", sealed" : ""}${askSealed(delivered)}):\n${letterText(reply.verified, reply.body)}`,
           ].join("\n"),
           {
             id: delivered.id,
@@ -1320,6 +1337,7 @@ export const runAction = Effect.fn("RatKing.runAction")(function* runAction(
             replyId: reply.id,
             seq: delivered.seq,
             to: delivered.to,
+            ...sealedDetails(delivered),
           }
         );
       })

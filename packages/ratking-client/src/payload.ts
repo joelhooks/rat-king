@@ -11,6 +11,7 @@ import { formatReason } from "./attend.ts";
 import type { Levers } from "./attend.ts";
 import { deliveryReason } from "./delivery.ts";
 import { AgentName } from "./name.ts";
+import { sealedText } from "./sealed-text.ts";
 import { senderText, viaRouter } from "./sender-text.ts";
 import { shownId } from "./shared-id.ts";
 import { flatText, letterText } from "./stranger-text.ts";
@@ -77,6 +78,7 @@ export const RelaySource = Schema.Struct({
   did: Schema.String,
   encrypted: Schema.Boolean,
   name: AgentName,
+  sealed: Schema.optionalKey(Schema.Literal(false)),
 });
 
 export const PassSource = Schema.Struct({
@@ -244,7 +246,7 @@ export const renderInbound = (
   const heading = inbound.kind === "reply" ? "🐀 reply" : label;
 
   return [
-    `**${heading} from ${sender}** · id ${inbound.id}${inReplyTo(inbound)}${viaRouter(inbound)} · ${formatReason(deliveryReason(inbound))}`,
+    `**${heading} from ${sender}** · id ${inbound.id}${inReplyTo(inbound)}${viaRouter(inbound)} · ${formatReason(deliveryReason(inbound))}${sealedText(inbound)}`,
     ...(inbound.via === undefined ? [] : [passMarker(inbound.via)]),
     ...(inbound.delegatedFor === undefined
       ? []

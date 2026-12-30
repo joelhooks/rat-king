@@ -1,4 +1,5 @@
 /* oxlint-disable eslint/max-classes-per-file, eslint/no-redeclare -- Effect service, Schema errors and the reader state enum share their owning port. */
+import { plaintext } from "@rat-king/envelope/canonical";
 import * as Wake from "@rat-king/lexicon/agentgraph.wake";
 import type * as Prefs from "@rat-king/lexicon/attention.prefs";
 import type * as AttentionStatus from "@rat-king/lexicon/attention.status";
@@ -699,6 +700,7 @@ export interface Delivered extends Admitted, RecipientWarnings {
   readonly hint?: string;
   readonly presence?: string;
   readonly recipients?: readonly RecipientLevelValue[];
+  readonly sealed?: boolean;
 }
 
 interface FrontLoops {
@@ -1242,7 +1244,8 @@ const queuedFailure = (parked: Parked, outbox: number) =>
     deliverBy: DateTime.formatIso(DateTime.makeUnsafe(parked.entry.deliverBy)),
     id: parked.id,
     outbox: Math.max(outbox, 1),
-    reason: `${QUEUED_LINE}. The mailbox did not confirm admission (${parked.entry.reason === "in flight" ? "caller deadline" : parked.entry.reason}); the sealed message waits in this name's outbox and replays with the same id, so it lands once. Do not resend`,
+    reason: `${QUEUED_LINE}. The mailbox did not confirm admission (${parked.entry.reason === "in flight" ? "caller deadline" : parked.entry.reason}); the message waits in this name's outbox and replays with the same id, so it lands once. Do not resend`,
+    sealed: !plaintext(parked.entry.envelope),
     to: parked.to,
   });
 
@@ -4666,13 +4669,16 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
       const warnings = warningsOf();
 
+      const sealed = !plaintext(first);
+
       const delivered: Delivered = Option.match(line, {
-        onNone: () => ({ ...admitted, ...warnings, recipients }),
+        onNone: () => ({ ...admitted, ...warnings, recipients, sealed }),
         onSome: (presence) => ({
           ...admitted,
           ...warnings,
           presence,
           recipients,
+          sealed,
         }),
       });
 

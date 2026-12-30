@@ -83,10 +83,11 @@ import {
   recordNotice,
   recordRuleVerdict,
 } from "@rat-king/ratking-client/record-visibility";
+import { sealedText } from "@rat-king/ratking-client/sealed-text";
 import { secretStoreLayer } from "@rat-king/ratking-client/secrets";
 import { senderText, viaRouter } from "@rat-king/ratking-client/sender-text";
 import { shownId } from "@rat-king/ratking-client/shared-id";
-import { flatText } from "@rat-king/ratking-client/stranger-text";
+import { markedRow } from "@rat-king/ratking-client/stranger-text";
 import type {
   UnopenedLine,
   UnopenedNotice,
@@ -277,7 +278,7 @@ export const digestLine = (inbound: Inbound) => {
     label: Option.getOrUndefined(inbound.label),
   });
 
-  return `- ${sender}${viaRouter(inbound)} · id ${inbound.id}${inbound.delegatedTo === undefined ? "" : ` · handled by ${inbound.delegatedTo}`} · ${inbound.verified ? gist.replaceAll("\n", " ") : flatText(gist)}`;
+  return `- ${sender}${viaRouter(inbound)}${sealedText(inbound)} · id ${inbound.id}${inbound.delegatedTo === undefined ? "" : ` · handled by ${inbound.delegatedTo}`} · ${inbound.verified ? gist.replaceAll("\n", " ") : markedRow(gist)}`;
 };
 
 const WakeEntry = Schema.Struct({
@@ -290,6 +291,7 @@ const WakeEntry = Schema.Struct({
   quiet: Schema.optional(Schema.Boolean),
   relay: Schema.optional(RelaySource),
   replyTo: Schema.optional(Schema.String),
+  sentBy: Schema.optional(Schema.String),
   summary: Schema.optional(Schema.String),
   threadRouter: Schema.optional(RelaySource),
   verified: Schema.optional(Schema.Boolean),
@@ -380,7 +382,7 @@ const wakeLine = (mail: PendingMail) =>
       const gist = value.summary ?? value.body;
       const replyTo = shownId(value.replyTo);
 
-      return `- ${senderText({ did: value.did, from: value.from, verified: value.verified })}${viaRouter(value)} · ${(value.verified === false ? flatText(gist) : gist.replaceAll(/\s+/gu, " ")).slice(0, DIGEST_LINE_MAX)} · id ${mail.id}${replyTo === undefined ? "" : ` · reply to ${replyTo}`}`;
+      return `- ${senderText({ did: value.did, from: value.from, verified: value.verified })}${viaRouter(value)}${sealedText(value)} · ${(value.verified === false ? markedRow(gist) : gist.replaceAll(/\s+/gu, " ")).slice(0, DIGEST_LINE_MAX)} · id ${mail.id}${replyTo === undefined ? "" : ` · reply to ${replyTo}`}`;
     },
   });
 

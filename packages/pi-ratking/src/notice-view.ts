@@ -6,8 +6,9 @@ import {
 } from "@earendil-works/pi-tui";
 import { DeliveryReason } from "@rat-king/ratking-client/delivery";
 import { noticeType, UNKNOWN_TYPE } from "@rat-king/ratking-client/record-type";
+import { sealedText } from "@rat-king/ratking-client/sealed-text";
 import { shownName, viaRouter } from "@rat-king/ratking-client/sender-text";
-import { flatText, letterText } from "@rat-king/ratking-client/stranger-text";
+import { letterText, markedRow } from "@rat-king/ratking-client/stranger-text";
 import { Option, Schema } from "effect";
 
 import { messageView } from "./message-view.ts";
@@ -26,17 +27,23 @@ import { mailParty } from "./ui/mail-party.ts";
 import { Party } from "./ui/party.ts";
 import { noteFor } from "./ui/sender-note.ts";
 
-const Router = Schema.Struct({ name: Schema.String });
+const Router = Schema.Struct({
+  encrypted: Schema.optional(Schema.Boolean),
+  name: Schema.String,
+  sealed: Schema.optional(Schema.Boolean),
+});
 
 const PartyDetails = Schema.Struct({
   body: Schema.optional(Schema.String),
   did: Schema.optional(Schema.String),
+  encrypted: Schema.optional(Schema.Boolean),
   from: Schema.String,
   id: Schema.optional(Schema.String),
   kind: Schema.optional(Schema.Literals(["message", "ask", "reply", "data"])),
   label: Schema.optional(Schema.String),
   relay: Schema.optional(Router),
   replyTo: Schema.optional(Schema.String),
+  sentBy: Schema.optional(Schema.String),
   summary: Schema.optional(Schema.String),
   threadRouter: Schema.optional(Router),
   verified: Schema.optional(Schema.Boolean),
@@ -161,7 +168,7 @@ const row = (
   });
 
   const room = Math.max(1, width - GUTTER);
-  const head = `${"  ".repeat(Math.min(entry.depth, 3))}${name}${noteFor(value, input.theme)}${viaRouter(value)}`;
+  const head = `${"  ".repeat(Math.min(entry.depth, 3))}${name}${noteFor(value, input.theme)}${viaRouter(value)}${sealedText(value)}`;
   const text = oneLine(value.summary ?? value.body ?? "message");
 
   if (value.verified !== false) {
@@ -175,7 +182,7 @@ const row = (
   return [
     ...lines.slice(0, -1),
     left > 0
-      ? `${last}${truncateToWidth(` · ${flatText(text)}`, left, "…")}`
+      ? `${last}${truncateToWidth(` · ${markedRow(text)}`, left, "…")}`
       : last,
   ];
 };

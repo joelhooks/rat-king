@@ -525,7 +525,7 @@ it("direction marks of an unverified sender are taken out of a digest row on Pi'
     theme,
   }).render(200);
 
-  expect(rows.join("\n")).toContain(`${NOTE} · ab`);
+  expect(rows.join("\n")).toContain(`${NOTE} · > ab`);
 });
 
 const wake = (verified: boolean, text: string): InboundRecord => ({

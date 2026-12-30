@@ -80,6 +80,9 @@ export const readProjection = (file: string, thread: string) =>
 
 const WakeProjection = Schema.Struct({
   ...ProbeProjection.fields,
+  begunCompletedAt: Schema.NullOr(Schema.String),
+  begunRunId: Schema.NullOr(Schema.String),
+  begunStatus: Schema.NullOr(Schema.String),
   fallbackReason: Schema.NullOr(Schema.String),
   unknownRunStatus: Schema.Literals([0, 1]),
 });
@@ -91,8 +94,14 @@ const latestWithStatus = (statuses: string) =>
     WHERE thread_id = t.thread_id AND status IN (${statuses})
     ORDER BY ordinal DESC LIMIT 1`;
 
+const latestBegun = `SELECT run_id FROM ${runTable}
+    WHERE thread_id = t.thread_id AND NOT (status = 'cancelled' AND completed_at IS NOT NULL
+      AND json_extract(payload_json, '$.startedAt') IS NULL)
+    ORDER BY ordinal DESC LIMIT 1`;
+
 const wakeSql = projectionSql(
   `,
+    begun.run_id AS begunRunId, begun.status AS begunStatus, begun.completed_at AS begunCompletedAt,
     COALESCE(activity.status, r.status, 'idle') AS status,
     COALESCE(active.run_id, CASE WHEN activity.status = 'waiting' THEN activity.run_id END) AS activeRunId,
     (SELECT COUNT(*) FROM orchestration_v2_projection_runtime_requests
@@ -154,7 +163,8 @@ const wakeSql = projectionSql(
           WHERE json_type(pr.value, '$.watch') IS 'object'
         ) THEN 'background work may hold completion'
     END AS fallbackReason`,
-  `LEFT JOIN ${runTable} active ON active.run_id = (${latestWithStatus("'preparing', 'starting', 'running'")})
+  `LEFT JOIN ${runTable} begun ON begun.run_id = (${latestBegun})
+   LEFT JOIN ${runTable} active ON active.run_id = (${latestWithStatus("'preparing', 'starting', 'running'")})
    LEFT JOIN ${runTable} activity ON activity.run_id = (${latestWithStatus("'preparing', 'starting', 'running', 'waiting'")})`
 );
 

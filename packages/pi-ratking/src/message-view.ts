@@ -17,6 +17,7 @@ import {
   replyHint,
 } from "@rat-king/ratking-client/payload";
 import type { Inbound } from "@rat-king/ratking-client/payload";
+import { sealedText } from "@rat-king/ratking-client/sealed-text";
 import { shownId } from "@rat-king/ratking-client/shared-id";
 import { letterText } from "@rat-king/ratking-client/stranger-text";
 import { Match, Option, Schema } from "effect";
@@ -131,7 +132,9 @@ const footer = (value: InboundView, expanded: boolean): string => {
       ? undefined
       : `handled by ${oneLine(value.delegatedTo)}`,
     router === undefined ? undefined : `via ${oneLine(router.name)}`,
-    value.relay?.encrypted === true ? "encrypted" : undefined,
+    value.relay?.encrypted === true && value.relay.sealed !== false
+      ? "encrypted"
+      : undefined,
     replyTo === undefined ? undefined : `↩ ${replyTo}`,
     value.sentBy === undefined ? undefined : `sent by ${oneLine(value.sentBy)}`,
     value.ccNames === undefined || !value.verified
@@ -309,7 +312,7 @@ export const inboundLines = (input: InboundInput): readonly string[] => {
     theme,
   });
 
-  const headline = `${value.sentBy === undefined ? "from" : "sent to"} ${value.sentBy === undefined ? name : recipient}${noteFor(value, theme)}${value.summary === undefined || !value.verified ? "" : ` · ${oneLine(value.summary)}`}`;
+  const headline = `${value.sentBy === undefined ? "from" : "sent to"} ${value.sentBy === undefined ? name : recipient}${noteFor(value, theme)}${sealedText(value)}${value.summary === undefined || !value.verified ? "" : ` · ${oneLine(value.summary)}`}`;
 
   const bodyText = previewBody(value, expanded, input.tool);
 

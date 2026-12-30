@@ -65,6 +65,7 @@ it.effect.prop(
         did,
         from: "gateway",
         id: "3n5qx6hj2swln",
+        sealed: false,
         verified,
       });
     }).pipe(Effect.provide(threadsLayer))
