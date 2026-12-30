@@ -80,6 +80,7 @@ export const restoreDrillService = (
         ["Environment", "PATH=/usr/bin:/bin"],
         ["Environment", "LANG=C.UTF-8"],
         ["Nice", "10"],
+        ["MemoryHigh", "3G"],
         ["IOReadBandwidthMax", `${quote(input.scratchParent)} 150M`],
         ["IOWriteBandwidthMax", `${quote(input.scratchParent)} 150M`],
         ["UMask", "0077"],

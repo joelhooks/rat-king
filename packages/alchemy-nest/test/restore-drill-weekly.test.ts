@@ -57,7 +57,8 @@ it("renders an opt-in user timer for Pacific daylight hours without off-slot cat
   expect(renderUnit(service)).toContain("KillMode=control-group\n");
 
   expect(renderUnit(service)).toContain(
-    'IOReadBandwidthMax="/srv/example/scratch" 150M\n' +
+    "MemoryHigh=3G\n" +
+      'IOReadBandwidthMax="/srv/example/scratch" 150M\n' +
       'IOWriteBandwidthMax="/srv/example/scratch" 150M\n'
   );
 
