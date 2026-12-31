@@ -367,7 +367,7 @@ const follow = (
   });
 
 it.effect.prop(
-  "only when set to warn does a reader raise readers.stuck by leaving a letter waiting for ten minutes while its session keeps coming back to the mailbox: a new lease within ten minutes changes nothing, both rules share one message that names each reader once, a session that never got a name is left out, it is named from the second check on that sees the same mail waiting, a reminder comes, once it is due, only for a letter newer than the last one reported or a reader the first rule sees too, and an all-clear only once neither rule sees any reader it knew of",
+  "only when set to warn does a reader raise readers.stuck by leaving a letter waiting for ten minutes while its session keeps coming back to the mailbox: a new lease within ten minutes changes nothing, both rules share one message that names each reader once, says since when its letter has waited, what to do about it and that a further reader waits for the next reminder, a session that never got a name is left out, it is named from the second check on that sees the same mail waiting, a reminder comes, once it is due, only for a letter newer than the last one reported or a reader the first rule sees too, and an all-clear only once neither rule sees any reader it knew of",
   Run,
   ({ calm, mode, owned, steps }) =>
     Effect.gen(function* proveModel() {
@@ -395,7 +395,7 @@ it.effect.prop(
         );
 
         const views = follow(histories, step, owned).map(
-          ({ chain, reader, reported, status }, index) => {
+          ({ chain, minutes, reader, reported, status }, index) => {
             const arrived = step.arrived[index] ?? null;
             const listed = read && (index === 0 || owned);
 
@@ -410,6 +410,9 @@ it.effect.prop(
                 now - arrived.oldest > 5 * MINUTE,
               name: NAMES[index] ?? "",
               reported,
+              since: DateTime.formatIso(
+                DateTime.makeUnsafe(now - minutes * MINUTE)
+              ),
               unsure:
                 listed &&
                 (mode === "warn"
@@ -450,6 +453,7 @@ it.effect.prop(
             names: text.startsWith("🚨")
               ? (text.match(/reader-\d|pi-\w+/gu) ?? [])
               : [],
+            text,
           }));
 
         const fires =
@@ -458,12 +462,28 @@ it.effect.prop(
 
         const over = names.length === 0 && last !== null && known.size === 0;
 
-        expect(sent).toEqual(
-          fires || over ? [{ key: "readers.stuck", names }] : []
-        );
+        expect(
+          sent.map(({ key, names: named }) => ({ key, names: named }))
+        ).toEqual(fires || over ? [{ key: "readers.stuck", names }] : []);
 
         if (fires) {
           last = now;
+
+          expect(
+            sent.flatMap(
+              ({ text }) => text.match(/waiting \d+m, since \S+Z/gu) ?? []
+            )
+          ).toEqual(
+            views
+              .filter(({ held }) => held)
+              .map(
+                ({ since }) =>
+                  `waiting ${Math.floor((now - Date.parse(since)) / MINUTE)}m, since ${since}`
+              )
+          );
+          expect(sent[0]?.text).toMatch(
+            /What to do: send that reader a letter.+restart it under the same name on the same machine.+another reader that gets stuck.+next reminder/u
+          );
 
           for (const { held, name, reported } of views) {
             if (held) {

@@ -194,6 +194,7 @@ export const heldReaders = (facts: HeldMailFacts, now: number) =>
               minutes: Math.floor((now - since) / 60_000),
               newest,
               reader,
+              since,
               told: told !== undefined && newest <= told,
             },
           ];

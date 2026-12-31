@@ -40,7 +40,7 @@ const stuckReaders = ({ first, stuck }: typeof Step.Type) =>
   });
 
 it.effect.prop(
-  "ten or more stuck readers send one message to the desk, repeated after two hours, with the number and up to five names as they are then; the owners hear nothing until every reader has recovered, fewer than ten still tell each owner, and hosts that can't be read never clear an alarm",
+  "ten or more stuck readers send one message to the desk, repeated after two hours, with the number and up to five names as they are then and no advice to restart them one by one; the owners hear nothing until every reader has recovered, fewer than ten still tell each owner and say what to do, and hosts that can't be read never clear an alarm",
   { steps: Schema.NonEmptyArray(Step) },
   ({ steps }) =>
     Effect.gen(function* prove() {
@@ -124,6 +124,10 @@ it.effect.prop(
         ).toEqual(expected.toSorted());
 
         for (const { key, text } of sent) {
+          expect(text.includes("What to do:")).toBe(
+            key === "readers.stuck" && text.startsWith("🚨")
+          );
+
           if (key === "readers.crowd" && text.startsWith("🚨")) {
             expect(text).toContain(`${step.stuck} live Pi readers`);
             expect(text.match(/reader-\d+(?= on host-)/gu)).toEqual(

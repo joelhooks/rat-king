@@ -574,24 +574,27 @@ const READER_CROWD = 10;
 
 const CROWD_NAMES = 5;
 
-const quietFor = (
-  reader: ReaderSightingValue,
-  waited: ReadonlyMap<ReaderSightingValue, number>
-) => Math.max(reader.idleSeconds, (waited.get(reader) ?? 0) * 60);
+const STUCK_ADVICE =
+  "What to do: send that reader a letter and ask for an answer. If it reads the letter, it drops out of this alarm by itself. If no answer comes and that Pi isn't busy, restart it under the same name on the same machine; the waiting mail stays in the mailbox of that name. While this alarm is open, another reader that gets stuck sends no message of its own and is only named in the next reminder";
 
-const describeQuiet = (
-  reader: ReaderSightingValue,
-  waited: ReadonlyMap<ReaderSightingValue, number>
-) => {
-  const minutes = waited.get(reader);
+type Waited = ReadonlyMap<
+  ReaderSightingValue,
+  Pick<ReturnType<typeof heldReaders>[number], "minutes" | "since">
+>;
 
-  return `idle ${Math.floor(reader.idleSeconds / 60)}m${minutes === undefined ? "" : `, a letter waiting ${minutes}m`}`;
+const quietFor = (reader: ReaderSightingValue, waited: Waited) =>
+  Math.max(reader.idleSeconds, (waited.get(reader)?.minutes ?? 0) * 60);
+
+const describeQuiet = (reader: ReaderSightingValue, waited: Waited) => {
+  const letter = waited.get(reader);
+
+  return `idle ${Math.floor(reader.idleSeconds / 60)}m${letter === undefined ? "" : `, a letter waiting ${letter.minutes}m, since ${DateTime.formatIso(DateTime.makeUnsafe(letter.since))}`}`;
 };
 
 const crowdEvidence = (
   stuck: readonly ReaderSightingValue[],
   fault: string,
-  waited: ReadonlyMap<ReaderSightingValue, number>
+  waited: Waited
 ) => {
   const longest = stuck
     .toSorted((a, b) => quietFor(b, waited) - quietFor(a, waited))
@@ -709,7 +712,7 @@ const readerReadings = (
   const check = checkReaders(facts, now);
   const { held, idle, stuck } = check;
 
-  const waited = new Map(held.map(({ minutes, reader }) => [reader, minutes]));
+  const waited = new Map(held.map((item) => [item.reader, item]));
 
   const quiet = readersSettled(prior.readerHosts, facts.readers, check)
     ? ok
@@ -744,7 +747,7 @@ const readerReadings = (
           (reader) =>
             `${reader.name} on ${reader.host} ${reader.state}${reader.lastError === null ? "" : ` (${reader.lastError})`}${reader.lastReason === undefined ? "" : `: ${reader.lastReason}`} ${describeQuiet(reader, waited)}`
         )
-        .join("; ")}`,
+        .join("; ")}. ${STUCK_ADVICE}`,
       recipients: toldOwners(stuck, facts, now),
       ...(idle.length === 0 && held.every(({ told }) => told)
         ? { remind: false as const }
