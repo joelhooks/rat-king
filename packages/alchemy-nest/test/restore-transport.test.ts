@@ -16,23 +16,40 @@ import { layer } from "../src/ssh.ts";
 
 const archive = `20260101T000000.000000Z-${"a".repeat(32)}`;
 
+const runHelper = Effect.fn("Test.runHelper")(function* runHelper(
+  helper: string,
+  root: string,
+  args: readonly string[] = []
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const shell = yield* localExec;
+  const errors = `${root}/helper-errors`;
+
+  const result = yield* shell.exec([
+    "sh",
+    "-c",
+    'exec "$@" 2>"$0"',
+    errors,
+    "python3",
+    "-I",
+    `${import.meta.dirname}/${helper}`,
+    root,
+    ...args,
+  ]);
+
+  return { ...result, stderr: yield* fs.readFileString(errors) };
+});
+
 it.effect(
   "admission refuses concurrent claims, failed syncs and changed uploads",
   () =>
     Effect.gen(function* admission() {
       const fs = yield* FileSystem.FileSystem;
       const root = yield* fs.makeTempDirectoryScoped();
-      const shell = yield* localExec;
+      const result = yield* runHelper("restore-admission-fixture.py", root);
 
-      const result = yield* shell.exec([
-        "python3",
-        "-I",
-        `${import.meta.dirname}/restore-admission-fixture.py`,
-        root,
-      ]);
-
-      expect(result.stdout).toBe("CLAIM_OK\n");
-      expect(result.code).toBe(0);
+      expect(result.stdout, result.stderr).toBe("CLAIM_OK\n");
+      expect(result.code, result.stderr).toBe(0);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
@@ -55,19 +72,13 @@ for (const group of ["services", "filesystem"]) {
           yield* fileRestoreReader
         );
 
-        const shell = yield* localExec;
-
-        const result = yield* shell.exec([
-          "python3",
-          "-I",
-          `${import.meta.dirname}/restore-recovery-fixture.py`,
-          root,
+        const result = yield* runHelper("restore-recovery-fixture.py", root, [
           process.execPath,
           group,
         ]);
 
-        expect(result.stdout).toBe("PRE_MOVE_RECOVERY_OK\n");
-        expect(result.code).toBe(0);
+        expect(result.stdout, result.stderr).toBe("PRE_MOVE_RECOVERY_OK\n");
+        expect(result.code, result.stderr).toBe(0);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
     120_000
   );

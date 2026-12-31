@@ -94,6 +94,7 @@ export type Action =
   | "backup"
   | "restore"
   | "restore-reconcile"
+  | "restore-close"
   | "restore-snapshot"
   | "restore-status"
   | "restore-reader-probe"
@@ -364,6 +365,7 @@ const runListenerAction = Effect.fn("Nest.listenerAction")(
 
       return yield* restoreJob(shell, host.home, flags, {
         backupRoot: yield* Config.String("RAT_KING_BACKUP_ROOT"),
+        close: action === "restore-close",
         dataRoot: host.dataRoot,
         ipv4: workerIPv4(stage, host),
         reconcile: action === "restore-reconcile",
@@ -546,6 +548,7 @@ export const run = (
       [
         "listeners",
         "restore-reconcile",
+        "restore-close",
         "restore-snapshot",
         "restore-status",
         "restore-reader-probe",

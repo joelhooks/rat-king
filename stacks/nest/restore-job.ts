@@ -28,6 +28,7 @@ export const restoreJob = Effect.fn("Restore.job")(function* job(
   home: string,
   flags: readonly string[],
   target?: {
+    readonly close?: boolean;
     readonly reconcile?: boolean;
     readonly dataRoot: string;
     readonly backupRoot: string;
@@ -62,15 +63,45 @@ export const restoreJob = Effect.fn("Restore.job")(function* job(
     return yield* report(id);
   }
 
+  let action = "restore-snapshot";
+
+  if (target.close === true) {
+    action = "restore-close";
+  } else if (target.reconcile === true) {
+    action = "restore-reconcile";
+  }
+
   const [, archive, , id] = yield* Schema.decodeUnknownEffect(Start)(
     flags
   ).pipe(
     Effect.mapError(() =>
       refuse(
-        "Expected restore-snapshot --archive <archive ID> --request <32 lowercase hex digits>"
+        `Expected ${action} --archive <archive ID> --request <32 lowercase hex digits>`
       )
     )
   );
+
+  if (target.close === true) {
+    const response = yield* must(shell, [
+      ...command,
+      "close",
+      home,
+      id,
+      JSON.stringify({ ...target, archive, home }),
+    ]).pipe(
+      Effect.mapError(() =>
+        refuse(`Closure uncertain. Inspect restore-status --request ${id}.`)
+      )
+    );
+
+    if (response !== `manual-originals-closed ${id}\n`) {
+      return yield* refuse(
+        `Closure not confirmed (${response.trim()}). Inspect restore-status --request ${id} with the owner.`
+      );
+    }
+
+    return yield* report(id);
+  }
 
   if (target.reconcile === true) {
     const response = yield* must(shell, [

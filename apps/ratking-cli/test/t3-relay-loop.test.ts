@@ -2638,6 +2638,7 @@ const Past = Schema.Struct({
     "a /compact an agent sent from elsewhere",
     "a /compact in the agent's own words",
     "a typed /compact",
+    "a person's /compact sent through the server",
     "a /compact sent with a file",
     "a turn T3's server started for something else",
   ]),
@@ -2656,6 +2657,12 @@ const appCompaction = {
   creationSource: "mobile",
   idleCompaction: "onReturn",
 };
+
+const trimmedByT3 = Array.from({ length: 0x1_00_00 }, (_, code) =>
+  String.fromCodePoint(code)
+)
+  .filter((character) => character.trim() === "")
+  .join("");
 
 const typedCompact = { createdBy: "user", creationSource: "web" };
 
@@ -2706,6 +2713,11 @@ const compactions = {
     hidden: false,
     message: t3Compaction,
     status: "failed",
+  },
+  "a person's /compact sent through the server": {
+    hidden: false,
+    message: { ...ownCompaction, createdBy: "user" },
+    status: "completed",
   },
   "a stopped compaction": {
     hidden: true,
@@ -2856,7 +2868,7 @@ const pastRig = (
               ? "assistant"
               : "user",
             JSON.stringify({
-              text: " /Compact\n",
+              text: `${trimmedByT3}/Compact${trimmedByT3}`,
               ...compactions[compaction].message,
             })
           );

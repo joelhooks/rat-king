@@ -103,9 +103,14 @@ elif name == 'systemctl':
     short = unit.split('-')[-1].split('.')[0]
     active = home / unit
     state = 'active' if active.exists() else 'inactive'
+    if os.environ.get('CLOSE_CHECK') and action != 'show':
+        (home / 'forbidden').touch()
+        sys.exit(1)
     if action == 'show':
         if 'restore-' in unit or 'reconcile-' in unit:
             print((home / unit).read_text() if (home / unit).is_file() else 'inactive')
+        elif 'DropInPaths' in sys.argv:
+            print(os.environ.get('LOADED_GUARD', ''))
         elif '--value' in sys.argv:
             print(state if 'ActiveState' in sys.argv else '/fake/' + unit)
         elif 'ControlGroup' in ' '.join(sys.argv):
@@ -123,6 +128,8 @@ elif name == 'systemctl':
         active.unlink(missing_ok=True)
         fail('after-stop-' + short)
     elif action == 'start':
+        if os.environ.get('FAIL_START') == short:
+            sys.exit(1)
         if marker.exists() and drop(unit).exists():
             sys.exit(1)
         if short == 'celld':
@@ -149,6 +156,61 @@ points = [
 faults = ['reload', 'bus-celld', 'bus-seaweedfs', 'before-stop-celld', 'before-stop-seaweedfs',
           'after-stop-celld', 'after-stop-seaweedfs', 'show-celld', 'show-seaweedfs', 'double', 'stale', 'sync', 'unlock-reload', 'listeners', 'wrong-assertion', 'wrong-archive', 'owner-sync', 'folder-sync', 'reader-hash', 'missing-final', 'launch', 'kill-swap', 'recover-originals']
 cases = [(label, None) for label in faults] if sys.argv[3] == 'services' else [('io', point) for point in points]
+def check_close_dispatch():
+    # Exercise the production runtime with a recording transport only.
+    instance = root / 'instance.json'
+    instance.write_text(json.dumps(dict(
+        domains=['example'], hosts=['example'], ips=['203.0.113.10'], secretNames=['example'], sites=['example'],
+        nodes=dict(node=dict(home=str(root), dataRoot=str(root / 'data'), ssh='example@zzexample',
+                             tailnetIPv4='203.0.113.10')))))
+    instance.chmod(0o600)
+    ssh = tools / 'ssh'
+    ssh.write_text('#!' + sys.executable + ' -I\n' + """
+import os, pathlib, sys
+root = pathlib.Path(os.environ['HOME'])
+if 'uname -s; id -u' in sys.argv[-1]:
+    print('Linux', 1000, sep=chr(10))
+    sys.exit(0)
+quote = chr(39) + chr(92) + chr(39) + chr(39)
+for action in ('close', 'status', 'start', 'reconcile'):
+    if quote + action + quote + ' ' + quote + str(root) in sys.argv[-1]:
+        with (root / 'calls').open('a') as out:
+            print(action, file=out)
+        print('[]' if action == 'status' else (root / 'reply').read_text())
+        sys.exit(0)
+sys.exit(1)
+""")
+    ssh.chmod(0o700)
+    program = """
+import { Effect } from 'effect'
+import { run } from './stacks/nest/runtime.ts'
+const result = await Effect.runPromiseExit(run(process.argv[1], undefined, {}, process.argv.slice(2)))
+console.log(result._tag === 'Success' ? 'OK' : JSON.stringify(result.cause))
+"""
+    def invoke(*flags, approved='true', action='restore-close', reply='busy', expected=()):
+        (root / 'calls').write_text('')
+        (root / 'reply').write_text(reply)
+        response = subprocess.run([sys.argv[2], '--input-type=module', '-e', program, action, *flags],
+                                  cwd=control.parents[2], capture_output=True, text=True, timeout=20, check=True,
+                                  env=dict(HOME=str(root), PATH=str(tools), RATS_NEST_INSTANCE=str(instance),
+                                           RAT_KING_BACKUP_ROOT=str(share), RAT_KING_LIVE_NODE='node',
+                                           RAT_KING_STAGE='fleet', RAT_KING_STATE_DIR=str(root / 'state'),
+                                           RAT_KING_START_APPROVED=approved))
+        assert (root / 'calls').read_text().splitlines() == list(expected), response.stdout
+        return response.stdout.splitlines()[-1]
+
+    selected = 'c' * 32
+    flags = ('--archive', archive, '--request', selected)
+    assert 'approval required' in invoke(*flags, approved='false')
+    for action in ('restore-close', 'restore-reconcile'):
+        assert 'Expected ' + action + ' --archive' in invoke('--request', selected, action=action)
+    assert 'Closure not confirmed' in invoke(*flags, expected=('close',))
+    assert invoke(*flags, reply='manual-originals-closed ' + selected, expected=('close', 'status')) == 'OK'
+
+
+if sys.argv[3] == 'services':
+    check_close_dispatch()
+
 for i, (fault, point) in enumerate(cases):
     home = root / str(i)
     data = home / 'data'
@@ -317,17 +379,104 @@ if sys.argv[1] == 'snapshot-reconcile':
         assert rpc('reconcile') == 'launch-failed ' + run.name
         rows = json.loads(rpc('status'))
         assert rows[0]['writerLock'] and 'No durable pair proof' in rows[1]['failure']
+        # Model the operator page. Only the fixture may move the original
+        # directories and take down the guards. Closure is accounting only.
+        env['CLOSE_CHECK'] = '1'
+        before = journal.read_bytes()
+        owner = run.parent / 'writer-lock'
+        for name in names:
+            (aside / name).rename(data / name)
+        assert rpc('close').startswith('writer-lock ')
+        owner.rename(run / 'saved-marker')
+        for unit in reversed(units):
+            assert rpc('close').startswith('writer-guard ')
+            (config / 'systemd/user' / (unit + '.d/99-restore-writer-lock.conf')).rename(run / unit)
+            (home / unit).touch()
+        for unit in units:
+            (home / unit).rename(home / 'paused')
+            assert rpc('close').startswith('guard-loaded-or-inactive ')
+            (home / 'paused').rename(home / unit)
+        env['LOADED_GUARD'] = '99-restore-writer-lock.conf'
+        assert rpc('close').startswith('guard-loaded-or-inactive ')
+        del env['LOADED_GUARD']
+        (data / 'celld').rename(aside / 'celld')
+        (data / 'celld').symlink_to(aside / 'celld')
+        assert rpc('close').startswith('invalid-directory ')
+        (data / 'celld').unlink()
+        (data / 'celld').mkdir()
+        assert rpc('close').startswith('originals-mismatch ')
+        (data / 'celld').rename(aside / 'replacement')
+        (aside / 'celld').rename(data / 'celld')
+        for job in (rows[1]['recoveryName'], 'rat-king-restore-' + run.name + '.service'):
+            (home / job).write_text('activating')
+            assert rpc('close') == 'busy ' + run.name
+            (home / job).write_text('failed')
+        with (config / 'rat-king/mailbox-backup.lock').open('rb') as backup:
+            fcntl.flock(backup, fcntl.LOCK_EX)
+            assert rpc('close') == 'busy ' + run.name
+        intent = run / 'move-intent'
+        intent.rename(run / 'paused-intent')
+        assert rpc('close').startswith('not-manual ')
+        (run / 'paused-intent').rename(intent)
+        proof = run / 'originals'
+        saved = proof.read_bytes()
+        (run / 'pair-synced').write_bytes(saved)
+        assert rpc('close').startswith('not-manual ')
+        (run / 'pair-synced').unlink()
+        changed = json.loads(saved)
+        changed['directories']['celld']['fsid'] += 1
+        proof.write_text(json.dumps(changed))
+        assert rpc('close').startswith('originals-mismatch ')
+        proof.write_bytes(saved)
+        held = os.open(run, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            assert rpc('close') == 'busy ' + run.name
+        finally:
+            os.close(held)
+        assert rpc('close', body=json.dumps({**json.loads(request), 'sidecar': True})) == 'archive-conflict ' + run.name
+        assert journal.read_bytes() == before and rpc('start', 'c' * 32) == 'busy ' + run.name
+        # A torn terminal word must stay separate from the durable final line.
+        journal.write_bytes(before + b'manual-originals-close')
+        traced = root / 'trace-close.py'
+        traced.write_text("""import os, pathlib
+events = pathlib.Path(os.environ['RAT_KING_RESTORE_JOURNAL'])
+sync_file = os.fsync
+def observe(fd):
+    sync_file(fd)
+    if os.path.samestat(os.fstat(fd), events.stat()):
+        events.with_name('synced').write_bytes(events.read_bytes())
+os.fsync = observe
+""" + control.read_text())
+        previous, control = control, traced
+        assert rpc('close') == 'manual-originals-closed ' + run.name
+        control = previous
+        assert journal.read_bytes() == before + b'manual-originals-close [incomplete line]\nmanual-originals-closed\n'
+        assert (run / 'synced').read_bytes() == journal.read_bytes()
+        assert not (home / 'forbidden').exists()
+        assert 'unproven swap' in json.loads(rpc('status'))[0]['failure']
+        assert rpc('close').startswith('not-recoverable ')
+        assert rpc('reconcile').startswith('not-recoverable ')
+        assert rpc('start', 'c' * 32) == 'submitted ' + 'c' * 32
         continue
     if fault == 'recover-originals':
         assert result.returncode and 'listener check failed on originals' in progress
         assert not (run / 'move-intent').exists()
         assert rpc('reconcile', body=json.dumps({**json.loads(request), 'sidecar': False})) == 'archive-conflict ' + run.name
+        env['FAIL_START'] = 'celld'
+        assert rpc('reconcile') == 'launch-failed ' + run.name
+        assert 'start rat-king-celld.service exit=1' in json.loads(rpc('status'))[0]['failure']
+        del env['FAIL_START']
         recover('originals-restarted')
+        assert json.loads(rpc('status'))[0]['failure'] is None
         assert 'restored' not in journal.read_text().splitlines()
         assert (home / 'rat-king-claude-sidecar.service').exists()
         continue
     if point == '(data / name).rename(aside / name)':
         assert 'failure: move first original: OSError' in progress
+        automatic = json.loads(rpc('status'))[0]
+        assert automatic['progress'][-1] == 'originals-restarted'
+        assert 'move first original: OSError' in automatic['failure']
     try:
         assert result.returncode != 0 and (home / 'hit').exists()
         assert 'restored' not in progress.splitlines()

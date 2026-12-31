@@ -49,7 +49,7 @@ def checked_state(run):
 
 
 def unresolved(row):
-    return row['progress'][-1] not in ('restored', 'not-run', 'originals-restarted')
+    return row['progress'][-1] not in ('restored', 'not-run', 'originals-restarted', 'manual-originals-closed')
 
 
 def writer_state(unit_name):
@@ -113,7 +113,17 @@ def status(root, selected):
         elif attempt:
             report = run / ('failure-' + attempt.removesuffix('.service').rsplit('-', 1)[1])
             if report.is_file():
-                row['failure'] = report.read_text(errors='replace').strip()
+                reason = report.read_text(errors='replace').strip()
+                # Older runners record the specific startup/listener error in
+                # events, then wrap it in a generic node exit in this receipt.
+                if 'runner.mjs' in reason and ' exit=' in reason:
+                    for event in reversed(progress):
+                        if event.startswith('approved recovery:'):
+                            break
+                        if event.startswith(('failure:', 'listener check failed')):
+                            reason = event
+                            break
+                row['failure'] = reason
             elif row.get('submissionErrors') and attempt in row['submissionErrors'][-1]:
                 row['failure'] = row['submissionErrors'][-1]
         if unresolved(row):
@@ -130,6 +140,12 @@ def status(root, selected):
                     row['warning'] = 'No move recorded. Inspect journal and use approved restore-reconcile; do not submit again.'
                 else:
                     row['warning'] = 'Unresolved restore. Inspect journal and both trees; do not retry or restart.'
+        elif progress[-1] == 'manual-originals-closed':
+            # The operator resolved the claim, not the underlying restore fault.
+            row['failure'] = next((e for e in reversed(progress) if e.startswith('failure:')), None)
+        elif progress[-1] in ('restored', 'originals-restarted') and any(
+                e.startswith('approved recovery:') for e in progress):
+            row['failure'] = None
         rows.append(row)
     return rows
 
@@ -212,7 +228,67 @@ def launch(run, request, attempt=None):
     return 'submitted ' + run.name
 
 
-def reconcile(root, selected, target):
+def absent(path):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def close_originals(run, request):
+    # Caller holds admission and has checked both units. A delayed launch
+    # still needs the run flock. Never close an ordinary, retryable recovery.
+    root = run.parent
+    data = pathlib.Path(request['dataRoot'])
+    user_units = root.parent.parent / 'systemd/user'
+    with (root.parent / 'mailbox-backup.lock').open('rb') as backup:
+        fd = os.open(run, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(backup, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            proof = run / 'originals'
+            if not (run / 'move-intent').is_file() or not absent(run / 'pair-synced') or not stat.S_ISREG(proof.lstat().st_mode):
+                return 'not-manual ' + run.name
+            if not absent(root / 'writer-lock'):
+                return 'writer-lock ' + run.name
+            ids = {}
+            for name in ('seaweedfs', 'celld'):
+                service = 'rat-king-' + name + '.service'
+                guard = '99-restore-writer-lock.conf'
+                if not absent(user_units / (service + '.d') / guard):
+                    return 'writer-guard ' + name
+                loaded = subprocess.run(['systemctl', '--user', 'show', service, '-p', 'DropInPaths', '--value'],
+                                        check=True, capture_output=True, text=True, timeout=5)
+                if guard in loaded.stdout or writer_state(service) != 'active':
+                    return 'guard-loaded-or-inactive ' + name
+                path = data / name
+                info = path.lstat()
+                fsid = os.statvfs(path).f_fsid
+                if not stat.S_ISDIR(info.st_mode) or not fsid:
+                    return 'invalid-directory ' + name
+                ids[name] = dict(fsid=fsid, inode=info.st_ino)
+            if json.loads(proof.read_text()) != dict(pair='originals', directories=ids):
+                return 'originals-mismatch ' + run.name
+            if not unresolved(checked_state(run)):
+                return 'already-closed ' + run.name
+            with (run / 'events').open('r+') as journal:
+                text = journal.read()
+                if not text.startswith('accepted\n'):
+                    return 'damaged-request ' + run.name
+                if not text.endswith('\n'):
+                    journal.write(' [incomplete line]\n')
+                journal.write('manual-originals-closed\n')
+                journal.flush()
+                os.fsync(journal.fileno())
+            return 'manual-originals-closed ' + run.name
+        except BlockingIOError:
+            return 'busy ' + run.name
+        finally:
+            os.close(fd)
+
+
+def reconcile(root, selected, target, *, close=False):
     private(root)
     run = root / selected
     with (root / 'admission').open('a') as lock:
@@ -234,6 +310,8 @@ def reconcile(root, selected, target):
             return 'not-recoverable ' + selected
         if any(writer_state(name) not in ('inactive', 'failed') for name in (unit(run), previous) if name):
             return 'busy ' + selected
+        if close:
+            return close_originals(run, request)
         verify_files(request)
         return launch(run, request, reserve_recovery(run))
 
@@ -283,5 +361,7 @@ if __name__ == '__main__':
         require(not selected or RUN.fullmatch(selected), 'Invalid request ID')
         print(json.dumps(status(root, selected)))
     else:
-        require(action in ('start', 'reconcile') and RUN.fullmatch(selected) and len(args) == 1, 'Invalid restore request')
-        print((start if action == 'start' else reconcile)(root, selected, json.loads(args[0])))
+        require(action in ('start', 'reconcile', 'close') and RUN.fullmatch(selected) and len(args) == 1, 'Invalid restore request')
+        target = json.loads(args[0])
+        print(start(root, selected, target) if action == 'start' else
+              reconcile(root, selected, target, close=action == 'close'))
