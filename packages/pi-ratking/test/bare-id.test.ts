@@ -8,7 +8,7 @@ import { Deferred, Effect, Option, Queue, Schema } from "effect";
 import { expect } from "vitest";
 
 import { ackMailbox } from "./failed-ack-fixture.ts";
-import { startReader } from "./successor-fixture.ts";
+import { savedPlace, startReader } from "./successor-fixture.ts";
 import { within } from "./watched-clock.ts";
 
 it.live.prop(
@@ -54,6 +54,7 @@ it.live.prop(
       }
 
       if (restart) {
+        yield* savedPlace(box.state, 1);
         yield* pi.stop;
         pi = yield* open("two");
       }

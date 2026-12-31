@@ -10,6 +10,7 @@ import {
   Console,
   DateTime,
   Effect,
+  Exit,
   Fiber,
   FileSystem,
   Option,
@@ -255,6 +256,16 @@ it.effect.prop(
         })
       );
 
+      const faults: string[] = [];
+
+      yield* Effect.addFinalizer((exit) =>
+        Exit.isFailure(exit)
+          ? Console.error(
+              ["The alarm's own error lines:", ...faults].join("\n")
+            ).pipe(Effect.provideService(Console.Console, console))
+          : Effect.void
+      );
+
       const lines: string[] = [];
       serving = known === 0;
       yield* beat(NOW);
@@ -278,7 +289,9 @@ it.effect.prop(
         Effect.provide(systemd),
         Effect.provideService(Console.Console, {
           ...console,
-          error: () => {},
+          error: (line: string) => {
+            faults.push(`${iso(clock)} ${line}`);
+          },
           info: () => {},
           log: (line: string) => {
             lines.push(line);

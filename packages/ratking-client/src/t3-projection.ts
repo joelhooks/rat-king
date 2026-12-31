@@ -80,6 +80,7 @@ export const readProjection = (file: string, thread: string) =>
 
 const WakeProjection = Schema.Struct({
   ...ProbeProjection.fields,
+  beforeCompactionRunId: Schema.NullOr(Schema.String),
   begunCompletedAt: Schema.NullOr(Schema.String),
   begunRunId: Schema.NullOr(Schema.String),
   begunStatus: Schema.NullOr(Schema.String),
@@ -94,13 +95,46 @@ const latestWithStatus = (statuses: string) =>
     WHERE thread_id = t.thread_id AND status IN (${statuses})
     ORDER BY ordinal DESC LIMIT 1`;
 
-const latestBegun = `SELECT run_id FROM ${runTable}
-    WHERE thread_id = t.thread_id AND NOT (status = 'cancelled' AND completed_at IS NOT NULL
-      AND json_extract(payload_json, '$.startedAt') IS NULL)
-    ORDER BY ordinal DESC LIMIT 1`;
+const compactionPrompt = (run: string, startedBy: string) => `EXISTS (
+    SELECT 1 FROM orchestration_v2_projection_messages prompt
+      WHERE prompt.message_id = json_extract(${run}.payload_json, '$.userMessageId') AND prompt.role = 'user'
+        AND lower(trim(json_extract(prompt.payload_json, '$.text'),
+          char(9, 10, 11, 12, 13, 32, 160, 5760, 8192, 8193, 8194, 8195,
+            8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288, 65279))) = '/compact'
+        AND COALESCE(json_array_length(prompt.payload_json, '$.attachments'), 0) = 0
+        AND (${startedBy} OR (json_extract(prompt.payload_json, '$.idleCompaction') IS NULL
+          AND json_extract(prompt.payload_json, '$.createdBy') = 'agent'
+          AND json_extract(prompt.payload_json, '$.creationSource') = 'server')))`;
+
+export const isIdleCompaction = (run: string) =>
+  compactionPrompt(
+    run,
+    "json_extract(prompt.payload_json, '$.idleCompaction') IS NOT NULL"
+  );
+
+export const isCompactionByT3 = (run: string) =>
+  compactionPrompt(
+    run,
+    "json_extract(prompt.payload_json, '$.idleCompaction') = 'beforeCacheExpires'"
+  );
+
+const notHidden = `NOT (candidate.status <> 'failed' AND ${isIdleCompaction("candidate")} AND NOT EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_turn_items compaction
+        WHERE compaction.thread_id = candidate.thread_id AND compaction.run_id = candidate.run_id
+          AND compaction.type = 'compaction' AND compaction.status = 'failed'))`;
+
+const latestNotHidden = `SELECT candidate.run_id FROM ${runTable} candidate
+    WHERE candidate.thread_id = t.thread_id AND ${notHidden}
+    ORDER BY candidate.ordinal DESC LIMIT 1`;
+
+const latestBegun = `SELECT candidate.run_id FROM ${runTable} candidate
+    WHERE candidate.thread_id = t.thread_id AND NOT (candidate.status = 'cancelled' AND candidate.completed_at IS NOT NULL
+      AND json_extract(candidate.payload_json, '$.startedAt') IS NULL) AND ${notHidden}
+    ORDER BY candidate.ordinal DESC LIMIT 1`;
 
 const wakeSql = projectionSql(
   `,
+    (${latestNotHidden}) AS beforeCompactionRunId,
     begun.run_id AS begunRunId, begun.status AS begunStatus, begun.completed_at AS begunCompletedAt,
     COALESCE(activity.status, r.status, 'idle') AS status,
     COALESCE(active.run_id, CASE WHEN activity.status = 'waiting' THEN activity.run_id END) AS activeRunId,
@@ -118,18 +152,6 @@ const wakeSql = projectionSql(
             AND earlier.ordinal < r.ordinal AND earlier.status <> 'queued'
             AND (earlier.completed_at IS NULL OR julianday(earlier.completed_at) >= julianday(r.completed_at))
         ) THEN 'latest run was cancelled before it started'
-      WHEN EXISTS (
-        SELECT 1 FROM orchestration_v2_projection_messages prompt
-          WHERE prompt.message_id IN (json_extract(r.payload_json, '$.userMessageId'),
-            json_extract(active.payload_json, '$.userMessageId'), json_extract(activity.payload_json, '$.userMessageId'))
-          AND prompt.role = 'user'
-          AND lower(trim(json_extract(prompt.payload_json, '$.text'),
-            char(9, 10, 11, 12, 13, 32, 160, 5760, 8192, 8193, 8194, 8195,
-              8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288, 65279))) = '/compact'
-          AND (json_extract(prompt.payload_json, '$.idleCompaction') IS NOT NULL
-            OR (json_extract(prompt.payload_json, '$.createdBy') = 'agent'
-                AND json_extract(prompt.payload_json, '$.creationSource') = 'server'))
-        ) THEN 'T3 may hide an idle compaction run'
       WHEN EXISTS (
         SELECT 1 FROM orchestration_v2_projection_turn_items item
           CROSS JOIN ${runTable} limited ON limited.run_id = item.run_id
@@ -162,6 +184,8 @@ const wakeSql = projectionSql(
         SELECT 1 FROM json_each(t.payload_json, '$.pullRequests') pr
           WHERE json_type(pr.value, '$.watch') IS 'object'
         ) THEN 'background work may hold completion'
+      WHEN ${["r", "active", "activity"].map(isIdleCompaction).join(" OR ")}
+        THEN 'T3 may hide an idle compaction run'
     END AS fallbackReason`,
   `LEFT JOIN ${runTable} begun ON begun.run_id = (${latestBegun})
    LEFT JOIN ${runTable} active ON active.run_id = (${latestWithStatus("'preparing', 'starting', 'running'")})

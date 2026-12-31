@@ -27,7 +27,10 @@ import { expect } from "vitest";
 import { ratkingExtension } from "../../../packages/pi-ratking/src/extension.ts";
 import type { SessionStart } from "../../../packages/pi-ratking/src/extension.ts";
 import { harness } from "../../../packages/pi-ratking/test/harness.ts";
-import { startReader } from "../../../packages/pi-ratking/test/successor-fixture.ts";
+import {
+  savedPlace,
+  startReader,
+} from "../../../packages/pi-ratking/test/successor-fixture.ts";
 import type { WaitingList } from "../../../packages/ratking-client/src/waiting-list.ts";
 import { transitionMessage } from "../../mailbox/src/mailbox.ts";
 import { redeliver } from "../../mailbox/src/redelivery.ts";
@@ -451,7 +454,13 @@ const setup = Effect.fn("Test.readerList")(function* setup(
 
   const start = Effect.fn("Test.restart")(function* start(
     session: string,
-    mode: "normal" | "interrupt" | "noHost" | "lost" | "restart" = "normal",
+    mode:
+      | "normal"
+      | "interrupt"
+      | "keepsPlace"
+      | "noHost"
+      | "lost"
+      | "restart" = "normal",
     expected = 0
   ) {
     const offered = yield* Deferred.make<boolean>();
@@ -528,6 +537,10 @@ const setup = Effect.fn("Test.readerList")(function* setup(
 
       if ("body" in inbound) {
         bodies.push(inbound.body);
+      }
+
+      if (mode === "keepsPlace") {
+        yield* savedPlace(state, events.at(-1)?.event.seq ?? 0);
       }
     }
 
@@ -931,7 +944,7 @@ it.live(
       const box = yield* setup(1, "oldRetry");
 
       for (const session of ["one", "two", "three"]) {
-        yield* box.start(session, "normal", 1);
+        yield* box.start(session, "keepsPlace", 1);
         expect(box.bodies.at(-1)).toContain("Not forwarded");
         expect(box.fake.sends).toHaveLength(0);
       }
@@ -940,6 +953,56 @@ it.live(
       yield* box.start("empty");
       const fs = yield* FileSystem.FileSystem;
       expect(yield* fs.exists(`${box.state}/earlier/tester.json`)).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  30_000
+);
+
+it.live(
+  "a reader that stopped before it saved its place gets the letter again and calls the inbox empty once it is acknowledged",
+  () =>
+    Effect.gen(function* lostPlace() {
+      const box = yield* setup(1, "oldRetry");
+      const fs = yield* FileSystem.FileSystem;
+      const place = `${box.state}/cursors/tester.json`;
+
+      yield* box.start("one", "keepsPlace", 1);
+
+      const seq = box.events.at(-1)?.event.seq ?? 0;
+
+      yield* fs.writeFileString(place, JSON.stringify({ afterSeq: seq - 1 }));
+
+      const drained: boolean[] = [];
+      const empty = yield* Deferred.make<boolean>();
+
+      const reader = yield* startReader(
+        box.layer,
+        {
+          alive: () => false,
+          env: Option.some("tester"),
+          pane: Option.none(),
+          pid: 1,
+          session: "two",
+          showWaiting: () => Effect.succeed(true),
+        },
+        (done) => {
+          drained.push(done);
+
+          if (done) {
+            Deferred.doneUnsafe(empty, Exit.succeed(true));
+          }
+        }
+      );
+
+      const { ack, inbound } = yield* Queue.take(reader.deliveries).pipe(
+        Effect.timeout("15 seconds")
+      );
+
+      expect("body" in inbound && inbound.body).toContain("Not forwarded");
+      yield* savedPlace(box.state, seq);
+      expect(drained).not.toContain(true);
+      yield* ack;
+      yield* Deferred.await(empty).pipe(Effect.timeout("10 seconds"));
+      yield* reader.stop;
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   30_000
 );

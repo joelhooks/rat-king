@@ -7,7 +7,18 @@ const watchId = "message:awakes:watch-1:key";
 
 const monitor = { source: { kind: "monitor" } };
 
+const compactId = "idle-compact:thread-1:key";
+
+const compact = "/compact";
+
 const starters = {
+  "T3, to compact": {
+    createdBy: "agent",
+    creationSource: "server",
+    id: compactId,
+    idleCompaction: "beforeCacheExpires",
+    text: compact,
+  },
   "a message with another id": {
     createdBy: "agent",
     creationSource: "server",
@@ -19,11 +30,24 @@ const starters = {
     creationSource: "web",
     id: "message:app",
   },
+  "a person typing /compact": {
+    createdBy: "user",
+    creationSource: "web",
+    id: "message:app",
+    text: compact,
+  },
   "a person's app that chose a watch's id": {
     createdBy: "user",
     creationSource: "server",
     id: watchId,
     notification: monitor,
+  },
+  "a person's app, to compact": {
+    createdBy: "user",
+    creationSource: "mobile",
+    id: "message:app",
+    idleCompaction: "onReturn",
+    text: compact,
   },
   "a schedule": {
     createdBy: "agent",
@@ -48,6 +72,12 @@ const starters = {
     id: watchId,
     notification: monitor,
   },
+  "an older T3, to compact": {
+    createdBy: "agent",
+    creationSource: "server",
+    id: compactId,
+    text: compact,
+  },
   "another notification with a watch's id": {
     createdBy: "agent",
     creationSource: "server",
@@ -59,9 +89,23 @@ const starters = {
     creationSource: "mcp",
     id: "message:mcp:client",
   },
+  "the server, to compact on a person's return": {
+    createdBy: "agent",
+    creationSource: "server",
+    id: compactId,
+    idleCompaction: "onReturn",
+    text: compact,
+  },
 };
 
 export type Starter = keyof typeof starters;
+
+const hiddenInT3: ReadonlySet<Starter> = new Set<Starter>([
+  "T3, to compact",
+  "a person's app, to compact",
+  "the server, to compact on a person's return",
+  "an older T3, to compact",
+]);
 
 const iso = (at: number) => DateTime.formatIso(DateTime.makeUnsafe(at));
 
@@ -111,6 +155,7 @@ export const t3Record = Effect.fn("Test.t3Record")(function* t3Record(
   logs("thread.visit-recorded", iso(0), "neighbour");
 
   let runs = 0;
+  const shown: string[] = [];
 
   const writes = (createdBy: "agent" | "user", id = `message:${runs}:more`) => {
     db.prepare(
@@ -143,15 +188,26 @@ export const t3Record = Effect.fn("Test.t3Record")(function* t3Record(
       ).run(entries, from, to);
     },
     db,
-    ends: (at: number, run = runs) => {
+    ends: (at: number, run = runs, status = "completed") => {
       db.prepare(
-        "UPDATE orchestration_v2_projection_runs SET status = 'completed', completed_at = ? WHERE run_id = ?"
-      ).run(iso(at), `run-${run}`);
+        "UPDATE orchestration_v2_projection_runs SET status = ?, completed_at = ? WHERE run_id = ?"
+      ).run(status, iso(at), `run-${run}`);
+
+      if (status === "failed" && !shown.includes(`run-${run}`)) {
+        shown.push(`run-${run}`);
+      }
+
       db.prepare(
         "UPDATE orchestration_v2_projection_threads SET updated_at = ?"
       ).run(iso(at));
       logs("run.updated", iso(at));
       logs("run.updated", iso(at), "neighbour");
+    },
+    failsToCompact: () => {
+      db.prepare(
+        "INSERT INTO orchestration_v2_projection_turn_items VALUES (?, 'compaction', 'failed', '{}', ?, NULL)"
+      ).run(thread, `run-${runs}`);
+      shown.push(`run-${runs}`);
     },
     latestRun: () => (runs === 0 ? null : `run-${runs}`),
     logs,
@@ -163,9 +219,14 @@ export const t3Record = Effect.fn("Test.t3Record")(function* t3Record(
       ).run(JSON.stringify({ lastVisitedAt }));
       logs("thread.metadata-updated", iso(at), thread, { lastVisitedAt });
     },
+    shownRun: () => shown.at(-1) ?? null,
     starts: (starter: Starter, at: number) => {
       const { id, ...message } = starters[starter];
       runs += 1;
+
+      if (!hiddenInT3.has(starter)) {
+        shown.push(`run-${runs}`);
+      }
 
       const userMessageId = `${id}:${runs}`;
 

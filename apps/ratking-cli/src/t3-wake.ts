@@ -3,6 +3,8 @@ import { DatabaseSync } from "node:sqlite";
 import type { CommandResult } from "@rat-king/ratking-client/process";
 import { runCommand } from "@rat-king/ratking-client/process";
 import {
+  isCompactionByT3,
+  isIdleCompaction,
   projectionFile,
   readProbeProjection,
   readProjection,
@@ -545,6 +547,7 @@ export const t3 = (binary: string, base: string) => {
               WHERE stop.thread_id = ? AND stop.type = 'run_interrupt_request' AND stop.status <> 'cancelled' AND NOT EXISTS (
                 SELECT 1 FROM orchestration_v2_projection_runs later WHERE later.thread_id = r.thread_id
                   AND later.ordinal > r.ordinal AND later.status NOT IN ('queued', 'cancelled')
+                  AND NOT ${isIdleCompaction("later")}
               ) LIMIT 1`)
             .get(thread) !== undefined
         );
@@ -748,12 +751,12 @@ export const t3 = (binary: string, base: string) => {
             WHERE r.thread_id = ?
               AND r.ordinal <= (SELECT ordinal FROM orchestration_v2_projection_runs WHERE run_id = ?)
               AND NOT (
-                EXISTS (SELECT 1 FROM orchestration_v2_projection_messages prompt
+                (${isCompactionByT3("r")} OR EXISTS (SELECT 1 FROM orchestration_v2_projection_messages prompt
                   WHERE prompt.message_id = json_extract(r.payload_json, '$.userMessageId') AND prompt.thread_id = r.thread_id
                     AND substr(prompt.message_id, 1, 15) = 'message:awakes:'
                     AND json_extract(prompt.payload_json, '$.createdBy') = 'agent'
                     AND json_extract(prompt.payload_json, '$.creationSource') = 'server'
-                    AND json_extract(prompt.payload_json, '$.notification.source.kind') = 'monitor')
+                    AND json_extract(prompt.payload_json, '$.notification.source.kind') = 'monitor'))
                 AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages said
                   WHERE said.run_id = r.run_id AND said.role = 'user'
                     AND COALESCE(json_extract(said.payload_json, '$.createdBy'), 'user') = 'user')
@@ -1083,13 +1086,19 @@ export const t3 = (binary: string, base: string) => {
     thread.pendingRequestCount === 0 &&
     (thread.pendingQuestionRequestIds?.length ?? 0) === 0;
 
-  const pastNeverStarted = (
+  const nothingNewSince = (
+    current: NonNullable<Snapshot>,
+    shownRunId: string | null
+  ) =>
+    (current.beforeCompactionRunId !== current.run_id &&
+      shownRunId === current.beforeCompactionRunId) ||
+    (current.begunStatus === "completed" && shownRunId === current.begunRunId);
+
+  const atNewestRun = (
     current: Snapshot,
     thread: typeof ThreadView.Type
   ): typeof ThreadView.Type =>
-    current !== null &&
-    current.begunStatus === "completed" &&
-    thread.latestRunId === current.begunRunId
+    current !== null && nothingNewSince(current, thread.latestRunId)
       ? {
           ...thread,
           latestRunId: current.run_id,
@@ -1187,7 +1196,7 @@ export const t3 = (binary: string, base: string) => {
 
     const current = yield* wakeProjection(threadId);
 
-    const thread = pastNeverStarted(current, shown);
+    const thread = atNewestRun(current, shown);
 
     const latest = current ?? (yield* projection(threadId));
 

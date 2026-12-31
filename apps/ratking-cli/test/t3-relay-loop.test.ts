@@ -2627,13 +2627,126 @@ const Past = Schema.Struct({
     "cancelled before it started",
     "cancelled while the run before it went on",
     "queued",
+    "compacted by T3",
+    "compacted by an older T3",
+    "compacted by a person's app",
+    "a stopped compaction",
+    "a compaction cancelled before it started",
+    "a failed compaction",
+    "a compaction that ended without compacting",
+    "a compaction with a failed step of another kind",
+    "a /compact an agent sent from elsewhere",
+    "a /compact in the agent's own words",
+    "a typed /compact",
+    "a /compact sent with a file",
+    "a turn T3's server started for something else",
   ]),
   minutes: Schema.Int.check(Schema.isBetween({ maximum: 5, minimum: 1 })),
 });
 
+const ownCompaction = { createdBy: "agent", creationSource: "server" };
+
+const t3Compaction = {
+  ...ownCompaction,
+  idleCompaction: "beforeCacheExpires",
+};
+
+const appCompaction = {
+  createdBy: "user",
+  creationSource: "mobile",
+  idleCompaction: "onReturn",
+};
+
+const typedCompact = { createdBy: "user", creationSource: "web" };
+
+const compactionSteps = new Map([
+  [
+    "a compaction that ended without compacting",
+    { status: "failed", type: "compaction" },
+  ],
+  [
+    "a compaction with a failed step of another kind",
+    { status: "failed", type: "command_execution" },
+  ],
+  ["compacted by T3", { status: "completed", type: "compaction" }],
+]);
+
+const compactions = {
+  "a /compact an agent sent from elsewhere": {
+    hidden: false,
+    message: { ...ownCompaction, creationSource: "mcp" },
+    status: "completed",
+  },
+  "a /compact in the agent's own words": {
+    hidden: false,
+    message: ownCompaction,
+    status: "completed",
+  },
+  "a /compact sent with a file": {
+    hidden: false,
+    message: { ...t3Compaction, attachments: [{ id: "file" }] },
+    status: "completed",
+  },
+  "a compaction cancelled before it started": {
+    hidden: true,
+    message: appCompaction,
+    status: "cancelled",
+  },
+  "a compaction that ended without compacting": {
+    hidden: false,
+    message: t3Compaction,
+    status: "completed",
+  },
+  "a compaction with a failed step of another kind": {
+    hidden: true,
+    message: t3Compaction,
+    status: "completed",
+  },
+  "a failed compaction": {
+    hidden: false,
+    message: t3Compaction,
+    status: "failed",
+  },
+  "a stopped compaction": {
+    hidden: true,
+    message: t3Compaction,
+    status: "interrupted",
+  },
+  "a turn T3's server started for something else": {
+    hidden: false,
+    message: { ...ownCompaction, text: "The command finished" },
+    status: "completed",
+  },
+  "a typed /compact": {
+    hidden: false,
+    message: typedCompact,
+    status: "completed",
+  },
+  "compacted by T3": {
+    hidden: true,
+    message: t3Compaction,
+    status: "completed",
+  },
+  "compacted by a person's app": {
+    hidden: true,
+    message: appCompaction,
+    status: "completed",
+  },
+  "compacted by an older T3": {
+    hidden: true,
+    message: ownCompaction,
+    status: "completed",
+  },
+} as const;
+
+const isCompaction = (kind: string): kind is keyof typeof compactions =>
+  kind in compactions;
+
 interface PastRun {
   readonly begun: boolean;
+  readonly compaction?: keyof typeof compactions;
   readonly endedAt: number | null;
+  readonly hidden: boolean;
   readonly id: string;
   readonly status: string;
 }
@@ -2652,12 +2765,26 @@ const pastRuns = (history: readonly (typeof Past.Type)[]) => {
       end += minutes * 60_000;
     }
 
-    runs.push({
-      begun: kind !== "cancelled before it started" && !steered,
+    const run = {
+      begun: !kind.endsWith("cancelled before it started") && !steered,
       endedAt: queued ? null : end - (steered ? 1 : 0),
+      hidden: false,
       id: `run-${index + 1}`,
-      status: kind.startsWith("cancelled") ? "cancelled" : kind,
-    });
+    };
+
+    runs.push(
+      isCompaction(kind)
+        ? {
+            ...run,
+            compaction: kind,
+            hidden: compactions[kind].hidden,
+            status: compactions[kind].status,
+          }
+        : {
+            ...run,
+            status: kind.startsWith("cancelled") ? "cancelled" : kind,
+          }
+    );
   }
 
   return runs;
@@ -2666,13 +2793,16 @@ const pastRuns = (history: readonly (typeof Past.Type)[]) => {
 const shownByT3 = (runs: readonly PastRun[]) =>
   runs.findLast(
     (run, index) =>
-      run.begun ||
-      !runs
-        .slice(0, index)
-        .some(
-          ({ endedAt, status }) =>
-            status !== "queued" && (endedAt ?? 0) >= (run.endedAt ?? 0)
-        )
+      !run.hidden &&
+      (run.begun ||
+        !runs
+          .slice(0, index)
+          .some(
+            ({ endedAt, hidden, status }) =>
+              !hidden &&
+              status !== "queued" &&
+              (endedAt ?? 0) >= (run.endedAt ?? 0)
+          ))
   );
 
 const statusInT3 = (shown: PastRun, watched: boolean) =>
@@ -2693,6 +2823,9 @@ const pastRig = (
   Effect.gen(function* seedPast() {
     const base = yield* sendFixture((db) => {
       db.exec("DELETE FROM orchestration_v2_projection_runs");
+      db.prepare(
+        "UPDATE orchestration_v2_projection_threads SET created_at = ? WHERE thread_id = ?"
+      ).run(pastStart, thread);
 
       if (watched) {
         db.prepare(
@@ -2706,7 +2839,37 @@ const pastRig = (
         "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?, ?)"
       );
 
-      for (const [index, { begun, endedAt, id, status }] of runs.entries()) {
+      const say = db.prepare(
+        "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?, ?)"
+      );
+
+      for (const [
+        index,
+        { begun, compaction, endedAt, id, status },
+      ] of runs.entries()) {
+        if (compaction !== undefined) {
+          say.run(
+            thread,
+            `prompt-${id}`,
+            id,
+            compaction === "a /compact in the agent's own words"
+              ? "assistant"
+              : "user",
+            JSON.stringify({
+              text: " /Compact\n",
+              ...compactions[compaction].message,
+            })
+          );
+        }
+
+        const step = compactionSteps.get(compaction ?? "");
+
+        if (step !== undefined) {
+          db.prepare(
+            "INSERT INTO orchestration_v2_projection_turn_items VALUES (?, ?, ?, '{}', ?)"
+          ).run(thread, step.type, step.status, id);
+        }
+
         insert.run(
           thread,
           id,
@@ -2717,6 +2880,7 @@ const pastRig = (
             : DateTime.formatIso(DateTime.makeUnsafe(endedAt)),
           JSON.stringify({
             startedAt: begun && status !== "queued" ? pastStart : null,
+            userMessageId: `prompt-${id}`,
           })
         );
       }
@@ -2776,28 +2940,32 @@ const pastRig = (
     return { base, sends, shown, spawner };
   });
 
+const begunBefore = (runs: readonly PastRun[]) =>
+  runs.findLast(({ begun, hidden }) => begun && !hidden);
+
 const wakesAfter = (runs: readonly PastRun[], watched: boolean) => {
   const latest = runs.at(-1);
   const shown = shownByT3(runs);
-  const begun = runs.findLast((run) => run.begun);
+  const begun = begunBefore(runs);
+  const before = runs.findLast(({ hidden }) => !hidden);
 
-  if (
-    latest === undefined ||
-    shown === undefined ||
-    runs.some(({ status }) => status === "queued")
-  ) {
+  if (latest === undefined || runs.some(({ status }) => status === "queued")) {
     return false;
   }
 
-  if (begun?.status === "completed") {
-    return shown === latest || shown === begun;
+  if (shown === undefined) {
+    return latest.hidden;
   }
 
-  return shown === latest && (!watched || shown.status === "failed");
+  if (begun?.status === "completed") {
+    return shown === before || shown === begun;
+  }
+
+  return shown === before && (!watched || shown.status === "failed");
 };
 
 it.effect.prop(
-  "a run cancelled before it started never hides the run that did: urgent mail starts a turn exactly when T3 is idle behind a completed run, and ordinary mail names what it waits for",
+  "neither a run cancelled before it started nor an idle compaction hides the run before it: urgent mail starts a turn exactly when T3 is idle behind a completed run, and ordinary mail names what it waits for",
   [
     Arbitrary.schema(
       Schema.Array(Past).check(Schema.isMinLength(1), Schema.isMaxLength(5))
@@ -2835,11 +3003,7 @@ it.effect.prop(
         expect(sent !== null).toBe(wakes);
         expect(sends).toHaveLength(wakes ? 1 : 0);
 
-        if (
-          wakes &&
-          watched &&
-          runs.findLast((run) => run.begun)?.status === "completed"
-        ) {
+        if (wakes && watched && begunBefore(runs)?.status === "completed") {
           expect(yield* adapter.check(thread, 0, gate)).toBeNull();
           expect(holds).toEqual(["waiting on a pull request watch"]);
         }
@@ -2852,6 +3016,12 @@ it.effect.prop(
 
 it.effect.each([
   ["cancelled before it started", true, "an ask reply", 0],
+  ["compacted by T3", true, "an ask reply", 0],
+  ["compacted by T3", true, "ordinary mail", 30],
+  ["compacted by T3", false, "an ask reply", 0],
+  ["compacted by T3", false, "ordinary mail", 0],
+  ["compacted by a person's app", true, "ordinary mail", 30],
+  ["compacted by a person's app", false, "ordinary mail", 0],
   ["cancelled while the run before it went on", true, "an ask reply", 0],
   ["cancelled before it started", true, "ordinary mail", 30],
   ["cancelled while the run before it went on", true, "ordinary mail", 30],
@@ -3023,22 +3193,20 @@ it.effect(
   () =>
     Effect.gen(function* otherReason() {
       const { base, spawner } = yield* pastRig(
-        pastRuns([{ kind: "completed", minutes: 1 }]),
+        pastRuns([
+          { kind: "failed", minutes: 1 },
+          { kind: "completed", minutes: 1 },
+        ]),
         true
       );
 
       inProjection(base, (db) => {
         db.prepare(
-          "UPDATE orchestration_v2_projection_runs SET payload_json = ? WHERE run_id = 'run-1'"
-        ).run(
-          JSON.stringify({ startedAt: pastStart, userMessageId: "compact" })
-        );
+          "UPDATE orchestration_v2_projection_runs SET completed_at = '1969-12-31T22:30:00.000Z' WHERE run_id = 'run-1'"
+        ).run();
         db.prepare(
-          "INSERT INTO orchestration_v2_projection_messages VALUES (?, 'compact', 'run-1', 'user', ?)"
-        ).run(
-          thread,
-          JSON.stringify({ idleCompaction: true, text: "/compact" })
-        );
+          "INSERT INTO orchestration_v2_projection_turn_items VALUES (?, 'error', 'failed', ?, 'run-1')"
+        ).run(thread, JSON.stringify({ failure: { class: "usage_limit" } }));
       });
 
       const holds: string[] = [];
@@ -12057,4 +12225,452 @@ it.effect.prop(
       });
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 40 } }
+);
+
+const compactings = {
+  "T3's": { ends: "completed", starter: "T3, to compact" },
+  "T3's, which compacted nothing": {
+    ends: "nothing compacted",
+    starter: "T3, to compact",
+  },
+  "T3's, which failed": { ends: "failed", starter: "T3, to compact" },
+  "T3's, which was cancelled": {
+    ends: "cancelled",
+    starter: "T3, to compact",
+  },
+  "an older T3's": { ends: "completed", starter: "an older T3, to compact" },
+  "one a person typed": {
+    ends: "completed",
+    starter: "a person typing /compact",
+  },
+  "one from a person's app": {
+    ends: "completed",
+    starter: "a person's app, to compact",
+  },
+} as const;
+
+const goesTo = (at: number) => TestClock.setTime(at * minute);
+
+const compactRig = Effect.fn("Test.compactRig")(function* compactRig() {
+  const inT3 = yield* t3Record(thread);
+
+  const rig = yield* modelRig(record, (id) =>
+    Effect.succeed(id.startsWith("our-ask"))
+  );
+
+  const wakes: { readonly at: number; readonly ids: number[] }[] = [];
+
+  const active = () => {
+    const row = inT3.db
+      .prepare(
+        "SELECT run_id AS id FROM orchestration_v2_projection_runs WHERE completed_at IS NULL"
+      )
+      .get();
+
+    return Schema.is(Schema.String)(row?.id) ? row.id : null;
+  };
+
+  const spawner = ChildProcessSpawner.make((command) =>
+    Effect.gen(function* spawn() {
+      if (!ChildProcess.isStandardCommand(command)) {
+        throw new Error("Unexpected T3 command");
+      }
+
+      if (command.args[1] === "show") {
+        const shown = inT3.shownRun();
+
+        const row = inT3.db
+          .prepare(
+            "SELECT status FROM orchestration_v2_projection_runs WHERE run_id = ?"
+          )
+          .get(shown);
+
+        return fakeExit(
+          0,
+          JSON.stringify({
+            thread: {
+              activeRunId: active(),
+              archived: false,
+              latestRunId: shown,
+              pendingRequestCount: 0,
+              status: active() === null ? (row?.status ?? "idle") : "running",
+              threadId: thread,
+            },
+          })
+        );
+      }
+
+      if (active() !== null) {
+        return yield* Effect.die("The relay sent mail during a turn");
+      }
+
+      const { stdin } = command.options;
+
+      const text = Stream.isStream(stdin)
+        ? yield* Stream.mkString(Stream.decodeText(stdin)).pipe(Effect.orDie)
+        : "";
+
+      const at = yield* Clock.currentTimeMillis;
+
+      wakes.push({ at, ids: mailIds(text) });
+      inT3.starts("the relay", at);
+
+      return fakeExit(
+        0,
+        JSON.stringify({
+          delivery: "started",
+          runId: inT3.latestRun(),
+          threadId: thread,
+        })
+      );
+    })
+  );
+
+  const adapter = t3("fake-t3", inT3.base);
+
+  rig.state.check = adapter.check;
+  rig.state.send = adapter.send;
+  rig.state.personSenders = ["phone"];
+  rig.state.wake = "on";
+  yield* Effect.forkScoped(
+    rig.loop.pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner)
+    )
+  );
+  yield* tick;
+
+  const compacts = Effect.fn("Test.compacts")(function* compacts(
+    how: keyof typeof compactings,
+    from: number,
+    to: number
+  ) {
+    const { ends, starter } = compactings[how];
+
+    yield* goesTo(from);
+    inT3.starts(starter, from * minute);
+    yield* goesTo(to);
+
+    if (ends === "nothing compacted") {
+      inT3.failsToCompact();
+    }
+
+    inT3.ends(
+      to * minute,
+      undefined,
+      ends === "nothing compacted" ? "completed" : ends
+    );
+  });
+
+  const relayTurnEnds = Effect.gen(function* relayTurnEnds() {
+    if (active() !== null) {
+      inT3.ends(yield* Clock.currentTimeMillis);
+    }
+  });
+
+  return { ...rig, active, compacts, inT3, relayTurnEnds, wakes };
+});
+
+const letters = {
+  "a reply to its own ask": ["peer", { replyTo: "our-ask" }],
+  "mail from a person": ["phone", {}],
+  "ordinary mail": ["peer", {}],
+} as const;
+
+it.effect.each([
+  ["ordinary mail", 4, ["T3's"], 16],
+  ["ordinary mail", 4, ["an older T3's"], 16],
+  ["ordinary mail", 4, ["T3's", "T3's"], 16],
+  ["ordinary mail", 4, ["T3's, which failed"], 16],
+  ["ordinary mail", 4, ["T3's, which was cancelled"], 16],
+  ["ordinary mail", 4, ["T3's, which compacted nothing"], 16],
+  ["ordinary mail", 4, ["one from a person's app"], 21],
+  ["ordinary mail", 4, ["T3's", "one from a person's app"], 25],
+  ["ordinary mail", 4, ["one a person typed"], 21],
+  ["ordinary mail", 30, ["T3's"], 30],
+  ["a reply to its own ask", 4, ["T3's"], 6],
+  ["a reply to its own ask", 4, ["one from a person's app"], 6],
+  ["a reply to its own ask", 12, ["T3's"], 12],
+  ["a reply to its own ask", 12, ["T3's", "T3's"], 12],
+  ["a reply to its own ask", 12, ["one from a person's app"], 12],
+  ["mail from a person", 4, ["T3's"], 6],
+  ["mail from a person", 12, ["T3's"], 12],
+  ["mail from a person", 12, ["one from a person's app"], 12],
+] as const)(
+  "after a turn that ended at minute 1, %s from minute %j wakes the thread once, past compactions from minute 3 (%j), at minute %j",
+  ([letter, arrives, hows, expected]) =>
+    Effect.gen(function* wakesOnce() {
+      const { actual, add, compacts, inT3, relayTurnEnds, wakes } =
+        yield* compactRig();
+
+      const [from, refs] = letters[letter];
+
+      inT3.starts("a schedule", 0);
+      yield* goesTo(1);
+      inT3.ends(minute);
+      yield* Effect.forkScoped(
+        Effect.sleep((arrives - 1) * minute).pipe(
+          Effect.andThen(add(1, from, "verified", refs))
+        )
+      );
+
+      for (const [index, how] of hows.entries()) {
+        yield* compacts(how, 3 + index * 4, 6 + index * 4);
+      }
+
+      yield* goesTo(39);
+      yield* relayTurnEnds;
+      yield* compacts("T3's", 40, 41);
+      yield* compacts("one from a person's app", 60, 61);
+      yield* goesTo(120);
+
+      expect(wakes.map(({ ids }) => ids)).toEqual([[1]]);
+      expect(Math.floor((wakes[0]?.at ?? 0) / minute)).toBe(expected);
+      expect(actual.acked).toEqual([1]);
+      expect(actual.notices.join("\n")).not.toContain("stranded");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+const isLetterKind = (what: string): what is keyof typeof letters =>
+  what in letters;
+
+const isCompacting = (what: string): what is keyof typeof compactings =>
+  what in compactings;
+
+const Step = Schema.Struct({
+  minutes: Schema.Int.check(Schema.isBetween({ maximum: 9, minimum: 1 })),
+  what: Schema.Literals([
+    "a turn",
+    "a person's turn",
+    "nothing",
+    "T3's",
+    "T3's",
+    "an older T3's",
+    "T3's, which failed",
+    "T3's, which was cancelled",
+    "T3's, which compacted nothing",
+    "one from a person's app",
+    "one a person typed",
+    "a reply to its own ask",
+    "mail from a person",
+    "ordinary mail",
+    "ordinary mail",
+  ]),
+});
+
+it.effect.prop(
+  "whatever turns and compactions surround it, each letter starts exactly one turn, and never during another",
+  [
+    Arbitrary.schema(
+      Schema.Array(Step).check(Schema.isMinLength(2), Schema.isMaxLength(12))
+    ),
+  ],
+  ([steps]) =>
+    Effect.gen(function* eachOnce() {
+      const { actual, add, compacts, inT3, relayTurnEnds, wakes } =
+        yield* compactRig();
+
+      const sent: number[] = [];
+      let now = 1;
+
+      for (const { minutes, what } of steps) {
+        yield* relayTurnEnds;
+
+        if (what === "nothing") {
+          yield* goesTo(now + minutes);
+        } else if (isLetterKind(what)) {
+          sent.push(sent.length + 1);
+
+          const [from, refs] = letters[what];
+
+          yield* add(sent.length, from, "verified", refs);
+          yield* goesTo(now + minutes);
+        } else if (isCompacting(what)) {
+          yield* compacts(what, now, now + minutes);
+        } else {
+          inT3.starts(
+            what === "a turn" ? "a schedule" : "a person",
+            now * minute
+          );
+          yield* goesTo(now + minutes);
+          inT3.ends((now + minutes) * minute);
+        }
+
+        now += minutes;
+      }
+
+      for (const _ of [1, 2, 3, 4]) {
+        yield* relayTurnEnds;
+        now += 17;
+        yield* goesTo(now);
+      }
+
+      expect(
+        wakes.flatMap(({ ids }) => ids).toSorted((left, right) => left - right)
+      ).toEqual(sent);
+      expect(actual.acked.toSorted((left, right) => left - right)).toEqual(
+        sent
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 150 }, timeout: 60_000 }
+);
+
+it.effect.each([
+  ["the turn right before it", "run-2", "run-3"],
+  ["an earlier turn", "run-1", null],
+  ["a run the thread never had", "stale", null],
+] as const)(
+  "behind an idle compaction an ask reply goes only by the turn right before it: T3 names %s",
+  ([, named, settled]) =>
+    Effect.gen(function* namedBefore() {
+      const { base, spawner } = yield* pastRig(
+        pastRuns([
+          { kind: "completed", minutes: 1 },
+          { kind: "completed", minutes: 1 },
+          { kind: "compacted by T3", minutes: 1 },
+        ]),
+        false,
+        named
+      );
+
+      const proof = yield* t3("fake-t3", base)
+        .check(thread, 0, {
+          hold: () => Effect.void,
+          prioritySender: false,
+          seat: "example/seat",
+          urgent: true,
+        })
+        .pipe(
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            spawner
+          )
+        );
+
+      expect(proof?.settledRun ?? null).toBe(settled);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
+  ["a turn", "is not taken for the one before the compaction", null],
+  ["T3's", "changes nothing", "run-3"],
+] as const)("%s that ran while T3 was answering %s", ([what, , settled]) =>
+  Effect.gen(function* betweenReads() {
+    const meanwhile: Meanwhile = {};
+
+    const { base, spawner } = yield* pastRig(
+      pastRuns([
+        { kind: "completed", minutes: 1 },
+        { kind: "compacted by T3", minutes: 1 },
+      ]),
+      false,
+      "run-1",
+      meanwhile
+    );
+
+    meanwhile.change = () => {
+      inProjection(base, (db) => {
+        db.prepare(
+          "INSERT INTO orchestration_v2_projection_runs VALUES (?, 'run-3', 3, 'completed', '1969-12-31T23:00:00.000Z', ?)"
+        ).run(
+          thread,
+          JSON.stringify({
+            startedAt: pastStart,
+            userMessageId: what === "a turn" ? "prompt-3" : "prompt-run-2",
+          })
+        );
+      });
+    };
+
+    const proof = yield* t3("fake-t3", base)
+      .check(thread, 0, {
+        hold: () => Effect.void,
+        prioritySender: false,
+        seat: "example/seat",
+        urgent: true,
+      })
+      .pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner)
+      );
+
+    expect(proof?.settledRun ?? null).toBe(settled);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
+  ["a schedule", "starts"],
+  ["T3, to compact", "starts"],
+  ["a schedule", "starts and ends"],
+  ["T3, to compact", "starts and ends"],
+] as const)(
+  "a turn from %s that %s just before the send stops it, and the letter goes once that turn is over",
+  ([starter, what]) =>
+    Effect.gen(function* startsBeforeSend() {
+      const { add, compacts, inT3, relayTurnEnds, state, wakes } =
+        yield* compactRig();
+
+      const { send } = state;
+      const sent: boolean[] = [];
+
+      inT3.starts("a schedule", 0);
+      yield* goesTo(1);
+      inT3.ends(minute);
+      yield* compacts("T3's", 3, 6);
+      yield* goesTo(20);
+      state.send = (target, text, proof) =>
+        Effect.suspend(() => {
+          if (sent.length === 0) {
+            inT3.starts(starter, 20 * minute);
+
+            if (what === "starts and ends") {
+              inT3.ends(20 * minute);
+            }
+          }
+
+          return (send?.(target, text, proof) ?? Effect.succeed(null)).pipe(
+            Effect.tap((result) =>
+              Effect.sync(() => {
+                sent.push(result !== null);
+              })
+            )
+          );
+        });
+      yield* add(1, "peer", "verified", { replyTo: "our-ask" });
+      yield* goesTo(25);
+      expect(sent[0]).toBe(false);
+
+      if (what === "starts") {
+        expect(wakes).toEqual([]);
+        yield* relayTurnEnds;
+      }
+
+      yield* goesTo(40);
+      expect(wakes.map(({ ids }) => ids)).toEqual([[1]]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
+it.effect.each([
+  "T3's",
+  "an older T3's",
+  "one from a person's app",
+  "T3's, which failed",
+] as const)(
+  "a compaction (%s) after a Stop doesn't lift it; the next turn does",
+  (how) =>
+    Effect.gen(function* keepsStop() {
+      const { add, compacts, inT3, wakes } = yield* compactRig();
+
+      inT3.starts("a person", 0);
+      inT3.stopped("a person", minute);
+      yield* goesTo(1);
+      inT3.ends(minute, undefined, "interrupted");
+      yield* compacts(how, 3, 6);
+      yield* add(1, "peer", "verified", { replyTo: "our-ask" });
+      yield* goesTo(60);
+      expect(wakes).toEqual([]);
+      inT3.starts("a schedule", 60 * minute);
+      yield* goesTo(61);
+      inT3.ends(61 * minute);
+      yield* goesTo(63);
+      expect(wakes.map(({ ids }) => ids)).toEqual([[1]]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );

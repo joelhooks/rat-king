@@ -26,7 +26,7 @@ import { expect } from "vitest";
 
 import { sealed } from "../../envelope/test/helpers.ts";
 import { ackMailbox } from "./failed-ack-fixture.ts";
-import { runModel, startReader } from "./successor-fixture.ts";
+import { runModel, savedPlace, startReader } from "./successor-fixture.ts";
 import { passFrom, records } from "./unopened-fixture.ts";
 import { eventually, pinnedRandom, watchingSleeps } from "./watched-clock.ts";
 
@@ -235,6 +235,7 @@ it.effect.prop(
         yield* eventually("the inbox to count as empty", () =>
           model.good.every((id) => shown.includes(id))
         );
+        yield* savedPlace(box.state, model.posted);
 
         const all = [...model.good, ...model.newcomers, ...model.hopeless];
 

@@ -13,6 +13,7 @@ import {
   Deferred,
   Effect,
   Exit,
+  FileSystem,
   Layer,
   Option,
   Predicate,
@@ -27,6 +28,7 @@ import * as fc from "fast-check";
 import { WebSocketPort } from "../../mailbox-client/src/watch.ts";
 import { fakeMailbox } from "./fake-mailbox.ts";
 import type { harness } from "./harness.ts";
+import { within } from "./watched-clock.ts";
 
 const PAGE = 100;
 
@@ -381,6 +383,26 @@ export const successorMailbox = (most = PAGE) => {
     socket,
   };
 };
+
+const Place = Schema.fromJsonString(Schema.Struct({ afterSeq: Schema.Int }));
+
+export const savedPlace = Effect.fn("Test.savedPlace")(function* savedPlace(
+  state: string,
+  seq: number
+) {
+  const fs = yield* FileSystem.FileSystem;
+
+  yield* within(
+    `the reader to save its place at ${seq}`,
+    fs.readFileString(`${state}/cursors/tester.json`).pipe(
+      Effect.flatMap(Schema.decodeEffect(Place)),
+      Effect.map(({ afterSeq }) => afterSeq >= seq),
+      Effect.orElseSucceed(() => false),
+      Effect.tap(() => Effect.sleep("5 millis")),
+      Effect.repeat({ until: (saved) => saved })
+    )
+  );
+});
 
 export const startReader = (
   layer: ReturnType<typeof harness>,

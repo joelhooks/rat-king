@@ -38,8 +38,20 @@ const Turn = Schema.Struct({
     "a tool that chose a watch's id",
     "another notification with a watch's id",
     "the relay",
+    "T3, to compact",
+    "T3, to compact",
+    "an older T3, to compact",
+    "a person's app, to compact",
+    "the server, to compact on a person's return",
+    "a person typing /compact",
   ]),
 });
+
+const startsItself: ReadonlySet<string> = new Set([
+  "T3, to compact",
+  "a watch",
+  "an older T3, to compact",
+]);
 
 const Look = Schema.Literals([
   "nobody",
@@ -148,7 +160,7 @@ const showing = (latestRunId: string | null) =>
   );
 
 it.effect.prop(
-  "quiet time counts from the last turn that a watch didn't start or that a person used, and the proof still names the latest turn",
+  "quiet time counts from the last turn that neither a watch nor T3's own compaction started or that a person used, and the proof still names the latest turn",
   [
     Arbitrary.schema(
       Schema.Struct({
@@ -200,7 +212,7 @@ it.effect.prop(
           "an agent presses Stop",
         ].includes(during);
 
-        if (starter !== "a watch" || used) {
+        if (!startsItself.has(starter) || used) {
           active = now;
         }
       }
@@ -217,7 +229,7 @@ it.effect.prop(
         .pipe(
           Effect.provideService(
             ChildProcessSpawner.ChildProcessSpawner,
-            showing(record.latestRun())
+            showing(record.shownRun())
           )
         );
 
@@ -338,7 +350,7 @@ it.effect.prop(
           .pipe(
             Effect.provideService(
               ChildProcessSpawner.ChildProcessSpawner,
-              showing(record.latestRun())
+              showing(record.shownRun())
             )
           );
 
@@ -397,7 +409,7 @@ it.effect.each([
         .pipe(
           Effect.provideService(
             ChildProcessSpawner.ChildProcessSpawner,
-            showing(record.latestRun())
+            showing(record.shownRun())
           )
         );
 
@@ -430,7 +442,7 @@ it.effect.each([
         .pipe(
           Effect.provideService(
             ChildProcessSpawner.ChildProcessSpawner,
-            showing(record.latestRun())
+            showing(record.shownRun())
           )
         );
 
@@ -460,7 +472,7 @@ it.effect(
         .pipe(
           Effect.provideService(
             ChildProcessSpawner.ChildProcessSpawner,
-            showing(record.latestRun())
+            showing(record.shownRun())
           )
         );
 
