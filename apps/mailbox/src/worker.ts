@@ -161,10 +161,10 @@ import { trafficRequest } from "./traffic-http.ts";
 import { trafficSockets } from "./traffic-socket.ts";
 import {
   appendTraffic,
-  listTraffic,
   pendingTraffic,
   TrafficOutboxEntry,
   trafficDid,
+  trafficPage,
   trafficPermission,
   trafficWatermark,
 } from "./traffic-store.ts";
@@ -436,12 +436,7 @@ export class Mailbox extends DurableObject<Bindings> {
           Schema.fromJsonString(Traffic.Params)
         )(json);
 
-        return {
-          body: JSON.stringify(
-            listTraffic(this.sql, params, this.env.DELEGATION === "true")
-          ),
-          status: 200,
-        };
+        return trafficPage(this.sql, params, this.env.DELEGATION === "true");
       }).pipe(
         Effect.catchTag("XrpcFailure", (error) =>
           Effect.succeed({

@@ -90,15 +90,78 @@ export const Entry = Runtime.lexObject(
 
 export type EntryValue = typeof Entry.Type;
 
+export const Window = Runtime.lexObject(
+  Schema.Struct({
+    discardedThrough: Schema.Int.check(
+      Schema.isGreaterThanOrEqualTo(0),
+      Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
+    ),
+    generation: Runtime.lexString({
+      description:
+        "All logs currently report legacy. A replacement or rollback can go unnoticed. Readers must not store or rely on this value until unique IDs are available. The existing log keeps legacy permanently; only new logs will get fresh IDs.",
+      maxLength: 128,
+      minLength: 1,
+      type: "string",
+    }),
+    high: Schema.Int.check(
+      Schema.isGreaterThanOrEqualTo(0),
+      Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
+    ),
+    oldest: Schema.optionalKey(
+      Schema.Int.check(
+        Schema.isGreaterThanOrEqualTo(1),
+        Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
+      )
+    ),
+    start: Schema.optionalKey(
+      Runtime.lexString({
+        description:
+          "Observation time of the first retained step, not a minimum time or a promise about delayed receipts.",
+        format: "datetime",
+        type: "string",
+      }).pipe(Schema.brand("Lexicon:datetime"))
+    ),
+  })
+);
+
+export type WindowValue = typeof Window.Type;
+
+export const Gap = Runtime.lexObject(
+  Schema.Struct({
+    error: Runtime.lexString({ enum: ["TrafficGap"], type: "string" }).pipe(
+      Schema.decodeTo(Schema.Literals(["TrafficGap"]))
+    ),
+    reason: Runtime.lexString({
+      description:
+        "Readers must stop without advancing the checkpoint, even for an unknown reason.",
+      knownValues: ["expired", "generation"],
+      type: "string",
+    }),
+    window: Window,
+  })
+);
+
+export type GapValue = typeof Gap.Type;
+
 export const Params = Runtime.lexObject(
   Schema.Struct({
     cursor: Schema.optionalKey(Schema.String),
+    generation: Schema.optionalKey(
+      Runtime.lexString({
+        description:
+          "Implies window=true. Do not save or rely on generation until new logs receive unique IDs.",
+        maxLength: 128,
+        minLength: 1,
+        type: "string",
+      })
+    ),
     limit: Schema.optionalKey(
       Schema.Int.check(
         Schema.isGreaterThanOrEqualTo(1),
         Schema.isLessThanOrEqualTo(100)
       )
     ),
+    window: Schema.optionalKey(Schema.Boolean),
   })
 );
 
@@ -121,6 +184,7 @@ export const Output = Runtime.lexObject(
       Schema.isMinLength(0),
       Schema.isMaxLength(100)
     ),
+    window: Schema.optionalKey(Window),
   })
 );
 
@@ -129,7 +193,9 @@ export type OutputValue = typeof Output.Type;
 export const ParamsFromQuery = Runtime.lexObject(
   Schema.Struct({
     cursor: Schema.optionalKey(Schema.String),
+    generation: Schema.optionalKey(Schema.String),
     limit: Schema.optionalKey(Schema.FiniteFromString),
+    window: Schema.optionalKey(Query.BooleanFromQuery),
   })
 ).pipe(Schema.decodeTo(Params));
 
@@ -159,6 +225,7 @@ export const KnownErrors = [
   "AuthRequired",
   "Forbidden",
   "InvalidCursor",
+  "TrafficGap",
   "MailboxUnavailable",
 ] as const;
 

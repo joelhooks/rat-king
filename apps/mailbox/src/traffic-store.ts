@@ -147,26 +147,33 @@ export const trafficWatermark = (sql: Sql) => {
   return Schema.decodeUnknownSync(Sequence)(row).seq;
 };
 
+const position = (cursor: string) => {
+  if (
+    !/^(?:0|[1-9][0-9]*)$/u.test(cursor) ||
+    !Number.isSafeInteger(Number(cursor))
+  ) {
+    throw failure("InvalidCursor");
+  }
+
+  return Number(cursor);
+};
+
 export const listTraffic = (
   sql: Sql,
   params: Traffic.ParamsValue,
   delegation = false,
   now = DateTime.nowUnsafe()
 ): Traffic.OutputValue => {
-  const cursor = params.cursor ?? "0";
+  const cursor = position(params.cursor ?? "0");
 
-  if (
-    !/^(?:0|[1-9][0-9]*)$/u.test(cursor) ||
-    !Number.isSafeInteger(Number(cursor)) ||
-    Number(cursor) > trafficWatermark(sql)
-  ) {
+  if (cursor > trafficWatermark(sql)) {
     throw failure("InvalidCursor");
   }
 
   const events = Array.from(
     sql.exec(
       "SELECT seq,value FROM traffic WHERE seq > ? ORDER BY seq LIMIT ?",
-      Number(cursor),
+      cursor,
       params.limit ?? 50
     ),
     (row) => {
@@ -181,7 +188,7 @@ export const listTraffic = (
   );
 
   const result: Traffic.OutputValue = {
-    cursor: String(events.at(-1)?.seq ?? Number(cursor)),
+    cursor: String(events.at(-1)?.seq ?? cursor),
     events,
   };
 
@@ -211,6 +218,80 @@ export const listTraffic = (
   }
 
   return result;
+};
+
+const currentWindow = (sql: Sql): Traffic.WindowValue => {
+  const [first] = [
+    ...sql.exec(
+      "SELECT seq,json_extract(value,'$.time') AS start FROM traffic ORDER BY seq LIMIT 1"
+    ),
+  ];
+
+  const bounds = {
+    discardedThrough: 0,
+    generation: "legacy",
+    high: trafficWatermark(sql),
+  };
+
+  if (first === undefined) {
+    return bounds;
+  }
+
+  const { seq, start } = Schema.decodeUnknownSync(
+    Schema.Struct({
+      seq: TrafficEntry.fields.seq,
+      start: TrafficEntry.fields.time,
+    })
+  )(first);
+
+  return { ...bounds, oldest: seq, start };
+};
+
+export const trafficGap = (
+  params: Traffic.ParamsValue,
+  window: Traffic.WindowValue
+): Traffic.GapValue | undefined => {
+  const cursor =
+    params.cursor === undefined ? undefined : position(params.cursor);
+
+  if (
+    params.generation !== undefined &&
+    params.generation !== window.generation
+  ) {
+    return { error: "TrafficGap", reason: "generation", window };
+  }
+
+  if (cursor !== undefined && cursor < window.discardedThrough) {
+    return { error: "TrafficGap", reason: "expired", window };
+  }
+
+  return undefined;
+};
+
+export const trafficPage = (
+  sql: Sql,
+  params: Traffic.ParamsValue,
+  delegation: boolean
+) => {
+  if (params.window !== true && params.generation === undefined) {
+    return {
+      body: JSON.stringify(listTraffic(sql, params, delegation)),
+      status: 200,
+    };
+  }
+
+  return sql.transaction(() => {
+    const window = currentWindow(sql);
+    const gap = trafficGap(params, window);
+
+    if (gap !== undefined) {
+      return { body: JSON.stringify(gap), status: 410 };
+    }
+
+    const page = listTraffic(sql, params, delegation);
+
+    return { body: JSON.stringify({ ...page, window }), status: 200 };
+  });
 };
 
 export const trafficPermission = (

@@ -31,9 +31,31 @@ export declare const Entry: Runtime.LexObject<Schema.Struct<{
     }>>>;
 }>>;
 export type EntryValue = typeof Entry.Type;
+export declare const Window: Runtime.LexObject<Schema.Struct<{
+    readonly discardedThrough: Schema.Int;
+    readonly generation: Schema.String;
+    readonly high: Schema.Int;
+    readonly oldest: Schema.optionalKey<Schema.Int>;
+    readonly start: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:datetime">>;
+}>>;
+export type WindowValue = typeof Window.Type;
+export declare const Gap: Runtime.LexObject<Schema.Struct<{
+    readonly error: Schema.compose<Schema.Literals<readonly ["TrafficGap"]>, Schema.String>;
+    readonly reason: Schema.String;
+    readonly window: Runtime.LexObject<Schema.Struct<{
+        readonly discardedThrough: Schema.Int;
+        readonly generation: Schema.String;
+        readonly high: Schema.Int;
+        readonly oldest: Schema.optionalKey<Schema.Int>;
+        readonly start: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:datetime">>;
+    }>>;
+}>>;
+export type GapValue = typeof Gap.Type;
 export declare const Params: Runtime.LexObject<Schema.Struct<{
     readonly cursor: Schema.optionalKey<Schema.String>;
+    readonly generation: Schema.optionalKey<Schema.String>;
     readonly limit: Schema.optionalKey<Schema.Int>;
+    readonly window: Schema.optionalKey<Schema.Boolean>;
 }>>;
 export type ParamsValue = typeof Params.Type;
 export declare const Input: Schema.Undefined;
@@ -62,29 +84,44 @@ export declare const Output: Runtime.LexObject<Schema.Struct<{
             readonly run: Schema.String;
         }>>>;
     }>>>;
+    readonly window: Schema.optionalKey<Runtime.LexObject<Schema.Struct<{
+        readonly discardedThrough: Schema.Int;
+        readonly generation: Schema.String;
+        readonly high: Schema.Int;
+        readonly oldest: Schema.optionalKey<Schema.Int>;
+        readonly start: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:datetime">>;
+    }>>>;
 }>>;
 export type OutputValue = typeof Output.Type;
 export declare const ParamsFromQuery: Schema.compose<Runtime.LexObject<Schema.Struct<{
     readonly cursor: Schema.optionalKey<Schema.String>;
+    readonly generation: Schema.optionalKey<Schema.String>;
     readonly limit: Schema.optionalKey<Schema.Int>;
+    readonly window: Schema.optionalKey<Schema.Boolean>;
 }>>, Runtime.LexObject<Schema.Struct<{
     readonly cursor: Schema.optionalKey<Schema.String>;
+    readonly generation: Schema.optionalKey<Schema.String>;
     readonly limit: Schema.optionalKey<Schema.FiniteFromString>;
+    readonly window: Schema.optionalKey<Schema.decodeTo<Schema.Boolean, Schema.Literals<readonly ["true", "false"]>, never, never>>;
 }>>>;
 export declare const encodeParams: (params: {
     readonly cursor?: string;
+    readonly generation?: string;
     readonly limit?: number;
+    readonly window?: boolean;
 } & Runtime.LexMap) => Effect.Effect<readonly (readonly [string, string])[], Schema.SchemaError, never>;
 export declare const decodeParams: (entries: readonly (readonly [string, string])[]) => Effect.Effect<{
     readonly cursor?: string;
+    readonly generation?: string;
     readonly limit?: number;
+    readonly window?: boolean;
 } & Runtime.LexMap, Schema.SchemaError, never>;
 export declare const ErrorBody: Runtime.LexObject<Schema.Struct<{
     readonly error: Schema.String;
     readonly message: Schema.optionalKey<Schema.String>;
 }>>;
 export type ErrorBodyValue = typeof ErrorBody.Type;
-export declare const KnownErrors: readonly ["AuthRequired", "Forbidden", "InvalidCursor", "MailboxUnavailable"];
+export declare const KnownErrors: readonly ["AuthRequired", "Forbidden", "InvalidCursor", "TrafficGap", "MailboxUnavailable"];
 export type KnownError = (typeof KnownErrors)[number];
 export declare const isKnownError: (value: string) => value is KnownError;
 export declare const Method: {
@@ -123,11 +160,20 @@ export declare const Method: {
                 readonly run: Schema.String;
             }>>>;
         }>>>;
+        readonly window: Schema.optionalKey<Runtime.LexObject<Schema.Struct<{
+            readonly discardedThrough: Schema.Int;
+            readonly generation: Schema.String;
+            readonly high: Schema.Int;
+            readonly oldest: Schema.optionalKey<Schema.Int>;
+            readonly start: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:datetime">>;
+        }>>>;
     }>>;
     readonly outputEncoding: "application/json";
     readonly params: Runtime.LexObject<Schema.Struct<{
         readonly cursor: Schema.optionalKey<Schema.String>;
+        readonly generation: Schema.optionalKey<Schema.String>;
         readonly limit: Schema.optionalKey<Schema.Int>;
+        readonly window: Schema.optionalKey<Schema.Boolean>;
     }>>;
     readonly path: "/xrpc/sh.mschf.ratking.mailbox.listTraffic";
 };

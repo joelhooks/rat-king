@@ -11,6 +11,16 @@
           "cursor": {
             "type": "string"
           },
+          "window": {
+            "type": "boolean",
+            "description": "Ask for journal bounds on the same snapshot as the page. Omit cursor for a fresh start. Older servers may ignore this flag: require window in a successful response before relying on it."
+          },
+          "generation": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "Implies window=true. Do not save or rely on generation until new logs receive unique IDs."
+          },
           "limit": {
             "type": "integer",
             "minimum": 1,
@@ -28,6 +38,7 @@
             "cursor"
           ],
           "properties": {
+            "window": { "type": "ref", "ref": "#window" },
             "criticalCounts": { "type": "array", "maxLength": 100, "items": { "type": "ref", "ref": "#criticalCount" } },
             "events": {
               "type": "array",
@@ -54,9 +65,52 @@
           "name": "InvalidCursor"
         },
         {
+          "name": "TrafficGap",
+          "description": "HTTP 410, body #gap. Malformed cursor gives InvalidCursor first. A generation mismatch takes precedence over an ahead cursor. No events or replacement cursor. Choose explicitly whether to restart without the old checkpoint."
+        },
+        {
           "name": "MailboxUnavailable"
         }
       ]
+    },
+    "window": {
+      "type": "object",
+      "required": ["generation", "discardedThrough", "high"],
+      "properties": {
+        "generation": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "All logs currently report legacy. A replacement or rollback can go unnoticed. Readers must not store or rely on this value until unique IDs are available. The existing log keeps legacy permanently; only new logs will get fresh IDs."
+        },
+        "discardedThrough": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "description": "Last discarded position, initially zero. An exclusive cursor equal to this is valid. Sequence holes do not signal loss."
+        },
+        "high": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "oldest": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991,
+          "description": "First retained global sequence. Absent with start when empty."
+        },
+        "start": {
+          "type": "string",
+          "format": "datetime",
+          "description": "Observation time of the first retained step, not a minimum time or a promise about delayed receipts."
+        }
+      }
+    },
+    "gap": {
+      "type": "object",
+      "required": ["error", "reason", "window"],
+      "properties": {
+        "error": { "type": "string", "enum": ["TrafficGap"] },
+        "reason": { "type": "string", "knownValues": ["expired", "generation"], "description": "Readers must stop without advancing the checkpoint, even for an unknown reason." },
+        "window": { "type": "ref", "ref": "#window" }
+      }
     },
     "criticalCount": {
       "type": "object",

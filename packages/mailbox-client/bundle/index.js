@@ -6935,15 +6935,68 @@ var Entry = lexObject(
     via: Schema56.optionalKey(Via2)
   })
 );
+var Window = lexObject(
+  Schema56.Struct({
+    discardedThrough: Schema56.Int.check(
+      Schema56.isGreaterThanOrEqualTo(0),
+      Schema56.isLessThanOrEqualTo(9007199254740991)
+    ),
+    generation: lexString({
+      description: "All logs currently report legacy. A replacement or rollback can go unnoticed. Readers must not store or rely on this value until unique IDs are available. The existing log keeps legacy permanently; only new logs will get fresh IDs.",
+      maxLength: 128,
+      minLength: 1,
+      type: "string"
+    }),
+    high: Schema56.Int.check(
+      Schema56.isGreaterThanOrEqualTo(0),
+      Schema56.isLessThanOrEqualTo(9007199254740991)
+    ),
+    oldest: Schema56.optionalKey(
+      Schema56.Int.check(
+        Schema56.isGreaterThanOrEqualTo(1),
+        Schema56.isLessThanOrEqualTo(9007199254740991)
+      )
+    ),
+    start: Schema56.optionalKey(
+      lexString({
+        description: "Observation time of the first retained step, not a minimum time or a promise about delayed receipts.",
+        format: "datetime",
+        type: "string"
+      }).pipe(Schema56.brand("Lexicon:datetime"))
+    )
+  })
+);
+var Gap = lexObject(
+  Schema56.Struct({
+    error: lexString({ enum: ["TrafficGap"], type: "string" }).pipe(
+      Schema56.decodeTo(Schema56.Literals(["TrafficGap"]))
+    ),
+    reason: lexString({
+      description: "Readers must stop without advancing the checkpoint, even for an unknown reason.",
+      knownValues: ["expired", "generation"],
+      type: "string"
+    }),
+    window: Window
+  })
+);
 var Params20 = lexObject(
   Schema56.Struct({
     cursor: Schema56.optionalKey(Schema56.String),
+    generation: Schema56.optionalKey(
+      lexString({
+        description: "Implies window=true. Do not save or rely on generation until new logs receive unique IDs.",
+        maxLength: 128,
+        minLength: 1,
+        type: "string"
+      })
+    ),
     limit: Schema56.optionalKey(
       Schema56.Int.check(
         Schema56.isGreaterThanOrEqualTo(1),
         Schema56.isLessThanOrEqualTo(100)
       )
-    )
+    ),
+    window: Schema56.optionalKey(Schema56.Boolean)
   })
 );
 var Input19 = Schema56.Undefined;
@@ -6959,13 +7012,16 @@ var Output18 = lexObject(
     events: Schema56.Array(Entry).check(
       Schema56.isMinLength(0),
       Schema56.isMaxLength(100)
-    )
+    ),
+    window: Schema56.optionalKey(Window)
   })
 );
 var ParamsFromQuery9 = lexObject(
   Schema56.Struct({
     cursor: Schema56.optionalKey(Schema56.String),
-    limit: Schema56.optionalKey(Schema56.FiniteFromString)
+    generation: Schema56.optionalKey(Schema56.String),
+    limit: Schema56.optionalKey(Schema56.FiniteFromString),
+    window: Schema56.optionalKey(BooleanFromQuery)
   })
 ).pipe(Schema56.decodeTo(Params20));
 var encodeParams17 = Effect35.fn("lexicon.encodeParams")(
