@@ -8,7 +8,8 @@ import sys
 import tarfile
 import tempfile
 
-program, fmt, fault = sys.argv[1:]
+script, fmt, fault = sys.argv[1:]
+program = pathlib.Path(script).read_text()
 
 with tempfile.TemporaryDirectory() as directory:
     root = pathlib.Path(directory).resolve()
@@ -23,6 +24,9 @@ with tempfile.TemporaryDirectory() as directory:
         path.mkdir(parents=True)
 
     lock.touch()
+    (root / '.config/systemd/user').mkdir(parents=True)
+    journal = lock.parent / 'restores' / ('d' * 32) / 'events'
+    journal.parent.mkdir(parents=True)
     roots = ('seaweedfs', 'celld')
     trees = {}
     entries = {}
@@ -72,6 +76,17 @@ with open(os.environ['FIXTURE_LOCK'], 'rb') as lock:
         pass
     else:
         raise AssertionError('backup lock was not held during ' + name)
+marker = pathlib.Path(os.environ['RAT_KING_RESTORE_JOURNAL']).parents[1] / 'writer-lock'
+if name == 'systemctl' and sys.argv[2] == 'daemon-reload':
+    sys.exit(0)
+if name == 'busctl':
+    import json
+    print(json.dumps(dict(type='a(sbbsi)', data=[['AssertPathExists', False, True, str(marker), 0]])))
+    sys.exit(0)
+if name == 'systemctl' and sys.argv[2] == 'stop':
+    assert marker.exists()
+if name == 'sync' and pathlib.Path(sys.argv[3]).name == 'data':
+    sys.exit(0)
 with open(os.environ['FIXTURE_TRACE'], 'a') as trace:
     trace.write((sys.argv[2] if name == 'systemctl' else name) + '\\n')
 if name == 'sync':
@@ -95,16 +110,22 @@ elif name == 'systemctl' and sys.argv[2] == 'show':
 ''')
     executable.chmod(0o700)
 
-    for name in ('findmnt', 'systemctl', 'ionice', 'sync'):
+    for name in ('findmnt', 'systemctl', 'ionice', 'sync', 'busctl'):
         (tools / name).symlink_to(executable)
 
-    (root / 'sitecustomize.py').write_text('''
+    hooks = r'''
 import errno, os, pathlib, sys, tarfile
 def global_sync():
     with open(os.environ['FIXTURE_TRACE'], 'a') as trace:
-        trace.write('global\\n')
+        trace.write('global\n')
 os.sync = global_sync
 fault = os.environ['FIXTURE_FAULT']
+if fault == 'forgotten-lock' and sys.argv[1:2] == ['snapshot-restore-locked']:
+    unlink = pathlib.Path.unlink
+    def forget_marker(path, *args, **kwargs):
+        if path.name != 'writer-lock':
+            return unlink(path, *args, **kwargs)
+    pathlib.Path.unlink = forget_marker
 if sys.argv[1:2] == ['snapshot-restore']:
     def assert_lock():
         import fcntl
@@ -149,17 +170,19 @@ if sys.argv[1:2] == ['snapshot-restore']:
     pathlib.Path.rename = rename_path
     pathlib.Path.unlink = unlink_path
     tarfile.TarFile.extract = extract_item
-''')
+'''
+    reader = root / 'reader.py'
+    reader.write_text(hooks + '\n' + program)
 
     env = {**os.environ, 'PYTHONPATH': str(root), 'PATH': str(tools) + ':' + os.environ['PATH'],
            'FIXTURE_LOCK': str(lock), 'FIXTURE_TRACE': str(trace), 'FIXTURE_FAULT': fault,
-           'FIXTURE_BACKUP': str(backup)}
+           'FIXTURE_BACKUP': str(backup), 'RAT_KING_RESTORE_JOURNAL': str(journal)}
 
     with lock.open('rb') as fd:
         if fault == 'lock-busy':
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-        result = subprocess.run([sys.executable, '-c', program, 'snapshot-restore-locked', str(data), str(backup), str(lock)],
+        result = subprocess.run([sys.executable, '-I', str(reader), 'snapshot-restore-locked', str(data), str(backup), str(lock), source.name],
                                 capture_output=True, text=True, env=env)
 
         if fault != 'lock-busy':
@@ -177,6 +200,10 @@ if sys.argv[1:2] == ['snapshot-restore']:
             steps += ['ionice', 'stop', 'stop', 'show', 'show']
         assert trace.read_text().splitlines() == steps, trace.read_text()
 
+    marker = journal.parents[1] / 'writer-lock'
+    if fault == 'forgotten-lock':
+        assert 'Writer lock remains' in result.stderr and result.returncode and result.stdout == 'BACKUP_SNAPSHOT_LOCK_RETAINED\n', result
+    assert marker.exists() == (fault in ('forgotten-lock', 'rollback-failure'))
     if fault == 'first-rename':
         stage, = data.glob('.mailbox-restore-*')
         assert (stage / payload.name).is_file()

@@ -12,7 +12,7 @@ import {
 
 export const listenerProbe = Effect.fn("Celld.listenerProbe")(
   function* listeners(
-    shell: Interface,
+    shell: Pick<Interface, "exec">,
     publicIPv4: string,
     nodeExpected: boolean,
     sidecarExpected?: boolean

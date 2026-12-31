@@ -38,7 +38,12 @@ const startup = (restore?: RestoreRequest) =>
           : undefined,
         restore === undefined
           ? undefined
-          : restoreOwnedData(yield* HostShell, node.dataRoot, restore)
+          : restoreOwnedData(
+              yield* HostShell,
+              node.dataRoot,
+              restore,
+              node.home
+            )
       );
     })
   ).pipe(Layer.provide(connection), Layer.orDie);

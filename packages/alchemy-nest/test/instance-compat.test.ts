@@ -23,6 +23,18 @@ it.live(
     }).pipe(Effect.provide(NodePath.layer))
 );
 
+it.live("restore changes leave the nightly mailbox runner byte-identical", () =>
+  Effect.gen(function* nightlyRunner() {
+    const bundle = yield* operatorBundle(
+      new URL("../../../stacks/nest/backup-runner.ts", import.meta.url).pathname
+    );
+
+    expect(textDigest(bundle)).toBe(
+      "0ef078e48213d1481c6411cb4fc7487d3ffd793a2531ccfc760a1af3858c4bd5"
+    );
+  }).pipe(Effect.provide(NodePath.layer))
+);
+
 it("gated mailbox units keep main 920884e bytes", () => {
   const host = {
     dataRoot: "/srv/example/mailbox",

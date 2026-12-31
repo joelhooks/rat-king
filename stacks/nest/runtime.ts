@@ -63,7 +63,9 @@ import { qualifyPlanActions } from "./plan-guard.ts";
 import { mailboxManifest } from "./prepared-manifest.ts";
 import type { PreparedFleetPayload } from "./prepared-payload.ts";
 import { isDeferredAdoption, qualifyRecoveryPlan } from "./recovery-plan.ts";
-import { preflightRestore, restoreSnapshot } from "./restore.ts";
+import { restoreJob } from "./restore-job.ts";
+import { probeRestoreReader } from "./restore-transfer.ts";
+import { preflightRestore } from "./restore.ts";
 import { announceRestart } from "./ship-notice.ts";
 import { sendShipNotification } from "./ship-notify.ts";
 import { recoverStorageUnits } from "./ship-recover.ts";
@@ -91,7 +93,10 @@ export type Action =
   | "deploy"
   | "backup"
   | "restore"
+  | "restore-reconcile"
   | "restore-snapshot"
+  | "restore-status"
+  | "restore-reader-probe"
   | "listeners"
   | "destroy-plan"
   | "destroy"
@@ -126,33 +131,6 @@ const requireFleet = (stage: string) =>
   stage === "fleet"
     ? Effect.void
     : refuse("Backup and restore require fleet stage");
-
-const restoreBeforeGate = Effect.fn("Nest.restoreBeforeGate")(
-  function* restoreBeforeGate(
-    action: Action,
-    stage: string,
-    shell: Pick<typeof HostShell.Service, "exec">,
-    dataRoot: string,
-    home: string
-  ) {
-    if (action !== "restore-snapshot") {
-      return yield* Effect.void;
-    }
-
-    yield* requireFleet(stage);
-
-    if (!(yield* Config.Boolean("RAT_KING_START_APPROVED"))) {
-      return yield* refuse("Host listener approval required");
-    }
-
-    return yield* restoreSnapshot(
-      shell,
-      dataRoot,
-      yield* Config.String("RAT_KING_BACKUP_ROOT"),
-      home
-    );
-  }
-);
 
 const prepareFleetMemory = Effect.fn("Ship.prepareFleetMemory")(
   function* prepareFleetMemory(events: string) {
@@ -288,7 +266,8 @@ const deploymentStack = Effect.fn("Nest.deploymentStack")(
     const request = yield* preflightRestore(
       yield* HostShell,
       target.dataRoot,
-      yield* Config.String("RAT_KING_BACKUP_ROOT")
+      yield* Config.String("RAT_KING_BACKUP_ROOT"),
+      target.home
     );
 
     return nestStack(request);
@@ -355,10 +334,66 @@ const deployNest = Effect.fn("Nest.deploy")(function* deployNest(
   return yield* Effect.void;
 });
 
+const runListenerAction = Effect.fn("Nest.listenerAction")(
+  function* runListenerAction(
+    action: Action,
+    stage: Parameters<typeof workerUrl>[0],
+    flags: readonly string[]
+  ) {
+    const shell = yield* HostShell;
+    const hosts = yield* Host;
+
+    const host = yield* hosts.node(yield* Config.String("RAT_KING_LIVE_NODE"));
+
+    if (action !== "listeners") {
+      yield* requireFleet(stage);
+
+      if (action === "restore-status") {
+        return yield* restoreJob(shell, host.home, flags);
+      }
+
+      if (action === "restore-reader-probe") {
+        yield* probeRestoreReader(shell, host.home);
+
+        return yield* Effect.void;
+      }
+
+      if (!(yield* Config.Boolean("RAT_KING_START_APPROVED"))) {
+        return yield* refuse("Host listener approval required");
+      }
+
+      return yield* restoreJob(shell, host.home, flags, {
+        backupRoot: yield* Config.String("RAT_KING_BACKUP_ROOT"),
+        dataRoot: host.dataRoot,
+        ipv4: workerIPv4(stage, host),
+        reconcile: action === "restore-reconcile",
+        sidecar: yield* Config.Boolean("RAT_KING_CLAUDE_SIDECAR").pipe(
+          Config.withDefault(false)
+        ),
+      });
+    }
+
+    const sidecar = yield* Config.Boolean("RAT_KING_CLAUDE_SIDECAR").pipe(
+      Config.withDefault(false)
+    );
+
+    yield* Effect.log(
+      yield* listenerProbe(shell, workerIPv4(stage, host), true, sidecar).pipe(
+        Effect.onError(() =>
+          stopUnlessServing(shell, celldServing(stage, host), mailboxUnits)
+        )
+      )
+    );
+
+    return yield* Effect.void;
+  }
+);
+
 export const run = (
   action: Action,
   payload?: PreparedFleetPayload,
-  ports: PreparedRuntimePorts = {}
+  ports: PreparedRuntimePorts = {},
+  flags: readonly string[] = []
 ) =>
   Effect.gen(function* runNestAction() {
     const stage = yield* stageName;
@@ -507,34 +542,16 @@ export const run = (
       return yield* Effect.void;
     }
 
-    if (["listeners", "restore-snapshot"].includes(action)) {
-      const shell = yield* HostShell;
-      const hosts = yield* Host;
-
-      const host = yield* hosts.node(
-        yield* Config.String("RAT_KING_LIVE_NODE")
-      );
-
-      yield* restoreBeforeGate(action, stage, shell, host.dataRoot, host.home);
-
-      const sidecar = yield* Config.Boolean("RAT_KING_CLAUDE_SIDECAR").pipe(
-        Config.withDefault(false)
-      );
-
-      yield* Effect.log(
-        yield* listenerProbe(
-          shell,
-          workerIPv4(stage, host),
-          true,
-          sidecar
-        ).pipe(
-          Effect.onError(() =>
-            stopUnlessServing(shell, celldServing(stage, host), mailboxUnits)
-          )
-        )
-      );
-
-      return yield* Effect.void;
+    if (
+      [
+        "listeners",
+        "restore-reconcile",
+        "restore-snapshot",
+        "restore-status",
+        "restore-reader-probe",
+      ].includes(action)
+    ) {
+      return yield* runListenerAction(action, stage, flags);
     }
 
     if (action === "teardown-probe") {

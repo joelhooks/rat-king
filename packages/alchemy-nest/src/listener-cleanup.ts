@@ -5,7 +5,7 @@ import { stopUnits } from "./startup-contract.ts";
 
 export const stopUnlessServing = Effect.fn("Listeners.stopUnlessServing")(
   function* stop(
-    shell: Interface,
+    shell: Pick<Interface, "exec">,
     serving: Effect.Effect<boolean>,
     names: readonly string[]
   ) {

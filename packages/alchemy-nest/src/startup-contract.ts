@@ -20,7 +20,7 @@ import { UnitStartup } from "./unit-startup.ts";
 export { assessListeners } from "./listeners.ts";
 
 export const stopUnit = Effect.fn("UnitStartup.stopUnit")(function* stopUnit(
-  shell: Interface,
+  shell: Pick<Interface, "exec">,
   name: string
 ) {
   const stopped = yield* shell.exec(["systemctl", "--user", "stop", name]);
@@ -45,7 +45,7 @@ export const stopUnit = Effect.fn("UnitStartup.stopUnit")(function* stopUnit(
 });
 
 export const stopUnits = Effect.fn("UnitStartup.stopUnits")(function* stopUnits(
-  shell: Interface,
+  shell: Pick<Interface, "exec">,
   names: readonly string[]
 ) {
   const results = yield* Effect.all(

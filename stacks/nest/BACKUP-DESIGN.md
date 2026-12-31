@@ -86,13 +86,23 @@ The new path removes that validation entirely. Publication reads one file sequen
 
 ## Restore
 
-`restore-snapshot` restores in place on the deployed host:
+The [restore commands](README.md) transfer the portable reader and recovery runner by stdin. Each private, digest-named file is read back by SHA-256 before use. The plain backup template stays pinned for the nightly job; only the file reader gets the file-based child invocation and swap checkpoints. A missing or ambiguous template slot stops qualification.
 
-1. While the mailbox serves: copy the newest format-4 archive, or a named one, from the share to `.mailbox-restore-<hex>/` under the data root. Check its SHA-256 against the manifest. Inflate every member with CRC checking, allowing only regular files and directories under `celld/` and `seaweedfs/`, and compare counts and bytes with the manifest.
+Admission serializes creation of a private request directory under `~/.config/rat-king/restores`. An accepted request remains claimed even if the SSH call ends before the service is started. The host owns `rat-king-restore-<request>.service`. Its append-only progress file records observed steps, not permission to resume them. A last recorded step can predate a crash. Read status and inspect the journal before any manual intervention. No status command starts or stops services.
+
+After verification the reader records the original directory identities, syncs two inert systemd user drop-ins, reloads and verifies their exact typed assertions, then publishes and syncs a request-specific writer lock before either stop. Each writer asserts that the lock is absent. The manager must report both assertions before the first stop. This blocks boot and explicit starts, including backup recovery and release starts. It does not stop a timer from firing. The nightly runner requires active writers and must fail with stopped writers. Do not deploy, back up or restart through an unresolved restore.
+
+Status shows a remaining lock first. Preserve it across a crash. With the owner, verify the complete pair against the archive or both originals and account for any post-boot writes before authorizing manual recovery. Never delete the lock just to retry. Only an exact successful restore receipt or confirmed original pair (unchanged or completely rolled back) permits syncing the data filesystem, removing the lock and drop-ins, reloading and verifying removal before restart. If arming or stopping fails before the first move, clean up the fence, reload and check the originals through startup and listeners. A failed unlock must not start either writer. Before the first rename the child syncs a move-intent file. Only a proven complete pair gets a durable identity receipt after data sync. The [separately approved reconciliation job](README.md#recover-an-interrupted-restore) takes the same request and backup locks and checks these files. It cannot replay the swap.
+
+The host reader holds the existing nonblocking backup lock from before fetch through swap and cleanup:
+
+1. While the mailbox serves: copy the named format-4 archive from the share to `.mailbox-restore-<hex>/` under the data root. Check its SHA-256 against the manifest. Inflate every member with CRC checking, allowing only regular files and directories under `celld/` and `seaweedfs/`, and compare counts and bytes with the manifest.
 2. Stop celld, then SeaweedFS.
 3. Re-hash the local archive. Move the current `celld/` and `seaweedfs/` into `.mailbox-restore-aside-<timestamp>-<hex>/`. Unpack with Python's `data` filter, directories at 700 and files at 600. Check counts and bytes again.
 4. If unpacking fails, move the partial trees aside as `partial-*` and move the previous directories back.
-5. Start SeaweedFS, then celld, whether or not the swap succeeded. Then run the exact-listener gate.
+5. Only an explicit restored, unchanged or rolled-back result with the matching exit code permits starting SeaweedFS, checking active, starting celld and checking active. On restore success run the exact-listener gate on the host. On a mismatch, leave a serving mailbox up; otherwise attempt the standard listener cleanup. Never infer a successful swap from a process exit alone.
+
+Only `restored` means success. `originals-restarted` means the restore failed but the original pair started. `not-run` means the reader refused before swap and did not attempt recovery. A failed stop requires checking original recovery. Failed rollback, failed restart, ambiguous outcome or interrupted job requires inspection, not automatic retry.
 
 The aside directory is never deleted automatically. The restored data matches the S3 credentials in the host's existing configuration only when the snapshot came from the same deployment. A fresh host must deploy first and must have the same `s3.json`, or SeaweedFS will hold buckets the new credentials cannot read. That case is not qualified.
 

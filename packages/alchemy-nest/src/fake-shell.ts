@@ -34,6 +34,7 @@ export const makeFakeShell = Effect.fn("HostShell.fake")((custody?: Custody) =>
       ["/home/example/.config/systemd/user", 0o755],
       ["/home/example/.config/rat-king", 0o700],
       ["/srv/example", 0o755],
+      ["/home/example", 0o700],
       ["/home/example/.config", 0o755],
       ["/home/example/.local/share", 0o755],
     ]);

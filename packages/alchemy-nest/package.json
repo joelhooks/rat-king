@@ -14,6 +14,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./RatsNest": "./src/host.ts",
+    "./host-operations": "./src/host-operations.ts",
+    "./operator-build": "./src/operator-build.ts",
     "./offline": "./src/offline.ts",
     "./providers": "./src/providers.ts",
     "./plan-tools": "./src/plan-tools.ts"

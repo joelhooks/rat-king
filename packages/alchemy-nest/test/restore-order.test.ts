@@ -39,7 +39,10 @@ const runtime = Layer.effectContext(
       exec: Effect.fn("RestoreTest.exec")(function* exec(
         argv: readonly string[]
       ) {
-        if (argv[0] === "python3" && argv[2] === backupScript) {
+        if (argv[0] === "python3" && argv[2]?.endsWith("-legacy.py") === true) {
+          expect(
+            new TextDecoder().decode(yield* fake.shell.read(argv[2]))
+          ).toBe(backupScript);
           expect(argv[3]).toBe("restore");
           expect(yield* fake.shell.stat(`${dataRoot}/celld`)).toMatchObject({
             kind: "directory",
@@ -112,10 +115,16 @@ const runtime = Layer.effectContext(
           "203.0.113.10",
           "scope",
           archive,
-          restoreOwnedData(shell, dataRoot, {
-            backupRoot: "/mnt/example/mailbox",
-            source: "20260101T000000.000000Z-00000000000000000000000000000000",
-          })
+          restoreOwnedData(
+            shell,
+            dataRoot,
+            {
+              backupRoot: "/mnt/example/mailbox",
+              source:
+                "20260101T000000.000000Z-00000000000000000000000000000000",
+            },
+            home
+          )
         ).pipe(Layer.provide(Layer.succeed(HostShell, shell)))
       )
     );

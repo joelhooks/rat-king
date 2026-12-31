@@ -99,10 +99,15 @@ const checkFlags = Effect.fn("Nest.checkFlags")(function* checkFlags(
   if (
     flags.length === 0 ||
     namedDrill(action, flags) ||
-    action === "ship-prepared" ||
-    action === "provision" ||
-    action === "mailbox" ||
-    action === "maintenance" ||
+    [
+      "restore-status",
+      "restore-snapshot",
+      "restore-reconcile",
+      "ship-prepared",
+      "provision",
+      "mailbox",
+      "maintenance",
+    ].includes(action) ||
     (action === "health" &&
       flags.length === 2 &&
       flags[0] === "--previous" &&
@@ -141,6 +146,9 @@ const program = Effect.gen(function* launcher() {
       "mailbox",
       "restore",
       "restore-snapshot",
+      "restore-reconcile",
+      "restore-status",
+      "restore-reader-probe",
       "restore-drill",
       "listeners",
       "destroy-plan",
@@ -179,7 +187,10 @@ const program = Effect.gen(function* launcher() {
     return yield* refuse("State must remain outside the public repository");
   }
 
-  const readOnly = action === "ops-digest" || action === "ops-health";
+  const readOnly =
+    action === "restore-status" ||
+    action === "ops-digest" ||
+    action === "ops-health";
 
   if (!readOnly) {
     yield* fs.makeDirectory(directory, { mode: 0o700, recursive: true });
@@ -365,7 +376,7 @@ const program = Effect.gen(function* launcher() {
           return yield* Console.error(summarize(facts));
         }
 
-        return yield* runtime.run(operation);
+        return yield* runtime.run(operation, undefined, {}, flags);
       })
     )
   );

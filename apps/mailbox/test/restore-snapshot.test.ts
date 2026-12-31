@@ -2,13 +2,14 @@ import { fileURLToPath, URL } from "node:url";
 
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { Effect, Exit, Logger, Schema } from "effect";
+import { Effect, Exit, FileSystem, Logger, Schema } from "effect";
 import { expect } from "vitest";
 
 import { HostError } from "../../../packages/alchemy-nest/src/host-shell.ts";
 import type { Interface } from "../../../packages/alchemy-nest/src/host-shell.ts";
 import { localExec } from "../../../packages/alchemy-nest/src/local-exec.ts";
 import { nodeService, storeService } from "../../../stacks/nest/backup.ts";
+import { fileRestoreReader } from "../../../stacks/nest/restore-reader.ts";
 import { restoreSnapshot } from "../../../stacks/nest/restore.ts";
 
 const fixture = fileURLToPath(
@@ -50,10 +51,14 @@ it.effect.each([
   ["5", "cleanup-failure"],
   ["4", "rollback-failure"],
   ["4", "first-rename"],
+  ["4", "forgotten-lock"],
   ["4", "lock-busy"],
 ] as const)("format %s locked restore: %s", ([format, fault]) =>
   Effect.gen(function* lockedRestore() {
     const local = yield* localExec;
+    const fs = yield* FileSystem.FileSystem;
+    const program = yield* fs.makeTempFileScoped();
+    yield* fs.writeFileString(program, yield* fileRestoreReader);
 
     const journal: string[] = [];
     const commands: string[][] = [];
@@ -74,7 +79,11 @@ it.effect.each([
           source,
         ]);
 
-        const program = argv[2] ?? "";
+        expect(argv.slice(0, 3)).toEqual([
+          "python3",
+          "-I",
+          "/fixture/reader.py",
+        ]);
 
         return local.exec(["python3", fixture, program, format, fault]).pipe(
           Effect.map((child) => {
@@ -118,7 +127,8 @@ it.effect.each([
       "/fixture/data",
       "/fixture/backup",
       home,
-      source
+      source,
+      "/fixture/reader.py"
     ).pipe(
       Effect.exit,
       Effect.provide(
@@ -149,7 +159,7 @@ it.effect.each([
       expect(result).toHaveProperty(
         "cause.reasons.0.error.reason",
         expect.stringMatching(
-          /It did not stop mail or change any live mail data\. Check whether mail is running.*old disk error.*safe to run the same restore command again.*treat the disk as faulty/u
+          /It did not stop mail or change any live mail data\. Check whether mail is running.*old disk error.*obtain approval.*treat the disk as faulty/u
         )
       );
     }
@@ -191,6 +201,13 @@ it.effect.each([
         );
       }
 
+      if (fault === "forgotten-lock") {
+        expect(result).toHaveProperty(
+          "cause.reasons.0.error.reason",
+          expect.stringContaining("WRITER LOCK:")
+        );
+      }
+
       if (fault === "lock-busy") {
         expect(result).toHaveProperty(
           "cause.reasons.0.error.reason",
@@ -198,7 +215,7 @@ it.effect.each([
         );
       }
     }
-  }).pipe(Effect.provide(NodeServices.layer))
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
 it.effect("transport loss does not restart the writers", () =>
@@ -219,7 +236,9 @@ it.effect("transport loss does not restart the writers", () =>
       shell,
       "/fixture/data",
       "/fixture/backup",
-      home
+      home,
+      source,
+      "/fixture/reader.py"
     ).pipe(Effect.flip);
 
     expect(operations).toEqual(["snapshot-restore-locked"]);
