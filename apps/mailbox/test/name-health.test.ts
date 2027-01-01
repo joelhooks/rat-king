@@ -95,9 +95,28 @@ for (const state of [
           operator,
         ]);
 
+        const readback = yield* readMailboxHealth(
+          transport(yield* Schema.encodeEffect(Health.Output)(health)),
+          recipientDid,
+          "recipient"
+        );
+
+        const legacy = yield* readMailboxHealth(
+          transport({ complete: true, quietUnacked: 0 }),
+          recipientDid,
+          "recipient"
+        );
+
+        expect(legacy).not.toHaveProperty("waitingSince");
         const pending = ["accepted", "queued", "delivered"].includes(state);
 
         const undelivered = state === "accepted" || state === "queued";
+        expect(health.waitingSince).toBe(
+          undelivered ? receipt.recordedAt : null
+        );
+        expect(readback.waitingSince).toBe(
+          undelivered ? Date.parse(receipt.recordedAt ?? "") : null
+        );
         expect(health.undelivered).toBe(undelivered ? 1 : 0);
         expect(health.oldestUndeliveredAt).toBe(
           undelivered ? receipt.recordedAt : undefined
@@ -109,6 +128,24 @@ for (const state of [
             ? 1
             : 0
         );
+
+        if (state === "accepted") {
+          storage.sql.exec(
+            "UPDATE messages SET value=json_remove(value,'$.admission.recordedAt','$.current.recordedAt','$.current.woke','$.admission.woke','$.current.wakeReason','$.admission.wakeReason')"
+          );
+
+          const unstamped = yield* nameHealth(storage.sql, params, operator, [
+            operator,
+          ]);
+
+          expect(unstamped).toEqual({
+            complete: false,
+            quietUnacked: 0,
+            retired: false,
+            undelivered: 1,
+          });
+        }
+
         expect(health.oldestWake).toEqual(
           pending && input.declared && intent.woke
             ? {
@@ -166,6 +203,53 @@ it.effect.prop(
       expect(health.complete).toBe(count <= 10_000);
       expect(health.quietUnacked).toBe(Math.min(count, 10_000));
       expect(health.oldestWake).toBeUndefined();
+
+      storage.sql.exec(
+        "UPDATE messages SET value=json_set(value,'$.current.state','queued')"
+      );
+      storage.sql.exec(
+        "WITH RECURSIVE extra(n) AS (SELECT ?+1 UNION ALL SELECT n+1 FROM extra WHERE n<10002) INSERT INTO messages(sender,tid,value) SELECT ?,CAST(n AS TEXT),json_set(?,'$.admission.seq',n,'$.current.seq',n,'$.current.state','queued') FROM extra",
+        count,
+        senderDid,
+        JSON.stringify({ admission: receipt, current: receipt })
+      );
+      storage.sql.exec(
+        "INSERT INTO metadata(key,value) VALUES('waitingListing',?)",
+        JSON.stringify({ exceptions: [], listedAt: 0, throughSeq: 10_001 })
+      );
+
+      const beyond = yield* nameHealth(storage.sql, params, operator, [
+        operator,
+      ]);
+
+      expect(beyond.waitingSince).toBe(receipt.recordedAt);
+      storage.sql.exec(
+        "UPDATE messages SET value=json_set(value,'$.admission.seq',9007199254740992) WHERE json_extract(value,'$.admission.seq')=10002"
+      );
+      const { waitingSince: _waiting, ...oldFields } = beyond;
+      expect(
+        yield* nameHealth(storage.sql, params, operator, [operator])
+      ).toEqual(oldFields);
+      storage.sql.exec(
+        "UPDATE messages SET value=json_set(value,'$.admission.seq',json_extract(value,'$.current.seq'),'$.current.state','accepted')"
+      );
+      storage.sql.exec(
+        "UPDATE messages SET value=json_set(value,'$.current.state','delivered') WHERE json_extract(value,'$.admission.seq') IN (10000,10001)"
+      );
+      storage.sql.exec(
+        "UPDATE messages SET value=json_set(value,'$.current.woke',json('true')) WHERE json_extract(value,'$.admission.seq')=10000"
+      );
+      storage.sql.exec(
+        "UPDATE messages SET value=json_set(value,'$.current.state','queued','$.admission.seq',9007199254740991) WHERE json_extract(value,'$.admission.seq')=10002"
+      );
+
+      const bounded = yield* nameHealth(storage.sql, params, operator, [
+        operator,
+      ]);
+
+      expect(bounded.waitingSince).toBe(receipt.recordedAt);
+      expect(bounded.quietUnacked).toBe(9999);
+      expect(bounded.oldestWakeSinceAck?.seq).toBe(10_000);
     }).pipe(Effect.scoped),
   { arbitrary: { runs: 6 } }
 );
@@ -293,6 +377,7 @@ it.effect.prop(
         ).toBe(true);
       }
 
+      expect(before.waitingSince).toBeNull();
       expect(before.lease?.holder).toBe("test-session");
       expect(before.oldestWake?.id).toBe(
         input.declared && intent.woke
@@ -312,9 +397,17 @@ it.effect.prop(
               "quietUnacked",
               "retired",
               "undelivered",
+              "waitingSince",
               "wakesSinceAck",
             ]
-          : ["complete", "lease", "quietUnacked", "retired", "undelivered"]
+          : [
+              "complete",
+              "lease",
+              "quietUnacked",
+              "retired",
+              "undelivered",
+              "waitingSince",
+            ]
       );
       expect(Object.keys(before.lease ?? {}).toSorted()).toEqual([
         "expiresAt",
@@ -344,6 +437,7 @@ it.effect.prop(
         "quietUnacked",
         "retired",
         "undelivered",
+        "waitingSince",
         "wakesSinceAck",
       ]);
 

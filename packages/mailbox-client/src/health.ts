@@ -32,6 +32,7 @@ export const MailboxHealth = Schema.Struct({
   quietUnacked: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   retired: Schema.optionalKey(Schema.Boolean),
   undelivered: Health.Output.schema.fields.undelivered,
+  waitingSince: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
 });
 
 export type MailboxHealthValue = typeof MailboxHealth.Type;
@@ -125,6 +126,14 @@ export const readMailboxHealth = Effect.fn("Mailbox.readHealth")(
       ...(value.oldestUndeliveredAt === undefined
         ? undefined
         : { oldestUndeliveredAt: Date.parse(value.oldestUndeliveredAt) }),
+      ...(value.waitingSince === undefined
+        ? undefined
+        : {
+            waitingSince:
+              value.waitingSince === null
+                ? null
+                : Date.parse(value.waitingSince),
+          }),
       ...(value.undelivered === undefined
         ? undefined
         : { undelivered: value.undelivered }),

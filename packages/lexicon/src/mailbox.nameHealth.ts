@@ -93,6 +93,16 @@ export const Output = Runtime.lexObject(
         Schema.isLessThanOrEqualTo(9_007_199_254_740_991)
       )
     ),
+    waitingSince: Schema.optionalKey(
+      Schema.NullOr(
+        Runtime.lexString({
+          description:
+            "Admission time of the first unexpired accepted or queued letter in admission order after the highest admission currently delivered, acknowledged or individually listed and still open. Null means none waiting. Older servers omit this field, as do current servers when an open letter lacks a valid admission number or the first waiting letter lacks a valid admission time. If letter 2 was delivered and then failed or expired, an older open letter 1 can surface again, causing an early or false warning. Admission sequence decides order even when the clock runs backwards.",
+          format: "datetime",
+          type: "string",
+        }).pipe(Schema.brand("Lexicon:datetime"))
+      )
+    ),
     wakesSinceAck: Schema.optionalKey(
       Schema.Int.check(
         Schema.isGreaterThanOrEqualTo(0),

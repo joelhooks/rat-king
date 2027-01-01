@@ -105,6 +105,7 @@ export declare const prepare: (options: PrepareOptions) => Effect.Effect<{
         readonly quietUnacked: number;
         readonly retired?: boolean;
         readonly undelivered?: number;
+        readonly waitingSince?: number | null;
     }, MailboxClientError, never>;
     letterState: (letter: Pick<FeedEvent, "id" | "recipient" | "sender">) => Effect.Effect<"listed" | "notHere" | "settled" | "waiting", MailboxClientError, never>;
     mailbox: {

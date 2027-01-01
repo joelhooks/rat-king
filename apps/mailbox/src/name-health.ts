@@ -4,23 +4,14 @@ import * as Defs from "@rat-king/lexicon/defs";
 import * as Health from "@rat-king/lexicon/mailbox.nameHealth";
 import { XrpcFailure } from "@rat-king/lexicon/xrpc-failure";
 import { PayloadJson } from "@rat-king/mailbox-client/payload";
-import { DateTime, Effect, Option, Schema } from "effect";
+import { Clock, DateTime, Effect, Option, Schema } from "effect";
 
 import { failure } from "./failure.ts";
+import { healthBacklog } from "./health-backlog.ts";
 import type { Sql } from "./sqlite.ts";
 import { Lease, storageOperation } from "./store.ts";
 
 const Row = Schema.Struct({ value: Schema.String });
-
-const UndeliveredRow = Schema.Struct({
-  count: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
-  oldest: Schema.NullOr(Schema.String),
-});
-
-const WakeRow = Schema.Struct({
-  seq: Schema.NullOr(Defs.Receipt.schema.fields.seq),
-  value: Schema.String,
-});
 
 const Harness = Schema.Struct({
   harness: Schema.Struct({
@@ -174,6 +165,8 @@ export const nameHealth = Effect.fn("Mailbox.nameHealth")(
       return yield* failure("Forbidden", 403);
     }
 
+    const now = yield* Clock.currentTimeMillis;
+
     const rows = yield* storageOperation(() =>
       sql.transaction(() => ({
         ack: [
@@ -185,26 +178,7 @@ export const nameHealth = Effect.fn("Mailbox.nameHealth")(
         retired:
           [...sql.exec("SELECT value FROM metadata WHERE key='retirement'")]
             .length > 0,
-        unacked: Array.from(
-          sql.exec(
-            "SELECT json_extract(value,'$.current') AS value, json_extract(value,'$.admission.seq') AS seq FROM messages WHERE json_extract(value,'$.current.state') IN ('accepted','queued','delivered') ORDER BY json_extract(value,'$.current.state'),seq ASC LIMIT 10001"
-          ),
-          (row) => {
-            const { seq, value } = Schema.decodeUnknownSync(WakeRow)(row);
-
-            return {
-              receipt: Schema.decodeSync(Schema.fromJsonString(Defs.Receipt))(
-                value
-              ),
-              seq,
-            };
-          }
-        ),
-        undelivered: [
-          ...sql.exec(
-            "SELECT count(*) AS count, min(json_extract(value,'$.admission.recordedAt')) AS oldest FROM messages WHERE json_extract(value,'$.current.state') IN ('accepted','queued')"
-          ),
-        ],
+        ...healthBacklog(sql, now),
       }))
     );
 
@@ -248,18 +222,17 @@ export const nameHealth = Effect.fn("Mailbox.nameHealth")(
 
     const [leaseRow] = rows.lease;
 
-    const backlog = yield* Schema.decodeUnknownEffect(UndeliveredRow)(
-      rows.undelivered[0]
-    );
-
     let result: typeof closedOutput.Encoded = {
       complete,
-      ...(backlog.oldest === null
+      ...(rows.waitingSince === undefined
         ? undefined
-        : { oldestUndeliveredAt: backlog.oldest }),
+        : { waitingSince: rows.waitingSince }),
+      ...(rows.oldest === null
+        ? undefined
+        : { oldestUndeliveredAt: rows.oldest }),
       quietUnacked,
       retired: rows.retired,
-      undelivered: backlog.count,
+      undelivered: rows.count,
     };
 
     if (ack !== undefined) {

@@ -51,6 +51,7 @@ export declare const Output: Runtime.LexObject<Schema.Struct<{
     readonly quietUnacked: Schema.Int;
     readonly retired: Schema.optionalKey<Schema.Boolean>;
     readonly undelivered: Schema.optionalKey<Schema.Int>;
+    readonly waitingSince: Schema.optionalKey<Schema.NullOr<Schema.brand<Schema.String, "Lexicon:datetime">>>;
     readonly wakesSinceAck: Schema.optionalKey<Schema.Int>;
 }>>;
 export type OutputValue = typeof Output.Type;
@@ -115,6 +116,7 @@ export declare const Method: {
         readonly quietUnacked: Schema.Int;
         readonly retired: Schema.optionalKey<Schema.Boolean>;
         readonly undelivered: Schema.optionalKey<Schema.Int>;
+        readonly waitingSince: Schema.optionalKey<Schema.NullOr<Schema.brand<Schema.String, "Lexicon:datetime">>>;
         readonly wakesSinceAck: Schema.optionalKey<Schema.Int>;
     }>>;
     readonly outputEncoding: "application/json";

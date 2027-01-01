@@ -7277,6 +7277,15 @@ var Output20 = lexObject(
         Schema59.isLessThanOrEqualTo(9007199254740991)
       )
     ),
+    waitingSince: Schema59.optionalKey(
+      Schema59.NullOr(
+        lexString({
+          description: "Admission time of the first unexpired accepted or queued letter in admission order after the highest admission currently delivered, acknowledged or individually listed and still open. Null means none waiting. Older servers omit this field, as do current servers when an open letter lacks a valid admission number or the first waiting letter lacks a valid admission time. If letter 2 was delivered and then failed or expired, an older open letter 1 can surface again, causing an early or false warning. Admission sequence decides order even when the clock runs backwards.",
+          format: "datetime",
+          type: "string"
+        }).pipe(Schema59.brand("Lexicon:datetime"))
+      )
+    ),
     wakesSinceAck: Schema59.optionalKey(
       Schema59.Int.check(
         Schema59.isGreaterThanOrEqualTo(0),
@@ -7343,7 +7352,8 @@ var MailboxHealth = Schema60.Struct({
   oldestWakeSinceAck: Schema60.optionalKey(Schema60.NullOr(Wake2)),
   quietUnacked: Schema60.Int.check(Schema60.isGreaterThanOrEqualTo(0)),
   retired: Schema60.optionalKey(Schema60.Boolean),
-  undelivered: Output20.schema.fields.undelivered
+  undelivered: Output20.schema.fields.undelivered,
+  waitingSince: Schema60.optionalKey(Schema60.NullOr(Schema60.Finite))
 });
 var LeaseExpiryMillis = Schema60.Int.check(
   Schema60.isGreaterThanOrEqualTo(Date.UTC(2e3, 0, 1))
@@ -7383,6 +7393,9 @@ var readMailboxHealth = Effect39.fn("Mailbox.readHealth")(
         pane: value.lease.pane ?? null
       },
       ...value.oldestUndeliveredAt === void 0 ? void 0 : { oldestUndeliveredAt: Date.parse(value.oldestUndeliveredAt) },
+      ...value.waitingSince === void 0 ? void 0 : {
+        waitingSince: value.waitingSince === null ? null : Date.parse(value.waitingSince)
+      },
       ...value.undelivered === void 0 ? void 0 : { undelivered: value.undelivered },
       oldestWake: value.oldestWake === void 0 ? null : {
         at: Date.parse(value.oldestWake.recordedAt),

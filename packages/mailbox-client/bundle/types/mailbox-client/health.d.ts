@@ -33,6 +33,7 @@ export declare const MailboxHealth: Schema.Struct<{
     readonly quietUnacked: Schema.Int;
     readonly retired: Schema.optionalKey<Schema.Boolean>;
     readonly undelivered: Schema.optionalKey<Schema.Int>;
+    readonly waitingSince: Schema.optionalKey<Schema.NullOr<Schema.Finite>>;
 }>;
 export type MailboxHealthValue = typeof MailboxHealth.Type;
 export interface HealthFacts extends MailboxHealthValue {
@@ -68,4 +69,5 @@ export declare const readMailboxHealth: (transport: {
     readonly quietUnacked: number;
     readonly retired?: boolean;
     readonly undelivered?: number;
+    readonly waitingSince?: number | null;
 }, MailboxClientError, never>;

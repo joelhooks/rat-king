@@ -36,7 +36,13 @@ const storage = testStoreFor(recipient);
 interface Row {
   readonly at: number;
   readonly id: number;
-  readonly state: "accepted" | "queued" | "delivered" | "acked";
+  readonly state:
+    | "accepted"
+    | "queued"
+    | "delivered"
+    | "acked"
+    | "failed"
+    | "expired";
   readonly woke?: boolean;
   readonly admission?: number;
   readonly admissionSeq?: number | null;
@@ -73,6 +79,257 @@ const add = (sql: Sql, row: Row) => {
 
   return messageId;
 };
+
+it.effect.prop(
+  "legacy and unreadable admissions retain the wake view without inventing a waiting time",
+  [epoch, Schema.Literals(["accepted", "queued"])],
+  ([at, state]) =>
+    Effect.gen(function* legacy() {
+      const { sql } = yield* storage;
+      const first = add(sql, { at, id: 1, state, woke: true });
+      add(sql, { at: at + 1, id: 2, state: "queued", woke: false });
+      const before = yield* health(sql);
+      const { waitingSince, ...normal } = before;
+      expect(waitingSince).toBe(iso(at));
+      const withoutTime = { ...normal, oldestUndeliveredAt: iso(at + 1) };
+      sql.exec(
+        "UPDATE messages SET value=json_set(value,'$.admission.recordedAt','2026-12-31T23:59:60Z') WHERE tid=?",
+        first
+      );
+      expect(yield* health(sql)).not.toHaveProperty("waitingSince");
+      sql.exec(
+        "UPDATE messages SET value=json_remove(value,'$.admission.recordedAt') WHERE tid=?",
+        first
+      );
+      expect(yield* health(sql)).toEqual(withoutTime);
+      sql.exec(
+        "UPDATE messages SET value=json_set(value,'$.admission.recordedAt','!not a date') WHERE tid=?",
+        first
+      );
+      expect(yield* health(sql)).toEqual(withoutTime);
+      sql.exec(
+        "UPDATE messages SET value=json_remove(json_set(value,'$.admission.recordedAt',?),'$.admission.seq') WHERE tid=?",
+        iso(at),
+        first
+      );
+      const withoutNumber = yield* health(sql);
+      expect(withoutNumber).not.toHaveProperty("waitingSince");
+      expect(withoutNumber.oldestWakeSinceAck).not.toHaveProperty("seq");
+      expect(withoutNumber.undelivered).toBe(2);
+      sql.exec(
+        "UPDATE messages SET value=json_set(value,'$.admission.seq','1') WHERE tid=?",
+        first
+      );
+      expect(yield* health(sql)).toEqual(withoutNumber);
+      sql.exec(
+        "UPDATE messages SET value=json_set(value,'$.admission.seq',json('true')) WHERE tid=?",
+        first
+      );
+      expect(yield* health(sql)).toEqual(withoutNumber);
+      sql.exec(
+        "UPDATE messages SET value=json_remove(json_set(value,'$.admission.seq',1),'$.admission.recordedAt','$.current.recordedAt') WHERE tid=?",
+        first
+      );
+      const unstamped = yield* health(sql);
+      expect(unstamped).toEqual({
+        complete: false,
+        oldestUndeliveredAt: iso(at + 1),
+        quietUnacked: 1,
+        retired: false,
+        undelivered: 2,
+      });
+      sql.exec(
+        "INSERT INTO metadata(key,value) VALUES('waitingListing',?)",
+        JSON.stringify({ exceptions: [], listedAt: at, throughSeq: 1 })
+      );
+      expect((yield* health(sql)).waitingSince).toBe(iso(at + 1));
+      sql.exec(
+        "UPDATE metadata SET value=? WHERE key='waitingListing'",
+        JSON.stringify({ exceptions: [1], listedAt: at, throughSeq: 2 })
+      );
+      expect((yield* health(sql)).waitingSince).toBeNull();
+    }).pipe(Effect.scoped),
+  { arbitrary: { runs: 5 } }
+);
+
+it.effect.prop(
+  "Damage confined to the waiting calculation leaves the old health fields intact",
+  [epoch, Schema.Literals(["accepted", "queued"])],
+  ([at, state]) =>
+    Effect.gen(function* damaged() {
+      const { sql } = yield* storage;
+      const { waitingSince: empty, ...before } = yield* health(sql);
+      expect(empty).toBeNull();
+      sql.exec(
+        "INSERT INTO metadata(key,value) VALUES('waitingListing','broken')"
+      );
+      expect(yield* health(sql)).toEqual(before);
+      sql.exec("DELETE FROM metadata WHERE key='waitingListing'");
+      const done = add(sql, { at, id: 1, state: "acked", woke: false });
+      const open = add(sql, { at: at + 1, id: 2, state, woke: false });
+      const { waitingSince, ...prior } = yield* health(sql);
+      expect(waitingSince).toBe(iso(at + 1));
+      sql.exec(
+        "UPDATE messages SET value=json_set(value,'$.admission.seq',json('true')) WHERE tid=?",
+        done
+      );
+      expect(yield* health(sql)).toEqual(prior);
+      sql.exec(
+        "UPDATE messages SET value=json_set(value,'$.admission.seq','1') WHERE tid=?",
+        done
+      );
+      expect(yield* health(sql)).toEqual(prior);
+      sql.exec(
+        "UPDATE messages SET value=json_set(value,'$.admission.seq',1) WHERE tid=?",
+        done
+      );
+      sql.exec(
+        "UPDATE messages SET value=json_set(value,'$.envelope.aad.expiresAt',123) WHERE tid=?",
+        open
+      );
+      expect(yield* health(sql)).toEqual(prior);
+      sql.exec(
+        "UPDATE messages SET value=json_set(value,'$.envelope.aad.expiresAt',9007199254740992) WHERE tid=?",
+        open
+      );
+      expect(yield* health(sql)).toEqual(prior);
+      sql.exec(
+        "UPDATE messages SET value=json_set(value,'$.envelope.aad.expiresAt','1') WHERE tid=?",
+        open
+      );
+      expect(yield* health(sql)).toEqual(prior);
+    }).pipe(Effect.scoped)
+);
+
+it.effect.prop(
+  "latest custody and first waiting use admission order while the raw minimum uses time",
+  [epoch, Schema.Literals(["delivered", "acked"])],
+  ([at, state]) =>
+    Effect.gen(function* ordering() {
+      const { sql } = yield* storage;
+      add(sql, { admissionSeq: 1, at, id: 12, state, woke: false });
+      add(sql, {
+        admissionSeq: 2,
+        at: at + 1,
+        id: 2,
+        state: "accepted",
+        woke: false,
+      });
+      add(sql, { admissionSeq: 3, at: at + 2, id: 10, state, woke: false });
+      add(sql, {
+        admissionSeq: 4,
+        at: at + 3,
+        id: 8,
+        state: "queued",
+        woke: false,
+      });
+      add(sql, {
+        admissionSeq: 5,
+        at: at - 1,
+        id: 5,
+        state: "accepted",
+        woke: false,
+      });
+      const view = yield* health(sql);
+      expect(view.waitingSince).toBe(iso(at + 3));
+      expect(view.oldestUndeliveredAt).toBe(iso(at - 1));
+      sql.exec(
+        "UPDATE messages SET value=json_set(value,'$.admission.recordedAt',?) WHERE tid=?",
+        iso(at - 2),
+        tid(at + 1, 2)
+      );
+      const earlier = yield* health(sql);
+      expect(earlier.oldestUndeliveredAt).toBe(iso(at - 2));
+      expect(earlier.waitingSince).toBe(iso(at + 3));
+      const { waitingSince: _waiting, ...legacy } = earlier;
+      const early = tid(at + 1, 2);
+      sql.exec(
+        "UPDATE messages SET value=json_set(value,'$.admission.seq',3) WHERE tid=?",
+        early
+      );
+      expect(yield* health(sql)).toEqual(legacy);
+      sql.exec(
+        "UPDATE messages SET value=json_set(value,'$.admission.seq',2,'$.envelope.aad.expiresAt','2026-12-31T23:59:60Z') WHERE tid=?",
+        early
+      );
+      expect(yield* health(sql)).toEqual(legacy);
+    }).pipe(Effect.scoped)
+);
+
+const Scenario = Schema.Struct({
+  expired: Schema.Boolean,
+  listed: Schema.Boolean,
+  state: Schema.Literals([
+    "accepted",
+    "queued",
+    "delivered",
+    "acked",
+    "expired",
+    "failed",
+  ]),
+});
+
+const open = (r: typeof Scenario.Type) =>
+  (r.state === "accepted" || r.state === "queued") && !r.expired;
+
+it.effect.prop(
+  "waiting starts in admission order beyond current custody and individual live listings, including after a failed or expired delivery",
+  [
+    Schema.Array(Scenario).check(Schema.isMinLength(2), Schema.isMaxLength(18)),
+    epoch,
+  ],
+  ([rows, at]) =>
+    Effect.gen(function* boundary() {
+      const { sql } = yield* storage;
+      const exceptions: number[] = [];
+
+      for (const [i, row] of rows.entries()) {
+        const seq = 10 * (i + 1);
+
+        const messageId = add(sql, {
+          admission: at - i,
+          admissionSeq: seq,
+          at: at + i,
+          id: i + 1,
+          state: row.state,
+          woke: true,
+        });
+
+        if (!row.listed) {
+          exceptions.push(seq);
+        }
+
+        if (row.expired) {
+          sql.exec(
+            "UPDATE messages SET value=json_set(value,'$.envelope.aad.expiresAt',?) WHERE tid=?",
+            iso(0),
+            messageId
+          );
+        }
+      }
+
+      sql.exec(
+        "INSERT INTO metadata(key,value) VALUES('waitingListing',?)",
+        JSON.stringify({
+          exceptions,
+          listedAt: -1,
+          throughSeq: 10 * rows.length,
+        })
+      );
+
+      const end = rows.findLastIndex(
+        (r) =>
+          r.state === "delivered" ||
+          r.state === "acked" ||
+          (open(r) && r.listed)
+      );
+
+      const first = rows.findIndex((r, i) => i > end && open(r));
+      const view = yield* health(sql);
+      expect(view.waitingSince).toBe(first === -1 ? null : iso(at - first));
+    }).pipe(Effect.scoped),
+  { arbitrary: { runs: 100 } }
+);
 
 it.effect.prop(
   "a wake at the exact last ack is not counted as newer",
@@ -205,6 +462,7 @@ it.effect.prop(
         quietUnacked: 0,
         retired: true,
         undelivered: 0,
+        waitingSince: null,
       });
     }).pipe(Effect.scoped)
 );

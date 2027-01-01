@@ -6,24 +6,18 @@ import { Array as Arr, Clock, Effect, Order } from "effect";
 import { failure } from "./failure.ts";
 import { wireMessage } from "./inbox-page.ts";
 import { validLease } from "./lease.ts";
+import { listingTest, pastDue } from "./listed.ts";
 import { MailboxStore } from "./store.ts";
 import type { Message, ReadTransaction } from "./store.ts";
-
-const pastDue = (expiresAt: string | undefined, now: number) =>
-  expiresAt !== undefined && Date.parse(expiresAt) <= now;
 
 const expired = ({ envelope }: Message, now: number) =>
   pastDue(envelope.aad.expiresAt, now);
 
 const listedBy = (tx: ReadTransaction) => {
-  const mark = tx.listing();
-  const exceptions = new Set(mark?.exceptions);
+  const listed = listingTest(tx.listing());
 
   return (message: Message) =>
-    mark !== undefined &&
-    message.admission.seq <= mark.throughSeq &&
-    !expired(message, mark.listedAt) &&
-    !exceptions.has(message.admission.seq);
+    listed(message.admission.seq, message.envelope.aad.expiresAt);
 };
 
 export const UNREAD_ROWS = 10_000;
