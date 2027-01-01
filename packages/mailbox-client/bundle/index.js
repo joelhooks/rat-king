@@ -7137,6 +7137,15 @@ var Page = Schema58.Struct({
     })
   )
 });
+var observations = (events) => events.map((event) => ({
+  at: Date.parse(event.time),
+  id: event.messageId,
+  number: event.recipientSeq,
+  recipient: event.recipientDid,
+  sender: event.senderDid,
+  seq: event.seq,
+  state: event.state
+}));
 var isRefusal = Schema58.is(
   Schema58.Struct({ error: Schema58.Literal("InvalidCursor") })
 );
@@ -7155,15 +7164,7 @@ var readFeed = Effect37.fn("Mailbox.readFeed")(
       return yield* new MailboxClientError({ reason: "Mail feed unavailable" });
     }
     const { events } = yield* Schema58.decodeUnknownEffect(Page)(response.body);
-    return events.map((event) => ({
-      at: Date.parse(event.time),
-      id: event.messageId,
-      number: event.recipientSeq,
-      recipient: event.recipientDid,
-      sender: event.senderDid,
-      seq: event.seq,
-      state: event.state
-    }));
+    return observations(events);
   },
   (effect2) => effect2.pipe(
     timeout("10 seconds"),
@@ -7171,6 +7172,81 @@ var readFeed = Effect37.fn("Mailbox.readFeed")(
       () => new MailboxClientError({ reason: "Mail feed unavailable" })
     )
   )
+);
+var boundsOf = ({
+  discardedThrough,
+  high,
+  oldest,
+  start
+}) => {
+  if (oldest === void 0) {
+    return discardedThrough === high && start === void 0 ? { discardedThrough, high } : void 0;
+  }
+  return start !== void 0 && discardedThrough < oldest && oldest <= high ? { discardedThrough, high, oldest } : void 0;
+};
+var unavailable2 = () => new MailboxClientError({ reason: "Mail feed unavailable" });
+var noProgress = Schema58.is(
+  Schema58.Struct({
+    cursor: Schema58.optionalKey(Schema58.Never),
+    events: Schema58.optionalKey(Schema58.Never)
+  })
+);
+var validProgress = ({ cursor, events }, from2, limit) => cursor === String(events.at(-1)?.seq ?? from2) && events.length <= limit && events.every(({ seq }, i) => seq > (events[i - 1]?.seq ?? from2));
+var checkedPage = (page, bounds, after, limit) => {
+  const from2 = after ?? bounds.discardedThrough;
+  const { events } = page;
+  const end = events.at(-1)?.seq ?? from2;
+  if (from2 < bounds.discardedThrough || from2 > bounds.high || !validProgress(page, from2, limit) || end > bounds.high || events.length < limit && end !== bounds.high || bounds.oldest !== void 0 && from2 < bounds.oldest && events[0]?.seq !== bounds.oldest) {
+    return void 0;
+  }
+  return { bounds, events: observations(events), kind: "page" };
+};
+var readWindow = Effect37.fn("Mailbox.readWindow")(
+  function* readWindow2(transport, after, limit) {
+    const response = yield* transport.request({
+      input: void 0,
+      method: "GET",
+      nsid: Method19.nsid,
+      params: {
+        ...after === void 0 ? void 0 : { cursor: String(after) },
+        limit,
+        window: true
+      }
+    });
+    if (response.kind !== "json") {
+      return yield* unavailable2();
+    }
+    const { body, status } = response;
+    if (status === 400 && isRefusal(body)) {
+      return { kind: "refused" };
+    }
+    if (status === 410) {
+      const gap = yield* Schema58.decodeUnknownEffect(Gap)(body);
+      const bounds2 = boundsOf(gap.window);
+      if (!bounds2 || !noProgress(body) || gap.reason === "expired" && (after === void 0 || after >= bounds2.discardedThrough)) {
+        return yield* unavailable2();
+      }
+      const reason = gap.reason === "expired" || gap.reason === "generation" ? gap.reason : "unknown";
+      return { bounds: bounds2, kind: "gap", reason };
+    }
+    if (status !== 200) {
+      return yield* unavailable2();
+    }
+    const page = yield* Schema58.decodeUnknownEffect(Output18)(body);
+    if (page.window === void 0) {
+      if (!validProgress(page, after ?? 0, limit)) {
+        return yield* unavailable2();
+      }
+      return { events: observations(page.events), kind: "legacy" };
+    }
+    const bounds = boundsOf(page.window);
+    const checked = bounds === void 0 ? void 0 : checkedPage(page, bounds, after, limit);
+    if (checked === void 0) {
+      return yield* unavailable2();
+    }
+    return checked;
+  },
+  (effect2) => effect2.pipe(timeout("10 seconds"), Effect37.mapError(unavailable2))
 );
 var readLetterState = Effect37.fn("Mailbox.readLetterState")(
   function* readLetterState2(transport, { id, recipient, sender }) {
@@ -8045,6 +8121,7 @@ var prepare = Effect43.fn("Mailbox.prepare")(function* prepare2(options) {
       );
     }),
     feed: (after, limit) => readFeed(transport, after, limit),
+    feedWindow: (after, limit) => readWindow(transport, after, limit),
     head: mailbox.list({ afterSeq: 0, limit: 1 }).pipe(Effect43.map(({ throughSeq }) => throughSeq)),
     health: (did, name) => readMailboxHealth(transport, did, name),
     letterState: (letter) => readLetterState(transport, letter),

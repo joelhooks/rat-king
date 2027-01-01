@@ -428,9 +428,9 @@ it.effect(
 );
 
 it.effect.prop(
-  "desk status is atomic and redacted, and does not guess legacy decisions",
-  [SystemdAlarmSettings, Schema.Boolean],
-  ([alarm, trusted]) =>
+  "desk status is atomic and redacted, says how many readers the alarm couldn't look up, and does not guess legacy decisions",
+  [SystemdAlarmSettings, Schema.Boolean, Schema.Boolean],
+  ([alarm, trusted, partly]) =>
     Effect.gen(function* status() {
       const fs = yield* FileSystem.FileSystem;
       const { config, envelope, request } = yield* seed();
@@ -472,7 +472,17 @@ it.effect.prop(
         sources: { doctor: false },
       };
 
-      const heartbeat = { at, consecutiveFailures: 0, outcome: "ok" as const };
+      const lookups = partly
+        ? { failedLookups: { failed: 7, of: 8, since: at - hour } }
+        : undefined;
+
+      const heartbeat = {
+        at,
+        consecutiveFailures: 0,
+        outcome: "ok" as const,
+        ...lookups,
+      };
+
       const publish = publishMaintenanceStatus(settings, directory, heartbeat);
 
       if (!trusted) {
@@ -493,7 +503,7 @@ it.effect.prop(
       expect(JSON.parse(text)).toEqual({
         alarmSources: { doctor: "off" },
         generatedAt: at + 1,
-        heartbeat: { ageMs: 1, at, outcome: "ok" },
+        heartbeat: { ageMs: 1, at, outcome: "ok", ...lookups },
         requests: [
           {
             decidedAt: at + 1,

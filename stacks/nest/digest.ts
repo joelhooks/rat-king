@@ -2,6 +2,8 @@ import { Clock, DateTime, Effect, FileSystem, Option, Schema } from "effect";
 
 import { clientsLine, readClientVersions } from "./alarm-clients.ts";
 import { alarmSourceMetadata } from "./alarm-config.ts";
+import { readAlarmHeartbeat } from "./alarm-heartbeat-schema.ts";
+import type { AlarmHeartbeat } from "./alarm-heartbeat-schema.ts";
 import { readAlarmJournal } from "./alarm-journal.ts";
 import type { SourceState } from "./alarm-sources.ts";
 import { configDoctor } from "./config-doctor.ts";
@@ -58,6 +60,23 @@ export const composeDigest = (
   const line = { at, rat_king: health, reasons, status };
 
   return backupRunOnly ? { ...line, backupRunOnly: true } : line;
+};
+
+const FAILED_LOOKUPS_MS = 60 * 60_000;
+
+const failedLookupsLine = (
+  heartbeat: typeof AlarmHeartbeat.Type | null
+): string | undefined => {
+  if (heartbeat?.failedLookups === undefined) {
+    return undefined;
+  }
+
+  const { at, failedLookups } = heartbeat;
+  const { failed, of, since } = failedLookups;
+
+  return at - since < FAILED_LOOKUPS_MS
+    ? undefined
+    : `alarm worker: only partly looked for ${Math.floor((at - since) / 60_000)} min; ${failed} of ${of} readers could not be looked up on the mail server`;
 };
 
 const LOOK_BACK_LINES = 50;
@@ -136,6 +155,14 @@ export const digest = Effect.fn("Nest.digest")(function* digest<E, R = never>(
   );
 
   const journal = yield* readAlarmJournal(config.runtime.RAT_KING_STATE_DIR);
+
+  const partlyLooked =
+    config.alarm?.enabled === true
+      ? failedLookupsLine(
+          yield* readAlarmHeartbeat(config.runtime.RAT_KING_STATE_DIR)
+        )
+      : undefined;
+
   const doctorCount = journal.sources.doctorUnavailableCount ?? 0;
 
   const doctorSummary = doctorUnavailableSummary(
@@ -157,6 +184,7 @@ export const digest = Effect.fn("Nest.digest")(function* digest<E, R = never>(
       ...healthUnavailableSummary(healthCount, previousHealthCount),
       ...digestMaintenanceReasons(journal.sources, now),
       ...mail,
+      ...(partlyLooked === undefined ? [] : [partlyLooked]),
       ...(clients === undefined ? [] : [clients]),
     ],
     waitingMail: mail,

@@ -8,7 +8,10 @@ import { expect } from "vitest";
 
 import { checkFeed, startNotes } from "../../../stacks/nest/alarm-feed.ts";
 import type { FeedPort } from "../../../stacks/nest/alarm-feed.ts";
-import { feedFact } from "../../../stacks/nest/alarm-letter-readings.ts";
+import {
+  feedFact,
+  feedReadings,
+} from "../../../stacks/nest/alarm-letter-readings.ts";
 import {
   ALL_LETTERS,
   ASKED_AGAIN,
@@ -248,6 +251,84 @@ const allInUse = {
   retired: () => Effect.succeed(new Map<string, boolean>()),
 };
 
+const feedPage = (
+  feed: readonly FeedEventValue[],
+  cursor: number | undefined,
+  limit: number
+) =>
+  Effect.sync(() => {
+    const after = cursor ?? 0;
+    const high = feed.at(-1)?.seq ?? 0;
+    const oldest = feed[0]?.seq;
+
+    return after > high
+      ? ({ kind: "refused" } as const)
+      : ({
+          bounds: {
+            discardedThrough: 0,
+            high,
+            ...(oldest === undefined ? undefined : { oldest }),
+          },
+          events: feed.filter(({ seq }) => seq > after).slice(0, limit),
+          kind: "page",
+        } as const);
+  });
+
+it.effect.prop(
+  "a later delivery starts the skipped-letter clock even if every such delivery then fails",
+  { box: Schema.Literals(boxNames), offset: integer(0, 1000) },
+  ({ box: recipient, offset }) =>
+    Effect.gen(function* alternating() {
+      const events: FeedEventValue[] = [];
+      let notes = startNotes([]);
+
+      const port: FeedPort<never, never> = {
+        ...allInUse,
+        ask: () => Effect.succeed("waiting"),
+        page: (after, limit) => feedPage(events, after, limit),
+      };
+
+      for (let tick = 0; tick < 15; tick += 1) {
+        const at = START + tick * minute;
+        const ordinal = Math.ceil(tick / 2);
+        const id = `letter-${ordinal}`;
+
+        const later =
+          tick % 2 === 1 ? ["accepted", "queued", "delivered"] : ["failed"];
+
+        const states = tick === 0 ? ["accepted", "queued"] : later;
+
+        for (const state of states) {
+          events.push({
+            ...eventAt(events.length + 1),
+            at,
+            id,
+            number: offset + ordinal + 1,
+            recipient,
+            state,
+          });
+        }
+
+        yield* TestClock.setTime(at);
+        notes = yield* checkFeed(port, notes);
+
+        const reading = feedReadings(feedFact(notes, new Map()), at)[
+          "letters.skipped"
+        ];
+
+        if (tick < 11) {
+          expect(reading.status).toBe("ok");
+        } else {
+          expect(reading.status).toBe("firing");
+          expect(reading.status === "firing" && reading.evidence).toContain(
+            "letter-0"
+          );
+          expect(notes.raised).toBe(START + 11 * minute);
+        }
+      }
+    })
+);
+
 const portOf = (world: World): FeedPort<never, never> => ({
   ...allInUse,
   ask: (letter) =>
@@ -267,12 +348,7 @@ const portOf = (world: World): FeedPort<never, never> => ({
 
       return answer;
     }),
-  page: (after, limit) =>
-    Effect.sync(() =>
-      after > (world.store.feed.at(-1)?.seq ?? 0)
-        ? "refused"
-        : world.store.feed.filter(({ seq }) => seq > after).slice(0, limit)
-    ),
+  page: (after, limit) => feedPage(world.store.feed, after, limit),
 });
 
 const arrival = (
@@ -998,10 +1074,7 @@ it.effect.prop(
 
             return id === "letter-1" ? reply : "waiting";
           }),
-        page: (after, limit) =>
-          Effect.sync(() =>
-            feed.filter(({ seq }) => seq > after).slice(0, limit)
-          ),
+        page: (after, limit) => feedPage(feed, after, limit),
       };
 
       const first = START + OVERTAKEN_MS;
@@ -1101,10 +1174,7 @@ it.effect.prop(
 
       const port: FeedPort<never, never> = {
         ask: () => Effect.succeed("waiting"),
-        page: (after, limit) =>
-          Effect.sync(() =>
-            feed.filter(({ seq }) => seq > after).slice(0, limit)
-          ),
+        page: (after, limit) => feedPage(feed, after, limit),
         retired: (mailboxes) =>
           Effect.sync(() => {
             expect(mailboxes.length).toBeLessThanOrEqual(20);
@@ -1243,10 +1313,7 @@ it.effect.prop(
 
             return answers.get(recipient) ?? "listed";
           }),
-        page: (after, limit) =>
-          Effect.sync(() =>
-            feed.filter(({ seq }) => seq > after).slice(0, limit)
-          ),
+        page: (after, limit) => feedPage(feed, after, limit),
       };
 
       let now = START + OVERTAKEN_MS;
@@ -1343,10 +1410,7 @@ it.effect.prop(
 
             return unlisted.has(id) ? "waiting" : "listed";
           }),
-        page: (after, limit) =>
-          Effect.sync(() =>
-            feed.filter(({ seq }) => seq > after).slice(0, limit)
-          ),
+        page: (after, limit) => feedPage(feed, after, limit),
       };
 
       let now = START + OVERTAKEN_MS;
@@ -1427,10 +1491,7 @@ it.effect.prop(
 
             return answer;
           }),
-        page: (after, limit) =>
-          Effect.sync(() =>
-            feed.filter(({ seq }) => seq > after).slice(0, limit)
-          ),
+        page: (after, limit) => feedPage(feed, after, limit),
       };
 
       let now = START + OVERTAKEN_MS + late * minute;

@@ -10,6 +10,7 @@ import {
   identity,
 } from "../../../packages/mailbox-client/test/identity.ts";
 import { nameLookup } from "../../../stacks/nest/alarm-name-lookup.ts";
+import { FleetError } from "../../../stacks/nest/stage-config.ts";
 
 const Check = Schema.Struct({
   known: integer(0, 30),
@@ -24,11 +25,12 @@ const didOf = (name: string) => `did:web:${name}.invalid`;
 
 interface Asked {
   readonly at: number;
+  readonly failed: boolean;
   readonly found: boolean;
 }
 
 it.effect.prop(
-  "at most eight names are looked up in one check, longest unasked first; one that wasn't found waits five minutes for its next turn and one that was found an hour, both survive a server that doesn't answer, only names still missing are returned, and one that stopped missing is forgotten after the same time",
+  "at most eight names are looked up in one check, longest unasked first; one that wasn't found waits five minutes for its next turn and one that was found an hour, both survive a server that doesn't answer, only names still missing are returned, one that stopped missing is forgotten after the same time, and each check counts once the missing names that have no address because their last lookup failed",
   {
     checks: Schema.NonEmptyArray(Check).check(Schema.isMaxLength(20)),
     crowd: integer(1, 30),
@@ -59,7 +61,7 @@ it.effect.prop(
           asked.push(name);
 
           if (silent) {
-            return Effect.fail("unavailable" as const);
+            return Effect.fail(new FleetError({ reason: "Unavailable" }));
           }
 
           return Effect.succeed(
@@ -103,6 +105,7 @@ it.effect.prop(
         for (const name of asked) {
           model.set(name, {
             at: now,
+            failed: silent,
             found: silent
               ? (model.get(name)?.found ?? false)
               : Number(name.slice(7)) < known,
@@ -114,6 +117,17 @@ it.effect.prop(
         );
 
         expect(found.map(({ name }) => name)).toEqual(expected);
+
+        const looked = missing.flatMap((name) => model.get(name) ?? []);
+
+        const failed = looked.filter((item) => item.failed && !item.found);
+
+        expect(yield* lookup.takeGap).toEqual(
+          failed.length === 0
+            ? null
+            : { failed: failed.length, kinds: ["unknown"], of: looked.length }
+        );
+        expect(yield* lookup.takeGap).toBeNull();
       }
     }),
   { arbitrary: { runs: 500 } }

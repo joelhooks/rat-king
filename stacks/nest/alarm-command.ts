@@ -14,13 +14,18 @@ import {
   checkAlarmWorkerHealth,
   nextAlarmHeartbeat,
   readAlarmHeartbeat,
+  withFailedLookups,
   writeAlarmHeartbeat,
 } from "./alarm-heartbeat.ts";
 import { askHeldMail } from "./alarm-held-mail-collector.ts";
 import { reportHeldMail, reportUnlisted } from "./alarm-held-mail.ts";
 import { hostedProbe } from "./alarm-hosted-collector.ts";
 import { readAlarmJournal, saveAlarmJournal } from "./alarm-journal.ts";
-import { checkMailboxFeed, lastMailboxFeed } from "./alarm-letter-collector.ts";
+import {
+  checkMailboxFeed,
+  lastMailboxFeed,
+  trafficOutbox,
+} from "./alarm-letter-collector.ts";
 import {
   checkAlarmDirectory,
   deskWakeMail,
@@ -368,6 +373,7 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
               delivery.recipient,
               sendAlarmDelivery(config, delivery)
             ),
+          traffic: trafficOutbox(config),
           unavailable: Effect.suspend(() =>
             Console.error(`${status.outcome}; input values withheld`)
           ),
@@ -452,10 +458,22 @@ export const alarmWorker = Effect.fn("Alarm.worker")(
 
       track("heartbeat-write");
 
-      heartbeat = nextAlarmHeartbeat(
+      const gap = yield* lookup.takeGap;
+
+      if (gap !== null) {
+        yield* Console.error(
+          JSON.stringify({ alarm: "reader-lookups-failed", ...gap })
+        );
+      }
+
+      heartbeat = withFailedLookups(
+        nextAlarmHeartbeat(
+          heartbeat,
+          yield* Clock.currentTimeMillis,
+          status.outcome
+        ),
         heartbeat,
-        yield* Clock.currentTimeMillis,
-        status.outcome
+        gap
       );
       yield* writeAlarmHeartbeat(directory, heartbeat).pipe(
         Effect.catch(() => unavailable)

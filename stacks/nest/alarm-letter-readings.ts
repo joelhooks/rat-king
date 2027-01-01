@@ -1,8 +1,12 @@
 import { DateTime, Schema } from "effect";
 
 import type { AlarmReadingValue } from "./alarm-config.ts";
-import { DAY_MS, Letter, Loss, Verdict } from "./alarm-letters.ts";
-import type { FeedNotesValue, LetterValue } from "./alarm-letters.ts";
+import { DAY_MS, FeedGap, Letter, Loss, Verdict } from "./alarm-letters.ts";
+import type {
+  FeedGapValue,
+  FeedNotesValue,
+  LetterValue,
+} from "./alarm-letters.ts";
 
 export const HELD_MAIL_MS = 600_000;
 
@@ -38,9 +42,13 @@ export const FeedFact = Schema.Struct({
   behind: Schema.Boolean,
   doubt: Schema.Boolean,
   full: Schema.Array(Schema.String),
+  gaps: Schema.optionalKey(Schema.Array(FeedGap)),
+  incomplete: Schema.optionalKey(Schema.Boolean),
   letters: Schema.Array(OpenLetter),
   loss: Schema.optionalKey(Loss),
+  problem: Schema.optionalKey(Schema.String),
   raised: Schema.optionalKey(Schema.Finite),
+  recovering: Schema.optionalKey(Schema.String),
   waiting: Schema.optionalKey(
     Schema.Record(
       Schema.String,
@@ -83,6 +91,16 @@ const waitingLetters = ({
 
 const startOf = ({ judged = 0, warned = judged }: LetterValue) => warned;
 
+export const recoveryStatus = (notes: FeedNotesValue) => {
+  const last = notes.gaps?.at(-1);
+  const cursor = notes.recent.at(-1)?.seq ?? notes.floor ?? 0;
+
+  return last?.reason === "expired" &&
+    (last.restart === undefined || cursor < last.restart.high)
+    ? { recovering: last.id }
+    : {};
+};
+
 export const feedFact = (
   notes: FeedNotesValue,
   names: ReadonlyMap<string, string>
@@ -91,9 +109,12 @@ export const feedFact = (
   const nameOf = (did: string) => names.get(did) ?? did;
 
   return {
+    ...recoveryStatus(notes),
     behind,
     doubt,
     full: Object.keys(full).map(nameOf),
+    ...(notes.gaps === undefined ? undefined : { gaps: notes.gaps }),
+
     letters: letters
       .toSorted((left, right) => startOf(right) - startOf(left))
       .flatMap(({ at, id, judged, mailbox, recipient, sender, verdict }) =>
@@ -231,17 +252,57 @@ const ageOf = (ms: number) => {
   return hours < 48 ? `${hours} h old` : `${Math.floor(hours / 24)} days old`;
 };
 
+export const trafficEvidence = (gap: FeedGapValue) => {
+  const when = DateTime.formatIso(DateTime.makeUnsafe(gap.at));
+  const missing = `Traffic didn't see steps ${gap.after + 1} to ${gap.discardedThrough}`;
+
+  const detail = {
+    expired: missing,
+    generation: `Traffic reader stopped at ${gap.after}: generation gap`,
+    unknown: `Traffic reader stopped at ${gap.after}: unknown gap`,
+  }[gap.reason];
+
+  const { restart } = gap;
+
+  if (gap.reason !== "expired" && restart !== undefined) {
+    return `Traffic ${gap.reason} stop at ${gap.after}, restarted after ${restart.after}. Recorded ${when}, gap ${gap.id}`;
+  }
+
+  return `${detail}. Recorded ${when}, gap ${gap.id}`;
+};
+
+const noReading = ["letter check has no result from the last 15 minutes"];
+
+const problemLines = (problem: string | undefined) => {
+  if (problem === "No fresh reading") {
+    return noReading;
+  }
+
+  return problem === undefined ? [] : [`Traffic check: ${problem}`];
+};
+
 export const feedLines = (fact: FeedFactValue | null, now: number) => {
   if (fact === null) {
-    return ["letter check has no result from the last 15 minutes"];
+    return noReading;
   }
 
   const { behind, doubt, full } = fact;
+
   const letters = fact.letters.filter(({ retired }) => retired !== true);
   const left = fact.letters.filter(({ retired }) => retired === true);
 
   return [
-    ...(behind || doubt
+    ...(fact.gaps ?? []).map(trafficEvidence),
+    ...(fact.incomplete === true
+      ? [
+          "During a Traffic gap, readers without both waiting times from the server may not be checked.",
+        ]
+      : []),
+    ...problemLines(fact.problem),
+    ...((behind || doubt) &&
+    fact.problem !== "No fresh reading" &&
+    fact.problem?.startsWith("stopped") !== true &&
+    fact.problem?.startsWith("restart paused") !== true
       ? [
           "letter check is still catching up, so passed-over letters may be missing here",
         ]

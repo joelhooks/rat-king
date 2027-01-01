@@ -31,7 +31,7 @@ import { ShipSettings } from "../../../stacks/nest/ship-config.ts";
 import { FleetError, StageConfig } from "../../../stacks/nest/stage-config.ts";
 import {
   appendTraffic,
-  listTraffic,
+  trafficPage,
   trafficDid,
   TrafficOutboxEntry,
 } from "../src/traffic-store.ts";
@@ -100,17 +100,18 @@ const beats = (names: readonly string[], heldSince: number, now: number) =>
     .join("\n");
 
 it.effect.prop(
-  "in the running alarm, a reader that the alarm's directory doesn't have yet is looked up on the mail server and named once its letter has waited ten minutes, one check after the lookup finds it at the latest, and in every check from then on, even if it keeps taking a new lease or the alarm restarts and the lookup is slower than everything else; until then every check says it has no address; a missing name is looked up every five minutes, a found one only again after a restart, and one the directory has never",
+  "in the running alarm, a reader that the alarm's directory doesn't have yet is looked up on the mail server and named once its letter has waited ten minutes, one check after the lookup finds it at the latest, and in every check from then on, even if it keeps taking a new lease or the alarm restarts and the lookup is slower than everything else; until then every check says it has no address; a missing name is looked up every five minutes, a found one only again after a restart, and one the directory has never; if the server refuses the lookup instead, the check still counts as ok, but its record and one line in the error log say how many lookups failed and since when",
   {
     base: StageConfig,
     crowd: integer(1, 8),
     flaps: Schema.Boolean,
     known: Schema.NullOr(integer(0, 16)),
+    refuses: Schema.Boolean,
     restart: integer(1, 23),
     ship: ShipSettings,
     slow: Schema.Boolean,
   },
-  ({ base, crowd, flaps, known, restart, ship, slow }) =>
+  ({ base, crowd, flaps, known, refuses, restart, ship, slow }) =>
     Effect.gen(function* proof() {
       yield* TestClock.setTime(NOW);
       const storage = yield* testStoreFor(trafficDid);
@@ -139,15 +140,6 @@ it.effect.prop(
           return { state: "waiting" };
         }
 
-        if (path === Traffic.Method.path) {
-          return {
-            events: listTraffic(storage.sql, {
-              cursor: params.get("cursor") ?? "0",
-              limit: Number(params.get("limit")),
-            }).events,
-          };
-        }
-
         if (path === Health.Method.path) {
           return {
             complete: true,
@@ -170,6 +162,10 @@ it.effect.prop(
 
         const wanted = params.get("match") ?? "";
         lookups.push(wanted);
+
+        if (refuses && !serving && wanted === "late-0") {
+          return null;
+        }
 
         return {
           names: rows.filter(
@@ -215,6 +211,24 @@ it.effect.prop(
         }
 
         try {
+          if (url.pathname === Traffic.Method.path) {
+            const params = url.searchParams;
+
+            const result = trafficPage(
+              storage.sql,
+              {
+                cursor: params.get("cursor") ?? "0",
+                limit: Number(params.get("limit")),
+                window: params.get("window") === "true",
+              },
+              false
+            );
+
+            reply(result.status, result.body);
+
+            return;
+          }
+
           const body = answer(url.pathname, url.searchParams);
 
           const send = () => {
@@ -358,6 +372,35 @@ it.effect.prop(
         }
 
         found ||= serving && due.includes("late-0");
+
+        const failing = refuses && !found;
+        const stamp = iso(clock);
+
+        expect(yield* readAlarmHeartbeat(state)).toEqual({
+          at: clock,
+          consecutiveFailures: 0,
+          outcome: "ok",
+          ...(failing
+            ? { failedLookups: { failed: 1, of: crowd, since: NOW } }
+            : undefined),
+        });
+        expect(
+          faults.filter(
+            (line) =>
+              line.startsWith(stamp) && line.includes("reader-lookups-failed")
+          )
+        ).toEqual(
+          failing
+            ? [
+                `${stamp} ${JSON.stringify({
+                  alarm: "reader-lookups-failed",
+                  failed: 1,
+                  kinds: ["refused"],
+                  of: crowd,
+                })}`,
+              ]
+            : []
+        );
 
         const printed = lines.flatMap((line) => Option.toArray(readLine(line)));
 

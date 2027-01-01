@@ -33,6 +33,7 @@ const encodeStatus = (
         heartbeat: {
           ageMs: Math.max(0, generatedAt - heartbeat.at),
           at: heartbeat.at,
+          failedLookups: heartbeat.failedLookups,
           outcome: heartbeat.outcome,
         },
         requests,

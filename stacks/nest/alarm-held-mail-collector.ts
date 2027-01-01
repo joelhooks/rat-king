@@ -1,6 +1,10 @@
 import { Clock, Effect, Option } from "effect";
 
-import { answerHeldReaders, trackHeldReaders } from "./alarm-held-mail.ts";
+import {
+  answerHeldReaders,
+  trackHeldReaders,
+  waitingPair,
+} from "./alarm-held-mail.ts";
 import type {
   HeldLettersValue,
   HeldMailFacts,
@@ -96,10 +100,14 @@ export const askHeldMail = Effect.fn("Alarm.askHeldMail")(function* askHeldMail(
   const held = trackHeldReaders(prior ?? [], facts, now);
 
   const mailboxes = held.flatMap(({ letters, name, seen }) => {
-    const did = (facts.wakes ?? []).find((item) => item.name === name)?.did;
+    const wake = (facts.wakes ?? []).find((item) => item.name === name);
 
-    return letters === null && seen === now && did !== undefined
-      ? [[name, did] as const]
+    return letters === null &&
+      seen === now &&
+      wake?.did !== undefined &&
+      wake.health !== null &&
+      waitingPair(wake.health) === undefined
+      ? [[name, wake.did] as const]
       : [];
   });
 

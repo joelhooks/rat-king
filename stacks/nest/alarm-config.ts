@@ -52,7 +52,7 @@ export const LiveAlarmKey = Schema.Union([FixedAlarmKey, AgentAlarmKey]);
 
 export const AlarmKey = Schema.Union([
   FixedAlarmKey,
-  Schema.Literal("quarantine.growth"),
+  Schema.Literals(["quarantine.growth", "readers.traffic-gap"]),
   AgentAlarmKey,
 ]);
 
@@ -313,6 +313,13 @@ const operatorPush = Schema.makeFilter<typeof AlarmCommon.Type>(
     "alarm.push requires the default operator sender; omit alarm.notify.sender or remove alarm.push"
 );
 
+const needsTrafficOwner = Schema.makeFilter<typeof AlarmCommon.Type>(
+  ({ mailboxFeed, owners }) =>
+    mailboxFeed !== true ||
+    (owners["readers.traffic-gap"] ?? owners.readers) !== undefined ||
+    "alarm.mailboxFeed needs alarm.owners.readers or an exact traffic-gap owner"
+);
+
 const heldMailNeedsLease = Schema.makeFilter<typeof AlarmCommon.Type>(
   ({ mailboxFeed, readersHeldMail, readersLeasedOnly }) =>
     readersHeldMail === undefined ||
@@ -325,13 +332,13 @@ export const LaunchdAlarmSettings = Schema.Struct({
   frontDeskRelay: Schema.optionalKey(Schema.Never),
   launchd: LaunchdAlarm,
   systemd: Schema.optionalKey(Schema.Never),
-}).check(operatorPush, heldMailNeedsLease);
+}).check(operatorPush, heldMailNeedsLease, needsTrafficOwner);
 
 export const SystemdAlarmSettings = Schema.Struct({
   ...AlarmCommon.fields,
   launchd: Schema.optionalKey(Schema.Never),
   systemd: SystemdAlarm,
-}).check(operatorPush, heldMailNeedsLease);
+}).check(operatorPush, heldMailNeedsLease, needsTrafficOwner);
 
 export const AlarmSettings = Schema.Union([
   LaunchdAlarmSettings,

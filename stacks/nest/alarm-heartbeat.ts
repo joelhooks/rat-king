@@ -1,4 +1,4 @@
-import { Cause, Clock, Effect, FileSystem, Schema } from "effect";
+import { Cause, Clock, Effect, Schema } from "effect";
 
 import { writePrivateJson } from "../../packages/ratking-client/src/directory.ts";
 import {
@@ -6,15 +6,19 @@ import {
   Outcome,
   StepOutcome,
   TaggedFailure,
+  readAlarmHeartbeat,
 } from "./alarm-heartbeat-schema.ts";
-import type { AlarmStep } from "./alarm-heartbeat-schema.ts";
+import type { AlarmStep, LookupGap } from "./alarm-heartbeat-schema.ts";
 import type { HealthDigest } from "./health.ts";
 import { FleetError } from "./stage-config.ts";
 import type { StageConfigValue } from "./stage-config.ts";
 
 export { writePrivateJson as writeAlarmFile } from "../../packages/ratking-client/src/directory.ts";
 
-export { AlarmHeartbeat } from "./alarm-heartbeat-schema.ts";
+export {
+  AlarmHeartbeat,
+  readAlarmHeartbeat,
+} from "./alarm-heartbeat-schema.ts";
 
 export const alarmStep = <A, E, R>(
   step: typeof AlarmStep.Type,
@@ -79,6 +83,32 @@ export const nextAlarmHeartbeat = (
   };
 };
 
+const LOOKUP_BREAK_MS = 10 * 60_000;
+
+const lookupsFailedBefore = (
+  previous: typeof AlarmHeartbeat.Type | null,
+  now: number
+) =>
+  previous === null || previous.at > now || now - previous.at > LOOKUP_BREAK_MS
+    ? undefined
+    : previous.failedLookups?.since;
+
+export const withFailedLookups = (
+  heartbeat: typeof AlarmHeartbeat.Type,
+  previous: typeof AlarmHeartbeat.Type | null,
+  gap: LookupGap | null
+): typeof AlarmHeartbeat.Type =>
+  gap === null
+    ? heartbeat
+    : {
+        ...heartbeat,
+        failedLookups: {
+          failed: gap.failed,
+          of: gap.of,
+          since: lookupsFailedBefore(previous, heartbeat.at) ?? heartbeat.at,
+        },
+      };
+
 export const checkAlarmWorkerHealth = (
   heartbeat: typeof AlarmHeartbeat.Type
 ) =>
@@ -89,19 +119,6 @@ export const checkAlarmWorkerHealth = (
         })
       )
     : Effect.void;
-
-export const readAlarmHeartbeat = Effect.fn("Alarm.readHeartbeat")(
-  function* readAlarmHeartbeat(directory: string) {
-    const fs = yield* FileSystem.FileSystem;
-
-    return yield* fs.readFileString(`${directory}/alarm-heartbeat.json`).pipe(
-      Effect.flatMap(
-        Schema.decodeEffect(Schema.fromJsonString(AlarmHeartbeat))
-      ),
-      Effect.orElseSucceed(() => null)
-    );
-  }
-);
 
 export const writeAlarmHeartbeat = Effect.fn("Alarm.writeHeartbeat")(
   function* writeAlarmHeartbeat(

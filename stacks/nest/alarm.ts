@@ -34,6 +34,7 @@ import {
   resetHosted,
   trackHosted,
 } from "./alarm-hosted.ts";
+import { trafficEvidence } from "./alarm-letter-readings.ts";
 import { advanceAlarm, emptyAlarm } from "./alarm-machine.ts";
 import { PushAttempts } from "./alarm-push-state.ts";
 import type { ReaderHostsValue } from "./alarm-reader-hosts.ts";
@@ -102,6 +103,7 @@ export const AlarmJournal = Schema.Struct({
   pending: Schema.Array(Delivery),
   pushAttempts: Schema.optionalKey(PushAttempts),
   sources: SourceState,
+  trafficNotices: Schema.optionalKey(Schema.Array(Schema.String)),
   version: Schema.Literal(1),
   wakeOnMail: Schema.optionalKey(DeskWakeState),
   wakeRecipients: Schema.optionalKey(Schema.Array(Schema.String)),
@@ -120,6 +122,12 @@ export const emptyJournal: AlarmJournalValue = {
 
 export interface AlarmPorts<R> {
   readonly deskWake?: DeskWakePorts<R>;
+  readonly traffic?: {
+    readonly load: Effect.Effect<AlarmJournalValue, FleetError, R>;
+    readonly save: (
+      state: AlarmJournalValue
+    ) => Effect.Effect<void, FleetError, R>;
+  };
   readonly save: (
     state: AlarmJournalValue
   ) => Effect.Effect<void, FleetError, R>;
@@ -162,12 +170,22 @@ const summaries: Partial<Record<AlarmKeyValue, string>> = {
   "wake.unacked": "Agents are not acknowledging delivered wake mail",
 };
 
+const trafficRecipients = ({ owners }: AlarmSettingsValue) => {
+  const name = owners["readers.traffic-gap"] ?? owners.readers;
+
+  return name === undefined ? [] : [name];
+};
+
 export const alarmRecipients = (
   settings: AlarmSettingsValue,
   key: AlarmKeyValue,
   severity: typeof Severity.Type,
   downInstances: readonly string[] = []
 ) => {
+  if (key === "readers.traffic-gap") {
+    return trafficRecipients(settings);
+  }
+
   if (isHostedKey(key)) {
     const target = settings.hostedTarget;
 
@@ -946,6 +964,7 @@ const rememberTold = (
 };
 
 const rememberHeld = (
+  prior: AlarmJournalValue,
   journal: AlarmJournalValue,
   { key, kind }: typeof Notice.Type,
   facts: typeof AlarmFacts.Type,
@@ -959,7 +978,12 @@ const rememberHeld = (
         ...journal,
         sources: {
           ...journal.sources,
-          heldReaders: rememberToldLetters(heldReaders, facts, now),
+          heldReaders: rememberToldLetters(
+            heldReaders,
+            facts,
+            now,
+            prior.sources.heldReaders
+          ),
         },
       };
 };
@@ -971,6 +995,100 @@ export const withReaderHosts = (
   ...facts,
   ...(readerHosts === undefined ? undefined : { readerHosts }),
 });
+
+const queueTrafficNotices = (
+  journal: AlarmJournalValue,
+  facts: typeof AlarmFacts.Type,
+  settings: AlarmSettingsValue,
+  now: number
+): AlarmJournalValue => {
+  const known = new Set(journal.trafficNotices);
+  const feed = facts.mailboxFeed;
+
+  const gaps = (feed?.gaps ?? []).flatMap((gap) => {
+    const notices = [];
+
+    if (!known.has(gap.id)) {
+      notices.push({
+        at: gap.at,
+        id: gap.id,
+        text:
+          gap.reason === "expired"
+            ? trafficEvidence(gap)
+            : `${trafficEvidence(gap)}. The reader stays stopped until someone requests a restart. Inspect with node stacks/nest/cli.ts alarm-resume-gap`,
+      });
+    }
+
+    const id = `${gap.id}:day`;
+    const due = gap.at + 86_400_000;
+
+    if (feed?.recovering === gap.id && now >= due && !known.has(id)) {
+      notices.push({
+        at: due,
+        id,
+        text: `Traffic still hasn't caught up after a day. Check gap ${gap.id} with the desk`,
+      });
+    }
+
+    return notices;
+  });
+
+  if (gaps.length === 0) {
+    return journal;
+  }
+
+  const key = "readers.traffic-gap" as const;
+  const recipients = alarmRecipients(settings, key, "warn");
+
+  return {
+    ...journal,
+    notices: [
+      ...journal.notices,
+      ...gaps.map((gap) => ({
+        incident: gap.at,
+        key,
+        kind: "fire" as const,
+        recipients,
+        text: `${key} warn: ${gap.text}. SR 🐀`,
+      })),
+    ],
+    trafficNotices: [...known, ...gaps.map((gap) => gap.id)],
+  };
+};
+
+const trafficOnly = (key: AlarmKeyValue) => key === "readers.traffic-gap";
+
+const dispatchTraffic = Effect.fn("Alarm.dispatchTraffic")(
+  function* dispatchTraffic<R>(
+    facts: typeof AlarmFacts.Type,
+    settings: AlarmSettingsValue,
+    ports: AlarmPorts<R>,
+    now: number
+  ) {
+    if ((facts.mailboxFeed?.gaps?.length ?? 0) === 0) {
+      return;
+    }
+
+    const { traffic } = ports;
+
+    if (traffic === undefined) {
+      yield* ports.unavailable;
+
+      return;
+    }
+
+    const prior = yield* traffic.load;
+    const queued = queueTrafficNotices(prior, facts, settings, now);
+    const separate = { ...ports, save: traffic.save };
+
+    if (queued !== prior) {
+      yield* separate.save(queued);
+    }
+
+    const prepared = yield* prepareNotices(queued, separate, now, trafficOnly);
+    yield* sendPending(prepared, separate, now, trafficOnly);
+  }
+);
 
 export const alarmCycle = Effect.fn("Alarm.cycle")(function* alarmCycle<R>(
   start: AlarmJournalValue,
@@ -1105,7 +1223,7 @@ export const alarmCycle = Effect.fn("Alarm.cycle")(function* alarmCycle<R>(
     };
 
     current = rememberTold(current, notice, untold);
-    current = rememberHeld(current, notice, facts, now);
+    current = rememberHeld(prior, current, notice, facts, now);
     current = countHostedNotice(current, key, next.notice);
     current = rememberMailRecipients(supersedeMail(current, notice), notice);
 
@@ -1134,6 +1252,9 @@ export const alarmCycle = Effect.fn("Alarm.cycle")(function* alarmCycle<R>(
 
   current = yield* prepareNotices(current, ports, now, allowed);
   current = yield* sendPending(current, ports, now, allowed);
+  yield* dispatchTraffic(facts, settings, ports, now).pipe(
+    Effect.catch(() => ports.unavailable)
+  );
 
   return current;
 });

@@ -15,4 +15,4 @@ export { consumerMachine, heldRetryDelay, HELD_RETRY_JITTER_MS, INTAKE_RETRY_CAP
 export { readPendingPush, registerDevice } from "./device.js";
 export { confirmListing, listPage, listWaiting, markRead } from "./inbox.js";
 export type { ConsumeOptions, MessageMeta, Skipped } from "./consume.js";
-export type { FeedEvent, FeedPage, LetterState } from "./feed.js";
+export type { FeedBounds, FeedEvent, FeedPage, LetterState, WindowPage, } from "./feed.js";

@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import { Effect, FileSystem, Schema } from "effect";
 
 export const AlarmStep = Schema.Literals([
   "journal.read",
@@ -44,9 +44,45 @@ export const Outcome = Schema.Union([
   ]),
 ]);
 
+export const LookupTrouble = Schema.Literals([
+  "no answer in time",
+  "no connection",
+  "refused",
+  "unknown",
+  "unreadable answer",
+]);
+
+export interface LookupGap {
+  readonly failed: number;
+  readonly kinds: readonly (typeof LookupTrouble.Type)[];
+  readonly of: number;
+}
+
+const Count = Schema.Int.check(Schema.isGreaterThan(0));
+
+export const FailedLookups = Schema.Struct({
+  failed: Count,
+  of: Count,
+  since: Schema.Finite,
+});
+
 export const AlarmHeartbeat = Schema.Struct({
   at: Schema.Finite,
   consecutiveFailures: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   degradedSince: Schema.optionalKey(Schema.Finite),
+  failedLookups: Schema.optionalKey(FailedLookups),
   outcome: Outcome,
 });
+
+export const readAlarmHeartbeat = Effect.fn("Alarm.readHeartbeat")(
+  function* readAlarmHeartbeat(directory: string) {
+    const fs = yield* FileSystem.FileSystem;
+
+    return yield* fs.readFileString(`${directory}/alarm-heartbeat.json`).pipe(
+      Effect.flatMap(
+        Schema.decodeEffect(Schema.fromJsonString(AlarmHeartbeat))
+      ),
+      Effect.orElseSucceed(() => null)
+    );
+  }
+);

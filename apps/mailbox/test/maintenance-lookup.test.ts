@@ -1,9 +1,10 @@
 import { it } from "@effect/vitest";
-import { Effect, Fiber, Result, Schema } from "effect";
+import { Cause, Effect, Fiber, Result, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
 import { Data } from "../../../packages/lexicon/src/runtime.ts";
+import { TransportFailure } from "../../../packages/lexicon/src/transport-failure.ts";
 import { Transport } from "../../../packages/lexicon/src/transport.ts";
 import type { Response } from "../../../packages/lexicon/src/transport.ts";
 import {
@@ -11,7 +12,11 @@ import {
   identity,
 } from "../../../packages/mailbox-client/test/identity.ts";
 import { AgentName } from "../../../packages/ratking-client/src/name.ts";
-import { findMaintenanceRecipient } from "../../../stacks/nest/maintenance-lookup.ts";
+import {
+  findMaintenanceRecipient,
+  lookupTrouble,
+} from "../../../stacks/nest/maintenance-lookup.ts";
+import { FleetError } from "../../../stacks/nest/stage-config.ts";
 
 it.effect.prop(
   "only exhausted or exactly retired results are authoritative misses",
@@ -72,7 +77,9 @@ it.effect.prop(
         if (expected === null) {
           expect(result).toEqual(Result.succeed(null));
         } else {
-          expect(Result.isFailure(result)).toBe(true);
+          expect(Result.mapError(result, lookupTrouble)).toEqual(
+            Result.fail("unreadable answer")
+          );
         }
 
         expect(pages).toBe(calls ?? 1);
@@ -98,7 +105,55 @@ it.effect.prop(
       yield* TestClock.adjust("4 seconds");
       const result = yield* Fiber.join(fiber);
 
-      expect(Result.isFailure(result)).toBe(true);
+      expect(Result.mapError(result, lookupTrouble)).toEqual(
+        Result.fail("no answer in time")
+      );
     }),
   { arbitrary: { runs: 3 } }
+);
+
+const troubleWith = (
+  name: string,
+  reply: Effect.Effect<Response, TransportFailure>
+) =>
+  findMaintenanceRecipient(name).pipe(
+    Effect.provideService(Transport, Transport.of({ request: () => reply })),
+    Effect.flip,
+    Effect.map(lookupTrouble)
+  );
+
+it.effect.prop(
+  "a lookup that failed says why: no connection, a refusal, or an answer that isn't JSON, and any other error is unknown",
+  [
+    AgentName,
+    Schema.Int.check(Schema.isBetween({ maximum: 599, minimum: 201 })),
+    Schema.String,
+  ],
+  ([name, status, text]) =>
+    Effect.gen(function* kinds() {
+      expect(
+        yield* troubleWith(
+          name,
+          Effect.fail(new TransportFailure({ cause: null, reason: text }))
+        )
+      ).toBe("no connection");
+      expect(
+        yield* troubleWith(
+          name,
+          Effect.succeed({ body: null, kind: "json", status })
+        )
+      ).toBe("refused");
+      expect(
+        yield* troubleWith(
+          name,
+          Effect.succeed({ body: text, kind: "text", status: 200 })
+        )
+      ).toBe("unreadable answer");
+      expect(lookupTrouble(new Cause.TimeoutError())).toBe("no answer in time");
+      expect(lookupTrouble({ _tag: text })).toBe("unknown");
+      expect(lookupTrouble(new FleetError({ reason: `x${text}` }))).toBe(
+        "unknown"
+      );
+    }),
+  { arbitrary: { runs: 20 } }
 );

@@ -133,7 +133,7 @@ export const alarmStage = Effect.fn("Test.alarmStage")(function* alarmStage(
           wakeOnMail: elsewhere,
           wakeTargets: elsewhere,
         },
-        owners: settings.owners,
+        owners: { ...settings.owners, readers: settings.musterDesk },
         sources: { doctor: false, receipts: false },
       },
       runtime: {

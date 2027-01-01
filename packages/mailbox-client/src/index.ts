@@ -104,4 +104,10 @@ export { confirmListing, listPage, listWaiting, markRead } from "./inbox.ts";
 
 export type { ConsumeOptions, MessageMeta, Skipped } from "./consume.ts";
 
-export type { FeedEvent, FeedPage, LetterState } from "./feed.ts";
+export type {
+  FeedBounds,
+  FeedEvent,
+  FeedPage,
+  LetterState,
+  WindowPage,
+} from "./feed.ts";

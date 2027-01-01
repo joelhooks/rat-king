@@ -22,6 +22,7 @@ import {
 import { alarmReadings, alarmWorker } from "./alarm-command.ts";
 import { alarmSourceMetadata, HostedTarget } from "./alarm-config.ts";
 import { requireHostedReading } from "./alarm-hosted-collector.ts";
+import { acknowledgeGap, resumeGap } from "./alarm-letter-collector.ts";
 import {
   alarmCommand,
   stageAlarmCheck,
@@ -100,6 +101,8 @@ const checkFlags = Effect.fn("Nest.checkFlags")(function* checkFlags(
     flags.length === 0 ||
     namedDrill(action, flags) ||
     [
+      "alarm-ack-gap",
+      "alarm-resume-gap",
       "restore-status",
       "restore-snapshot",
       "restore-reconcile",
@@ -133,6 +136,8 @@ const program = Effect.gen(function* launcher() {
       "ship-prepared",
       "ship-plist",
       "alarm",
+      "alarm-ack-gap",
+      "alarm-resume-gap",
       "alarm-plist",
       "alarm-unit",
       "alarm-check",
@@ -227,6 +232,8 @@ const program = Effect.gen(function* launcher() {
       )
     ),
     Match.when("alarm", () => alarmCommand(config, resolvedConfigPath)),
+    Match.when("alarm-ack-gap", () => acknowledgeGap(config, flags)),
+    Match.when("alarm-resume-gap", () => resumeGap(config, flags)),
     Match.when("maintenance", () => maintenanceCommand(config, flags)),
     Match.when("alarm-plist", () =>
       config.alarm?.launchd === undefined

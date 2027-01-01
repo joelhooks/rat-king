@@ -1,4 +1,4 @@
-import { Effect, Result, Schema, Stream } from "effect";
+import { Cause, Effect, Result, Schema, Stream } from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
 import * as ListNames from "../../packages/lexicon/src/identity.listNames.ts";
@@ -9,14 +9,33 @@ import {
 } from "../../packages/mailbox-client/src/index.ts";
 import type { IdentityValue } from "../../packages/mailbox-client/src/index.ts";
 import type { Resolved } from "../../packages/ratking-client/src/directory.ts";
+import { LookupTrouble } from "./alarm-heartbeat-schema.ts";
 import { FleetError } from "./stage-config.ts";
 
 const pageSize = 20;
 
 const pageBudget = 4;
 
-const unavailable = () =>
-  new FleetError({ reason: "Maintenance recipient lookup unavailable" });
+const PREFIX = "Maintenance recipient lookup unavailable: ";
+
+const unavailable = (trouble: typeof LookupTrouble.Type) =>
+  new FleetError({ reason: `${PREFIX}${trouble}` });
+
+export const lookupTrouble = (failure: {
+  readonly _tag: string;
+}): typeof LookupTrouble.Type => {
+  if (Cause.isTimeoutError(failure)) {
+    return "no answer in time";
+  }
+
+  const kind = Schema.is(FleetError)(failure)
+    ? failure.reason.replace(PREFIX, "")
+    : "";
+
+  return Schema.is(LookupTrouble)(kind) ? kind : "unknown";
+};
+
+const unreadable = () => unavailable("unreadable answer");
 
 export const findMaintenanceRecipient = Effect.fn("Maintenance.lookup")(
   function* findMaintenanceRecipient(
@@ -35,15 +54,19 @@ export const findMaintenanceRecipient = Effect.fn("Maintenance.lookup")(
           nsid: ListNames.Method.nsid,
           params: cursor === undefined ? query : { ...query, cursor },
         })
-        .pipe(Effect.mapError(unavailable));
+        .pipe(Effect.mapError(() => unavailable("no connection")));
 
-      if (response.status !== 200 || response.kind !== "json") {
-        return yield* unavailable();
+      if (response.status !== 200) {
+        return yield* unavailable("refused");
+      }
+
+      if (response.kind !== "json") {
+        return yield* unreadable();
       }
 
       const body = yield* Schema.decodeUnknownEffect(ListNames.Output)(
         response.body
-      ).pipe(Effect.mapError(unavailable));
+      ).pipe(Effect.mapError(unreadable));
 
       const matches = body.names.filter((row) => row.name === name);
       const [match] = matches;
@@ -53,16 +76,16 @@ export const findMaintenanceRecipient = Effect.fn("Maintenance.lookup")(
         matches.length > 1 ||
         (body.cursor !== undefined && body.cursor <= (cursor ?? ""))
       ) {
-        return yield* unavailable();
+        return yield* unreadable();
       }
 
       if (match !== undefined) {
         const document = yield* Schema.decodeUnknownEffect(Document)(
           match.document
-        ).pipe(Effect.mapError(unavailable));
+        ).pipe(Effect.mapError(unreadable));
 
         if (document.id !== match.did) {
-          return yield* unavailable();
+          return yield* unreadable();
         }
 
         return match.status === "retired"
@@ -77,10 +100,15 @@ export const findMaintenanceRecipient = Effect.fn("Maintenance.lookup")(
       ({ cursor } = body);
     }
 
-    return yield* unavailable();
+    return yield* unreadable();
   },
   (effect) =>
-    effect.pipe(Effect.timeout("4 seconds"), Effect.mapError(unavailable))
+    effect.pipe(
+      Effect.timeout("4 seconds"),
+      Effect.catchTag("TimeoutError", () =>
+        Effect.fail(unavailable("no answer in time"))
+      )
+    )
 );
 
 const boundedResponse = Effect.fn("Maintenance.directoryResponse")(

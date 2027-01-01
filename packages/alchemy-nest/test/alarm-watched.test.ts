@@ -92,6 +92,7 @@ const lists = new Set(["instances", "wakeOnMail", "wakeTargets"]);
 const settingsOf = (choices: ChoicesValue, off: Record<string, string> = {}) =>
   Schema.decodeUnknownSync(SystemdAlarmSettings)({
     ...Struct.omit(settings, ["instances", "launchd", "page"]),
+    owners: { ...settings.owners, readers: settings.musterDesk },
     ...Object.fromEntries(
       sources.flatMap((source) => {
         if (choices[source] === "set" || choices[source] === "both") {

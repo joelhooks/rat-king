@@ -42,6 +42,7 @@ export const Verdict = Schema.Literals(["missing", "skipped", "unchecked"]);
 
 export const Letter = Schema.Struct({
   at: Schema.Finite,
+  historical: Schema.optionalKey(Schema.Literal(true)),
   id: Schema.String,
   judged: Schema.optionalKey(Schema.Finite),
   mailbox: Schema.Literals(["known", "new", "unsure"]),
@@ -58,23 +59,61 @@ export type LetterValue = typeof Letter.Type;
 
 export const Loss = Schema.Struct({ at: Schema.Finite, blind: Schema.Boolean });
 
+const Restart = Schema.Struct({
+  after: Schema.Int,
+  at: Schema.Int,
+  high: Schema.Int,
+});
+
+export const Resume = Schema.Struct({
+  at: Schema.Int,
+  by: Schema.NonEmptyString,
+  id: Schema.NonEmptyString,
+});
+
+export const FeedGap = Schema.Struct({
+  after: Schema.Int,
+  at: Schema.Int,
+  discardedThrough: Schema.Int,
+  high: Schema.Int,
+  id: Schema.NonEmptyString.check(Schema.isPattern(/^\d+-\d+$/u)),
+  oldest: Schema.optionalKey(Schema.Int),
+  previous: Schema.optionalKey(Schema.Array(Restart)),
+  reason: Schema.Literals(["expired", "generation", "unknown"]),
+  restart: Schema.optionalKey(Restart),
+  resume: Schema.optionalKey(Resume),
+  waitUntil: Schema.optionalKey(Schema.Int),
+});
+
+export type FeedGapValue = typeof FeedGap.Type;
+
 export const FeedNotes = Schema.Struct({
   asked: Schema.optionalKey(Schema.String),
   behind: Schema.Boolean,
   checked: Schema.Finite,
   doubt: Schema.Boolean,
+  floor: Schema.optionalKey(Schema.Int),
   full: Schema.Record(Schema.String, Schema.Finite),
+  gaps: Schema.optionalKey(Schema.Array(FeedGap)),
+  initial: Schema.optionalKey(Schema.Literal(true)),
   known: Schema.Array(Schema.String),
   letters: Schema.Array(Letter),
   listed: Schema.Boolean,
   loss: Schema.optionalKey(Loss),
   older: Schema.Array(FeedEvent),
+  problem: Schema.optionalKey(Schema.Literal("InvalidCursor")),
   raised: Schema.optionalKey(Schema.Finite),
   recent: Schema.Array(FeedEvent),
   retired: Schema.optionalKey(Schema.Record(Schema.String, Schema.Finite)),
   turn: Schema.optionalKey(Schema.String),
-  version: Schema.Literal(1),
-});
+  version: Schema.Literals([1, 2]),
+}).check(
+  Schema.makeFilter(({ version, gaps, initial }) =>
+    version === 1
+      ? gaps === undefined
+      : initial === undefined && gaps !== undefined && gaps.length > 0
+  )
+);
 
 export type FeedNotesValue = typeof FeedNotes.Type;
 
@@ -201,10 +240,13 @@ export const readEvents = (
     const key = letterKey(event);
     const letter = box.get(key);
 
+    const historical = event.seq <= (notes.gaps?.at(-1)?.restart?.high ?? 0);
+
     if (state === "accepted" && letter?.number !== number) {
       box.set(key, {
         at,
         id,
+        ...(historical ? { historical: true as const } : undefined),
         mailbox: mailboxOf(notes, known, recipient),
         number,
         recipient,
@@ -216,7 +258,12 @@ export const readEvents = (
       known.add(recipient);
 
       for (const [other, waiting] of box) {
-        if (letter !== undefined && waiting.number < letter.number) {
+        if (
+          !historical &&
+          waiting.historical !== true &&
+          letter !== undefined &&
+          waiting.number < letter.number
+        ) {
           box.set(other, { ...waiting, overtaken: waiting.overtaken ?? at });
         }
       }
@@ -250,6 +297,7 @@ export const goBack = (
     ...notes,
     behind: true,
     doubt: false,
+    floor: 0,
     loss: { at: now, blind: false },
     older: notes.older.filter(({ seq }) => seq < match.seq),
     recent: kept.length === 0 ? [match] : kept,
@@ -264,6 +312,7 @@ export const startOver = (
   ...notes,
   behind: true,
   doubt: false,
+  floor: 0,
   loss: { at: now, blind: true },
   older: [],
   recent: end,

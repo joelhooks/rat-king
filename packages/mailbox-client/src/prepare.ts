@@ -30,7 +30,7 @@ import type { ConsumeOptions, MessageMeta } from "./consume.ts";
 import * as Deadline from "./deadline.ts";
 import { readPendingPush } from "./device.ts";
 import { clientError, MailboxClientError } from "./error.ts";
-import { readFeed, readLetterState } from "./feed.ts";
+import { readFeed, readLetterState, readWindow } from "./feed.ts";
 import type { FeedEvent } from "./feed.ts";
 import { readMailboxHealth } from "./health.ts";
 import { Identity, signingFor } from "./identity.ts";
@@ -691,6 +691,8 @@ export const prepare = Effect.fn("Mailbox.prepare")(function* prepare(
         );
       }),
     feed: (after: number, limit: number) => readFeed(transport, after, limit),
+    feedWindow: (after: number | undefined, limit: number) =>
+      readWindow(transport, after, limit),
     head: mailbox
       .list({ afterSeq: 0, limit: 1 })
       .pipe(Effect.map(({ throughSeq }) => throughSeq)),

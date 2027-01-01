@@ -805,6 +805,7 @@ it.prop(
   ({ feed, leasedOnly, mode }) => {
     const decoded = Schema.decodeUnknownOption(AlarmSettings)({
       ...settings,
+      owners: { ...settings.owners, readers: settings.musterDesk },
       ...(feed ? { mailboxFeed: true } : undefined),
       ...(mode === "off" ? undefined : { readersHeldMail: mode }),
       ...(leasedOnly === undefined

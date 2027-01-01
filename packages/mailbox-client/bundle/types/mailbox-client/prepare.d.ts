@@ -78,6 +78,7 @@ export interface PrepareOptions {
 export declare const prepare: (options: PrepareOptions) => Effect.Effect<{
     consume: <E, R>(handler: (message: OpenedMessage, meta: MessageMeta) => Effect.Effect<void, E, R>, opts: ConsumeOptions) => Effect.Effect<void, E | MailboxClientError, R>;
     feed: (after: number, limit: number) => Effect.Effect<import("./feed.js").FeedPage, MailboxClientError, never>;
+    feedWindow: (after: number | undefined, limit: number) => Effect.Effect<import("./feed.js").WindowPage, MailboxClientError, never>;
     head: Effect.Effect<number, MailboxClientError, never>;
     health: (did: string, name: string) => Effect.Effect<{
         readonly complete: boolean;

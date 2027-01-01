@@ -1,6 +1,7 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import { Cause, Effect, FileSystem, Schema } from "effect";
+import { TestClock } from "effect/testing";
 import { modelRun } from "fast-check";
 import type { Command } from "fast-check";
 import { expect } from "vitest";
@@ -14,8 +15,13 @@ import {
   nextAlarmHeartbeat,
   readAlarmHeartbeat,
   withAlarmHeartbeat,
+  withFailedLookups,
   writeAlarmHeartbeat,
 } from "../../../stacks/nest/alarm-heartbeat.ts";
+import {
+  FleetDigest,
+  digest as writeDigest,
+} from "../../../stacks/nest/digest.ts";
 import { Facts } from "../../../stacks/nest/health.ts";
 import { FleetError, StageConfig } from "../../../stacks/nest/stage-config.ts";
 
@@ -260,4 +266,126 @@ it.effect.prop(
       ).toBe("Alarm operation unavailable");
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   { arbitrary: { runs: 10 } }
+);
+
+const HeartbeatOfRelease110 = Schema.Struct({
+  at: Schema.Finite,
+  consecutiveFailures: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  degradedSince: Schema.optionalKey(Schema.Finite),
+  outcome: AlarmHeartbeat.fields.outcome,
+});
+
+it.effect.prop(
+  "failed lookups change neither the outcome nor the failure count, keep the time since when every check has had one but start it again when the check before is over ten minutes old or in the future, reach the digest as one line after an hour of them without changing its status, and release 110 reads the heartbeat as if they weren't there, as this release reads one of release 110",
+  {
+    alarm: AlarmSettings,
+    base: StageConfig,
+    checks: Schema.NonEmptyArray(
+      Schema.Struct({
+        failed: Schema.Int.check(Schema.isBetween({ maximum: 2, minimum: 0 })),
+        minutes: Schema.Literals([1, 5, 10, 10, 10, 11, 4320, -1440]),
+        outcome: Schema.Literals([
+          "ok",
+          "ok",
+          "Alarm measurements unavailable",
+        ]),
+        times: Schema.Literals([1, 7, 13]),
+      })
+    ).check(Schema.isMaxLength(4)),
+    enabled: Schema.Boolean,
+    facts: Facts,
+  },
+  ({ alarm, base, checks, enabled, facts }) =>
+    Effect.gen(function* partlyLooked() {
+      const fs = yield* FileSystem.FileSystem;
+      const directory = yield* fs.makeTempDirectoryScoped();
+      const file = `${directory}/alarm-heartbeat.json`;
+      const { doctor: _doctor, ...stage } = base;
+
+      const config = {
+        ...stage,
+        alarm: {
+          ...alarm,
+          enabled,
+          sources: { doctor: false, receipts: false },
+        },
+        runtime: { ...base.runtime, RAT_KING_STATE_DIR: directory },
+      };
+
+      const old = Schema.fromJsonString(HeartbeatOfRelease110);
+      let now = 1_800_000_000_000;
+      let since: number | undefined;
+      let plain: typeof AlarmHeartbeat.Type | null = null;
+
+      for (const { failed, minutes, outcome } of checks.flatMap((check) =>
+        Array.from({ length: check.times }, () => check)
+      )) {
+        now += minutes * 60_000;
+
+        const unbroken = minutes > 0 && minutes <= 10;
+
+        since =
+          failed === 0 ? undefined : ((unbroken ? since : undefined) ?? now);
+        plain = nextAlarmHeartbeat(plain, now, outcome);
+
+        const previous = yield* readAlarmHeartbeat(directory);
+
+        const heartbeat = withFailedLookups(
+          nextAlarmHeartbeat(previous, now, outcome),
+          previous,
+          failed === 0 ? null : { failed, kinds: ["refused"], of: 8 }
+        );
+
+        yield* writeAlarmHeartbeat(directory, heartbeat);
+
+        const read = yield* readAlarmHeartbeat(directory);
+        const { failedLookups, ...rest } = heartbeat;
+
+        expect(read).toEqual(heartbeat);
+        expect(rest).toEqual(plain);
+        expect(failedLookups).toEqual(
+          since === undefined ? undefined : { failed, of: 8, since }
+        );
+        expect(
+          yield* fs
+            .readFileString(file)
+            .pipe(Effect.flatMap(Schema.decodeEffect(old)))
+        ).toEqual(plain);
+        expect(alarmHeartbeatFailure(heartbeat, now)).toBe(
+          alarmHeartbeatFailure(plain, now)
+        );
+
+        yield* TestClock.setTime(now);
+
+        const line = yield* writeDigest(config, () =>
+          Effect.succeed({ ...facts, reasons: [], status: "ok" as const })
+        ).pipe(
+          Effect.flatMap(
+            Schema.decodeEffect(Schema.fromJsonString(FleetDigest))
+          )
+        );
+
+        const waited = since === undefined ? 0 : (now - since) / 60_000;
+
+        expect(line.status).toBe("ok");
+        expect(
+          line.reasons.filter((reason) => reason.includes("partly"))
+        ).toEqual(
+          enabled && waited >= 60
+            ? [
+                `alarm worker: only partly looked for ${waited} min; ${failed} of 8 readers could not be looked up on the mail server`,
+              ]
+            : []
+        );
+      }
+
+      yield* fs.writeFileString(
+        file,
+        yield* Schema.encodeEffect(old)(
+          plain ?? { at: 0, consecutiveFailures: 0, outcome: "ok" }
+        )
+      );
+      expect(yield* readAlarmHeartbeat(directory)).toEqual(plain);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  { arbitrary: { runs: 60 } }
 );

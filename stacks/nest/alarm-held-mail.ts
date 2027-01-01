@@ -97,6 +97,25 @@ const sightHolder = (
   };
 };
 
+export const waitingPair = (health: ReturnType<typeof leasedHealth>) => {
+  const oldest = health?.waitingSince;
+  const newest = health?.newestWaitingAt;
+
+  if (oldest === null && newest === null) {
+    return null;
+  }
+
+  return oldest === undefined ||
+    newest === undefined ||
+    oldest === null ||
+    newest === null
+    ? undefined
+    : { newest, oldest };
+};
+
+const confirmation = (sighted: HeldReadersValue[number], paired: boolean) =>
+  (paired ? sighted.letters?.oldest : sighted.letters?.newest) ?? sighted.due;
+
 const trackHeldReader = (
   known: HeldReadersValue[number] | undefined,
   name: string,
@@ -104,7 +123,9 @@ const trackHeldReader = (
   now: number
 ): HeldReadersValue => {
   const health = (facts.wakes ?? []).find((item) => item.name === name)?.health;
-  const oldest = health?.oldestUndeliveredAt;
+  const waiting = waitingPair(health);
+
+  const oldest = waiting?.oldest ?? health?.oldestUndeliveredAt;
 
   const reader = holderOf(facts, name, now);
 
@@ -114,18 +135,27 @@ const trackHeldReader = (
     now
   );
 
-  if (sighted === undefined || (health && oldest === undefined)) {
+  if (
+    sighted === undefined ||
+    waiting === null ||
+    (health && oldest === undefined)
+  ) {
     return [];
   }
 
   const waited = now - Math.max(oldest ?? sighted.since, sighted.since);
-  const due = sighted.letters?.newest ?? sighted.due;
+  const due = confirmation(sighted, waiting !== undefined);
+
+  const letters =
+    reader?.session === sighted.session && waiting
+      ? { newest: waiting.oldest, oldest: waiting.oldest }
+      : null;
 
   return [
     {
       ...Struct.omit(sighted, ["due", "letters"]),
       ...(due === undefined ? undefined : { due }),
-      ...(waited >= HELD_MAIL_MS ? { letters: null } : undefined),
+      ...(waited >= HELD_MAIL_MS ? { letters } : undefined),
     },
   ];
 };
@@ -177,14 +207,20 @@ export const heldReaders = (facts: HeldMailFacts, now: number) =>
         reader === undefined ||
         letters === undefined ||
         letters === null ||
-        due === undefined ||
-        letters.oldest > due
+        due === undefined
       ) {
         return [];
       }
 
       const since = Math.max(letters.oldest, held);
-      const newest = Math.min(letters.newest, due);
+
+      const pair = waitingPair(leasedHealth(reader, facts, now));
+
+      if (letters.oldest > due && (!pair || now - since <= 60 * 60_000)) {
+        return [];
+      }
+
+      const newest = pair?.newest ?? Math.min(letters.newest, due);
 
       return now - since < HELD_MAIL_MS ||
         readerRecovering(since + HELD_MAIL_MS, facts, now)
@@ -215,10 +251,29 @@ export const heldUnknown = (
 export const rememberToldLetters = (
   held: HeldReadersValue,
   facts: HeldMailFacts,
-  now: number
+  now: number,
+  prior?: HeldReadersValue
 ): HeldReadersValue => {
   const named = new Map(
-    heldReaders(facts, now).map(({ newest, reader }) => [reader.name, newest])
+    heldReaders(facts, now).map(({ newest, reader }) => {
+      const pair = waitingPair(leasedHealth(reader, facts, now));
+
+      if (!pair) {
+        return [reader.name, newest] as const;
+      }
+
+      const previous = prior?.find(
+        (item) => item.name === reader.name && item.session === reader.session
+      );
+
+      const cutoff =
+        previous === undefined ? pair.oldest : previous.seen - HELD_MAIL_MS;
+
+      return [
+        reader.name,
+        Math.min(newest, Math.max(pair.oldest, cutoff)),
+      ] as const;
+    })
   );
 
   return held.map((item) => {
