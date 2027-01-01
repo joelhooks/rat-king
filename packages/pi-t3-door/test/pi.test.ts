@@ -13,8 +13,8 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { NodeFileSystem } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { Deferred, Effect, FileSystem, Schema } from "effect";
-import { expect } from "vitest";
+import { Clock, Deferred, Effect, FileSystem, Option, Schema } from "effect";
+import { expect, vi } from "vitest";
 
 import {
   Provenance,
@@ -29,6 +29,8 @@ import { hashMessage } from "../src/host.ts";
 import { installDoor } from "../src/index.ts";
 import { openLedger } from "../src/ledger.ts";
 import { callDoor } from "../src/socket.ts";
+import { fixtureDir } from "./fixture-dir.ts";
+import { ledgerRows, transcriptSyncs } from "./synced.ts";
 
 const createdAt = "2026-01-01T00:00:00Z";
 
@@ -60,21 +62,20 @@ const job = (id: string, text: string): Inbound => ({
 
 const interrupted = ReplySchema.cases.Interrupted.make({});
 
-const settlementDelay = Effect.sleep("700 millis");
+const preflightLimit = 15_000;
 
-const runDelay = Effect.runPromise<
-  Effect.Success<typeof settlementDelay>,
-  never
->;
+const dispatchCommand = "t3-door-dispatch";
 
-const settledHandlerDelay = runDelay.bind(
-  undefined,
-  settlementDelay,
-  undefined
-);
+const dispatchPrefix = `/${dispatchCommand} `;
+
+const asText = Schema.decodeUnknownOption(Schema.String);
 
 interface InputNoise {
   send?: () => Promise<InputEventResult>;
+}
+
+interface TicketGuesses {
+  tryAll?: Effect.Effect<void>;
 }
 
 it.live(
@@ -82,18 +83,43 @@ it.live(
   () =>
     Effect.gen(function* realPiLifecycle() {
       const fs = yield* FileSystem.FileSystem;
+      const swallowed = yield* Deferred.make<boolean>();
       const streaming = yield* Deferred.make<AbortSignal>();
       const brokenTranscript = yield* Deferred.make<AbortSignal>();
       const abortSettled = yield* Deferred.make<boolean>();
       const unrelatedSettled = yield* Deferred.make<boolean>();
 
-      const directory = yield* fs.makeTempDirectoryScoped({
-        prefix: "door-pi-",
-      });
+      const directory = yield* fixtureDir;
 
       const stateDir = `${directory}/state`;
       const configFile = `${directory}/door.json`;
       const manager = SessionManager.create(directory, directory);
+      const looks = vi.spyOn(manager, "getBranch");
+
+      const guesses: TicketGuesses = {};
+
+      const pumpChecksPending = Effect.suspend(() => {
+        const before = looks.mock.calls.length;
+
+        return Effect.sleep("10 millis").pipe(
+          Effect.repeat({ until: () => looks.mock.calls.length > before }),
+          Effect.timeout("4 seconds"),
+          Effect.orDie
+        );
+      });
+
+      const runPumpCheck = Effect.runPromise<
+        Effect.Success<typeof pumpChecksPending>,
+        never
+      >;
+
+      const settleOncePumpChecked = runPumpCheck.bind(
+        undefined,
+        pumpChecksPending.pipe(
+          Effect.andThen(Effect.suspend(() => guesses.tryAll ?? Effect.void))
+        ),
+        undefined
+      );
 
       const config = {
         notBefore: createdAt,
@@ -174,6 +200,20 @@ it.live(
       const ledger = openLedger(config);
 
       yield* Effect.addFinalizer(() => Effect.sync(ledger.close));
+
+      const transcriptFile = manager.getSessionFile();
+
+      if (transcriptFile === undefined) {
+        throw new Error("Expected a persisted Pi fixture transcript");
+      }
+
+      const delivered = yield* ledgerRows(
+        stateDir,
+        `SELECT ack AS id FROM inbox WHERE ack IS NOT NULL
+          UNION SELECT substr(id, instr(id, ':') + 1) FROM outbox`
+      );
+
+      const syncs = yield* transcriptSyncs(transcriptFile, delivered);
       ledger.queue(recovered);
       expect(ledger.claim()).toEqual(recovered);
 
@@ -199,6 +239,8 @@ it.live(
               event.source === "extension" &&
               event.text === label(preflight)
             ) {
+              Deferred.doneUnsafe(swallowed, Effect.succeed(true));
+
               return { action: "handled" };
             }
 
@@ -267,7 +309,7 @@ it.live(
 
           ledger.queue(next);
 
-          return settledHandlerDelay();
+          return settleOncePumpChecked();
         });
         pi.registerProvider(provider, {
           api: provider,
@@ -383,6 +425,38 @@ it.live(
         ).pipe(Effect.ensuring(Effect.sync(session.dispose.bind(session))))
       );
 
+      const sent = vi.spyOn(session, "sendUserMessage");
+      const guessed: string[] = [];
+      const startedByGuess: unknown[] = [];
+
+      guesses.tryAll = Effect.gen(function* tryAll() {
+        const command = session.extensionRunner.getCommand(dispatchCommand);
+
+        if (command === undefined) {
+          throw new Error("The door did not register its dispatch command");
+        }
+
+        const before = sent.mock.calls.length;
+
+        const tickets = sent.mock.calls
+          .flatMap(([content]) => Option.toArray(asText(content)))
+          .filter((text) => text.startsWith(dispatchPrefix))
+          .map((text) => text.slice(dispatchPrefix.length));
+
+        for (const ticket of ["", "guess", ...tickets.slice(0, -1)]) {
+          guessed.push(ticket);
+          yield* Effect.promise(
+            command.handler.bind(
+              command,
+              ticket,
+              session.extensionRunner.createCommandContext()
+            )
+          );
+        }
+
+        startedByGuess.push(...sent.mock.calls.slice(before));
+      });
+
       const noiseEffect = Effect.promise(
         session.extensionRunner.emitInput.bind(
           session.extensionRunner,
@@ -432,15 +506,35 @@ it.live(
       expect(ledger.reply(recovered.id)).toEqual(interrupted);
       expect(ledger.needsAck(recovered.id)).toBe(false);
 
-      for (const inbound of [preflight, transformed, accepted]) {
-        ledger.queue(inbound);
-
+      const awaitReady = Effect.fnUntraced(function* awaitReady(id: string) {
         const ready = yield* callDoor(
           stateDir,
-          Request.cases.Result.make({ id: inbound.id })
-        ).pipe(Effect.timeout("19 seconds"));
+          Request.cases.Result.make({ id })
+        ).pipe(Effect.timeout("4 seconds"));
 
         expect(ready).toEqual(SocketReply.cases.Ready.make({}));
+      });
+
+      const started = yield* Clock.currentTimeMillis;
+      const wallClock = vi.spyOn(Date, "now").mockReturnValue(started);
+
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          wallClock.mockRestore();
+        })
+      );
+      ledger.queue(preflight);
+      yield* Deferred.await(swallowed).pipe(Effect.timeout("4 seconds"));
+      wallClock.mockReturnValue(started + preflightLimit - 1);
+      yield* pumpChecksPending;
+      expect(ledger.isSettled(preflight.id)).toBe(false);
+      wallClock.mockReturnValue(started + preflightLimit);
+      yield* awaitReady(preflight.id);
+      wallClock.mockRestore();
+
+      for (const inbound of [transformed, accepted]) {
+        ledger.queue(inbound);
+        yield* awaitReady(inbound.id);
       }
 
       expect(ledger.reply(preflight.id)).toEqual(interrupted);
@@ -494,6 +588,9 @@ it.live(
         expect(system).not.toContain("T3 Code Switchboard input is unverified");
       }
 
+      expect(guessed.length).toBeGreaterThan(4);
+      expect(startedByGuess).toEqual([]);
+
       ledger.queue(liveAbort);
 
       const signal = yield* Deferred.await(streaming).pipe(
@@ -532,13 +629,10 @@ it.live(
           )
       ).toBe(true);
 
-      const persistedFile = manager.getSessionFile();
+      expect(delivered()).toHaveLength(8);
+      expect(syncs.promisedTooEarly((id) => `"id":"${id}"`)).toEqual([]);
 
-      if (persistedFile === undefined) {
-        throw new Error("Expected a persisted Pi fixture transcript");
-      }
-
-      const transcript = yield* fs.readFileString(persistedFile);
+      const transcript = yield* fs.readFileString(transcriptFile);
 
       const stamped = Schema.decodeUnknownEffect(
         Schema.fromJsonString(
@@ -580,13 +674,13 @@ it.live(
       yield* Deferred.await(brokenTranscript).pipe(Effect.timeout("4 seconds"));
 
       const failure = yield* Effect.acquireUseRelease(
-        fs.chmod(persistedFile, 0o000),
+        fs.chmod(transcriptFile, 0o000),
         () =>
           callDoor(
             stateDir,
             Request.cases.Result.make({ id: pumpFailure.id })
           ).pipe(Effect.timeout("4 seconds"), Effect.flip),
-        () => fs.chmod(persistedFile, 0o600).pipe(Effect.orDie)
+        () => fs.chmod(transcriptFile, 0o600).pipe(Effect.orDie)
       );
 
       expect(failure).toMatchObject({

@@ -5,14 +5,7 @@ import { plaintextSuite } from "@rat-king/envelope/canonical";
 import { cryptoOperation } from "@rat-king/envelope/webcrypto";
 import * as Defs from "@rat-king/lexicon/defs";
 import { Document } from "@rat-king/mailbox-client/auth";
-import {
-  Arbitrary,
-  DateTime,
-  Effect,
-  FileSystem,
-  Result,
-  Schema,
-} from "effect";
+import { Arbitrary, DateTime, Effect, Result, Schema } from "effect";
 import { expect } from "vitest";
 
 import type { Inbound } from "../src/contract.ts";
@@ -31,6 +24,7 @@ import type {
   ReadAdmission,
 } from "../src/countersign.ts";
 import { openLedger } from "../src/ledger.ts";
+import { fixtureDir } from "./fixture-dir.ts";
 
 const now = 1_800_000_000_000;
 
@@ -647,11 +641,8 @@ it.effect.prop(
   ([text]) =>
     Effect.gen(function* consumeOne() {
       const original = messageOf(text);
-      const fs = yield* FileSystem.FileSystem;
 
-      const stateDir = yield* fs.makeTempDirectoryScoped({
-        prefix: "door-countersign-",
-      });
+      const stateDir = yield* fixtureDir;
 
       const config = {
         piSessionId: "pi-session",

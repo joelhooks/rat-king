@@ -17,6 +17,7 @@ import {
 import type { Inbound } from "../src/contract.ts";
 import { openLedger } from "../src/ledger.ts";
 import { serveDoor } from "../src/socket.ts";
+import { fixtureDir } from "./fixture-dir.ts";
 
 const threadId = "paired";
 
@@ -94,7 +95,7 @@ const projection = (root: Inbound, steer?: Inbound): Snapshot => ({
 
 const harness = Effect.gen(function* pairedHarness() {
   const fs = yield* FileSystem.FileSystem;
-  const dir = yield* fs.makeTempDirectoryScoped({ prefix: "door-paired-" });
+  const dir = yield* fixtureDir;
   const configPath = `${dir}/config.json`;
 
   const serverUrl = new URL(

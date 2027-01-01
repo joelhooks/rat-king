@@ -7,6 +7,7 @@ import { HttpClient } from "effect/http";
 
 import { absent } from "./absent.ts";
 import { ownedPath } from "./adoption.ts";
+import { AfterPublish } from "./after-publish.ts";
 import { deploymentDeleteRoot } from "./delete-custody.ts";
 import {
   DeploymentError,
@@ -229,6 +230,7 @@ export const DeploymentProvider = () =>
     Effect.gen(function* makeDeploymentProvider() {
       const shell = yield* HostShell;
       const http = yield* HttpClient.HttpClient;
+      const afterPublish = yield* AfterPublish;
 
       const askVersion = Effect.fn("Celld.Deployment.askVersion")(function* ask(
         props: DeploymentProps
@@ -563,6 +565,8 @@ export const DeploymentProvider = () =>
             "-c",
             `set -a; . ${shellQuote(news.environmentFile)}; set +a; exec ${shellQuote(news.binary)} deploy ${shellQuote(news.directory)} --json`,
           ]);
+
+          yield* afterPublish.run;
 
           const receipt = yield* Schema.decodeEffect(deployReceipt)(
             publishedPointer

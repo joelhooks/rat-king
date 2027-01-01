@@ -119,6 +119,13 @@ export const MemoryReceipt = Schema.Struct({
   ),
 });
 
+export const StoreSyncReceipt = Schema.Struct({
+  at: Schema.Finite,
+  durationSeconds: Schema.optionalKey(Schema.Finite),
+  outcome: Schema.Literals(["synced", "failed", "unfinished", "skipped"]),
+  reason: Schema.optionalKey(Text),
+});
+
 export const ShipReceipt = Schema.Struct({
   celldRestarted: Schema.NullOr(Schema.Boolean),
   end: Schema.Number,
@@ -140,6 +147,7 @@ export const ShipReceipt = Schema.Struct({
   sha: Sha,
   start: Schema.Number,
   stderrTail: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(2048))),
+  storeSync: Schema.optionalKey(StoreSyncReceipt),
 });
 
 export const PreparedRetries = Schema.Record(Sha, Schema.Finite);

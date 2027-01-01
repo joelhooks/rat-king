@@ -4,6 +4,8 @@ import { Effect, FileSystem, Schema, Stream } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { expect } from "vitest";
 
+import { fixtureDir } from "./fixture-dir.ts";
+
 const Reply = Schema.fromJsonString(
   Schema.Struct({
     data: Schema.optionalKey(
@@ -21,7 +23,7 @@ it.live(
     Effect.gen(function* checkRpc() {
       const fs = yield* FileSystem.FileSystem;
 
-      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "door-rpc-" });
+      const dir = yield* fixtureDir;
       const configPath = `${dir}/config.json`;
 
       yield* fs.writeFileString(

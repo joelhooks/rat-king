@@ -26,6 +26,7 @@ export interface ShipPorts<R = never> {
       | "restartSeconds"
       | "retryAt"
       | "stderrTail"
+      | "storeSync"
       | "override"
     > & { readonly result: "success" | "failed" | "deferred" },
     FleetError,

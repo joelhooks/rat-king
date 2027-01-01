@@ -15,6 +15,7 @@ import { HttpClient, HttpClientResponse } from "effect/http";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
+import { AfterPublish } from "../src/after-publish.ts";
 import { DeploymentError } from "../src/deployment-config.ts";
 import {
   Deployment,
@@ -178,6 +179,7 @@ const adoptionFixture = Effect.fn(function* adoptionFixture(
     });
 
   const providers = DeploymentProvider().pipe(
+    Layer.provide(AfterPublish.nothing),
     Layer.provide(
       Layer.merge(
         Layer.succeed(HostShell, { ...fake.shell, exec }),
@@ -341,7 +343,10 @@ it.effect.each(readbackFault.literals)(
 );
 
 const { test } = Test.make({
-  providers: DeploymentProvider().pipe(Layer.provideMerge(runtime)),
+  providers: DeploymentProvider().pipe(
+    Layer.provide(AfterPublish.nothing),
+    Layer.provideMerge(runtime)
+  ),
   stage: "deployment-secret-tests",
 });
 

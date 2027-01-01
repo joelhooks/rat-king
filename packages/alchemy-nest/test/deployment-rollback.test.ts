@@ -16,6 +16,7 @@ import type { HttpClientRequest } from "effect/http";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
+import { AfterPublish } from "../src/after-publish.ts";
 import { stageDeploymentFiles } from "../src/deployment-stage.ts";
 import { Deployment, DeploymentProvider } from "../src/deployment.ts";
 import { makeFakeShell } from "../src/fake-shell.ts";
@@ -82,6 +83,7 @@ interface Node {
   refusesPublish: boolean;
   serving: Kind | undefined;
   stalled: boolean;
+  synced: (Kind | undefined)[];
 }
 
 class Celld extends Context.Service<Celld, Node>()("Test/RollbackCelld") {}
@@ -125,6 +127,7 @@ const runtime = Layer.effectContext(
       refusesPublish: false,
       serving: undefined,
       stalled: false,
+      synced: [],
     };
 
     const exec: typeof fake.shell.exec = (argv) =>
@@ -162,6 +165,11 @@ const runtime = Layer.effectContext(
       });
 
     return Context.make(Celld, node).pipe(
+      Context.add(AfterPublish, {
+        run: Effect.sync(() => {
+          node.synced.push(node.pointer);
+        }),
+      }),
       Context.add(HostShell, { ...fake.shell, exec }),
       Context.add(
         HttpClient.HttpClient,
@@ -256,12 +264,13 @@ const reset = Effect.fn("resetCelld")(function* resetCelld(
   node.refusesPublish = false;
   node.serving = undefined;
   node.stalled = false;
+  node.synced = [];
 
   return node;
 });
 
 test.provider(
-  "after a good deploy and any run of good and bad ones, applying a good Worker makes it the one served and the one published, and applying it again publishes nothing",
+  "after a good deploy and any run of good and bad ones, applying a good Worker makes it the one served and the one published, applying it again publishes nothing, and what follows a publish runs once for each, good or bad",
   (scratch) =>
     Effect.gen(function* rollback() {
       const goBack = Effect.fn("goBack")(function* goBack({
@@ -273,8 +282,12 @@ test.provider(
         const node = yield* reset(scratch);
 
         for (const kind of ["good" as const, ...history, last]) {
+          const before = node.publishes;
           const applied = yield* apply(scratch, kind, staged);
           expect(applied === "", kind).toBe(isGood(kind));
+          expect(node.synced.splice(0), kind).toEqual(
+            node.publishes === before ? [] : [kind]
+          );
         }
 
         const back = yield* apply(scratch, target, staged);

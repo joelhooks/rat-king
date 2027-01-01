@@ -1,6 +1,6 @@
 import { NodeFileSystem } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { Arbitrary, Effect, FileSystem, Schema } from "effect";
+import { Arbitrary, Effect, Schema } from "effect";
 import { asyncModelRun } from "fast-check";
 import type { AsyncCommand } from "fast-check";
 import { expect } from "vitest";
@@ -19,7 +19,9 @@ import { matchOrigin, mirrorOrigin } from "../src/index.ts";
 import { openLedger } from "../src/ledger.ts";
 import type { Ledger } from "../src/ledger.ts";
 import { observeDoor } from "../src/watchdog.ts";
+import { fixtureDir } from "./fixture-dir.ts";
 import { asyncStep } from "./model-step.ts";
+import { syncLevels } from "./synced.ts";
 
 const createdAt = "2026-01-01T00:00:00.000Z";
 
@@ -469,11 +471,7 @@ it.effect(
   "the watchdog stays quiet for Joel's input and admitted thread-sends, and flags every other non-client message",
   () =>
     Effect.gen(function* watchAnomalies() {
-      const fs = yield* FileSystem.FileSystem;
-
-      const stateDir = yield* fs.makeTempDirectoryScoped({
-        prefix: "t3-door-test-",
-      });
+      const stateDir = yield* fixtureDir;
 
       const ledger = openLedger({
         piSessionId: "pi",
@@ -541,6 +539,8 @@ interface Model {
   received: string[];
 }
 
+const fullSync = 2;
+
 interface Driver {
   ledger: Ledger;
   runs: Snapshot["runs"][number][];
@@ -548,15 +548,12 @@ interface Driver {
 }
 
 it.effect.prop(
-  "restart and disconnect do not duplicate delivered input, reply, down, or recovery",
+  "restart and disconnect do not duplicate delivered input, reply, down, or recovery, and every commit waits for the disk",
   [Arbitrary.schema(actions), Arbitrary.schema(Schema.String)],
   ([generated, text]) =>
     Effect.gen(function* modelLedger() {
-      const fs = yield* FileSystem.FileSystem;
-
-      const stateDir = yield* fs.makeTempDirectoryScoped({
-        prefix: "t3-door-test-",
-      });
+      const stateDir = yield* fixtureDir;
+      const levels = yield* syncLevels;
 
       const settings = { piSessionId: "pi", stateDir, threadId: thread.id };
 
@@ -689,6 +686,7 @@ it.effect.prop(
             }
           }
 
+          expect(levels()).toEqual([fullSync]);
           expect(real.ledger.seen(inbound.id)).toBe(model.queued);
           expect(real.ledger.reply(inbound.id)).toEqual(
             model.delivered

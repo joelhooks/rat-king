@@ -1,6 +1,8 @@
+export { AfterPublish } from "./after-publish.ts";
+
 export { digest, reconcileBytes, refuse, textDigest } from "./files.ts";
 
-export { must } from "./host-shell.ts";
+export { HostShell, must } from "./host-shell.ts";
 
 export type { Interface } from "./host-shell.ts";
 

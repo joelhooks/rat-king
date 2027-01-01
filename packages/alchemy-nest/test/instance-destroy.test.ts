@@ -18,6 +18,7 @@ import {
 import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
 import { expect } from "vitest";
 
+import { AfterPublish } from "../src/after-publish.ts";
 import { Celld } from "../src/celld.ts";
 import {
   assertDeletePath,
@@ -452,6 +453,7 @@ const { test } = Test.make({
     Celld.deploymentProvider(),
     binaryProvider
   ).pipe(
+    Layer.provide(AfterPublish.nothing),
     Layer.provideMerge(startupRuntime),
     Layer.provide(NodePath.layer),
     Layer.provide(

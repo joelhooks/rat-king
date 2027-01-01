@@ -1,3 +1,4 @@
+import { AfterPublish } from "@rat-king/alchemy-nest/host-operations";
 import { Stack, localState } from "alchemy";
 import { AlchemyContextLive } from "alchemy/AlchemyContext";
 import * as Apply from "alchemy/Apply";
@@ -436,6 +437,7 @@ export const runThrowaway = Effect.fn("Throwaway.run")(function* runThrowaway(
     Celld.providers(),
     Celld.deploymentProvider()
   ).pipe(
+    Layer.provide(AfterPublish.nothing),
     Layer.provide(
       startupLayer("127.0.0.1", "scope", undefined, undefined, layout)
     ),

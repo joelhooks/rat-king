@@ -28,6 +28,8 @@ import {
   replyId,
   signYes,
 } from "./approval-fixture.ts";
+import { fixtureDir } from "./fixture-dir.ts";
+import { ledgerRows, transcriptSyncs } from "./synced.ts";
 
 const threadId = "sample-thread";
 
@@ -45,9 +47,7 @@ it.live(
     Effect.gen(function* realApprovalDoor() {
       const fs = yield* FileSystem.FileSystem;
 
-      const directory = yield* fs.makeTempDirectoryScoped({
-        prefix: "approval-pi-",
-      });
+      const directory = yield* fixtureDir;
 
       const manager = SessionManager.create(directory, directory);
       const now = yield* Clock.currentTimeMillis;
@@ -162,6 +162,19 @@ it.live(
 
       const ledger = openLedger(config);
       yield* Effect.addFinalizer(() => Effect.sync(ledger.close));
+
+      const transcriptFile = manager.getSessionFile();
+
+      if (transcriptFile === undefined) {
+        throw new Error("Expected a persisted Pi fixture transcript");
+      }
+
+      const used = yield* ledgerRows(
+        config.stateDir,
+        "SELECT message_id AS id FROM countersign_use"
+      );
+
+      const syncs = yield* transcriptSyncs(transcriptFile, used);
 
       const queue = (id: string) => {
         const inbound = {
@@ -368,6 +381,8 @@ it.live(
       );
       expect(proofEntries()).toHaveLength(2);
       expect((yield* use(second))._tag).toBe("CountersignAccepted");
+      expect(used()).toEqual([first.inbound.id, second.inbound.id]);
+      expect(syncs.promisedTooEarly((id) => `"messageId":"${id}"`)).toEqual([]);
       expect(errors).toEqual([]);
     }).pipe(Effect.provide(NodeFileSystem.layer))
 );

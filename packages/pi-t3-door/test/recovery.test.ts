@@ -9,6 +9,7 @@ import type { Inbound } from "../src/contract.ts";
 import { nativeSessionFile, readEndpoint } from "../src/host.ts";
 import { openLedger } from "../src/ledger.ts";
 import { callDoor, serveDoor } from "../src/socket.ts";
+import { fixtureDir } from "./fixture-dir.ts";
 
 const threadId = "thread";
 
@@ -37,16 +38,6 @@ const snapshot: Snapshot = {
   thread: { id: threadId },
   turnItems: [],
 };
-
-const memoryDir = "/dev/shm";
-
-const fixtureDir = Effect.gen(function* fixtureDir() {
-  const fs = yield* FileSystem.FileSystem;
-
-  return yield* fs
-    .makeTempDirectoryScoped({ directory: memoryDir, prefix: "door-" })
-    .pipe(Effect.catch(() => fs.makeTempDirectoryScoped({ prefix: "door-" })));
-});
 
 it.effect.prop(
   "only unaccepted claims can be reclaimed; cancellation never replays or fires a down notice",

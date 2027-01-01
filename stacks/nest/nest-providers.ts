@@ -17,6 +17,7 @@ import { connection } from "./nest-connection.ts";
 import type { PreparedFleetPayload } from "./prepared-payload.ts";
 import { restoreOwnedData } from "./restore.ts";
 import type { RestoreRequest } from "./restore.ts";
+import { storeSyncLayer } from "./store-sync.ts";
 
 export { connection } from "./nest-connection.ts";
 
@@ -69,6 +70,7 @@ export const nestProviders = (
     ),
     Layer.provide(SecretSource.layer),
     Layer.provide(startup(restore)),
+    Layer.provide(storeSyncLayer.pipe(Layer.provide(connection), Layer.orDie)),
     Layer.provide(connection),
     Layer.provide(deploymentReleaseSource(payload).pipe(Layer.orDie)),
     Layer.provide(FetchHttpClient.layer)

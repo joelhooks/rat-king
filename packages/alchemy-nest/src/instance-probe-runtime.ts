@@ -17,6 +17,7 @@ import {
   HttpClientResponse,
 } from "effect/http";
 
+import { AfterPublish } from "./after-publish.ts";
 import { Celld } from "./celld.ts";
 import { refuse } from "./files.ts";
 import { HostShell, must } from "./host-shell.ts";
@@ -138,6 +139,7 @@ export const runInstanceProbe = (
       Celld.providers(),
       Celld.deploymentProvider()
     ).pipe(
+      Layer.provide(AfterPublish.nothing),
       Layer.provide(startup),
       Layer.provide(http),
       Layer.provideMerge(connection),

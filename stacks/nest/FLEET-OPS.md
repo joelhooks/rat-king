@@ -156,6 +156,14 @@ Successful and failed SHAs are checkpointed. A checkpoint is pessimistically wri
 
 Restarting deploys include celld changes and storage-unit changes that cascade through Requires. There is no minimum interval between restarts and the restart marker never defers a candidate. A restart is deferred (retry in 60 seconds) only while the backup unit (`ship.restart.backupUnit`, default `rat-king-mailbox-backup.service`) is `active` or `activating`, because a celld restart mid-backup loses mail (the gen97 incident); the refusal names what failed, why and the next call. `RAT_KING_SHIP_RESTART_OVERRIDE=<reason>` in the ship job's environment skips that backup deferral and records the reason in the deploy receipt (`override`); it is off by default. Only ship restarts write the marker; manual restarts and backups never do. The `ship.churn` alarm warns, without blocking, when ship receipts show more than `ship.restart.churnLimit` (default 3) celld restarts in 24 hours. Optional `window` uses `startHourUTC` inclusive and `endHourUTC` exclusive; it can wrap midnight. Equal endpoints allow all hours. `noticeSeconds` defaults to 60. Allowed restarting candidates send one signed plaintext pre-notice to the configured recipients, wait that delay, then recheck policy and maintenance. A failed pre-notice defers the restart. In-place mailbox swaps skip the restart policy and notice.
 
+### Store sync after a publish
+
+The object store writes without waiting for the disk, so after a power cut or a kernel crash the last seconds of writes can be missing. For a new Worker version that means celld could start the old version again. Right after `celld deploy` the ship service therefore runs `sync -f` on the store's data folder on the mail host. That call writes out everything waiting for that file system, not only the store's own files.
+
+- It never holds a release for more than 2 minutes and never fails one. The mail host answers after at most 100 seconds. `timeout` ends the sync after 120 seconds; a sync stuck in the kernel may stay longer, and the release goes on without it.
+- The receipt's `storeSync` holds the start (`at`), `durationSeconds`, the `outcome` and a `reason`: `synced`, `failed`, `unfinished`, or `skipped` between 09:30 and 13:45 UTC, when the nightly backup runs. `failed` and `unfinished` also log a `STORE_SYNC` warning and add it to the ship note.
+- An apply that publishes no new version doesn't sync. Neither does a deploy by hand, without the ship service.
+
 ### Which build may follow which
 
 Each signed request carries a login token that works once. A build records used tokens in one or more tables of `AuthTokens`. Two builds catch each other's used tokens only if they share a table, and celld may run the previous code beside the new code for about a minute after a deploy. So every deploy checks the order before it changes anything:

@@ -1,6 +1,15 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { Arbitrary, Effect, FileSystem, Layer, Schema } from "effect";
+import {
+  Arbitrary,
+  Effect,
+  FileSystem,
+  Layer,
+  Result,
+  Schema,
+  Stream,
+} from "effect";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { expect } from "vitest";
 
 import { restoreJob } from "../../../stacks/nest/restore-job.ts";
@@ -10,7 +19,6 @@ import {
   restoreOwnedData,
 } from "../../../stacks/nest/restore.ts";
 import { HostShell } from "../src/host-shell.ts";
-import { localExec } from "../src/local-exec.ts";
 import { operatorBundle } from "../src/operator-build.ts";
 import { layer } from "../src/ssh.ts";
 
@@ -21,24 +29,38 @@ const runHelper = Effect.fn("Test.runHelper")(function* runHelper(
   root: string,
   args: readonly string[] = []
 ) {
-  const fs = yield* FileSystem.FileSystem;
-  const shell = yield* localExec;
-  const errors = `${root}/helper-errors`;
+  const argsForHelper = [`${import.meta.dirname}/${helper}`, root, ...args];
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const start = performance.now();
 
-  const result = yield* shell.exec([
-    "sh",
-    "-c",
-    'exec "$@" 2>"$0"',
-    errors,
-    "python3",
-    "-I",
-    `${import.meta.dirname}/${helper}`,
-    root,
-    ...args,
-  ]);
+  const child = yield* spawner.spawn(
+    ChildProcess.make("python3", ["-I", ...argsForHelper])
+  );
 
-  return { ...result, stderr: yield* fs.readFileString(errors) };
-});
+  const { exit, stderr, stdout } = yield* Effect.all(
+    {
+      exit: Effect.result(child.exitCode),
+      stderr: Stream.runCollect(child.stderr),
+      stdout: Stream.runCollect(child.stdout),
+    },
+    { concurrency: "unbounded" }
+  );
+
+  const elapsed = Math.round(performance.now() - start);
+
+  const status = Result.isSuccess(exit)
+    ? Number(exit.success)
+    : (exit.failure.cause instanceof Error ? exit.failure.cause : exit.failure)
+        .message;
+
+  const detail = `Restore fixture: exit=${status} elapsed=${elapsed}ms\nstderr:\n${Buffer.concat(stderr).toString("utf-8")}`;
+
+  return {
+    code: status,
+    detail,
+    stdout: Buffer.concat(stdout).toString("utf-8"),
+  };
+}, Effect.scoped);
 
 it.effect(
   "admission refuses concurrent claims, failed syncs and changed uploads",
@@ -48,8 +70,8 @@ it.effect(
       const root = yield* fs.makeTempDirectoryScoped();
       const result = yield* runHelper("restore-admission-fixture.py", root);
 
-      expect(result.stdout, result.stderr).toBe("CLAIM_OK\n");
-      expect(result.code, result.stderr).toBe(0);
+      expect(result.stdout, result.detail).toBe("CLAIM_OK\n");
+      expect(result.code, result.detail).toBe(0);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 );
 
@@ -77,8 +99,8 @@ for (const group of ["services", "filesystem"]) {
           group,
         ]);
 
-        expect(result.stdout, result.stderr).toBe("PRE_MOVE_RECOVERY_OK\n");
-        expect(result.code, result.stderr).toBe(0);
+        expect(result.stdout, result.detail).toBe("PRE_MOVE_RECOVERY_OK\n");
+        expect(result.code, result.detail).toBe(0);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
     120_000
   );
@@ -216,18 +238,15 @@ it.effect.prop(
         .map(Number);
 
       expect(Math.max(...lengths)).toBeLessThan(32 * 1024);
-      const local = yield* localExec;
 
-      const launched = yield* local.exec([
-        "python3",
-        "-I",
-        `${import.meta.dirname}/restore-host-fixture.py`,
+      const launched = yield* runHelper(
+        "restore-host-fixture.py",
         `${home}/.config/rat-king/restores/${id}`,
-        process.execPath,
-      ]);
+        [process.execPath]
+      );
 
-      expect(launched.stdout).toBe("INVENTED_RESTORE_OK\n");
-      expect(launched.code).toBe(0);
+      expect(launched.stdout, launched.detail).toBe("INVENTED_RESTORE_OK\n");
+      expect(launched.code, launched.detail).toBe(0);
       yield* restoreJob(shell, home, flags, target);
       expect(yield* fs.readFileString(`${root}/starts`)).toBe("start\n");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),

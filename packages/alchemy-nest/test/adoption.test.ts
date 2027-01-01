@@ -13,6 +13,7 @@ import {
   rotatingFile,
   rotationScript,
 } from "../src/adoption.ts";
+import { AfterPublish } from "../src/after-publish.ts";
 import { BucketProvider, BucketResource } from "../src/bucket-api.ts";
 import { Deployment, DeploymentProvider } from "../src/deployment.ts";
 import { makeFakeShell } from "../src/fake-shell.ts";
@@ -132,7 +133,7 @@ const { test } = Test.make({
     RandomProvider(),
     BucketProvider(),
     NodeProvider(),
-    DeploymentProvider()
+    DeploymentProvider().pipe(Layer.provide(AfterPublish.nothing))
   ).pipe(Layer.provideMerge(runtime)),
   stage: "adoption-tests",
 });

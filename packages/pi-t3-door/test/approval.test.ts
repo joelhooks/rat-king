@@ -10,7 +10,7 @@ import * as Send from "@rat-king/lexicon/mailbox.send";
 import { Bytes } from "@rat-king/lexicon/runtime";
 import * as Resolve from "@rat-king/lexicon/runtime.resolveLease";
 import type { Response, Transport } from "@rat-king/lexicon/transport";
-import { Clock, DateTime, Effect, FileSystem, Schema } from "effect";
+import { Clock, DateTime, Effect, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
@@ -34,6 +34,7 @@ import {
   replyId,
   signYes,
 } from "./approval-fixture.ts";
+import { fixtureDir } from "./fixture-dir.ts";
 
 const response = <A>(body: A) => ({ body, kind: "json" as const, status: 200 });
 
@@ -76,11 +77,8 @@ for (const privacy of ["customer-data", "no-customer-data"] as const) {
 
         const now = yield* Clock.currentTimeMillis;
         const timestamp = DateTime.formatIso(DateTime.makeUnsafe(now));
-        const fs = yield* FileSystem.FileSystem;
 
-        const directory = yield* fs.makeTempDirectoryScoped({
-          prefix: "approval-wire-",
-        });
+        const directory = yield* fixtureDir;
 
         const inbound = {
           createdAt: timestamp,
@@ -408,9 +406,7 @@ for (const privacy of ["customer-data", "no-customer-data"] as const) {
 
           const outOfBand = openLedger({
             piSessionId: "pi",
-            stateDir: yield* fs.makeTempDirectoryScoped({
-              prefix: "approval-orphan-",
-            }),
+            stateDir: yield* fixtureDir,
             threadId: inbound.threadId,
           });
 
@@ -455,9 +451,7 @@ for (const privacy of ["customer-data", "no-customer-data"] as const) {
           ] as const) {
             const competing = openLedger({
               piSessionId: "pi",
-              stateDir: yield* fs.makeTempDirectoryScoped({
-                prefix: "approval-competing-",
-              }),
+              stateDir: yield* fixtureDir,
               threadId: inbound.threadId,
             });
 

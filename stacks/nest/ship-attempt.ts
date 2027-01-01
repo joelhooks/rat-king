@@ -14,6 +14,7 @@ import { deployOutcome } from "./ship-observation.ts";
 import type { ReleaseCurrent } from "./ship-prune.ts";
 import { causeDetail, FleetError } from "./stage-config.ts";
 import type { StageConfigValue } from "./stage-config.ts";
+import { readStoreSync } from "./store-sync.ts";
 
 export const startAttempt = Effect.fn("Ship.startAttempt")(
   function* startAttempt(
@@ -80,7 +81,7 @@ export const observeAttempt = Effect.fn("Ship.observeAttempt")(
     const path = `${events}.memory`;
     const outcome = deployOutcome(result.code, observations);
 
-    const verdict = (yield* fs.exists(path))
+    const applied = (yield* fs.exists(path))
       ? {
           ...outcome,
           memory: yield* Schema.decodeEffect(
@@ -88,6 +89,12 @@ export const observeAttempt = Effect.fn("Ship.observeAttempt")(
           )(yield* fs.readFileString(path)),
         }
       : outcome;
+
+    const storeSync = yield* readStoreSync(events);
+
+    const verdict = Option.isSome(storeSync)
+      ? { ...applied, storeSync: storeSync.value }
+      : applied;
 
     return result.stderrTail === undefined
       ? verdict
