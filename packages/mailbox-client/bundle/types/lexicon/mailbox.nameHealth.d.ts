@@ -33,6 +33,7 @@ export declare const Output: Runtime.LexObject<Schema.Struct<{
         readonly holder: Schema.String;
         readonly pane: Schema.optionalKey<Schema.String>;
     }>>>;
+    readonly newestWaitingAt: Schema.optionalKey<Schema.NullOr<Schema.brand<Schema.String, "Lexicon:datetime">>>;
     readonly oldestUndeliveredAt: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:datetime">>;
     readonly oldestWake: Schema.optionalKey<Runtime.LexObject<Schema.Struct<{
         readonly id: Schema.brand<Schema.String, "Lexicon:tid">;
@@ -98,6 +99,7 @@ export declare const Method: {
             readonly holder: Schema.String;
             readonly pane: Schema.optionalKey<Schema.String>;
         }>>>;
+        readonly newestWaitingAt: Schema.optionalKey<Schema.NullOr<Schema.brand<Schema.String, "Lexicon:datetime">>>;
         readonly oldestUndeliveredAt: Schema.optionalKey<Schema.brand<Schema.String, "Lexicon:datetime">>;
         readonly oldestWake: Schema.optionalKey<Runtime.LexObject<Schema.Struct<{
             readonly id: Schema.brand<Schema.String, "Lexicon:tid">;

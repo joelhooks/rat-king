@@ -87,10 +87,33 @@ it.effect.prop(
     Effect.gen(function* legacy() {
       const { sql } = yield* storage;
       const first = add(sql, { at, id: 1, state, woke: true });
-      add(sql, { at: at + 1, id: 2, state: "queued", woke: false });
+
+      const last = add(sql, {
+        at: at + 1,
+        id: 2,
+        state: "queued",
+        woke: false,
+      });
+
       const before = yield* health(sql);
-      const { waitingSince, ...normal } = before;
+      const { newestWaitingAt, waitingSince, ...normal } = before;
       expect(waitingSince).toBe(iso(at));
+      expect(newestWaitingAt).toBe(iso(at + 1));
+
+      for (const damaged of [null, "!not a date", "9999-12-31T23:59:60Z"]) {
+        sql.exec(
+          "UPDATE messages SET value=json_set(value,'$.admission.recordedAt',json(?)) WHERE tid=?",
+          JSON.stringify(damaged),
+          last
+        );
+        expect(yield* health(sql)).toEqual(normal);
+      }
+
+      sql.exec(
+        "UPDATE messages SET value=json_set(value,'$.admission.recordedAt',?) WHERE tid=?",
+        iso(at + 1),
+        last
+      );
       const withoutTime = { ...normal, oldestUndeliveredAt: iso(at + 1) };
       sql.exec(
         "UPDATE messages SET value=json_set(value,'$.admission.recordedAt','2026-12-31T23:59:60Z') WHERE tid=?",
@@ -158,7 +181,13 @@ it.effect.prop(
   ([at, state]) =>
     Effect.gen(function* damaged() {
       const { sql } = yield* storage;
-      const { waitingSince: empty, ...before } = yield* health(sql);
+
+      const {
+        newestWaitingAt: _emptyLast,
+        waitingSince: empty,
+        ...before
+      } = yield* health(sql);
+
       expect(empty).toBeNull();
       sql.exec(
         "INSERT INTO metadata(key,value) VALUES('waitingListing','broken')"
@@ -167,7 +196,13 @@ it.effect.prop(
       sql.exec("DELETE FROM metadata WHERE key='waitingListing'");
       const done = add(sql, { at, id: 1, state: "acked", woke: false });
       const open = add(sql, { at: at + 1, id: 2, state, woke: false });
-      const { waitingSince, ...prior } = yield* health(sql);
+
+      const {
+        newestWaitingAt: _last,
+        waitingSince,
+        ...prior
+      } = yield* health(sql);
+
       expect(waitingSince).toBe(iso(at + 1));
       sql.exec(
         "UPDATE messages SET value=json_set(value,'$.admission.seq',json('true')) WHERE tid=?",
@@ -241,7 +276,13 @@ it.effect.prop(
       const earlier = yield* health(sql);
       expect(earlier.oldestUndeliveredAt).toBe(iso(at - 2));
       expect(earlier.waitingSince).toBe(iso(at + 3));
-      const { waitingSince: _waiting, ...legacy } = earlier;
+
+      const {
+        newestWaitingAt: _last,
+        waitingSince: _waiting,
+        ...legacy
+      } = earlier;
+
       const early = tid(at + 1, 2);
       sql.exec(
         "UPDATE messages SET value=json_set(value,'$.admission.seq',3) WHERE tid=?",
@@ -326,7 +367,9 @@ it.effect.prop(
 
       const first = rows.findIndex((r, i) => i > end && open(r));
       const view = yield* health(sql);
+      const last = rows.findLastIndex((r, i) => i > end && open(r));
       expect(view.waitingSince).toBe(first === -1 ? null : iso(at - first));
+      expect(view.newestWaitingAt).toBe(last === -1 ? null : iso(at - last));
     }).pipe(Effect.scoped),
   { arbitrary: { runs: 100 } }
 );
@@ -459,6 +502,7 @@ it.effect.prop(
       );
       expect(yield* health(sql)).toEqual({
         complete: true,
+        newestWaitingAt: null,
         quietUnacked: 0,
         retired: true,
         undelivered: 0,

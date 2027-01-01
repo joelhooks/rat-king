@@ -224,9 +224,7 @@ export const nameHealth = Effect.fn("Mailbox.nameHealth")(
 
     let result: typeof closedOutput.Encoded = {
       complete,
-      ...(rows.waitingSince === undefined
-        ? undefined
-        : { waitingSince: rows.waitingSince }),
+      ...rows.waiting,
       ...(rows.oldest === null
         ? undefined
         : { oldestUndeliveredAt: rows.oldest }),

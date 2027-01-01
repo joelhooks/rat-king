@@ -114,6 +114,7 @@ const waitingReader = Option.liftThrowable((sql: Sql, now: number) => {
   const high = Math.max(latest(sql, "delivered"), latest(sql, "acked"));
   const listed = checkListing(sql);
   let first: string | null | undefined = null;
+  let last: string | null | undefined = null;
 
   return {
     observe: Option.liftThrowable(
@@ -131,16 +132,26 @@ const waitingReader = Option.liftThrowable((sql: Sql, now: number) => {
         if (seq > high && !pastDue(expiry, now)) {
           if (listed(seq, expiry)) {
             first = null;
-          } else if (first === null) {
-            first =
-              at !== null && Number.isFinite(Date.parse(at)) ? at : undefined;
+            last = null;
+          } else {
+            last = at ?? undefined;
+
+            if (first === null) {
+              first = last;
+            }
           }
         }
 
         return true;
       }
     ),
-    result: () => first,
+    result: () =>
+      first === undefined ||
+      last === undefined ||
+      (first !== null && !Number.isFinite(Date.parse(first))) ||
+      (last !== null && !Number.isFinite(Date.parse(last)))
+        ? undefined
+        : { newestWaitingAt: last, waitingSince: first },
   };
 });
 
@@ -181,6 +192,6 @@ export const healthBacklog = (sql: Sql, now: number) => {
     count,
     oldest,
     unacked: pending(sql, accepted, queued),
-    waitingSince: Option.getOrUndefined(waiting)?.result(),
+    waiting: Option.getOrUndefined(waiting)?.result(),
   };
 };

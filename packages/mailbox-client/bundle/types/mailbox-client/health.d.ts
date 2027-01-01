@@ -17,6 +17,7 @@ export declare const MailboxHealth: Schema.Struct<{
         readonly holder: Schema.String;
         readonly pane: Schema.NullOr<Schema.String>;
     }>>;
+    readonly newestWaitingAt: Schema.optionalKey<Schema.NullOr<Schema.Finite>>;
     readonly oldestUndeliveredAt: Schema.optionalKey<Schema.Finite>;
     readonly oldestWake: Schema.NullOr<Schema.Struct<{
         readonly at: Schema.Finite;
@@ -53,6 +54,7 @@ export declare const readMailboxHealth: (transport: {
         readonly holder: string;
         readonly pane: string | null;
     } | null;
+    readonly newestWaitingAt?: number | null;
     readonly oldestUndeliveredAt?: number;
     readonly oldestWake: {
         readonly at: number;

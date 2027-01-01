@@ -89,6 +89,7 @@ export declare const prepare: (options: PrepareOptions) => Effect.Effect<{
             readonly holder: string;
             readonly pane: string | null;
         } | null;
+        readonly newestWaitingAt?: number | null;
         readonly oldestUndeliveredAt?: number;
         readonly oldestWake: {
             readonly at: number;

@@ -7259,6 +7259,15 @@ var Output20 = lexObject(
       }).pipe(Schema59.brand("Lexicon:datetime"))
     ),
     lease: Schema59.optionalKey(Lease),
+    newestWaitingAt: Schema59.optionalKey(
+      Schema59.NullOr(
+        lexString({
+          description: "Admission time of the last letter in admission order that qualifies for waitingSince, regardless of age. Null when waitingSince is null. This may be earlier than waitingSince if the clock moved backwards.",
+          format: "datetime",
+          type: "string"
+        }).pipe(Schema59.brand("Lexicon:datetime"))
+      )
+    ),
     oldestUndeliveredAt: Schema59.optionalKey(
       lexString({ format: "datetime", type: "string" }).pipe(
         Schema59.brand("Lexicon:datetime")
@@ -7280,7 +7289,7 @@ var Output20 = lexObject(
     waitingSince: Schema59.optionalKey(
       Schema59.NullOr(
         lexString({
-          description: "Admission time of the first unexpired accepted or queued letter in admission order after the highest admission currently delivered, acknowledged or individually listed and still open. Null means none waiting. Older servers omit this field, as do current servers when an open letter lacks a valid admission number or the first waiting letter lacks a valid admission time. If letter 2 was delivered and then failed or expired, an older open letter 1 can surface again, causing an early or false warning. Admission sequence decides order even when the clock runs backwards.",
+          description: "Admission time of the first unexpired accepted or queued letter in admission order after the highest admission currently delivered, acknowledged or individually listed and still open. Null means no letter qualifies, not that all letters have been read. Older servers may omit either field. Current servers omit both when they cannot establish the boundary or either endpoint time. If letter 2 was delivered and then failed or expired, an older open letter 1 can surface again, causing an early or false warning. Admission sequence decides order even when the clock runs backwards.",
           format: "datetime",
           type: "string"
         }).pipe(Schema59.brand("Lexicon:datetime"))
@@ -7347,6 +7356,7 @@ var MailboxHealth = Schema60.Struct({
       pane: Schema60.NullOr(Schema60.String)
     })
   ),
+  newestWaitingAt: Schema60.optionalKey(Schema60.NullOr(Schema60.Finite)),
   oldestUndeliveredAt: Schema60.optionalKey(Schema60.Finite),
   oldestWake: Schema60.NullOr(Wake2),
   oldestWakeSinceAck: Schema60.optionalKey(Schema60.NullOr(Wake2)),
@@ -7393,6 +7403,9 @@ var readMailboxHealth = Effect39.fn("Mailbox.readHealth")(
         pane: value.lease.pane ?? null
       },
       ...value.oldestUndeliveredAt === void 0 ? void 0 : { oldestUndeliveredAt: Date.parse(value.oldestUndeliveredAt) },
+      ...value.newestWaitingAt === void 0 ? void 0 : {
+        newestWaitingAt: value.newestWaitingAt === null ? null : Date.parse(value.newestWaitingAt)
+      },
       ...value.waitingSince === void 0 ? void 0 : {
         waitingSince: value.waitingSince === null ? null : Date.parse(value.waitingSince)
       },

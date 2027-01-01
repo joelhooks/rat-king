@@ -75,6 +75,16 @@ export const Output = Runtime.lexObject(
       }).pipe(Schema.brand("Lexicon:datetime"))
     ),
     lease: Schema.optionalKey(Lease),
+    newestWaitingAt: Schema.optionalKey(
+      Schema.NullOr(
+        Runtime.lexString({
+          description:
+            "Admission time of the last letter in admission order that qualifies for waitingSince, regardless of age. Null when waitingSince is null. This may be earlier than waitingSince if the clock moved backwards.",
+          format: "datetime",
+          type: "string",
+        }).pipe(Schema.brand("Lexicon:datetime"))
+      )
+    ),
     oldestUndeliveredAt: Schema.optionalKey(
       Runtime.lexString({ format: "datetime", type: "string" }).pipe(
         Schema.brand("Lexicon:datetime")
@@ -97,7 +107,7 @@ export const Output = Runtime.lexObject(
       Schema.NullOr(
         Runtime.lexString({
           description:
-            "Admission time of the first unexpired accepted or queued letter in admission order after the highest admission currently delivered, acknowledged or individually listed and still open. Null means none waiting. Older servers omit this field, as do current servers when an open letter lacks a valid admission number or the first waiting letter lacks a valid admission time. If letter 2 was delivered and then failed or expired, an older open letter 1 can surface again, causing an early or false warning. Admission sequence decides order even when the clock runs backwards.",
+            "Admission time of the first unexpired accepted or queued letter in admission order after the highest admission currently delivered, acknowledged or individually listed and still open. Null means no letter qualifies, not that all letters have been read. Older servers may omit either field. Current servers omit both when they cannot establish the boundary or either endpoint time. If letter 2 was delivered and then failed or expired, an older open letter 1 can surface again, causing an early or false warning. Admission sequence decides order even when the clock runs backwards.",
           format: "datetime",
           type: "string",
         }).pipe(Schema.brand("Lexicon:datetime"))

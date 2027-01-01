@@ -26,6 +26,7 @@ export const MailboxHealth = Schema.Struct({
       pane: Schema.NullOr(Schema.String),
     })
   ),
+  newestWaitingAt: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
   oldestUndeliveredAt: Schema.optionalKey(Schema.Finite),
   oldestWake: Schema.NullOr(Wake),
   oldestWakeSinceAck: Schema.optionalKey(Schema.NullOr(Wake)),
@@ -126,6 +127,14 @@ export const readMailboxHealth = Effect.fn("Mailbox.readHealth")(
       ...(value.oldestUndeliveredAt === undefined
         ? undefined
         : { oldestUndeliveredAt: Date.parse(value.oldestUndeliveredAt) }),
+      ...(value.newestWaitingAt === undefined
+        ? undefined
+        : {
+            newestWaitingAt:
+              value.newestWaitingAt === null
+                ? null
+                : Date.parse(value.newestWaitingAt),
+          }),
       ...(value.waitingSince === undefined
         ? undefined
         : {

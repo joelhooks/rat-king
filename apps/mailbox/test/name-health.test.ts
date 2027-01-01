@@ -108,6 +108,7 @@ for (const state of [
         );
 
         expect(legacy).not.toHaveProperty("waitingSince");
+        expect(legacy).not.toHaveProperty("newestWaitingAt");
         const pending = ["accepted", "queued", "delivered"].includes(state);
 
         const undelivered = state === "accepted" || state === "queued";
@@ -117,6 +118,7 @@ for (const state of [
         expect(readback.waitingSince).toBe(
           undelivered ? Date.parse(receipt.recordedAt ?? "") : null
         );
+        expect(readback.newestWaitingAt).toBe(readback.waitingSince);
         expect(health.undelivered).toBe(undelivered ? 1 : 0);
         expect(health.oldestUndeliveredAt).toBe(
           undelivered ? receipt.recordedAt : undefined
@@ -226,7 +228,13 @@ it.effect.prop(
       storage.sql.exec(
         "UPDATE messages SET value=json_set(value,'$.admission.seq',9007199254740992) WHERE json_extract(value,'$.admission.seq')=10002"
       );
-      const { waitingSince: _waiting, ...oldFields } = beyond;
+
+      const {
+        newestWaitingAt: _newest,
+        waitingSince: _waiting,
+        ...oldFields
+      } = beyond;
+
       expect(
         yield* nameHealth(storage.sql, params, operator, [operator])
       ).toEqual(oldFields);
@@ -248,6 +256,7 @@ it.effect.prop(
       ]);
 
       expect(bounded.waitingSince).toBe(receipt.recordedAt);
+      expect(bounded.newestWaitingAt).toBe(receipt.recordedAt);
       expect(bounded.quietUnacked).toBe(9999);
       expect(bounded.oldestWakeSinceAck?.seq).toBe(10_000);
     }).pipe(Effect.scoped),
@@ -392,6 +401,7 @@ it.effect.prop(
           ? [
               "complete",
               "lease",
+              "newestWaitingAt",
               "oldestWake",
               "oldestWakeSinceAck",
               "quietUnacked",
@@ -403,6 +413,7 @@ it.effect.prop(
           : [
               "complete",
               "lease",
+              "newestWaitingAt",
               "quietUnacked",
               "retired",
               "undelivered",
@@ -431,6 +442,7 @@ it.effect.prop(
         "lastAck",
         "lastTurnStartedAt",
         "lease",
+        "newestWaitingAt",
         "oldestUndeliveredAt",
         "oldestWake",
         "oldestWakeSinceAck",
