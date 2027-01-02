@@ -8,6 +8,7 @@ import {
   Verdicts,
 } from "@rat-king/ratking-client/attend";
 import {
+  askHint,
   ccAddressed,
   fyiHint,
   quietHint,
@@ -209,6 +210,167 @@ it.prop(
     expect(hint("Status", blank)).toBeUndefined();
     expect(hint("Status", `${blank}\nplease check`)).toContain("peer");
     expect(performance.now() - started).toBeLessThan(2000);
+  }
+);
+
+const Wanted = Schema.Literals([
+  "Can you check the show?",
+  "Badge, one question: may I start the run?",
+  "Which of the two did you mean?",
+  "Is this yours?",
+  "Well done, Badge, can you check it?",
+  "Dry already, can I open it?",
+  "Shall I open it?",
+  "Should we open it?",
+  "Could you check it?",
+  "Would you check it?",
+  "Will you check it?",
+  "Do you have the lid?",
+  "What made you open it?",
+  "When must you open it?",
+  "Where must you put it?",
+  "Who told you?",
+  "How must you open it?",
+  "Please tell me the time.",
+  "Please show me the lid.",
+  "Please reply today.",
+  "Please answer today.",
+  "Let me know whether it fits.",
+  "Let me know what fits.",
+  "Please send me the receipt.",
+  "Please just confirm the time.",
+  "Let me know which one you want.",
+]);
+
+const Unasked = Schema.Literals([
+  "The report landed.",
+  "Please keep the old file.",
+  "Who broke it?",
+  "If it fails, please tell me.",
+  "Let me know when it's done.",
+  "Please reply unless it is dry.",
+  "Please reply once it is dry.",
+  "Please confirm when it is dry.",
+  "Until it is dry, please tell me nothing.",
+  "In case it breaks, please tell me.",
+  "One two three four, can you check it?",
+  "> Can you check the show?",
+  'The button says "Can you check the show?" now.',
+  "The button says “Can you check the show?” now.",
+  "Logged `Can you check the show?` twice.",
+  "See https://example.invalid/can-you?",
+  "See https://example/can/you?",
+  "What broke it is known. You have the fix.",
+]);
+
+const Lead = Schema.Literals(["", "- ", "2. ", "**", "## ", "**Open:** "]);
+
+const asks = (body: string, summary?: string) =>
+  askHint({ body, summary }) !== undefined;
+
+it.prop(
+  "a loud letter reads like a request when its summary, the start of a line or its last sentence asks the reader for an answer",
+  [
+    Wanted,
+    Unasked,
+    Lead,
+    Schema.Literals(["\n", "\r\n", "\u2028", "\n\n"]),
+    Schema.Literals(["SR 🐀", "S/R"]),
+  ],
+  ([wanted, other, lead, gap, sign]) => {
+    expect(asks(other, other)).toBe(false);
+    expect(asks(other, `Report landed. ${wanted}`)).toBe(true);
+    expect(asks(`${other}${gap}${lead}${wanted} It is late.${gap}Bye.`)).toBe(
+      true
+    );
+    expect(asks(`News.${gap}It is late. ${wanted} ${sign}`)).toBe(true);
+    expect(asks(`News.${gap}It is late. ${wanted}${gap}That is all.`)).toBe(
+      false
+    );
+  }
+);
+
+it.prop(
+  "a letter that says it wants no answer never reads like a request",
+  [
+    Wanted,
+    Schema.Literals([
+      "No answer needed.",
+      "No need to reply.",
+      "Reply only if it breaks.",
+      "Only write if it breaks.",
+      "You don't need to answer.",
+      "You don’t need to answer.",
+      "Nothing for you to do.",
+    ]),
+  ],
+  ([wanted, none]) => {
+    expect(askHint({ body: `${wanted} ${none}` })).toBeUndefined();
+    expect(askHint({ body: wanted, summary: none })).toBeUndefined();
+  }
+);
+
+const LONG_ROWS = [
+  "-",
+  "_",
+  "'",
+  "’",
+  "─",
+  "--- | ",
+  "│ ",
+  "12 345  ",
+  " ",
+  "\t",
+  "\r",
+  "\r\n",
+  "\n",
+  "\u2028",
+  ".",
+  ":",
+  "“",
+  '"',
+  "`",
+  "> ",
+  "\n> ",
+  "\n- ",
+  "a ",
+  "a-",
+  "1",
+  "you ",
+  "can you ",
+  "please ",
+  "No only if ",
+] as const;
+
+it.prop(
+  "the request hint takes no longer than a blink for a long row of anything between a word and a question",
+  [
+    Schema.Literals(LONG_ROWS),
+    Schema.Literals(["", "Results ", "Two words ", "can "]),
+    Schema.Literals(["", " fine?", " can you check it?"]),
+    Schema.Literals([2000, 19_000, 1_000_000]),
+  ],
+  ([row, before, after, size]) => {
+    const body = `${before}${row.repeat(Math.ceil(size / row.length))}${after}`;
+    const started = performance.now();
+
+    askHint({ body, summary: body });
+    expect(performance.now() - started).toBeLessThan(1000);
+  },
+  { arbitrary: { runs: 400 }, timeout: 60_000 }
+);
+
+it.prop(
+  "the request hint reads the first 20,000 characters and nothing after them",
+  [Schema.Literals(["It is dry.\n", "\n", "- It is dry.\n"])],
+  ([row]) => {
+    const question = "Can you check it?";
+
+    const upTo = (size: number) =>
+      row.repeat(Math.ceil(size / row.length)).slice(-size);
+
+    expect(asks(`${upTo(20_000 - question.length)}${question}`)).toBe(true);
+    expect(asks(`${upTo(20_001 - question.length)}${question}`)).toBe(false);
   }
 );
 

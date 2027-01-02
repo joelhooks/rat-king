@@ -169,6 +169,81 @@ export const quietHint = (input: {
     : undefined;
 };
 
+const NO_ANSWER =
+  /\bno (?:action|answer|reply|response|need to (?:answer|reply))\b|\b(?:answer|reply|report|write) only (?:if|when)\b|\bonly (?:answer|reply|report|write) (?:if|when)\b|\b(?:do not|don['’]t|needn['’]t) (?:need to )?(?:answer|reply)\b|\bnothing (?:for you )?to (?:answer|do)\b/iu;
+
+const NOT_OWN_WORDS =
+  /https?:\/\/\S+|`[^`\n]{0,400}`|"[^"\n]{0,400}"|“[^”\n]{0,400}”|^[^\S\n\r\u2028\u2029]*>.*$/gmu;
+
+const SENTENCE = /[^.!?]+[.!?]*/gu;
+
+const hasTwoWords = (text: string) =>
+  text
+    .split(/\p{L}+/u)
+    .slice(1, -1)
+    .some((gap) => /\s/u.test(gap));
+
+const WORD = /[\p{L}\p{N}][\p{L}\p{N}'’_-]*/gu;
+
+const MAY_I = /^(?:may|shall|can|should) (?:i|we)\b/iu;
+
+const OPENS_A_QUESTION =
+  /^(?:can|could|would|will|do|did|are|have|may|is|does|which|what|when|where|who|how|should|shall)\b/iu;
+
+const YOU = /\byou(?:rs?)?\b/iu;
+
+const WORDS_BEFORE = 3;
+
+const asksReader = (sentence: string) =>
+  [...sentence.matchAll(WORD)]
+    .slice(0, WORDS_BEFORE + 1)
+    .map(({ index }) => sentence.slice(index))
+    .some(
+      (rest) =>
+        MAY_I.test(rest) || (OPENS_A_QUESTION.test(rest) && YOU.test(rest))
+    );
+
+const ASKS_BACK =
+  /\bplease (?:\p{L}+ )?(?:(?:tell|send|give|show) me|let me know|confirm|reply|answer)\b|\blet me know (?:whether|which|what|how|who|by|your)\b/iu;
+
+const ONLY_IN_SOME_CASE =
+  /\b(?:if|when|once|unless|until|as soon as|in case|should|before|after)\b/iu;
+
+const wantsAnswer = (sentence: string) =>
+  sentence.endsWith("?")
+    ? asksReader(sentence)
+    : ASKS_BACK.test(sentence) && !ONLY_IN_SOME_CASE.test(sentence);
+
+const sentencesOf = (text: string) =>
+  (text.match(SENTENCE) ?? []).filter(hasTwoWords);
+
+const READ_MAX = 20_000;
+
+export const askHint = (input: {
+  readonly body: string;
+  readonly summary?: string | undefined;
+}) => {
+  const body = input.body.slice(0, READ_MAX);
+  const summary = (input.summary ?? "").slice(0, READ_MAX);
+
+  const lines = body
+    .replaceAll(NOT_OWN_WORDS, "")
+    .split(/[\n\r\u2028\u2029]/u)
+    .filter(hasTwoWords);
+
+  const prominent = [
+    ...sentencesOf(summary.replaceAll(NOT_OWN_WORDS, "")),
+    ...lines.flatMap((line) => sentencesOf(line).slice(0, 1)),
+    ...sentencesOf(lines.at(-1) ?? "").slice(-1),
+  ];
+
+  return !NO_ANSWER.test(summary) &&
+    !NO_ANSWER.test(body) &&
+    prominent.flatMap((sentence) => sentence.split(":")).some(wantsAnswer)
+    ? "This reads like a request. A send isn't tracked; use ask if you need an answer."
+    : undefined;
+};
+
 const ccWhy = (addressed: AskAimedAtCcValue) =>
   `you sent to ${addressed.to} with ${addressed.name} in cc, and the text addresses ${addressed.name} (${addressed.snippet}), so ${addressed.name} would get a quiet copy and not wake.`;
 

@@ -192,12 +192,29 @@ it.live.prop(
 
         expect(hint).toContain("use cc for context or quiet");
         expect(
+          yield* mcp.call("send", {
+            message: "The report landed. Can you read it today?",
+            summary: "Report landed",
+            to: "peer",
+          })
+        ).toHaveProperty(
+          "hint",
+          "This reads like a request. A send isn't tracked; use ask if you need an answer."
+        );
+        expect(
           yield* mcp.call("ask", {
             message: body,
             summary: "asked",
             to: "peer",
           })
         ).toHaveProperty("delivered");
+        expect(
+          yield* mcp.call("ask", {
+            message: "Can you read it today?",
+            summary: "Report landed",
+            to: "peer",
+          })
+        ).not.toHaveProperty("hint");
         expect(
           yield* mcp.call("reply", {
             message: body,
@@ -222,7 +239,7 @@ it.live.prop(
         expect(view.messages).toContainEqual(
           expect.objectContaining({ body, direction: "sent", replyTo: id })
         );
-        expect(fake.sends).toHaveLength(3);
+        expect(fake.sends).toHaveLength(5);
         expect(
           fake.sends.every(
             (envelope) => envelope.enc.length === 1 && envelope.enc[0] === 0

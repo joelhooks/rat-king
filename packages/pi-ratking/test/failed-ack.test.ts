@@ -1,7 +1,16 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import { ACK_RETRY_LIMIT } from "@rat-king/ratking-client/ack-retry";
-import { Clock, Effect, Fiber, Option, Queue, Random, Schema } from "effect";
+import {
+  Clock,
+  Effect,
+  Fiber,
+  Layer,
+  Option,
+  Queue,
+  Random,
+  Schema,
+} from "effect";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
@@ -33,7 +42,9 @@ const open = Effect.fn("Test.openAckReader")(function* open(
   let drained = false;
 
   const reader = yield* startReader(
-    box.layer,
+    box.layer.pipe(
+      Layer.provideMerge(Layer.succeed(Random.Random, pinnedRandom))
+    ),
     { ...facts, pid: session === "first" ? 1 : 2, session },
     (value) => {
       drained = value;

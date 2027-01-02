@@ -78,6 +78,7 @@ import type {
 } from "./attention.ts";
 import {
   AskAimedAtCc,
+  askHint,
   ccLint,
   ccRefusal,
   fyiHint,
@@ -758,6 +759,12 @@ const replyDelivery = (
   }
 
   return { quiet: true };
+};
+
+const plainHint = (sent: Pick<Sent, "body" | "summary" | "to">) => {
+  const text = { body: sent.body, summary: sent.summary ?? undefined };
+
+  return fyiHint({ ...text, to: sent.to }) ?? askHint(text);
 };
 
 const quietHintFor = (sent: Sent, quiet: boolean | undefined, ask = false) =>
@@ -7863,11 +7870,7 @@ export const makeRatKing = Effect.gen(function* makeRatKing() {
 
       const hint =
         sent.kind === "message" && options?.quiet !== true
-          ? fyiHint({
-              body: sent.body,
-              summary: sent.summary ?? undefined,
-              to: sent.to,
-            })
+          ? plainHint(sent)
           : quietHintFor(sent, options?.quiet);
 
       return withHint(delivered, hint);

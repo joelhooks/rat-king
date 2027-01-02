@@ -5,6 +5,7 @@ import { writePrivateJson } from "./directory.ts";
 import { withLock } from "./lock.ts";
 import { provisionLabel } from "./name.ts";
 import { Kind, LexiconRecord, PassSource, RelaySource } from "./payload.ts";
+import type { Inbound, InboundRecord } from "./payload.ts";
 import { mailKey, oneEach, realId } from "./shared-id.ts";
 import type { MailRef } from "./shared-id.ts";
 
@@ -31,7 +32,17 @@ const ReceivedEntry = Schema.Struct({
   acked: Schema.optionalKey(Schema.Boolean),
   encrypted: Schema.optionalKey(Schema.Boolean),
   received: Schema.Union([
-    Schema.Struct({ ...mailFields, record: LexiconRecord }),
+    Schema.Struct({
+      ...mailFields,
+      cc: Schema.optionalKey(Schema.Boolean),
+      record: LexiconRecord,
+      reply: Schema.optionalKey(ReplyRef),
+      sender: Schema.optionalKey(Schema.String),
+      thread: Schema.optionalKey(Schema.String),
+    } satisfies Record<
+      Exclude<keyof InboundRecord, "alarmCrashDid" | "levers">,
+      Schema.Top
+    >),
     Schema.Struct({
       ...mailFields,
       askSummary: Schema.optionalKey(Schema.String),
@@ -58,7 +69,7 @@ const ReceivedEntry = Schema.Struct({
       threadRouter: Schema.optionalKey(RelaySource),
       to: Schema.optionalKey(Schema.String),
       via: Schema.optionalKey(PassSource),
-    }),
+    } satisfies Record<Exclude<keyof Inbound, "levers">, Schema.Top>),
   ]),
   redelivered: Schema.optionalKey(Schema.Boolean),
   seq: Schema.optionalKey(Schema.Int),

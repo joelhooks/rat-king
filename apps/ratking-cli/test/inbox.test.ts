@@ -340,6 +340,69 @@ const exitCode = Effect.sync(() => {
 
 const fillerId = (seq: number) => tid(1_600_000_000_000 + seq, 0);
 
+it.live(
+  "an open record shown by inbox --hold can be read again, without a warning, when the mailbox no longer has it",
+  () =>
+    Effect.gen(function* recordReadback() {
+      const fs = yield* FileSystem.FileSystem;
+      const state = yield* fs.makeTempDirectoryScoped();
+      const who = yield* people;
+      const record = { $type: "com.example.note", text: "kept" };
+
+      const entry = yield* mail(
+        who,
+        1,
+        "accepted",
+        { body: "unused" },
+        { record: JSON.stringify(record) }
+      );
+
+      const id = entry.event.receipt.message.messageId;
+
+      const wired = (entries: readonly (typeof entry)[]) =>
+        harness(state, fakeMailbox([...entries]).http, [], {
+          secrets: seeded(who),
+        }).pipe(Layer.provideMerge(socketLayer));
+
+      yield* Directory.use((directory) =>
+        directory.record("peer", who.peerDocument)
+      ).pipe(Effect.provide(wired([])));
+
+      const run = (
+        args: readonly string[],
+        wiring: ReturnType<typeof wired>
+      ) => {
+        const out = captured();
+
+        return runRatking([...args, "--as", "tester", "--json"]).pipe(
+          Effect.provideService(Console.Console, out.console),
+          Effect.provideService(Wiring, wiring),
+          Effect.map(() => out.stdout.join("\n"))
+        );
+      };
+
+      yield* run(["inbox", "--hold"], wired([entry]));
+      expect(entry.state).toBe("acked");
+
+      const document = yield* Schema.decodeEffect(
+        Schema.fromJsonString(
+          Schema.Struct({
+            message: Schema.JsonObject,
+            warning: Schema.optionalKey(Schema.String),
+          })
+        )
+      )(yield* run(["read", id], wired([])));
+
+      expect(document.warning).toBeUndefined();
+      expect(document.message).toMatchObject({
+        id,
+        kind: "record",
+        record,
+        state: "acked",
+      });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+);
+
 it.effect(
   "a stalled first hold write releases the lease at the caller deadline",
   () =>

@@ -291,6 +291,31 @@ it.live.prop(
           "Next time use cc for context or quiet"
         );
         expect(envelopes).toHaveLength(8);
+
+        const untracked =
+          "This reads like a request. A send isn't tracked; use ask if you need an answer.";
+
+        const question = `Can you review ${before}?`;
+        const plain = yield* send(question, false);
+        expect(plain.isError).toBe(false);
+        expect(
+          plain.text.split("\n").filter((line) => line === untracked)
+        ).toHaveLength(1);
+        expect(plain.text).toMatch(/^Delivered (?:to|over) /u);
+        expect(plain.text.endsWith(`\n${untracked}`)).toBe(true);
+        expect(request.text).not.toContain(untracked);
+        expect(envelopes).toHaveLength(10);
+
+        const hushed = yield* runAction("intercom", "1 second", {
+          action: "send",
+          message: question,
+          quiet: true,
+          summary: `${before} update`,
+          to: "crew/alpha",
+        } satisfies ToolParamsValue);
+
+        expect(hushed.isError).toBe(false);
+        expect(hushed.text).not.toContain(untracked);
       }).pipe(Effect.provide(harness(state, http)));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   { arbitrary: { runs: 3 }, timeout: 30_000 }

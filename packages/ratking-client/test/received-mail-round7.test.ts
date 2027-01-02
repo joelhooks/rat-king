@@ -1,5 +1,6 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
+import { ReplyRef } from "@rat-king/mailbox-client/payload";
 import { Effect, FileSystem, Option, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
@@ -25,6 +26,18 @@ const mail = (id: string, body = "fixture"): ReceivedMail => ({
     summary: Option.none(),
     verified: true,
   },
+});
+
+const maybe = <S extends Schema.Top>(field: S) => Schema.optionalKey(field);
+
+const OpenRecord = Schema.Struct({
+  cc: maybe(Schema.Boolean),
+  encrypted: maybe(Schema.Literal(false)),
+  expiresAt: maybe(Schema.String),
+  reply: maybe(ReplyRef),
+  sender: maybe(Schema.String),
+  sharedId: maybe(Schema.Literal("note")),
+  thread: maybe(Schema.String),
 });
 
 const withJournal = <A, E, R>(
@@ -58,6 +71,48 @@ it.effect.prop(
       })
     ),
   { arbitrary: { runs: 5 } }
+);
+
+it.effect.prop(
+  "an open record comes back from the journal with every field the reader gave it, and nothing its own text claims about its sender",
+  [OpenRecord, Schema.Option(Schema.String), Schema.Boolean, Schema.Boolean],
+  ([fields, replyTo, verified, alarm]) =>
+    withJournal((state, journal) =>
+      Effect.gen(function* keepRecord() {
+        const received = {
+          did: "fixture",
+          from: "peer",
+          id: "note",
+          record: {
+            $type: "com.example.note",
+            alarmCrashDid: "did:web:boss.example.invalid",
+            did: "did:web:boss.example.invalid",
+            from: "boss",
+            sender: "boss",
+            text: "kept",
+            verified: true,
+          },
+          replyTo,
+          verified,
+          ...fields,
+        };
+
+        const alarmCrashDid = "did:web:watch.example.invalid";
+
+        const watched = { ...received, alarmCrashDid };
+
+        yield* journal.save({
+          encrypted: false,
+          received: alarm ? watched : received,
+        });
+
+        const reopened = yield* receivedMail(state, "tester");
+        expect(yield* reopened.find("note")).toEqual(
+          Option.some({ encrypted: false, received })
+        );
+      })
+    ),
+  { arbitrary: { runs: 60 } }
 );
 
 it.effect.prop(
